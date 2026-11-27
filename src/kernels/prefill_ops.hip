@@ -1506,8 +1506,9 @@ __global__ void gemm_uka_q8_tile8_kernel(
     }
 }
 
-// Exact T=4 8-wave/block UKA_Q8 GEMM (zero branch, 512B contiguous wave load, inspired by shelf lm_head_int8!)
-__global__ void gemm_uka_q8_exact4_kernel(
+// Exact T-specialized (T=4,5,6) 8-wave/block UKA_Q8 GEMM (zero branch, 512B contiguous wave load, inspired by shelf lm_head_int8!)
+template <int kT>
+__global__ void gemm_uka_q8_exact_t_kernel(
     const int8_t* __restrict__ W_qs,
     const uint16_t* __restrict__ W_sc,
     const float* __restrict__ X,
@@ -1523,7 +1524,10 @@ __global__ void gemm_uka_q8_exact4_kernel(
     const int blk_sub = lane >> 1;
     const int half_b  = (lane & 1) << 4;
 
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float acc[kT];
+    #pragma unroll
+    for (int ti = 0; ti < kT; ++ti) acc[ti] = 0.0f;
+
     for (int b = blk_sub; b < nb; b += 16) {
         const int base_k = (b << 5) + half_b;
         const uint4 raw = *reinterpret_cast<const uint4*>(w_qs_row + base_k);
@@ -1533,37 +1537,34 @@ __global__ void gemm_uka_q8_exact4_kernel(
         #pragma unroll
         for (int i = 0; i < 16; ++i) w[i] = d * float(q[i]);
 
-        auto dot16 = [&](const float* xt) {
+        #pragma unroll
+        for (int ti = 0; ti < kT; ++ti) {
+            const float* xt = X + static_cast<size_t>(ti) * K + base_k;
             const float4 x0 = load_f4(xt, 0), x1 = load_f4(xt, 4), x2 = load_f4(xt, 8), x3 = load_f4(xt, 12);
-            float s = 0.0f;
+            float s = acc[ti];
             s = fmaf(w[ 0], x0.x, s); s = fmaf(w[ 1], x0.y, s); s = fmaf(w[ 2], x0.z, s); s = fmaf(w[ 3], x0.w, s);
             s = fmaf(w[ 4], x1.x, s); s = fmaf(w[ 5], x1.y, s); s = fmaf(w[ 6], x1.z, s); s = fmaf(w[ 7], x1.w, s);
             s = fmaf(w[ 8], x2.x, s); s = fmaf(w[ 9], x2.y, s); s = fmaf(w[10], x2.z, s); s = fmaf(w[11], x2.w, s);
             s = fmaf(w[12], x3.x, s); s = fmaf(w[13], x3.y, s); s = fmaf(w[14], x3.z, s); s = fmaf(w[15], x3.w, s);
-            return s;
-        };
-        a0 += dot16(X + static_cast<size_t>(0) * K + base_k);
-        a1 += dot16(X + static_cast<size_t>(1) * K + base_k);
-        a2 += dot16(X + static_cast<size_t>(2) * K + base_k);
-        a3 += dot16(X + static_cast<size_t>(3) * K + base_k);
+            acc[ti] = s;
+        }
     }
-    a0 = wave32_sum(a0); a1 = wave32_sum(a1); a2 = wave32_sum(a2); a3 = wave32_sum(a3);
-    if (lane == 0) {
-        Y[static_cast<size_t>(0) * N + row] = a0;
-        Y[static_cast<size_t>(1) * N + row] = a1;
-        Y[static_cast<size_t>(2) * N + row] = a2;
-        Y[static_cast<size_t>(3) * N + row] = a3;
+    #pragma unroll
+    for (int ti = 0; ti < kT; ++ti) {
+        float v = wave32_sum(acc[ti]);
+        if (lane == 0) Y[static_cast<size_t>(ti) * N + row] = v;
     }
 }
 
-// Small-N Split-K (8 waves/row) exact T=4 UKA_Q8 GEMM (for hc_down N=320 K=10240!)
-__global__ void gemm_uka_q8_small_n_t4_kernel(
+// Small-N Split-K (8 waves/row) exact T-specialized UKA_Q8 GEMM
+template <int kT>
+__global__ void gemm_uka_q8_small_n_t_kernel(
     const int8_t* __restrict__ W_qs,
     const uint16_t* __restrict__ W_sc,
     const float* __restrict__ X,
     float* __restrict__ Y,
     int N, int K) {
-    __shared__ float s_w[4][8];
+    __shared__ float s_w[kT][8];
     const int row  = blockIdx.x;
     const int tid  = threadIdx.x;
     const int wave = tid >> 5;
@@ -1576,7 +1577,10 @@ __global__ void gemm_uka_q8_small_n_t4_kernel(
     const int blk_sub = lane >> 1;
     const int half_b  = (lane & 1) << 4;
 
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float acc[kT];
+    #pragma unroll
+    for (int ti = 0; ti < kT; ++ti) acc[ti] = 0.0f;
+
     for (int b = wave * 16 + blk_sub; b < nb; b += 128) {
         const int base_k = (b << 5) + half_b;
         const uint4 raw = *reinterpret_cast<const uint4*>(w_qs_row + base_k);
@@ -1585,36 +1589,38 @@ __global__ void gemm_uka_q8_small_n_t4_kernel(
         float w[16];
         #pragma unroll
         for (int i = 0; i < 16; ++i) w[i] = d * float(q[i]);
-        auto dot16 = [&](const float* xt) {
+        #pragma unroll
+        for (int ti = 0; ti < kT; ++ti) {
+            const float* xt = X + static_cast<size_t>(ti) * K + base_k;
             const float4 x0 = load_f4(xt, 0), x1 = load_f4(xt, 4), x2 = load_f4(xt, 8), x3 = load_f4(xt, 12);
-            float s = 0.0f;
+            float s = acc[ti];
             s = fmaf(w[ 0], x0.x, s); s = fmaf(w[ 1], x0.y, s); s = fmaf(w[ 2], x0.z, s); s = fmaf(w[ 3], x0.w, s);
             s = fmaf(w[ 4], x1.x, s); s = fmaf(w[ 5], x1.y, s); s = fmaf(w[ 6], x1.z, s); s = fmaf(w[ 7], x1.w, s);
             s = fmaf(w[ 8], x2.x, s); s = fmaf(w[ 9], x2.y, s); s = fmaf(w[10], x2.z, s); s = fmaf(w[11], x2.w, s);
             s = fmaf(w[12], x3.x, s); s = fmaf(w[13], x3.y, s); s = fmaf(w[14], x3.z, s); s = fmaf(w[15], x3.w, s);
-            return s;
-        };
-        a0 += dot16(X + static_cast<size_t>(0) * K + base_k);
-        a1 += dot16(X + static_cast<size_t>(1) * K + base_k);
-        a2 += dot16(X + static_cast<size_t>(2) * K + base_k);
-        a3 += dot16(X + static_cast<size_t>(3) * K + base_k);
+            acc[ti] = s;
+        }
     }
-    a0 = wave32_sum(a0); a1 = wave32_sum(a1); a2 = wave32_sum(a2); a3 = wave32_sum(a3);
-    if (lane == 0) { s_w[0][wave] = a0; s_w[1][wave] = a1; s_w[2][wave] = a2; s_w[3][wave] = a3; }
+    #pragma unroll
+    for (int ti = 0; ti < kT; ++ti) {
+        float v = wave32_sum(acc[ti]);
+        if (lane == 0) s_w[ti][wave] = v;
+    }
     __syncthreads();
-    if (wave < 4) {
+    if (wave < kT) {
         float v = wave32_sum((lane < 8) ? s_w[wave][lane] : 0.0f);
         if (lane == 0) Y[static_cast<size_t>(wave) * N + row] = v;
     }
 }
 
-// Small-N Split-K (8 waves/row) exact T=4 F32 GEMM (fixes hc_inject N=4, ssm_alpha/beta N=48, router N=512!)
-__global__ void gemm_f32_small_n_t4_kernel(
+// Small-N Split-K (8 waves/row) exact T-specialized F32 GEMM
+template <int kT>
+__global__ void gemm_f32_small_n_t_kernel(
     const float* __restrict__ W,
     const float* __restrict__ X,
     float* __restrict__ Y,
     int N, int K) {
-    __shared__ float s_w[4][8];
+    __shared__ float s_w[kT][8];
     const int row  = blockIdx.x;
     const int tid  = threadIdx.x;
     const int wave = tid >> 5;
@@ -1623,26 +1629,44 @@ __global__ void gemm_f32_small_n_t4_kernel(
 
     const int K4 = K >> 2;
     const float4* w4 = reinterpret_cast<const float4*>(W + static_cast<size_t>(row) * K);
-    const float4* x0 = reinterpret_cast<const float4*>(X + static_cast<size_t>(0) * K);
-    const float4* x1 = reinterpret_cast<const float4*>(X + static_cast<size_t>(1) * K);
-    const float4* x2 = reinterpret_cast<const float4*>(X + static_cast<size_t>(2) * K);
-    const float4* x3 = reinterpret_cast<const float4*>(X + static_cast<size_t>(3) * K);
 
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float acc[kT];
+    #pragma unroll
+    for (int ti = 0; ti < kT; ++ti) acc[ti] = 0.0f;
+
     for (int k = tid; k < K4; k += 256) {
         const float4 wv = w4[k];
-        const float4 v0 = x0[k], v1 = x1[k], v2 = x2[k], v3 = x3[k];
-        a0 = fmaf(wv.x, v0.x, fmaf(wv.y, v0.y, fmaf(wv.z, v0.z, fmaf(wv.w, v0.w, a0))));
-        a1 = fmaf(wv.x, v1.x, fmaf(wv.y, v1.y, fmaf(wv.z, v1.z, fmaf(wv.w, v1.w, a1))));
-        a2 = fmaf(wv.x, v2.x, fmaf(wv.y, v2.y, fmaf(wv.z, v2.z, fmaf(wv.w, v2.w, a2))));
-        a3 = fmaf(wv.x, v3.x, fmaf(wv.y, v3.y, fmaf(wv.z, v3.z, fmaf(wv.w, v3.w, a3))));
+        #pragma unroll
+        for (int ti = 0; ti < kT; ++ti) {
+            const float4 xv = reinterpret_cast<const float4*>(X + static_cast<size_t>(ti) * K)[k];
+            acc[ti] = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, acc[ti]))));
+        }
     }
-    a0 = wave32_sum(a0); a1 = wave32_sum(a1); a2 = wave32_sum(a2); a3 = wave32_sum(a3);
-    if (lane == 0) { s_w[0][wave] = a0; s_w[1][wave] = a1; s_w[2][wave] = a2; s_w[3][wave] = a3; }
+    #pragma unroll
+    for (int ti = 0; ti < kT; ++ti) {
+        float v = wave32_sum(acc[ti]);
+        if (lane == 0) s_w[ti][wave] = v;
+    }
     __syncthreads();
-    if (wave < 4) {
+    if (wave < kT) {
         float v = wave32_sum((lane < 8) ? s_w[wave][lane] : 0.0f);
         if (lane == 0) Y[static_cast<size_t>(wave) * N + row] = v;
+    }
+}
+
+template <int kT>
+static void dispatch_exact_t_gemm(TensorType type, const void* W, const float* X, float* Y, int N, int K, hipStream_t stream) {
+    if (type == TensorType::UKA_Q8) {
+        const int8_t* wq = static_cast<const int8_t*>(W);
+        const uint16_t* ws = reinterpret_cast<const uint16_t*>(wq + static_cast<size_t>(N) * K);
+        if (N <= 512 && K >= 2048) {
+            hipLaunchKernelGGL((gemm_uka_q8_small_n_t_kernel<kT>), dim3(N), dim3(256), 0, stream, wq, ws, X, Y, N, K);
+        } else {
+            hipLaunchKernelGGL((gemm_uka_q8_exact_t_kernel<kT>), dim3((N + 7) / 8), dim3(256), 0, stream, wq, ws, X, Y, N, K);
+        }
+    } else if (type == TensorType::F32 && N <= 512) {
+        hipLaunchKernelGGL((gemm_f32_small_n_t_kernel<kT>), dim3(N), dim3(256), 0, stream,
+                           static_cast<const float*>(W), X, Y, N, K);
     }
 }
 
@@ -1670,22 +1694,11 @@ void launch_gemm(TensorType type, const void* W, const float* X, float* Y, int T
         }
         return;
     }
-    if (T == 4) {
-        if (type == TensorType::UKA_Q8) {
-            const int8_t* wq = static_cast<const int8_t*>(W);
-            const uint16_t* ws = reinterpret_cast<const uint16_t*>(wq + static_cast<size_t>(N) * K);
-            if (N <= 512 && K >= 2048) {
-                hipLaunchKernelGGL(gemm_uka_q8_small_n_t4_kernel, dim3(N), dim3(256), 0, stream, wq, ws, X, Y, N, K);
-            } else {
-                hipLaunchKernelGGL(gemm_uka_q8_exact4_kernel, dim3((N + 7) / 8), dim3(256), 0, stream, wq, ws, X, Y, N, K);
-            }
-            return;
-        }
-        if (type == TensorType::F32 && N <= 512) {
-            hipLaunchKernelGGL(gemm_f32_small_n_t4_kernel, dim3(N), dim3(256), 0, stream,
-                               static_cast<const float*>(W), X, Y, N, K);
-            return;
-        }
+    if ((type == TensorType::UKA_Q8 || (type == TensorType::F32 && N <= 512)) && (T == 4 || T == 5 || T == 6)) {
+        if (T == 4) dispatch_exact_t_gemm<4>(type, W, X, Y, N, K, stream);
+        else if (T == 5) dispatch_exact_t_gemm<5>(type, W, X, Y, N, K, stream);
+        else dispatch_exact_t_gemm<6>(type, W, X, Y, N, K, stream);
+        return;
     }
     dim3 block(kWaves * 32);
     dim3 grid((N + kWaves - 1) / kWaves, (T + kTileT - 1) / kTileT);

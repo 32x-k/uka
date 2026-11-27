@@ -15,6 +15,12 @@ namespace kernels {
 // Vectorized BF16 GEMV: y[N] = W_bf16[N, K] * x[K]
 void launch_gemv_bf16_vec(const uint16_t* W_bf16, const float* x, float* y, int N, int K, hipStream_t stream);
 
+// Batched 4-stream BF16 GEMM (reads W_bf16 ONCE for all 4 HC streams!): Y[4, N] = X[4, K] * W_bf16[N, K]^T
+void launch_gemm_bf16_t4(const uint16_t* W_bf16, const float* X, float* Y, int N, int K, hipStream_t stream);
+
+// Device-token-ID Q8_0 embedding (for HIP Graph capture of MTP!)
+void launch_embed_q8_0_devtok(const void* token_embd_q8_0, const int32_t* tok_ptr, float* out_H, int H, hipStream_t stream);
+
 // Single-row RMSNorm (n_cols = 2560 or 10240)
 void launch_rms_norm_single(const float* x, const float* gamma, float* y, int n_cols, float eps, hipStream_t stream);
 
@@ -156,8 +162,15 @@ private:
     float*   d_sh_out_  = nullptr; // [2560]
     float*   d_inter_   = nullptr; // [10 * 640]
     float*   d_logits_  = nullptr; // [vocab]
-    int32_t* h_pinned_  = nullptr; // pinned host [pos, out_tok]
+    float*   d_R_in_    = nullptr; // [10240] fixed input buffer for HIP Graph capture
+    int32_t* h_pinned_  = nullptr; // pinned host [pos, tok, out_tok]
     int32_t* d_pinned_  = nullptr;
+    hipGraphExec_t full_graph_ = nullptr;
+    hipGraphExec_t sync_graph_ = nullptr;
+    hipEvent_t     ev_done_    = nullptr;
+    void record_step(bool full, hipStream_t ps);
+    void build_graphs(hipStream_t ps);
+    void destroy_graphs();
 
     std::vector<void*> vram_allocs_;
 };

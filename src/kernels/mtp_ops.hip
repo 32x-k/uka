@@ -283,6 +283,60 @@ __global__ void shared_gate_scale_bf16_kernel(
     for (int i = tid; i < H; i += 256) sh[i] *= sc;
 }
 
+__global__ void gemm_bf16_t4_kernel(
+    const uint16_t* __restrict__ W,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    int N, int K) {
+    const int row  = blockIdx.x * kWaves + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= N) return;
+
+    const int K8 = K >> 3;
+    const uint4* w8 = reinterpret_cast<const uint4*>(W + static_cast<size_t>(row) * K);
+    const float4* x0 = reinterpret_cast<const float4*>(X + static_cast<size_t>(0) * K);
+    const float4* x1 = reinterpret_cast<const float4*>(X + static_cast<size_t>(1) * K);
+    const float4* x2 = reinterpret_cast<const float4*>(X + static_cast<size_t>(2) * K);
+    const float4* x3 = reinterpret_cast<const float4*>(X + static_cast<size_t>(3) * K);
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (int i = lane; i < K8; i += 32) {
+        const uint4 wv = w8[i];
+        const float w0 = bf16_to_f32(wv.x & 0xFFFFu), w1 = bf16_to_f32(wv.x >> 16);
+        const float w2 = bf16_to_f32(wv.y & 0xFFFFu), w3 = bf16_to_f32(wv.y >> 16);
+        const float w4 = bf16_to_f32(wv.z & 0xFFFFu), w5 = bf16_to_f32(wv.z >> 16);
+        const float w6 = bf16_to_f32(wv.w & 0xFFFFu), w7 = bf16_to_f32(wv.w >> 16);
+        auto dot8 = [&](const float4* xp) {
+            const float4 xa = xp[i * 2 + 0], xb = xp[i * 2 + 1];
+            float s = 0.0f;
+            s = fmaf(w0, xa.x, s); s = fmaf(w1, xa.y, s); s = fmaf(w2, xa.z, s); s = fmaf(w3, xa.w, s);
+            s = fmaf(w4, xb.x, s); s = fmaf(w5, xb.y, s); s = fmaf(w6, xb.z, s); s = fmaf(w7, xb.w, s);
+            return s;
+        };
+        a0 += dot8(x0); a1 += dot8(x1); a2 += dot8(x2); a3 += dot8(x3);
+    }
+    a0 = wave32_sum(a0); a1 = wave32_sum(a1); a2 = wave32_sum(a2); a3 = wave32_sum(a3);
+    if (lane == 0) {
+        Y[static_cast<size_t>(0) * N + row] = a0;
+        Y[static_cast<size_t>(1) * N + row] = a1;
+        Y[static_cast<size_t>(2) * N + row] = a2;
+        Y[static_cast<size_t>(3) * N + row] = a3;
+    }
+}
+
+__global__ void embed_q8_0_devtok_kernel(
+    const BlockQ8_0* __restrict__ emb,
+    const int32_t* __restrict__ tok_ptr,
+    float* __restrict__ out,
+    int H) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= H) return;
+    const int32_t tok = *tok_ptr;
+    const int nb = H >> 5;
+    const BlockQ8_0& blk = emb[static_cast<size_t>(tok) * nb + (idx >> 5)];
+    out[idx] = fp16_bits_to_f32(blk.d) * float(blk.qs[idx & 31]);
+}
+
 } // namespace
 
 void launch_gemv_bf16_vec(const uint16_t* W_bf16, const float* x, float* y, int N, int K, hipStream_t stream) {
@@ -292,6 +346,16 @@ void launch_gemv_bf16_vec(const uint16_t* W_bf16, const float* x, float* y, int 
     }
     hipLaunchKernelGGL(gemv_bf16_vec_kernel, dim3((N + kWaves - 1) / kWaves), dim3(kWaves * 32), 0, stream,
                        W_bf16, x, y, N, K);
+}
+
+void launch_gemm_bf16_t4(const uint16_t* W_bf16, const float* X, float* Y, int N, int K, hipStream_t stream) {
+    hipLaunchKernelGGL(gemm_bf16_t4_kernel, dim3((N + kWaves - 1) / kWaves), dim3(kWaves * 32), 0, stream,
+                       W_bf16, X, Y, N, K);
+}
+
+void launch_embed_q8_0_devtok(const void* token_embd_q8_0, const int32_t* tok_ptr, float* out_H, int H, hipStream_t stream) {
+    hipLaunchKernelGGL(embed_q8_0_devtok_kernel, dim3((H + 255) / 256), dim3(256), 0, stream,
+                       static_cast<const BlockQ8_0*>(token_embd_q8_0), tok_ptr, out_H, H);
 }
 
 void launch_rms_norm_single(const float* x, const float* gamma, float* y, int n_cols, float eps, hipStream_t stream) {

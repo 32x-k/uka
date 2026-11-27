@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <immintrin.h>
 #include <vector>
 
 namespace uka {
@@ -30,7 +31,14 @@ MtpDrafter::~MtpDrafter() {
     unload();
 }
 
+void MtpDrafter::destroy_graphs() {
+    if (full_graph_) { hipGraphExecDestroy(full_graph_); full_graph_ = nullptr; }
+    if (sync_graph_) { hipGraphExecDestroy(sync_graph_); sync_graph_ = nullptr; }
+    if (ev_done_)    { hipEventDestroy(ev_done_);        ev_done_    = nullptr; }
+}
+
 void MtpDrafter::unload() {
+    destroy_graphs();
     if (loaded_ || !vram_allocs_.empty() || h_pinned_) {
         hipSetDevice(primary_dev_id_);
         for (void* p : vram_allocs_) hipFree(p);
@@ -175,7 +183,8 @@ bool MtpDrafter::load(
         !alloc_dev(d_sh_u_, FFN, vram_allocs_, err) ||
         !alloc_dev(d_sh_out_, H, vram_allocs_, err) ||
         !alloc_dev(d_inter_, cfg_.expert_used_count * FFN, vram_allocs_, err) ||
-        !alloc_dev(d_logits_, vocab_size_, vram_allocs_, err)) {
+        !alloc_dev(d_logits_, vocab_size_, vram_allocs_, err) ||
+        !alloc_dev(d_R_in_, hc_dim, vram_allocs_, err)) {
         unload();
         return false;
     }
@@ -189,7 +198,12 @@ bool MtpDrafter::load(
 
     loaded_ = true;
     reset();
-    std::fprintf(stderr, "[uka-mtp] Loaded %s (889 MB, 100%% R9700 VRAM resident)\n", gguf_path.c_str());
+    hipStream_t tmp_s = nullptr;
+    hipStreamCreate(&tmp_s);
+    build_graphs(tmp_s);
+    hipStreamDestroy(tmp_s);
+    std::fprintf(stderr, "[uka-mtp] Loaded %s (889 MB, 100%% R9700 VRAM resident, HIP Graphs: %s)\n",
+                 gguf_path.c_str(), full_graph_ ? "ON" : "OFF");
     return true;
 }
 
@@ -201,18 +215,7 @@ void MtpDrafter::reset() {
     hipMemset(v_cache_, 0, kv_bytes);
 }
 
-bool MtpDrafter::step(
-    int32_t tok,
-    const float* R_in_dev,
-    int pos,
-    bool full,
-    int32_t* out_draft_tok,
-    float* out_R_dev,
-    hipStream_t ps,
-    std::string& err) {
-    if (!loaded_) { err = "MTP not loaded"; return false; }
-    if (pos >= max_seq_) { err = "MTP max_seq exceeded"; return false; }
-
+void MtpDrafter::record_step(bool full, hipStream_t ps) {
     const int H      = static_cast<int>(cfg_.embedding_length);
     const int FFN    = static_cast<int>(cfg_.expert_ffn_length);
     const int hc     = static_cast<int>(cfg_.hc_count);
@@ -226,18 +229,13 @@ bool MtpDrafter::step(
     const int k_used = static_cast<int>(cfg_.expert_used_count);
     const float eps  = cfg_.rms_eps;
 
-    h_pinned_[0] = pos;
-
-    // 1. Input branches: emb(tok) -> rms_norm -> fc_embedding; R_in -> rms_norm -> fc_hidden[4]
-    kernels::launch_embed_q8_0_to_hc(main_embd_q8_0_, tok, d_emb_, H, 1, ps);
+    // 1. Input branches: emb(tok) -> rms_norm -> fc_embedding; R_in -> rms_norm -> batched fc_hidden[4]
+    kernels::launch_embed_q8_0_devtok(main_embd_q8_0_, d_pinned_ + 1, d_emb_, H, ps);
     kernels::launch_rms_norm_single(d_emb_, static_cast<const float*>(w_pre_fc_norm_emb_), d_en_, H, eps, ps);
     kernels::launch_gemv_bf16_vec(static_cast<const uint16_t*>(w_fc_emb_), d_en_, d_e2_, H, H, ps);
 
-    kernels::launch_rms_norm_single(R_in_dev, static_cast<const float*>(w_pre_fc_norm_hid_), d_hn_, hc_dim, eps, ps);
-    for (int c = 0; c < hc; ++c) {
-        kernels::launch_gemv_bf16_vec(static_cast<const uint16_t*>(w_fc_hid_),
-                                      d_hn_ + size_t(c) * H, d_h2_ + size_t(c) * H, H, H, ps);
-    }
+    kernels::launch_rms_norm_single(d_R_in_, static_cast<const float*>(w_pre_fc_norm_hid_), d_hn_, hc_dim, eps, ps);
+    kernels::launch_gemm_bf16_t4(static_cast<const uint16_t*>(w_fc_hid_), d_hn_, d_h2_, H, H, ps);
     kernels::launch_add_streams_broadcast(d_h2_, d_e2_, d_R_, H, hc, ps);
 
     // 2. Attention Hyper-Connection
@@ -254,7 +252,7 @@ bool MtpDrafter::step(
     kernels::launch_qsa_k_norm_rope_append(d_kraw_, d_vraw_, static_cast<const float*>(w_k_norm_),
                                            k_cache_, v_cache_, n_kv, hd, n_rot,
                                            d_pinned_, max_seq_, cfg_.rope_freq_base, eps, ps);
-    if (!full) return true;
+    if (!full) return;
 
     // 4. QSA Attention + Output Proj + HC write
     kernels::launch_gemv_bf16_vec(static_cast<const uint16_t*>(w_q_proj_), d_mixed_, d_qfull_, n_head * 2 * hd, H, ps);
@@ -287,10 +285,6 @@ bool MtpDrafter::step(
                                  d_inter_, d_sh_out_, H, FFN, k_used, ps);
     kernels::launch_gr_write(d_R_, d_sh_out_, d_inj_, H, hc, ps);
 
-    if (out_R_dev) {
-        hipMemcpyAsync(out_R_dev, d_R_, size_t(hc_dim) * sizeof(float), hipMemcpyDeviceToDevice, ps);
-    }
-
     // 6. Final HC Mixer + Main Model LM Head -> Argmax Draft Token!
     kernels::launch_rms_norm_grouped(d_R_, static_cast<const float*>(w_mixer_norm_), d_xn_, H, hc, hc, eps, ps);
     kernels::launch_gemv_bf16_vec(static_cast<const uint16_t*>(w_mixer_down_), d_xn_, d_lo_, hc_lr, hc_dim, ps);
@@ -299,10 +293,63 @@ bool MtpDrafter::step(
     kernels::launch_gr_pre_gated(d_xn_, d_gate_hc_, d_mixed_, H, hc, ps);
 
     kernels::launch_gemv(main_out_type_, main_out_ptr_, d_mixed_, d_logits_, vocab_size_, H, ps);
-    kernels::launch_argmax_f32(d_logits_, vocab_size_, d_pinned_ + 1, ps);
-    hipStreamSynchronize(ps);
+    kernels::launch_argmax_f32(d_logits_, vocab_size_, d_pinned_ + 2, ps);
+}
 
-    if (out_draft_tok) *out_draft_tok = h_pinned_[1];
+void MtpDrafter::build_graphs(hipStream_t ps) {
+    destroy_graphs();
+    hipEventCreateWithFlags(&ev_done_, hipEventDisableTiming);
+    if (std::getenv("UKA_NO_GRAPH") != nullptr) return;
+    hipGraph_t fg = nullptr, sg = nullptr;
+    if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) == hipSuccess) {
+        record_step(true, ps);
+        if (hipStreamEndCapture(ps, &fg) == hipSuccess && fg) {
+            if (hipGraphInstantiate(&full_graph_, fg, nullptr, nullptr, 0) != hipSuccess) full_graph_ = nullptr;
+            hipGraphDestroy(fg);
+        }
+    }
+    if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) == hipSuccess) {
+        record_step(false, ps);
+        if (hipStreamEndCapture(ps, &sg) == hipSuccess && sg) {
+            if (hipGraphInstantiate(&sync_graph_, sg, nullptr, nullptr, 0) != hipSuccess) sync_graph_ = nullptr;
+            hipGraphDestroy(sg);
+        }
+    }
+}
+
+bool MtpDrafter::step(
+    int32_t tok,
+    const float* R_in_dev,
+    int pos,
+    bool full,
+    int32_t* out_draft_tok,
+    float* out_R_dev,
+    hipStream_t ps,
+    std::string& err) {
+    if (!loaded_) { err = "MTP not loaded"; return false; }
+    if (pos >= max_seq_) { err = "MTP max_seq exceeded"; return false; }
+
+    const size_t hc_dim = size_t(cfg_.embedding_length) * cfg_.hc_count;
+    h_pinned_[0] = pos;
+    h_pinned_[1] = tok;
+    hipMemcpyAsync(d_R_in_, R_in_dev, hc_dim * sizeof(float), hipMemcpyDeviceToDevice, ps);
+
+    if (full && full_graph_) {
+        hipGraphLaunch(full_graph_, ps);
+    } else if (!full && sync_graph_) {
+        hipGraphLaunch(sync_graph_, ps);
+    } else {
+        record_step(full, ps);
+    }
+
+    if (full) {
+        if (out_R_dev) {
+            hipMemcpyAsync(out_R_dev, d_R_, hc_dim * sizeof(float), hipMemcpyDeviceToDevice, ps);
+        }
+        hipEventRecord(ev_done_, ps);
+        while (hipEventQuery(ev_done_) == hipErrorNotReady) _mm_pause();
+        if (out_draft_tok) *out_draft_tok = h_pinned_[2];
+    }
     return true;
 }
 
