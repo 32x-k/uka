@@ -915,7 +915,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
     const int n_exp  = static_cast<int>(cfg.expert_count);
     const int n_layers = static_cast<int>(cfg.block_count);
     const float eps  = cfg.rms_eps;
-    constexpr int kMaxChunk = 64;
+    constexpr int kMaxChunk = 256;
 
     const int n_tot = static_cast<int>(token_ids.size());
     const int max_T = std::min(kMaxChunk, n_tot);
@@ -996,7 +996,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
 
     // Shared pinned exchange buffer for batched MoE (X_fp16, cold_out_fp16, router ids/weights, cold metadata)
     SharedBuffer pf_shared;
-    const size_t pf_shared_bytes = 4 * 1024 * 1024; // 4 MiB
+    const size_t pf_shared_bytes = 16 * 1024 * 1024; // 16 MiB for up to T=256 chunk
     if (!pf_shared.alloc(pf_shared_bytes, err)) { cleanup(); return false; }
     void *pfs_d0 = nullptr, *pfs_d1 = nullptr;
     hipSetDevice(rt_.primary().id);

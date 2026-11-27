@@ -60,6 +60,131 @@ __device__ __forceinline__ float4 load_h4(const __half* p, int idx) {
     return make_float4(__half2float(h[0]), __half2float(h[1]), __half2float(h[2]), __half2float(h[3]));
 }
 
+using half8  = _Float16 __attribute__((ext_vector_type(8)));
+using half16 = _Float16 __attribute__((ext_vector_type(16)));
+using float8 = float __attribute__((ext_vector_type(8)));
+
+// ---- RDNA 4 (gfx1201) & RDNA 3.5 (gfx1151) Native WMMA Quantized GEMM ----
+// Tile: BM = 64 (M = T), BN = 64 (N), BK = 32 (exact 1 BlockQ8_0!).
+// 8 waves (256 threads) arranged as 2x4 waves:
+//   wave_m in [0..1] -> owns 32 rows of M (2 x 16)
+//   wave_n in [0..3] -> owns 16 cols of N (1 x 16)
+// LDS: s_A[64][32] + s_B[64][32] = 8 KiB total -> high occupancy!
+template <bool IsQ8>
+__global__ void gemm_wmma_64x64x32_kernel(
+    const void* __restrict__ W,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    int T, int N, int K) {
+    __shared__ _Float16 s_A[64][32];
+    __shared__ _Float16 s_B[64][32];
+
+    const int tid    = threadIdx.x; // 0..255
+    const int wave   = tid >> 5;    // 0..7
+    const int lane   = tid & 31;    // 0..31
+    const int wave_m = wave >> 2;   // 0..1 (32 rows each)
+    const int wave_n = wave & 3;    // 0..3 (16 cols each)
+
+    const int m0 = blockIdx.y * 64;
+    const int n0 = blockIdx.x * 64;
+
+    float8 c0 = {0, 0, 0, 0, 0, 0, 0, 0}; // rows [wave_m*32 + 0..15]
+    float8 c1 = {0, 0, 0, 0, 0, 0, 0, 0}; // rows [wave_m*32 + 16..31]
+
+    const int nb = K >> 5;
+    const int load_r = tid >> 2;        // 0..63 (row within tile)
+    const int load_c = (tid & 3) << 3;  // 0, 8, 16, 24 (8 elems per thread -> 256*8 = 2048 = 64*32!)
+
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        // 1. Load A tile: X[m0 + load_r, k0 + load_c .. +7] -> s_A
+        const int gm = m0 + load_r;
+        if (gm < T) {
+            const float* xp = X + static_cast<size_t>(gm) * K + k0 + load_c;
+            const float4 x0 = load_f4(xp, 0);
+            const float4 x1 = load_f4(xp, 4);
+            s_A[load_r][load_c + 0] = (_Float16)x0.x; s_A[load_r][load_c + 1] = (_Float16)x0.y;
+            s_A[load_r][load_c + 2] = (_Float16)x0.z; s_A[load_r][load_c + 3] = (_Float16)x0.w;
+            s_A[load_r][load_c + 4] = (_Float16)x1.x; s_A[load_r][load_c + 5] = (_Float16)x1.y;
+            s_A[load_r][load_c + 6] = (_Float16)x1.z; s_A[load_r][load_c + 7] = (_Float16)x1.w;
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) s_A[load_r][load_c + i] = (_Float16)0.0f;
+        }
+
+        // 2. Load & on-the-fly dequant B tile: W[n0 + load_r, k0 + load_c .. +7] -> s_B
+        const int gn = n0 + load_r;
+        if (gn < N) {
+            if constexpr (IsQ8) {
+                const BlockQ8_0& blk = static_cast<const BlockQ8_0*>(W)[static_cast<size_t>(gn) * nb + (k0 >> 5)];
+                const float d = fp16_to_f32(blk.d);
+                const int8_t* qp = blk.qs + load_c;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) s_B[load_r][load_c + i] = (_Float16)(d * float(qp[i]));
+            } else {
+                const float* wp = static_cast<const float*>(W) + static_cast<size_t>(gn) * K + k0 + load_c;
+                const float4 w0 = load_f4(wp, 0);
+                const float4 w1 = load_f4(wp, 4);
+                s_B[load_r][load_c + 0] = (_Float16)w0.x; s_B[load_r][load_c + 1] = (_Float16)w0.y;
+                s_B[load_r][load_c + 2] = (_Float16)w0.z; s_B[load_r][load_c + 3] = (_Float16)w0.w;
+                s_B[load_r][load_c + 4] = (_Float16)w1.x; s_B[load_r][load_c + 5] = (_Float16)w1.y;
+                s_B[load_r][load_c + 6] = (_Float16)w1.z; s_B[load_r][load_c + 7] = (_Float16)w1.w;
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) s_B[load_r][load_c + i] = (_Float16)0.0f;
+        }
+        __syncthreads();
+
+        // 3. Execute 2 K-steps (k=0..15 and k=16..31) x 2 M-subtiles using native WMMA!
+        const int wm0 = wave_m * 32 + (lane & 15);
+        const int wm1 = wm0 + 16;
+        const int wn  = wave_n * 16 + (lane & 15);
+
+        #pragma unroll
+        for (int ks = 0; ks < 32; ks += 16) {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+            const int kh = ks + ((lane >> 4) << 3);
+            half8 a0, a1, b0;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                a0[i] = s_A[wm0][kh + i];
+                a1[i] = s_A[wm1][kh + i];
+                b0[i] = s_B[wn][kh + i];
+            }
+            c0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b0, c0);
+            c1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b0, c1);
+#elif defined(__gfx1151__) || defined(__gfx1100__)
+            half16 a0, a1, b0;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                a0[i] = s_A[wm0][ks + i];
+                a1[i] = s_A[wm1][ks + i];
+                b0[i] = s_B[wn][ks + i];
+            }
+            c0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, c0);
+            c1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, c1);
+#endif
+        }
+        __syncthreads();
+    }
+
+    // 4. Store C tiles to Y[T, N]
+    const int col = n0 + wave_n * 16 + (lane & 15);
+    if (col < N) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+            const int r0 = m0 + wave_m * 32 + ((lane >> 4) << 3) + i;
+#else
+            const int r0 = m0 + wave_m * 32 + i * 2 + (lane >> 4);
+#endif
+            const int r1 = r0 + 16;
+            if (r0 < T) Y[static_cast<size_t>(r0) * N + col] = c0[i];
+            if (r1 < T) Y[static_cast<size_t>(r1) * N + col] = c1[i];
+        }
+    }
+}
+
 // ---- 8-Token Register-Tiled Quantized GEMM: Y[T, N] = X[T, K] * W[N, K]^T ----
 
 __global__ void gemm_q8_0_tile8_kernel(
@@ -891,6 +1016,16 @@ __global__ void fp16_add_to_f32_kernel(float* __restrict__ dst, const __half* __
 } // namespace
 
 void launch_gemm(TensorType type, const void* W, const float* X, float* Y, int T, int N, int K, hipStream_t stream) {
+    if (T >= 16 && (K & 31) == 0 && (type == TensorType::Q8_0 || type == TensorType::F32)) {
+        dim3 block(256);
+        dim3 grid((N + 63) / 64, (T + 63) / 64);
+        if (type == TensorType::Q8_0) {
+            hipLaunchKernelGGL((gemm_wmma_64x64x32_kernel<true>), grid, block, 0, stream, W, X, Y, T, N, K);
+        } else {
+            hipLaunchKernelGGL((gemm_wmma_64x64x32_kernel<false>), grid, block, 0, stream, W, X, Y, T, N, K);
+        }
+        return;
+    }
     dim3 block(kWaves * 32);
     dim3 grid((N + kWaves - 1) / kWaves, (T + kTileT - 1) / kTileT);
     if (type == TensorType::Q8_0) {
