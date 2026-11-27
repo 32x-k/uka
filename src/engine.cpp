@@ -1050,13 +1050,15 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
     int32_t* sh_ctok       = static_cast<int32_t*>(ptake(max_pairs * sizeof(int32_t)));
     float*   sh_cw         = static_cast<float*>(ptake(max_pairs * sizeof(float)));
     kernels::MoeWmmaTask* sh_ctasks = static_cast<kernels::MoeWmmaTask*>(ptake(max_tasks * sizeof(kernels::MoeWmmaTask)));
+    const void** sh_hgate  = static_cast<const void**>(ptake(size_t(n_exp) * sizeof(void*)));
+    const void** sh_hup    = static_cast<const void**>(ptake(size_t(n_exp) * sizeof(void*)));
+    const void** sh_hdown  = static_cast<const void**>(ptake(size_t(n_exp) * sizeof(void*)));
+    int32_t* sh_hoff       = static_cast<int32_t*>(ptake(size_t(n_exp + 1) * sizeof(int32_t)));
+    int32_t* sh_htok       = static_cast<int32_t*>(ptake(max_pairs * sizeof(int32_t)));
+    float*   sh_hw         = static_cast<float*>(ptake(max_pairs * sizeof(float)));
+    kernels::MoeWmmaTask* sh_htasks = static_cast<kernels::MoeWmmaTask*>(ptake(max_tasks * sizeof(kernels::MoeWmmaTask)));
     float*   sh_ple_host   = static_cast<float*>(ptake(size_t(max_T) * H * sizeof(float)));
 
-    std::vector<const void*> h_hgate(n_exp), h_hup(n_exp), h_hdown(n_exp);
-    std::vector<int32_t> h_hoff(n_exp + 1), h_htok(max_pairs);
-    std::vector<float> h_hw(max_pairs);
-    std::vector<kernels::MoeWmmaTask> h_htasks;
-    h_htasks.reserve(max_tasks);
     std::vector<std::vector<std::pair<int32_t, float>>> buckets(n_exp);
 
     const bool prof = (std::getenv("UKA_PROF") != nullptr);
@@ -1169,10 +1171,9 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                 }
             }
 
-            int n_hot_g = 0, hot_p = 0;
+            int n_hot_g = 0, hot_p = 0, n_htasks = 0;
             int n_cold_g = 0, cold_p = 0, n_ctasks = 0;
-            h_htasks.clear();
-            h_hoff[0] = 0;
+            sh_hoff[0] = 0;
             sh_coff[0] = 0;
             for (int eid = 0; eid < n_exp; ++eid) {
                 if (buckets[eid].empty()) continue;
@@ -1180,18 +1181,18 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                 if (slot >= 0) {
                     const int g = n_hot_g;
                     const int beg = hot_p;
-                    h_hgate[g] = static_cast<const uint8_t*>(lw.hot_gate_vram) + size_t(slot) * lw.exp_gate_stride;
-                    h_hup[g]   = static_cast<const uint8_t*>(lw.hot_up_vram)   + size_t(slot) * lw.exp_up_stride;
-                    h_hdown[g] = static_cast<const uint8_t*>(lw.hot_down_vram) + size_t(slot) * lw.exp_down_stride;
+                    sh_hgate[g] = static_cast<const uint8_t*>(lw.hot_gate_vram) + size_t(slot) * lw.exp_gate_stride;
+                    sh_hup[g]   = static_cast<const uint8_t*>(lw.hot_up_vram)   + size_t(slot) * lw.exp_up_stride;
+                    sh_hdown[g] = static_cast<const uint8_t*>(lw.hot_down_vram) + size_t(slot) * lw.exp_down_stride;
                     for (auto [tok, wt] : buckets[eid]) {
-                        h_htok[hot_p] = tok;
-                        h_hw[hot_p]   = wt;
+                        sh_htok[hot_p] = tok;
+                        sh_hw[hot_p]   = wt;
                         ++hot_p;
                     }
-                    h_hoff[++n_hot_g] = hot_p;
+                    sh_hoff[++n_hot_g] = hot_p;
                     if (hot_p - beg >= kWmmaMinM) {
                         for (int p0 = beg; p0 < hot_p; p0 += 32) {
-                            h_htasks.push_back({g, p0, std::min(32, hot_p - p0)});
+                            sh_htasks[n_htasks++] = {g, p0, std::min(32, hot_p - p0)};
                         }
                     }
                 } else {
@@ -1239,14 +1240,14 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
             kernels::launch_shared_gate_scale_batch(b_mixed, static_cast<const float*>(lw.ffn_gate_inp_shexp.ptr), b_sh_out, T, H, ps);
 
             if (n_hot_g > 0) {
-                hipMemcpyAsync(b_hgate_p, h_hgate.data(), size_t(n_hot_g) * sizeof(void*), hipMemcpyHostToDevice, ps);
-                hipMemcpyAsync(b_hup_p,   h_hup.data(),   size_t(n_hot_g) * sizeof(void*), hipMemcpyHostToDevice, ps);
-                hipMemcpyAsync(b_hdown_p, h_hdown.data(), size_t(n_hot_g) * sizeof(void*), hipMemcpyHostToDevice, ps);
-                hipMemcpyAsync(b_hoff,    h_hoff.data(),  size_t(n_hot_g + 1) * sizeof(int32_t), hipMemcpyHostToDevice, ps);
-                hipMemcpyAsync(b_htok,    h_htok.data(),  size_t(hot_p) * sizeof(int32_t), hipMemcpyHostToDevice, ps);
-                hipMemcpyAsync(b_hw,      h_hw.data(),    size_t(hot_p) * sizeof(float),   hipMemcpyHostToDevice, ps);
-                if (!h_htasks.empty()) {
-                    hipMemcpyAsync(b_htasks, h_htasks.data(), h_htasks.size() * sizeof(kernels::MoeWmmaTask), hipMemcpyHostToDevice, ps);
+                hipMemcpyAsync(b_hgate_p, sh_hgate, size_t(n_hot_g) * sizeof(void*), hipMemcpyHostToDevice, ps);
+                hipMemcpyAsync(b_hup_p,   sh_hup,   size_t(n_hot_g) * sizeof(void*), hipMemcpyHostToDevice, ps);
+                hipMemcpyAsync(b_hdown_p, sh_hdown, size_t(n_hot_g) * sizeof(void*), hipMemcpyHostToDevice, ps);
+                hipMemcpyAsync(b_hoff,    sh_hoff,  size_t(n_hot_g + 1) * sizeof(int32_t), hipMemcpyHostToDevice, ps);
+                hipMemcpyAsync(b_htok,    sh_htok,  size_t(hot_p) * sizeof(int32_t), hipMemcpyHostToDevice, ps);
+                hipMemcpyAsync(b_hw,      sh_hw,    size_t(hot_p) * sizeof(float),   hipMemcpyHostToDevice, ps);
+                if (n_htasks > 0) {
+                    hipMemcpyAsync(b_htasks, sh_htasks, size_t(n_htasks) * sizeof(kernels::MoeWmmaTask), hipMemcpyHostToDevice, ps);
                 }
                 hipMemsetAsync(b_hot_out, 0, size_t(T) * H * sizeof(float), ps);
                 kernels::launch_grouped_moe_experts(
@@ -1254,7 +1255,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                     lw.exp_up_type,   b_hup_p,
                     lw.exp_down_type, b_hdown_p,
                     b_hoff, b_htok, b_hw,
-                    b_htasks, static_cast<int>(h_htasks.size()), kWmmaMinM,
+                    b_htasks, n_htasks, kWmmaMinM,
                     b_xfp16, b_hot_inter, b_hot_out,
                     n_hot_g, H, FFN, ps);
                 kernels::launch_add_fp32_to_fp32(b_sh_out, b_hot_out, T * H, ps);
