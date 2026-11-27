@@ -13,6 +13,8 @@ int main(int argc, char** argv) {
     int max_seq = 4096;
     int hot_experts = 165;
     int bench_prefill = 0;
+    std::string mtp_path;
+    int mtp_drafts = 3;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -22,6 +24,8 @@ int main(int argc, char** argv) {
         else if (a == "--max-seq" && i + 1 < argc) max_seq = std::atoi(argv[++i]);
         else if (a == "--hot-experts" && i + 1 < argc) hot_experts = std::atoi(argv[++i]);
         else if (a == "--bench-prefill" && i + 1 < argc) bench_prefill = std::atoi(argv[++i]);
+        else if (a == "--mtp" && i + 1 < argc) mtp_path = argv[++i];
+        else if (a == "--mtp-drafts" && i + 1 < argc) mtp_drafts = std::atoi(argv[++i]);
     }
 
     uka::UkaEngine engine;
@@ -30,6 +34,12 @@ int main(int argc, char** argv) {
     if (!engine.load(model_dir, max_seq, hot_experts, err)) {
         std::fprintf(stderr, "[uka] Load failed: %s\n", err.c_str());
         return 1;
+    }
+    if (!mtp_path.empty()) {
+        if (!engine.load_mtp(mtp_path, mtp_drafts, err)) {
+            std::fprintf(stderr, "[uka] MTP load failed: %s\n", err.c_str());
+            return 1;
+        }
     }
     auto t_load1 = std::chrono::steady_clock::now();
     double load_s = std::chrono::duration<double>(t_load1 - t_load0).count();
@@ -69,21 +79,55 @@ int main(int argc, char** argv) {
     auto t_pf1 = std::chrono::steady_clock::now();
     double pf_s = std::chrono::duration<double>(t_pf1 - t_pf0).count();
 
-    // Decode
+    // Decode (standard or MTP Speculative Decoding!)
     auto t_dec0 = std::chrono::steady_clock::now();
     int generated = 0;
-    for (int step = 0; step < max_tokens; ++step) {
-        if (next_tok == engine.tokenizer().eos_id()) break;
-        std::string piece = engine.tokenizer().decode(next_tok);
-        std::fwrite(piece.data(), 1, piece.size(), stdout);
-        std::fflush(stdout);
-        ++generated;
+    int total_drafts = 0, total_accepted = 0, spec_steps = 0;
+    if (engine.has_mtp()) {
+        while (generated < max_tokens) {
+            if (next_tok == engine.tokenizer().eos_id()) break;
+            std::string piece = engine.tokenizer().decode(next_tok);
+            std::fwrite(piece.data(), 1, piece.size(), stdout);
+            std::fflush(stdout);
+            ++generated;
+            if (generated >= max_tokens) break;
 
-        if (step + 1 < max_tokens) {
-            int32_t cur = next_tok;
-            if (!engine.forward_token(cur, next_tok, err)) {
-                std::fprintf(stderr, "\n[uka] Decode error: %s\n", err.c_str());
+            std::vector<int32_t> batch_out;
+            int nd = 0, na = 0;
+            if (!engine.speculative_step(next_tok, batch_out, nd, na, err)) {
+                std::fprintf(stderr, "\n[uka] Speculative decode error: %s\n", err.c_str());
                 return 1;
+            }
+            total_drafts += nd;
+            total_accepted += na;
+            ++spec_steps;
+
+            // Emit all accepted draft tokens (batch_out[0 .. size-2]); last token becomes next_tok!
+            bool hit_eos = false;
+            for (size_t j = 0; j + 1 < batch_out.size() && generated < max_tokens; ++j) {
+                if (batch_out[j] == engine.tokenizer().eos_id()) { hit_eos = true; break; }
+                std::string p2 = engine.tokenizer().decode(batch_out[j]);
+                std::fwrite(p2.data(), 1, p2.size(), stdout);
+                std::fflush(stdout);
+                ++generated;
+            }
+            if (hit_eos) break;
+            next_tok = batch_out.back();
+        }
+    } else {
+        for (int step = 0; step < max_tokens; ++step) {
+            if (next_tok == engine.tokenizer().eos_id()) break;
+            std::string piece = engine.tokenizer().decode(next_tok);
+            std::fwrite(piece.data(), 1, piece.size(), stdout);
+            std::fflush(stdout);
+            ++generated;
+
+            if (step + 1 < max_tokens) {
+                int32_t cur = next_tok;
+                if (!engine.forward_token(cur, next_tok, err)) {
+                    std::fprintf(stderr, "\n[uka] Decode error: %s\n", err.c_str());
+                    return 1;
+                }
             }
         }
     }
@@ -95,5 +139,11 @@ int main(int argc, char** argv) {
                 prompt_ids.size(), pf_s, prompt_ids.size() / std::max(1e-6, pf_s));
     std::printf("Decode : %d tok in %.3f s (%.2f tok/s)\n",
                 generated, dec_s, generated / std::max(1e-6, dec_s));
+    if (spec_steps > 0) {
+        std::printf("MTP    : %d steps, accepted %d/%d drafts (%.1f%%), avg %.2f tok/step\n",
+                    spec_steps, total_accepted, total_drafts,
+                    100.0 * total_accepted / std::max(1, total_drafts),
+                    double(total_accepted + spec_steps) / spec_steps);
+    }
     return 0;
 }

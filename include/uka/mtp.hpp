@@ -1,0 +1,165 @@
+#pragma once
+#include "uka/gguf.hpp"
+#include "uka/quant.hpp"
+
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace uka {
+
+namespace kernels {
+
+// Vectorized BF16 GEMV: y[N] = W_bf16[N, K] * x[K]
+void launch_gemv_bf16_vec(const uint16_t* W_bf16, const float* x, float* y, int N, int K, hipStream_t stream);
+
+// Single-row RMSNorm (n_cols = 2560 or 10240)
+void launch_rms_norm_single(const float* x, const float* gamma, float* y, int n_cols, float eps, hipStream_t stream);
+
+// Broadcast add: R_out[c, d] = h2[c, d] + e2[d] for c in 0..hc-1, d in 0..H-1
+void launch_add_streams_broadcast(const float* h2, const float* e2, float* R_out, int H, int hc, hipStream_t stream);
+
+// MTP Resident Q2_0 MoE (512 experts in R9700 VRAM, fused gate_up_proj [512, 2*FFN, H] + down_proj [512, H, FFN])
+void launch_mtp_moe_q2_0(
+    const void* W_gate_up_q2_0,
+    const void* W_down_q2_0,
+    const float* x,
+    const int32_t* router_ids,
+    const float* router_w,
+    float* inter_buf,
+    float* out_accum_add, // adds routed experts into shared_out in-place!
+    int H, int FFN, int k_used, hipStream_t stream);
+
+// Batched GPU argmax: out_ids[t] = argmax(logits[t * vocab .. (t+1)*vocab])
+void launch_argmax_f32_batch(const float* logits, int T, int vocab, int32_t* out_ids, hipStream_t stream);
+
+// Scaled BF16 shared expert gate: sh[d] *= sigmoid(dot(x, w_bf16))
+void launch_shared_gate_scale_bf16(const float* x, const uint16_t* w_bf16, float* sh, int H, hipStream_t stream);
+
+} // namespace kernels
+
+// Self-contained R9700-resident MTP Speculative Drafter (loads mtp-q2_0.gguf directly!)
+class MtpDrafter {
+public:
+    ~MtpDrafter();
+
+    bool load(const std::string& gguf_path,
+              const Qwen4ExpConfig& cfg,
+              int max_seq,
+              const void* main_token_embd_q8_0,
+              TensorType main_output_type,
+              const void* main_output_ptr,
+              int vocab_size,
+              int primary_dev_id,
+              std::string& err);
+
+    void unload();
+    void reset();
+
+    bool is_loaded() const { return loaded_; }
+
+    // Run 1 MTP step at sequence position `pos`:
+    //   - `tok`: input token ID at `pos`
+    //   - `R_in_dev`: [4, 2560] hidden state on R9700 VRAM
+    //   - `full == false`: only appends K/V to MTP's KV cache (fast sync on accepted/prompt tokens)
+    //   - `full == true`: runs full MTP QSA + Q2_0 MoE + mixer + main LM head -> writes next draft token & out_R_dev!
+    bool step(int32_t tok,
+              const float* R_in_dev,
+              int pos,
+              bool full,
+              int32_t* out_draft_tok, // host output when full == true
+              float* out_R_dev,       // optional [4, 2560] output hidden state on GPU for chaining
+              hipStream_t ps,
+              std::string& err);
+
+private:
+    bool upload_mtp_tensor(const GgufModel& m, const std::string& name, void*& dst_ptr, bool add_one_f32, std::string& err);
+
+    bool loaded_ = false;
+    int primary_dev_id_ = 0;
+    int max_seq_ = 0;
+    int vocab_size_ = 0;
+    Qwen4ExpConfig cfg_{};
+
+    // Borrowed pointers from main model (R9700 VRAM)
+    const void* main_embd_q8_0_ = nullptr;
+    TensorType  main_out_type_  = TensorType::Q8_0;
+    const void* main_out_ptr_   = nullptr;
+
+    // MTP weights on R9700 VRAM (~889 MB total)
+    void* w_pre_fc_norm_emb_  = nullptr; // F32 [2560] (+1)
+    void* w_pre_fc_norm_hid_  = nullptr; // F32 [10240] (+1)
+    void* w_fc_emb_           = nullptr; // BF16 [2560, 2560]
+    void* w_fc_hid_           = nullptr; // BF16 [2560, 2560]
+
+    void* w_attn_hc_norm_     = nullptr; // F32 [10240] (+1)
+    void* w_attn_hc_down_     = nullptr; // BF16 [320, 10240]
+    void* w_attn_hc_up_       = nullptr; // BF16 [10240, 320]
+    void* w_attn_hc_inj_      = nullptr; // BF16 [4, 10240]
+
+    void* w_q_proj_           = nullptr; // BF16 [12288, 2560]
+    void* w_k_proj_           = nullptr; // BF16 [512, 2560]
+    void* w_v_proj_           = nullptr; // BF16 [512, 2560]
+    void* w_o_proj_           = nullptr; // BF16 [2560, 6144]
+    void* w_q_norm_           = nullptr; // F32 [256] (+1)
+    void* w_k_norm_           = nullptr; // F32 [256] (+1)
+
+    void* w_mlp_hc_norm_      = nullptr; // F32 [10240] (+1)
+    void* w_mlp_hc_down_      = nullptr; // BF16 [320, 10240]
+    void* w_mlp_hc_up_        = nullptr; // BF16 [10240, 320]
+    void* w_mlp_hc_inj_       = nullptr; // BF16 [4, 10240]
+
+    void* w_router_           = nullptr; // BF16 [512, 2560]
+    void* w_sh_gate_          = nullptr; // BF16 [640, 2560]
+    void* w_sh_up_            = nullptr; // BF16 [640, 2560]
+    void* w_sh_down_          = nullptr; // BF16 [2560, 640]
+    void* w_sh_gate_inp_      = nullptr; // BF16 [2560]
+    void* w_exp_gate_up_      = nullptr; // Q2_0 [512, 1280, 2560]
+    void* w_exp_down_         = nullptr; // Q2_0 [512, 2560, 640]
+
+    void* w_mixer_norm_       = nullptr; // F32 [10240] (+1)
+    void* w_mixer_down_       = nullptr; // BF16 [320, 10240]
+    void* w_mixer_up_         = nullptr; // BF16 [10240, 320]
+
+    // MTP KV Cache on R9700 VRAM ([2, max_seq, 256] FP16)
+    __half* k_cache_ = nullptr;
+    __half* v_cache_ = nullptr;
+
+    // Scratch buffers on R9700 VRAM
+    float*   d_emb_     = nullptr; // [2560]
+    float*   d_en_      = nullptr; // [2560]
+    float*   d_e2_      = nullptr; // [2560]
+    float*   d_hn_      = nullptr; // [10240]
+    float*   d_h2_      = nullptr; // [10240]
+    float*   d_R_       = nullptr; // [10240]
+    float*   d_xn_      = nullptr; // [10240]
+    float*   d_lo_      = nullptr; // [320]
+    float*   d_gate_hc_ = nullptr; // [10240]
+    float*   d_mixed_   = nullptr; // [2560]
+    float*   d_inj_     = nullptr; // [4]
+    float*   d_qfull_   = nullptr; // [12288]
+    __half*  d_qfp16_   = nullptr; // [6144]
+    float*   d_kraw_    = nullptr; // [512]
+    float*   d_vraw_    = nullptr; // [512]
+    float*   d_attn_    = nullptr; // [6144]
+    float*   d_part_o_  = nullptr; // [32 * 24 * 256]
+    float*   d_part_m_  = nullptr; // [32 * 24]
+    float*   d_part_l_  = nullptr; // [32 * 24]
+    float*   d_bout_    = nullptr; // [2560]
+    float*   d_rlogits_ = nullptr; // [512]
+    int32_t* d_rids_    = nullptr; // [16]
+    float*   d_rw_      = nullptr; // [16]
+    float*   d_sh_g_    = nullptr; // [640]
+    float*   d_sh_u_    = nullptr; // [640]
+    float*   d_sh_out_  = nullptr; // [2560]
+    float*   d_inter_   = nullptr; // [10 * 640]
+    float*   d_logits_  = nullptr; // [vocab]
+    int32_t* h_pinned_  = nullptr; // pinned host [pos, out_tok]
+    int32_t* d_pinned_  = nullptr;
+
+    std::vector<void*> vram_allocs_;
+};
+
+} // namespace uka

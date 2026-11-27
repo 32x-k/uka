@@ -29,6 +29,7 @@ enum class TensorType : uint32_t {
     IQ4_XS  = 23,
     IQ1_M   = 29,
     BF16    = 30,
+    Q2_0    = 42, // Strata custom 2-bit block: 64 elems in 18 bytes (2B fp16 d + 16B qs, val=(code-1)*d)
 
     // Uka environment-specific repacked formats (16-byte aligned, separate scale plane)
     UKA_Q8  = 100, // [N, K] int8 qs_plane (16B aligned) followed by [N, K/32] fp16 scale_plane
@@ -66,6 +67,7 @@ inline constexpr QuantSpec quant_spec(TensorType t) {
         case TensorType::IQ2_S:   return {256, 82,  "IQ2_S"};
         case TensorType::IQ1_S:   return {256, 50,  "IQ1_S"};
         case TensorType::IQ1_M:   return {256, 56,  "IQ1_M"};
+        case TensorType::Q2_0:    return {64,  18,  "Q2_0"};
         default:                  return {1,   0,   "UNKNOWN"};
     }
 }
@@ -115,6 +117,12 @@ struct BlockIQ4_NL {
     uint8_t  qs[16];
 };
 static_assert(sizeof(BlockIQ4_NL) == 18);
+
+struct BlockQ2_0 {
+    uint16_t d;      // fp16 scale
+    uint8_t  qs[16]; // 64 x 2-bit codes (code in 0..3 -> (code - 1) * d)
+};
+static_assert(sizeof(BlockQ2_0) == 18);
 
 // Dynamic activation quantization block (16-byte aligned qs[32] for 128-bit uint4 + sudot4!)
 struct alignas(16) BlockQ8_1 {

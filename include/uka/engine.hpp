@@ -1,6 +1,7 @@
 #pragma once
 #include "uka/gguf.hpp"
 #include "uka/hip_runtime.hpp"
+#include "uka/mtp.hpp"
 #include "uka/tokenizer.hpp"
 
 #include <hip/hip_fp16.h>
@@ -71,8 +72,16 @@ public:
     // Run one token step and return greedy next token ID
     bool forward_token(int32_t token_id, int32_t& next_token, std::string& err);
 
-    // Batched prefill for prompt tokens (processes in chunks up to 64 tokens using tiled GEMM + grouped MoE)
+    // Batched prefill for prompt tokens (processes in chunks up to 512 tokens using WMMA GEMM + grouped MoE)
     bool prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& next_token, std::string& err);
+
+    // Optional MTP Speculative Decoding (loads mtp-q2_0.gguf 100% into R9700 VRAM!)
+    bool load_mtp(const std::string& mtp_gguf_path, int n_draft, std::string& err);
+    bool has_mtp() const { return mtp_.is_loaded(); }
+
+    // Run 1 speculative decode round: drafts K tokens on MTP, verifies K+1 tokens in parallel on main model,
+    // rolls back GDN/PLE state on partial rejection (100% lossless!), and returns 1..(K+1) accepted tokens.
+    bool speculative_step(int32_t cur_tok, std::vector<int32_t>& out_tokens, int& out_n_draft, int& out_n_acc, std::string& err);
 
     const BpeTokenizer& tokenizer() const { return tok_; }
     const Qwen4ExpConfig& config() const { return model_.config(); }
@@ -199,6 +208,45 @@ private:
     void record_layer_pre(int l, hipStream_t ps);
     void record_layer_shared(int l, hipStream_t ps);
     void record_lm_head(hipStream_t ps);
+
+    // MTP Speculative Decoding state (allocated only when load_mtp() is called)
+    MtpDrafter mtp_;
+    int mtp_n_draft_ = 3;
+    static constexpr int kMaxVerifyT = 8;
+    bool verify_ready_ = false;
+    std::vector<void*> verify_vram_allocs_;
+    std::vector<float*> gdn_state_snap_;  // [n_layers] snapshot for exact GDN rollback
+    std::vector<float*> gdn_conv_snap_;   // [n_layers]
+    std::vector<float*> v_gdn_qkv_;       // [n_layers] saved [T, 10240] for state replay
+    std::vector<float*> v_gdn_h_;         // [n_layers] saved [T, 10240]
+    std::vector<float*> v_gdn_gate_;      // [n_layers] saved [T, 48]
+    std::vector<float*> v_gdn_beta_;      // [n_layers] saved [T, 48]
+    float* ple_hist_snap_ = nullptr;      // [10240, 9]
+    float* v_ple_norm_    = nullptr;      // [kMaxVerifyT, 10240]
+    float* v_R_out_       = nullptr;      // [kMaxVerifyT, 10240]
+    float* mtp_R_chain_   = nullptr;      // [10240]
+    float* v_logits_      = nullptr;      // [kMaxVerifyT, vocab]
+    // Persistent tiny scratch for T <= kMaxVerifyT verification (0 malloc/free per step!)
+    int32_t* vb_toks_ = nullptr;
+    float *vb_R_ = nullptr, *vb_xn_ = nullptr, *vb_lo_ = nullptr, *vb_gate_hc_ = nullptr, *vb_mixed_ = nullptr;
+    float *vb_bout_ = nullptr, *vb_inj_ = nullptr;
+    float *vb_qkv_ = nullptr, *vb_h_ = nullptr, *vb_z_ = nullptr, *vb_y_ = nullptr;
+    float *vb_alpha_ = nullptr, *vb_beta_ = nullptr, *vb_ggate_ = nullptr;
+    float *vb_qfull_ = nullptr, *vb_kraw_ = nullptr, *vb_vraw_ = nullptr, *vb_attn_ = nullptr;
+    __half *vb_qfp16_ = nullptr, *vb_xfp16_ = nullptr;
+    float *vb_ple_emb_ = nullptr, *vb_ple_key_ = nullptr, *vb_ple_qry_ = nullptr, *vb_ple_val_ = nullptr;
+    float *vb_ple_g_ = nullptr, *vb_ple_gated_ = nullptr, *vb_ple_norm_ = nullptr;
+    float *vb_rlogits_ = nullptr, *vb_sh_g_ = nullptr, *vb_sh_u_ = nullptr, *vb_sh_out_ = nullptr;
+    float *vb_hot_inter_ = nullptr, *vb_hot_out_ = nullptr;
+    const void **vb_hgate_p_ = nullptr, **vb_hup_p_ = nullptr, **vb_hdown_p_ = nullptr;
+    int32_t *vb_hoff_ = nullptr, *vb_htok_ = nullptr;
+    float *vb_hw_ = nullptr;
+    SharedBuffer v_shared_;
+    void *vs_d0_ = nullptr, *vs_d1_ = nullptr;
+    float *vc_inter_ = nullptr, *vc_out_f32_ = nullptr;
+    void free_verify_scratch();
+    bool verify_tokens_batch(const std::vector<int32_t>& toks, std::vector<int32_t>& out_preds, std::string& err);
+    void rollback_verified_state(int pos0, int n_keep, const int32_t ple_prev_snap[2], const std::vector<int32_t>& toks, hipStream_t ps);
 
     template <typename T>
     T* dev0_ptr(T* host_p) const {
