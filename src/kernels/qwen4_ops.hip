@@ -172,7 +172,8 @@ __device__ __forceinline__ float dot_q8_0_vec_w32(const BlockQ8_0* __restrict__ 
     for (int b = sub; b < nb; b += 8) {
         const BlockQ8_0& blk = row[b];
         const float d = fp16_bits_to_f32(blk.d);
-        const int8_t* qp = blk.qs + q8;
+        const uint2 raw = *reinterpret_cast<const uint2*>(blk.qs + q8);
+        const int8_t* qp = reinterpret_cast<const int8_t*>(&raw);
         const int base_k = b << 5;
         const float4 x0 = lx4(base_k + q8);
         const float4 x1 = lx4(base_k + q8 + 4);
@@ -692,29 +693,48 @@ __global__ void qsa_k_norm_rope_append_kernel(
 
 // GQA-Fused FlashDecoding + sigmoid(q_gate) on R9700
 // Grid: (n_kv), Block: gqa_ratio * 32 threads (384 threads for 24/2)
-__global__ void qsa_decode_attn_gated_kernel(
+// 32-Split 8-KV-Tiled FlashDecoding on R9700: Grid (n_kv, 32) = 64 blocks (100% CU saturation!)
+__global__ void qsa_decode_splitk_kernel(
     const __half* __restrict__ q_fp16,
-    const float* __restrict__ q_full,
     const __half* __restrict__ k_cache,
     const __half* __restrict__ v_cache,
-    float* __restrict__ out_f32,
+    float* __restrict__ part_o, // [kQsaDecodeSplits, n_head, head_dim]
+    float* __restrict__ part_m, // [kQsaDecodeSplits, n_head]
+    float* __restrict__ part_l, // [kQsaDecodeSplits, n_head]
     int n_head,
     int n_kv,
     int head_dim,
     const int32_t* __restrict__ pos_ptr,
     int max_seq,
     float scale) {
+    constexpr int kTileKV = 8;
     const int seq_len = (*pos_ptr) + 1;
-    const int kvh = blockIdx.x;
-    const int wave = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int gqa = n_head / n_kv;
-    const int qh = kvh * gqa + wave;
+    const int kvh     = blockIdx.x;
+    const int split   = blockIdx.y;
+    const int wave    = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int gqa     = n_head / n_kv;
+    const int qh      = kvh * gqa + wave;
 
-    __shared__ __half s_k[256];
-    __shared__ __half s_v[256];
+    const int chunk = (seq_len + kQsaDecodeSplits - 1) / kQsaDecodeSplits;
+    const int t_beg = split * chunk;
+    const int t_end = min(seq_len, t_beg + chunk);
 
-    const __half* q_ptr = q_fp16 + static_cast<size_t>(qh) * head_dim;
+    const size_t ml_idx = static_cast<size_t>(split) * n_head + qh;
+    float* po_ptr = part_o + ml_idx * head_dim + lane * 8;
+
+    if (t_beg >= t_end) {
+        if (lane == 0) {
+            part_m[ml_idx] = -1e30f;
+            part_l[ml_idx] = 0.0f;
+        }
+        return;
+    }
+
+    __shared__ __half s_k[kTileKV][256];
+    __shared__ __half s_v[kTileKV][256];
+
+    const __half* q_ptr  = q_fp16 + static_cast<size_t>(qh) * head_dim;
     const __half* k_base = k_cache + static_cast<size_t>(kvh) * max_seq * head_dim;
     const __half* v_base = v_cache + static_cast<size_t>(kvh) * max_seq * head_dim;
 
@@ -732,43 +752,90 @@ __global__ void qsa_decode_attn_gated_kernel(
     float l = 0.0f;
     const int tid = threadIdx.x;
 
-    for (int t = 0; t < seq_len; ++t) {
-        if (tid < 32) {
-            reinterpret_cast<uint4*>(s_k)[tid] =
-                reinterpret_cast<const uint4*>(k_base + static_cast<size_t>(t) * head_dim)[tid];
-        } else if (tid >= 32 && tid < 64) {
-            const int vi = tid - 32;
-            reinterpret_cast<uint4*>(s_v)[vi] =
-                reinterpret_cast<const uint4*>(v_base + static_cast<size_t>(t) * head_dim)[vi];
+    for (int s0 = t_beg; s0 < t_end; s0 += kTileKV) {
+        const int n_kv_tile = min(kTileKV, t_end - s0);
+        for (int idx = tid; idx < n_kv_tile * 64; idx += blockDim.x) {
+            const int is_v  = idx & 1;
+            const int v_idx = idx >> 1;
+            const int ti    = v_idx >> 5;
+            const int c     = v_idx & 31;
+            if (is_v == 0) {
+                reinterpret_cast<uint4*>(s_k[ti])[c] =
+                    reinterpret_cast<const uint4*>(k_base + static_cast<size_t>(s0 + ti) * head_dim)[c];
+            } else {
+                reinterpret_cast<uint4*>(s_v[ti])[c] =
+                    reinterpret_cast<const uint4*>(v_base + static_cast<size_t>(s0 + ti) * head_dim)[c];
+            }
         }
         __syncthreads();
 
-        const uint4 k_raw = *reinterpret_cast<const uint4*>(s_k + vec_off);
-        const __half* k_h = reinterpret_cast<const __half*>(&k_raw);
-        float qk = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) qk = fmaf(q_reg[i], __half2float(k_h[i]), qk);
-        const float score = wave32_sum(qk);
+        for (int ti = 0; ti < n_kv_tile; ++ti) {
+            const uint4 k_raw = *reinterpret_cast<const uint4*>(s_k[ti] + vec_off);
+            const __half* k_h = reinterpret_cast<const __half*>(&k_raw);
+            float qk = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) qk = fmaf(q_reg[i], __half2float(k_h[i]), qk);
+            const float score = wave32_sum(qk);
 
-        const float m_new = fmaxf(m, score);
-        const float alpha = expf(m - m_new);
-        const float p     = expf(score - m_new);
-        l = l * alpha + p;
-        m = m_new;
+            const float m_new = fmaxf(m, score);
+            const float alpha = expf(m - m_new);
+            const float p     = expf(score - m_new);
+            l = l * alpha + p;
+            m = m_new;
 
-        const uint4 v_raw = *reinterpret_cast<const uint4*>(s_v + vec_off);
-        const __half* v_h = reinterpret_cast<const __half*>(&v_raw);
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) o_reg[i] = fmaf(p, __half2float(v_h[i]), o_reg[i] * alpha);
+            const uint4 v_raw = *reinterpret_cast<const uint4*>(s_v[ti] + vec_off);
+            const __half* v_h = reinterpret_cast<const __half*>(&v_raw);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) o_reg[i] = fmaf(p, __half2float(v_h[i]), o_reg[i] * alpha);
+        }
         __syncthreads();
     }
 
-    const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) po_ptr[i] = o_reg[i];
+    if (lane == 0) {
+        part_m[ml_idx] = m;
+        part_l[ml_idx] = l;
+    }
+}
+
+__global__ void qsa_decode_splitk_merge_gated_kernel(
+    const float* __restrict__ part_o,
+    const float* __restrict__ part_m,
+    const float* __restrict__ part_l,
+    const float* __restrict__ q_full,
+    float* __restrict__ out_f32,
+    int n_head,
+    int head_dim) {
+    const int qh   = blockIdx.x;
+    const int lane = threadIdx.x; // 0..31, 8 elems/lane = 256
+    const int vec_off = lane * 8;
+
+    float m_max = -1e30f;
+    for (int s = 0; s < kQsaDecodeSplits; ++s) {
+        const float ms = part_m[static_cast<size_t>(s) * n_head + qh];
+        if (ms > m_max) m_max = ms;
+    }
+
+    float l_tot = 0.0f;
+    float o_acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int s = 0; s < kQsaDecodeSplits; ++s) {
+        const size_t idx = static_cast<size_t>(s) * n_head + qh;
+        const float ls = part_l[idx];
+        if (ls <= 0.0f) continue;
+        const float w = expf(part_m[idx] - m_max);
+        l_tot += ls * w;
+        const float* po = part_o + idx * head_dim + vec_off;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) o_acc[i] = fmaf(w, po[i], o_acc[i]);
+    }
+
+    const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
     const float* gate_ptr = q_full + static_cast<size_t>(qh) * (2 * head_dim) + head_dim + vec_off;
     float* out_ptr = out_f32 + static_cast<size_t>(qh) * head_dim + vec_off;
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        out_ptr[i] = (o_reg[i] * inv_l) * sigmoid_f(gate_ptr[i]);
+        out_ptr[i] = (o_acc[i] * inv_l) * sigmoid_f(gate_ptr[i]);
     }
 }
 
@@ -1145,7 +1212,8 @@ __global__ void hc_down_silu_q8_0_kernel(
     for (int b = wave * 8 + sub; b < nb; b += 64) {
         const BlockQ8_0& blk = row_ptr[b];
         const float d = fp16_bits_to_f32(blk.d);
-        const int8_t* qp = blk.qs + q8;
+        const uint2 raw = *reinterpret_cast<const uint2*>(blk.qs + q8);
+        const int8_t* qp = reinterpret_cast<const int8_t*>(&raw);
         const int base_k = b << 5;
         const float4 x0 = load_x4_f32_op(xn, base_k + q8);
         const float4 x1 = load_x4_f32_op(xn, base_k + q8 + 4);
@@ -1381,10 +1449,15 @@ void launch_qsa_k_norm_rope_append(const float* k_raw, const float* v_raw, const
                        k_raw, v_raw, k_norm, k_cache, v_cache, head_dim, n_rot, pos_ptr, max_seq, freq_base, eps);
 }
 
-void launch_qsa_decode_attn_gated(const __half* q_fp16, const float* q_full, const __half* k_cache, const __half* v_cache, float* out_f32, int n_head, int n_kv, int head_dim, const int32_t* pos_ptr, int max_seq, float scale, hipStream_t stream) {
+void launch_qsa_decode_attn_gated(
+    const __half* q_fp16, const float* q_full, const __half* k_cache, const __half* v_cache,
+    float* part_o, float* part_m, float* part_l, float* out_f32,
+    int n_head, int n_kv, int head_dim, const int32_t* pos_ptr, int max_seq, float scale, hipStream_t stream) {
     const int gqa = n_head / n_kv;
-    hipLaunchKernelGGL(qsa_decode_attn_gated_kernel, dim3(n_kv), dim3(gqa * 32), 0, stream,
-                       q_fp16, q_full, k_cache, v_cache, out_f32, n_head, n_kv, head_dim, pos_ptr, max_seq, scale);
+    hipLaunchKernelGGL(qsa_decode_splitk_kernel, dim3(n_kv, kQsaDecodeSplits), dim3(gqa * 32), 0, stream,
+                       q_fp16, k_cache, v_cache, part_o, part_m, part_l, n_head, n_kv, head_dim, pos_ptr, max_seq, scale);
+    hipLaunchKernelGGL(qsa_decode_splitk_merge_gated_kernel, dim3(n_head), dim3(32), 0, stream,
+                       part_o, part_m, part_l, q_full, out_f32, n_head, head_dim);
 }
 
 void launch_router_top10(const float* logits, int32_t* ids_out, float* weights_out, int n_expert, int k, hipStream_t stream) {

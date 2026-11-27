@@ -438,6 +438,9 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         !alloc_vram(d_sh_out_, H, vram_allocs_, err) ||
         !alloc_vram(d_hot_inter_, cfg.expert_used_count * FFN, vram_allocs_, err) ||
         !alloc_vram(d_hot_out_, H, vram_allocs_, err) ||
+        !alloc_vram(d_qsa_part_o_, size_t(kernels::kQsaDecodeSplits) * cfg.head_count * cfg.value_length, vram_allocs_, err) ||
+        !alloc_vram(d_qsa_part_m_, size_t(kernels::kQsaDecodeSplits) * cfg.head_count, vram_allocs_, err) ||
+        !alloc_vram(d_qsa_part_l_, size_t(kernels::kQsaDecodeSplits) * cfg.head_count, vram_allocs_, err) ||
         !alloc_vram(d_logits_, tok_.vocab_size(), vram_allocs_, err)) {
         return false;
     }
@@ -539,7 +542,8 @@ void UkaEngine::record_layer_pre(int l, hipStream_t ps) {
                                                dev0_ptr(s_pos_), max_seq_, cfg.rope_freq_base, eps, ps);
         kernels::launch_qsa_q_norm_rope(d_q_full_, static_cast<const float*>(lw.attn_q_norm.ptr), d_q_fp16_,
                                         n_head, hd, static_cast<int>(cfg.rope_dim), dev0_ptr(s_pos_), cfg.rope_freq_base, eps, ps);
-        kernels::launch_qsa_decode_attn_gated(d_q_fp16_, d_q_full_, k_cache_[l], v_cache_[l], d_attn_out_,
+        kernels::launch_qsa_decode_attn_gated(d_q_fp16_, d_q_full_, k_cache_[l], v_cache_[l],
+                                              d_qsa_part_o_, d_qsa_part_m_, d_qsa_part_l_, d_attn_out_,
                                               n_head, n_kv, hd, dev0_ptr(s_pos_), max_seq_, 1.0f / std::sqrt(float(hd)), ps);
         kernels::launch_gemv(lw.attn_output.type, lw.attn_output.ptr, d_attn_out_, d_block_out_, H, n_head * hd, ps);
     } else {

@@ -168,7 +168,8 @@ __device__ __forceinline__ float dot_q8_0_vec_w32(
     for (int b = sub; b < n_blocks; b += 8) {
         const BlockQ8_0& blk = row[b];
         const float d = fp16_bits_to_f32(blk.d);
-        const int8_t* qp = blk.qs + q8;
+        const uint2 raw = *reinterpret_cast<const uint2*>(blk.qs + q8);
+        const int8_t* qp = reinterpret_cast<const int8_t*>(&raw);
         const int base_k = b << 5;
         const float4 x0 = load_x4(base_k + q8);
         const float4 x1 = load_x4(base_k + q8 + 4);
@@ -228,7 +229,8 @@ __global__ void gemv_q8_0_small_n_kernel(
     for (int b = wave * 8 + sub; b < n_blocks; b += 64) {
         const BlockQ8_0& blk = row_ptr[b];
         const float d = fp16_bits_to_f32(blk.d);
-        const int8_t* qp = blk.qs + q8;
+        const uint2 raw = *reinterpret_cast<const uint2*>(blk.qs + q8);
+        const int8_t* qp = reinterpret_cast<const int8_t*>(&raw);
         const int base_k = b << 5;
         const float4 x0 = load_x4_f32(x, base_k + q8);
         const float4 x1 = load_x4_f32(x, base_k + q8 + 4);

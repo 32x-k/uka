@@ -125,12 +125,16 @@ void launch_qsa_k_norm_rope_append(
     float eps,
     hipStream_t stream);
 
-// Single-GPU GQA-Fused FlashDecoding + sigmoid(q_gate) on R9700
+// Single-GPU Split-K (32-split, 8-KV-tiled) GQA-Fused FlashDecoding + sigmoid(q_gate) on R9700
+constexpr int kQsaDecodeSplits = 32;
 void launch_qsa_decode_attn_gated(
     const __half* q_fp16,  // [n_head, head_dim]
     const float* q_full,   // [n_head, 2 * head_dim] (second half = gate)
     const __half* k_cache, // [n_kv, max_seq, head_dim]
     const __half* v_cache, // [n_kv, max_seq, head_dim]
+    float* part_o,         // [kQsaDecodeSplits, n_head, head_dim]
+    float* part_m,         // [kQsaDecodeSplits, n_head]
+    float* part_l,         // [kQsaDecodeSplits, n_head]
     float* out_f32,        // [n_head, head_dim]
     int n_head,
     int n_kv,

@@ -135,6 +135,9 @@ private:
     float*  d_k_raw_ = nullptr;     // [512]
     float*  d_v_raw_ = nullptr;     // [512]
     float*  d_attn_out_ = nullptr;  // [6144]
+    float*  d_qsa_part_o_ = nullptr;// [32 * 24 * 256]
+    float*  d_qsa_part_m_ = nullptr;// [32 * 24]
+    float*  d_qsa_part_l_ = nullptr;// [32 * 24]
 
     // PLE scratch
     float* d_ple_emb_ = nullptr;    // [2560]
