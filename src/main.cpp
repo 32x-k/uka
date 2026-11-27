@@ -1,0 +1,81 @@
+#include "uka/engine.hpp"
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+int main(int argc, char** argv) {
+    std::string model_dir = "/path/to/docs/Strata-data/models/UD-Q4_K_XL";
+    std::string prompt = "日本の神話における稲荷神について簡潔に説明してください。";
+    int max_tokens = 64;
+    int max_seq = 4096;
+    int hot_experts = 140; // ~140/layer * 48 = 6720 experts (~19.6 GiB in R9700 VRAM)
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if ((a == "-m" || a == "--model") && i + 1 < argc) model_dir = argv[++i];
+        else if ((a == "-p" || a == "--prompt") && i + 1 < argc) prompt = argv[++i];
+        else if ((a == "-n" || a == "--max-tokens") && i + 1 < argc) max_tokens = std::atoi(argv[++i]);
+        else if (a == "--max-seq" && i + 1 < argc) max_seq = std::atoi(argv[++i]);
+        else if (a == "--hot-experts" && i + 1 < argc) hot_experts = std::atoi(argv[++i]);
+    }
+
+    uka::UkaEngine engine;
+    std::string err;
+    auto t_load0 = std::chrono::steady_clock::now();
+    if (!engine.load(model_dir, max_seq, hot_experts, err)) {
+        std::fprintf(stderr, "[uka] Load failed: %s\n", err.c_str());
+        return 1;
+    }
+    auto t_load1 = std::chrono::steady_clock::now();
+    double load_s = std::chrono::duration<double>(t_load1 - t_load0).count();
+    std::fprintf(stderr, "[uka] Loaded in %.2f s\n", load_s);
+
+    // Format with Qwen chat template
+    std::string formatted =
+        "<|im_start|>user\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n";
+    auto prompt_ids = engine.tokenizer().encode(formatted);
+    std::fprintf(stderr, "[uka] Prompt tokens: %zu\n", prompt_ids.size());
+
+    // Prefill (token-by-token in Phase 1; batched WMMA prefill comes in Phase 3)
+    auto t_pf0 = std::chrono::steady_clock::now();
+    int32_t next_tok = 0;
+    for (size_t i = 0; i < prompt_ids.size(); ++i) {
+        if (!engine.forward_token(prompt_ids[i], next_tok, err)) {
+            std::fprintf(stderr, "[uka] Prefill error at pos %zu: %s\n", i, err.c_str());
+            return 1;
+        }
+    }
+    auto t_pf1 = std::chrono::steady_clock::now();
+    double pf_s = std::chrono::duration<double>(t_pf1 - t_pf0).count();
+
+    // Decode
+    auto t_dec0 = std::chrono::steady_clock::now();
+    int generated = 0;
+    for (int step = 0; step < max_tokens; ++step) {
+        if (next_tok == engine.tokenizer().eos_id()) break;
+        std::string piece = engine.tokenizer().decode(next_tok);
+        std::fwrite(piece.data(), 1, piece.size(), stdout);
+        std::fflush(stdout);
+        ++generated;
+
+        if (step + 1 < max_tokens) {
+            int32_t cur = next_tok;
+            if (!engine.forward_token(cur, next_tok, err)) {
+                std::fprintf(stderr, "\n[uka] Decode error: %s\n", err.c_str());
+                return 1;
+            }
+        }
+    }
+    auto t_dec1 = std::chrono::steady_clock::now();
+    double dec_s = std::chrono::duration<double>(t_dec1 - t_dec0).count();
+
+    std::printf("\n\n=== Uka Stats ===\n");
+    std::printf("Prefill: %zu tok in %.3f s (%.2f tok/s)\n",
+                prompt_ids.size(), pf_s, prompt_ids.size() / std::max(1e-6, pf_s));
+    std::printf("Decode : %d tok in %.3f s (%.2f tok/s)\n",
+                generated, dec_s, generated / std::max(1e-6, dec_s));
+    return 0;
+}

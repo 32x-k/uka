@@ -1,0 +1,271 @@
+#pragma once
+#include "uka/quant.hpp"
+
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+#include <cstdint>
+
+namespace uka::kernels {
+
+// Set per-device scratch buffer for UKA_Q8 dynamic x quantization (max K=10240 -> 12 KB)
+void set_uka_q8_x_scratch(int8_t* x_q, float* x_d);
+
+// Generic quantized GEMV dispatcher: y[N] = W[N, K] * x[K]
+// Supports F32, BF16, Q8_0, Q4_K, Q5_1, Q5_K, UKA_Q8
+void launch_gemv(
+    TensorType type,
+    const void* W,
+    const float* x,
+    float* y,
+    int N,
+    int K,
+    hipStream_t stream);
+
+// Dequantize one Q8_0 row from token_embd and replicate to R[hc, H]
+void launch_embed_q8_0_to_hc(
+    const void* token_embd_q8_0,
+    int32_t token_id,
+    float* R_out,
+    int H,
+    int hc,
+    hipStream_t stream);
+
+// Grouped RMSNorm: for row r in [0..n_rows-1], gamma row is (r % n_groups)
+void launch_rms_norm_grouped(
+    const float* x,
+    const float* gamma,
+    float* y,
+    int n_cols,
+    int n_rows,
+    int n_groups,
+    float eps,
+    hipStream_t stream);
+
+// Hyper-Connection ops
+void launch_gr_down_silu(float* lo, int hc_lr, int hc, hipStream_t stream);
+void launch_gr_pre_gated(const float* xn, float* gate, float* mixed, int H, int hc, hipStream_t stream);
+void launch_gr_write(float* R, const float* block_out, const float* inject, int H, int hc, hipStream_t stream);
+
+// PLE (Layer 1) post-ops
+void launch_ple_gate(const float* key, const float* query, float* g, int H, int hc, hipStream_t stream);
+void launch_ple_mul_gate(const float* value, const float* g, float* gated, int H, int hc, hipStream_t stream);
+void launch_ple_dilated_conv_residual(
+    float* R_inout,
+    const float* gated,
+    const float* normalized,
+    const float* history, // [hc*H, 9]
+    const float* conv_w,  // [hc*H, 4] F32
+    int hc_dim,
+    hipStream_t stream);
+void launch_ple_history_advance(float* history, const float* normalized, int hc_dim, hipStream_t stream);
+
+// GDN (Gated DeltaNet) ops
+void launch_gdn_conv_silu_l2(
+    float* conv_state,     // [C, 3]
+    const float* qkv,      // [C]
+    const float* conv_w,   // [C, 4]
+    float* h_out,          // [C] (q: 0..2048, k: 2048..4096, v: 4096..10240)
+    int C,
+    int n_k_heads,
+    int head_dim,
+    float eps,
+    hipStream_t stream);
+
+void launch_gdn_alpha_beta_gate(
+    const float* alpha,
+    const float* dt_bias,
+    const float* ssm_a,
+    float* beta_inout,
+    float* gate_out,
+    int n_v_heads,
+    hipStream_t stream);
+
+// Fused GDN recurrence + output RMSNorm + sigmoid(z) gate
+void launch_gdn_step_out_norm(
+    float* state,          // [S, n_v_heads, S]
+    const float* q,        // [n_k_heads, S]
+    const float* k,        // [n_k_heads, S]
+    const float* v,        // [n_v_heads, S]
+    const float* gate,     // [n_v_heads]
+    const float* beta,     // [n_v_heads]
+    const float* z,        // [n_v_heads, S]
+    const float* ssm_norm, // [S]
+    float* y_out,          // [n_v_heads, S]
+    int n_k_heads,
+    int n_v_heads,
+    int S,
+    float eps,
+    hipStream_t stream);
+
+// QSA (Qwen Sparse Attention) ops (reads *pos_ptr on device so full layer is HIP-Graph capturable!)
+void launch_qsa_q_norm_rope(
+    const float* q_full,   // [n_head, 2 * head_dim]
+    const float* q_norm,   // [head_dim]
+    __half* q_out_fp16,    // [n_head, head_dim]
+    int n_head,
+    int head_dim,
+    int n_rot,
+    const int32_t* pos_ptr,
+    float freq_base,
+    float eps,
+    hipStream_t stream);
+
+void launch_qsa_k_norm_rope_append(
+    const float* k_raw,    // [n_kv, head_dim]
+    const float* v_raw,    // [n_kv, head_dim]
+    const float* k_norm,   // [head_dim]
+    __half* k_cache,       // [n_kv, max_seq, head_dim]
+    __half* v_cache,       // [n_kv, max_seq, head_dim]
+    int n_kv,
+    int head_dim,
+    int n_rot,
+    const int32_t* pos_ptr,
+    int max_seq,
+    float freq_base,
+    float eps,
+    hipStream_t stream);
+
+// Single-GPU GQA-Fused FlashDecoding + sigmoid(q_gate) on R9700
+void launch_qsa_decode_attn_gated(
+    const __half* q_fp16,  // [n_head, head_dim]
+    const float* q_full,   // [n_head, 2 * head_dim] (second half = gate)
+    const __half* k_cache, // [n_kv, max_seq, head_dim]
+    const __half* v_cache, // [n_kv, max_seq, head_dim]
+    float* out_f32,        // [n_head, head_dim]
+    int n_head,
+    int n_kv,
+    int head_dim,
+    const int32_t* pos_ptr,
+    int max_seq,
+    float scale,
+    hipStream_t stream);
+
+// MoE ops
+void launch_router_top10(
+    const float* logits,   // [512]
+    int32_t* ids_out,      // [10]
+    float* weights_out,    // [10]
+    int n_expert,
+    int k,
+    hipStream_t stream);
+
+void launch_swiglu(const float* gate, const float* up, float* out, int n, hipStream_t stream);
+void launch_shared_gate_scale(const float* x, const float* w_ginp_f32, float* shared_inout, int H, hipStream_t stream);
+void launch_f32_to_fp16(const float* src, __half* dst, int n, hipStream_t stream);
+
+// Combine shared (F32) + hot experts (F32) + cold experts (FP16 from 8060S UMA) -> out (F32)
+void launch_moe_combine_all(
+    const float* shared_f32,
+    const __half* hot_fp16,
+    const __half* cold_fp16,
+    bool has_hot,
+    bool has_cold,
+    float* out_f32,
+    int H,
+    hipStream_t stream);
+
+// Fused kernels to eliminate wave drain / barrier tail latency across 48 layers:
+// 1. Fused Q8_0 pair GEMV: y0 = W0*x (N0), y1 = W1*x (N1) in a single launch (reads x once!)
+void launch_gemv_q8_0_pair(
+    const void* W0, float* y0, int N0,
+    const void* W1, float* y1, int N1,
+    const float* x, int K, hipStream_t stream);
+
+// 2. Fused Shared Expert Gate+Up+SwiGLU (both Q8_0): out[FFN] = SiLU(W_gate*x) * (W_up*x)
+void launch_shared_gate_up_swiglu_q8_0(
+    const void* W_gate, const void* W_up,
+    const float* x, float* out, int FFN, int H, hipStream_t stream);
+
+// 3. Fused GDN alpha + beta + dt_bias + ssm_a -> beta_out, gate_out (all F32, 1 launch instead of 3!)
+void launch_gdn_fused_ab_gate(
+    const float* W_alpha, const float* W_beta,
+    const float* dt_bias, const float* ssm_a,
+    const float* x, float* beta_out, float* gate_out,
+    int n_v_heads, int H, hipStream_t stream);
+
+// 4. Fused MoE combine + Hyper-Connection residual write: R += 2*sigmoid(inject/hc) * (sh + hot + cold)
+void launch_moe_combine_and_gr_write(
+    const float* shared_f32,
+    const __half* hot_fp16,
+    const __half* cold_fp16,
+    bool has_hot,
+    bool has_cold,
+    const float* inject,
+    float* R_inout,
+    int H,
+    int hc,
+    hipStream_t stream);
+
+// 5. Fused HC down + scale(1/hc) + SiLU (Q8_0, N=320, K=10240 -> 1 launch instead of 2!)
+void launch_hc_down_silu_q8_0(
+    const void* W_down_q8_0,
+    const float* xn,
+    float* lo_out,
+    int hc_lr,
+    int hc_dim,
+    int hc,
+    hipStream_t stream);
+
+// 6. Fused HC up + sigmoid + pre-gated sum (Q8_0, K=320 -> ZERO d_gate_hc VRAM traffic, 1 launch instead of 2!)
+void launch_hc_up_pre_gated_q8_0(
+    const void* W_up_q8_0,
+    const float* lo,
+    const float* xn,
+    float* mixed_out,
+    int H,
+    int hc,
+    int hc_lr,
+    hipStream_t stream);
+
+// 7. Fused QSA Q+K+V Q8_0 triple GEMV (1 launch instead of 3!)
+void launch_gemv_q8_0_triple(
+    const void* W0, float* y0, int N0,
+    const void* W1, float* y1, int N1,
+    const void* W2, float* y2, int N2,
+    const float* x, int K, hipStream_t stream);
+
+// Fast GPU argmax over vocab logits
+void launch_argmax_f32(const float* logits, int n, int32_t* out_id, hipStream_t stream);
+
+// Also expose Q5_K GEMV + Hot-MoE on R9700 (supports Q4_K/Q5_K gate/up + Q5_1/Q4_K down)
+void launch_gemv_q5_k(const void* W_q5_k, const float* x, float* y, int N, int K, hipStream_t stream);
+
+struct HotExpertsArgs {
+    const void* gate[16];
+    const void* up[16];
+    const void* down[16];
+    float       w[16];
+};
+
+struct ColdExpertsArgs {
+    int32_t ids[16];
+    float   w[16];
+};
+
+void launch_fused_experts_r9700(
+    TensorType gate_type,
+    TensorType up_type,
+    TensorType down_type,
+    const HotExpertsArgs& args,
+    const __half* x_fp16_vram,
+    float* inter_buf,
+    __half* out_fp16,
+    int H,
+    int FFN,
+    int k_hot,
+    hipStream_t stream);
+
+void launch_fused_cold_moe_generic(
+    TensorType gate_type, const void* W_gate_exps,
+    TensorType up_type,   const void* W_up_exps,
+    TensorType down_type, const void* W_down_exps,
+    const __half* x_fp16,
+    const ColdExpertsArgs& args,
+    float* inter_buf,
+    __half* out_fp16,
+    int H,
+    int FFN,
+    int k_cold,
+    hipStream_t stream);
+
+} // namespace uka::kernels

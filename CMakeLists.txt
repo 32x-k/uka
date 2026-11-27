@@ -1,0 +1,64 @@
+cmake_minimum_required(VERSION 3.24)
+project(uka LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Target exclusively this machine:
+#   Device 0: AMD Radeon AI PRO R9700 (Navi 48 / RDNA 4, gfx1201, 32 GiB GDDR6, OCuLink 7.2 GB/s)
+#   Device 1: AMD Radeon 8060S (Strix Halo / RDNA 3.5, gfx1151, 96 GiB UMA)
+#   Host CPU: AMD Ryzen AI Max+ 395 (Zen 5, AVX-512)
+set(UKA_HIP_ARCHS "gfx1201;gfx1151" CACHE STRING "HIP target architectures")
+
+set(HIP_ARCH_FLAGS "")
+foreach(arch ${UKA_HIP_ARCHS})
+    list(APPEND HIP_ARCH_FLAGS "--offload-arch=${arch}")
+endforeach()
+
+set(UKA_COMMON_FLAGS
+    -O3
+    -march=native
+    -Wall
+    -Wextra
+    -Wno-unused-parameter
+    -Wno-unused-result
+    -Wno-unused-value
+    -fno-exceptions
+    ${HIP_ARCH_FLAGS}
+)
+
+# Core library (host + HIP kernels compiled directly with hipcc)
+set(UKA_HIP_SOURCES
+    src/kernels/gemv_q.hip
+    src/kernels/splitk_attn.hip
+    src/kernels/qwen4_ops.hip
+)
+set_source_files_properties(${UKA_HIP_SOURCES} PROPERTIES LANGUAGE CXX)
+
+add_library(uka_core STATIC
+    src/gguf.cpp
+    src/tokenizer.cpp
+    src/hip_runtime.cpp
+    src/engine.cpp
+    ${UKA_HIP_SOURCES}
+)
+target_include_directories(uka_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_options(uka_core PRIVATE ${UKA_COMMON_FLAGS})
+set_source_files_properties(${UKA_HIP_SOURCES} PROPERTIES COMPILE_OPTIONS "-x;hip")
+target_link_libraries(uka_core PUBLIC pthread)
+
+# Main inference CLI
+add_executable(uka src/main.cpp)
+target_compile_options(uka PRIVATE ${UKA_COMMON_FLAGS})
+target_link_libraries(uka PRIVATE uka_core)
+
+# Phase 0: Hardware & kernel microbenchmark
+add_executable(uka-bench src/bench_main.cpp)
+target_compile_options(uka-bench PRIVATE ${UKA_COMMON_FLAGS})
+target_link_libraries(uka-bench PRIVATE uka_core)
+
+# Phase 0/1: GGUF model inspector & memory placement planner
+add_executable(uka-inspect src/inspect_main.cpp)
+target_compile_options(uka-inspect PRIVATE ${UKA_COMMON_FLAGS})
+target_link_libraries(uka-inspect PRIVATE uka_core)
