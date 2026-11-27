@@ -157,10 +157,17 @@ void launch_shared_gate_scale_batch(
     int H,
     hipStream_t stream);
 
+struct MoeWmmaTask {
+    int32_t g;   // expert index in [0..n_active)
+    int32_t p0;  // start pair index
+    int32_t m;   // number of pairs in this tile (1..32)
+};
+
 // Grouped Batched MoE Expert execution (used on BOTH R9700 Hot and 8060S Cold UMA!):
 // Processes `n_active` unique experts, each with its own contiguous slice [offsets[g]..offsets[g+1])
 // of routed (token_idx, router_weight) pairs!
-// Reads each expert's weights ONCE for all tokens routed to that expert -> massive prefill speedup!
+// Large groups (>= wmma_min_m tokens) run on native RDNA 4/3.5 32x64x32 FP16 WMMA Tensor Cores;
+// small groups (< wmma_min_m tokens) run on bandwidth-optimal zero-LDS register-tiled kernels.
 void launch_grouped_moe_experts(
     TensorType gate_type, const void* const* gate_ptrs, // [n_active]
     TensorType up_type,   const void* const* up_ptrs,   // [n_active]
@@ -168,6 +175,9 @@ void launch_grouped_moe_experts(
     const int32_t* group_offsets, // [n_active + 1]
     const int32_t* pair_tok_idx,  // [total_pairs]
     const float*   pair_weights,  // [total_pairs]
+    const MoeWmmaTask* wmma_tasks,// [n_wmma_tasks] (groups with >= wmma_min_m tokens, tiled by 32)
+    int n_wmma_tasks,
+    int wmma_min_m,
     const __half*  X_fp16,        // [T, H]
     float*         inter_buf,     // [total_pairs, FFN]
     float*         out_accum_f32, // [T, H] (zeroed before call, atomicAdd accumulated)

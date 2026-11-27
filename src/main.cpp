@@ -36,19 +36,26 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "[uka] Loaded in %.2f s\n", load_s);
 
     // Format with Qwen chat template
-    std::string formatted =
-        "<|im_start|>user\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n";
-    auto prompt_ids = engine.tokenizer().encode(formatted);
+    std::vector<int32_t> prompt_ids;
     if (bench_prefill > 0) {
-        std::vector<int32_t> expanded;
-        expanded.reserve(bench_prefill);
-        while (static_cast<int>(expanded.size()) < bench_prefill) {
-            for (int32_t id : prompt_ids) {
-                if (static_cast<int>(expanded.size()) >= bench_prefill) break;
-                expanded.push_back(id);
+        auto head = engine.tokenizer().encode("<|im_start|>user\n");
+        auto body = engine.tokenizer().encode(prompt + " ");
+        auto tail = engine.tokenizer().encode("<|im_end|>\n<|im_start|>assistant\n");
+        prompt_ids.reserve(bench_prefill);
+        prompt_ids.insert(prompt_ids.end(), head.begin(), head.end());
+        const size_t target_body = (static_cast<size_t>(bench_prefill) > head.size() + tail.size())
+            ? (static_cast<size_t>(bench_prefill) - head.size() - tail.size()) : 0;
+        while (prompt_ids.size() < head.size() + target_body) {
+            for (int32_t id : body) {
+                if (prompt_ids.size() >= head.size() + target_body) break;
+                prompt_ids.push_back(id);
             }
         }
-        prompt_ids = std::move(expanded);
+        prompt_ids.insert(prompt_ids.end(), tail.begin(), tail.end());
+    } else {
+        std::string formatted =
+            "<|im_start|>user\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n";
+        prompt_ids = engine.tokenizer().encode(formatted);
     }
     std::fprintf(stderr, "[uka] Prompt tokens: %zu\n", prompt_ids.size());
 

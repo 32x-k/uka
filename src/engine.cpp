@@ -915,7 +915,8 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
     const int n_exp  = static_cast<int>(cfg.expert_count);
     const int n_layers = static_cast<int>(cfg.block_count);
     const float eps  = cfg.rms_eps;
-    constexpr int kMaxChunk = 256;
+    constexpr int kMaxChunk = 512;
+    constexpr int kWmmaMinM = 8;
 
     const int n_tot = static_cast<int>(token_ids.size());
     const int max_T = std::min(kMaxChunk, n_tot);
@@ -948,8 +949,10 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
     const void **b_hgate_p = nullptr, **b_hup_p = nullptr, **b_hdown_p = nullptr;
     int32_t *b_hoff = nullptr, *b_htok = nullptr;
     float *b_hw = nullptr;
+    kernels::MoeWmmaTask* b_htasks = nullptr;
 
     const size_t max_pairs = size_t(max_T) * k_used;
+    const size_t max_tasks = max_pairs / kWmmaMinM + n_exp + 16;
     if (!alloc_tmp(b_toks, max_T) ||
         !alloc_tmp(b_R, size_t(max_T) * hc_dim) ||
         !alloc_tmp(b_xn, size_t(max_T) * hc_dim) ||
@@ -989,14 +992,15 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
         !alloc_tmp(b_hdown_p, n_exp) ||
         !alloc_tmp(b_hoff, n_exp + 1) ||
         !alloc_tmp(b_htok, max_pairs) ||
-        !alloc_tmp(b_hw, max_pairs)) {
+        !alloc_tmp(b_hw, max_pairs) ||
+        !alloc_tmp(b_htasks, max_tasks)) {
         cleanup();
         return false;
     }
 
     // Shared pinned exchange buffer for batched MoE (X_fp16, cold_out_fp16, router ids/weights, cold metadata)
     SharedBuffer pf_shared;
-    const size_t pf_shared_bytes = 16 * 1024 * 1024; // 16 MiB for up to T=256 chunk
+    const size_t pf_shared_bytes = 32 * 1024 * 1024; // 32 MiB for up to T=512 chunk
     if (!pf_shared.alloc(pf_shared_bytes, err)) { cleanup(); return false; }
     void *pfs_d0 = nullptr, *pfs_d1 = nullptr;
     hipSetDevice(rt_.primary().id);
@@ -1045,12 +1049,19 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
     int32_t* sh_coff       = static_cast<int32_t*>(ptake(size_t(n_exp + 1) * sizeof(int32_t)));
     int32_t* sh_ctok       = static_cast<int32_t*>(ptake(max_pairs * sizeof(int32_t)));
     float*   sh_cw         = static_cast<float*>(ptake(max_pairs * sizeof(float)));
+    kernels::MoeWmmaTask* sh_ctasks = static_cast<kernels::MoeWmmaTask*>(ptake(max_tasks * sizeof(kernels::MoeWmmaTask)));
     float*   sh_ple_host   = static_cast<float*>(ptake(size_t(max_T) * H * sizeof(float)));
 
     std::vector<const void*> h_hgate(n_exp), h_hup(n_exp), h_hdown(n_exp);
     std::vector<int32_t> h_hoff(n_exp + 1), h_htok(max_pairs);
     std::vector<float> h_hw(max_pairs);
+    std::vector<kernels::MoeWmmaTask> h_htasks;
+    h_htasks.reserve(max_tasks);
     std::vector<std::vector<std::pair<int32_t, float>>> buckets(n_exp);
+
+    const bool prof = (std::getenv("UKA_PROF") != nullptr);
+    auto now_ms = []() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    double pf_hc1 = 0, pf_gdn = 0, pf_qsa = 0, pf_hc2_rt = 0, pf_moe_r97 = 0, pf_moe_cold = 0;
 
     for (int offset = 0; offset < n_tot; offset += kMaxChunk) {
         const int T = std::min(kMaxChunk, n_tot - offset);
@@ -1082,6 +1093,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                     T, H, hc, eps, ps);
             }
 
+            double t0 = prof ? now_ms() : 0.0;
             // Half 1: HC read -> GDN or QSA -> HC write
             kernels::launch_rms_norm_grouped(b_R, static_cast<const float*>(lw.hc_attn_norm.ptr), b_xn, H, T * hc, hc, eps, ps);
             kernels::launch_gemm(lw.hc_attn_down.type,   lw.hc_attn_down.ptr,   b_xn, b_lo,      T, hc_lr,  hc_dim, ps);
@@ -1089,6 +1101,8 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
             kernels::launch_gemm(lw.hc_attn_up.type,     lw.hc_attn_up.ptr,     b_lo, b_gate_hc, T, hc_dim, hc_lr,  ps);
             kernels::launch_gr_pre_gated_batch(b_xn, b_gate_hc, b_mixed, T, H, hc, ps);
             kernels::launch_gemm(lw.hc_attn_inject.type, lw.hc_attn_inject.ptr, b_xn, b_inj,     T, hc,     hc_dim, ps);
+            double t1 = 0.0;
+            if (prof) { hipStreamSynchronize(ps); t1 = now_ms(); pf_hc1 += t1 - t0; }
 
             if (lw.is_qsa) {
                 const int n_head = static_cast<int>(cfg.head_count);
@@ -1124,6 +1138,8 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                 kernels::launch_gemm(lw.ssm_out.type,   lw.ssm_out.ptr,   b_y, b_bout,      T, H,     V, ps);
             }
             kernels::launch_gr_write_batch(b_R, b_bout, b_inj, T, H, hc, ps);
+            double t2 = 0.0;
+            if (prof) { hipStreamSynchronize(ps); t2 = now_ms(); (lw.is_qsa ? pf_qsa : pf_gdn) += t2 - t1; }
 
             // Half 2: HC read -> Router -> Grouped Dual-GPU MoE -> HC write
             kernels::launch_rms_norm_grouped(b_R, static_cast<const float*>(lw.hc_ffn_norm.ptr), b_xn, H, T * hc, hc, eps, ps);
@@ -1137,6 +1153,8 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
             kernels::launch_f32_to_fp16_batch(b_mixed, b_xfp16, T * H, ps);
             hipMemcpyAsync(sh_x_fp16, b_xfp16, size_t(T) * H * sizeof(__half), hipMemcpyDeviceToHost, ps);
             hipStreamSynchronize(ps);
+            double t3 = prof ? now_ms() : 0.0;
+            if (prof) pf_hc2_rt += t3 - t2;
 
             // Group (tok, weight) pairs by expert ID into Hot (R9700) and Cold (8060S) buckets
             for (auto& b : buckets) b.clear();
@@ -1152,32 +1170,47 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
             }
 
             int n_hot_g = 0, hot_p = 0;
-            int n_cold_g = 0, cold_p = 0;
+            int n_cold_g = 0, cold_p = 0, n_ctasks = 0;
+            h_htasks.clear();
             h_hoff[0] = 0;
             sh_coff[0] = 0;
             for (int eid = 0; eid < n_exp; ++eid) {
                 if (buckets[eid].empty()) continue;
                 const int slot = lw.hot_slot[eid];
                 if (slot >= 0) {
-                    h_hgate[n_hot_g] = static_cast<const uint8_t*>(lw.hot_gate_vram) + size_t(slot) * lw.exp_gate_stride;
-                    h_hup[n_hot_g]   = static_cast<const uint8_t*>(lw.hot_up_vram)   + size_t(slot) * lw.exp_up_stride;
-                    h_hdown[n_hot_g] = static_cast<const uint8_t*>(lw.hot_down_vram) + size_t(slot) * lw.exp_down_stride;
+                    const int g = n_hot_g;
+                    const int beg = hot_p;
+                    h_hgate[g] = static_cast<const uint8_t*>(lw.hot_gate_vram) + size_t(slot) * lw.exp_gate_stride;
+                    h_hup[g]   = static_cast<const uint8_t*>(lw.hot_up_vram)   + size_t(slot) * lw.exp_up_stride;
+                    h_hdown[g] = static_cast<const uint8_t*>(lw.hot_down_vram) + size_t(slot) * lw.exp_down_stride;
                     for (auto [tok, wt] : buckets[eid]) {
                         h_htok[hot_p] = tok;
                         h_hw[hot_p]   = wt;
                         ++hot_p;
                     }
                     h_hoff[++n_hot_g] = hot_p;
+                    if (hot_p - beg >= kWmmaMinM) {
+                        for (int p0 = beg; p0 < hot_p; p0 += 32) {
+                            h_htasks.push_back({g, p0, std::min(32, hot_p - p0)});
+                        }
+                    }
                 } else {
-                    sh_cgate[n_cold_g] = static_cast<const uint8_t*>(lw.cold_gate_base) + size_t(eid) * lw.exp_gate_stride;
-                    sh_cup[n_cold_g]   = static_cast<const uint8_t*>(lw.cold_up_base)   + size_t(eid) * lw.exp_up_stride;
-                    sh_cdown[n_cold_g] = static_cast<const uint8_t*>(lw.cold_down_base) + size_t(eid) * lw.exp_down_stride;
+                    const int g = n_cold_g;
+                    const int beg = cold_p;
+                    sh_cgate[g] = static_cast<const uint8_t*>(lw.cold_gate_base) + size_t(eid) * lw.exp_gate_stride;
+                    sh_cup[g]   = static_cast<const uint8_t*>(lw.cold_up_base)   + size_t(eid) * lw.exp_up_stride;
+                    sh_cdown[g] = static_cast<const uint8_t*>(lw.cold_down_base) + size_t(eid) * lw.exp_down_stride;
                     for (auto [tok, wt] : buckets[eid]) {
                         sh_ctok[cold_p] = tok;
                         sh_cw[cold_p]   = wt;
                         ++cold_p;
                     }
                     sh_coff[++n_cold_g] = cold_p;
+                    if (cold_p - beg >= kWmmaMinM) {
+                        for (int p0 = beg; p0 < cold_p; p0 += 32) {
+                            sh_ctasks[n_ctasks++] = {g, p0, std::min(32, cold_p - p0)};
+                        }
+                    }
                 }
             }
 
@@ -1190,6 +1223,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                     lw.exp_up_type,   to_d1(sh_cup),
                     lw.exp_down_type, to_d1(sh_cdown),
                     to_d1(sh_coff), to_d1(sh_ctok), to_d1(sh_cw),
+                    to_d1(sh_ctasks), n_ctasks, kWmmaMinM,
                     to_d1(sh_x_fp16), c_inter, c_out_f32,
                     n_cold_g, H, FFN, hs);
                 kernels::launch_f32_to_fp16_batch(c_out_f32, to_d1(sh_cold_fp16), T * H, hs);
@@ -1211,27 +1245,41 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                 hipMemcpyAsync(b_hoff,    h_hoff.data(),  size_t(n_hot_g + 1) * sizeof(int32_t), hipMemcpyHostToDevice, ps);
                 hipMemcpyAsync(b_htok,    h_htok.data(),  size_t(hot_p) * sizeof(int32_t), hipMemcpyHostToDevice, ps);
                 hipMemcpyAsync(b_hw,      h_hw.data(),    size_t(hot_p) * sizeof(float),   hipMemcpyHostToDevice, ps);
+                if (!h_htasks.empty()) {
+                    hipMemcpyAsync(b_htasks, h_htasks.data(), h_htasks.size() * sizeof(kernels::MoeWmmaTask), hipMemcpyHostToDevice, ps);
+                }
                 hipMemsetAsync(b_hot_out, 0, size_t(T) * H * sizeof(float), ps);
                 kernels::launch_grouped_moe_experts(
                     lw.exp_gate_type, b_hgate_p,
                     lw.exp_up_type,   b_hup_p,
                     lw.exp_down_type, b_hdown_p,
-                    b_hoff, b_htok, b_hw, b_xfp16, b_hot_inter, b_hot_out,
+                    b_hoff, b_htok, b_hw,
+                    b_htasks, static_cast<int>(h_htasks.size()), kWmmaMinM,
+                    b_xfp16, b_hot_inter, b_hot_out,
                     n_hot_g, H, FFN, ps);
                 kernels::launch_add_fp32_to_fp32(b_sh_out, b_hot_out, T * H, ps);
             }
+            double t4 = 0.0;
+            if (prof) { hipStreamSynchronize(ps); t4 = now_ms(); pf_moe_r97 += t4 - t3; }
 
             if (n_cold_g > 0 && rt_.has_helper()) {
                 hipStreamSynchronize(hs);
                 kernels::launch_fp16_add_to_fp32(b_sh_out, to_d0(sh_cold_fp16), T * H, ps);
             }
             kernels::launch_gr_write_batch(b_R, b_sh_out, b_inj, T, H, hc, ps);
+            if (prof) { hipStreamSynchronize(ps); pf_moe_cold += now_ms() - t4; }
         }
 
         cur_pos_ += T;
 
         // On the final chunk, copy the last token's R[4, H] into d_R_ and run LM Head -> Argmax!
         if (offset + T >= n_tot) {
+            if (prof) {
+                double tot = pf_hc1 + pf_gdn + pf_qsa + pf_hc2_rt + pf_moe_r97 + pf_moe_cold;
+                std::fprintf(stderr, "[uka-pf-prof T=%d] total=%.1fms | hc1=%.1f | gdn=%.1f | qsa=%.1f | hc2+rt=%.1f | moe_r97=%.1f | moe_cold_wait=%.1f\n",
+                             n_tot, tot, pf_hc1, pf_gdn, pf_qsa, pf_hc2_rt, pf_moe_r97, pf_moe_cold);
+                std::fflush(stderr);
+            }
             hipMemcpyAsync(d_R_, b_R + size_t(T - 1) * hc_dim, size_t(hc_dim) * sizeof(float), hipMemcpyDeviceToDevice, ps);
             if (graphs_ready_) {
                 hipGraphLaunch(lm_graph_, ps);
