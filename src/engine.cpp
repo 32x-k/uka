@@ -1554,22 +1554,36 @@ void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps) {
     }
 
     kernels::launch_rms_norm_grouped(vb_R_, static_cast<const float*>(lw.hc_attn_norm.ptr), vb_xn_, H, T * hc, hc, eps, ps);
-    kernels::launch_gemm(lw.hc_attn_down.type,   lw.hc_attn_down.ptr,   vb_xn_, vb_lo_,      T, hc_lr,  hc_dim, ps);
-    kernels::launch_gr_down_silu_batch(vb_lo_, T, hc_lr, hc, ps);
-    kernels::launch_gemm(lw.hc_attn_up.type,     lw.hc_attn_up.ptr,     vb_lo_, vb_gate_hc_, T, hc_dim, hc_lr,  ps);
-    kernels::launch_gr_pre_gated_batch(vb_xn_, vb_gate_hc_, vb_mixed_, T, H, hc, ps);
-    kernels::launch_gemm(lw.hc_attn_inject.type, lw.hc_attn_inject.ptr, vb_xn_, vb_inj_,     T, hc,     hc_dim, ps);
+    if (T == 4 && lw.hc_attn_down.type == TensorType::UKA_Q8 && lw.hc_attn_up.type == TensorType::UKA_Q8 &&
+        lw.hc_attn_inject.type == TensorType::F32) {
+        kernels::launch_hc_down_silu_inject_uka_q8_t4(lw.hc_attn_down.ptr,
+                                                      static_cast<const float*>(lw.hc_attn_inject.ptr),
+                                                      vb_xn_, vb_lo_, vb_inj_, hc_lr, hc_dim, hc, ps);
+        kernels::launch_hc_up_pre_gated_uka_q8_t4(lw.hc_attn_up.ptr, vb_lo_, vb_xn_, vb_mixed_, H, hc, hc_lr, ps);
+    } else {
+        kernels::launch_gemm(lw.hc_attn_down.type,   lw.hc_attn_down.ptr,   vb_xn_, vb_lo_,      T, hc_lr,  hc_dim, ps);
+        kernels::launch_gr_down_silu_batch(vb_lo_, T, hc_lr, hc, ps);
+        kernels::launch_gemm(lw.hc_attn_up.type,     lw.hc_attn_up.ptr,     vb_lo_, vb_gate_hc_, T, hc_dim, hc_lr,  ps);
+        kernels::launch_gr_pre_gated_batch(vb_xn_, vb_gate_hc_, vb_mixed_, T, H, hc, ps);
+        kernels::launch_gemm(lw.hc_attn_inject.type, lw.hc_attn_inject.ptr, vb_xn_, vb_inj_,     T, hc,     hc_dim, ps);
+    }
 
     if (lw.is_qsa) {
         const int n_head = static_cast<int>(cfg.head_count);
         const int n_kv   = static_cast<int>(cfg.head_count_kv);
         const int hd     = static_cast<int>(cfg.key_length);
-        kernels::launch_gemm(lw.attn_k.type, lw.attn_k.ptr, vb_mixed_, vb_kraw_,  T, n_kv * hd,       H, ps);
-        kernels::launch_gemm(lw.attn_v.type, lw.attn_v.ptr, vb_mixed_, vb_vraw_,  T, n_kv * hd,       H, ps);
+        if (T == 4 && lw.attn_q.type == TensorType::UKA_Q8 && lw.attn_k.type == TensorType::UKA_Q8 && lw.attn_v.type == TensorType::UKA_Q8) {
+            kernels::launch_gemm_uka_q8_triple_t4(lw.attn_q.ptr, vb_qfull_, n_head * 2 * hd,
+                                                  lw.attn_k.ptr, vb_kraw_,  n_kv * hd,
+                                                  lw.attn_v.ptr, vb_vraw_,  n_kv * hd, vb_mixed_, H, ps);
+        } else {
+            kernels::launch_gemm(lw.attn_k.type, lw.attn_k.ptr, vb_mixed_, vb_kraw_,  T, n_kv * hd,       H, ps);
+            kernels::launch_gemm(lw.attn_v.type, lw.attn_v.ptr, vb_mixed_, vb_vraw_,  T, n_kv * hd,       H, ps);
+            kernels::launch_gemm(lw.attn_q.type, lw.attn_q.ptr, vb_mixed_, vb_qfull_, T, n_head * 2 * hd, H, ps);
+        }
         kernels::launch_qsa_k_norm_rope_append_batch_devpos(vb_kraw_, vb_vraw_, static_cast<const float*>(lw.attn_k_norm.ptr),
                                                             k_cache_[l], v_cache_[l], T, n_kv, hd, static_cast<int>(cfg.rope_dim),
                                                             to_d0(vs_pos0_), max_seq_, cfg.rope_freq_base, eps, ps);
-        kernels::launch_gemm(lw.attn_q.type, lw.attn_q.ptr, vb_mixed_, vb_qfull_, T, n_head * 2 * hd, H, ps);
         kernels::launch_qsa_q_norm_rope_batch_devpos(vb_qfull_, static_cast<const float*>(lw.attn_q_norm.ptr), vb_qfp16_,
                                                      T, n_head, hd, static_cast<int>(cfg.rope_dim), to_d0(vs_pos0_), cfg.rope_freq_base, eps, ps);
         kernels::launch_qsa_prefill_attn_gated_devpos(vb_qfp16_, vb_qfull_, k_cache_[l], v_cache_[l], vb_attn_,
@@ -1580,7 +1594,13 @@ void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps) {
         const int h_k = static_cast<int>(cfg.ssm_group_count);
         const int h_v = static_cast<int>(cfg.ssm_time_step_rank);
         const int V   = static_cast<int>(cfg.ssm_inner_size);
-        kernels::launch_gemm(lw.attn_qkv.type,  lw.attn_qkv.ptr,  vb_mixed_, vb_qkv_,   T, 10240, H, ps);
+        if (T == 4 && lw.attn_qkv.type == TensorType::UKA_Q8 && lw.attn_gate.type == TensorType::UKA_Q8) {
+            kernels::launch_gemm_uka_q8_pair_t4(lw.attn_qkv.ptr, vb_qkv_, 10240,
+                                                lw.attn_gate.ptr, vb_z_, V, vb_mixed_, H, ps);
+        } else {
+            kernels::launch_gemm(lw.attn_qkv.type,  lw.attn_qkv.ptr,  vb_mixed_, vb_qkv_,   T, 10240, H, ps);
+            kernels::launch_gemm(lw.attn_gate.type, lw.attn_gate.ptr, vb_mixed_, vb_z_,     T, V,     H, ps);
+        }
         hipMemcpyAsync(v_gdn_qkv_[l], vb_qkv_, size_t(T) * 10240 * sizeof(float), hipMemcpyDeviceToDevice, ps);
         kernels::launch_gdn_chunk_conv_silu_l2(gdn_conv_state_[l], vb_qkv_, static_cast<const float*>(lw.ssm_conv1d.ptr),
                                                vb_h_, T, 10240, h_k, S, eps, ps);
@@ -1591,7 +1611,6 @@ void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps) {
                                                   static_cast<const float*>(lw.ssm_a.ptr), vb_beta_, vb_ggate_, T, h_v, ps);
         hipMemcpyAsync(v_gdn_gate_[l], vb_ggate_, size_t(T) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps);
         hipMemcpyAsync(v_gdn_beta_[l], vb_beta_,  size_t(T) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps);
-        kernels::launch_gemm(lw.attn_gate.type, lw.attn_gate.ptr, vb_mixed_, vb_z_,     T, V,     H, ps);
         kernels::launch_gdn_chunk_step_out_norm(gdn_state_[l], vb_h_, vb_ggate_, vb_beta_, vb_z_,
                                                 static_cast<const float*>(lw.ssm_norm.ptr), vb_y_,
                                                 T, 10240, h_k, h_v, S, eps, ps);
@@ -1600,10 +1619,19 @@ void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps) {
     kernels::launch_gr_write_batch(vb_R_, vb_bout_, vb_inj_, T, H, hc, ps);
 
     kernels::launch_rms_norm_grouped(vb_R_, static_cast<const float*>(lw.hc_ffn_norm.ptr), vb_xn_, H, T * hc, hc, eps, ps);
-    kernels::launch_gemm(lw.hc_ffn_down.type, lw.hc_ffn_down.ptr, vb_xn_, vb_lo_,      T, hc_lr,  hc_dim, ps);
-    kernels::launch_gr_down_silu_batch(vb_lo_, T, hc_lr, hc, ps);
-    kernels::launch_gemm(lw.hc_ffn_up.type,   lw.hc_ffn_up.ptr,   vb_lo_, vb_gate_hc_, T, hc_dim, hc_lr,  ps);
-    kernels::launch_gr_pre_gated_batch(vb_xn_, vb_gate_hc_, vb_mixed_, T, H, hc, ps);
+    if (T == 4 && lw.hc_ffn_down.type == TensorType::UKA_Q8 && lw.hc_ffn_up.type == TensorType::UKA_Q8 &&
+        lw.hc_ffn_inject.type == TensorType::F32) {
+        kernels::launch_hc_down_silu_inject_uka_q8_t4(lw.hc_ffn_down.ptr,
+                                                      static_cast<const float*>(lw.hc_ffn_inject.ptr),
+                                                      vb_xn_, vb_lo_, vb_inj_, hc_lr, hc_dim, hc, ps);
+        kernels::launch_hc_up_pre_gated_uka_q8_t4(lw.hc_ffn_up.ptr, vb_lo_, vb_xn_, vb_mixed_, H, hc, hc_lr, ps);
+    } else {
+        kernels::launch_gemm(lw.hc_ffn_down.type, lw.hc_ffn_down.ptr, vb_xn_, vb_lo_,      T, hc_lr,  hc_dim, ps);
+        kernels::launch_gr_down_silu_batch(vb_lo_, T, hc_lr, hc, ps);
+        kernels::launch_gemm(lw.hc_ffn_up.type,   lw.hc_ffn_up.ptr,   vb_lo_, vb_gate_hc_, T, hc_dim, hc_lr,  ps);
+        kernels::launch_gr_pre_gated_batch(vb_xn_, vb_gate_hc_, vb_mixed_, T, H, hc, ps);
+        kernels::launch_gemm(lw.hc_ffn_inject.type, lw.hc_ffn_inject.ptr, vb_xn_, vb_inj_, T, hc, hc_dim, ps);
+    }
 
     kernels::launch_gemm(lw.ffn_gate_inp.type, lw.ffn_gate_inp.ptr, vb_mixed_, vb_rlogits_, T, n_exp, H, ps);
     kernels::launch_router_top10_batch(vb_rlogits_, to_d0(vs_rids_), to_d0(vs_rw_), T, n_exp, k_used, ps);
@@ -1616,13 +1644,15 @@ void UkaEngine::record_verify_layer_shared(int l, int T, hipStream_t ps) {
     const auto& lw  = layers_[l];
     const int H      = static_cast<int>(cfg.embedding_length);
     const int FFN    = static_cast<int>(cfg.expert_ffn_length);
-    const int hc     = static_cast<int>(cfg.hc_count);
-    const int hc_dim = H * hc;
 
-    kernels::launch_gemm(lw.hc_ffn_inject.type, lw.hc_ffn_inject.ptr, vb_xn_, vb_inj_, T, hc, hc_dim, ps);
-    kernels::launch_gemm(lw.ffn_gate_shexp.type, lw.ffn_gate_shexp.ptr, vb_mixed_, vb_sh_g_, T, FFN, H, ps);
-    kernels::launch_gemm(lw.ffn_up_shexp.type,   lw.ffn_up_shexp.ptr,   vb_mixed_, vb_sh_u_, T, FFN, H, ps);
-    kernels::launch_swiglu(vb_sh_g_, vb_sh_u_, vb_sh_g_, T * FFN, ps);
+    if (T == 4 && lw.ffn_gate_shexp.type == TensorType::UKA_Q8 && lw.ffn_up_shexp.type == TensorType::UKA_Q8) {
+        kernels::launch_shared_gate_up_swiglu_uka_q8_t4(lw.ffn_gate_shexp.ptr, lw.ffn_up_shexp.ptr,
+                                                        vb_mixed_, vb_sh_g_, FFN, H, ps);
+    } else {
+        kernels::launch_gemm(lw.ffn_gate_shexp.type, lw.ffn_gate_shexp.ptr, vb_mixed_, vb_sh_g_, T, FFN, H, ps);
+        kernels::launch_gemm(lw.ffn_up_shexp.type,   lw.ffn_up_shexp.ptr,   vb_mixed_, vb_sh_u_, T, FFN, H, ps);
+        kernels::launch_swiglu(vb_sh_g_, vb_sh_u_, vb_sh_g_, T * FFN, ps);
+    }
     kernels::launch_gemm(lw.ffn_down_shexp.type, lw.ffn_down_shexp.ptr, vb_sh_g_, vb_sh_out_, T, H, FFN, ps);
     kernels::launch_shared_gate_scale_batch(vb_mixed_, static_cast<const float*>(lw.ffn_gate_inp_shexp.ptr), vb_sh_out_, T, H, ps);
 }
@@ -1641,10 +1671,15 @@ void UkaEngine::record_verify_lm(int T, hipStream_t ps) {
 
     hipMemcpyAsync(v_R_out_, vb_R_, size_t(T) * hc_dim * sizeof(float), hipMemcpyDeviceToDevice, ps);
     kernels::launch_rms_norm_grouped(vb_R_, static_cast<const float*>(w_out_hc_norm_.ptr), vb_xn_, H, T * hc, hc, eps, ps);
-    kernels::launch_gemm(w_out_hc_down_.type, w_out_hc_down_.ptr, vb_xn_, vb_lo_,      T, hc_lr,  hc_dim, ps);
-    kernels::launch_gr_down_silu_batch(vb_lo_, T, hc_lr, hc, ps);
-    kernels::launch_gemm(w_out_hc_up_.type,   w_out_hc_up_.ptr,   vb_lo_, vb_gate_hc_, T, hc_dim, hc_lr,  ps);
-    kernels::launch_gr_pre_gated_batch(vb_xn_, vb_gate_hc_, vb_mixed_, T, H, hc, ps);
+    if (T == 4 && w_out_hc_down_.type == TensorType::UKA_Q8 && w_out_hc_up_.type == TensorType::UKA_Q8) {
+        kernels::launch_hc_down_silu_inject_uka_q8_t4(w_out_hc_down_.ptr, nullptr, vb_xn_, vb_lo_, nullptr, hc_lr, hc_dim, hc, ps);
+        kernels::launch_hc_up_pre_gated_uka_q8_t4(w_out_hc_up_.ptr, vb_lo_, vb_xn_, vb_mixed_, H, hc, hc_lr, ps);
+    } else {
+        kernels::launch_gemm(w_out_hc_down_.type, w_out_hc_down_.ptr, vb_xn_, vb_lo_,      T, hc_lr,  hc_dim, ps);
+        kernels::launch_gr_down_silu_batch(vb_lo_, T, hc_lr, hc, ps);
+        kernels::launch_gemm(w_out_hc_up_.type,   w_out_hc_up_.ptr,   vb_lo_, vb_gate_hc_, T, hc_dim, hc_lr,  ps);
+        kernels::launch_gr_pre_gated_batch(vb_xn_, vb_gate_hc_, vb_mixed_, T, H, hc, ps);
+    }
     kernels::launch_gemm(w_output_.type, w_output_.ptr, vb_mixed_, v_logits_, T, static_cast<int>(tok_.vocab_size()), H, ps);
     kernels::launch_argmax_f32_batch(v_logits_, T, static_cast<int>(tok_.vocab_size()), to_d0(vs_preds_), ps);
 }

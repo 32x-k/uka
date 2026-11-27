@@ -208,4 +208,29 @@ void launch_add_fp32_to_fp32(float* dst, const float* src, int n, hipStream_t st
 void launch_f32_to_fp16_batch(const float* src, __half* dst, int n, hipStream_t stream);
 void launch_fp16_add_to_fp32(float* dst, const __half* src, int n, hipStream_t stream);
 
+// Fused T=4 Speculative Verify kernels (shelf hyper_connection.hip-inspired zero-gate-traffic + fused pair/triple!)
+void launch_hc_down_silu_inject_uka_q8_t4(
+    const void* W_down_uka_q8, const float* W_inject_f32,
+    const float* xn_f32, float* lo_out, float* inject_out,
+    int hc_lr, int hc_dim, int hc, hipStream_t stream);
+
+void launch_hc_up_pre_gated_uka_q8_t4(
+    const void* W_up_uka_q8, const float* lo, const float* xn, float* mixed_out,
+    int H, int hc, int hc_lr, hipStream_t stream);
+
+void launch_gemm_uka_q8_pair_t4(
+    const void* W0, float* Y0, int N0,
+    const void* W1, float* Y1, int N1,
+    const float* X, int K, hipStream_t stream);
+
+void launch_gemm_uka_q8_triple_t4(
+    const void* W0, float* Y0, int N0,
+    const void* W1, float* Y1, int N1,
+    const void* W2, float* Y2, int N2,
+    const float* X, int K, hipStream_t stream);
+
+void launch_shared_gate_up_swiglu_uka_q8_t4(
+    const void* W_gate_uka_q8, const void* W_up_uka_q8,
+    const float* X, float* out, int FFN, int H, hipStream_t stream);
+
 } // namespace uka::kernels

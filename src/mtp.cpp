@@ -342,14 +342,12 @@ bool MtpDrafter::step(
         record_step(full, ps);
     }
 
-    if (full) {
-        if (out_R_dev) {
-            hipMemcpyAsync(out_R_dev, d_R_, hc_dim * sizeof(float), hipMemcpyDeviceToDevice, ps);
-        }
-        hipEventRecord(ev_done_, ps);
-        while (hipEventQuery(ev_done_) == hipErrorNotReady) _mm_pause();
-        if (out_draft_tok) *out_draft_tok = h_pinned_[2];
+    if (full && out_R_dev) {
+        hipMemcpyAsync(out_R_dev, d_R_, hc_dim * sizeof(float), hipMemcpyDeviceToDevice, ps);
     }
+    hipEventRecord(ev_done_, ps);
+    while (hipEventQuery(ev_done_) == hipErrorNotReady) _mm_pause();
+    if (full && out_draft_tok) *out_draft_tok = h_pinned_[2];
     return true;
 }
 
