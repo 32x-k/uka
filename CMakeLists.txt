@@ -33,6 +33,7 @@ set(UKA_HIP_SOURCES
     src/kernels/gemv_q.hip
     src/kernels/splitk_attn.hip
     src/kernels/qwen4_ops.hip
+    src/kernels/prefill_ops.hip
 )
 set_source_files_properties(${UKA_HIP_SOURCES} PROPERTIES LANGUAGE CXX)
 

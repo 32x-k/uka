@@ -71,6 +71,9 @@ public:
     // Run one token step and return greedy next token ID
     bool forward_token(int32_t token_id, int32_t& next_token, std::string& err);
 
+    // Batched prefill for prompt tokens (processes in chunks up to 64 tokens using tiled GEMM + grouped MoE)
+    bool prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& next_token, std::string& err);
+
     const BpeTokenizer& tokenizer() const { return tok_; }
     const Qwen4ExpConfig& config() const { return model_.config(); }
     const UkaRuntime& runtime() const { return rt_; }

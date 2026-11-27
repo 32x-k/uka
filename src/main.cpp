@@ -11,7 +11,8 @@ int main(int argc, char** argv) {
     std::string prompt = "日本の神話における稲荷神について簡潔に説明してください。";
     int max_tokens = 64;
     int max_seq = 4096;
-    int hot_experts = 140; // ~140/layer * 48 = 6720 experts (~19.6 GiB in R9700 VRAM)
+    int hot_experts = 165;
+    int bench_prefill = 0;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -20,6 +21,7 @@ int main(int argc, char** argv) {
         else if ((a == "-n" || a == "--max-tokens") && i + 1 < argc) max_tokens = std::atoi(argv[++i]);
         else if (a == "--max-seq" && i + 1 < argc) max_seq = std::atoi(argv[++i]);
         else if (a == "--hot-experts" && i + 1 < argc) hot_experts = std::atoi(argv[++i]);
+        else if (a == "--bench-prefill" && i + 1 < argc) bench_prefill = std::atoi(argv[++i]);
     }
 
     uka::UkaEngine engine;
@@ -37,16 +39,25 @@ int main(int argc, char** argv) {
     std::string formatted =
         "<|im_start|>user\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n";
     auto prompt_ids = engine.tokenizer().encode(formatted);
+    if (bench_prefill > 0) {
+        std::vector<int32_t> expanded;
+        expanded.reserve(bench_prefill);
+        while (static_cast<int>(expanded.size()) < bench_prefill) {
+            for (int32_t id : prompt_ids) {
+                if (static_cast<int>(expanded.size()) >= bench_prefill) break;
+                expanded.push_back(id);
+            }
+        }
+        prompt_ids = std::move(expanded);
+    }
     std::fprintf(stderr, "[uka] Prompt tokens: %zu\n", prompt_ids.size());
 
-    // Prefill (token-by-token in Phase 1; batched WMMA prefill comes in Phase 3)
+    // Batched Prefill
     auto t_pf0 = std::chrono::steady_clock::now();
     int32_t next_tok = 0;
-    for (size_t i = 0; i < prompt_ids.size(); ++i) {
-        if (!engine.forward_token(prompt_ids[i], next_tok, err)) {
-            std::fprintf(stderr, "[uka] Prefill error at pos %zu: %s\n", i, err.c_str());
-            return 1;
-        }
+    if (!engine.prefill_tokens(prompt_ids, next_tok, err)) {
+        std::fprintf(stderr, "[uka] Prefill error: %s\n", err.c_str());
+        return 1;
     }
     auto t_pf1 = std::chrono::steady_clock::now();
     double pf_s = std::chrono::duration<double>(t_pf1 - t_pf0).count();

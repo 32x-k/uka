@@ -1,0 +1,183 @@
+#pragma once
+#include "uka/quant.hpp"
+
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+#include <cstdint>
+
+namespace uka::kernels {
+
+// Register-tiled quantized GEMM for Prefill: Y[T, N] = X[T, K] * W[N, K]^T
+// Reads each weight block ONCE and accumulates up to 8 tokens simultaneously in registers!
+void launch_gemm(
+    TensorType type,
+    const void* W,
+    const float* X,   // [T, K]
+    float* Y,         // [T, N]
+    int T,
+    int N,
+    int K,
+    hipStream_t stream);
+
+// Batched token embedding (Q8_0) -> R[T, hc, H]
+void launch_embed_q8_0_to_hc_batch(
+    const void* token_embd_q8_0,
+    const int32_t* token_ids_dev,
+    float* R_out,
+    int T,
+    int H,
+    int hc,
+    hipStream_t stream);
+
+// Batched Hyper-Connection ops
+void launch_gr_down_silu_batch(float* lo, int T, int hc_lr, int hc, hipStream_t stream);
+void launch_gr_pre_gated_batch(const float* xn, float* gate, float* mixed, int T, int H, int hc, hipStream_t stream);
+void launch_gr_write_batch(float* R, const float* block_out, const float* inject, int T, int H, int hc, hipStream_t stream);
+
+// Batched PLE (Layer 1)
+void launch_ple_postops_batch(
+    float* R_inout,      // [T, hc*H]
+    float* key,          // [T, hc*H]
+    float* qry,          // [T, hc*H]
+    const float* val,    // [T, H]
+    float* g,            // [T, hc]
+    float* gated,        // [T, hc*H]
+    float* norm_out,     // [T, hc*H]
+    float* hist,         // [hc*H, 9] updated in-place
+    const float* w_nk,
+    const float* w_nq,
+    const float* w_nc,
+    const float* w_conv, // [hc*H, 4]
+    int T,
+    int H,
+    int hc,
+    float eps,
+    hipStream_t stream);
+
+// Fused Chunk-GDN: keeps state[head, col, 128] in REGISTERS across all T tokens!
+// Eliminates T-1 full VRAM round-trips of the 108 MiB GDN state!
+void launch_gdn_chunk_conv_silu_l2(
+    float* conv_state,   // [C, 3] updated in-place
+    const float* qkv,    // [T, C]
+    const float* conv_w, // [C, 4]
+    float* h_out,        // [T, C]
+    int T,
+    int C,
+    int n_k_heads,
+    int S,
+    float eps,
+    hipStream_t stream);
+
+void launch_gdn_chunk_alpha_beta_gate(
+    const float* alpha,   // [T, h_v]
+    const float* dt_bias, // [h_v]
+    const float* ssm_a,   // [h_v]
+    float* beta_inout,    // [T, h_v]
+    float* gate_out,      // [T, h_v]
+    int T,
+    int h_v,
+    hipStream_t stream);
+
+void launch_gdn_chunk_step_out_norm(
+    float* state,         // [h_v, S, S] coalesced layout, kept in registers for all T tokens!
+    const float* h_all,   // [T, C] (q:0..2048, k:2048..4096, v:4096..10240)
+    const float* gate,    // [T, h_v]
+    const float* beta,    // [T, h_v]
+    const float* z,       // [T, h_v*S]
+    const float* ssm_norm,// [S]
+    float* y_out,         // [T, h_v*S]
+    int T,
+    int C,
+    int h_k,
+    int h_v,
+    int S,
+    float eps,
+    hipStream_t stream);
+
+// Batched QSA (Causal FlashAttention + RoPE + Gate)
+void launch_qsa_k_norm_rope_append_batch(
+    const float* k_raw,  // [T, n_kv*hd]
+    const float* v_raw,  // [T, n_kv*hd]
+    const float* k_norm, // [hd]
+    __half* k_cache,     // [n_kv, max_seq, hd]
+    __half* v_cache,     // [n_kv, max_seq, hd]
+    int T,
+    int n_kv,
+    int hd,
+    int n_rot,
+    int pos0,
+    int max_seq,
+    float freq_base,
+    float eps,
+    hipStream_t stream);
+
+void launch_qsa_q_norm_rope_batch(
+    const float* q_full, // [T, n_head*2*hd]
+    const float* q_norm, // [hd]
+    __half* q_out_fp16,  // [T, n_head*hd]
+    int T,
+    int n_head,
+    int hd,
+    int n_rot,
+    int pos0,
+    float freq_base,
+    float eps,
+    hipStream_t stream);
+
+void launch_qsa_prefill_attn_gated(
+    const __half* q_fp16,  // [T, n_head*hd]
+    const float* q_full,   // [T, n_head*2*hd]
+    const __half* k_cache, // [n_kv, max_seq, hd]
+    const __half* v_cache, // [n_kv, max_seq, hd]
+    float* out_f32,        // [T, n_head*hd]
+    int T,
+    int n_head,
+    int n_kv,
+    int hd,
+    int pos0,
+    int max_seq,
+    float scale,
+    hipStream_t stream);
+
+// Batched MoE Router + Shared + Grouped Experts
+void launch_router_top10_batch(
+    const float* logits, // [T, n_expert]
+    int32_t* ids_out,    // [T, k]
+    float* weights_out,  // [T, k]
+    int T,
+    int n_expert,
+    int k,
+    hipStream_t stream);
+
+void launch_shared_gate_scale_batch(
+    const float* x,       // [T, H]
+    const float* w_ginp,  // [H]
+    float* shared_inout,  // [T, H]
+    int T,
+    int H,
+    hipStream_t stream);
+
+// Grouped Batched MoE Expert execution (used on BOTH R9700 Hot and 8060S Cold UMA!):
+// Processes `n_active` unique experts, each with its own contiguous slice [offsets[g]..offsets[g+1])
+// of routed (token_idx, router_weight) pairs!
+// Reads each expert's weights ONCE for all tokens routed to that expert -> massive prefill speedup!
+void launch_grouped_moe_experts(
+    TensorType gate_type, const void* const* gate_ptrs, // [n_active]
+    TensorType up_type,   const void* const* up_ptrs,   // [n_active]
+    TensorType down_type, const void* const* down_ptrs, // [n_active]
+    const int32_t* group_offsets, // [n_active + 1]
+    const int32_t* pair_tok_idx,  // [total_pairs]
+    const float*   pair_weights,  // [total_pairs]
+    const __half*  X_fp16,        // [T, H]
+    float*         inter_buf,     // [total_pairs, FFN]
+    float*         out_accum_f32, // [T, H] (zeroed before call, atomicAdd accumulated)
+    int n_active,
+    int H,
+    int FFN,
+    hipStream_t stream);
+
+void launch_add_fp32_to_fp32(float* dst, const float* src, int n, hipStream_t stream);
+void launch_f32_to_fp16_batch(const float* src, __half* dst, int n, hipStream_t stream);
+void launch_fp16_add_to_fp32(float* dst, const __half* src, int n, hipStream_t stream);
+
+} // namespace uka::kernels
