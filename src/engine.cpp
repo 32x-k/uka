@@ -438,6 +438,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         !alloc_vram(d_sh_out_, H, vram_allocs_, err) ||
         !alloc_vram(d_hot_inter_, cfg.expert_used_count * FFN, vram_allocs_, err) ||
         !alloc_vram(d_hot_out_, H, vram_allocs_, err) ||
+        !alloc_vram(d_x_q8_1_, size_t(hc_dim / 32), vram_allocs_, err) ||
         !alloc_vram(d_qsa_part_o_, size_t(kernels::kQsaDecodeSplits) * cfg.head_count * cfg.value_length, vram_allocs_, err) ||
         !alloc_vram(d_qsa_part_m_, size_t(kernels::kQsaDecodeSplits) * cfg.head_count, vram_allocs_, err) ||
         !alloc_vram(d_qsa_part_l_, size_t(kernels::kQsaDecodeSplits) * cfg.head_count, vram_allocs_, err) ||
@@ -468,6 +469,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         return p;
     };
     s_x_fp16_        = static_cast<__half*>(take(H * sizeof(__half)));
+    s_x_q8_1_        = static_cast<BlockQ8_1*>(take((H / 32) * sizeof(BlockQ8_1)));
     s_cold_out_      = static_cast<__half*>(take(H * sizeof(__half)));
     s_router_ids_    = static_cast<int32_t*>(take(16 * sizeof(int32_t)));
     s_router_w_      = static_cast<float*>(take(16 * sizeof(float)));
@@ -511,18 +513,21 @@ void UkaEngine::record_layer_pre(int l, hipStream_t ps) {
         kernels::launch_ple_history_advance(ple_hist_dev_, d_ple_norm_, hc_dim, ps);
     }
 
-    // Half 1: Fused HC read -> GDN or QSA -> HC write
+    // Half 1: Fused HC read (hc_down_silu + hc_inject in 1 launch!) -> GDN or QSA -> HC write
     kernels::launch_rms_norm_grouped(d_R_, static_cast<const float*>(lw.hc_attn_norm.ptr), d_xn_, H, hc, hc, eps, ps);
-    if (lw.hc_attn_down.type == TensorType::Q8_0 && lw.hc_attn_up.type == TensorType::Q8_0) {
-        kernels::launch_hc_down_silu_q8_0(lw.hc_attn_down.ptr, d_xn_, d_lo_, hc_lr, hc_dim, hc, ps);
+    if (lw.hc_attn_down.type == TensorType::Q8_0 && lw.hc_attn_up.type == TensorType::Q8_0 &&
+        lw.hc_attn_inject.type == TensorType::F32) {
+        kernels::launch_hc_down_silu_inject_q8_0(lw.hc_attn_down.ptr,
+                                                 static_cast<const float*>(lw.hc_attn_inject.ptr),
+                                                 d_xn_, d_lo_, d_inject_, hc_lr, hc_dim, hc, ps);
         kernels::launch_hc_up_pre_gated_q8_0(lw.hc_attn_up.ptr, d_lo_, d_xn_, d_mixed_, H, hc, hc_lr, ps);
     } else {
         kernels::launch_gemv(lw.hc_attn_down.type, lw.hc_attn_down.ptr, d_xn_, d_lo_,      hc_lr,  hc_dim, ps);
         kernels::launch_gr_down_silu(d_lo_, hc_lr, hc, ps);
         kernels::launch_gemv(lw.hc_attn_up.type,   lw.hc_attn_up.ptr,   d_lo_, d_gate_hc_, hc_dim, hc_lr,  ps);
         kernels::launch_gr_pre_gated(d_xn_, d_gate_hc_, d_mixed_, H, hc, ps);
+        kernels::launch_gemv(lw.hc_attn_inject.type, lw.hc_attn_inject.ptr, d_xn_, d_inject_, hc, hc_dim, ps);
     }
-    kernels::launch_gemv(lw.hc_attn_inject.type, lw.hc_attn_inject.ptr, d_xn_, d_inject_, hc, hc_dim, ps);
 
     if (lw.is_qsa) {
         const int n_head = static_cast<int>(cfg.head_count);
@@ -569,29 +574,37 @@ void UkaEngine::record_layer_pre(int l, hipStream_t ps) {
         kernels::launch_gdn_step_out_norm(gdn_state_[l], d_h_, d_h_ + qk, d_h_ + 2 * qk,
                                           d_gdn_gate_, d_beta_, d_z_, static_cast<const float*>(lw.ssm_norm.ptr),
                                           d_y_, h_k, h_v, S, eps, ps);
-        kernels::launch_gemv(lw.ssm_out.type,   lw.ssm_out.ptr,   d_y_, d_block_out_, H,     V, ps);
+        kernels::launch_gemv(lw.ssm_out.type, lw.ssm_out.ptr, d_y_, d_block_out_, H, V, ps);
     }
 
     kernels::launch_gr_write(d_R_, d_block_out_, d_inject_, H, hc, ps);
 
-    // Half 2 pre-MoE: Fused HC read + Router Top-10 + FP16 activation publish
+    // Half 2 pre-MoE: Fused HC read (including hc_ffn_inject!) + Router Top-10 + Q8_1 activation publish
     kernels::launch_rms_norm_grouped(d_R_, static_cast<const float*>(lw.hc_ffn_norm.ptr), d_xn_, H, hc, hc, eps, ps);
-    if (lw.hc_ffn_down.type == TensorType::Q8_0 && lw.hc_ffn_up.type == TensorType::Q8_0) {
-        kernels::launch_hc_down_silu_q8_0(lw.hc_ffn_down.ptr, d_xn_, d_lo_, hc_lr, hc_dim, hc, ps);
+    if (lw.hc_ffn_down.type == TensorType::Q8_0 && lw.hc_ffn_up.type == TensorType::Q8_0 &&
+        lw.hc_ffn_inject.type == TensorType::F32) {
+        kernels::launch_hc_down_silu_inject_q8_0(lw.hc_ffn_down.ptr,
+                                                 static_cast<const float*>(lw.hc_ffn_inject.ptr),
+                                                 d_xn_, d_lo_, d_inject_, hc_lr, hc_dim, hc, ps);
         kernels::launch_hc_up_pre_gated_q8_0(lw.hc_ffn_up.ptr, d_lo_, d_xn_, d_mixed_, H, hc, hc_lr, ps);
     } else {
         kernels::launch_gemv(lw.hc_ffn_down.type, lw.hc_ffn_down.ptr, d_xn_, d_lo_,      hc_lr,  hc_dim, ps);
         kernels::launch_gr_down_silu(d_lo_, hc_lr, hc, ps);
         kernels::launch_gemv(lw.hc_ffn_up.type,   lw.hc_ffn_up.ptr,   d_lo_, d_gate_hc_, hc_dim, hc_lr,  ps);
         kernels::launch_gr_pre_gated(d_xn_, d_gate_hc_, d_mixed_, H, hc, ps);
+        kernels::launch_gemv(lw.hc_ffn_inject.type, lw.hc_ffn_inject.ptr, d_xn_, d_inject_, hc, hc_dim, ps);
     }
 
     kernels::launch_gemv(lw.ffn_gate_inp.type, lw.ffn_gate_inp.ptr, d_mixed_, d_router_logits_,
                          static_cast<int>(cfg.expert_count), H, ps);
     kernels::launch_router_top10(d_router_logits_, dev0_ptr(s_router_ids_), dev0_ptr(s_router_w_),
                                  static_cast<int>(cfg.expert_count), k_used, ps);
-    kernels::launch_f32_to_fp16(d_mixed_, d_x_fp16_, H, ps);
-    hipMemcpyAsync(s_x_fp16_, d_x_fp16_, H * sizeof(__half), hipMemcpyDeviceToHost, ps);
+    kernels::launch_quantize_q8_1(d_mixed_, d_x_q8_1_, H, ps);
+    hipMemcpyAsync(s_x_q8_1_, d_x_q8_1_, size_t(H / 32) * sizeof(BlockQ8_1), hipMemcpyDeviceToHost, ps);
+    if (lw.exp_gate_type != TensorType::Q4_K || lw.exp_up_type != TensorType::Q4_K) {
+        kernels::launch_f32_to_fp16(d_mixed_, d_x_fp16_, H, ps);
+        hipMemcpyAsync(s_x_fp16_, d_x_fp16_, H * sizeof(__half), hipMemcpyDeviceToHost, ps);
+    }
 }
 
 void UkaEngine::record_layer_shared(int l, hipStream_t ps) {
@@ -599,13 +612,10 @@ void UkaEngine::record_layer_shared(int l, hipStream_t ps) {
     const auto& lw = layers_[l];
     const int H = static_cast<int>(cfg.embedding_length);
     const int FFN = static_cast<int>(cfg.expert_ffn_length);
-    const int hc = static_cast<int>(cfg.hc_count);
-    const int hc_dim = H * hc;
 
-    kernels::launch_gemv(lw.hc_ffn_inject.type, lw.hc_ffn_inject.ptr, d_xn_, d_inject_, hc, hc_dim, ps);
     if (lw.ffn_gate_shexp.type == TensorType::Q8_0 && lw.ffn_up_shexp.type == TensorType::Q8_0) {
-        kernels::launch_shared_gate_up_swiglu_q8_0(lw.ffn_gate_shexp.ptr, lw.ffn_up_shexp.ptr,
-                                                   d_mixed_, d_sh_gate_, FFN, H, ps);
+        kernels::launch_shared_gate_up_swiglu_q8_1(lw.ffn_gate_shexp.ptr, lw.ffn_up_shexp.ptr,
+                                                   d_x_q8_1_, d_sh_gate_, FFN, H, ps);
     } else {
         kernels::launch_gemv(lw.ffn_gate_shexp.type, lw.ffn_gate_shexp.ptr, d_mixed_, d_sh_gate_, FFN, H, ps);
         kernels::launch_gemv(lw.ffn_up_shexp.type,   lw.ffn_up_shexp.ptr,   d_mixed_, d_sh_up_,   FFN, H, ps);
@@ -835,20 +845,20 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
             }
         }
 
-        // Launch 8060S Cold Experts FIRST (runs in parallel with R9700 hc_ffn_inject + Shared + Hot Experts!)
+        // Launch 8060S Cold Experts FIRST (runs in parallel with R9700 Shared + Hot Experts!)
         if (k_cold > 0 && rt_.has_helper()) {
             hipSetDevice(rt_.helper().id);
-            kernels::launch_fused_cold_moe_generic(
+            kernels::launch_fused_cold_moe_generic_q8_1(
                 lw.exp_gate_type, lw.cold_gate_base,
                 lw.exp_up_type,   lw.cold_up_base,
                 lw.exp_down_type, lw.cold_down_base,
-                dev1_ptr(s_x_fp16_), cold_args, h8060_inter_, dev1_ptr(s_cold_out_),
+                dev1_ptr(s_x_q8_1_), dev1_ptr(s_x_fp16_), cold_args, h8060_inter_, dev1_ptr(s_cold_out_),
                 H, FFN, k_cold, hs);
             hipEventRecord(ev_helper_, hs);
             hipSetDevice(rt_.primary().id);
         }
 
-        // Meanwhile on R9700: hc_ffn_inject + Shared Expert (1 HIP Graph launch!) + Hot Experts
+        // Meanwhile on R9700: Shared Expert (1 HIP Graph launch!) + Hot Experts (hardware sudot4!)
         if (use_graphs) {
             hipGraphLaunch(shared_graphs_[l], ps);
         } else {
@@ -856,9 +866,9 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
         }
 
         if (k_hot > 0) {
-            kernels::launch_fused_experts_r9700(
+            kernels::launch_fused_experts_r9700_q8_1(
                 lw.exp_gate_type, lw.exp_up_type, lw.exp_down_type,
-                hot_args, d_x_fp16_, d_hot_inter_, d_hot_out_,
+                hot_args, d_x_q8_1_, d_x_fp16_, d_hot_inter_, d_hot_out_,
                 H, FFN, k_hot, ps);
         }
 

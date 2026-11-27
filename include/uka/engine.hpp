@@ -112,6 +112,7 @@ private:
     // Scratch buffers on R9700 VRAM
     int8_t* d_x_q8_ = nullptr;      // [10240] 16B-aligned dynamic Q8 x for UKA_Q8 sdot4
     float*  d_x_d_  = nullptr;      // [320] block scales for UKA_Q8
+    BlockQ8_1* d_x_q8_1_ = nullptr; // [320] dynamic BlockQ8_1 activation for hardware sudot4!
     float* d_R_ = nullptr;          // [4, 2560]
     float* d_xn_ = nullptr;         // [4, 2560]
     float* d_lo_ = nullptr;         // [320]
@@ -165,8 +166,9 @@ private:
     SharedBuffer shared_;
     void*    shared_dev0_ = nullptr;    // device pointer on R9700
     void*    shared_dev1_ = nullptr;    // device pointer on 8060S
-    __half*  s_x_fp16_ = nullptr;       // [2560]
-    __half*  s_cold_out_ = nullptr;     // [2560]
+    __half*    s_x_fp16_ = nullptr;     // [2560]
+    BlockQ8_1* s_x_q8_1_ = nullptr;     // [80] (3.84 KB for 8060S Cold MoE sudot4!)
+    __half*    s_cold_out_ = nullptr;   // [2560]
     int32_t* s_router_ids_ = nullptr;   // [10]
     float*   s_router_w_ = nullptr;     // [10]
     int32_t* s_cold_ids_ = nullptr;     // [10]

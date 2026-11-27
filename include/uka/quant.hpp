@@ -116,6 +116,15 @@ struct BlockIQ4_NL {
 };
 static_assert(sizeof(BlockIQ4_NL) == 18);
 
+// Dynamic activation quantization block (16-byte aligned qs[32] for 128-bit uint4 + sudot4!)
+struct alignas(16) BlockQ8_1 {
+    float  d;      // scale = amax / 127.0f
+    float  s;      // exact FP32 sum of the 32 elements (for Q4_K / Q5_1 min term)
+    float  pad[2]; // keep qs[32] 16-byte aligned
+    int8_t qs[32]; // 32 signed 8-bit activations
+};
+static_assert(sizeof(BlockQ8_1) == 48);
+
 inline constexpr int8_t kIQ4NLValues[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10,
        1,   13,  25,  38,  53,  69,  89, 113

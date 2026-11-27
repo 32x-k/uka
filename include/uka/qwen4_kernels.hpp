@@ -272,4 +272,70 @@ void launch_fused_cold_moe_generic(
     int k_cold,
     hipStream_t stream);
 
+// ---- Ultra-fast BlockQ8_1 + Hardware v_dot4_i32_iu8 (sudot4) Decode Kernels ----
+// Quantizes activation x ONCE per shared input vector; all downstream Q8_0 / Q4_K GEMVs use hardware 4-way int8 dot!
+void launch_quantize_q8_1(const float* x, BlockQ8_1* x_q8, int K, hipStream_t stream);
+
+void launch_gemv_q8_0_q8_1(const void* W_q8_0, const BlockQ8_1* x_q8, float* y, int N, int K, hipStream_t stream);
+
+void launch_gemv_q8_0_pair_q8_1(
+    const void* W0, float* y0, int N0,
+    const void* W1, float* y1, int N1,
+    const BlockQ8_1* x_q8, int K, hipStream_t stream);
+
+void launch_gemv_q8_0_triple_q8_1(
+    const void* W0, float* y0, int N0,
+    const void* W1, float* y1, int N1,
+    const void* W2, float* y2, int N2,
+    const BlockQ8_1* x_q8, int K, hipStream_t stream);
+
+// Fuses hc_down (Q8_0 x F32 -> SiLU) AND hc_inject (F32) in 1 single launch (0 quantize overhead)!
+void launch_hc_down_silu_inject_q8_0(
+    const void* W_down_q8_0,
+    const float* W_inject_f32,
+    const float* xn_f32,
+    float* lo_out,
+    float* inject_out,
+    int hc_lr,
+    int hc_dim,
+    int hc,
+    hipStream_t stream);
+
+void launch_shared_gate_up_swiglu_q8_1(
+    const void* W_gate_q8_0,
+    const void* W_up_q8_0,
+    const BlockQ8_1* x_q8,
+    float* out,
+    int FFN,
+    int H,
+    hipStream_t stream);
+
+void launch_fused_experts_r9700_q8_1(
+    TensorType gate_type,
+    TensorType up_type,
+    TensorType down_type,
+    const HotExpertsArgs& args,
+    const BlockQ8_1* x_q8_vram,
+    const __half* x_fp16_vram,
+    float* inter_buf,
+    __half* out_fp16,
+    int H,
+    int FFN,
+    int k_hot,
+    hipStream_t stream);
+
+void launch_fused_cold_moe_generic_q8_1(
+    TensorType gate_type, const void* W_gate_exps,
+    TensorType up_type,   const void* W_up_exps,
+    TensorType down_type, const void* W_down_exps,
+    const BlockQ8_1* x_q8,
+    const __half* x_fp16,
+    const ColdExpertsArgs& args,
+    float* inter_buf,
+    __half* out_fp16,
+    int H,
+    int FFN,
+    int k_cold,
+    hipStream_t stream);
+
 } // namespace uka::kernels
