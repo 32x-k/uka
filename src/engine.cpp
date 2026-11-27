@@ -956,7 +956,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
     const int n_exp  = static_cast<int>(cfg.expert_count);
     const int n_layers = static_cast<int>(cfg.block_count);
     const float eps  = cfg.rms_eps;
-    constexpr int kMaxChunk = 512;
+    constexpr int kMaxChunk = 1024;
     constexpr int kWmmaMinM = 8;
 
     const int n_tot = static_cast<int>(token_ids.size());
@@ -1041,7 +1041,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
 
     // Shared pinned exchange buffer for batched MoE (X_fp16, cold_out_fp16, router ids/weights, cold metadata)
     SharedBuffer pf_shared;
-    const size_t pf_shared_bytes = 32 * 1024 * 1024; // 32 MiB for up to T=512 chunk
+    const size_t pf_shared_bytes = 64 * 1024 * 1024; // 64 MiB for up to T=1024 chunk
     if (!pf_shared.alloc(pf_shared_bytes, err)) { cleanup(); return false; }
     void *pfs_d0 = nullptr, *pfs_d1 = nullptr;
     hipSetDevice(rt_.primary().id);
@@ -1460,6 +1460,7 @@ bool UkaEngine::load_mtp(const std::string& mtp_gguf_path, int n_draft, std::str
         !alloc_v(vb_vraw_,       size_t(max_T) * cfg.head_count_kv * cfg.value_length) ||
         !alloc_v(vb_attn_,       size_t(max_T) * cfg.head_count * cfg.value_length) ||
         !alloc_v(vb_xfp16_,      size_t(max_T) * H) ||
+        !alloc_v(vb_xq8_1_,      size_t(max_T) * (H / 32)) ||
         !alloc_v(vb_ple_emb_,    size_t(max_T) * H) ||
         !alloc_v(vb_ple_key_,    size_t(max_T) * hc_dim) ||
         !alloc_v(vb_ple_qry_,    size_t(max_T) * hc_dim) ||
@@ -1501,6 +1502,7 @@ bool UkaEngine::load_mtp(const std::string& mtp_gguf_path, int n_draft, std::str
         return p;
     };
     vs_x_fp16_    = static_cast<__half*>(ptake(size_t(kMaxVerifyT) * H * sizeof(__half)));
+    vs_x_q8_1_    = static_cast<BlockQ8_1*>(ptake(size_t(kMaxVerifyT) * (H / 32) * sizeof(BlockQ8_1)));
     vs_cold_fp16_ = static_cast<__half*>(ptake(size_t(kMaxVerifyT) * H * sizeof(__half)));
     vs_rids_      = static_cast<int32_t*>(ptake(max_pairs * sizeof(int32_t)));
     vs_rw_        = static_cast<float*>(ptake(max_pairs * sizeof(float)));
@@ -1635,8 +1637,12 @@ void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps) {
 
     kernels::launch_gemm(lw.ffn_gate_inp.type, lw.ffn_gate_inp.ptr, vb_mixed_, vb_rlogits_, T, n_exp, H, ps);
     kernels::launch_router_top10_batch(vb_rlogits_, to_d0(vs_rids_), to_d0(vs_rw_), T, n_exp, k_used, ps);
-    kernels::launch_f32_to_fp16_batch(vb_mixed_, vb_xfp16_, T * H, ps);
-    hipMemcpyAsync(vs_x_fp16_, vb_xfp16_, size_t(T) * H * sizeof(__half), hipMemcpyDeviceToHost, ps);
+    kernels::launch_quantize_q8_1(vb_mixed_, vb_xq8_1_, T * H, ps);
+    hipMemcpyAsync(vs_x_q8_1_, vb_xq8_1_, size_t(T) * (H / 32) * sizeof(BlockQ8_1), hipMemcpyDeviceToHost, ps);
+    if (lw.exp_gate_type != TensorType::Q4_K || lw.exp_up_type != TensorType::Q4_K) {
+        kernels::launch_f32_to_fp16_batch(vb_mixed_, vb_xfp16_, T * H, ps);
+        hipMemcpyAsync(vs_x_fp16_, vb_xfp16_, size_t(T) * H * sizeof(__half), hipMemcpyDeviceToHost, ps);
+    }
 }
 
 void UkaEngine::record_verify_layer_shared(int l, int T, hipStream_t ps) {
@@ -1844,13 +1850,12 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
         if (n_cold_g > 0 && rt_.has_helper()) {
             hipSetDevice(rt_.helper().id);
             hipMemsetAsync(vc_out_f32_, 0, size_t(T) * H * sizeof(float), hs);
-            kernels::launch_grouped_moe_experts(
+            kernels::launch_grouped_moe_experts_t4_q8_1(
                 lw.exp_gate_type, to_d1(vs_cgate_),
                 lw.exp_up_type,   to_d1(vs_cup_),
                 lw.exp_down_type, to_d1(vs_cdown_),
                 to_d1(vs_coff_), to_d1(vs_ctok_), to_d1(vs_cw_),
-                nullptr, 0, 1000000,
-                to_d1(vs_x_fp16_), vc_inter_, vc_out_f32_,
+                to_d1(vs_x_q8_1_), to_d1(vs_x_fp16_), vc_inter_, vc_out_f32_,
                 n_cold_g, H, FFN, hs);
             kernels::launch_f32_to_fp16_batch(vc_out_f32_, to_d1(vs_cold_fp16_), T * H, hs);
             hipEventRecord(ev_helper_, hs);
@@ -1871,13 +1876,12 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
             hipMemcpyAsync(vb_htok_,    vs_htok_,  size_t(hot_p) * sizeof(int32_t), hipMemcpyHostToDevice, ps);
             hipMemcpyAsync(vb_hw_,      vs_hw_,    size_t(hot_p) * sizeof(float),   hipMemcpyHostToDevice, ps);
             hipMemsetAsync(vb_hot_out_, 0, size_t(T) * H * sizeof(float), ps);
-            kernels::launch_grouped_moe_experts(
+            kernels::launch_grouped_moe_experts_t4_q8_1(
                 lw.exp_gate_type, vb_hgate_p_,
                 lw.exp_up_type,   vb_hup_p_,
                 lw.exp_down_type, vb_hdown_p_,
                 vb_hoff_, vb_htok_, vb_hw_,
-                nullptr, 0, 1000000,
-                vb_xfp16_, vb_hot_inter_, vb_hot_out_,
+                vb_xq8_1_, vb_xfp16_, vb_hot_inter_, vb_hot_out_,
                 n_hot_g, H, FFN, ps);
             kernels::launch_add_fp32_to_fp32(vb_sh_out_, vb_hot_out_, T * H, ps);
         }

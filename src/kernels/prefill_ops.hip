@@ -2523,4 +2523,204 @@ void launch_shared_gate_up_swiglu_uka_q8_t4(
                        wgq, wgs, wuq, wus, X, out, FFN, H);
 }
 
+namespace {
+
+__device__ __forceinline__ void tile4_dot_q4k_q8_1(
+    const BlockQ4_K* __restrict__ row,
+    const BlockQ8_1* __restrict__ X_q8_1,
+    const int32_t* tok_ids,
+    int m, int H, int lane, float acc[4]) {
+    const int nb      = H >> 8;
+    const int nb_x    = H >> 5;
+    const int blk_sub = lane >> 3;
+    const int q16     = lane & 7;
+    const int p       = q16 >> 1;
+    const int h       = (q16 & 1) << 4;
+    for (int b = blk_sub; b < nb; b += 4) {
+        const BlockQ4_K& blk = row[b];
+        const float d    = fp16_to_f32(blk.d);
+        const float dmin = fp16_to_f32(blk.dmin);
+        uint8_t sc0, m0, sc1, m1;
+        get_scale_min_k4(2 * p,     blk.scales, sc0, m0);
+        get_scale_min_k4(2 * p + 1, blk.scales, sc1, m1);
+        const float ds0 = d * float(sc0), dm0 = -dmin * float(m0);
+        const float ds1 = d * float(sc1), dm1 = -dmin * float(m1);
+        const uint4 raw = reinterpret_cast<const uint4*>(blk.qs)[q16];
+        const uint32_t lo0 = raw.x & 0x0F0F0F0Fu, lo1 = raw.y & 0x0F0F0F0Fu, lo2 = raw.z & 0x0F0F0F0Fu, lo3 = raw.w & 0x0F0F0F0Fu;
+        const uint32_t hi0 = (raw.x >> 4) & 0x0F0F0F0Fu, hi1 = (raw.y >> 4) & 0x0F0F0F0Fu, hi2 = (raw.z >> 4) & 0x0F0F0F0Fu, hi3 = (raw.w >> 4) & 0x0F0F0F0Fu;
+        const int xblk0 = (b << 3) + (p << 1);
+        const int xblk1 = xblk0 + 1;
+
+        for (int ti = 0; ti < m; ++ti) {
+            const BlockQ8_1* xt = X_q8_1 + static_cast<size_t>(tok_ids[ti]) * nb_x;
+            const BlockQ8_1& xb0 = xt[xblk0];
+            const BlockQ8_1& xb1 = xt[xblk1];
+            const uint4 x0 = *reinterpret_cast<const uint4*>(xb0.qs + h);
+            const uint4 x1 = *reinterpret_cast<const uint4*>(xb1.qs + h);
+            int32_t is0 = 0, is1 = 0;
+            is0 = __builtin_amdgcn_sudot4(false, lo0, true, x0.x, is0, false);
+            is0 = __builtin_amdgcn_sudot4(false, lo1, true, x0.y, is0, false);
+            is0 = __builtin_amdgcn_sudot4(false, lo2, true, x0.z, is0, false);
+            is0 = __builtin_amdgcn_sudot4(false, lo3, true, x0.w, is0, false);
+            is1 = __builtin_amdgcn_sudot4(false, hi0, true, x1.x, is1, false);
+            is1 = __builtin_amdgcn_sudot4(false, hi1, true, x1.y, is1, false);
+            is1 = __builtin_amdgcn_sudot4(false, hi2, true, x1.z, is1, false);
+            is1 = __builtin_amdgcn_sudot4(false, hi3, true, x1.w, is1, false);
+            float a = acc[ti];
+            a = fmaf(ds0 * xb0.d, float(is0), a);
+            a = fmaf(ds1 * xb1.d, float(is1), a);
+            if (h == 0) {
+                a = fmaf(dm0, xb0.s, a);
+                a = fmaf(dm1, xb1.s, a);
+            }
+            acc[ti] = a;
+        }
+    }
+}
+
+__global__ void grouped_moe_stage1_t4_q4k_q8_1_kernel(
+    const void* const* __restrict__ gate_ptrs,
+    const void* const* __restrict__ up_ptrs,
+    const int32_t* __restrict__ group_offsets,
+    const int32_t* __restrict__ pair_tok_idx,
+    const BlockQ8_1* __restrict__ X_q8_1,
+    float* __restrict__ inter_buf,
+    int n_active, int H, int FFN) {
+    const int row  = blockIdx.x * kWaves + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int g    = blockIdx.y;
+    if (row >= FFN || g >= n_active) return;
+
+    const int beg = group_offsets[g];
+    const int end = group_offsets[g + 1];
+    const int nb  = H >> 8;
+    const BlockQ4_K* g_row = static_cast<const BlockQ4_K*>(gate_ptrs[g]) + static_cast<size_t>(row) * nb;
+    const BlockQ4_K* u_row = static_cast<const BlockQ4_K*>(up_ptrs[g])   + static_cast<size_t>(row) * nb;
+
+    for (int p0 = beg; p0 < end; p0 += 4) {
+        const int m = min(4, end - p0);
+        float ag[4] = {0, 0, 0, 0};
+        float au[4] = {0, 0, 0, 0};
+        tile4_dot_q4k_q8_1(g_row, X_q8_1, pair_tok_idx + p0, m, H, lane, ag);
+        tile4_dot_q4k_q8_1(u_row, X_q8_1, pair_tok_idx + p0, m, H, lane, au);
+        for (int ti = 0; ti < m; ++ti) {
+            float gv = wave32_sum(ag[ti]);
+            float uv = wave32_sum(au[ti]);
+            if (lane == 0) inter_buf[static_cast<size_t>(p0 + ti) * FFN + row] = silu_f(gv) * uv;
+        }
+    }
+}
+
+template <TensorType DownT>
+__global__ void grouped_moe_stage2_t4_kernel(
+    const void* const* __restrict__ down_ptrs,
+    const int32_t* __restrict__ group_offsets,
+    const int32_t* __restrict__ pair_tok_idx,
+    const float* __restrict__ pair_weights,
+    const float* __restrict__ inter_buf,
+    float* __restrict__ out_accum_f32,
+    int n_active, int H, int FFN) {
+    const int row  = blockIdx.x * kWaves + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int g    = blockIdx.y;
+    if (row >= H || g >= n_active) return;
+
+    const int beg = group_offsets[g];
+    const int end = group_offsets[g + 1];
+
+    for (int p0 = beg; p0 < end; p0 += 4) {
+        const int m = min(4, end - p0);
+        float acc[4] = {0, 0, 0, 0};
+        if constexpr (DownT == TensorType::Q5_1) {
+            const int nb = FFN >> 5;
+            const auto* rptr = static_cast<const BlockQ5_1*>(down_ptrs[g]) + static_cast<size_t>(row) * nb;
+            const int sub = lane >> 2, q4 = lane & 3, off = q4 << 2;
+            for (int b = sub; b < nb; b += 8) {
+                const BlockQ5_1& blk = rptr[b];
+                const float d = fp16_to_f32(blk.d), mn = fp16_to_f32(blk.m);
+                const uint32_t qh = *reinterpret_cast<const uint32_t*>(blk.qh);
+                const uint32_t qs4 = reinterpret_cast<const uint32_t*>(blk.qs)[q4];
+                const uint32_t h0 = qh >> off, h1 = qh >> (16 + off);
+                const float w0 = fmaf(d, float(((qs4 >>  0) & 0x0Fu) | (((h0 >> 0) & 1u) << 4)), mn);
+                const float w1 = fmaf(d, float(((qs4 >>  8) & 0x0Fu) | (((h0 >> 1) & 1u) << 4)), mn);
+                const float w2 = fmaf(d, float(((qs4 >> 16) & 0x0Fu) | (((h0 >> 2) & 1u) << 4)), mn);
+                const float w3 = fmaf(d, float(((qs4 >> 24) & 0x0Fu) | (((h0 >> 3) & 1u) << 4)), mn);
+                const float w4 = fmaf(d, float(((qs4 >>  4) & 0x0Fu) | (((h1 >> 0) & 1u) << 4)), mn);
+                const float w5 = fmaf(d, float(((qs4 >> 12) & 0x0Fu) | (((h1 >> 1) & 1u) << 4)), mn);
+                const float w6 = fmaf(d, float(((qs4 >> 20) & 0x0Fu) | (((h1 >> 2) & 1u) << 4)), mn);
+                const float w7 = fmaf(d, float(((qs4 >> 28) & 0x0Fu) | (((h1 >> 3) & 1u) << 4)), mn);
+                const int base_k = b << 5;
+                for (int ti = 0; ti < m; ++ti) {
+                    const float* inp = inter_buf + static_cast<size_t>(p0 + ti) * FFN;
+                    const float4 x0 = load_f4(inp, base_k + off);
+                    const float4 x1 = load_f4(inp, base_k + 16 + off);
+                    float s = acc[ti];
+                    s = fmaf(w0, x0.x, s); s = fmaf(w1, x0.y, s); s = fmaf(w2, x0.z, s); s = fmaf(w3, x0.w, s);
+                    s = fmaf(w4, x1.x, s); s = fmaf(w5, x1.y, s); s = fmaf(w6, x1.z, s); s = fmaf(w7, x1.w, s);
+                    acc[ti] = s;
+                }
+            }
+        } else { // Q8_0
+            const int nb = FFN >> 5;
+            const auto* rptr = static_cast<const BlockQ8_0*>(down_ptrs[g]) + static_cast<size_t>(row) * nb;
+            const int sub = lane >> 2, q8 = (lane & 3) << 3;
+            for (int b = sub; b < nb; b += 8) {
+                const BlockQ8_0& blk = rptr[b];
+                const float d = fp16_to_f32(blk.d);
+                const uint2 raw = *reinterpret_cast<const uint2*>(blk.qs + q8);
+                const int8_t* qp = reinterpret_cast<const int8_t*>(&raw);
+                const float w0 = d * float(qp[0]), w1 = d * float(qp[1]), w2 = d * float(qp[2]), w3 = d * float(qp[3]);
+                const float w4 = d * float(qp[4]), w5 = d * float(qp[5]), w6 = d * float(qp[6]), w7 = d * float(qp[7]);
+                const int k_off = (b << 5) + q8;
+                for (int ti = 0; ti < m; ++ti) {
+                    const float* inp = inter_buf + static_cast<size_t>(p0 + ti) * FFN + k_off;
+                    const float4 x0 = load_f4(inp, 0), x1 = load_f4(inp, 4);
+                    float s = acc[ti];
+                    s = fmaf(w0, x0.x, s); s = fmaf(w1, x0.y, s); s = fmaf(w2, x0.z, s); s = fmaf(w3, x0.w, s);
+                    s = fmaf(w4, x1.x, s); s = fmaf(w5, x1.y, s); s = fmaf(w6, x1.z, s); s = fmaf(w7, x1.w, s);
+                    acc[ti] = s;
+                }
+            }
+        }
+        for (int ti = 0; ti < m; ++ti) {
+            float v = wave32_sum(acc[ti]);
+            if (lane == 0) {
+                const int tok = pair_tok_idx[p0 + ti];
+                const float rw = pair_weights[p0 + ti];
+                atomicAdd(out_accum_f32 + static_cast<size_t>(tok) * H + row, rw * v);
+            }
+        }
+    }
+}
+
+} // namespace
+
+void launch_grouped_moe_experts_t4_q8_1(
+    TensorType gate_type, const void* const* gate_ptrs,
+    TensorType up_type,   const void* const* up_ptrs,
+    TensorType down_type, const void* const* down_ptrs,
+    const int32_t* group_offsets, const int32_t* pair_tok_idx, const float* pair_weights,
+    const BlockQ8_1* X_q8_1, const __half* X_fp16,
+    float* inter_buf, float* out_accum_f32,
+    int n_active, int H, int FFN, hipStream_t stream) {
+    if (n_active <= 0) return;
+    if (gate_type != TensorType::Q4_K || up_type != TensorType::Q4_K ||
+        (down_type != TensorType::Q5_1 && down_type != TensorType::Q8_0)) {
+        launch_grouped_moe_experts(gate_type, gate_ptrs, up_type, up_ptrs, down_type, down_ptrs,
+                                   group_offsets, pair_tok_idx, pair_weights, nullptr, 0, 1000000,
+                                   X_fp16, inter_buf, out_accum_f32, n_active, H, FFN, stream);
+        return;
+    }
+    dim3 block(kWaves * 32);
+    hipLaunchKernelGGL(grouped_moe_stage1_t4_q4k_q8_1_kernel, dim3((FFN + kWaves - 1) / kWaves, n_active), block, 0, stream,
+                       gate_ptrs, up_ptrs, group_offsets, pair_tok_idx, X_q8_1, inter_buf, n_active, H, FFN);
+    if (down_type == TensorType::Q5_1) {
+        hipLaunchKernelGGL((grouped_moe_stage2_t4_kernel<TensorType::Q5_1>), dim3((H + kWaves - 1) / kWaves, n_active), block, 0, stream,
+                           down_ptrs, group_offsets, pair_tok_idx, pair_weights, inter_buf, out_accum_f32, n_active, H, FFN);
+    } else {
+        hipLaunchKernelGGL((grouped_moe_stage2_t4_kernel<TensorType::Q8_0>), dim3((H + kWaves - 1) / kWaves, n_active), block, 0, stream,
+                           down_ptrs, group_offsets, pair_tok_idx, pair_weights, inter_buf, out_accum_f32, n_active, H, FFN);
+    }
+}
+
 } // namespace uka::kernels

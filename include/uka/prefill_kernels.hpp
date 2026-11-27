@@ -233,4 +233,14 @@ void launch_shared_gate_up_swiglu_uka_q8_t4(
     const void* W_gate_uka_q8, const void* W_up_uka_q8,
     const float* X, float* out, int FFN, int H, hipStream_t stream);
 
+// Ultra-fast T<=4 Grouped MoE using BlockQ8_1 + hardware sudot4 (half register pressure = 2x occupancy!)
+void launch_grouped_moe_experts_t4_q8_1(
+    TensorType gate_type, const void* const* gate_ptrs,
+    TensorType up_type,   const void* const* up_ptrs,
+    TensorType down_type, const void* const* down_ptrs,
+    const int32_t* group_offsets, const int32_t* pair_tok_idx, const float* pair_weights,
+    const BlockQ8_1* X_q8_1, const __half* X_fp16,
+    float* inter_buf, float* out_accum_f32,
+    int n_active, int H, int FFN, hipStream_t stream);
+
 } // namespace uka::kernels

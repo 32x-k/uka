@@ -234,6 +234,7 @@ private:
     float *vb_alpha_ = nullptr, *vb_beta_ = nullptr, *vb_ggate_ = nullptr;
     float *vb_qfull_ = nullptr, *vb_kraw_ = nullptr, *vb_vraw_ = nullptr, *vb_attn_ = nullptr;
     __half *vb_qfp16_ = nullptr, *vb_xfp16_ = nullptr;
+    BlockQ8_1* vb_xq8_1_ = nullptr;
     float *vb_ple_emb_ = nullptr, *vb_ple_key_ = nullptr, *vb_ple_qry_ = nullptr, *vb_ple_val_ = nullptr;
     float *vb_ple_g_ = nullptr, *vb_ple_gated_ = nullptr, *vb_ple_norm_ = nullptr;
     float *vb_rlogits_ = nullptr, *vb_sh_g_ = nullptr, *vb_sh_u_ = nullptr, *vb_sh_out_ = nullptr;
@@ -245,8 +246,9 @@ private:
     void *vs_d0_ = nullptr, *vs_d1_ = nullptr;
     float *vc_inter_ = nullptr, *vc_out_f32_ = nullptr;
     // Pinned host pointers inside v_shared_ (fixed addresses for HIP Graph capture!)
-    __half*  vs_x_fp16_    = nullptr;
-    __half*  vs_cold_fp16_ = nullptr;
+    __half*    vs_x_fp16_    = nullptr;
+    BlockQ8_1* vs_x_q8_1_    = nullptr;
+    __half*    vs_cold_fp16_ = nullptr;
     int32_t* vs_rids_      = nullptr;
     float*   vs_rw_        = nullptr;
     const void** vs_cgate_ = nullptr;
