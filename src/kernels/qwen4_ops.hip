@@ -2006,4 +2006,261 @@ void launch_fused_cold_moe_generic_q8_1(
     }
 }
 
+// ============================================================================
+// 16B-Aligned Coalesced UKA_Q8 Fused Decode Kernels (512B contiguous wave load!)
+// ============================================================================
+
+namespace {
+
+__device__ __forceinline__ float dot_uka_q8_f32_op(
+    const int8_t* __restrict__ w_qs_row,
+    const uint16_t* __restrict__ w_sc_row,
+    const float* __restrict__ x,
+    int nb, int lane) {
+    const int blk_sub = lane >> 1;       // 0..15 (16 blocks in parallel)
+    const int half_b  = (lane & 1) << 4; // 0 or 16
+    float acc = 0.0f;
+    for (int b = blk_sub; b < nb; b += 16) {
+        const int base_k = (b << 5) + half_b;
+        const uint4 raw = *reinterpret_cast<const uint4*>(w_qs_row + base_k);
+        const float d   = fp16_bits_to_f32(w_sc_row[b]);
+        const float4 x0 = load_x4_f32_op(x, base_k + 0);
+        const float4 x1 = load_x4_f32_op(x, base_k + 4);
+        const float4 x2 = load_x4_f32_op(x, base_k + 8);
+        const float4 x3 = load_x4_f32_op(x, base_k + 12);
+        const int8_t* q = reinterpret_cast<const int8_t*>(&raw);
+        float s = 0.0f;
+        s = fmaf(float(q[ 0]), x0.x, s); s = fmaf(float(q[ 1]), x0.y, s);
+        s = fmaf(float(q[ 2]), x0.z, s); s = fmaf(float(q[ 3]), x0.w, s);
+        s = fmaf(float(q[ 4]), x1.x, s); s = fmaf(float(q[ 5]), x1.y, s);
+        s = fmaf(float(q[ 6]), x1.z, s); s = fmaf(float(q[ 7]), x1.w, s);
+        s = fmaf(float(q[ 8]), x2.x, s); s = fmaf(float(q[ 9]), x2.y, s);
+        s = fmaf(float(q[10]), x2.z, s); s = fmaf(float(q[11]), x2.w, s);
+        s = fmaf(float(q[12]), x3.x, s); s = fmaf(float(q[13]), x3.y, s);
+        s = fmaf(float(q[14]), x3.z, s); s = fmaf(float(q[15]), x3.w, s);
+        acc = fmaf(d, s, acc);
+    }
+    return wave32_sum(acc);
+}
+
+__global__ void gemv_uka_q8_pair_kernel(
+    const int8_t* __restrict__ W0_qs, const uint16_t* __restrict__ W0_sc, float* __restrict__ y0, int N0,
+    const int8_t* __restrict__ W1_qs, const uint16_t* __restrict__ W1_sc, float* __restrict__ y1, int N1,
+    const float* __restrict__ x, int K) {
+    const int row  = blockIdx.x * kWaves + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int nb   = K >> 5;
+    if (row < N0) {
+        float s = dot_uka_q8_f32_op(W0_qs + static_cast<size_t>(row) * K, W0_sc + static_cast<size_t>(row) * nb, x, nb, lane);
+        if (lane == 0) y0[row] = s;
+    } else {
+        const int r1 = row - N0;
+        if (r1 < N1) {
+            float s = dot_uka_q8_f32_op(W1_qs + static_cast<size_t>(r1) * K, W1_sc + static_cast<size_t>(r1) * nb, x, nb, lane);
+            if (lane == 0) y1[r1] = s;
+        }
+    }
+}
+
+__global__ void gemv_uka_q8_triple_kernel(
+    const int8_t* __restrict__ W0_qs, const uint16_t* __restrict__ W0_sc, float* __restrict__ y0, int N0,
+    const int8_t* __restrict__ W1_qs, const uint16_t* __restrict__ W1_sc, float* __restrict__ y1, int N1,
+    const int8_t* __restrict__ W2_qs, const uint16_t* __restrict__ W2_sc, float* __restrict__ y2, int N2,
+    const float* __restrict__ x, int K) {
+    const int row  = blockIdx.x * kWaves + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int nb   = K >> 5;
+    if (row < N0) {
+        float s = dot_uka_q8_f32_op(W0_qs + static_cast<size_t>(row) * K, W0_sc + static_cast<size_t>(row) * nb, x, nb, lane);
+        if (lane == 0) y0[row] = s;
+    } else if (row < N0 + N1) {
+        const int r1 = row - N0;
+        float s = dot_uka_q8_f32_op(W1_qs + static_cast<size_t>(r1) * K, W1_sc + static_cast<size_t>(r1) * nb, x, nb, lane);
+        if (lane == 0) y1[r1] = s;
+    } else {
+        const int r2 = row - N0 - N1;
+        if (r2 < N2) {
+            float s = dot_uka_q8_f32_op(W2_qs + static_cast<size_t>(r2) * K, W2_sc + static_cast<size_t>(r2) * nb, x, nb, lane);
+            if (lane == 0) y2[r2] = s;
+        }
+    }
+}
+
+__global__ void hc_down_silu_inject_uka_q8_kernel(
+    const int8_t* __restrict__ W_qs,
+    const uint16_t* __restrict__ W_sc,
+    const float* __restrict__ W_inj,
+    const float* __restrict__ xn_f32,
+    float* __restrict__ lo_out,
+    float* __restrict__ inj_out,
+    int hc_lr, int hc_dim, int hc, float inv_hc) {
+    __shared__ float s_wave[8];
+    const int row  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+
+    if (row < hc_lr) {
+        const int nb = hc_dim >> 5;
+        const int8_t* w_qs_row = W_qs + static_cast<size_t>(row) * hc_dim;
+        const uint16_t* w_sc_row = W_sc + static_cast<size_t>(row) * nb;
+        const int blk_sub = lane >> 1;
+        const int half_b  = (lane & 1) << 4;
+        float acc = 0.0f;
+        for (int b = wave * 16 + blk_sub; b < nb; b += 128) {
+            const int base_k = (b << 5) + half_b;
+            const uint4 raw = *reinterpret_cast<const uint4*>(w_qs_row + base_k);
+            const float d   = fp16_bits_to_f32(w_sc_row[b]);
+            const float4 x0 = load_x4_f32_op(xn_f32, base_k + 0);
+            const float4 x1 = load_x4_f32_op(xn_f32, base_k + 4);
+            const float4 x2 = load_x4_f32_op(xn_f32, base_k + 8);
+            const float4 x3 = load_x4_f32_op(xn_f32, base_k + 12);
+            const int8_t* q = reinterpret_cast<const int8_t*>(&raw);
+            float s = 0.0f;
+            s = fmaf(float(q[ 0]), x0.x, s); s = fmaf(float(q[ 1]), x0.y, s);
+            s = fmaf(float(q[ 2]), x0.z, s); s = fmaf(float(q[ 3]), x0.w, s);
+            s = fmaf(float(q[ 4]), x1.x, s); s = fmaf(float(q[ 5]), x1.y, s);
+            s = fmaf(float(q[ 6]), x1.z, s); s = fmaf(float(q[ 7]), x1.w, s);
+            s = fmaf(float(q[ 8]), x2.x, s); s = fmaf(float(q[ 9]), x2.y, s);
+            s = fmaf(float(q[10]), x2.z, s); s = fmaf(float(q[11]), x2.w, s);
+            s = fmaf(float(q[12]), x3.x, s); s = fmaf(float(q[13]), x3.y, s);
+            s = fmaf(float(q[14]), x3.z, s); s = fmaf(float(q[15]), x3.w, s);
+            acc = fmaf(d, s, acc);
+        }
+        acc = wave32_sum(acc);
+        if (lane == 0) s_wave[wave] = acc;
+        __syncthreads();
+        if (wave == 0) {
+            float v = wave32_sum((lane < 8) ? s_wave[lane] : 0.0f);
+            if (lane == 0) lo_out[row] = silu_f(v * inv_hc);
+        }
+    } else if (W_inj != nullptr) {
+        const int c = row - hc_lr;
+        if (c >= hc) return;
+        const int K4 = hc_dim >> 2;
+        const float4* r4 = reinterpret_cast<const float4*>(W_inj + static_cast<size_t>(c) * hc_dim);
+        const float4* x4 = reinterpret_cast<const float4*>(xn_f32);
+        float acc = 0.0f;
+        for (int k = tid; k < K4; k += 256) {
+            const float4 wv = r4[k];
+            const float4 xv = x4[k];
+            acc = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, acc))));
+        }
+        acc = wave32_sum(acc);
+        if (lane == 0) s_wave[wave] = acc;
+        __syncthreads();
+        if (wave == 0) {
+            float v = wave32_sum((lane < 8) ? s_wave[lane] : 0.0f);
+            if (lane == 0) inj_out[c] = v;
+        }
+    }
+}
+
+__global__ void hc_up_pre_gated_uka_q8_kernel(
+    const int8_t* __restrict__ W_qs,
+    const uint16_t* __restrict__ W_sc,
+    const float* __restrict__ lo,
+    const float* __restrict__ xn,
+    float* __restrict__ mixed_out,
+    int H, int hc, int hc_lr) {
+    const int wave_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int d       = blockIdx.x * kWaves + wave_id;
+    if (d >= H) return;
+    const int nb = hc_lr >> 5;
+    float sum = 0.0f;
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        if (c < hc) {
+            const size_t row = static_cast<size_t>(c) * H + d;
+            float g = dot_uka_q8_f32_op(W_qs + row * hc_lr, W_sc + row * nb, lo, nb, lane);
+            if (lane == 0) sum = fmaf(xn[row], sigmoid_f(g), sum);
+        }
+    }
+    if (lane == 0) mixed_out[d] = sum / float(hc);
+}
+
+__global__ void shared_gate_up_swiglu_uka_q8_kernel(
+    const int8_t* __restrict__ Wg_qs, const uint16_t* __restrict__ Wg_sc,
+    const int8_t* __restrict__ Wu_qs, const uint16_t* __restrict__ Wu_sc,
+    const float* __restrict__ x, float* __restrict__ out, int FFN, int H) {
+    const int row  = blockIdx.x * kWaves + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= FFN) return;
+    const int nb = H >> 5;
+    float g = dot_uka_q8_f32_op(Wg_qs + static_cast<size_t>(row) * H, Wg_sc + static_cast<size_t>(row) * nb, x, nb, lane);
+    float u = dot_uka_q8_f32_op(Wu_qs + static_cast<size_t>(row) * H, Wu_sc + static_cast<size_t>(row) * nb, x, nb, lane);
+    if (lane == 0) out[row] = silu_f(g) * u;
+}
+
+} // namespace
+
+void launch_gemv_uka_q8_pair(
+    const void* W0, float* y0, int N0,
+    const void* W1, float* y1, int N1,
+    const float* x, int K, hipStream_t stream) {
+    const int8_t* w0q = static_cast<const int8_t*>(W0);
+    const uint16_t* w0s = reinterpret_cast<const uint16_t*>(w0q + static_cast<size_t>(N0) * K);
+    const int8_t* w1q = static_cast<const int8_t*>(W1);
+    const uint16_t* w1s = reinterpret_cast<const uint16_t*>(w1q + static_cast<size_t>(N1) * K);
+    const int total = N0 + N1;
+    hipLaunchKernelGGL(gemv_uka_q8_pair_kernel, dim3((total + kWaves - 1) / kWaves), dim3(kWaves * 32), 0, stream,
+                       w0q, w0s, y0, N0, w1q, w1s, y1, N1, x, K);
+}
+
+void launch_gemv_uka_q8_triple(
+    const void* W0, float* y0, int N0,
+    const void* W1, float* y1, int N1,
+    const void* W2, float* y2, int N2,
+    const float* x, int K, hipStream_t stream) {
+    const int8_t* w0q = static_cast<const int8_t*>(W0);
+    const uint16_t* w0s = reinterpret_cast<const uint16_t*>(w0q + static_cast<size_t>(N0) * K);
+    const int8_t* w1q = static_cast<const int8_t*>(W1);
+    const uint16_t* w1s = reinterpret_cast<const uint16_t*>(w1q + static_cast<size_t>(N1) * K);
+    const int8_t* w2q = static_cast<const int8_t*>(W2);
+    const uint16_t* w2s = reinterpret_cast<const uint16_t*>(w2q + static_cast<size_t>(N2) * K);
+    const int total = N0 + N1 + N2;
+    hipLaunchKernelGGL(gemv_uka_q8_triple_kernel, dim3((total + kWaves - 1) / kWaves), dim3(kWaves * 32), 0, stream,
+                       w0q, w0s, y0, N0, w1q, w1s, y1, N1, w2q, w2s, y2, N2, x, K);
+}
+
+void launch_hc_down_silu_inject_uka_q8(
+    const void* W_down_uka_q8, const float* W_inject_f32,
+    const float* xn_f32, float* lo_out, float* inject_out,
+    int hc_lr, int hc_dim, int hc, hipStream_t stream) {
+    const int8_t* wq = static_cast<const int8_t*>(W_down_uka_q8);
+    const uint16_t* ws = reinterpret_cast<const uint16_t*>(wq + static_cast<size_t>(hc_lr) * hc_dim);
+    hipLaunchKernelGGL(hc_down_silu_inject_uka_q8_kernel, dim3(hc_lr + hc), dim3(256), 0, stream,
+                       wq, ws, W_inject_f32, xn_f32, lo_out, inject_out, hc_lr, hc_dim, hc, 1.0f / float(hc));
+}
+
+void launch_hc_down_silu_uka_q8(
+    const void* W_down_uka_q8, const float* xn_f32, float* lo_out,
+    int hc_lr, int hc_dim, int hc, hipStream_t stream) {
+    const int8_t* wq = static_cast<const int8_t*>(W_down_uka_q8);
+    const uint16_t* ws = reinterpret_cast<const uint16_t*>(wq + static_cast<size_t>(hc_lr) * hc_dim);
+    hipLaunchKernelGGL(hc_down_silu_inject_uka_q8_kernel, dim3(hc_lr), dim3(256), 0, stream,
+                       wq, ws, nullptr, xn_f32, lo_out, nullptr, hc_lr, hc_dim, 0, 1.0f / float(hc));
+}
+
+void launch_hc_up_pre_gated_uka_q8(
+    const void* W_up_uka_q8, const float* lo, const float* xn, float* mixed_out,
+    int H, int hc, int hc_lr, hipStream_t stream) {
+    const int8_t* wq = static_cast<const int8_t*>(W_up_uka_q8);
+    const uint16_t* ws = reinterpret_cast<const uint16_t*>(wq + static_cast<size_t>(H) * hc * hc_lr);
+    hipLaunchKernelGGL(hc_up_pre_gated_uka_q8_kernel, dim3((H + kWaves - 1) / kWaves), dim3(kWaves * 32), 0, stream,
+                       wq, ws, lo, xn, mixed_out, H, hc, hc_lr);
+}
+
+void launch_shared_gate_up_swiglu_uka_q8(
+    const void* W_gate_uka_q8, const void* W_up_uka_q8,
+    const float* x, float* out, int FFN, int H, hipStream_t stream) {
+    const int8_t* wgq = static_cast<const int8_t*>(W_gate_uka_q8);
+    const uint16_t* wgs = reinterpret_cast<const uint16_t*>(wgq + static_cast<size_t>(FFN) * H);
+    const int8_t* wuq = static_cast<const int8_t*>(W_up_uka_q8);
+    const uint16_t* wus = reinterpret_cast<const uint16_t*>(wuq + static_cast<size_t>(FFN) * H);
+    hipLaunchKernelGGL(shared_gate_up_swiglu_uka_q8_kernel, dim3((FFN + kWaves - 1) / kWaves), dim3(kWaves * 32), 0, stream,
+                       wgq, wgs, wuq, wus, x, out, FFN, H);
+}
+
 } // namespace uka::kernels

@@ -140,8 +140,8 @@ bool UkaEngine::upload_tensor(const std::string& name, DeviceTensor& dst, std::s
         return false;
     }
 
-    // Optional UKA_Q8 repack (enable via UKA_REPACK_Q8=1; raw Q8_0 already hits 594 GB/s without per-call x-quant)
-    const bool do_repack = (std::getenv("UKA_REPACK_Q8") != nullptr) &&
+    // Automatic UKA_Q8 16B-aligned coalesced repack (512B contiguous wave load, 0 extra VRAM, 0 x-quant!)
+    const bool do_repack = (std::getenv("UKA_NO_REPACK_Q8") == nullptr) &&
                            (t->type == TensorType::Q8_0) && (t->ndims == 2) &&
                            (name != "token_embd.weight") && ((t->dims[0] & 31) == 0);
     if (do_repack) {
@@ -513,10 +513,16 @@ void UkaEngine::record_layer_pre(int l, hipStream_t ps) {
         kernels::launch_ple_history_advance(ple_hist_dev_, d_ple_norm_, hc_dim, ps);
     }
 
-    // Half 1: Fused HC read (hc_down_silu + hc_inject in 1 launch!) -> GDN or QSA -> HC write
+    // Half 1: Fused HC read (16B-aligned UKA_Q8 + fused hc_inject!) -> GDN or QSA -> HC write
     kernels::launch_rms_norm_grouped(d_R_, static_cast<const float*>(lw.hc_attn_norm.ptr), d_xn_, H, hc, hc, eps, ps);
-    if (lw.hc_attn_down.type == TensorType::Q8_0 && lw.hc_attn_up.type == TensorType::Q8_0 &&
+    if (lw.hc_attn_down.type == TensorType::UKA_Q8 && lw.hc_attn_up.type == TensorType::UKA_Q8 &&
         lw.hc_attn_inject.type == TensorType::F32) {
+        kernels::launch_hc_down_silu_inject_uka_q8(lw.hc_attn_down.ptr,
+                                                   static_cast<const float*>(lw.hc_attn_inject.ptr),
+                                                   d_xn_, d_lo_, d_inject_, hc_lr, hc_dim, hc, ps);
+        kernels::launch_hc_up_pre_gated_uka_q8(lw.hc_attn_up.ptr, d_lo_, d_xn_, d_mixed_, H, hc, hc_lr, ps);
+    } else if (lw.hc_attn_down.type == TensorType::Q8_0 && lw.hc_attn_up.type == TensorType::Q8_0 &&
+               lw.hc_attn_inject.type == TensorType::F32) {
         kernels::launch_hc_down_silu_inject_q8_0(lw.hc_attn_down.ptr,
                                                  static_cast<const float*>(lw.hc_attn_inject.ptr),
                                                  d_xn_, d_lo_, d_inject_, hc_lr, hc_dim, hc, ps);
@@ -533,7 +539,11 @@ void UkaEngine::record_layer_pre(int l, hipStream_t ps) {
         const int n_head = static_cast<int>(cfg.head_count);
         const int n_kv   = static_cast<int>(cfg.head_count_kv);
         const int hd     = static_cast<int>(cfg.key_length);
-        if (lw.attn_q.type == TensorType::Q8_0 && lw.attn_k.type == TensorType::Q8_0 && lw.attn_v.type == TensorType::Q8_0) {
+        if (lw.attn_q.type == TensorType::UKA_Q8 && lw.attn_k.type == TensorType::UKA_Q8 && lw.attn_v.type == TensorType::UKA_Q8) {
+            kernels::launch_gemv_uka_q8_triple(lw.attn_q.ptr, d_q_full_, n_head * 2 * hd,
+                                               lw.attn_k.ptr, d_k_raw_,  n_kv * hd,
+                                               lw.attn_v.ptr, d_v_raw_,  n_kv * hd, d_mixed_, H, ps);
+        } else if (lw.attn_q.type == TensorType::Q8_0 && lw.attn_k.type == TensorType::Q8_0 && lw.attn_v.type == TensorType::Q8_0) {
             kernels::launch_gemv_q8_0_triple(lw.attn_q.ptr, d_q_full_, n_head * 2 * hd,
                                              lw.attn_k.ptr, d_k_raw_,  n_kv * hd,
                                              lw.attn_v.ptr, d_v_raw_,  n_kv * hd, d_mixed_, H, ps);
@@ -557,7 +567,10 @@ void UkaEngine::record_layer_pre(int l, hipStream_t ps) {
         const int h_v = static_cast<int>(cfg.ssm_time_step_rank);
         const int V   = static_cast<int>(cfg.ssm_inner_size);
         const int qk  = S * h_k;
-        if (lw.attn_qkv.type == TensorType::Q8_0 && lw.attn_gate.type == TensorType::Q8_0) {
+        if (lw.attn_qkv.type == TensorType::UKA_Q8 && lw.attn_gate.type == TensorType::UKA_Q8) {
+            kernels::launch_gemv_uka_q8_pair(lw.attn_qkv.ptr, d_qkv_, 10240,
+                                             lw.attn_gate.ptr, d_z_, V, d_mixed_, H, ps);
+        } else if (lw.attn_qkv.type == TensorType::Q8_0 && lw.attn_gate.type == TensorType::Q8_0) {
             kernels::launch_gemv_q8_0_pair(lw.attn_qkv.ptr, d_qkv_, 10240,
                                            lw.attn_gate.ptr, d_z_, V, d_mixed_, H, ps);
         } else {
@@ -581,8 +594,14 @@ void UkaEngine::record_layer_pre(int l, hipStream_t ps) {
 
     // Half 2 pre-MoE: Fused HC read (including hc_ffn_inject!) + Router Top-10 + Q8_1 activation publish
     kernels::launch_rms_norm_grouped(d_R_, static_cast<const float*>(lw.hc_ffn_norm.ptr), d_xn_, H, hc, hc, eps, ps);
-    if (lw.hc_ffn_down.type == TensorType::Q8_0 && lw.hc_ffn_up.type == TensorType::Q8_0 &&
+    if (lw.hc_ffn_down.type == TensorType::UKA_Q8 && lw.hc_ffn_up.type == TensorType::UKA_Q8 &&
         lw.hc_ffn_inject.type == TensorType::F32) {
+        kernels::launch_hc_down_silu_inject_uka_q8(lw.hc_ffn_down.ptr,
+                                                   static_cast<const float*>(lw.hc_ffn_inject.ptr),
+                                                   d_xn_, d_lo_, d_inject_, hc_lr, hc_dim, hc, ps);
+        kernels::launch_hc_up_pre_gated_uka_q8(lw.hc_ffn_up.ptr, d_lo_, d_xn_, d_mixed_, H, hc, hc_lr, ps);
+    } else if (lw.hc_ffn_down.type == TensorType::Q8_0 && lw.hc_ffn_up.type == TensorType::Q8_0 &&
+               lw.hc_ffn_inject.type == TensorType::F32) {
         kernels::launch_hc_down_silu_inject_q8_0(lw.hc_ffn_down.ptr,
                                                  static_cast<const float*>(lw.hc_ffn_inject.ptr),
                                                  d_xn_, d_lo_, d_inject_, hc_lr, hc_dim, hc, ps);
@@ -613,7 +632,10 @@ void UkaEngine::record_layer_shared(int l, hipStream_t ps) {
     const int H = static_cast<int>(cfg.embedding_length);
     const int FFN = static_cast<int>(cfg.expert_ffn_length);
 
-    if (lw.ffn_gate_shexp.type == TensorType::Q8_0 && lw.ffn_up_shexp.type == TensorType::Q8_0) {
+    if (lw.ffn_gate_shexp.type == TensorType::UKA_Q8 && lw.ffn_up_shexp.type == TensorType::UKA_Q8) {
+        kernels::launch_shared_gate_up_swiglu_uka_q8(lw.ffn_gate_shexp.ptr, lw.ffn_up_shexp.ptr,
+                                                     d_mixed_, d_sh_gate_, FFN, H, ps);
+    } else if (lw.ffn_gate_shexp.type == TensorType::Q8_0 && lw.ffn_up_shexp.type == TensorType::Q8_0) {
         kernels::launch_shared_gate_up_swiglu_q8_1(lw.ffn_gate_shexp.ptr, lw.ffn_up_shexp.ptr,
                                                    d_x_q8_1_, d_sh_gate_, FFN, H, ps);
     } else {
@@ -634,7 +656,10 @@ void UkaEngine::record_lm_head(hipStream_t ps) {
     const float eps = cfg.rms_eps;
 
     kernels::launch_rms_norm_grouped(d_R_, static_cast<const float*>(w_out_hc_norm_.ptr), d_xn_, H, hc, hc, eps, ps);
-    if (w_out_hc_down_.type == TensorType::Q8_0 && w_out_hc_up_.type == TensorType::Q8_0) {
+    if (w_out_hc_down_.type == TensorType::UKA_Q8 && w_out_hc_up_.type == TensorType::UKA_Q8) {
+        kernels::launch_hc_down_silu_uka_q8(w_out_hc_down_.ptr, d_xn_, d_lo_, hc_lr, hc_dim, hc, ps);
+        kernels::launch_hc_up_pre_gated_uka_q8(w_out_hc_up_.ptr, d_lo_, d_xn_, d_mixed_, H, hc, hc_lr, ps);
+    } else if (w_out_hc_down_.type == TensorType::Q8_0 && w_out_hc_up_.type == TensorType::Q8_0) {
         kernels::launch_hc_down_silu_q8_0(w_out_hc_down_.ptr, d_xn_, d_lo_, hc_lr, hc_dim, hc, ps);
         kernels::launch_hc_up_pre_gated_q8_0(w_out_hc_up_.ptr, d_lo_, d_xn_, d_mixed_, H, hc, hc_lr, ps);
     } else {

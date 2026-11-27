@@ -228,6 +228,56 @@ void launch_gemv_q8_0_triple(
     const void* W2, float* y2, int N2,
     const float* x, int K, hipStream_t stream);
 
+void launch_gemv_uka_q8_pair(
+    const void* W0, float* y0, int N0,
+    const void* W1, float* y1, int N1,
+    const float* x, int K, hipStream_t stream);
+
+void launch_gemv_uka_q8_triple(
+    const void* W0, float* y0, int N0,
+    const void* W1, float* y1, int N1,
+    const void* W2, float* y2, int N2,
+    const float* x, int K, hipStream_t stream);
+
+void launch_hc_down_silu_inject_uka_q8(
+    const void* W_down_uka_q8,
+    const float* W_inject_f32,
+    const float* xn_f32,
+    float* lo_out,
+    float* inject_out,
+    int hc_lr,
+    int hc_dim,
+    int hc,
+    hipStream_t stream);
+
+void launch_hc_down_silu_uka_q8(
+    const void* W_down_uka_q8,
+    const float* xn_f32,
+    float* lo_out,
+    int hc_lr,
+    int hc_dim,
+    int hc,
+    hipStream_t stream);
+
+void launch_hc_up_pre_gated_uka_q8(
+    const void* W_up_uka_q8,
+    const float* lo,
+    const float* xn,
+    float* mixed_out,
+    int H,
+    int hc,
+    int hc_lr,
+    hipStream_t stream);
+
+void launch_shared_gate_up_swiglu_uka_q8(
+    const void* W_gate_uka_q8,
+    const void* W_up_uka_q8,
+    const float* x,
+    float* out,
+    int FFN,
+    int H,
+    hipStream_t stream);
+
 // Fast GPU argmax over vocab logits
 void launch_argmax_f32(const float* logits, int n, int32_t* out_id, hipStream_t stream);
 
