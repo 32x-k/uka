@@ -139,6 +139,24 @@ void launch_qsa_prefill_attn_gated(
     float scale,
     hipStream_t stream);
 
+// Device-pos0 variants of QSA batch kernels (for HIP Graph capture of speculative verify!)
+void launch_qsa_k_norm_rope_append_batch_devpos(
+    const float* k_raw, const float* v_raw, const float* k_norm,
+    __half* k_cache, __half* v_cache,
+    int T, int n_kv, int hd, int n_rot, const int32_t* pos0_ptr, int max_seq,
+    float freq_base, float eps, hipStream_t stream);
+
+void launch_qsa_q_norm_rope_batch_devpos(
+    const float* q_full, const float* q_norm, __half* q_out_fp16,
+    int T, int n_head, int hd, int n_rot, const int32_t* pos0_ptr,
+    float freq_base, float eps, hipStream_t stream);
+
+void launch_qsa_prefill_attn_gated_devpos(
+    const __half* q_fp16, const float* q_full,
+    const __half* k_cache, const __half* v_cache, float* out_f32,
+    int T, int n_head, int n_kv, int hd, const int32_t* pos0_ptr, int max_seq,
+    float scale, hipStream_t stream);
+
 // Batched MoE Router + Shared + Grouped Experts
 void launch_router_top10_batch(
     const float* logits, // [T, n_expert]

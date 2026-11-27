@@ -244,6 +244,36 @@ private:
     SharedBuffer v_shared_;
     void *vs_d0_ = nullptr, *vs_d1_ = nullptr;
     float *vc_inter_ = nullptr, *vc_out_f32_ = nullptr;
+    // Pinned host pointers inside v_shared_ (fixed addresses for HIP Graph capture!)
+    __half*  vs_x_fp16_    = nullptr;
+    __half*  vs_cold_fp16_ = nullptr;
+    int32_t* vs_rids_      = nullptr;
+    float*   vs_rw_        = nullptr;
+    const void** vs_cgate_ = nullptr;
+    const void** vs_cup_   = nullptr;
+    const void** vs_cdown_ = nullptr;
+    int32_t* vs_coff_      = nullptr;
+    int32_t* vs_ctok_      = nullptr;
+    float*   vs_cw_        = nullptr;
+    const void** vs_hgate_ = nullptr;
+    const void** vs_hup_   = nullptr;
+    const void** vs_hdown_ = nullptr;
+    int32_t* vs_hoff_      = nullptr;
+    int32_t* vs_htok_      = nullptr;
+    float*   vs_hw_        = nullptr;
+    float*   vs_ple_host_  = nullptr;
+    int32_t* vs_preds_     = nullptr;
+    int32_t* vs_pos0_      = nullptr;
+    // HIP Graphs for zero-overhead T = mtp_n_draft_ + 1 verification!
+    int verify_graph_T_ = 0;
+    std::vector<hipGraphExec_t> v_pre_graphs_;
+    std::vector<hipGraphExec_t> v_sh_graphs_;
+    hipGraphExec_t v_lm_graph_ = nullptr;
+    void build_verify_graphs(int T);
+    void destroy_verify_graphs();
+    void record_verify_layer_pre(int l, int T, hipStream_t ps);
+    void record_verify_layer_shared(int l, int T, hipStream_t ps);
+    void record_verify_lm(int T, hipStream_t ps);
     void free_verify_scratch();
     bool verify_tokens_batch(const std::vector<int32_t>& toks, std::vector<int32_t>& out_preds, std::string& err);
     void rollback_verified_state(int pos0, int n_keep, const int32_t ple_prev_snap[2], const std::vector<int32_t>& toks, hipStream_t ps);

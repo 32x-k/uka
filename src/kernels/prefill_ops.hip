@@ -1506,6 +1506,146 @@ __global__ void gemm_uka_q8_tile8_kernel(
     }
 }
 
+// Exact T=4 8-wave/block UKA_Q8 GEMM (zero branch, 512B contiguous wave load, inspired by shelf lm_head_int8!)
+__global__ void gemm_uka_q8_exact4_kernel(
+    const int8_t* __restrict__ W_qs,
+    const uint16_t* __restrict__ W_sc,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    int N, int K) {
+    const int row  = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= N) return;
+
+    const int nb = K >> 5;
+    const int8_t* w_qs_row = W_qs + static_cast<size_t>(row) * K;
+    const uint16_t* w_sc_row = W_sc + static_cast<size_t>(row) * nb;
+    const int blk_sub = lane >> 1;
+    const int half_b  = (lane & 1) << 4;
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (int b = blk_sub; b < nb; b += 16) {
+        const int base_k = (b << 5) + half_b;
+        const uint4 raw = *reinterpret_cast<const uint4*>(w_qs_row + base_k);
+        const float d   = fp16_to_f32(w_sc_row[b]);
+        const int8_t* q = reinterpret_cast<const int8_t*>(&raw);
+        float w[16];
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) w[i] = d * float(q[i]);
+
+        auto dot16 = [&](const float* xt) {
+            const float4 x0 = load_f4(xt, 0), x1 = load_f4(xt, 4), x2 = load_f4(xt, 8), x3 = load_f4(xt, 12);
+            float s = 0.0f;
+            s = fmaf(w[ 0], x0.x, s); s = fmaf(w[ 1], x0.y, s); s = fmaf(w[ 2], x0.z, s); s = fmaf(w[ 3], x0.w, s);
+            s = fmaf(w[ 4], x1.x, s); s = fmaf(w[ 5], x1.y, s); s = fmaf(w[ 6], x1.z, s); s = fmaf(w[ 7], x1.w, s);
+            s = fmaf(w[ 8], x2.x, s); s = fmaf(w[ 9], x2.y, s); s = fmaf(w[10], x2.z, s); s = fmaf(w[11], x2.w, s);
+            s = fmaf(w[12], x3.x, s); s = fmaf(w[13], x3.y, s); s = fmaf(w[14], x3.z, s); s = fmaf(w[15], x3.w, s);
+            return s;
+        };
+        a0 += dot16(X + static_cast<size_t>(0) * K + base_k);
+        a1 += dot16(X + static_cast<size_t>(1) * K + base_k);
+        a2 += dot16(X + static_cast<size_t>(2) * K + base_k);
+        a3 += dot16(X + static_cast<size_t>(3) * K + base_k);
+    }
+    a0 = wave32_sum(a0); a1 = wave32_sum(a1); a2 = wave32_sum(a2); a3 = wave32_sum(a3);
+    if (lane == 0) {
+        Y[static_cast<size_t>(0) * N + row] = a0;
+        Y[static_cast<size_t>(1) * N + row] = a1;
+        Y[static_cast<size_t>(2) * N + row] = a2;
+        Y[static_cast<size_t>(3) * N + row] = a3;
+    }
+}
+
+// Small-N Split-K (8 waves/row) exact T=4 UKA_Q8 GEMM (for hc_down N=320 K=10240!)
+__global__ void gemm_uka_q8_small_n_t4_kernel(
+    const int8_t* __restrict__ W_qs,
+    const uint16_t* __restrict__ W_sc,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    int N, int K) {
+    __shared__ float s_w[4][8];
+    const int row  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    if (row >= N) return;
+
+    const int nb = K >> 5;
+    const int8_t* w_qs_row = W_qs + static_cast<size_t>(row) * K;
+    const uint16_t* w_sc_row = W_sc + static_cast<size_t>(row) * nb;
+    const int blk_sub = lane >> 1;
+    const int half_b  = (lane & 1) << 4;
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (int b = wave * 16 + blk_sub; b < nb; b += 128) {
+        const int base_k = (b << 5) + half_b;
+        const uint4 raw = *reinterpret_cast<const uint4*>(w_qs_row + base_k);
+        const float d   = fp16_to_f32(w_sc_row[b]);
+        const int8_t* q = reinterpret_cast<const int8_t*>(&raw);
+        float w[16];
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) w[i] = d * float(q[i]);
+        auto dot16 = [&](const float* xt) {
+            const float4 x0 = load_f4(xt, 0), x1 = load_f4(xt, 4), x2 = load_f4(xt, 8), x3 = load_f4(xt, 12);
+            float s = 0.0f;
+            s = fmaf(w[ 0], x0.x, s); s = fmaf(w[ 1], x0.y, s); s = fmaf(w[ 2], x0.z, s); s = fmaf(w[ 3], x0.w, s);
+            s = fmaf(w[ 4], x1.x, s); s = fmaf(w[ 5], x1.y, s); s = fmaf(w[ 6], x1.z, s); s = fmaf(w[ 7], x1.w, s);
+            s = fmaf(w[ 8], x2.x, s); s = fmaf(w[ 9], x2.y, s); s = fmaf(w[10], x2.z, s); s = fmaf(w[11], x2.w, s);
+            s = fmaf(w[12], x3.x, s); s = fmaf(w[13], x3.y, s); s = fmaf(w[14], x3.z, s); s = fmaf(w[15], x3.w, s);
+            return s;
+        };
+        a0 += dot16(X + static_cast<size_t>(0) * K + base_k);
+        a1 += dot16(X + static_cast<size_t>(1) * K + base_k);
+        a2 += dot16(X + static_cast<size_t>(2) * K + base_k);
+        a3 += dot16(X + static_cast<size_t>(3) * K + base_k);
+    }
+    a0 = wave32_sum(a0); a1 = wave32_sum(a1); a2 = wave32_sum(a2); a3 = wave32_sum(a3);
+    if (lane == 0) { s_w[0][wave] = a0; s_w[1][wave] = a1; s_w[2][wave] = a2; s_w[3][wave] = a3; }
+    __syncthreads();
+    if (wave < 4) {
+        float v = wave32_sum((lane < 8) ? s_w[wave][lane] : 0.0f);
+        if (lane == 0) Y[static_cast<size_t>(wave) * N + row] = v;
+    }
+}
+
+// Small-N Split-K (8 waves/row) exact T=4 F32 GEMM (fixes hc_inject N=4, ssm_alpha/beta N=48, router N=512!)
+__global__ void gemm_f32_small_n_t4_kernel(
+    const float* __restrict__ W,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    int N, int K) {
+    __shared__ float s_w[4][8];
+    const int row  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    if (row >= N) return;
+
+    const int K4 = K >> 2;
+    const float4* w4 = reinterpret_cast<const float4*>(W + static_cast<size_t>(row) * K);
+    const float4* x0 = reinterpret_cast<const float4*>(X + static_cast<size_t>(0) * K);
+    const float4* x1 = reinterpret_cast<const float4*>(X + static_cast<size_t>(1) * K);
+    const float4* x2 = reinterpret_cast<const float4*>(X + static_cast<size_t>(2) * K);
+    const float4* x3 = reinterpret_cast<const float4*>(X + static_cast<size_t>(3) * K);
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (int k = tid; k < K4; k += 256) {
+        const float4 wv = w4[k];
+        const float4 v0 = x0[k], v1 = x1[k], v2 = x2[k], v3 = x3[k];
+        a0 = fmaf(wv.x, v0.x, fmaf(wv.y, v0.y, fmaf(wv.z, v0.z, fmaf(wv.w, v0.w, a0))));
+        a1 = fmaf(wv.x, v1.x, fmaf(wv.y, v1.y, fmaf(wv.z, v1.z, fmaf(wv.w, v1.w, a1))));
+        a2 = fmaf(wv.x, v2.x, fmaf(wv.y, v2.y, fmaf(wv.z, v2.z, fmaf(wv.w, v2.w, a2))));
+        a3 = fmaf(wv.x, v3.x, fmaf(wv.y, v3.y, fmaf(wv.z, v3.z, fmaf(wv.w, v3.w, a3))));
+    }
+    a0 = wave32_sum(a0); a1 = wave32_sum(a1); a2 = wave32_sum(a2); a3 = wave32_sum(a3);
+    if (lane == 0) { s_w[0][wave] = a0; s_w[1][wave] = a1; s_w[2][wave] = a2; s_w[3][wave] = a3; }
+    __syncthreads();
+    if (wave < 4) {
+        float v = wave32_sum((lane < 8) ? s_w[wave][lane] : 0.0f);
+        if (lane == 0) Y[static_cast<size_t>(wave) * N + row] = v;
+    }
+}
+
 void launch_gemm(TensorType type, const void* W, const float* X, float* Y, int T, int N, int K, hipStream_t stream) {
     if (T >= 16 && N >= 64 && (K & 31) == 0 && (type == TensorType::Q8_0 || type == TensorType::UKA_Q8 || type == TensorType::F32)) {
         dim3 block(256);
@@ -1529,6 +1669,23 @@ void launch_gemm(TensorType type, const void* W, const float* X, float* Y, int T
             }
         }
         return;
+    }
+    if (T == 4) {
+        if (type == TensorType::UKA_Q8) {
+            const int8_t* wq = static_cast<const int8_t*>(W);
+            const uint16_t* ws = reinterpret_cast<const uint16_t*>(wq + static_cast<size_t>(N) * K);
+            if (N <= 512 && K >= 2048) {
+                hipLaunchKernelGGL(gemm_uka_q8_small_n_t4_kernel, dim3(N), dim3(256), 0, stream, wq, ws, X, Y, N, K);
+            } else {
+                hipLaunchKernelGGL(gemm_uka_q8_exact4_kernel, dim3((N + 7) / 8), dim3(256), 0, stream, wq, ws, X, Y, N, K);
+            }
+            return;
+        }
+        if (type == TensorType::F32 && N <= 512) {
+            hipLaunchKernelGGL(gemm_f32_small_n_t4_kernel, dim3(N), dim3(256), 0, stream,
+                               static_cast<const float*>(W), X, Y, N, K);
+            return;
+        }
     }
     dim3 block(kWaves * 32);
     dim3 grid((N + kWaves - 1) / kWaves, (T + kTileT - 1) / kTileT);
@@ -1612,6 +1769,142 @@ void launch_qsa_prefill_attn_gated(const __half* q_fp16, const float* q_full, co
     const int gqa = n_head / n_kv;
     hipLaunchKernelGGL(qsa_prefill_attn_gated_kernel, dim3(n_kv, T), dim3(gqa * 32), 0, stream,
                        q_fp16, q_full, k_cache, v_cache, out_f32, T, n_head, n_kv, hd, pos0, max_seq, scale);
+}
+
+namespace {
+
+__global__ void qsa_k_norm_rope_append_batch_devpos_kernel(
+    const float* __restrict__ k_raw, const float* __restrict__ v_raw, const float* __restrict__ k_norm,
+    __half* __restrict__ k_cache, __half* __restrict__ v_cache,
+    int T, int n_kv, int hd, int n_rot, const int32_t* __restrict__ pos0_ptr, int max_seq, float freq_base, float eps) {
+    const int kvh  = blockIdx.x;
+    const int t    = blockIdx.y;
+    const int lane = threadIdx.x;
+    if (t >= T) return;
+    const int pos = (*pos0_ptr) + t;
+    const float* k_in = k_raw + (static_cast<size_t>(t) * n_kv + kvh) * hd;
+    const float* v_in = v_raw + (static_cast<size_t>(t) * n_kv + kvh) * hd;
+    __half* k_dst = k_cache + (static_cast<size_t>(kvh) * max_seq + pos) * hd;
+    __half* v_dst = v_cache + (static_cast<size_t>(kvh) * max_seq + pos) * hd;
+    rms_norm_neox_rope_row_batch(k_in, k_norm, k_dst, hd, n_rot, pos, freq_base, eps, lane);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int c = i * 32 + lane;
+        if (c < hd) v_dst[c] = __float2half(v_in[c]);
+    }
+}
+
+__global__ void qsa_q_norm_rope_batch_devpos_kernel(
+    const float* __restrict__ q_full, const float* __restrict__ q_norm, __half* __restrict__ q_out_fp16,
+    int T, int n_head, int hd, int n_rot, const int32_t* __restrict__ pos0_ptr, float freq_base, float eps) {
+    const int h = blockIdx.x;
+    const int t = blockIdx.y;
+    const int lane = threadIdx.x;
+    if (t >= T) return;
+    const float* in_row = q_full + (static_cast<size_t>(t) * n_head + h) * (2 * hd);
+    __half* out_row = q_out_fp16 + (static_cast<size_t>(t) * n_head + h) * hd;
+    rms_norm_neox_rope_row_batch(in_row, q_norm, out_row, hd, n_rot, (*pos0_ptr) + t, freq_base, eps, lane);
+}
+
+__global__ void qsa_prefill_attn_gated_devpos_kernel(
+    const __half* __restrict__ q_fp16,
+    const float* __restrict__ q_full,
+    const __half* __restrict__ k_cache,
+    const __half* __restrict__ v_cache,
+    float* __restrict__ out_f32,
+    int T, int n_head, int n_kv, int hd, const int32_t* __restrict__ pos0_ptr, int max_seq, float scale) {
+    constexpr int kTileKV = 8;
+    const int kvh  = blockIdx.x;
+    const int tok  = blockIdx.y;
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int gqa  = n_head / n_kv;
+    const int qh   = kvh * gqa + wave;
+    const int seq_len = (*pos0_ptr) + tok + 1;
+
+    __shared__ __half s_k[kTileKV][256];
+    __shared__ __half s_v[kTileKV][256];
+
+    const __half* q_ptr  = q_fp16 + (static_cast<size_t>(tok) * n_head + qh) * hd;
+    const __half* k_base = k_cache + static_cast<size_t>(kvh) * max_seq * hd;
+    const __half* v_base = v_cache + static_cast<size_t>(kvh) * max_seq * hd;
+
+    float q_reg[8], o_reg[8];
+    const int vec_off = lane * 8;
+    const uint4 q_raw = *reinterpret_cast<const uint4*>(q_ptr + vec_off);
+    const __half* q_h = reinterpret_cast<const __half*>(&q_raw);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        q_reg[i] = __half2float(q_h[i]) * scale;
+        o_reg[i] = 0.0f;
+    }
+
+    float m = -1e30f;
+    float l = 0.0f;
+    const int tid = threadIdx.x;
+
+    for (int s0 = 0; s0 < seq_len; s0 += kTileKV) {
+        const int n_kv_tile = min(kTileKV, seq_len - s0);
+        for (int idx = tid; idx < n_kv_tile * 64; idx += blockDim.x) {
+            const int is_v  = idx & 1;
+            const int v_idx = idx >> 1;
+            const int ti    = v_idx >> 5;
+            const int c     = v_idx & 31;
+            if (is_v == 0) {
+                reinterpret_cast<uint4*>(s_k[ti])[c] =
+                    reinterpret_cast<const uint4*>(k_base + static_cast<size_t>(s0 + ti) * hd)[c];
+            } else {
+                reinterpret_cast<uint4*>(s_v[ti])[c] =
+                    reinterpret_cast<const uint4*>(v_base + static_cast<size_t>(s0 + ti) * hd)[c];
+            }
+        }
+        __syncthreads();
+
+        for (int ti = 0; ti < n_kv_tile; ++ti) {
+            const uint4 k_raw = *reinterpret_cast<const uint4*>(s_k[ti] + vec_off);
+            const __half* k_h = reinterpret_cast<const __half*>(&k_raw);
+            float qk = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) qk = fmaf(q_reg[i], __half2float(k_h[i]), qk);
+            const float score = wave32_sum(qk);
+
+            const float m_new = fmaxf(m, score);
+            const float alpha = expf(m - m_new);
+            const float p     = expf(score - m_new);
+            l = l * alpha + p;
+            m = m_new;
+
+            const uint4 v_raw = *reinterpret_cast<const uint4*>(s_v[ti] + vec_off);
+            const __half* v_h = reinterpret_cast<const __half*>(&v_raw);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) o_reg[i] = fmaf(p, __half2float(v_h[i]), o_reg[i] * alpha);
+        }
+        __syncthreads();
+    }
+
+    const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    const float* gate_ptr = q_full + (static_cast<size_t>(tok) * n_head + qh) * (2 * hd) + hd + vec_off;
+    float* out_ptr = out_f32 + (static_cast<size_t>(tok) * n_head + qh) * hd + vec_off;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) out_ptr[i] = (o_reg[i] * inv_l) * sigmoid_f(gate_ptr[i]);
+}
+
+} // namespace
+
+void launch_qsa_k_norm_rope_append_batch_devpos(const float* k_raw, const float* v_raw, const float* k_norm, __half* k_cache, __half* v_cache, int T, int n_kv, int hd, int n_rot, const int32_t* pos0_ptr, int max_seq, float freq_base, float eps, hipStream_t stream) {
+    hipLaunchKernelGGL(qsa_k_norm_rope_append_batch_devpos_kernel, dim3(n_kv, T), dim3(32), 0, stream,
+                       k_raw, v_raw, k_norm, k_cache, v_cache, T, n_kv, hd, n_rot, pos0_ptr, max_seq, freq_base, eps);
+}
+
+void launch_qsa_q_norm_rope_batch_devpos(const float* q_full, const float* q_norm, __half* q_out_fp16, int T, int n_head, int hd, int n_rot, const int32_t* pos0_ptr, float freq_base, float eps, hipStream_t stream) {
+    hipLaunchKernelGGL(qsa_q_norm_rope_batch_devpos_kernel, dim3(n_head, T), dim3(32), 0, stream,
+                       q_full, q_norm, q_out_fp16, T, n_head, hd, n_rot, pos0_ptr, freq_base, eps);
+}
+
+void launch_qsa_prefill_attn_gated_devpos(const __half* q_fp16, const float* q_full, const __half* k_cache, const __half* v_cache, float* out_f32, int T, int n_head, int n_kv, int hd, const int32_t* pos0_ptr, int max_seq, float scale, hipStream_t stream) {
+    const int gqa = n_head / n_kv;
+    hipLaunchKernelGGL(qsa_prefill_attn_gated_devpos_kernel, dim3(n_kv, T), dim3(gqa * 32), 0, stream,
+                       q_fp16, q_full, k_cache, v_cache, out_f32, T, n_head, n_kv, hd, pos0_ptr, max_seq, scale);
 }
 
 void launch_router_top10_batch(const float* logits, int32_t* ids_out, float* weights_out, int T, int n_expert, int k, hipStream_t stream) {
