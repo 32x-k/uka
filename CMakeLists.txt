@@ -48,6 +48,7 @@ add_library(uka_core STATIC
     src/hip_runtime.cpp
     src/mtp.cpp
     src/dflash2.cpp
+    src/suffix_tree.cpp
     src/vision.cpp
     src/engine.cpp
     src/server.cpp
@@ -77,3 +78,7 @@ target_link_libraries(uka_core PUBLIC json-c)
 add_executable(uka-exl3-test src/exl3_test.cpp)
 target_compile_options(uka-exl3-test PRIVATE ${UKA_COMMON_FLAGS})
 target_link_libraries(uka-exl3-test PRIVATE uka_core)
+
+add_executable(uka-suffix-test src/suffix_tree_test.cpp src/suffix_tree.cpp)
+target_include_directories(uka-suffix-test PRIVATE include)
+target_compile_options(uka-suffix-test PRIVATE -O3 -Wall -Wextra)
