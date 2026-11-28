@@ -780,6 +780,17 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         hipSetDevice(rt_.primary().id);
     }
 
+    const char* sparse_env = std::getenv("UKA_QSA_SPARSE");
+    decode_index_enabled_ = kv_int8_ && unsigned(max_seq_) > cfg.indexer_top_k &&
+        (!sparse_env || sparse_env[0] != '0') && cfg.indexer_key_length == 128 &&
+        cfg.indexer_head_count == 4 && std::any_of(layers_.begin(), layers_.end(),
+            [](const auto& layer) { return layer.has_indexer; });
+    if (decode_index_enabled_ &&
+        (!alloc_vram(d_idx_raw_, 4 * 128, vram_allocs_, err) ||
+         !alloc_vram(d_idx_query_, 4 * 128, vram_allocs_, err) ||
+         !alloc_vram(d_idx_scores_, (max_seq_ + 31) / 32, vram_allocs_, err) ||
+         !alloc_vram(d_idx_tiles_, kernels::kMaxSparseTiles, vram_allocs_, err))) return false;
+
     // 3. Allocate R9700 scratch buffers
     if (!alloc_vram(d_x_q8_, 10240, vram_allocs_, err) ||
         !alloc_vram(d_x_d_,  10240 / 32, vram_allocs_, err) ||
@@ -871,7 +882,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     return true;
 }
 
-void UkaEngine::record_layer_pre(int l, hipStream_t ps) {
+void UkaEngine::record_layer_pre(int l, hipStream_t ps, bool sparse) {
     const auto& cfg = model_.config();
     const auto& lw = layers_[l];
     const int H = static_cast<int>(cfg.embedding_length);
@@ -940,10 +951,27 @@ void UkaEngine::record_layer_pre(int l, hipStream_t ps) {
                                                       dev0_ptr(s_pos_), max_seq_, cfg.rope_freq_base, eps, ps);
             kernels::launch_qsa_q_norm_rope(d_q_full_, static_cast<const float*>(lw.attn_q_norm.ptr), d_q_fp16_,
                                             n_head, hd, static_cast<int>(cfg.rope_dim), dev0_ptr(s_pos_), cfg.rope_freq_base, eps, ps);
+            int active_tiles = 0;
+            if (decode_index_enabled_ && lw.has_indexer && idx_k_cache_[l]) {
+                kernels::launch_gemv(lw.idx_k_proj.type, lw.idx_k_proj.ptr, d_mixed_, d_idx_raw_, 128, H, ps);
+                kernels::launch_qsa_decode_pool_key(d_idx_raw_, static_cast<const float*>(lw.idx_k_norm.ptr),
+                    idx_k_cache_[l], dev0_ptr(s_pos_), cfg.rope_dim, cfg.rope_freq_base, eps, ps);
+                if (sparse) {
+                    kernels::launch_gemv(lw.idx_q_proj.type, lw.idx_q_proj.ptr, d_mixed_, d_idx_raw_, 4 * 128, H, ps);
+                    kernels::launch_qsa_idx_q_norm_rope_batch(d_idx_raw_, static_cast<const float*>(lw.idx_q_norm.ptr),
+                        d_idx_query_, 1, 4, 128, cfg.rope_dim, cur_pos_, cfg.rope_freq_base, eps, ps);
+                    const int tiles = cur_pos_ / 32 + 1;
+                    const int top_k = std::min(64, int(cfg.indexer_top_k / 32));
+                    kernels::launch_qsa_decode_select(d_idx_query_, idx_k_cache_[l], d_idx_scores_, d_idx_tiles_,
+                                                      tiles, top_k, ps);
+                    active_tiles = std::min(tiles, 40 + top_k);
+                }
+            }
             kernels::launch_qsa_decode_attn_gated_q8(d_q_fp16_, d_q_full_,
                                                      k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
                                                      d_qsa_part_o_, d_qsa_part_m_, d_qsa_part_l_, d_attn_out_,
-                                                     n_head, n_kv, hd, dev0_ptr(s_pos_), max_seq_, 1.0f / std::sqrt(float(hd)), ps);
+                                                     n_head, n_kv, hd, dev0_ptr(s_pos_), max_seq_, 1.0f / std::sqrt(float(hd)), ps,
+                                                     active_tiles ? d_idx_tiles_ : nullptr, active_tiles);
         } else {
             kernels::launch_qsa_k_norm_rope_append(d_k_raw_, d_v_raw_, static_cast<const float*>(lw.attn_k_norm.ptr),
                                                    k_cache_[l], v_cache_[l], n_kv, hd, static_cast<int>(cfg.rope_dim),
@@ -1149,6 +1177,7 @@ void UkaEngine::reset_state() {
         hipMemset(ple_hist_dev_, 0, size_t(cfg.embedding_length) * cfg.hc_count * 9 * sizeof(float));
     }
     cur_pos_ = 0;
+    decode_index_valid_ = true;
     cached_tokens_.clear();
     ple_prev_[0] = -1;
     ple_prev_[1] = -1;
@@ -1481,10 +1510,12 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
         const auto& lw = layers_[l];
         double tp0 = prof ? now_ms() : 0.0;
 
-        if (use_graphs) {
+        const bool sparse = decode_index_enabled_ && decode_index_valid_ && lw.has_indexer &&
+                            idx_k_cache_[l] && unsigned(cur_pos_ + 1) > cfg.indexer_top_k;
+        if (use_graphs && !sparse) {
             hipGraphLaunch(pre_graphs_[l], ps);
         } else {
-            record_layer_pre(l, ps);
+            record_layer_pre(l, ps, sparse);
         }
         spin_wait(ps, ev_primary_);
         double tp1 = prof ? now_ms() : 0.0;
@@ -2890,6 +2921,8 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
     hipStream_t ps = rt_.primary_stream();
     hipStream_t hs = rt_.helper_stream();
 
+    // Batched verification writes KV without maintaining pooled index keys.
+    decode_index_valid_ = false;
     *vs_pos0_ = cur_pos_;
 
     // Snapshot GDN + PLE recurrent states before mutating (D2D at 640 GB/s = ~0.18 ms!)

@@ -2337,6 +2337,78 @@ __global__ void qsa_k_norm_rope_append_q8_kernel(
     }
 }
 
+// One wave normalizes the new key and extends the partially filled four-token pool.
+__global__ void decode_pool_key(const float* raw, const float* norm, __half* cache,
+                                const int32_t* pos_ptr, int n_rot, float base, float eps) {
+    __shared__ __half key[128];
+    const int lane = threadIdx.x;
+    const int pos = *pos_ptr;
+    rms_norm_and_neox_rope_row(raw, norm, key, 128, n_rot, pos, base, eps, lane);
+    __half* row = cache + size_t(pos >> 2) * 128;
+    const int previous = pos & 3;
+    for (int c = lane; c < 128; c += 32) {
+        const float sum = previous ? previous * __half2float(row[c]) : 0.0f;
+        row[c] = __float2half((sum + __half2float(key[c])) / (previous + 1));
+    }
+}
+
+// One wave per pooled key. Match prefill's max over keys of summed positive head scores.
+__global__ void decode_tile_scores(const __half* query, const __half* cache, float* scores) {
+    const int tile = blockIdx.x + 8;
+    const int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const __half* key = cache + (size_t(tile) * 8 + wave) * 128;
+    float score = 0;
+    for (int h = 0; h < 4; ++h) {
+        float dot = 0;
+        for (int c = lane; c < 128; c += 32)
+            dot = fmaf(__half2float(query[h * 128 + c]), __half2float(key[c]), dot);
+        score += fmaxf(0, wave32_sum(dot));
+    }
+    __shared__ float keys[8];
+    if (!lane) keys[wave] = score;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float best = keys[0];
+        for (int k = 1; k < 8; ++k) best = fmaxf(best, keys[k]);
+        scores[tile] = best;
+    }
+}
+
+__global__ void decode_select_tiles(float* scores, int32_t* ids, int n_tiles, int top_k) {
+    const int tid = threadIdx.x;
+    if (n_tiles <= 40 + top_k) {
+        if (tid < n_tiles) ids[tid] = tid;
+        return;
+    }
+    if (tid < 8) ids[tid] = tid;
+    if (tid < 32) ids[8 + top_k + tid] = n_tiles - 32 + tid;
+    __shared__ int winners[8];
+    for (int k = 0; k < top_k; ++k) {
+        int best = -1;
+        float value = -1;
+        for (int t = 8 + tid; t < n_tiles - 32; t += 256) {
+            if (scores[t] > value) { best = t; value = scores[t]; }
+        }
+        for (int offset = 16; offset; offset >>= 1) {
+            const float v = __shfl_down(value, offset, 32);
+            const int t = __shfl_down(best, offset, 32);
+            if (v > value) { best = t; value = v; }
+        }
+        if (!(tid & 31)) winners[tid / 32] = best;
+        __syncthreads();
+        if (!tid) {
+            for (int w = 0; w < 8; ++w) {
+                const int t = winners[w];
+                if (t >= 0 && scores[t] > value) { best = t; value = scores[t]; }
+            }
+            ids[8 + k] = best;
+            scores[best] = -1;
+        }
+        __syncthreads();
+    }
+}
+
+template<bool Sparse>
 __global__ void qsa_decode_splitk_q8_kernel(
     const __half* __restrict__ q_fp16,
     const int8_t* __restrict__ k_q8,
@@ -2346,7 +2418,7 @@ __global__ void qsa_decode_splitk_q8_kernel(
     float* __restrict__ part_o,
     float* __restrict__ part_m,
     float* __restrict__ part_l,
-    int n_head, int n_kv, int hd, const int32_t* __restrict__ pos_ptr, int max_seq, float scale) {
+    int n_head, int n_kv, int hd, const int32_t* __restrict__ pos_ptr, int max_seq, float scale, const int32_t* tile_ids, int active) {
     constexpr int kTileKV = 8;
     const int kvh   = blockIdx.x;
     const int split = blockIdx.y;
@@ -2356,9 +2428,10 @@ __global__ void qsa_decode_splitk_q8_kernel(
     const int qh    = kvh * gqa + wave;
     const int seq_len = (*pos_ptr) + 1;
 
-    const int chunk = (seq_len + kQsaDecodeSplits - 1) / kQsaDecodeSplits;
+    const int length = Sparse ? active * 32 : seq_len;
+    const int chunk = (length + kQsaDecodeSplits - 1) / kQsaDecodeSplits;
     const int s_beg = split * chunk;
-    const int s_end = min(seq_len, s_beg + chunk);
+    const int s_end = min(length, s_beg + chunk);
 
     const size_t ml_idx = static_cast<size_t>(split) * n_head + qh;
     if (s_beg >= s_end) {
@@ -2410,13 +2483,18 @@ __global__ void qsa_decode_splitk_q8_kernel(
     const int tid = threadIdx.x; // 0..383
 
     // Zero-dequant raw INT8 global->LDS copy + hardware v_dot4_i32_i8 (sdot4) Q*K!
-    for (int s0 = s_beg; s0 < s_end; s0 += kTileKV) {
-        const int n_kv_tile = min(kTileKV, s_end - s0);
+    for (int s0 = s_beg; s0 < s_end;) {
+        const int pos0 = Sparse ? tile_ids[s0 >> 5] * 32 + (s0 & 31) : s0;
+        int step = min(kTileKV, s_end - s0);
+        if constexpr (Sparse) step = min(step, 32 - (s0 & 31));
+        s0 += step;
+        const int n_kv_tile = min(step, seq_len - pos0);
+        if (n_kv_tile <= 0) continue;
         if (tid < 192) {
             if (tid < n_kv_tile * 16) {
                 const int ti = tid >> 4;
                 const int c16 = (tid & 15) << 4;
-                const size_t pos = static_cast<size_t>(s0 + ti);
+                const size_t pos = static_cast<size_t>(pos0 + ti);
                 *reinterpret_cast<uint4*>(&s_k[ti][c16]) = *reinterpret_cast<const uint4*>(kq_base + pos * hd + c16);
                 if ((c16 & 31) == 0) s_ks[ti][c16 >> 5] = __half2float(ks_base[pos * 8 + (c16 >> 5)]);
             }
@@ -2425,7 +2503,7 @@ __global__ void qsa_decode_splitk_q8_kernel(
             if (vtid < n_kv_tile * 16) {
                 const int ti = vtid >> 4;
                 const int c16 = (vtid & 15) << 4;
-                const size_t pos = static_cast<size_t>(s0 + ti);
+                const size_t pos = static_cast<size_t>(pos0 + ti);
                 *reinterpret_cast<uint4*>(&s_v[ti][c16]) = *reinterpret_cast<const uint4*>(vq_base + pos * hd + c16);
                 if ((c16 & 31) == 0) s_vs[ti][c16 >> 5] = __half2float(vs_base[pos * 8 + (c16 >> 5)]);
             }
@@ -2471,15 +2549,32 @@ void launch_qsa_k_norm_rope_append_q8(
                        k_raw, v_raw, k_norm, k_q8, k_sc, v_q8, v_sc, n_kv, head_dim, n_rot, pos_ptr, max_seq, freq_base, eps);
 }
 
+void launch_qsa_decode_pool_key(const float* raw, const float* norm, __half* cache,
+                                const int32_t* pos, int n_rot, float base, float eps, hipStream_t stream) {
+    decode_pool_key<<<1, 32, 0, stream>>>(raw, norm, cache, pos, n_rot, base, eps);
+}
+
+void launch_qsa_decode_select(const __half* query, const __half* cache, float* scores,
+                              int32_t* ids, int n_tiles, int top_k, hipStream_t stream) {
+    if (n_tiles > 40 + top_k)
+        decode_tile_scores<<<n_tiles - 40, 256, 0, stream>>>(query, cache, scores);
+    decode_select_tiles<<<1, 256, 0, stream>>>(scores, ids, n_tiles, top_k);
+}
+
 void launch_qsa_decode_attn_gated_q8(
     const __half* q_fp16, const float* q_full,
     const int8_t* k_q8, const __half* k_sc, const int8_t* v_q8, const __half* v_sc,
     float* part_o, float* part_m, float* part_l, float* out_f32,
     int n_head, int n_kv, int head_dim, const int32_t* pos_ptr,
-    int max_seq, float scale, hipStream_t stream) {
+    int max_seq, float scale, hipStream_t stream, const int32_t* tile_ids, int n_active_tiles) {
     const int gqa = n_head / n_kv;
-    hipLaunchKernelGGL(qsa_decode_splitk_q8_kernel, dim3(n_kv, kQsaDecodeSplits), dim3(gqa * 32), 0, stream,
-                       q_fp16, k_q8, k_sc, v_q8, v_sc, part_o, part_m, part_l, n_head, n_kv, head_dim, pos_ptr, max_seq, scale);
+    auto launch = [&]<bool Sparse>() {
+        qsa_decode_splitk_q8_kernel<Sparse><<<dim3(n_kv, kQsaDecodeSplits), gqa * 32, 0, stream>>>(
+            q_fp16, k_q8, k_sc, v_q8, v_sc, part_o, part_m, part_l, n_head, n_kv, head_dim,
+            pos_ptr, max_seq, scale, tile_ids, n_active_tiles);
+    };
+    if (tile_ids) launch.template operator()<true>();
+    else launch.template operator()<false>();
     hipLaunchKernelGGL(qsa_decode_splitk_merge_gated_kernel, dim3(n_head), dim3(32), 0, stream,
                        part_o, part_m, part_l, q_full, out_f32, n_head, head_dim);
 }

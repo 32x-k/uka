@@ -189,6 +189,12 @@ private:
     std::vector<__half*> k_scale_q8_;    // per QSA layer: [2, max_seq, 8]
     std::vector<int8_t*> v_cache_q8_;    // per QSA layer: [2, max_seq, 256]
     std::vector<__half*> v_scale_q8_;    // per QSA layer: [2, max_seq, 8]
+    bool decode_index_enabled_ = false;
+    bool decode_index_valid_ = true;
+    float* d_idx_raw_ = nullptr;
+    __half* d_idx_query_ = nullptr;
+    float* d_idx_scores_ = nullptr;
+    int32_t* d_idx_tiles_ = nullptr;
     std::vector<__half*> idx_k_cache_;   // per QSA layer: [max_seq / 4, 128] (4-tok compressed indexer K)
     float* ple_hist_dev_ = nullptr;      // [10240, 9]
 
@@ -281,7 +287,7 @@ private:
     bool graphs_ready_ = false;
     void build_graphs();
     void destroy_graphs();
-    void record_layer_pre(int l, hipStream_t ps);
+    void record_layer_pre(int l, hipStream_t ps, bool sparse = false);
     void record_layer_shared(int l, hipStream_t ps);
     void record_lm_head(hipStream_t ps);
 

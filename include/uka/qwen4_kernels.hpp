@@ -151,12 +151,19 @@ void launch_qsa_k_norm_rope_append_q8(
     int n_kv, int head_dim, int n_rot, const int32_t* pos_ptr,
     int max_seq, float freq_base, float eps, hipStream_t stream);
 
+void launch_qsa_decode_pool_key(const float* raw, const float* norm, __half* cache,
+                                const int32_t* pos, int n_rot, float base, float eps, hipStream_t stream);
+
+// The list contains min(n_tiles, 8 + top_k + 32) distinct physical tile IDs.
+void launch_qsa_decode_select(const __half* query, const __half* cache, float* scores,
+                              int32_t* ids, int n_tiles, int top_k, hipStream_t stream);
+
 void launch_qsa_decode_attn_gated_q8(
     const __half* q_fp16, const float* q_full,
     const int8_t* k_q8, const __half* k_sc, const int8_t* v_q8, const __half* v_sc,
     float* part_o, float* part_m, float* part_l, float* out_f32,
     int n_head, int n_kv, int head_dim, const int32_t* pos_ptr,
-    int max_seq, float scale, hipStream_t stream);
+    int max_seq, float scale, hipStream_t stream, const int32_t* tile_ids = nullptr, int n_active_tiles = 0);
 
 // MoE ops
 void launch_router_top10(
