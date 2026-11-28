@@ -644,7 +644,9 @@ __global__ void gdn_chunk_alpha_beta_gate_kernel(
     gate[off] = sp * ssm_a[i];
 }
 
-// Register-resident Chunk-GDN: loads state[(head*S + col)*S + i] ONCE, steps T tokens in registers, stores ONCE!
+// Each wave keeps its state columns in registers across the token loop.
+// Grouping columns lets small verify batches reuse each lane's Q and K loads.
+template<int columns_per_wave>
 __global__ void gdn_chunk_step_kernel(
     float* __restrict__ state,
     const float* __restrict__ h_all, // [T, C]
@@ -653,18 +655,20 @@ __global__ void gdn_chunk_step_kernel(
     float* __restrict__ o_out,       // [T, h_v * S]
     int T, int C, int h_k, int h_v) {
     constexpr int S = 128;
-    constexpr int COLS = 4;
     const int head = blockIdx.x;
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int col  = blockIdx.y * COLS + wave;
+    const int first_col = (blockIdx.y * 4 + wave) * columns_per_wave;
     const int qh   = head % h_k;
     const int qk   = S * h_k;
 
-    float* s_col = state + (static_cast<size_t>(head) * S + col) * S;
-    float s_sh[4];
+    float* base = state + (static_cast<size_t>(head) * S + first_col) * S + lane;
+    float values[columns_per_wave][4];
     #pragma unroll
-    for (int r = 0; r < 4; ++r) s_sh[r] = s_col[r * 32 + lane];
+    for (int c = 0; c < columns_per_wave; ++c) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) values[c][r] = base[c * S + r * 32];
+    }
 
     const float inv_sqrt_s = rsqrtf(float(S));
     for (int t = 0; t < T; ++t) {
@@ -684,26 +688,33 @@ __global__ void gdn_chunk_step_kernel(
         const float g_val = expf(gate[static_cast<size_t>(t) * h_v + head]);
         const float b_val = beta[static_cast<size_t>(t) * h_v + head];
 
-        float kv = 0.0f;
         #pragma unroll
-        for (int r = 0; r < 4; ++r) kv = fmaf(s_sh[r], k_r[r], kv);
-        kv = wave32_sum(kv);
+        for (int c = 0; c < columns_per_wave; ++c) {
+            const int col = first_col + c;
+            float kv = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) kv = fmaf(values[c][r], k_r[r], kv);
+            kv = wave32_sum(kv);
 
-        const float delta = (v[head * S + col] - g_val * kv) * b_val;
-        float att = 0.0f;
-        #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            s_sh[r] = fmaf(k_r[r], delta, g_val * s_sh[r]);
-            att = fmaf(s_sh[r], q_r[r], att);
-        }
-        att = wave32_sum(att);
-        if (lane == 0) {
-            o_out[(static_cast<size_t>(t) * h_v + head) * S + col] = att * inv_sqrt_s;
+            const float delta = (v[head * S + col] - g_val * kv) * b_val;
+            float att = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                values[c][r] = fmaf(k_r[r], delta, g_val * values[c][r]);
+                att = fmaf(values[c][r], q_r[r], att);
+            }
+            att = wave32_sum(att);
+            if (lane == 0) {
+                o_out[(static_cast<size_t>(t) * h_v + head) * S + col] = att * inv_sqrt_s;
+            }
         }
     }
 
     #pragma unroll
-    for (int r = 0; r < 4; ++r) s_col[r * 32 + lane] = s_sh[r];
+    for (int c = 0; c < columns_per_wave; ++c) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) base[c * S + r * 32] = values[c][r];
+    }
 }
 
 // Helper: 16x16x16 FP16->FP32 WMMA step C[m,n] += sum_{k=ks..ks+15} A[m,k] * B[n,k]
@@ -1462,6 +1473,73 @@ __device__ __forceinline__ void dequant_k_8(
     }
 }
 
+// One wave computes all routed tokens for 16 output columns. Decode both
+// nibbles of each packed byte before advancing to the next 64 K values.
+__device__ __forceinline__ void fewrow_q4k_wmma(
+    const void* gate, const void* up, const int32_t* tok, const __half* x,
+    float* out, int m, int H, int FFN, int col0) {
+    if (col0 >= FFN) return;
+    const int lane = threadIdx.x & 31;
+    const int col = col0 + (lane & 15);
+    const int nb = H / 256;
+    const size_t row = size_t(min(col, FFN - 1)) * nb;
+    const __half* a = x + size_t(tok[min(lane & 15, m - 1)]) * H;
+    float8 cg{}, cu{};
+    for (int b = 0; b < nb; ++b) {
+        const auto& g = static_cast<const BlockQ4_K*>(gate)[row + b];
+        const auto& u = static_cast<const BlockQ4_K*>(up)[row + b];
+        for (int p = 0; p < 4; ++p) {
+            const uint4* gq = reinterpret_cast<const uint4*>(g.qs + 32 * p);
+            const uint4* uq = reinterpret_cast<const uint4*>(u.qs + 32 * p);
+            const uint4 rg[2] = {gq[0], gq[1]};
+            const uint4 ru[2] = {uq[0], uq[1]};
+            #pragma unroll
+            for (int hi = 0; hi < 2; ++hi) {
+                uint8_t gs, gm, us, um;
+                get_scale_min_k4(2*p + hi, g.scales, gs, gm);
+                get_scale_min_k4(2*p + hi, u.scales, us, um);
+                const float dg = fp16_to_f32(g.d) * gs, mg = fp16_to_f32(g.dmin) * gm;
+                const float du = fp16_to_f32(u.d) * us, mu = fp16_to_f32(u.dmin) * um;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+                    using Fragment = half8;
+                    constexpr int width = 8;
+                    const int offset = (lane >> 4) * 8;
+#else
+                    using Fragment = half16;
+                    constexpr int width = 16;
+                    const int offset = 0;
+#endif
+                    Fragment bg, bu;
+                    #pragma unroll
+                    for (int j = 0; j < width; ++j) {
+                        int qg = reinterpret_cast<const uint8_t*>(&rg[k])[offset+j];
+                        int qu = reinterpret_cast<const uint8_t*>(&ru[k])[offset+j];
+                        bg[j] = fmaf(dg, (qg >> (4*hi)) & 15, -mg);
+                        bu[j] = fmaf(du, (qu >> (4*hi)) & 15, -mu);
+                    }
+                    [[maybe_unused]] const __half* ap = a + b*256 + p*64 + hi*32 + k*16 + offset;
+#if defined(__gfx1201__) || defined(__gfx1200__)
+                    const half8 av = *reinterpret_cast<const half8*>(ap);
+                    cg = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av, bg, cg);
+                    cu = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av, bu, cu);
+#elif defined(__gfx1151__) || defined(__gfx1100__)
+                    const half16 av = load_h16(ap);
+                    cg = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(av, bg, cg);
+                    cu = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(av, bu, cu);
+#endif
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int r = gdn_wmma_row(lane, j);
+        if (r < m && col < FFN) out[size_t(r)*FFN + col] = silu_f(cg[j]) * cu[j];
+    }
+}
+
 // Native RDNA 4 (gfx1201) & RDNA 3.5 (gfx1151) 32x64x32 FP16 WMMA Grouped MoE Stage 1 (Fused Gate + Up + SiLU*Up)
 template <TensorType GateT, TensorType UpT>
 __global__ void grouped_moe_stage1_wmma_q4k_kernel(
@@ -1491,6 +1569,13 @@ __global__ void grouped_moe_stage1_wmma_q4k_kernel(
     const int wave_n = wave & 3;    // 0..3 (16 cols each)
     const int n0     = blockIdx.x * 64;
 
+    if constexpr (GateT == TensorType::Q4_K && UpT == TensorType::Q4_K) {
+        if (m <= 16) {
+            if (wave < 4) fewrow_q4k_wmma(gate_ptrs[g], up_ptrs[g], pair_tok_idx + p0, X_fp16,
+                                          inter_buf + size_t(p0)*FFN, m, H, FFN, n0 + wave*16);
+            return;
+        }
+    }
     if (tid < 64) {
         s_tok[tid] = (tid < m) ? pair_tok_idx[p0 + tid] : 0;
     }
@@ -1752,6 +1837,15 @@ __global__ void grouped_moe_stage1_wmma_q4k_packed_kernel(
     const int wave_n = wave & 3;    // 0..3 (16 cols each)
     const int n0     = blockIdx.x * 64;
 
+    if constexpr (GateT == TensorType::Q4_K && UpT == TensorType::Q4_K) {
+        if (m0 <= 16 && m1 <= 16) {
+            const int g = wave_m ? task.g1 : task.g0;
+            const int p = wave_m ? task.p1 : task.p0;
+            fewrow_q4k_wmma(gate_ptrs[g], up_ptrs[g], pair_tok_idx + p, X_fp16,
+                            inter_buf + size_t(p)*FFN, wave_m ? m1 : m0, H, FFN, n0 + wave_n*16);
+            return;
+        }
+    }
     if (tid < 32) {
         s_tok[tid] = (tid < m0) ? pair_tok_idx[task.p0 + tid] : 0;
     } else if (tid < 64) {
@@ -2013,6 +2107,59 @@ __global__ void grouped_moe_stage2_wmma_packed_kernel(
     }
 }
 
+// Fixed accumulator counts keep the routed token tile in VGPRs. Gate and up
+// use the same activation values and the same activation sums for the minima.
+template <int Rows>
+__device__ __forceinline__ void fewrow_q4k_dot(
+    const BlockQ4_K* gate, const BlockQ4_K* up, const int32_t* tok, const __half* x,
+    float* out, int m, int H, int FFN, int col) {
+    const int lane = threadIdx.x & 31;
+    const int part = (lane & 7) >> 1;
+    const int k = part * 64 + (lane & 1) * 16;
+    float ag[Rows]{}, au[Rows]{};
+    const __half* a[Rows];
+    #pragma unroll
+    for (int t = 0; t < Rows; ++t) a[t] = x + size_t(tok[min(t, m - 1)]) * H + k;
+    for (int b = lane >> 3; b < H / 256; b += 4) {
+        const auto& g = gate[b];
+        const auto& u = up[b];
+        const uint4 gq = reinterpret_cast<const uint4*>(g.qs)[lane & 7];
+        const uint4 uq = reinterpret_cast<const uint4*>(u.qs)[lane & 7];
+        #pragma unroll
+        for (int hi = 0; hi < 2; ++hi) {
+            uint8_t gs, gm, us, um;
+            get_scale_min_k4(2 * part + hi, g.scales, gs, gm);
+            get_scale_min_k4(2 * part + hi, u.scales, us, um);
+            const float dg = fp16_to_f32(g.d) * gs, mg = fp16_to_f32(g.dmin) * gm;
+            const float du = fp16_to_f32(u.d) * us, mu = fp16_to_f32(u.dmin) * um;
+            #pragma unroll
+            for (int t = 0; t < Rows; ++t) {
+                float sg = 0, su = 0, sx = 0;
+                #pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    const float4 av = load_h4(a[t], b * 256 + hi * 32 + w * 4);
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int idx = 4 * w + j;
+                        const float v = reinterpret_cast<const float*>(&av)[j];
+                        sg = fmaf((reinterpret_cast<const uint8_t*>(&gq)[idx] >> (hi * 4)) & 15, v, sg);
+                        su = fmaf((reinterpret_cast<const uint8_t*>(&uq)[idx] >> (hi * 4)) & 15, v, su);
+                    }
+                    sx += (av.x + av.y) + (av.z + av.w);
+                }
+                ag[t] = fmaf(dg, sg, fmaf(-mg, sx, ag[t]));
+                au[t] = fmaf(du, su, fmaf(-mu, sx, au[t]));
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < Rows; ++t) {
+        if (t >= m) break;
+        const float g = wave32_sum(ag[t]), u = wave32_sum(au[t]);
+        if (lane == 0) out[size_t(t) * FFN + col] = silu_f(g) * u;
+    }
+}
+
 template <TensorType GateT, TensorType UpT>
 __global__ void grouped_moe_stage1_kernel(
     const void* const* __restrict__ gate_ptrs,
@@ -2025,6 +2172,28 @@ __global__ void grouped_moe_stage1_kernel(
     const int row  = blockIdx.x * kWaves + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     const int g    = blockIdx.y;
+    if constexpr (GateT == TensorType::Q4_K && UpT == TensorType::Q4_K) {
+        const int start = group_offsets[g];
+        const int count = group_offsets[g+1] - start;
+        if (count >= 3 && count <= 7 && count < max_m_exclusive) {
+            if (row >= FFN) return;
+            const int nb = H / 256;
+            const size_t offset = size_t(row) * nb;
+            const auto* gate = static_cast<const BlockQ4_K*>(gate_ptrs[g]) + offset;
+            const auto* up = static_cast<const BlockQ4_K*>(up_ptrs[g]) + offset;
+            if (count <= 4) {
+                fewrow_q4k_dot<4>(gate, up, pair_tok_idx + start, X_fp16,
+                                  inter_buf + size_t(start) * FFN, count, H, FFN, row);
+            } else if (count <= 6) {
+                fewrow_q4k_dot<6>(gate, up, pair_tok_idx + start, X_fp16,
+                                  inter_buf + size_t(start) * FFN, count, H, FFN, row);
+            } else {
+                fewrow_q4k_dot<7>(gate, up, pair_tok_idx + start, X_fp16,
+                                  inter_buf + size_t(start) * FFN, count, H, FFN, row);
+            }
+            return;
+        }
+    }
     if (row >= FFN || g >= n_active) return;
 
     const int beg = group_offsets[g];
@@ -2601,7 +2770,7 @@ void launch_gdn_chunk_step_out_norm(float* state, const float* h_all, const floa
         const int T_main = total_chunks * 32;
         if (T > T_main) {
             const int T_rem = T - T_main;
-            hipLaunchKernelGGL(gdn_chunk_step_kernel, dim3(h_v, S / 4), dim3(4 * 32), 0, stream,
+            hipLaunchKernelGGL(gdn_chunk_step_kernel<1>, dim3(h_v, S / 4), dim3(4 * 32), 0, stream,
                                state,
                                h_all + static_cast<size_t>(T_main) * C,
                                gate  + static_cast<size_t>(T_main) * h_v,
@@ -2609,10 +2778,14 @@ void launch_gdn_chunk_step_out_norm(float* state, const float* h_all, const floa
                                y_out + static_cast<size_t>(T_main) * h_v * S,
                                T_rem, C, h_k, h_v);
         }
+    } else if (S == 128 && T >= 2 && T <= 16) {
+        constexpr int columns_per_wave = 4;
+        hipLaunchKernelGGL(gdn_chunk_step_kernel<columns_per_wave>, dim3(h_v, S / (4 * columns_per_wave)),
+                           dim3(4 * 32), 0, stream, state, h_all, gate, beta, y_out, T, C, h_k, h_v);
     } else {
         dim3 grid(h_v, S / 4);
         dim3 block(4 * 32);
-        hipLaunchKernelGGL(gdn_chunk_step_kernel, grid, block, 0, stream, state, h_all, gate, beta, y_out, T, C, h_k, h_v);
+        hipLaunchKernelGGL(gdn_chunk_step_kernel<1>, grid, block, 0, stream, state, h_all, gate, beta, y_out, T, C, h_k, h_v);
     }
     hipLaunchKernelGGL(gdn_chunk_out_norm_sigmoid_kernel, dim3(h_v, T), dim3(32), 0, stream, y_out, z, ssm_norm, T, h_v, S, eps);
 }
