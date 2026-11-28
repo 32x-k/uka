@@ -2998,8 +2998,8 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
         int K = K_draft;
         if (K_draft >= 3) {
             auto verify_cost = [](int T) -> double {
-                // Includes ~2.0 ms HIP-graphed DFlash2 draft + fused verify cost (T=4 ~36ms, T=6 ~46ms, T=8 ~56ms)
-                static constexpr double kCosts[9] = {0.0, 24.0, 30.0, 34.0, 38.0, 43.0, 48.0, 53.0, 58.0};
+                // Calibrated from real DFlash2 + verify timings (T=3 ~42ms, T=4 ~43ms, T=6 ~55ms)
+                static constexpr double kCosts[9] = {0.0, 22.0, 34.0, 42.0, 43.0, 49.0, 55.0, 60.0, 65.0};
                 return (T <= 8) ? kCosts[T] : (58.0 + 5.5 * double(T - 8));
             };
             double survival = 1.0;
