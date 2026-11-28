@@ -1715,6 +1715,7 @@ __global__ void grouped_moe_stage2_wmma_kernel(
 // Packed variant: two experts' <=32-row slices share one 64-row CTA.
 // rows 0..31 = expert0's pairs (task.p0..+m0), rows 32..63 = expert1's (task.p1..+m1).
 // Weight tiles doubled: s_Bg/s_Bu rows 0..63 = expert0 cols, rows 64..127 = expert1 cols.
+template <TensorType GateT, TensorType UpT>
 __global__ void grouped_moe_stage1_wmma_q4k_packed_kernel(
     const void* const* __restrict__ gate_ptrs,
     const void* const* __restrict__ up_ptrs,
@@ -1748,10 +1749,10 @@ __global__ void grouped_moe_stage1_wmma_q4k_packed_kernel(
     }
     __syncthreads();
 
-    const BlockQ4_K* gate_w0 = static_cast<const BlockQ4_K*>(gate_ptrs[task.g0]);
-    const BlockQ4_K* up_w0   = static_cast<const BlockQ4_K*>(up_ptrs[task.g0]);
-    const BlockQ4_K* gate_w1 = static_cast<const BlockQ4_K*>(gate_ptrs[task.g1]);
-    const BlockQ4_K* up_w1   = static_cast<const BlockQ4_K*>(up_ptrs[task.g1]);
+    const void* gate_w0 = gate_ptrs[task.g0];
+    const void* up_w0   = up_ptrs[task.g0];
+    const void* gate_w1 = gate_ptrs[task.g1];
+    const void* up_w1   = up_ptrs[task.g1];
     const int nb = H >> 8;
 
     float8 cg0 = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -1779,10 +1780,10 @@ __global__ void grouped_moe_stage1_wmma_q4k_packed_kernel(
             const int b   = k0 >> 8;
             const int sub = (k0 >> 5) & 7;
             const size_t blk_idx = static_cast<size_t>(gn) * nb + b;
-            dequant_q4k_8(gate_w0[blk_idx], sub, load_c, &s_Bg[load_r][load_c]);
-            dequant_q4k_8(up_w0[blk_idx],   sub, load_c, &s_Bu[load_r][load_c]);
-            dequant_q4k_8(gate_w1[blk_idx], sub, load_c, &s_Bg[64 + load_r][load_c]);
-            dequant_q4k_8(up_w1[blk_idx],   sub, load_c, &s_Bu[64 + load_r][load_c]);
+            dequant_k_8<GateT>(gate_w0, blk_idx, sub, load_c, &s_Bg[load_r][load_c]);
+            dequant_k_8<UpT>(up_w0,     blk_idx, sub, load_c, &s_Bu[load_r][load_c]);
+            dequant_k_8<GateT>(gate_w1, blk_idx, sub, load_c, &s_Bg[64 + load_r][load_c]);
+            dequant_k_8<UpT>(up_w1,     blk_idx, sub, load_c, &s_Bu[64 + load_r][load_c]);
         } else {
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
@@ -3296,11 +3297,22 @@ void launch_grouped_moe_experts(
                                gate_ptrs, up_ptrs, wmma_tasks, pair_tok_idx, X_fp16, inter_buf, n_wmma_tasks, H, FFN);
         }
     }
-    if (n_pair_tasks > 0 && gate_type == TensorType::Q4_K && up_type == TensorType::Q4_K) {
+    if (n_pair_tasks > 0 && s1_q45_ok) {
         dim3 block_w(256);
         dim3 grid_pw((FFN + 63) / 64, n_pair_tasks);
-        hipLaunchKernelGGL(grouped_moe_stage1_wmma_q4k_packed_kernel, grid_pw, block_w, 0, stream,
-                           gate_ptrs, up_ptrs, pair_tasks, pair_tok_idx, X_fp16, inter_buf, n_pair_tasks, H, FFN);
+        if (gate_type == TensorType::Q4_K && up_type == TensorType::Q4_K) {
+            hipLaunchKernelGGL((grouped_moe_stage1_wmma_q4k_packed_kernel<TensorType::Q4_K, TensorType::Q4_K>), grid_pw, block_w, 0, stream,
+                               gate_ptrs, up_ptrs, pair_tasks, pair_tok_idx, X_fp16, inter_buf, n_pair_tasks, H, FFN);
+        } else if (gate_type == TensorType::Q5_K && up_type == TensorType::Q5_K) {
+            hipLaunchKernelGGL((grouped_moe_stage1_wmma_q4k_packed_kernel<TensorType::Q5_K, TensorType::Q5_K>), grid_pw, block_w, 0, stream,
+                               gate_ptrs, up_ptrs, pair_tasks, pair_tok_idx, X_fp16, inter_buf, n_pair_tasks, H, FFN);
+        } else if (gate_type == TensorType::Q5_K) {
+            hipLaunchKernelGGL((grouped_moe_stage1_wmma_q4k_packed_kernel<TensorType::Q5_K, TensorType::Q4_K>), grid_pw, block_w, 0, stream,
+                               gate_ptrs, up_ptrs, pair_tasks, pair_tok_idx, X_fp16, inter_buf, n_pair_tasks, H, FFN);
+        } else {
+            hipLaunchKernelGGL((grouped_moe_stage1_wmma_q4k_packed_kernel<TensorType::Q4_K, TensorType::Q5_K>), grid_pw, block_w, 0, stream,
+                               gate_ptrs, up_ptrs, pair_tasks, pair_tok_idx, X_fp16, inter_buf, n_pair_tasks, H, FFN);
+        }
     }
 
     dim3 block(kWaves * 32);

@@ -1936,7 +1936,8 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
             int n_hot_g = 0, hot_p = 0, n_htasks = 0;
             int n_cold_g = 0, cold_p = 0, n_ctasks = 0, n_cptasks = 0;
             ctails.clear();
-            const bool pack_ok = (lw.exp_gate_type == TensorType::Q4_K && lw.exp_up_type == TensorType::Q4_K &&
+            const bool pack_ok = ((lw.exp_gate_type == TensorType::Q4_K || lw.exp_gate_type == TensorType::Q5_K) &&
+                                  (lw.exp_up_type   == TensorType::Q4_K || lw.exp_up_type   == TensorType::Q5_K) &&
                                   (lw.exp_down_type == TensorType::Q5_1 || lw.exp_down_type == TensorType::Q8_0));
             sh_hoff[0] = 0;
             sh_coff[0] = 0;
