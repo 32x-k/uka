@@ -1607,8 +1607,8 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                     }
                     sh_hoff[++n_hot_g] = hot_p;
                     if (hot_p - beg >= kWmmaMinM) {
-                        for (int p0 = beg; p0 < hot_p; p0 += 32) {
-                            sh_htasks[n_htasks++] = {g, p0, std::min(32, hot_p - p0)};
+                        for (int p0 = beg; p0 < hot_p; p0 += 64) {
+                            sh_htasks[n_htasks++] = {g, p0, std::min(64, hot_p - p0)};
                         }
                     }
                 } else {
@@ -1624,8 +1624,8 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                     }
                     sh_coff[++n_cold_g] = cold_p;
                     if (cold_p - beg >= kWmmaMinM) {
-                        for (int p0 = beg; p0 < cold_p; p0 += 32) {
-                            sh_ctasks[n_ctasks++] = {g, p0, std::min(32, cold_p - p0)};
+                        for (int p0 = beg; p0 < cold_p; p0 += 64) {
+                            sh_ctasks[n_ctasks++] = {g, p0, std::min(64, cold_p - p0)};
                         }
                     }
                 }

@@ -1422,26 +1422,26 @@ __global__ void grouped_moe_stage1_wmma_q4k_kernel(
     const __half* __restrict__ X_fp16,
     float* __restrict__ inter_buf,
     int n_tasks, int H, int FFN) {
-    __shared__ _Float16 s_A[32][40];
+    __shared__ _Float16 s_A[64][40];
     __shared__ _Float16 s_Bg[64][40];
     __shared__ _Float16 s_Bu[64][40];
-    __shared__ int32_t  s_tok[32];
+    __shared__ int32_t  s_tok[64];
 
     const int task_idx = blockIdx.y;
     if (task_idx >= n_tasks) return;
     const MoeWmmaTask task = tasks[task_idx];
     const int g  = task.g;
     const int p0 = task.p0;
-    const int m  = task.m; // 1..32
+    const int m  = task.m; // 1..64
 
     const int tid    = threadIdx.x; // 0..255
     const int wave   = tid >> 5;    // 0..7
     const int lane   = tid & 31;    // 0..31
-    const int wave_m = wave >> 2;   // 0..1 (16 rows each)
+    const int wave_m = wave >> 2;   // 0..1 (32 rows each = 2x 16x16 tiles!)
     const int wave_n = wave & 3;    // 0..3 (16 cols each)
     const int n0     = blockIdx.x * 64;
 
-    if (tid < 32) {
+    if (tid < 64) {
         s_tok[tid] = (tid < m) ? pair_tok_idx[p0 + tid] : 0;
     }
     __syncthreads();
@@ -1450,23 +1450,23 @@ __global__ void grouped_moe_stage1_wmma_q4k_kernel(
     const BlockQ4_K* up_w   = static_cast<const BlockQ4_K*>(up_ptrs[g]);
     const int nb = H >> 8;
 
-    float8 cg = {0, 0, 0, 0, 0, 0, 0, 0};
-    float8 cu = {0, 0, 0, 0, 0, 0, 0, 0};
+    float8 cg0 = {0, 0, 0, 0, 0, 0, 0, 0};
+    float8 cg1 = {0, 0, 0, 0, 0, 0, 0, 0};
+    float8 cu0 = {0, 0, 0, 0, 0, 0, 0, 0};
+    float8 cu1 = {0, 0, 0, 0, 0, 0, 0, 0};
 
-    const int a_r    = tid >> 3;        // 0..31
-    const int a_c    = (tid & 7) << 2;  // 0, 4, ..., 28
     const int load_r = tid >> 2;        // 0..63
     const int load_c = (tid & 3) << 3;  // 0, 8, 16, 24
     const int gn     = n0 + load_r;
 
     for (int k0 = 0; k0 < H; k0 += 32) {
-        // 1. Load A tile: X_fp16[s_tok[a_r], k0 + a_c .. +3] -> s_A
-        if (a_r < m) {
-            const uint2 raw = *reinterpret_cast<const uint2*>(
-                X_fp16 + static_cast<size_t>(s_tok[a_r]) * H + k0 + a_c);
-            *reinterpret_cast<uint2*>(&s_A[a_r][a_c]) = raw;
+        // 1. Load A tile: 128-bit uint4 load (8 halfs/thread -> 64x32 in 1 step!)
+        if (load_r < m) {
+            const uint4 raw = *reinterpret_cast<const uint4*>(
+                X_fp16 + static_cast<size_t>(s_tok[load_r]) * H + k0 + load_c);
+            *reinterpret_cast<uint4*>(&s_A[load_r][load_c]) = raw;
         } else {
-            *reinterpret_cast<uint2*>(&s_A[a_r][a_c]) = make_uint2(0u, 0u);
+            *reinterpret_cast<uint4*>(&s_A[load_r][load_c]) = make_uint4(0u, 0u, 0u, 0u);
         }
 
         // 2. Dequant Gate & Up Q4_K blocks -> s_Bg, s_Bu
@@ -1485,28 +1485,35 @@ __global__ void grouped_moe_stage1_wmma_q4k_kernel(
         }
         __syncthreads();
 
-        // 3. WMMA for both Gate and Up reusing s_A (128-bit ds_load_b128!)
-        [[maybe_unused]] const int wm = wave_m * 16 + (lane & 15);
-        [[maybe_unused]] const int wn = wave_n * 16 + (lane & 15);
+        // 3. WMMA for both Gate and Up: 2 M-tiles x 2 matrices = 4 WMMAs per 16-K step (2x weight reuse!)
+        [[maybe_unused]] const int wm0 = wave_m * 32 + (lane & 15);
+        [[maybe_unused]] const int wm1 = wm0 + 16;
+        [[maybe_unused]] const int wn  = wave_n * 16 + (lane & 15);
         #pragma unroll
         for (int ks = 0; ks < 32; ks += 16) {
 #if defined(__gfx1201__) || defined(__gfx1200__)
             const int kh = ks + ((lane >> 4) << 3);
-            const half8 a0 = *reinterpret_cast<const half8*>(&s_A[wm][kh]);
+            const half8 a0 = *reinterpret_cast<const half8*>(&s_A[wm0][kh]);
+            const half8 a1 = *reinterpret_cast<const half8*>(&s_A[wm1][kh]);
             const half8 bg = *reinterpret_cast<const half8*>(&s_Bg[wn][kh]);
             const half8 bu = *reinterpret_cast<const half8*>(&s_Bu[wn][kh]);
-            cg = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, bg, cg);
-            cu = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, bu, cu);
+            cg0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, bg, cg0);
+            cg1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, bg, cg1);
+            cu0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, bu, cu0);
+            cu1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, bu, cu1);
 #elif defined(__gfx1151__) || defined(__gfx1100__)
-            half16 a0, bg, bu;
+            half16 a0, a1, bg, bu;
             #pragma unroll
             for (int i = 0; i < 16; ++i) {
-                a0[i] = s_A[wm][ks + i];
+                a0[i] = s_A[wm0][ks + i];
+                a1[i] = s_A[wm1][ks + i];
                 bg[i] = s_Bg[wn][ks + i];
                 bu[i] = s_Bu[wn][ks + i];
             }
-            cg = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bg, cg);
-            cu = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bu, cu);
+            cg0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bg, cg0);
+            cg1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bg, cg1);
+            cu0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bu, cu0);
+            cu1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bu, cu1);
 #endif
         }
         __syncthreads();
@@ -1517,18 +1524,18 @@ __global__ void grouped_moe_stage1_wmma_q4k_kernel(
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
 #if defined(__gfx1201__) || defined(__gfx1200__)
-            const int r = wave_m * 16 + ((lane >> 4) << 3) + i;
+            const int r0 = wave_m * 32 + ((lane >> 4) << 3) + i;
 #else
-            const int r = wave_m * 16 + i * 2 + (lane >> 4);
+            const int r0 = wave_m * 32 + i * 2 + (lane >> 4);
 #endif
-            if (r < m) {
-                inter_buf[static_cast<size_t>(p0 + r) * FFN + col] = silu_f(cg[i]) * cu[i];
-            }
+            const int r1 = r0 + 16;
+            if (r0 < m) inter_buf[static_cast<size_t>(p0 + r0) * FFN + col] = silu_f(cg0[i]) * cu0[i];
+            if (r1 < m) inter_buf[static_cast<size_t>(p0 + r1) * FFN + col] = silu_f(cg1[i]) * cu1[i];
         }
     }
 }
 
-// Native RDNA 4 (gfx1201) & RDNA 3.5 (gfx1151) 32x64x32 FP16 WMMA Grouped MoE Stage 2 (Down Q5_1 / Q8_0)
+// Native RDNA 4 (gfx1201) & RDNA 3.5 (gfx1151) 64x64x32 FP16 WMMA Grouped MoE Stage 2 (Down Q5_1 / Q8_0)
 template <TensorType DownT>
 __global__ void grouped_moe_stage2_wmma_kernel(
     const void* const* __restrict__ down_ptrs,
@@ -1538,17 +1545,17 @@ __global__ void grouped_moe_stage2_wmma_kernel(
     const float* __restrict__ inter_buf,
     float* __restrict__ out_accum_f32,
     int n_tasks, int H, int FFN) {
-    __shared__ _Float16 s_A[32][40];
+    __shared__ _Float16 s_A[64][40];
     __shared__ _Float16 s_B[64][40];
-    __shared__ int32_t  s_tok[32];
-    __shared__ float    s_wt[32];
+    __shared__ int32_t  s_tok[64];
+    __shared__ float    s_wt[64];
 
     const int task_idx = blockIdx.y;
     if (task_idx >= n_tasks) return;
     const MoeWmmaTask task = tasks[task_idx];
     const int g  = task.g;
     const int p0 = task.p0;
-    const int m  = task.m;
+    const int m  = task.m; // 1..64
 
     const int tid    = threadIdx.x;
     const int wave   = tid >> 5;
@@ -1557,7 +1564,7 @@ __global__ void grouped_moe_stage2_wmma_kernel(
     const int wave_n = wave & 3;
     const int n0     = blockIdx.x * 64;
 
-    if (tid < 32) {
+    if (tid < 64) {
         s_tok[tid] = (tid < m) ? pair_tok_idx[p0 + tid] : 0;
         s_wt[tid]  = (tid < m) ? pair_weights[p0 + tid] : 0.0f;
     }
@@ -1567,21 +1574,24 @@ __global__ void grouped_moe_stage2_wmma_kernel(
     const int nb = FFN >> 5;
 
     float8 c0 = {0, 0, 0, 0, 0, 0, 0, 0};
+    float8 c1 = {0, 0, 0, 0, 0, 0, 0, 0};
 
-    const int a_r    = tid >> 3;       // 0..31
-    const int a_c    = (tid & 7) << 2; // 0..28
     const int load_r = tid >> 2;       // 0..63
     const int load_c = (tid & 3) << 3; // 0, 8, 16, 24
     const int gn     = n0 + load_r;
 
     for (int k0 = 0; k0 < FFN; k0 += 32) {
-        // 1. Load A tile: inter_buf[p0 + a_r, k0 + a_c .. +3] -> s_A
-        if (a_r < m) {
-            const float4 x = load_f4(inter_buf + static_cast<size_t>(p0 + a_r) * FFN + k0 + a_c, 0);
-            s_A[a_r][a_c + 0] = (_Float16)x.x; s_A[a_r][a_c + 1] = (_Float16)x.y;
-            s_A[a_r][a_c + 2] = (_Float16)x.z; s_A[a_r][a_c + 3] = (_Float16)x.w;
+        // 1. Load A tile: inter_buf[p0 + load_r, k0 + load_c .. +7] -> s_A (2x float4 = 8 floats/thread!)
+        if (load_r < m) {
+            const float* ip = inter_buf + static_cast<size_t>(p0 + load_r) * FFN + k0 + load_c;
+            const float4 x0 = load_f4(ip, 0);
+            const float4 x1 = load_f4(ip, 4);
+            s_A[load_r][load_c + 0] = (_Float16)x0.x; s_A[load_r][load_c + 1] = (_Float16)x0.y;
+            s_A[load_r][load_c + 2] = (_Float16)x0.z; s_A[load_r][load_c + 3] = (_Float16)x0.w;
+            s_A[load_r][load_c + 4] = (_Float16)x1.x; s_A[load_r][load_c + 5] = (_Float16)x1.y;
+            s_A[load_r][load_c + 6] = (_Float16)x1.z; s_A[load_r][load_c + 7] = (_Float16)x1.w;
         } else {
-            *reinterpret_cast<uint2*>(&s_A[a_r][a_c]) = make_uint2(0u, 0u);
+            *reinterpret_cast<uint4*>(&s_A[load_r][load_c]) = make_uint4(0u, 0u, 0u, 0u);
         }
 
         // 2. Dequant Down block (Q5_1 or Q8_0) -> s_B
@@ -1627,24 +1637,29 @@ __global__ void grouped_moe_stage2_wmma_kernel(
         }
         __syncthreads();
 
-        // 3. WMMA
-        [[maybe_unused]] const int wm = wave_m * 16 + (lane & 15);
-        [[maybe_unused]] const int wn = wave_n * 16 + (lane & 15);
+        // 3. WMMA (2 M-tiles reusing b0!)
+        [[maybe_unused]] const int wm0 = wave_m * 32 + (lane & 15);
+        [[maybe_unused]] const int wm1 = wm0 + 16;
+        [[maybe_unused]] const int wn  = wave_n * 16 + (lane & 15);
         #pragma unroll
         for (int ks = 0; ks < 32; ks += 16) {
 #if defined(__gfx1201__) || defined(__gfx1200__)
             const int kh = ks + ((lane >> 4) << 3);
-            const half8 a0 = *reinterpret_cast<const half8*>(&s_A[wm][kh]);
+            const half8 a0 = *reinterpret_cast<const half8*>(&s_A[wm0][kh]);
+            const half8 a1 = *reinterpret_cast<const half8*>(&s_A[wm1][kh]);
             const half8 b0 = *reinterpret_cast<const half8*>(&s_B[wn][kh]);
             c0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b0, c0);
+            c1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b0, c1);
 #elif defined(__gfx1151__) || defined(__gfx1100__)
-            half16 a0, b0;
+            half16 a0, a1, b0;
             #pragma unroll
             for (int i = 0; i < 16; ++i) {
-                a0[i] = s_A[wm][ks + i];
+                a0[i] = s_A[wm0][ks + i];
+                a1[i] = s_A[wm1][ks + i];
                 b0[i] = s_B[wn][ks + i];
             }
             c0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, c0);
+            c1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, c1);
 #endif
         }
         __syncthreads();
@@ -1655,13 +1670,13 @@ __global__ void grouped_moe_stage2_wmma_kernel(
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
 #if defined(__gfx1201__) || defined(__gfx1200__)
-            const int r = wave_m * 16 + ((lane >> 4) << 3) + i;
+            const int r0 = wave_m * 32 + ((lane >> 4) << 3) + i;
 #else
-            const int r = wave_m * 16 + i * 2 + (lane >> 4);
+            const int r0 = wave_m * 32 + i * 2 + (lane >> 4);
 #endif
-            if (r < m) {
-                atomicAdd(out_accum_f32 + static_cast<size_t>(s_tok[r]) * H + col, s_wt[r] * c0[i]);
-            }
+            const int r1 = r0 + 16;
+            if (r0 < m) atomicAdd(out_accum_f32 + static_cast<size_t>(s_tok[r0]) * H + col, s_wt[r0] * c0[i]);
+            if (r1 < m) atomicAdd(out_accum_f32 + static_cast<size_t>(s_tok[r1]) * H + col, s_wt[r1] * c1[i]);
         }
     }
 }
