@@ -25,9 +25,11 @@ template <class T> struct Device {
   ~Device() { hipFree(p); }
 };
 
-bool run(int n, int k, int bits, Exl3Codebook cb, bool bench) {
-  std::mt19937 rng(137 + n + bits);
-  std::vector<uint16_t> packed(size_t(n) * k / 16 * bits);
+bool run(int n, int k, int bits_x2, Exl3Codebook cb, bool bench,
+         std::initializer_list<int> batches = {1, 4, 8, 16, 64},
+         bool wmma8 = false) {
+  std::mt19937 rng(137 + n + bits_x2 / 2);
+  std::vector<uint16_t> packed(size_t(n) * k / 32 * bits_x2);
   for (auto &p : packed)
     p = rng();
   std::vector<_Float16> suh(k), svh(n), x(64 * k);
@@ -37,14 +39,22 @@ bool run(int n, int k, int bits, Exl3Codebook cb, bool bench) {
     s = (rng() % 2 ? 1 : -1) * (0.5f + (rng() % 8) / 8.f);
   for (auto &v : x)
     v = (int(rng() % 2049) - 1024) / (1024.f * std::sqrt(float(k)));
-  Exl3Matrix w{packed.data(), suh.data(), svh.data(),       n, k, uint8_t(bits),
-               false,         cb,         packed.size() * 2};
+  Exl3Matrix w{packed.data(),
+               suh.data(),
+               svh.data(),
+               n,
+               k,
+               uint8_t(bits_x2 / 2),
+               bool(bits_x2 % 2),
+               cb,
+               packed.size() * 2};
   auto dense = exl3_dequantize(w);
   if (dense.size() != size_t(n) * k)
     return false;
-  std::vector<float> ref(64 * n);
+  int max_m = *std::max_element(batches.begin(), batches.end());
+  std::vector<float> ref(max_m * n);
   std::vector<float> xf(x.begin(), x.end());
-  for (int m = 0; m < 64; ++m)
+  for (int m = 0; m < max_m; ++m)
     for (int i = 0; i < n; ++i) {
       double dot = 0;
       for (int j = 0; j < k; ++j)
@@ -61,8 +71,9 @@ bool run(int n, int k, int bits, Exl3Codebook cb, bool bench) {
   check(hipEventCreate(&start));
   check(hipEventCreate(&stop));
   bool ok = true;
-  for (int m : {1, 4, 8, 16, 64}) {
-    auto kernel = m <= 8 ? launch_exl3_gemv_f16 : launch_exl3_gemm_wmma;
+  for (int m : batches) {
+    auto kernel = m < 8 || (m == 8 && !wmma8) ? launch_exl3_gemv_f16
+                                              : launch_exl3_gemm_wmma;
     auto launch = [&] { check(kernel(w, dx.p, dy.p, scratch.p, m, nullptr)); };
     launch();
     std::vector<float> out(m * n);
@@ -77,8 +88,8 @@ bool run(int n, int k, int bits, Exl3Codebook cb, bool bench) {
     }
     double cosine = xy / std::sqrt(xx * yy);
     ok &= cosine > 0.999999 && err < 0.005;
-    printf("N=%d K=%d bits=%d cb=%d M=%d max_abs=%.8g cosine=%.10f", n, k, bits,
-           int(cb), m, err, cosine);
+    printf("N=%d K=%d bpw=%.1f cb=%d M=%d max_abs=%.8g cosine=%.10f", n, k,
+           bits_x2 / 2., int(cb), m, err, cosine);
     if (bench) {
       constexpr int repeats = 25;
       check(hipEventRecord(start));
@@ -206,23 +217,31 @@ bool run_moe() {
 int main() {
   int count;
   check(hipGetDeviceCount(&count));
+  bool found_primary = false, ok = true;
   for (int d = 0; d < count; ++d) {
     hipDeviceProp_t props;
     check(hipGetDeviceProperties(&props, d));
-    if (strncmp(props.gcnArchName, "gfx1201", 7))
+    bool primary = !strncmp(props.gcnArchName, "gfx1201", 7);
+    if (!primary && strncmp(props.gcnArchName, "gfx1151", 7))
       continue;
     check(hipSetDevice(d));
-    printf("%s (%s)\n", props.name, props.gcnArchName);
-    bool ok = true;
-    for (auto cb : {Exl3Codebook::MCG, Exl3Codebook::ThreeInst})
-      ok &= run(128, 128, 3, cb, false);
-    for (int n : {2560, 640})
-      for (int bits : {2, 3})
-        ok &= run(n, 2560, bits, Exl3Codebook::MUL1, true);
+    printf("Device %d: %s (%s)\n", d, props.name, props.gcnArchName);
+    if (primary) {
+      found_primary = true;
+      for (auto cb : {Exl3Codebook::MCG, Exl3Codebook::ThreeInst})
+        ok &= run(128, 128, 6, cb, false);
+      for (int n : {2560, 640})
+        for (int rate : {4, 6})
+          ok &= run(n, 2560, rate, Exl3Codebook::MUL1, true);
+      for (int rate : {3, 5, 7})
+        ok &= run(640, 2560, rate, Exl3Codebook::MUL1, true, {1, 8, 16});
+    }
+    // Exercise the partial WMMA tile as well as the 16-token tiled kernel.
+    ok &= run(128, 256, 5, Exl3Codebook::MUL1, true, {1, 8, 16}, true);
     ok &= run_moe();
-    puts(ok ? "PASS" : "FAIL");
-    return !ok;
   }
-  fprintf(stderr, "gfx1201 device unavailable\n");
-  return 1;
+  if (!found_primary)
+    fprintf(stderr, "gfx1201 device unavailable\n");
+  puts(ok && found_primary ? "PASS" : "FAIL");
+  return !(ok && found_primary);
 }

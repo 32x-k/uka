@@ -156,7 +156,7 @@ bool Exl3Checkpoint::matrix(const std::string &prefix, Exl3Matrix &result,
   }
   size_t k = u.shape[0], n = v.shape[0], words = t.shape[2];
   if (!k || !n || k > INT32_MAX || n > INT32_MAX || k % 128 || n % 128 ||
-      words % 16 || words < 32 || words > 64 || t.shape[0] != k / 16 ||
+      words % 8 || words < 24 || words > 64 || t.shape[0] != k / 16 ||
       t.shape[1] != n / 16 || u.bytes != k * 2 || v.bytes != n * 2 ||
       t.bytes != (k * n / 256) * words * 2 ||
       (uintptr_t(t.ptr) | uintptr_t(u.ptr) | uintptr_t(v.ptr)) % 2) {
@@ -175,8 +175,15 @@ bool Exl3Checkpoint::matrix(const std::string &prefix, Exl3Matrix &result,
     cb =
         std::string_view(tag) == "mcg" ? Exl3Codebook::MCG : Exl3Codebook::MUL1;
   }
-  result = {t.ptr, u.ptr, v.ptr,  int32_t(n), int32_t(k), uint8_t(words / 16),
-            false, cb,    t.bytes};
+  result = {t.ptr,
+            u.ptr,
+            v.ptr,
+            int32_t(n),
+            int32_t(k),
+            uint8_t(words / 16),
+            bool(words % 16),
+            cb,
+            t.bytes};
   return true;
 }
 
@@ -184,10 +191,13 @@ static _Float16 codeword(uint32_t x, Exl3Codebook cb) {
   auto half = [](uint16_t bits) { return std::bit_cast<_Float16>(bits); };
   if (cb == Exl3Codebook::MUL1) {
     x *= 0x83dcd12d;
-    int sum = 1024;
+    int sum = 0;
     for (int i = 0; i < 4; ++i, x >>= 8)
       sum += x & 255;
-    return sum * float(half(0x1eee)) + float(half(0xc931));
+    // The product and sum of these particular dyadic values are exact in
+    // double.
+    return _Float16(std::fma(double(half(0x6400 + sum)), double(half(0x1eee)),
+                             double(half(0xc931))));
   }
   x = cb == Exl3Codebook::MCG ? x * 0xcbac1fed : x * 89226354u + 64248484u;
   x = (x & 0x8fff8fff) ^ 0x3b603b60;
@@ -206,20 +216,20 @@ static void rotate(float *p, int stride) {
       }
 }
 std::vector<float> exl3_dequantize(const Exl3Matrix &w) {
-  int k = w.cols, n = w.rows, bits = w.bits;
-  if (!w.valid() || k <= 0 || n <= 0 || k % 128 || n % 128 || bits < 2 ||
-      bits > 4 || w.half_k || w.trellis_bytes != size_t(k) * n / 8 * bits)
+  int k = w.cols, n = w.rows, words = 8 * w.bits_x2();
+  if (!w.valid() || k <= 0 || n <= 0 || k % 128 || n % 128 || words < 24 ||
+      words > 64 || w.trellis_bytes != size_t(k) * n / 256 * words * 2)
     return {};
   std::vector<float> dense(size_t(k) * n);
   for (int kt = 0; kt < k / 16; ++kt)
     for (int nt = 0; nt < n / 16; ++nt) {
       auto p = static_cast<const uint16_t *>(w.trellis) +
-               (size_t(kt) * (n / 16) + nt) * 16 * bits;
+               (size_t(kt) * (n / 16) + nt) * words;
       // Seed the rolling window with the ring's trailing 16 bits.
-      uint16_t state = p[16 * bits - 2];
+      uint16_t state = p[words - 2];
       for (int i = 0; i < 256; ++i) {
-        for (int b = 0; b < bits; ++b) {
-          int pos = i * bits + b;
+        int end = (i + 1) * w.bits_x2() / 2;
+        for (int pos = i * w.bits_x2() / 2; pos < end; ++pos) {
           state = (state << 1) | ((p[(pos / 16) ^ 1] >> (15 - pos % 16)) & 1);
         }
         int lane = i / 8, j = i % 8;

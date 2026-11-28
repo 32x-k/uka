@@ -8,30 +8,37 @@ using half = _Float16;
 using half8 = half __attribute__((ext_vector_type(8)));
 using float8 = float __attribute__((ext_vector_type(8)));
 
-__device__ half weight(Exl3Matrix w, int k, int n) {
-  const int words = w.bits * 16;
+__device__ half mul1(uint32_t state) {
+  uint32_t x = state * 0x83dcd12du;
+  unsigned sum = __builtin_amdgcn_sad_u8(x, 0, 0);
+  half h = __builtin_bit_cast(half, uint16_t(0x6400 + sum));
+  return __builtin_elementwise_fma(h,
+                                   __builtin_bit_cast(half, uint16_t(0x1eee)),
+                                   __builtin_bit_cast(half, uint16_t(0xc931)));
+}
+
+#if defined(__gfx1201__) || defined(__gfx1151__)
+__device__ inline half weight(Exl3Matrix w, int k, int n) {
+  const int words = w.bits_x2() * 8;
   auto p = static_cast<const uint16_t *>(w.trellis) +
            (size_t(k / 16) * (w.rows / 16) + n / 16) * words;
   int r = k % 16, c = n % 16;
   int pos =
       ((c % 8) * 4 + (r % 8) / 2) * 8 + (r % 2) + (r / 8) * 2 + (c / 8) * 4;
-  int end = (pos + 1) * w.bits - 1;
+  int end = (pos + 1) * w.bits_x2() / 2 - 1;
   int word = end / 16;
   int prev = word ? word - 1 : words - 1;
   uint32_t window = (uint32_t(p[prev ^ 1]) << 16) | p[word ^ 1];
   uint32_t x = uint16_t(window >> (15 - end % 16));
-  if (w.cb == Exl3Codebook::MUL1) {
-    x *= 0x83dcd12d;
-    int sum =
-        1024 + (x & 255) + ((x >> 8) & 255) + ((x >> 16) & 255) + (x >> 24);
-    return sum * float(__builtin_bit_cast(half, uint16_t(0x1eee))) +
-           float(__builtin_bit_cast(half, uint16_t(0xc931)));
-  }
+  if (w.cb == Exl3Codebook::MUL1)
+    return mul1(x);
   x = w.cb == Exl3Codebook::MCG ? x * 0xcbac1fed : x * 89226354u + 64248484u;
   x = (x & 0x8fff8fff) ^ 0x3b603b60;
   return float(__builtin_bit_cast(half, uint16_t(x))) +
          float(__builtin_bit_cast(half, uint16_t(x >> 16)));
 }
+
+#endif
 
 using float4 = float __attribute__((ext_vector_type(4)));
 using half2 = half __attribute__((ext_vector_type(2)));
@@ -54,12 +61,8 @@ __device__ float4 rotate128(float4 v, int lane) {
 
 template <Exl3Codebook CB> __device__ half decode(uint32_t state) {
   uint32_t x = uint16_t(state);
-  if constexpr (CB == Exl3Codebook::MUL1) {
-    x *= 0x83dcd12d;
-    unsigned sum = __builtin_amdgcn_sad_u8(x, 0, 1024);
-    return float(sum) * float(__builtin_bit_cast(half, uint16_t(0x1eee))) +
-           float(__builtin_bit_cast(half, uint16_t(0xc931)));
-  }
+  if constexpr (CB == Exl3Codebook::MUL1)
+    return mul1(x);
   x = CB == Exl3Codebook::MCG ? x * 0xcbac1fed : x * 89226354u + 64248484u;
   x = (x & 0x8fff8fff) ^ 0x3b603b60;
   half2 pair = __builtin_bit_cast(half2, x);
@@ -83,15 +86,15 @@ __global__ void hadamard(const half *x, const half *scale, half *scratch,
       y[idx + i] = v[i] * float(scale[col + i]);
 }
 
-template <int Bits>
+template <int BitsX2>
 __device__ uint32_t tile_tail(const uint32_t *tile, int lane) {
-  int end = (lane + 1) * Bits * 8;
+  int end = (lane + 1) * BitsX2 * 4;
   int word = (end - 1) / 32, shift = (32 - end % 32) % 32;
-  return __builtin_amdgcn_alignbit(tile[word ? word - 1 : Bits * 8 - 1],
+  return __builtin_amdgcn_alignbit(tile[word ? word - 1 : BitsX2 * 4 - 1],
                                    tile[word], shift);
 }
 
-template <int Bits, Exl3Codebook CB, bool Rotated = false>
+template <int BitsX2, Exl3Codebook CB, bool Rotated = false>
 __device__ float4 project(Exl3Matrix w, const half *x) {
   constexpr int waves = 32, chunk = waves * 128;
   __shared__ half input[chunk];
@@ -121,13 +124,13 @@ __device__ float4 project(Exl3Matrix w, const half *x) {
       auto tile =
           static_cast<const uint32_t *>(w.trellis) +
           (size_t((base + k) / 16) * (w.rows / 16) + n / 16 + wave % 8) *
-              (Bits * 8);
+              (BitsX2 * 4);
       // The MSB-first stream wraps within a tile. Align its last 32 bits
       // to the end of this lane's eight consecutive codes.
-      uint32_t tail = tile_tail<Bits>(tile, lane);
+      uint32_t tail = tile_tail<BitsX2>(tile, lane);
       uint32_t prev = __shfl(tail, (lane + 31) % 32, 32);
-      uint32_t head = (prev << (Bits * 4)) |
-                      ((tail & ((1u << (Bits * 8)) - 1)) >> (Bits * 4));
+      uint32_t head = (prev << (BitsX2 * 2)) |
+                      ((tail & ((1u << (BitsX2 * 4)) - 1)) >> (BitsX2 * 2));
 #pragma unroll
       for (int side = 0; side < 2; ++side) {
         uint32_t codes = side ? tail : head;
@@ -136,7 +139,8 @@ __device__ float4 project(Exl3Matrix w, const half *x) {
           half2 weights, values;
 #pragma unroll
           for (int i = 0; i < 2; ++i) {
-            weights[i] = decode<CB>(codes >> ((3 - 2 * r - i) * Bits));
+            weights[i] = decode<CB>(
+                codes >> (2 * BitsX2 - (2 * r + i + 1) * BitsX2 / 2));
             values[i] = input[k + 2 * (lane % 4) + 8 * r + i];
           }
           acc[side] = __builtin_amdgcn_fdot2(weights, values, acc[side], false);
@@ -174,9 +178,9 @@ __device__ float4 project(Exl3Matrix w, const half *x) {
   return v;
 }
 
-template <int Bits, Exl3Codebook CB>
+template <int BitsX2, Exl3Codebook CB>
 __global__ void fused(Exl3Matrix w, const half *x, float *y) {
-  float4 v = project<Bits, CB>(w, x + size_t(blockIdx.y) * w.cols);
+  float4 v = project<BitsX2, CB>(w, x + size_t(blockIdx.y) * w.cols);
   if (threadIdx.x < 32)
     for (int i = 0; i < 4; ++i)
       y[size_t(blockIdx.y) * w.rows + blockIdx.x * 128 + threadIdx.x * 4 + i] =
@@ -186,8 +190,8 @@ __global__ void fused(Exl3Matrix w, const half *x, float *y) {
 __global__ void moe_gate(const Exl3Expert *experts, const half *x,
                          half *scratch) {
   auto e = experts[blockIdx.y];
-  float4 g = project<2, Exl3Codebook::MUL1>(e.gate, x);
-  float4 u = project<2, Exl3Codebook::MUL1>(e.up, x);
+  float4 g = project<4, Exl3Codebook::MUL1>(e.gate, x);
+  float4 u = project<4, Exl3Codebook::MUL1>(e.up, x);
   if (threadIdx.x < 32) {
     int col = blockIdx.x * 128 + threadIdx.x * 4;
     for (int i = 0; i < 4; ++i)
@@ -205,7 +209,7 @@ __global__ void moe_down(const Exl3Expert *experts, int count,
   for (int e = 0; e < count; ++e) {
     auto w = experts[e].down;
     float4 v =
-        project<2, Exl3Codebook::MUL1, true>(w, scratch + size_t(e) * w.cols);
+        project<4, Exl3Codebook::MUL1, true>(w, scratch + size_t(e) * w.cols);
     sum += v * router[e];
   }
   if (threadIdx.x < 32)
@@ -213,54 +217,88 @@ __global__ void moe_down(const Exl3Expert *experts, int count,
       y[blockIdx.x * 128 + threadIdx.x * 4 + i] = sum[i];
 }
 
+template <class F> void dispatch_rate(int bits_x2, F f) {
+  switch (bits_x2) {
+  case 3:
+    f.template operator()<3>();
+    break;
+  case 4:
+    f.template operator()<4>();
+    break;
+  case 5:
+    f.template operator()<5>();
+    break;
+  case 6:
+    f.template operator()<6>();
+    break;
+  case 7:
+    f.template operator()<7>();
+    break;
+  }
+}
+
 template <Exl3Codebook CB>
 void launch_fused(Exl3Matrix w, const half *x, float *y, int m, hipStream_t s) {
-  dim3 grid(w.rows / 128, m);
-  if (w.bits == 2)
-    fused<2, CB><<<grid, 1024, 0, s>>>(w, x, y);
-  else
-    fused<3, CB><<<grid, 1024, 0, s>>>(w, x, y);
+  dispatch_rate(w.bits_x2(), [&]<int Rate>() {
+    fused<Rate, CB><<<dim3(w.rows / 128, m), 1024, 0, s>>>(w, x, y);
+  });
 }
+
+#if defined(__gfx1151__)
+using fragment = half __attribute__((ext_vector_type(16)));
+constexpr int fragment_size = 16;
+__device__ int fragment_row(int lane, int i) { return 2 * i + lane / 16; }
+__device__ float8 wmma(fragment a, fragment b, float8 c) {
+  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+}
+#elif defined(__gfx1201__)
+using fragment = half8;
+constexpr int fragment_size = 8;
+__device__ int fragment_row(int lane, int i) { return lane / 16 * 8 + i; }
+__device__ float8 wmma(fragment a, fragment b, float8 c) {
+  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+}
+#endif
 
 // Each wave owns a disjoint K slice and reuses its decoded tile for all
 // 16-row WMMA fragments. Reduce the slices after the last matrix operation.
-template <int Groups, int Bits, Exl3Codebook CB>
+template <int Groups, int BitsX2, Exl3Codebook CB>
 __global__ void tiled_gemm(Exl3Matrix w, const half *x, float *y) {
-#if defined(__gfx1201__)
+#if defined(__gfx1201__) || defined(__gfx1151__)
   constexpr int waves = 8;
   __shared__ union {
     half tile[waves][16][16];
     float partial[waves][256];
   } lds;
   int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
-  int col = lane % 16, base = lane / 16 * 8;
+  int col = lane % 16, base = lane / 16 * (16 - fragment_size);
   float8 acc[Groups]{};
   for (int k = wave * 16; k < w.cols; k += waves * 16) {
     auto tile = static_cast<const uint32_t *>(w.trellis) +
-                (size_t(k / 16) * (w.rows / 16) + blockIdx.x) * (Bits * 8);
-    uint32_t tail = tile_tail<Bits>(tile, lane);
+                (size_t(k / 16) * (w.rows / 16) + blockIdx.x) * (BitsX2 * 4);
+    uint32_t tail = tile_tail<BitsX2>(tile, lane);
     uint32_t prev = __shfl(tail, (lane + 31) % 32, 32);
-    uint32_t head = (prev << (Bits * 4)) |
-                    ((tail & ((1u << (Bits * 8)) - 1)) >> (Bits * 4));
+    uint32_t head = (prev << (BitsX2 * 2)) |
+                    ((tail & ((1u << (BitsX2 * 4)) - 1)) >> (BitsX2 * 2));
     for (int j = 0; j < 8; ++j)
       lds.tile[wave][lane / 4 + (j / 4) * 8]
-              [lane % 4 * 2 + (j % 2) + (j % 4 / 2) * 8] =
-          decode<CB>((j < 4 ? head : tail) >> ((3 - j % 4) * Bits));
+              [lane % 4 * 2 + (j % 2) + (j % 4 / 2) * 8] = decode<CB>(
+          (j < 4 ? head : tail) >> (2 * BitsX2 - (j % 4 + 1) * BitsX2 / 2));
     __syncthreads();
-    half8 b;
-    for (int i = 0; i < 8; ++i)
+    fragment b;
+    for (int i = 0; i < fragment_size; ++i)
       b[i] = lds.tile[wave][col][base + i];
     for (int g = 0; g < Groups; ++g) {
-      half8 a;
-      for (int i = 0; i < 8; ++i)
+      fragment a;
+      for (int i = 0; i < fragment_size; ++i)
         a[i] = x[size_t(g * 16 + col) * w.cols + k + base + i];
-      acc[g] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc[g]);
+      acc[g] = wmma(a, b, acc[g]);
     }
     __syncthreads();
   }
   for (int g = 0; g < Groups; ++g) {
     for (int i = 0; i < 8; ++i)
-      lds.partial[wave][(base + i) * 16 + col] = acc[g][i];
+      lds.partial[wave][fragment_row(lane, i) * 16 + col] = acc[g][i];
     __syncthreads();
     float sum = 0;
     for (int j = 0; j < waves; ++j)
@@ -273,25 +311,26 @@ __global__ void tiled_gemm(Exl3Matrix w, const half *x, float *y) {
 }
 
 __global__ void gemm(Exl3Matrix w, const half *x, float *y, int m) {
-#if defined(__gfx1201__)
+#if defined(__gfx1201__) || defined(__gfx1151__)
   __shared__ half tile[16][16];
-  int lane = threadIdx.x, col = lane % 16, halfbase = (lane / 16) * 8;
+  int lane = threadIdx.x, col = lane % 16,
+      halfbase = lane / 16 * (16 - fragment_size);
   int n = blockIdx.x * 16 + col, token = blockIdx.y * 16 + col;
   float8 acc{};
   for (int k = 0; k < w.cols; k += 16) {
     for (int i = lane; i < 256; i += 32)
       tile[i % 16][i / 16] = weight(w, k + i / 16, blockIdx.x * 16 + i % 16);
     __syncthreads();
-    half8 a, b;
-    for (int i = 0; i < 8; ++i) {
+    fragment a, b;
+    for (int i = 0; i < fragment_size; ++i) {
       a[i] = token < m ? x[size_t(token) * w.cols + k + halfbase + i] : half(0);
       b[i] = tile[col][halfbase + i];
     }
-    acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc);
+    acc = wmma(a, b, acc);
     __syncthreads();
   }
   for (int i = 0; i < 8; ++i) {
-    int row = blockIdx.y * 16 + halfbase + i;
+    int row = blockIdx.y * 16 + fragment_row(lane, i);
     if (row < m)
       y[size_t(row) * w.rows + n] = acc[i];
   }
@@ -301,8 +340,8 @@ __global__ void gemm(Exl3Matrix w, const half *x, float *y, int m) {
 hipError_t launch(bool multi, Exl3Matrix w, const half *x, float *y,
                   half *scratch, int m, hipStream_t s) {
   if (!w.valid() || !x || !y || !scratch || w.rows <= 0 || w.cols <= 0 ||
-      w.rows % 128 || w.cols % 128 || w.bits < 2 || w.bits > 3 || w.half_k ||
-      w.trellis_bytes != size_t(w.rows) * w.cols / 8 * w.bits || m < 1 ||
+      w.rows % 128 || w.cols % 128 || w.bits_x2() < 3 || w.bits_x2() > 7 ||
+      w.trellis_bytes != size_t(w.rows) * w.cols / 16 * w.bits_x2() || m < 1 ||
       (multi ? m < 8 : m > 8))
     return hipErrorInvalidValue;
   if (!multi) {
@@ -323,7 +362,8 @@ hipError_t launch(bool multi, Exl3Matrix w, const half *x, float *y,
     err = hipGetDeviceProperties(&props, device);
     if (err != hipSuccess)
       return err;
-    if (strncmp(props.gcnArchName, "gfx1201", 7))
+    if (strncmp(props.gcnArchName, "gfx1201", 7) &&
+        strncmp(props.gcnArchName, "gfx1151", 7))
       return hipErrorNotSupported;
   }
   hadamard<true><<<dim3(w.cols / 128, m), 32, 0, s>>>(
@@ -334,14 +374,12 @@ hipError_t launch(bool multi, Exl3Matrix w, const half *x, float *y,
   if (m == 16 || m == 64) {
     auto dispatch = [&]<Exl3Codebook CB>() {
       auto grid = w.rows / 16;
-      if (m == 16 && w.bits == 2)
-        tiled_gemm<1, 2, CB><<<grid, 256, 0, s>>>(w, scratch, y);
-      else if (m == 16)
-        tiled_gemm<1, 3, CB><<<grid, 256, 0, s>>>(w, scratch, y);
-      else if (w.bits == 2)
-        tiled_gemm<4, 2, CB><<<grid, 256, 0, s>>>(w, scratch, y);
-      else
-        tiled_gemm<4, 3, CB><<<grid, 256, 0, s>>>(w, scratch, y);
+      dispatch_rate(w.bits_x2(), [&]<int Rate>() {
+        if (m == 16)
+          tiled_gemm<1, Rate, CB><<<grid, 256, 0, s>>>(w, scratch, y);
+        else
+          tiled_gemm<4, Rate, CB><<<grid, 256, 0, s>>>(w, scratch, y);
+      });
     };
     if (w.cb == Exl3Codebook::MUL1)
       dispatch.template operator()<Exl3Codebook::MUL1>();

@@ -24,10 +24,12 @@ struct Exl3Matrix {
   const void *svh = nullptr;     // output Hadamard sign vector [N] (fp16)
   int32_t rows = 0;              // output dim N
   int32_t cols = 0;              // input dim K
-  uint8_t bits = 0;    // bits per weight (e.g. 2, 3, 4, 6; half_k for 1.5/2.5)
-  bool half_k = false; // true for half-bit rates (e.g. 1.5 bpw)
+  uint8_t bits = 0;              // integer part of bits per weight
+  bool half_k = false;           // true for half-bit rates (e.g. 1.5 bpw)
   Exl3Codebook cb = Exl3Codebook::MUL1;
   size_t trellis_bytes = 0;
+
+  __host__ __device__ int bits_x2() const { return 2 * bits + int(half_k); }
 
   bool valid() const {
     return trellis != nullptr && suh != nullptr && svh != nullptr;
@@ -50,7 +52,7 @@ public:
 std::vector<float> exl3_dequantize(const Exl3Matrix &matrix);
 
 // Device buffers: x[M,K] fp16, y[M,N] fp32 and scratch[M,K] fp16.
-// All launches are asynchronous on stream. WMMA requires gfx1201.
+// All launches are asynchronous on stream. WMMA supports gfx1201 and gfx1151.
 hipError_t launch_exl3_gemv_f16(Exl3Matrix w, const _Float16 *x, float *y,
                                 _Float16 *scratch, int m,
                                 hipStream_t stream = nullptr);
