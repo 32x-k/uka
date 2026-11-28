@@ -2230,6 +2230,131 @@ __global__ void qsa_verify_splitk_devpos_kernel(
     }
 }
 
+// 4-Token KV-Shared 32-Split FlashDecoding for Speculative Verify (T == 4):
+// Reads the entire KV cache ONCE across all 4 draft tokens -> 4x LESS KV VRAM traffic at 2K..128K!
+// Grid (n_kv, kVerifyQsaSplits) = (2, 32) = 64 blocks (1:1 match for R9700's 64 CUs!)
+__global__ void qsa_verify_splitk_t4_devpos_kernel(
+    const __half* __restrict__ q_fp16,
+    const __half* __restrict__ k_cache,
+    const __half* __restrict__ v_cache,
+    float* __restrict__ part_o, // [4, kVerifyQsaSplits, n_head, hd]
+    float* __restrict__ part_m, // [4, kVerifyQsaSplits, n_head]
+    float* __restrict__ part_l, // [4, kVerifyQsaSplits, n_head]
+    int n_head, int n_kv, int hd, const int32_t* __restrict__ pos0_ptr, int max_seq, float scale) {
+    constexpr int kTileKV = 8;
+    const int kvh   = blockIdx.x;
+    const int split = blockIdx.y;
+    const int wave  = threadIdx.x >> 5;
+    const int lane  = threadIdx.x & 31;
+    const int gqa   = n_head / n_kv;
+    const int qh    = kvh * gqa + wave;
+    const int pos0  = *pos0_ptr;
+    const int seq_len_max = pos0 + 4;
+
+    const int chunk = (seq_len_max + kVerifyQsaSplits - 1) / kVerifyQsaSplits;
+    const int s_beg = split * chunk;
+    const int s_end = min(seq_len_max, s_beg + chunk);
+
+    if (s_beg >= s_end) {
+        if (lane == 0) {
+            #pragma unroll
+            for (int tok = 0; tok < 4; ++tok) {
+                const size_t ml_idx = (static_cast<size_t>(tok) * kVerifyQsaSplits + split) * n_head + qh;
+                part_m[ml_idx] = -1e30f;
+                part_l[ml_idx] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    __shared__ __half s_k[kTileKV][256];
+    __shared__ __half s_v[kTileKV][256];
+
+    const __half* k_base = k_cache + static_cast<size_t>(kvh) * max_seq * hd;
+    const __half* v_base = v_cache + static_cast<size_t>(kvh) * max_seq * hd;
+    const int vec_off = lane * 8;
+
+    float q_reg[4][8];
+    float o_reg[4][8];
+    float m[4], l[4];
+    #pragma unroll
+    for (int tok = 0; tok < 4; ++tok) {
+        const __half* q_ptr = q_fp16 + (static_cast<size_t>(tok) * n_head + qh) * hd;
+        const uint4 q_raw = *reinterpret_cast<const uint4*>(q_ptr + vec_off);
+        const __half* q_h = reinterpret_cast<const __half*>(&q_raw);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            q_reg[tok][i] = __half2float(q_h[i]) * scale;
+            o_reg[tok][i] = 0.0f;
+        }
+        m[tok] = -1e30f;
+        l[tok] = 0.0f;
+    }
+
+    const int tid = threadIdx.x;
+    for (int s0 = s_beg; s0 < s_end; s0 += kTileKV) {
+        const int n_kv_tile = min(kTileKV, s_end - s0);
+        for (int idx = tid; idx < n_kv_tile * 64; idx += blockDim.x) {
+            const int is_v  = idx & 1;
+            const int v_idx = idx >> 1;
+            const int ti    = v_idx >> 5;
+            const int c     = v_idx & 31;
+            if (is_v == 0) {
+                reinterpret_cast<uint4*>(s_k[ti])[c] =
+                    reinterpret_cast<const uint4*>(k_base + static_cast<size_t>(s0 + ti) * hd)[c];
+            } else {
+                reinterpret_cast<uint4*>(s_v[ti])[c] =
+                    reinterpret_cast<const uint4*>(v_base + static_cast<size_t>(s0 + ti) * hd)[c];
+            }
+        }
+        __syncthreads();
+
+        for (int ti = 0; ti < n_kv_tile; ++ti) {
+            const int k_pos = s0 + ti;
+            const uint4 k_raw = *reinterpret_cast<const uint4*>(s_k[ti] + vec_off);
+            const uint4 v_raw = *reinterpret_cast<const uint4*>(s_v[ti] + vec_off);
+            const __half* k_h = reinterpret_cast<const __half*>(&k_raw);
+            const __half* v_h = reinterpret_cast<const __half*>(&v_raw);
+            float kv[8], vv[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                kv[i] = __half2float(k_h[i]);
+                vv[i] = __half2float(v_h[i]);
+            }
+
+            #pragma unroll
+            for (int tok = 0; tok < 4; ++tok) {
+                if (k_pos <= pos0 + tok) {
+                    float qk = 0.0f;
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) qk = fmaf(q_reg[tok][i], kv[i], qk);
+                    const float score = wave32_sum(qk);
+                    const float m_new = fmaxf(m[tok], score);
+                    const float alpha = __expf(m[tok] - m_new);
+                    const float p     = __expf(score - m_new);
+                    l[tok] = l[tok] * alpha + p;
+                    m[tok] = m_new;
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) o_reg[tok][i] = fmaf(p, vv[i], o_reg[tok][i] * alpha);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int tok = 0; tok < 4; ++tok) {
+        const size_t ml_idx = (static_cast<size_t>(tok) * kVerifyQsaSplits + split) * n_head + qh;
+        float* po = part_o + ml_idx * hd + vec_off;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) po[i] = o_reg[tok][i];
+        if (lane == 0) {
+            part_m[ml_idx] = m[tok];
+            part_l[ml_idx] = l[tok];
+        }
+    }
+}
+
 __global__ void qsa_verify_splitk_merge_gated_devpos_kernel(
     const float* __restrict__ part_o,
     const float* __restrict__ part_m,
@@ -2299,8 +2424,13 @@ void launch_qsa_verify_attn_gated_splitk_devpos(
     int T, int n_head, int n_kv, int hd, const int32_t* pos0_ptr, int max_seq,
     float scale, hipStream_t stream) {
     const int gqa = n_head / n_kv;
-    hipLaunchKernelGGL(qsa_verify_splitk_devpos_kernel, dim3(n_kv, T, kVerifyQsaSplits), dim3(gqa * 32), 0, stream,
-                       q_fp16, k_cache, v_cache, part_o, part_m, part_l, T, n_head, n_kv, hd, pos0_ptr, max_seq, scale);
+    if (T == 4) {
+        hipLaunchKernelGGL(qsa_verify_splitk_t4_devpos_kernel, dim3(n_kv, kVerifyQsaSplits), dim3(gqa * 32), 0, stream,
+                           q_fp16, k_cache, v_cache, part_o, part_m, part_l, n_head, n_kv, hd, pos0_ptr, max_seq, scale);
+    } else {
+        hipLaunchKernelGGL(qsa_verify_splitk_devpos_kernel, dim3(n_kv, T, kVerifyQsaSplits), dim3(gqa * 32), 0, stream,
+                           q_fp16, k_cache, v_cache, part_o, part_m, part_l, T, n_head, n_kv, hd, pos0_ptr, max_seq, scale);
+    }
     hipLaunchKernelGGL(qsa_verify_splitk_merge_gated_devpos_kernel, dim3(n_head, T), dim3(32), 0, stream,
                        part_o, part_m, part_l, q_full, out_f32, T, n_head, hd);
 }
