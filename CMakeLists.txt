@@ -30,6 +30,7 @@ set(UKA_COMMON_FLAGS
 
 # Core library (host + HIP kernels compiled directly with hipcc)
 set(UKA_HIP_SOURCES
+    src/kernels/exl3_ops.hip
     src/kernels/gemv_q.hip
     src/kernels/splitk_attn.hip
     src/kernels/qwen4_ops.hip
@@ -41,6 +42,7 @@ set(UKA_HIP_SOURCES
 set_source_files_properties(${UKA_HIP_SOURCES} PROPERTIES LANGUAGE CXX)
 
 add_library(uka_core STATIC
+    src/exl3.cpp
     src/gguf.cpp
     src/tokenizer.cpp
     src/hip_runtime.cpp
@@ -70,3 +72,8 @@ target_link_libraries(uka-bench PRIVATE uka_core)
 add_executable(uka-inspect src/inspect_main.cpp)
 target_compile_options(uka-inspect PRIVATE ${UKA_COMMON_FLAGS})
 target_link_libraries(uka-inspect PRIVATE uka_core)
+
+target_link_libraries(uka_core PUBLIC json-c)
+add_executable(uka-exl3-test src/exl3_test.cpp)
+target_compile_options(uka-exl3-test PRIVATE ${UKA_COMMON_FLAGS})
+target_link_libraries(uka-exl3-test PRIVATE uka_core)
