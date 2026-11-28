@@ -81,6 +81,15 @@ void UkaEngine::destroy_graphs() {
         hipGraphExecDestroy(lm_graph_);
         lm_graph_ = nullptr;
     }
+    for (auto& g : pre_sparse_graphs_) {
+        if (g) hipGraphExecDestroy(g);
+    }
+    pre_sparse_graphs_.clear();
+    for (auto& g : pre_sparse_srcs_) {
+        if (g) hipGraphDestroy(g);
+    }
+    pre_sparse_srcs_.clear();
+    pre_sparse_nodes_.clear();
     if (ev_primary_) {
         hipEventDestroy(ev_primary_);
         ev_primary_ = nullptr;
@@ -1145,7 +1154,136 @@ void UkaEngine::build_graphs() {
         return;
     }
     hipGraphDestroy(lg);
+
+    // Capture the sparse QSA decode path (indexer top-K tile selection + tile-sparse split-K
+    // attention) into dedicated HIP Graphs for 128K decode. The graph is captured at the max
+    // position so every dynamically-sized node exists; per-step values are patched before each
+    // launch via hipGraphExecKernelNodeSetParams (update_sparse_graph_nodes).
+    pre_sparse_graphs_.assign(n_layers, nullptr);
+    pre_sparse_srcs_.assign(n_layers, nullptr);
+    pre_sparse_nodes_.assign(n_layers, SparseGraphNodes{});
+    if (decode_index_enabled_) {
+        const int save_pos = cur_pos_;
+        cur_pos_ = max_seq_ - 1;
+        for (int l = 0; l < n_layers; ++l) {
+            const auto& lw = layers_[l];
+            if (!lw.is_qsa || !lw.has_indexer || !idx_k_cache_[l]) continue;
+            hipGraph_t sg = nullptr;
+            if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) != hipSuccess) break;
+            record_layer_pre(l, ps, /*sparse=*/true);
+            if (hipStreamEndCapture(ps, &sg) != hipSuccess || !sg) break;
+            if (!find_sparse_graph_nodes(l, sg)) {
+                hipGraphDestroy(sg);
+                continue;
+            }
+            if (hipGraphInstantiate(&pre_sparse_graphs_[l], sg, nullptr, nullptr, 0) != hipSuccess) {
+                hipGraphDestroy(sg);
+                continue;
+            }
+            pre_sparse_srcs_[l] = sg;
+        }
+        cur_pos_ = save_pos;
+    }
+
     graphs_ready_ = true;
+}
+
+// Locate the four dynamic kernel nodes inside a captured sparse QSA decode graph. Nodes are
+// identified by launch geometry plus pointer-arg values captured at max position (cap_pos):
+//   rope   : qsa_idx_q_norm_rope_batch_kernel (grid 4x1, blk 32)  kp[7]  = pos0
+//   scores : decode_tile_scores              (grid tiles-40, blk 256)  gridDim.x = n_tiles - 40
+//   sel    : decode_select_tiles             (grid 1, blk 256)    kp[2]  = n_tiles
+//   splitk : qsa_decode_splitk_q8_kernel<1>  (grid n_kv x 32)     kp[15] = active tiles
+bool UkaEngine::find_sparse_graph_nodes(int l, hipGraph_t g) {
+    const auto& cfg = model_.config();
+    size_t n_nodes = 0;
+    if (hipGraphGetNodes(g, nullptr, &n_nodes) != hipSuccess || n_nodes == 0) return false;
+    std::vector<hipGraphNode_t> nodes(n_nodes);
+    if (hipGraphGetNodes(g, nodes.data(), &n_nodes) != hipSuccess) return false;
+
+    const int cap_pos    = max_seq_ - 1;
+    const int cap_tiles  = cap_pos / 32 + 1;
+    const int cap_top_k  = std::min(64, int(cfg.indexer_top_k / 32));
+    const int cap_active = std::min(cap_tiles, 40 + cap_top_k);
+    const int n_kv       = static_cast<int>(cfg.head_count_kv);
+    const int splitk_blk = static_cast<int>(cfg.head_count / cfg.head_count_kv) * 32;
+
+    SparseGraphNodes nd{};
+    auto argp = [](const hipKernelNodeParams& p, int i) {
+        return *static_cast<void* const*>(p.kernelParams[i]);
+    };
+    auto argi = [](const hipKernelNodeParams& p, int i) {
+        return *static_cast<const int*>(p.kernelParams[i]);
+    };
+    for (hipGraphNode_t n : nodes) {
+        hipGraphNodeType t;
+        if (hipGraphNodeGetType(n, &t) != hipSuccess || t != hipGraphNodeTypeKernel) continue;
+        hipKernelNodeParams p{};
+        if (hipGraphKernelNodeGetParams(n, &p) != hipSuccess || !p.kernelParams) continue;
+        const dim3 gd = p.gridDim;
+        const dim3 bd = p.blockDim;
+        if (!nd.rope && bd.x == 32 && bd.y == 1 && bd.z == 1 &&
+            gd.x == 4 && gd.y == 1 && gd.z == 1 &&
+            argp(p, 0) == static_cast<void*>(d_idx_raw_) &&
+            argp(p, 2) == static_cast<void*>(d_idx_query_) &&
+            argi(p, 7) == cap_pos) {
+            nd.rope = n;
+            nd.rope_p = p;
+        } else if (!nd.scores && bd.x == 256 && bd.y == 1 && bd.z == 1 &&
+                   gd.x == unsigned(cap_tiles - 40) && gd.y == 1 && gd.z == 1 &&
+                   argp(p, 0) == static_cast<void*>(d_idx_query_) &&
+                   argp(p, 2) == static_cast<void*>(d_idx_scores_)) {
+            nd.scores = n;
+            nd.scores_p = p;
+        } else if (!nd.sel && bd.x == 256 && bd.y == 1 && bd.z == 1 &&
+                   gd.x == 1 && gd.y == 1 && gd.z == 1 &&
+                   argp(p, 0) == static_cast<void*>(d_idx_scores_) &&
+                   argp(p, 1) == static_cast<void*>(d_idx_tiles_)) {
+            nd.sel = n;
+            nd.sel_p = p;
+        } else if (!nd.splitk && bd.x == unsigned(splitk_blk) && bd.y == 1 && bd.z == 1 &&
+                   gd.x == unsigned(n_kv) && gd.y == unsigned(kernels::kQsaDecodeSplits) && gd.z == 1 &&
+                   argp(p, 0) == static_cast<void*>(d_q_fp16_) &&
+                   argp(p, 14) == static_cast<void*>(d_idx_tiles_) &&
+                   argi(p, 15) == cap_active) {
+            nd.splitk = n;
+            nd.splitk_p = p;
+        }
+    }
+    if (!nd.rope || !nd.sel || !nd.splitk) return false; // scores node optional (small max_seq_)
+    pre_sparse_nodes_[l] = nd;
+    SparseGraphNodes& st = pre_sparse_nodes_[l];
+    // Repoint the dynamic kernel args at per-layer storage owned by this struct so each
+    // hipGraphExecKernelNodeSetParams picks up the freshly written per-step value.
+    st.rope_p.kernelParams[7]   = &st.rope_pos0;
+    st.sel_p.kernelParams[2]    = &st.sel_ntiles;
+    st.splitk_p.kernelParams[15] = &st.splitk_active;
+    return true;
+}
+
+void UkaEngine::update_sparse_graph_nodes(int l) {
+    const auto& cfg = model_.config();
+    SparseGraphNodes& nd = pre_sparse_nodes_[l];
+    const int tiles  = cur_pos_ / 32 + 1;
+    const int top_k  = std::min(64, int(cfg.indexer_top_k / 32));
+    const int active = std::min(tiles, 40 + top_k);
+    hipGraphExec_t exec = pre_sparse_graphs_[l];
+    if (nd.rope) {
+        nd.rope_pos0 = cur_pos_;
+        hipGraphExecKernelNodeSetParams(exec, nd.rope, &nd.rope_p);
+    }
+    if (nd.scores) {
+        nd.scores_p.gridDim.x = static_cast<unsigned>(std::max(1, tiles - 40));
+        hipGraphExecKernelNodeSetParams(exec, nd.scores, &nd.scores_p);
+    }
+    if (nd.sel) {
+        nd.sel_ntiles = tiles;
+        hipGraphExecKernelNodeSetParams(exec, nd.sel, &nd.sel_p);
+    }
+    if (nd.splitk) {
+        nd.splitk_active = active;
+        hipGraphExecKernelNodeSetParams(exec, nd.splitk, &nd.splitk_p);
+    }
 }
 
 void UkaEngine::reset_state() {
@@ -1516,6 +1654,9 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
                             idx_k_cache_[l] && unsigned(cur_pos_ + 1) > cfg.indexer_top_k;
         if (use_graphs && !sparse) {
             hipGraphLaunch(pre_graphs_[l], ps);
+        } else if (use_graphs && sparse && pre_sparse_graphs_[l]) {
+            update_sparse_graph_nodes(l);
+            hipGraphLaunch(pre_sparse_graphs_[l], ps);
         } else {
             record_layer_pre(l, ps, sparse);
         }

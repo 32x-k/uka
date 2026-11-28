@@ -285,11 +285,33 @@ private:
     std::vector<hipGraphExec_t> pre_graphs_;
     std::vector<hipGraphExec_t> shared_graphs_;
     hipGraphExec_t lm_graph_ = nullptr;
+    // Sparse QSA decode graphs (128K context): same layer-pre sequence as pre_graphs_ but with
+    // the sparse indexer + tile-sparse split-K attention path captured. Dynamic per-step values
+    // (pos0, n_tiles, tile-score grid, active tile count) are patched in place each token via
+    // hipGraphExecKernelNodeSetParams -> zero rebuilds and zero per-step host-side launches.
+    struct SparseGraphNodes {
+        hipGraphNode_t rope = nullptr;   // qsa_idx_q_norm_rope_batch_kernel (kernelParams[7] = pos0)
+        hipGraphNode_t scores = nullptr; // decode_tile_scores (gridDim.x = n_tiles - 40)
+        hipGraphNode_t sel = nullptr;    // decode_select_tiles (kernelParams[2] = n_tiles)
+        hipGraphNode_t splitk = nullptr; // qsa_decode_splitk_q8_kernel<true> (kernelParams[15] = active)
+        hipKernelNodeParams rope_p{};
+        hipKernelNodeParams scores_p{};
+        hipKernelNodeParams sel_p{};
+        hipKernelNodeParams splitk_p{};
+        int rope_pos0 = 0;
+        int sel_ntiles = 0;
+        int splitk_active = 0;
+    };
+    std::vector<hipGraphExec_t> pre_sparse_graphs_;
+    std::vector<hipGraph_t>     pre_sparse_srcs_; // source graphs kept alive for node handles
+    std::vector<SparseGraphNodes> pre_sparse_nodes_;
     hipEvent_t ev_primary_ = nullptr;
     hipEvent_t ev_helper_  = nullptr;
     bool graphs_ready_ = false;
     void build_graphs();
     void destroy_graphs();
+    bool find_sparse_graph_nodes(int l, hipGraph_t g);
+    void update_sparse_graph_nodes(int l);
     void record_layer_pre(int l, hipStream_t ps, bool sparse = false);
     void record_layer_shared(int l, hipStream_t ps);
     void record_lm_head(hipStream_t ps);
