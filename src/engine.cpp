@@ -1215,6 +1215,11 @@ bool UkaEngine::find_sparse_graph_nodes(int l, hipGraph_t g) {
     auto argi = [](const hipKernelNodeParams& p, int i) {
         return *static_cast<const int*>(p.kernelParams[i]);
     };
+    // Snapshot the node's kernelParams pointer array into private storage; the returned array
+    // aliases node-owned memory that must not be written through.
+    auto grab_args = [](const hipKernelNodeParams& p, std::vector<void*>& out, int n) {
+        out.assign(p.kernelParams, p.kernelParams + n);
+    };
     for (hipGraphNode_t n : nodes) {
         hipGraphNodeType t;
         if (hipGraphNodeGetType(n, &t) != hipSuccess || t != hipGraphNodeTypeKernel) continue;
@@ -1229,18 +1234,21 @@ bool UkaEngine::find_sparse_graph_nodes(int l, hipGraph_t g) {
             argi(p, 7) == cap_pos) {
             nd.rope = n;
             nd.rope_p = p;
+            grab_args(p, nd.rope_args, 10);      // qsa_idx_q_norm_rope_batch_kernel
         } else if (!nd.scores && bd.x == 256 && bd.y == 1 && bd.z == 1 &&
                    gd.x == unsigned(cap_tiles - 40) && gd.y == 1 && gd.z == 1 &&
                    argp(p, 0) == static_cast<void*>(d_idx_query_) &&
                    argp(p, 2) == static_cast<void*>(d_idx_scores_)) {
             nd.scores = n;
             nd.scores_p = p;
+            grab_args(p, nd.scores_args, 3);     // decode_tile_scores
         } else if (!nd.sel && bd.x == 256 && bd.y == 1 && bd.z == 1 &&
                    gd.x == 1 && gd.y == 1 && gd.z == 1 &&
                    argp(p, 0) == static_cast<void*>(d_idx_scores_) &&
                    argp(p, 1) == static_cast<void*>(d_idx_tiles_)) {
             nd.sel = n;
             nd.sel_p = p;
+            grab_args(p, nd.sel_args, 4);        // decode_select_tiles
         } else if (!nd.splitk && bd.x == unsigned(splitk_blk) && bd.y == 1 && bd.z == 1 &&
                    gd.x == unsigned(n_kv) && gd.y == unsigned(kernels::kQsaDecodeSplits) && gd.z == 1 &&
                    argp(p, 0) == static_cast<void*>(d_q_fp16_) &&
@@ -1248,13 +1256,20 @@ bool UkaEngine::find_sparse_graph_nodes(int l, hipGraph_t g) {
                    argi(p, 15) == cap_active) {
             nd.splitk = n;
             nd.splitk_p = p;
+            grab_args(p, nd.splitk_args, 16);    // qsa_decode_splitk_q8_kernel
         }
     }
     if (!nd.rope || !nd.sel || !nd.splitk) return false; // scores node optional (small max_seq_)
     pre_sparse_nodes_[l] = nd;
     SparseGraphNodes& st = pre_sparse_nodes_[l];
     // Repoint the dynamic kernel args at per-layer storage owned by this struct so each
-    // hipGraphExecKernelNodeSetParams picks up the freshly written per-step value.
+    // hipGraphExecKernelNodeSetParams picks up the freshly written per-step value. The
+    // kernelParams arrays must point at our private copies: writing into the node-owned
+    // array corrupts the source graph and aborts at hipGraphDestroy.
+    st.rope_p.kernelParams    = st.rope_args.data();
+    st.sel_p.kernelParams     = st.sel_args.data();
+    st.splitk_p.kernelParams  = st.splitk_args.data();
+    if (nd.scores) st.scores_p.kernelParams = st.scores_args.data();
     st.rope_p.kernelParams[7]   = &st.rope_pos0;
     st.sel_p.kernelParams[2]    = &st.sel_ntiles;
     st.splitk_p.kernelParams[15] = &st.splitk_active;

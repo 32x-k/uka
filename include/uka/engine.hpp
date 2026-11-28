@@ -298,6 +298,13 @@ private:
         hipKernelNodeParams scores_p{};
         hipKernelNodeParams sel_p{};
         hipKernelNodeParams splitk_p{};
+        // Private copies of each node's kernelParams pointer array. The array returned by
+        // hipGraphKernelNodeGetParams aliases node-owned storage which the graph frees at
+        // hipGraphDestroy, so repointing entries must go through these copies instead.
+        std::vector<void*> rope_args;
+        std::vector<void*> scores_args;
+        std::vector<void*> sel_args;
+        std::vector<void*> splitk_args;
         int rope_pos0 = 0;
         int sel_ntiles = 0;
         int splitk_active = 0;
