@@ -1822,7 +1822,6 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                     const int eid = sh_rids[t * k_used + j];
                     const float w = sh_rw[t * k_used + j];
                     if (eid >= 0 && eid < n_exp) {
-                        ++expert_counts_[size_t(l) * n_exp + eid];
                         buckets[eid].push_back({t, w});
                     }
                 }

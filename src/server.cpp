@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -322,10 +323,19 @@ bool read_http_request(int fd, HttpRequest& req) {
     return true;
 }
 
+volatile sig_atomic_t g_stop_server = 0;
+
+void handle_stop_signal(int) {
+    g_stop_server = 1;
+}
+
 } // namespace
 
 int run_http_server(UkaEngine& engine, const ServerConfig& cfg) {
+    g_stop_server = 0;
     ::signal(SIGPIPE, SIG_IGN);
+    ::signal(SIGINT, handle_stop_signal);
+    ::signal(SIGTERM, handle_stop_signal);
 
     int srv_fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (srv_fd < 0) {
@@ -358,7 +368,13 @@ int run_http_server(UkaEngine& engine, const ServerConfig& cfg) {
 
     uint64_t req_seq = 0;
 
-    while (true) {
+    while (!g_stop_server) {
+        pollfd pfd{};
+        pfd.fd = srv_fd;
+        pfd.events = POLLIN;
+        int pr = ::poll(&pfd, 1, 250);
+        if (pr <= 0) continue;
+
         sockaddr_in cli{};
         socklen_t cli_len = sizeof(cli);
         int cfd = ::accept(srv_fd, reinterpret_cast<sockaddr*>(&cli), &cli_len);
