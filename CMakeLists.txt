@@ -82,3 +82,8 @@ target_link_libraries(uka-exl3-test PRIVATE uka_core)
 add_executable(uka-suffix-test src/suffix_tree_test.cpp src/suffix_tree.cpp)
 target_include_directories(uka-suffix-test PRIVATE include)
 target_compile_options(uka-suffix-test PRIVATE -O3 -Wall -Wextra)
+
+# BanditSpec online speculation controller test (header-only, CPU-only)
+add_executable(uka-bandit-test src/bandit_spec_test.cpp)
+target_include_directories(uka-bandit-test PRIVATE include)
+target_compile_options(uka-bandit-test PRIVATE -O3 -Wall -Wextra)
