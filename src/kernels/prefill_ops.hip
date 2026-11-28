@@ -2294,15 +2294,18 @@ __global__ void qsa_verify_splitk_t4_devpos_kernel(
     const int tid = threadIdx.x;
     for (int s0 = s_beg; s0 < s_end; s0 += kTileKV) {
         const int n_kv_tile = min(kTileKV, s_end - s0);
-        for (int idx = tid; idx < n_kv_tile * 64; idx += blockDim.x) {
-            const int is_v  = idx & 1;
-            const int v_idx = idx >> 1;
-            const int ti    = v_idx >> 5;
-            const int c     = v_idx & 31;
-            if (is_v == 0) {
+        // Zero-divergence wave-separated 512B-coalesced K/V loads: waves 0..5 load K, waves 6..11 load V!
+        if (tid < 192) {
+            for (int v_idx = tid; v_idx < n_kv_tile * 32; v_idx += 192) {
+                const int ti = v_idx >> 5;
+                const int c  = v_idx & 31;
                 reinterpret_cast<uint4*>(s_k[ti])[c] =
                     reinterpret_cast<const uint4*>(k_base + static_cast<size_t>(s0 + ti) * hd)[c];
-            } else {
+            }
+        } else {
+            for (int v_idx = tid - 192; v_idx < n_kv_tile * 32; v_idx += 192) {
+                const int ti = v_idx >> 5;
+                const int c  = v_idx & 31;
                 reinterpret_cast<uint4*>(s_v[ti])[c] =
                     reinterpret_cast<const uint4*>(v_base + static_cast<size_t>(s0 + ti) * hd)[c];
             }
