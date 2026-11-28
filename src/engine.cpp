@@ -2865,7 +2865,9 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
                 to_d1(vs_coff_), to_d1(vs_ctok_), to_d1(vs_cw_),
                 to_d1(vs_x_q8_1_), to_d1(vs_x_fp16_), vc_inter_, vc_out_f32_,
                 n_cold_g, H, FFN, hs);
-            kernels::launch_f32_to_fp16_batch(vc_out_f32_, to_d1(vs_cold_fp16_), T * H, hs);
+            int8_t* vs_cold_q8 = reinterpret_cast<int8_t*>(vs_cold_fp16_);
+            __half* vs_cold_sc = reinterpret_cast<__half*>(vs_cold_q8 + size_t(T) * H);
+            kernels::launch_f32_to_q8_32_batch(vc_out_f32_, to_d1(vs_cold_q8), to_d1(vs_cold_sc), T * H, hs);
             hipEventRecord(ev_helper_, hs);
             hipSetDevice(rt_.primary().id);
         }
@@ -2891,7 +2893,9 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
 
         if (n_cold_g > 0 && rt_.has_helper()) {
             while (hipEventQuery(ev_helper_) == hipErrorNotReady) _mm_pause();
-            kernels::launch_fp16_add_to_fp32(vb_sh_out_, to_d0(vs_cold_fp16_), T * H, ps);
+            int8_t* vs_cold_q8 = reinterpret_cast<int8_t*>(vs_cold_fp16_);
+            __half* vs_cold_sc = reinterpret_cast<__half*>(vs_cold_q8 + size_t(T) * H);
+            kernels::launch_q8_32_add_to_fp32(vb_sh_out_, to_d0(vs_cold_q8), to_d0(vs_cold_sc), T * H, ps);
         }
         kernels::launch_gr_write_batch(vb_R_, vb_sh_out_, vb_inj_, T, H, hc, ps);
         if (dflash2_.is_loaded()) {

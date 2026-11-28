@@ -29,12 +29,13 @@ No external inference, BLAS, HTTP, JSON, or SYCL libraries required.
 
 | Benchmark | Speed / Latency |
 | :--- | :--- |
-| **Model Load** (125B + MTP) | **11.98 s** |
-| **2K Prefill** (`--mtp`) | **1,557.7 tok/s** |
-| **8K Prefill** (Base) | **1,567.4 tok/s** |
-| **36K Prefill** (`--mtp`) | **1,266.9 tok/s** (29.10 s) |
-| **128K Prefill** (`--hot-experts 150 --mtp`) | **822.3 tok/s** (155.7 s) |
-| **128K MTP Decode** (`--hot-experts 150`) | **32.49 tok/s** |
+| **Model Load** (125B, warm cache) | **11.9〜12.3 s** |
+| **2K Prefill** (Unseen text) | **1,584.5 tok/s** (1.29 s) |
+| **8K Prefill** (Unseen text) | **1,698.4 tok/s** (4.82 s) |
+| **16K Prefill** (Unseen text, INT8 / FP16 KV) | **1,649.9 / 1,621.9 tok/s** (9.93 / 10.10 s) |
+| **36K Prefill** (Unseen text, `--hot-experts 155`) | **1,405.0 tok/s** (26.24 s) |
+| **128K Prefill** (Unseen text, `--hot-experts 150`) | **655.8 tok/s** (199.9 s) |
+| **128K Base Decode** (`--hot-experts 150`) | **31.79 tok/s** |
 | **Short Base Decode** (Unseen Rust / JA) | **49.74 / 47.90 tok/s** |
 | **Short MTP Decode** (Unseen Rust) | **69.42 tok/s** |
 | **Short DFlash2 Decode** (Rust Burst-15 / JA `--ban-zh`) | **61.71 / 58.98 tok/s** |
