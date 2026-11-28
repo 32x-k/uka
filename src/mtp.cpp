@@ -1,5 +1,6 @@
 #include "uka/mtp.hpp"
 #include "uka/qwen4_kernels.hpp"
+#include "uka/prefill_kernels.hpp"
 #include "uka/kernels.hpp"
 
 #include <cmath>
@@ -348,6 +349,86 @@ bool MtpDrafter::step(
     hipEventRecord(ev_done_, ps);
     while (hipEventQuery(ev_done_) == hipErrorNotReady) _mm_pause();
     if (full && out_draft_tok) *out_draft_tok = h_pinned_[2];
+    return true;
+}
+
+bool MtpDrafter::prefill_kv_batch(
+    const int32_t* tok_ids_host,
+    const float* R_in_dev,
+    int pos0,
+    int T_tot,
+    hipStream_t ps,
+    std::string& err) {
+    if (!loaded_) { err = "MTP not loaded"; return false; }
+    if (T_tot <= 0) return true;
+    if (pos0 + T_tot > max_seq_) { err = "MTP max_seq exceeded"; return false; }
+
+    const int H      = static_cast<int>(cfg_.embedding_length);
+    const int hc     = static_cast<int>(cfg_.hc_count);
+    const int hc_dim = H * hc;
+    const int hc_lr  = static_cast<int>(cfg_.hc_low_rank);
+    const int n_kv   = static_cast<int>(cfg_.head_count_kv);
+    const int hd     = static_cast<int>(cfg_.key_length);
+    const int n_rot  = static_cast<int>(cfg_.rope_dim);
+    const float eps  = cfg_.rms_eps;
+    const int kChunk = std::min(T_tot, 128);
+
+    std::vector<void*> tmp;
+    auto free_tmp = [&]() { for (void* p : tmp) hipFree(p); tmp.clear(); };
+    int32_t* b_toks = nullptr;
+    float *b_emb = nullptr, *b_en = nullptr, *b_e2 = nullptr;
+    float *b_hn = nullptr, *b_h2 = nullptr, *b_R = nullptr, *b_xn = nullptr;
+    float *b_lo = nullptr, *b_ghc = nullptr, *b_mixed = nullptr;
+    float *b_kraw = nullptr, *b_vraw = nullptr;
+
+    if (!alloc_dev(b_toks,  size_t(kChunk), tmp, err) ||
+        !alloc_dev(b_emb,   size_t(kChunk) * H, tmp, err) ||
+        !alloc_dev(b_en,    size_t(kChunk) * H, tmp, err) ||
+        !alloc_dev(b_e2,    size_t(kChunk) * H, tmp, err) ||
+        !alloc_dev(b_hn,    size_t(kChunk) * hc_dim, tmp, err) ||
+        !alloc_dev(b_h2,    size_t(kChunk) * hc_dim, tmp, err) ||
+        !alloc_dev(b_R,     size_t(kChunk) * hc_dim, tmp, err) ||
+        !alloc_dev(b_xn,    size_t(kChunk) * hc_dim, tmp, err) ||
+        !alloc_dev(b_lo,    size_t(kChunk) * hc_lr, tmp, err) ||
+        !alloc_dev(b_ghc,   size_t(kChunk) * hc_dim, tmp, err) ||
+        !alloc_dev(b_mixed, size_t(kChunk) * H, tmp, err) ||
+        !alloc_dev(b_kraw,  size_t(kChunk) * n_kv * hd, tmp, err) ||
+        !alloc_dev(b_vraw,  size_t(kChunk) * n_kv * hd, tmp, err)) {
+        free_tmp();
+        return false;
+    }
+
+    for (int off = 0; off < T_tot; off += kChunk) {
+        const int T = std::min(kChunk, T_tot - off);
+        const float* R_chunk = R_in_dev + size_t(off) * hc_dim;
+        hipMemcpyAsync(b_toks, tok_ids_host + off, size_t(T) * sizeof(int32_t), hipMemcpyHostToDevice, ps);
+
+        // 1. emb(tok) -> rms_norm -> fc_emb; R_in -> rms_norm -> fc_hid -> broadcast add
+        kernels::launch_embed_q8_0_batch(main_embd_q8_0_, b_toks, b_emb, T, H, ps);
+        kernels::launch_rms_norm_grouped(b_emb, static_cast<const float*>(w_pre_fc_norm_emb_), b_en, H, T, 1, eps, ps);
+        kernels::launch_gemm_bf16_batch(static_cast<const uint16_t*>(w_fc_emb_), b_en, b_e2, T, H, H, ps);
+
+        kernels::launch_rms_norm_grouped(R_chunk, static_cast<const float*>(w_pre_fc_norm_hid_), b_hn, hc_dim, T, 1, eps, ps);
+        kernels::launch_gemm_bf16_batch(static_cast<const uint16_t*>(w_fc_hid_), b_hn, b_h2, T * hc, H, H, ps);
+        kernels::launch_add_streams_broadcast_batch(b_h2, b_e2, b_R, T, H, hc, ps);
+
+        // 2. Attention Hyper-Connection
+        kernels::launch_rms_norm_grouped(b_R, static_cast<const float*>(w_attn_hc_norm_), b_xn, H, T * hc, hc, eps, ps);
+        kernels::launch_gemm_bf16_batch(static_cast<const uint16_t*>(w_attn_hc_down_), b_xn, b_lo, T, hc_lr, hc_dim, ps);
+        kernels::launch_gr_down_silu_batch(b_lo, T, hc_lr, hc, ps);
+        kernels::launch_gemm_bf16_batch(static_cast<const uint16_t*>(w_attn_hc_up_), b_lo, b_ghc, T, hc_dim, hc_lr, ps);
+        kernels::launch_gr_pre_gated_batch(b_xn, b_ghc, b_mixed, T, H, hc, ps);
+
+        // 3. K/V append into MTP's own KV cache
+        kernels::launch_gemm_bf16_batch(static_cast<const uint16_t*>(w_k_proj_), b_mixed, b_kraw, T, n_kv * hd, H, ps);
+        kernels::launch_gemm_bf16_batch(static_cast<const uint16_t*>(w_v_proj_), b_mixed, b_vraw, T, n_kv * hd, H, ps);
+        kernels::launch_qsa_k_norm_rope_append_batch(b_kraw, b_vraw, static_cast<const float*>(w_k_norm_),
+                                                     k_cache_, v_cache_, T, n_kv, hd, n_rot,
+                                                     pos0 + off, max_seq_, cfg_.rope_freq_base, eps, ps);
+    }
+
+    hipStreamSynchronize(ps);
+    free_tmp();
     return true;
 }
 

@@ -157,6 +157,16 @@ void launch_qsa_prefill_attn_gated_devpos(
     int T, int n_head, int n_kv, int hd, const int32_t* pos0_ptr, int max_seq,
     float scale, hipStream_t stream);
 
+constexpr int kVerifyQsaSplits = 16;
+
+void launch_qsa_verify_attn_gated_splitk_devpos(
+    const __half* q_fp16, const float* q_full,
+    const __half* k_cache, const __half* v_cache,
+    float* part_o, float* part_m, float* part_l,
+    float* out_f32,
+    int T, int n_head, int n_kv, int hd, const int32_t* pos0_ptr, int max_seq,
+    float scale, hipStream_t stream);
+
 // Batched MoE Router + Shared + Grouped Experts
 void launch_router_top10_batch(
     const float* logits, // [T, n_expert]

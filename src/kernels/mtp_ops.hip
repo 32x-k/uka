@@ -337,6 +337,70 @@ __global__ void embed_q8_0_devtok_kernel(
     out[idx] = fp16_bits_to_f32(blk.d) * float(blk.qs[idx & 31]);
 }
 
+__global__ void embed_q8_0_batch_kernel(
+    const BlockQ8_0* __restrict__ emb,
+    const int32_t* __restrict__ tok_ids,
+    float* __restrict__ out,
+    int T, int H) {
+    const int t = blockIdx.y;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= T || idx >= H) return;
+    const int32_t tok = tok_ids[t];
+    const int nb = H >> 5;
+    const BlockQ8_0& blk = emb[static_cast<size_t>(tok) * nb + (idx >> 5)];
+    out[static_cast<size_t>(t) * H + idx] = fp16_bits_to_f32(blk.d) * float(blk.qs[idx & 31]);
+}
+
+__global__ void add_streams_broadcast_batch_kernel(
+    const float* __restrict__ h2,
+    const float* __restrict__ e2,
+    float* __restrict__ R_out,
+    int T, int H, int hc) {
+    const int t = blockIdx.y;
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= T || d >= H) return;
+    const float ev = e2[static_cast<size_t>(t) * H + d];
+    const size_t base = static_cast<size_t>(t) * hc * H;
+    for (int c = 0; c < hc; ++c) {
+        R_out[base + static_cast<size_t>(c) * H + d] = h2[base + static_cast<size_t>(c) * H + d] + ev;
+    }
+}
+
+__global__ void gemm_bf16_batch_kernel(
+    const uint16_t* __restrict__ W,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    int T, int N, int K) {
+    const int row  = blockIdx.x * kWaves + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int t0   = blockIdx.y * 8;
+    if (row >= N || t0 >= T) return;
+    const int m = min(8, T - t0);
+    const int K8 = K >> 3;
+    const uint4* w8 = reinterpret_cast<const uint4*>(W + static_cast<size_t>(row) * K);
+
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int i = lane; i < K8; i += 32) {
+        const uint4 wv = w8[i];
+        const float w0 = bf16_to_f32(wv.x & 0xFFFFu), w1 = bf16_to_f32(wv.x >> 16);
+        const float w2 = bf16_to_f32(wv.y & 0xFFFFu), w3 = bf16_to_f32(wv.y >> 16);
+        const float w4 = bf16_to_f32(wv.z & 0xFFFFu), w5 = bf16_to_f32(wv.z >> 16);
+        const float w6 = bf16_to_f32(wv.w & 0xFFFFu), w7 = bf16_to_f32(wv.w >> 16);
+        for (int ti = 0; ti < m; ++ti) {
+            const float4* xp = reinterpret_cast<const float4*>(X + static_cast<size_t>(t0 + ti) * K);
+            const float4 xa = xp[i * 2 + 0], xb = xp[i * 2 + 1];
+            float s = acc[ti];
+            s = fmaf(w0, xa.x, s); s = fmaf(w1, xa.y, s); s = fmaf(w2, xa.z, s); s = fmaf(w3, xa.w, s);
+            s = fmaf(w4, xb.x, s); s = fmaf(w5, xb.y, s); s = fmaf(w6, xb.z, s); s = fmaf(w7, xb.w, s);
+            acc[ti] = s;
+        }
+    }
+    for (int ti = 0; ti < m; ++ti) {
+        float v = wave32_sum(acc[ti]);
+        if (lane == 0) Y[static_cast<size_t>(t0 + ti) * N + row] = v;
+    }
+}
+
 } // namespace
 
 void launch_gemv_bf16_vec(const uint16_t* W_bf16, const float* x, float* y, int N, int K, hipStream_t stream) {
@@ -353,9 +417,24 @@ void launch_gemm_bf16_t4(const uint16_t* W_bf16, const float* X, float* Y, int N
                        W_bf16, X, Y, N, K);
 }
 
+void launch_gemm_bf16_batch(const uint16_t* W_bf16, const float* X, float* Y, int T, int N, int K, hipStream_t stream) {
+    hipLaunchKernelGGL(gemm_bf16_batch_kernel, dim3((N + kWaves - 1) / kWaves, (T + 7) / 8), dim3(kWaves * 32), 0, stream,
+                       W_bf16, X, Y, T, N, K);
+}
+
 void launch_embed_q8_0_devtok(const void* token_embd_q8_0, const int32_t* tok_ptr, float* out_H, int H, hipStream_t stream) {
     hipLaunchKernelGGL(embed_q8_0_devtok_kernel, dim3((H + 255) / 256), dim3(256), 0, stream,
                        static_cast<const BlockQ8_0*>(token_embd_q8_0), tok_ptr, out_H, H);
+}
+
+void launch_embed_q8_0_batch(const void* token_embd_q8_0, const int32_t* tok_ids, float* out_TH, int T, int H, hipStream_t stream) {
+    hipLaunchKernelGGL(embed_q8_0_batch_kernel, dim3((H + 255) / 256, T), dim3(256), 0, stream,
+                       static_cast<const BlockQ8_0*>(token_embd_q8_0), tok_ids, out_TH, T, H);
+}
+
+void launch_add_streams_broadcast_batch(const float* h2, const float* e2, float* R_out, int T, int H, int hc, hipStream_t stream) {
+    hipLaunchKernelGGL(add_streams_broadcast_batch_kernel, dim3((H + 255) / 256, T), dim3(256), 0, stream,
+                       h2, e2, R_out, T, H, hc);
 }
 
 void launch_rms_norm_single(const float* x, const float* gamma, float* y, int n_cols, float eps, hipStream_t stream) {

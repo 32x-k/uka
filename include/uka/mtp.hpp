@@ -18,6 +18,15 @@ void launch_gemv_bf16_vec(const uint16_t* W_bf16, const float* x, float* y, int 
 // Batched 4-stream BF16 GEMM (reads W_bf16 ONCE for all 4 HC streams!): Y[4, N] = X[4, K] * W_bf16[N, K]^T
 void launch_gemm_bf16_t4(const uint16_t* W_bf16, const float* X, float* Y, int N, int K, hipStream_t stream);
 
+// General batched BF16 GEMM (8-tok tiled): Y[T, N] = X[T, K] * W_bf16[N, K]^T
+void launch_gemm_bf16_batch(const uint16_t* W_bf16, const float* X, float* Y, int T, int N, int K, hipStream_t stream);
+
+// Batched Q8_0 token embedding: out[T, H]
+void launch_embed_q8_0_batch(const void* token_embd_q8_0, const int32_t* tok_ids, float* out_TH, int T, int H, hipStream_t stream);
+
+// Batched broadcast add: R_out[t, c, d] = h2[t, c, d] + e2[t, d]
+void launch_add_streams_broadcast_batch(const float* h2, const float* e2, float* R_out, int T, int H, int hc, hipStream_t stream);
+
 // Device-token-ID Q8_0 embedding (for HIP Graph capture of MTP!)
 void launch_embed_q8_0_devtok(const void* token_embd_q8_0, const int32_t* tok_ptr, float* out_H, int H, hipStream_t stream);
 
@@ -79,6 +88,14 @@ public:
               float* out_R_dev,       // optional [4, 2560] output hidden state on GPU for chaining
               hipStream_t ps,
               std::string& err);
+
+    // Fast 100%-exact batched prompt KV sync for T tokens at [pos0 .. pos0 + T - 1]
+    bool prefill_kv_batch(const int32_t* tok_ids_host,
+                          const float* R_in_dev, // [T, 4 * H] on R9700 VRAM
+                          int pos0,
+                          int T,
+                          hipStream_t ps,
+                          std::string& err);
 
 private:
     bool upload_mtp_tensor(const GgufModel& m, const std::string& name, void*& dst_ptr, bool add_one_f32, std::string& err);

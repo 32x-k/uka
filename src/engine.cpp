@@ -1316,8 +1316,8 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
         // (for each token t < n_tot - 1, MTP takes (token_ids[t + 1], b_R[t]) at position pos0 + t)
         if (mtp_.is_loaded()) {
             const int sync_end = (offset + T < n_tot) ? T : (T - 1);
-            for (int t = 0; t < sync_end; ++t) {
-                if (!mtp_.step(token_ids[offset + t + 1], b_R + size_t(t) * hc_dim, pos0 + t, false, nullptr, nullptr, ps, err)) {
+            if (sync_end > 0) {
+                if (!mtp_.prefill_kv_batch(token_ids.data() + offset + 1, b_R, pos0, sync_end, ps, err)) {
                     cleanup_all();
                     return false;
                 }
@@ -1459,6 +1459,9 @@ bool UkaEngine::load_mtp(const std::string& mtp_gguf_path, int n_draft, std::str
         !alloc_v(vb_kraw_,       size_t(max_T) * cfg.head_count_kv * cfg.key_length) ||
         !alloc_v(vb_vraw_,       size_t(max_T) * cfg.head_count_kv * cfg.value_length) ||
         !alloc_v(vb_attn_,       size_t(max_T) * cfg.head_count * cfg.value_length) ||
+        !alloc_v(vb_qsa_part_o_, size_t(max_T) * kernels::kVerifyQsaSplits * cfg.head_count * cfg.value_length) ||
+        !alloc_v(vb_qsa_part_m_, size_t(max_T) * kernels::kVerifyQsaSplits * cfg.head_count) ||
+        !alloc_v(vb_qsa_part_l_, size_t(max_T) * kernels::kVerifyQsaSplits * cfg.head_count) ||
         !alloc_v(vb_xfp16_,      size_t(max_T) * H) ||
         !alloc_v(vb_xq8_1_,      size_t(max_T) * (H / 32)) ||
         !alloc_v(vb_ple_emb_,    size_t(max_T) * H) ||
@@ -1474,12 +1477,7 @@ bool UkaEngine::load_mtp(const std::string& mtp_gguf_path, int n_draft, std::str
         !alloc_v(vb_sh_out_,     size_t(max_T) * H) ||
         !alloc_v(vb_hot_inter_,  max_pairs * FFN) ||
         !alloc_v(vb_hot_out_,    size_t(max_T) * H) ||
-        !alloc_v(vb_hgate_p_,    n_exp) ||
-        !alloc_v(vb_hup_p_,      n_exp) ||
-        !alloc_v(vb_hdown_p_,    n_exp) ||
-        !alloc_v(vb_hoff_,       n_exp + 1) ||
-        !alloc_v(vb_htok_,       max_pairs) ||
-        !alloc_v(vb_hw_,         max_pairs)) {
+        !alloc_v(vb_hot_meta_,   1)) {
         free_verify_scratch();
         return false;
     }
@@ -1512,12 +1510,7 @@ bool UkaEngine::load_mtp(const std::string& mtp_gguf_path, int n_draft, std::str
     vs_coff_      = static_cast<int32_t*>(ptake(size_t(n_exp + 1) * sizeof(int32_t)));
     vs_ctok_      = static_cast<int32_t*>(ptake(max_pairs * sizeof(int32_t)));
     vs_cw_        = static_cast<float*>(ptake(max_pairs * sizeof(float)));
-    vs_hgate_     = static_cast<const void**>(ptake(size_t(n_exp) * sizeof(void*)));
-    vs_hup_       = static_cast<const void**>(ptake(size_t(n_exp) * sizeof(void*)));
-    vs_hdown_     = static_cast<const void**>(ptake(size_t(n_exp) * sizeof(void*)));
-    vs_hoff_      = static_cast<int32_t*>(ptake(size_t(n_exp + 1) * sizeof(int32_t)));
-    vs_htok_      = static_cast<int32_t*>(ptake(max_pairs * sizeof(int32_t)));
-    vs_hw_        = static_cast<float*>(ptake(max_pairs * sizeof(float)));
+    vs_hot_meta_  = static_cast<VerifyHotMeta*>(ptake(sizeof(VerifyHotMeta)));
     vs_ple_host_  = static_cast<float*>(ptake(size_t(kMaxVerifyT) * H * sizeof(float)));
     vs_preds_     = static_cast<int32_t*>(ptake(size_t(kMaxVerifyT) * sizeof(int32_t)));
     vs_pos0_      = static_cast<int32_t*>(ptake(sizeof(int32_t)));
@@ -1588,8 +1581,9 @@ void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps) {
                                                             to_d0(vs_pos0_), max_seq_, cfg.rope_freq_base, eps, ps);
         kernels::launch_qsa_q_norm_rope_batch_devpos(vb_qfull_, static_cast<const float*>(lw.attn_q_norm.ptr), vb_qfp16_,
                                                      T, n_head, hd, static_cast<int>(cfg.rope_dim), to_d0(vs_pos0_), cfg.rope_freq_base, eps, ps);
-        kernels::launch_qsa_prefill_attn_gated_devpos(vb_qfp16_, vb_qfull_, k_cache_[l], v_cache_[l], vb_attn_,
-                                                      T, n_head, n_kv, hd, to_d0(vs_pos0_), max_seq_, 1.0f / std::sqrt(float(hd)), ps);
+        kernels::launch_qsa_verify_attn_gated_splitk_devpos(vb_qfp16_, vb_qfull_, k_cache_[l], v_cache_[l],
+                                                            vb_qsa_part_o_, vb_qsa_part_m_, vb_qsa_part_l_, vb_attn_,
+                                                            T, n_head, n_kv, hd, to_d0(vs_pos0_), max_seq_, 1.0f / std::sqrt(float(hd)), ps);
         kernels::launch_gemm(lw.attn_output.type, lw.attn_output.ptr, vb_attn_, vb_bout_, T, H, n_head * hd, ps);
     } else {
         const int S   = static_cast<int>(cfg.ssm_state_size);
@@ -1818,21 +1812,21 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
         }
 
         int n_hot_g = 0, hot_p = 0, n_cold_g = 0, cold_p = 0;
-        vs_hoff_[0] = 0;
+        vs_hot_meta_->hoff[0] = 0;
         vs_coff_[0] = 0;
         for (int ai = 0; ai < n_act; ++ai) {
             const int eid = b_active[ai];
             const int slot = lw.hot_slot[eid];
             if (slot >= 0) {
-                vs_hgate_[n_hot_g] = static_cast<const uint8_t*>(lw.hot_gate_vram) + size_t(slot) * lw.exp_gate_stride;
-                vs_hup_[n_hot_g]   = static_cast<const uint8_t*>(lw.hot_up_vram)   + size_t(slot) * lw.exp_up_stride;
-                vs_hdown_[n_hot_g] = static_cast<const uint8_t*>(lw.hot_down_vram) + size_t(slot) * lw.exp_down_stride;
+                vs_hot_meta_->hgate[n_hot_g] = static_cast<const uint8_t*>(lw.hot_gate_vram) + size_t(slot) * lw.exp_gate_stride;
+                vs_hot_meta_->hup[n_hot_g]   = static_cast<const uint8_t*>(lw.hot_up_vram)   + size_t(slot) * lw.exp_up_stride;
+                vs_hot_meta_->hdown[n_hot_g] = static_cast<const uint8_t*>(lw.hot_down_vram) + size_t(slot) * lw.exp_down_stride;
                 for (int idx = b_head[eid]; idx >= 0; idx = b_next[idx]) {
-                    vs_htok_[hot_p] = b_tok[idx];
-                    vs_hw_[hot_p]   = b_wt[idx];
+                    vs_hot_meta_->htok[hot_p] = b_tok[idx];
+                    vs_hot_meta_->hw[hot_p]   = b_wt[idx];
                     ++hot_p;
                 }
-                vs_hoff_[++n_hot_g] = hot_p;
+                vs_hot_meta_->hoff[++n_hot_g] = hot_p;
             } else {
                 vs_cgate_[n_cold_g] = static_cast<const uint8_t*>(lw.cold_gate_base) + size_t(eid) * lw.exp_gate_stride;
                 vs_cup_[n_cold_g]   = static_cast<const uint8_t*>(lw.cold_up_base)   + size_t(eid) * lw.exp_up_stride;
@@ -1869,18 +1863,13 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
         }
 
         if (n_hot_g > 0) {
-            hipMemcpyAsync(vb_hgate_p_, vs_hgate_, size_t(n_hot_g) * sizeof(void*), hipMemcpyHostToDevice, ps);
-            hipMemcpyAsync(vb_hup_p_,   vs_hup_,   size_t(n_hot_g) * sizeof(void*), hipMemcpyHostToDevice, ps);
-            hipMemcpyAsync(vb_hdown_p_, vs_hdown_, size_t(n_hot_g) * sizeof(void*), hipMemcpyHostToDevice, ps);
-            hipMemcpyAsync(vb_hoff_,    vs_hoff_,  size_t(n_hot_g + 1) * sizeof(int32_t), hipMemcpyHostToDevice, ps);
-            hipMemcpyAsync(vb_htok_,    vs_htok_,  size_t(hot_p) * sizeof(int32_t), hipMemcpyHostToDevice, ps);
-            hipMemcpyAsync(vb_hw_,      vs_hw_,    size_t(hot_p) * sizeof(float),   hipMemcpyHostToDevice, ps);
+            hipMemcpyAsync(vb_hot_meta_, vs_hot_meta_, sizeof(VerifyHotMeta), hipMemcpyHostToDevice, ps);
             hipMemsetAsync(vb_hot_out_, 0, size_t(T) * H * sizeof(float), ps);
             kernels::launch_grouped_moe_experts_t4_q8_1(
-                lw.exp_gate_type, vb_hgate_p_,
-                lw.exp_up_type,   vb_hup_p_,
-                lw.exp_down_type, vb_hdown_p_,
-                vb_hoff_, vb_htok_, vb_hw_,
+                lw.exp_gate_type, vb_hot_meta_->hgate,
+                lw.exp_up_type,   vb_hot_meta_->hup,
+                lw.exp_down_type, vb_hot_meta_->hdown,
+                vb_hot_meta_->hoff, vb_hot_meta_->htok, vb_hot_meta_->hw,
                 vb_xq8_1_, vb_xfp16_, vb_hot_inter_, vb_hot_out_,
                 n_hot_g, H, FFN, ps);
             kernels::launch_add_fp32_to_fp32(vb_sh_out_, vb_hot_out_, T * H, ps);
