@@ -4005,7 +4005,8 @@ __global__ void qsa_k_norm_rope_append_batch_q8_kernel(
     }
 }
 
-// BQ=64, BKV=32 WMMA FlashAttention-2 reading Per-32-block INT8 KV Cache!
+// BQ=64 (or 4 Q-heads x 16 tokens when Gqa4=true), BKV=32 WMMA FlashAttention-2 reading Per-32-block INT8 KV Cache!
+template <bool Gqa4>
 __global__ void qsa_prefill_flash_wmma_q8_kernel(
     const __half* __restrict__ q_fp16,
     const float* __restrict__ q_full,
@@ -4023,10 +4024,10 @@ __global__ void qsa_prefill_flash_wmma_q8_kernel(
     __shared__ float    s_l[64];
     __shared__ float    s_alpha[64];
 
-    const int qh     = blockIdx.x;
-    const int q0     = blockIdx.y * 64;
+    const int qh0    = Gqa4 ? (blockIdx.x * 4) : blockIdx.x;
+    const int q0     = Gqa4 ? (blockIdx.y * 16) : (blockIdx.y * 64);
     const int gqa    = n_head / n_kv;
-    const int kvh    = qh / gqa;
+    const int kvh    = qh0 / gqa;
     const int tid    = threadIdx.x; // 0..255
     const int wave   = tid >> 5;
     const int lane   = tid & 31;
@@ -4036,7 +4037,8 @@ __global__ void qsa_prefill_flash_wmma_q8_kernel(
     for (int idx = tid; idx < 64 * 32; idx += 256) {
         const int r  = idx >> 5;
         const int c8 = (idx & 31) << 3;
-        const int gt = q0 + r;
+        const int gt = q0 + (Gqa4 ? (r & 15) : r);
+        const int qh = qh0 + (Gqa4 ? (r >> 4) : 0);
         if (gt < T) {
             const uint4 raw = *reinterpret_cast<const uint4*>(
                 q_fp16 + (static_cast<size_t>(gt) * n_head + qh) * hd + c8);
@@ -4063,7 +4065,7 @@ __global__ void qsa_prefill_flash_wmma_q8_kernel(
     const __half* ks_base = k_sc + static_cast<size_t>(kvh) * max_seq * 8;
     const int8_t* vq_base = v_q8 + static_cast<size_t>(kvh) * max_seq * hd;
     const __half* vs_base = v_sc + static_cast<size_t>(kvh) * max_seq * 8;
-    const int n_q_valid = min(64, T - q0);
+    const int n_q_valid = min(Gqa4 ? 16 : 64, T - q0);
     const int max_kv    = pos0 + q0 + n_q_valid;
 
     [[maybe_unused]] const int wm    = wave_m * 16 + (lane & 15);
@@ -4124,13 +4126,14 @@ __global__ void qsa_prefill_flash_wmma_q8_kernel(
             const int r     = tid >> 2;
             const int sub   = tid & 3;
             const int c0    = sub << 3;
-            const int q_pos = pos0 + q0 + r;
+            const int t_loc = Gqa4 ? (r & 15) : r;
+            const int q_pos = pos0 + q0 + t_loc;
             float sc[8];
             float local_max = -1e30f;
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int k_pos = kv0 + c0 + i;
-                if (r < n_q_valid && k_pos <= q_pos && k_pos < max_kv) {
+                if (t_loc < n_q_valid && k_pos <= q_pos && k_pos < max_kv) {
                     const float v = s_S[r][c0 + i];
                     sc[i] = v;
                     local_max = fmaxf(local_max, v);
@@ -4231,7 +4234,8 @@ __global__ void qsa_prefill_flash_wmma_q8_kernel(
 #else
         const int r_loc = wave_m * 16 + i * 2 + (lane >> 4);
 #endif
-        const int gt = q0 + r_loc;
+        const int gt = q0 + (Gqa4 ? (r_loc & 15) : r_loc);
+        const int qh = qh0 + (Gqa4 ? (r_loc >> 4) : 0);
         if (gt < T) {
             const float inv_l = (s_l[r_loc] > 0.0f) ? (1.0f / s_l[r_loc]) : 0.0f;
             const float* gate_row = q_full + (static_cast<size_t>(gt) * n_head + qh) * (2 * hd) + hd;
@@ -4531,8 +4535,14 @@ void launch_qsa_prefill_attn_gated_q8(
     float* out_f32,
     int T, int n_head, int n_kv, int hd, int pos0, int max_seq,
     float scale, hipStream_t stream) {
-    hipLaunchKernelGGL(qsa_prefill_flash_wmma_q8_kernel, dim3(n_head, (T + 63) / 64), dim3(256), 0, stream,
-                       q_fp16, q_full, k_q8, k_sc, v_q8, v_sc, out_f32, T, n_head, n_kv, hd, pos0, max_seq, scale);
+    const int gqa = n_head / n_kv;
+    if ((gqa & 3) == 0 && gqa >= 4) {
+        hipLaunchKernelGGL((qsa_prefill_flash_wmma_q8_kernel<true>), dim3(n_head / 4, (T + 15) / 16), dim3(256), 0, stream,
+                           q_fp16, q_full, k_q8, k_sc, v_q8, v_sc, out_f32, T, n_head, n_kv, hd, pos0, max_seq, scale);
+    } else {
+        hipLaunchKernelGGL((qsa_prefill_flash_wmma_q8_kernel<false>), dim3(n_head, (T + 63) / 64), dim3(256), 0, stream,
+                           q_fp16, q_full, k_q8, k_sc, v_q8, v_sc, out_f32, T, n_head, n_kv, hd, pos0, max_seq, scale);
+    }
 }
 
 void launch_qsa_verify_attn_gated_splitk_devpos_q8(
