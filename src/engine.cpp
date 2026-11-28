@@ -956,7 +956,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
     const int n_exp  = static_cast<int>(cfg.expert_count);
     const int n_layers = static_cast<int>(cfg.block_count);
     const float eps  = cfg.rms_eps;
-    constexpr int kMaxChunk = 1024;
+    const int kMaxChunk = (max_seq_ <= 65536) ? 2048 : 1024;
     constexpr int kWmmaMinM = 8;
 
     const int n_tot = static_cast<int>(token_ids.size());

@@ -194,8 +194,8 @@ __global__ void gemm_wmma_64x128x32_kernel(
     const float* __restrict__ X,
     float* __restrict__ Y,
     int T, int N, int K) {
-    __shared__ _Float16 s_A[64][36];
-    __shared__ _Float16 s_B[128][36];
+    __shared__ _Float16 s_A[64][40];
+    __shared__ _Float16 s_B[128][40];
 
     const int tid    = threadIdx.x; // 0..255
     const int wave   = tid >> 5;    // 0..7
@@ -275,14 +275,10 @@ __global__ void gemm_wmma_64x128x32_kernel(
         for (int ks = 0; ks < 32; ks += 16) {
 #if defined(__gfx1201__) || defined(__gfx1200__)
             const int kh = ks + ((lane >> 4) << 3);
-            half8 a0, a1, b0, b1;
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                a0[i] = s_A[wm0][kh + i];
-                a1[i] = s_A[wm1][kh + i];
-                b0[i] = s_B[wn0][kh + i];
-                b1[i] = s_B[wn1][kh + i];
-            }
+            const half8 a0 = *reinterpret_cast<const half8*>(&s_A[wm0][kh]);
+            const half8 a1 = *reinterpret_cast<const half8*>(&s_A[wm1][kh]);
+            const half8 b0 = *reinterpret_cast<const half8*>(&s_B[wn0][kh]);
+            const half8 b1 = *reinterpret_cast<const half8*>(&s_B[wn1][kh]);
             c00 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b0, c00);
             c01 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b1, c01);
             c10 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b0, c10);
@@ -1036,9 +1032,9 @@ __global__ void grouped_moe_stage1_wmma_q4k_kernel(
     const __half* __restrict__ X_fp16,
     float* __restrict__ inter_buf,
     int n_tasks, int H, int FFN) {
-    __shared__ _Float16 s_A[32][36];
-    __shared__ _Float16 s_Bg[64][36];
-    __shared__ _Float16 s_Bu[64][36];
+    __shared__ _Float16 s_A[32][40];
+    __shared__ _Float16 s_Bg[64][40];
+    __shared__ _Float16 s_Bu[64][40];
     __shared__ int32_t  s_tok[32];
 
     const int task_idx = blockIdx.y;
@@ -1099,20 +1095,16 @@ __global__ void grouped_moe_stage1_wmma_q4k_kernel(
         }
         __syncthreads();
 
-        // 3. WMMA for both Gate and Up reusing s_A!
+        // 3. WMMA for both Gate and Up reusing s_A (128-bit ds_load_b128!)
         [[maybe_unused]] const int wm = wave_m * 16 + (lane & 15);
         [[maybe_unused]] const int wn = wave_n * 16 + (lane & 15);
         #pragma unroll
         for (int ks = 0; ks < 32; ks += 16) {
 #if defined(__gfx1201__) || defined(__gfx1200__)
             const int kh = ks + ((lane >> 4) << 3);
-            half8 a0, bg, bu;
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                a0[i] = s_A[wm][kh + i];
-                bg[i] = s_Bg[wn][kh + i];
-                bu[i] = s_Bu[wn][kh + i];
-            }
+            const half8 a0 = *reinterpret_cast<const half8*>(&s_A[wm][kh]);
+            const half8 bg = *reinterpret_cast<const half8*>(&s_Bg[wn][kh]);
+            const half8 bu = *reinterpret_cast<const half8*>(&s_Bu[wn][kh]);
             cg = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, bg, cg);
             cu = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, bu, cu);
 #elif defined(__gfx1151__) || defined(__gfx1100__)
@@ -1156,8 +1148,8 @@ __global__ void grouped_moe_stage2_wmma_kernel(
     const float* __restrict__ inter_buf,
     float* __restrict__ out_accum_f32,
     int n_tasks, int H, int FFN) {
-    __shared__ _Float16 s_A[32][36];
-    __shared__ _Float16 s_B[64][36];
+    __shared__ _Float16 s_A[32][40];
+    __shared__ _Float16 s_B[64][40];
     __shared__ int32_t  s_tok[32];
     __shared__ float    s_wt[32];
 
@@ -1252,12 +1244,8 @@ __global__ void grouped_moe_stage2_wmma_kernel(
         for (int ks = 0; ks < 32; ks += 16) {
 #if defined(__gfx1201__) || defined(__gfx1200__)
             const int kh = ks + ((lane >> 4) << 3);
-            half8 a0, b0;
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                a0[i] = s_A[wm][kh + i];
-                b0[i] = s_B[wn][kh + i];
-            }
+            const half8 a0 = *reinterpret_cast<const half8*>(&s_A[wm][kh]);
+            const half8 b0 = *reinterpret_cast<const half8*>(&s_B[wn][kh]);
             c0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b0, c0);
 #elif defined(__gfx1151__) || defined(__gfx1100__)
             half16 a0, b0;
