@@ -142,6 +142,8 @@ void UkaEngine::unload() {
     vram_allocs_.clear();
     for (void* p : uma_registered_) rt_.unregister_uma_region(p);
     uma_registered_.clear();
+    for (void* p : uma_managed_) hipFree(p);
+    uma_managed_.clear();
     cold_experts_fallback_.free();
     shared_.free();
     layers_.clear();
@@ -445,12 +447,20 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     };
 
     // Background 8060S UMA registration threads (launched per shard as soon as R9700 finishes reading it)
-    std::vector<void*> shard_reg_host(n_shards, nullptr);
-    std::vector<void*> shard_reg_dev1(n_shards, nullptr);
+    struct UmaChunk { void* host; void* dev; size_t len; };
+    std::vector<std::vector<UmaChunk>> shard_regs(n_shards);
+    std::vector<std::mutex> shard_regs_mu(n_shards);
+    std::vector<int> shard_nchunks(n_shards, 0);
     std::vector<std::string> shard_reg_err(n_shards);
+    std::vector<std::mutex> shard_err_mu(n_shards);
     std::vector<bool> shard_reg_launched(n_shards, false);
     std::vector<std::thread> uma_threads;
     constexpr uint64_t kPage = 4096;
+    const int pin_chunks = [] {
+        const char* e = std::getenv("UKA_PIN_CHUNKS");
+        const int v = e ? std::atoi(e) : 4;
+        return std::max(1, std::min(32, v));
+    }();
 
     auto launch_shard_uma_pin = [&](size_t s) {
         if (!rt_.has_helper() || shard_reg_launched[s] || min_off[s] >= max_end[s]) return;
@@ -460,27 +470,43 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         const uint64_t reg_end = std::min<uint64_t>(sh.size, (max_end[s] + kPage - 1) & ~(kPage - 1));
         const size_t reg_len = static_cast<size_t>(reg_end - reg_beg);
         void* reg_ptr = static_cast<uint8_t*>(sh.base) + reg_beg;
-        std::fprintf(stderr, "[uka] Pinning shard %zu experts for 8060S UMA (%.2f GiB, async)...\n",
-                     s, reg_len / (1024.0 * 1024.0 * 1024.0));
+        std::fprintf(stderr, "[uka] Pinning shard %zu experts for 8060S UMA (%.2f GiB, async, chunks=%d)...\n",
+                     s, reg_len / (1024.0 * 1024.0 * 1024.0), pin_chunks);
         std::fflush(stderr);
         const int helper_id = rt_.helper().id;
-        uma_threads.emplace_back([&, s, reg_ptr, reg_len, helper_id]() {
-            madvise(reg_ptr, reg_len, MADV_WILLNEED);
-            hipSetDevice(helper_id);
-            std::string local_err;
-            if (!rt_.register_uma_region(reg_ptr, reg_len, local_err)) {
-                shard_reg_err[s] = local_err;
-                return;
-            }
-            void* dev_p = nullptr;
-            hipError_t gst = hipHostGetDevicePointer(&dev_p, reg_ptr, 0);
-            if (gst != hipSuccess || !dev_p) {
-                shard_reg_err[s] = std::string("hipHostGetDevicePointer failed for shard: ") + hipGetErrorString(gst);
-                return;
-            }
-            shard_reg_host[s] = reg_ptr;
-            shard_reg_dev1[s] = dev_p;
-        });
+        const size_t chunk_len = ((reg_len / pin_chunks) + kPage - 1) & ~(kPage - 1);
+        const int nc = static_cast<int>((reg_len + chunk_len - 1) / chunk_len);
+        shard_nchunks[s] = nc;
+        for (int c = 0; c < nc; ++c) {
+            const size_t off = size_t(c) * chunk_len;
+            const size_t len = std::min(chunk_len, reg_len - off);
+            void* ptr = static_cast<uint8_t*>(reg_ptr) + off;
+            uma_threads.emplace_back([&, s, ptr, len, helper_id]() {
+                madvise(ptr, len, MADV_WILLNEED);
+                hipSetDevice(helper_id);
+                std::string local_err;
+                if (!rt_.register_uma_region(ptr, len, local_err)) {
+                    std::lock_guard<std::mutex> lk(shard_err_mu[s]);
+                    if (shard_reg_err[s].empty()) shard_reg_err[s] = local_err;
+                    return;
+                }
+                void* dev_p = nullptr;
+                hipError_t gst = hipHostGetDevicePointer(&dev_p, ptr, 0);
+                if (gst != hipSuccess || !dev_p) {
+                    std::lock_guard<std::mutex> lk(shard_err_mu[s]);
+                    if (shard_reg_err[s].empty())
+                        shard_reg_err[s] = std::string("hipHostGetDevicePointer failed for shard: ") + hipGetErrorString(gst);
+                    return;
+                }
+                std::lock_guard<std::mutex> lk(shard_regs_mu[s]);
+                shard_regs[s].push_back({ptr, dev_p, len});
+                if (shard_regs[s].size() == shard_nchunks[s]) {
+                    std::fprintf(stderr, "[uka] shard %zu pin done (%.1fs)\n", s,
+                                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t_upload_start).count());
+                    std::fflush(stderr);
+                }
+            });
+        }
     };
 
     const int n_copy_threads = std::min<int>(16, std::max<int>(1, static_cast<int>(std::thread::hardware_concurrency())));
@@ -679,23 +705,12 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
             }
         }
 
-        // As soon as the last layer in shard s finishes reading host mmap, start pinning shard s on 8060S in parallel!
-        if (rt_.has_helper()) {
-            bool any_ready = false;
-            for (size_t s = 0; s < n_shards; ++s) {
-                if (!shard_reg_launched[s] && min_off[s] < max_end[s] && l >= last_layer_for_shard[s]) {
-                    any_ready = true;
-                    break;
-                }
-            }
-            if (any_ready) {
-                hipStreamSynchronize(rt_.primary_stream());
-                for (size_t s = 0; s < n_shards; ++s) {
-                    if (!shard_reg_launched[s] && min_off[s] < max_end[s] && l >= last_layer_for_shard[s]) {
-                        launch_shard_uma_pin(s);
-                    }
-                }
-            }
+        // Deferred: pins launch AFTER upload completes — concurrent pin+fault contention
+        // on the same mm drops register throughput ~10x (measured ~260MB/s vs 2.6GB/s standalone).
+        if ((l & 7) == 7 || l == n_layers - 1) {
+            std::fprintf(stderr, "[uka] upload progress: layer %d/%d (%.1fs)\n", l + 1, n_layers,
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - t_upload_start).count());
+            std::fflush(stderr);
         }
     }
 
@@ -717,13 +732,19 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
                 err = shard_reg_err[s];
                 return false;
             }
-            if (shard_reg_host[s]) uma_registered_.push_back(shard_reg_host[s]);
+            for (const auto& ch : shard_regs[s]) uma_registered_.push_back(ch.host);
         }
         // Remap every layer's cold expert pointer to 8060S device virtual address
         auto to_dev1 = [&](const GgufTensor* t) -> const void* {
             const uint32_t s = t->shard_idx;
-            const uintptr_t off = reinterpret_cast<uintptr_t>(t->ptr) - reinterpret_cast<uintptr_t>(shard_reg_host[s]);
-            return static_cast<const uint8_t*>(shard_reg_dev1[s]) + off;
+            const uintptr_t p = reinterpret_cast<uintptr_t>(t->ptr);
+            for (const auto& ch : shard_regs[s]) {
+                const uintptr_t b = reinterpret_cast<uintptr_t>(ch.host);
+                if (p >= b && p < b + ch.len) {
+                    return static_cast<const uint8_t*>(ch.dev) + (p - b);
+                }
+            }
+            return t->ptr;
         };
         for (int l = 0; l < n_layers; ++l) {
             std::string pfx = "blk." + std::to_string(l) + ".";
@@ -1756,6 +1777,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
     int32_t* sh_ctok       = static_cast<int32_t*>(ptake(max_pairs * sizeof(int32_t)));
     float*   sh_cw         = static_cast<float*>(ptake(max_pairs * sizeof(float)));
     kernels::MoeWmmaTask* sh_ctasks = static_cast<kernels::MoeWmmaTask*>(ptake(max_tasks * sizeof(kernels::MoeWmmaTask)));
+    kernels::MoeWmmaPairTask* sh_cptasks = static_cast<kernels::MoeWmmaPairTask*>(ptake(max_tasks * sizeof(kernels::MoeWmmaPairTask)));
     const void** sh_hgate  = static_cast<const void**>(ptake(size_t(n_exp) * sizeof(void*)));
     const void** sh_hup    = static_cast<const void**>(ptake(size_t(n_exp) * sizeof(void*)));
     const void** sh_hdown  = static_cast<const void**>(ptake(size_t(n_exp) * sizeof(void*)));
@@ -1766,11 +1788,14 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
     float*   sh_ple_host   = static_cast<float*>(ptake(size_t(max_T) * H * sizeof(float)));
 
     std::vector<std::vector<std::pair<int32_t, float>>> buckets(n_exp);
+    std::vector<kernels::MoeWmmaTask> ctails;
+    ctails.reserve(n_exp);
 
     const bool prof = (std::getenv("UKA_PROF") != nullptr);
     auto now_ms = []() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     double pf_hc1 = 0, pf_gdn = 0, pf_qsa = 0, pf_hc2_rt = 0, pf_moe_r97 = 0, pf_moe_cold = 0;
     long long pf_cold_pairs = 0, pf_cold_groups = 0, pf_cold_tasks = 0, pf_hot_pairs = 0, pf_hot_groups = 0;
+    long long pf_ct_le32 = 0, pf_ct_gt32 = 0, pf_csmall_g = 0, pf_csmall_p = 0, pf_ct_pack = 0;
 
     for (int offset = 0; offset < n_tot; offset += kMaxChunk) {
         const int T = std::min(kMaxChunk, n_tot - offset);
@@ -1903,12 +1928,16 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                     const float w = sh_rw[t * k_used + j];
                     if (eid >= 0 && eid < n_exp) {
                         buckets[eid].push_back({t, w});
+                        ++expert_counts_[size_t(l) * n_exp + eid];
                     }
                 }
             }
 
             int n_hot_g = 0, hot_p = 0, n_htasks = 0;
-            int n_cold_g = 0, cold_p = 0, n_ctasks = 0;
+            int n_cold_g = 0, cold_p = 0, n_ctasks = 0, n_cptasks = 0;
+            ctails.clear();
+            const bool pack_ok = (lw.exp_gate_type == TensorType::Q4_K && lw.exp_up_type == TensorType::Q4_K &&
+                                  (lw.exp_down_type == TensorType::Q5_1 || lw.exp_down_type == TensorType::Q8_0));
             sh_hoff[0] = 0;
             sh_coff[0] = 0;
             for (int eid = 0; eid < n_exp; ++eid) {
@@ -1945,10 +1974,35 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                     sh_coff[++n_cold_g] = cold_p;
                     if (cold_p - beg >= kWmmaMinM) {
                         for (int p0 = beg; p0 < cold_p; p0 += kWmmaTaskM) {
-                            sh_ctasks[n_ctasks++] = {g, p0, std::min(kWmmaTaskM, cold_p - p0)};
+                            const int m = std::min(kWmmaTaskM, cold_p - p0);
+                            if (m <= 32) ++pf_ct_le32; else ++pf_ct_gt32;
+                            if (pack_ok && m <= 32) {
+                                ctails.push_back({g, p0, m});
+                            } else {
+                                sh_ctasks[n_ctasks++] = {g, p0, m};
+                            }
                         }
+                    } else {
+                        ++pf_csmall_g; pf_csmall_p += cold_p - beg;
                     }
                 }
+            }
+            // Pack pairs of <=32-row tail tiles: two experts share one 64-row CTA.
+            for (size_t i = 0; i + 1 < ctails.size(); i += 2) {
+                sh_cptasks[n_cptasks++] = {ctails[i].g, ctails[i].p0, ctails[i].m,
+                                           ctails[i + 1].g, ctails[i + 1].p0, ctails[i + 1].m};
+            }
+            if (ctails.size() & 1) sh_ctasks[n_ctasks++] = ctails.back();
+            pf_ct_pack += n_cptasks;
+            if (expert_trace_fp_) {
+                std::fprintf(expert_trace_fp_, "prefill,%d,%d,%d,%d,%d,%d,%d,", pos0, T, l, hot_p, cold_p, n_hot_g, n_cold_g);
+                bool first = true;
+                for (int eid = 0; eid < n_exp; ++eid) {
+                    if (buckets[eid].empty()) continue;
+                    std::fprintf(expert_trace_fp_, "%s%d", (first ? "" : ";"), eid);
+                    first = false;
+                }
+                std::fputc('\n', expert_trace_fp_);
             }
 
             // Launch 8060S Cold Grouped MoE FIRST (in parallel with R9700!)
@@ -1960,7 +2014,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                     lw.exp_up_type,   to_d1(sh_cup),
                     lw.exp_down_type, to_d1(sh_cdown),
                     to_d1(sh_coff), to_d1(sh_ctok), to_d1(sh_cw),
-                    to_d1(sh_ctasks), n_ctasks, kWmmaMinM,
+                    to_d1(sh_ctasks), n_ctasks, to_d1(sh_cptasks), n_cptasks, kWmmaMinM,
                     to_d1(sh_x_fp16), c_inter, c_out_f32,
                     n_cold_g, H, FFN, hs);
                 kernels::launch_f32_to_fp16_batch(c_out_f32, to_d1(sh_cold_fp16), T * H, hs);
@@ -1991,7 +2045,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                     lw.exp_up_type,   b_hup_p,
                     lw.exp_down_type, b_hdown_p,
                     b_hoff, b_htok, b_hw,
-                    b_htasks, n_htasks, kWmmaMinM,
+                    b_htasks, n_htasks, nullptr, 0, kWmmaMinM,
                     b_xfp16, b_hot_inter, b_hot_out,
                     n_hot_g, H, FFN, ps);
                 kernels::launch_add_fp32_to_fp32(b_sh_out, b_hot_out, T * H, ps);
@@ -2041,9 +2095,11 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
         if (offset + T >= n_tot) {
             if (prof) {
                 double tot = pf_hc1 + pf_gdn + pf_qsa + pf_hc2_rt + pf_moe_r97 + pf_moe_cold;
-                std::fprintf(stderr, "[uka-pf-prof T=%d] total=%.1fms | hc1=%.1f | gdn=%.1f | qsa=%.1f | hc2+rt=%.1f | moe_r97=%.1f | moe_cold_wait=%.1f | cold(pairs=%lld,uniq=%lld,tasks=%lld) hot(pairs=%lld,uniq=%lld)\n",
+                std::fprintf(stderr, "[uka-pf-prof T=%d] total=%.1fms | hc1=%.1f | gdn=%.1f | qsa=%.1f | hc2+rt=%.1f | moe_r97=%.1f | moe_cold_wait=%.1f | cold(pairs=%lld,uniq=%lld,tasks=%lld) hot(pairs=%lld,uniq=%lld) | ctask(le32=%lld,gt32=%lld) csmall(g=%lld,p=%lld)\n",
                              n_tot, tot, pf_hc1, pf_gdn, pf_qsa, pf_hc2_rt, pf_moe_r97, pf_moe_cold,
-                             pf_cold_pairs, pf_cold_groups, pf_cold_tasks, pf_hot_pairs, pf_hot_groups);
+                             pf_cold_pairs, pf_cold_groups, pf_cold_tasks, pf_hot_pairs, pf_hot_groups,
+                             pf_ct_le32, pf_ct_gt32, pf_csmall_g, pf_csmall_p);
+                std::fprintf(stderr, "[uka-pf-prof2] packed_tasks=%lld\n", pf_ct_pack);
                 std::fflush(stderr);
             }
             hipMemcpyAsync(d_R_, b_R + size_t(T - 1) * hc_dim, size_t(hc_dim) * sizeof(float), hipMemcpyDeviceToDevice, ps);

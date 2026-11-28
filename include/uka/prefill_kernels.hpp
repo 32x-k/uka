@@ -216,7 +216,14 @@ void launch_shared_gate_scale_batch(
 struct MoeWmmaTask {
     int32_t g;   // expert index in [0..n_active)
     int32_t p0;  // start pair index
-    int32_t m;   // number of pairs in this tile (1..32)
+    int32_t m;   // number of pairs in this tile (1..64)
+};
+
+// Packed task: TWO experts share one 64-row CTA (expert0 -> rows 0..31, expert1 -> rows 32..63).
+// Used to fill WMMA M-tiles for small groups / remainder tiles that would otherwise idle rows.
+struct MoeWmmaPairTask {
+    int32_t g0, p0, m0;  // expert0: rows 0..31 (m0 in 1..32)
+    int32_t g1, p1, m1;  // expert1: rows 32..63 (m1 in 1..32)
 };
 
 // Grouped Batched MoE Expert execution (used on BOTH R9700 Hot and 8060S Cold UMA!):
@@ -231,8 +238,10 @@ void launch_grouped_moe_experts(
     const int32_t* group_offsets, // [n_active + 1]
     const int32_t* pair_tok_idx,  // [total_pairs]
     const float*   pair_weights,  // [total_pairs]
-    const MoeWmmaTask* wmma_tasks,// [n_wmma_tasks] (groups with >= wmma_min_m tokens, tiled by 32)
+    const MoeWmmaTask* wmma_tasks,// [n_wmma_tasks] (groups with >= wmma_min_m tokens, tiled by 64)
     int n_wmma_tasks,
+    const MoeWmmaPairTask* pair_tasks, // [n_pair_tasks] (two <=32-row slices packed per CTA; may be null)
+    int n_pair_tasks,
     int wmma_min_m,
     const __half*  X_fp16,        // [T, H]
     float*         inter_buf,     // [total_pairs, FFN]

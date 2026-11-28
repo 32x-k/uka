@@ -25,6 +25,7 @@ int main(int argc, char** argv) {
     bool hot_uniform = false;
     bool no_save_profile = false;
     bool reset_profile = false;
+    bool save_profile = false;
     std::string expert_trace_path;
     bool ban_zh = false;
     bool ban_zh_hard = false;
@@ -41,6 +42,7 @@ int main(int argc, char** argv) {
         else if (a == "--hot-experts" && i + 1 < argc) hot_experts = std::atoi(argv[++i]);
         else if (a == "--hot-uniform") hot_uniform = true;
         else if (a == "--no-save-profile") no_save_profile = true;
+        else if (a == "--save-profile") save_profile = true;
         else if (a == "--reset-profile") reset_profile = true;
         else if (a == "--expert-trace" && i + 1 < argc) expert_trace_path = argv[++i];
         else if (a == "--bench-prefill" && i + 1 < argc) bench_prefill = std::atoi(argv[++i]);
@@ -79,7 +81,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (bench_prefill > 0 || no_save_profile) {
-        engine.set_save_profile(false);
+        engine.set_save_profile(save_profile);
     }
     if (!expert_trace_path.empty()) {
         if (!engine.open_expert_trace(expert_trace_path, err)) {

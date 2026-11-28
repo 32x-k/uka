@@ -11,6 +11,7 @@
 #include <hip/hip_runtime.h>
 #include <cstdint>
 #include <cstdio>
+#include <mutex>
 #include <random>
 #include <string>
 #include <vector>
@@ -171,6 +172,8 @@ private:
     std::vector<LayerWeights> layers_;
     std::vector<void*> vram_allocs_; // tracked for cleanup
     std::vector<void*> uma_registered_;
+    std::vector<void*> uma_managed_;      // hipMallocManaged cold-expert copies for 8060S
+    std::mutex uma_managed_mu_;
     SharedBuffer cold_experts_fallback_; // used only if file mmap cannot be hipHostRegistered directly
     void* repack_tmp_ = nullptr;
     size_t repack_tmp_cap_ = 0;
