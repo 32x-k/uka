@@ -98,6 +98,109 @@ bool run(int n, int k, int bits, Exl3Codebook cb, bool bench) {
   check(hipEventDestroy(stop));
   return ok;
 }
+// Upload one independently generated projection and evaluate its dense CPU
+// product before releasing the host weights.
+struct Projection {
+  Device<uint16_t> trellis;
+  Device<_Float16> suh, svh;
+  Exl3Matrix matrix;
+
+  Projection(int n, int k) : trellis(size_t(n) * k / 8), suh(k), svh(n) {}
+  std::vector<float> setup(int n, const std::vector<float> &x,
+                           std::mt19937 &rng) {
+    int k = x.size();
+    std::vector<uint16_t> packed(size_t(n) * k / 8);
+    std::vector<_Float16> u(k), v(n);
+    for (auto &a : packed)
+      a = rng();
+    for (auto &a : u)
+      a = (rng() % 2 ? 1 : -1) * (0.75f + (rng() % 5) * 0.125f);
+    for (auto &a : v)
+      a = (rng() % 2 ? 1 : -1) * (0.75f + (rng() % 5) * 0.125f) /
+          std::sqrt(float(k));
+    matrix = {packed.data(), u.data(),           v.data(),         n, k, 2,
+              false,         Exl3Codebook::MUL1, packed.size() * 2};
+    auto dense = exl3_dequantize(matrix);
+    std::vector<float> result(n);
+    for (int i = 0; i < n; ++i) {
+      double dot = 0;
+      for (int j = 0; j < k; ++j)
+        dot += double(dense[size_t(i) * k + j]) * x[j];
+      result[i] = dot;
+    }
+    check(hipMemcpy(trellis.p, packed.data(), matrix.trellis_bytes,
+                    hipMemcpyHostToDevice));
+    check(hipMemcpy(suh.p, u.data(), k * sizeof(_Float16),
+                    hipMemcpyHostToDevice));
+    check(hipMemcpy(svh.p, v.data(), n * sizeof(_Float16),
+                    hipMemcpyHostToDevice));
+    matrix.trellis = trellis.p;
+    matrix.suh = suh.p;
+    matrix.svh = svh.p;
+    return result;
+  }
+};
+
+bool run_moe() {
+  constexpr int hidden = 2560, ffn = 640, count = 10;
+  std::mt19937 rng(314);
+  std::vector<_Float16> x(hidden);
+  for (auto &v : x)
+    v = (int(rng() % 2049) - 1024) / 1024.f;
+  std::vector<float> xf(x.begin(), x.end()), ref(hidden), router(count);
+  std::vector<std::unique_ptr<Projection>> weights;
+  std::vector<Exl3Expert> experts;
+  for (int e = 0; e < count; ++e) {
+    auto add = [&](int n, const std::vector<float> &input, Exl3Matrix &matrix) {
+      auto &w =
+          weights.emplace_back(std::make_unique<Projection>(n, input.size()));
+      auto out = w->setup(n, input, rng);
+      matrix = w->matrix;
+      return out;
+    };
+    auto &expert = experts.emplace_back();
+    auto g = add(ffn, xf, expert.gate), u = add(ffn, xf, expert.up);
+    for (int i = 0; i < ffn; ++i)
+      g[i] = g[i] / (1.f + std::exp(-g[i])) * u[i];
+    auto down = add(hidden, g, expert.down);
+    router[e] = (e + 1) / 55.f;
+    for (int i = 0; i < hidden; ++i)
+      ref[i] += router[e] * down[i];
+  }
+  Device<Exl3Expert> de(experts);
+  Device<_Float16> dx(x), scratch(count * ffn);
+  Device<float> dy(hidden), dr(router);
+  auto launch = [&] {
+    check(launch_exl3_moe_gate_up_swiglu(de.p, count, ffn, dx.p, scratch.p));
+    check(launch_exl3_moe_down_weighted(de.p, count, hidden, scratch.p, dr.p,
+                                        dy.p));
+  };
+  launch();
+  std::vector<float> out(hidden);
+  check(hipMemcpy(out.data(), dy.p, hidden * sizeof(float),
+                  hipMemcpyDeviceToHost));
+  float error = 0;
+  for (int i = 0; i < hidden; ++i) {
+    if (!std::isfinite(out[i]))
+      return false;
+    error = std::max(error, std::abs(out[i] - ref[i]));
+  }
+  hipEvent_t start, stop;
+  check(hipEventCreate(&start));
+  check(hipEventCreate(&stop));
+  check(hipEventRecord(start));
+  for (int i = 0; i < 25; ++i)
+    launch();
+  check(hipEventRecord(stop));
+  check(hipEventSynchronize(stop));
+  float ms;
+  check(hipEventElapsedTime(&ms, start, stop));
+  check(hipEventDestroy(start));
+  check(hipEventDestroy(stop));
+  printf("MoE experts=%d H=%d FFN=%d bits=2 M=1 us=%.2f max_abs=%.8g\n", count,
+         hidden, ffn, ms * 1000 / 25, error);
+  return error < 0.0005f && ms > 0;
+}
 } // namespace
 
 int main() {
@@ -116,6 +219,7 @@ int main() {
     for (int n : {2560, 640})
       for (int bits : {2, 3})
         ok &= run(n, 2560, bits, Exl3Codebook::MUL1, true);
+    ok &= run_moe();
     puts(ok ? "PASS" : "FAIL");
     return !ok;
   }

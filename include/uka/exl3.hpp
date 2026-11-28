@@ -57,4 +57,19 @@ hipError_t launch_exl3_gemv_f16(Exl3Matrix w, const _Float16 *x, float *y,
 hipError_t launch_exl3_gemm_wmma(Exl3Matrix w, const _Float16 *x, float *y,
                                  _Float16 *scratch, int m,
                                  hipStream_t stream = nullptr);
+// Single-token, active experts in router order. All arrays reside on device.
+// Matrices must be 2-bit MUL1, gate/up [ffn,hidden], down [hidden,ffn],
+// with dimensions divisible by 128. Scratch holds count*ffn rotated halves.
+// The second launch overwrites y[hidden] with the weighted expert sum.
+struct Exl3Expert {
+  Exl3Matrix gate, up, down;
+};
+hipError_t launch_exl3_moe_gate_up_swiglu(const Exl3Expert *experts, int count,
+                                          int ffn, const _Float16 *x,
+                                          _Float16 *scratch,
+                                          hipStream_t stream = nullptr);
+hipError_t launch_exl3_moe_down_weighted(const Exl3Expert *experts, int count,
+                                         int hidden, const _Float16 *scratch,
+                                         const float *router, float *y,
+                                         hipStream_t stream = nullptr);
 } // namespace uka
