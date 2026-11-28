@@ -2020,7 +2020,9 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                     to_d1(sh_ctasks), n_ctasks, to_d1(sh_cptasks), n_cptasks, kWmmaMinM,
                     to_d1(sh_x_fp16), c_inter, c_out_f32,
                     n_cold_g, H, FFN, hs);
-                kernels::launch_f32_to_fp16_batch(c_out_f32, to_d1(sh_cold_fp16), T * H, hs);
+                int8_t* sh_cold_q8 = reinterpret_cast<int8_t*>(sh_cold_fp16);
+                __half* sh_cold_sc = reinterpret_cast<__half*>(sh_cold_q8 + size_t(max_T) * H);
+                kernels::launch_f32_to_q8_32_batch(c_out_f32, to_d1(sh_cold_q8), to_d1(sh_cold_sc), T * H, hs);
                 hipSetDevice(rt_.primary().id);
             }
 
@@ -2058,7 +2060,9 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
 
             if (n_cold_g > 0 && rt_.has_helper()) {
                 hipStreamSynchronize(hs);
-                kernels::launch_fp16_add_to_fp32(b_sh_out, to_d0(sh_cold_fp16), T * H, ps);
+                int8_t* sh_cold_q8 = reinterpret_cast<int8_t*>(sh_cold_fp16);
+                __half* sh_cold_sc = reinterpret_cast<__half*>(sh_cold_q8 + size_t(max_T) * H);
+                kernels::launch_q8_32_add_to_fp32(b_sh_out, to_d0(sh_cold_q8), to_d0(sh_cold_sc), T * H, ps);
             }
             kernels::launch_gr_write_batch(b_R, b_sh_out, b_inj, T, H, hc, ps);
             if (b_dflash_cap) {

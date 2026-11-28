@@ -254,6 +254,8 @@ void launch_grouped_moe_experts(
 void launch_add_fp32_to_fp32(float* dst, const float* src, int n, hipStream_t stream);
 void launch_f32_to_fp16_batch(const float* src, __half* dst, int n, hipStream_t stream);
 void launch_fp16_add_to_fp32(float* dst, const __half* src, int n, hipStream_t stream);
+void launch_f32_to_q8_32_batch(const float* src, int8_t* dst_q, __half* dst_sc, int n, hipStream_t stream);
+void launch_q8_32_add_to_fp32(float* dst, const int8_t* src_q, const __half* src_sc, int n, hipStream_t stream);
 
 // Fused Speculative Verify kernels for T in {2, 3, 4, 6, 8} (zero-gate-traffic + fused pair/triple!)
 void launch_hc_down_silu_inject_uka_q8_tN(

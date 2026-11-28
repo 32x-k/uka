@@ -2177,6 +2177,41 @@ __global__ void fp16_add_to_f32_kernel(float* __restrict__ dst, const __half* __
     }
 }
 
+__global__ void f32_to_q8_32_batch_kernel(const float* __restrict__ src, int8_t* __restrict__ dst_q, __half* __restrict__ dst_sc, int n) {
+    const int blk  = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    const int idx  = (blk << 5) + lane;
+    const float v  = (idx < n) ? src[idx] : 0.0f;
+    const float amax = wave32_max(fabsf(v));
+    const float inv_sc = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    if (idx < n) {
+        dst_q[idx] = static_cast<int8_t>(__float2int_rn(v * inv_sc));
+    }
+    if (lane == 0 && (blk << 5) < n) {
+        dst_sc[blk] = __float2half(amax * (1.0f / 127.0f));
+    }
+}
+
+__global__ void q8_32_add_to_fp32_kernel(float* __restrict__ dst, const int8_t* __restrict__ src_q, const __half* __restrict__ src_sc, int n) {
+    const int i8 = (blockIdx.x * blockDim.x + threadIdx.x) << 3;
+    if (i8 + 8 <= n) {
+        const float sc = __half2float(src_sc[i8 >> 5]);
+        const uint2 raw = *reinterpret_cast<const uint2*>(src_q + i8);
+        const int8_t* q = reinterpret_cast<const int8_t*>(&raw);
+        float4 d0 = *reinterpret_cast<const float4*>(dst + i8);
+        float4 d1 = *reinterpret_cast<const float4*>(dst + i8 + 4);
+        d0.x = fmaf(float(q[0]), sc, d0.x); d0.y = fmaf(float(q[1]), sc, d0.y);
+        d0.z = fmaf(float(q[2]), sc, d0.z); d0.w = fmaf(float(q[3]), sc, d0.w);
+        d1.x = fmaf(float(q[4]), sc, d1.x); d1.y = fmaf(float(q[5]), sc, d1.y);
+        d1.z = fmaf(float(q[6]), sc, d1.z); d1.w = fmaf(float(q[7]), sc, d1.w);
+        *reinterpret_cast<float4*>(dst + i8)     = d0;
+        *reinterpret_cast<float4*>(dst + i8 + 4) = d1;
+    } else if (i8 < n) {
+        const float sc = __half2float(src_sc[i8 >> 5]);
+        for (int i = i8; i < n; ++i) dst[i] = fmaf(float(src_q[i]), sc, dst[i]);
+    }
+}
+
 } // namespace
 
 __global__ void gemm_uka_q8_tile8_kernel(
@@ -3380,6 +3415,15 @@ void launch_f32_to_fp16_batch(const float* src, __half* dst, int n, hipStream_t 
 void launch_fp16_add_to_fp32(float* dst, const __half* src, int n, hipStream_t stream) {
     const int n8 = (n + 7) >> 3;
     hipLaunchKernelGGL(fp16_add_to_f32_kernel, dim3((n8 + 255) / 256), dim3(256), 0, stream, dst, src, n);
+}
+
+void launch_f32_to_q8_32_batch(const float* src, int8_t* dst_q, __half* dst_sc, int n, hipStream_t stream) {
+    hipLaunchKernelGGL(f32_to_q8_32_batch_kernel, dim3((n + 255) / 256), dim3(256), 0, stream, src, dst_q, dst_sc, n);
+}
+
+void launch_q8_32_add_to_fp32(float* dst, const int8_t* src_q, const __half* src_sc, int n, hipStream_t stream) {
+    const int n8 = (n + 7) >> 3;
+    hipLaunchKernelGGL(q8_32_add_to_fp32_kernel, dim3((n8 + 255) / 256), dim3(256), 0, stream, dst, src_q, src_sc, n);
 }
 
 // ============================================================================
