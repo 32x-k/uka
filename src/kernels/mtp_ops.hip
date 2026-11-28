@@ -228,7 +228,8 @@ __global__ void mtp_moe_q2_0_stage2_kernel(
 
 __global__ void argmax_f32_batch_kernel(
     const float* __restrict__ logits,
-    int T, int vocab, int32_t* __restrict__ out_ids) {
+    int T, int vocab, int32_t* __restrict__ out_ids,
+    const uint8_t* __restrict__ ban_mask, float ban_penalty) {
     __shared__ float s_val[8];
     __shared__ int32_t s_idx[8];
     const int t    = blockIdx.x;
@@ -242,6 +243,7 @@ __global__ void argmax_f32_batch_kernel(
     int32_t best_i = 0;
     for (int i = tid; i < vocab; i += 256) {
         float v = row[i];
+        if (ban_mask && ban_mask[i]) v += ban_penalty;
         if (v > best) { best = v; best_i = i; }
     }
     #pragma unroll
@@ -456,8 +458,9 @@ void launch_mtp_moe_q2_0(
                        static_cast<const BlockQ2_0*>(W_down_q2_0), inter_buf, router_ids, router_w, out_accum_add, H, FFN, k_used);
 }
 
-void launch_argmax_f32_batch(const float* logits, int T, int vocab, int32_t* out_ids, hipStream_t stream) {
-    hipLaunchKernelGGL(argmax_f32_batch_kernel, dim3(T), dim3(256), 0, stream, logits, T, vocab, out_ids);
+void launch_argmax_f32_batch(const float* logits, int T, int vocab, int32_t* out_ids, hipStream_t stream,
+                             const uint8_t* ban_mask, float ban_penalty) {
+    hipLaunchKernelGGL(argmax_f32_batch_kernel, dim3(T), dim3(256), 0, stream, logits, T, vocab, out_ids, ban_mask, ban_penalty);
 }
 
 void launch_shared_gate_scale_bf16(const float* x, const uint16_t* w_bf16, float* sh, int H, hipStream_t stream) {

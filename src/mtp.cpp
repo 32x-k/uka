@@ -294,7 +294,13 @@ void MtpDrafter::record_step(bool full, hipStream_t ps) {
     kernels::launch_gr_pre_gated(d_xn_, d_gate_hc_, d_mixed_, H, hc, ps);
 
     kernels::launch_gemv(main_out_type_, main_out_ptr_, d_mixed_, d_logits_, vocab_size_, H, ps);
-    kernels::launch_argmax_f32(d_logits_, vocab_size_, d_pinned_ + 2, ps);
+    kernels::launch_argmax_f32(d_logits_, vocab_size_, d_pinned_ + 2, ps, ban_mask_dev_, ban_penalty_);
+}
+
+void MtpDrafter::set_ban_mask(const uint8_t* ban_mask_dev, float ban_penalty, hipStream_t ps) {
+    ban_mask_dev_ = ban_mask_dev;
+    ban_penalty_  = ban_penalty;
+    if (loaded_) build_graphs(ps);
 }
 
 void MtpDrafter::build_graphs(hipStream_t ps) {

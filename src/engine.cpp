@@ -3,8 +3,10 @@
 #include "uka/prefill_kernels.hpp"
 #include "uka/qwen4_kernels.hpp"
 #include "uka/quant.hpp"
+#include "uka/zh_filter_tables.hpp"
 
 #include <algorithm>
+#include <unordered_set>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -135,6 +137,8 @@ void UkaEngine::unload() {
     k_scale_q8_.clear();
     v_cache_q8_.clear();
     v_scale_q8_.clear();
+    d_ban_mask_ = nullptr;
+    ban_penalty_ = 0.0f;
     model_.close();
     rt_.shutdown();
 }
@@ -704,7 +708,7 @@ void UkaEngine::record_lm_head(hipStream_t ps) {
     }
 
     kernels::launch_gemv(w_output_.type, w_output_.ptr, d_mixed_, d_logits_, static_cast<int>(tok_.vocab_size()), H, ps);
-    kernels::launch_argmax_f32(d_logits_, static_cast<int>(tok_.vocab_size()), dev0_ptr(s_next_tok_), ps);
+    kernels::launch_argmax_f32(d_logits_, static_cast<int>(tok_.vocab_size()), dev0_ptr(s_next_tok_), ps, d_ban_mask_, ban_penalty_);
 }
 
 void UkaEngine::build_graphs() {
@@ -1608,10 +1612,130 @@ bool UkaEngine::load_mtp(const std::string& mtp_gguf_path, int n_draft, std::str
                    static_cast<int>(tok_.vocab_size()), rt_.primary().id, err)) {
         return false;
     }
+    if (d_ban_mask_) mtp_.set_ban_mask(d_ban_mask_, ban_penalty_, rt_.primary_stream());
     return init_verify_scratch(mtp_n_draft_ + 1, err);
 }
 
-bool UkaEngine::load_dflash2(const std::string& dflash2_dir, int n_draft, std::string& err) {
+namespace {
+
+// Decode valid UTF-8 string into Unicode code points (returns false on invalid UTF-8 / partial byte tokens)
+bool utf8_to_codepoints(const std::string& s, std::vector<uint32_t>& out) {
+    out.clear();
+    const size_t n = s.size();
+    size_t i = 0;
+    while (i < n) {
+        const uint8_t c = static_cast<uint8_t>(s[i]);
+        if (c < 0x80u) {
+            out.push_back(c);
+            ++i;
+        } else if ((c & 0xE0u) == 0xC0u && i + 1 < n) {
+            const uint8_t c1 = static_cast<uint8_t>(s[i + 1]);
+            if ((c1 & 0xC0u) != 0x80u) return false;
+            out.push_back(((c & 0x1Fu) << 6) | (c1 & 0x3Fu));
+            i += 2;
+        } else if ((c & 0xF0u) == 0xE0u && i + 2 < n) {
+            const uint8_t c1 = static_cast<uint8_t>(s[i + 1]);
+            const uint8_t c2 = static_cast<uint8_t>(s[i + 2]);
+            if ((c1 & 0xC0u) != 0x80u || (c2 & 0xC0u) != 0x80u) return false;
+            out.push_back(((c & 0x0Fu) << 12) | ((c1 & 0x3Fu) << 6) | (c2 & 0x3Fu));
+            i += 3;
+        } else if ((c & 0xF8u) == 0xF0u && i + 3 < n) {
+            const uint8_t c1 = static_cast<uint8_t>(s[i + 1]);
+            const uint8_t c2 = static_cast<uint8_t>(s[i + 2]);
+            const uint8_t c3 = static_cast<uint8_t>(s[i + 3]);
+            if ((c1 & 0xC0u) != 0x80u || (c2 & 0xC0u) != 0x80u || (c3 & 0xC0u) != 0x80u) return false;
+            out.push_back(((c & 0x07u) << 18) | ((c1 & 0x3Fu) << 12) | ((c2 & 0x3Fu) << 6) | (c3 & 0x3Fu));
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+bool UkaEngine::configure_zh_filter(bool hard_ban, bool use_jis2013, std::string& err) {
+    const uint32_t V = tok_.vocab_size();
+    if (V == 0) { err = "Tokenizer not loaded"; return false; }
+
+    // Curated Chinese-only function words / discourse particles (zero overlap with normal Japanese!)
+    static const std::unordered_set<std::string> kZhOnlyWords = {
+        "可以", "一个", "的一", "了一", "是一", "没有", "就是", "不是", "什么", "如果",
+        "但是", "所以", "怎么", "为什么", "这里", "那里", "我们", "你们", "他们", "它们",
+        "因为", "或者", "而且", "已经", "还是", "这个", "那个", "这些", "那些", "这样",
+        "那样", "只有", "只要", "虽然", "不过", "然后", "接着", "比如", "例如", "以及",
+        "关于", "对于", "应该", "必须", "不能", "不会", "不用", "吗", "呢", "吧", "啊",
+        "呀", "哦", "嗯", "呗", "啦", "这", "那", "哪", "谁", "怎", "啥", "咱", "您",
+        "并且", "因此", "从而", "于是", "既然", "即使", "尽管", "无论", "不管", "除非",
+        "除了", "另外", "此外", "同时", "首先", "其次", "最后", "总之", "的话", "一下",
+        "一些", "一种", "一般", "一直", "一定", "一起", "一边", "一共", "知道", "觉得",
+        "认为", "希望", "想要", "需要", "东西", "时候", "地方", "问题", "办法", "意思"
+    };
+
+    std::vector<uint8_t> h_mask(V, 0);
+    std::vector<uint32_t> cps;
+    int n_non_jis = 0, n_zh_word = 0;
+
+    for (uint32_t id = 0; id < V; ++id) {
+        if (id >= 248000u) continue; // Never ban Qwen special/control tokens!
+        const std::string s = tok_.decode(static_cast<int32_t>(id));
+        if (s.empty()) continue;
+        if (kZhOnlyWords.count(s)) {
+            h_mask[id] = 1;
+            ++n_zh_word;
+            continue;
+        }
+        if (!utf8_to_codepoints(s, cps)) continue;
+        for (uint32_t cp : cps) {
+            if (is_cjk_ideograph(cp) && !is_jis_cjk(cp, use_jis2013)) {
+                h_mask[id] = 1;
+                ++n_non_jis;
+                break;
+            }
+        }
+    }
+
+    hipSetDevice(rt_.primary().id);
+    if (!d_ban_mask_) {
+        if (!alloc_vram(d_ban_mask_, V, vram_allocs_, err)) return false;
+    }
+    hipMemcpy(d_ban_mask_, h_mask.data(), V, hipMemcpyHostToDevice);
+    ban_penalty_ = hard_ban ? -1e30f : -8.0f;
+
+    // Rebuild LM Head HIP Graph & any active Verify / MTP graphs with the new ban mask!
+    if (graphs_ready_) {
+        if (lm_graph_) { hipGraphExecDestroy(lm_graph_); lm_graph_ = nullptr; }
+        hipGraph_t lg = nullptr;
+        hipStream_t ps = rt_.primary_stream();
+        if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) == hipSuccess) {
+            record_lm_head(ps);
+            if (hipStreamEndCapture(ps, &lg) == hipSuccess && lg) {
+                hipGraphInstantiate(&lm_graph_, lg, nullptr, nullptr, 0);
+                hipGraphDestroy(lg);
+            }
+        }
+    }
+    if (verify_ready_) {
+        std::vector<int> rebuild_ts;
+        for (int t = 1; t <= kMaxVerifyT; ++t) {
+            if (v_graphs_[t].ready) rebuild_ts.push_back(t);
+        }
+        destroy_verify_graphs();
+        for (int t : rebuild_ts) build_verify_graphs(t);
+    }
+    if (mtp_.is_loaded()) mtp_.set_ban_mask(d_ban_mask_, ban_penalty_, rt_.primary_stream());
+    if (dflash2_.is_loaded()) dflash2_.set_ban_mask(d_ban_mask_, ban_penalty_);
+
+    std::fprintf(stderr, "[uka] Chinese token filter ON (%s, %s, penalty=%s): %d non-JIS + %d zh-words = %d/%u tokens\n",
+                 hard_ban ? "HARD" : "SOFT",
+                 use_jis2013 ? "JIS X 0213" : "JIS X 0208",
+                 hard_ban ? "-inf" : "-8.0",
+                 n_non_jis, n_zh_word, n_non_jis + n_zh_word, V);
+    return true;
+}
+
+bool UkaEngine::load_dflash2(const std::string& dflash2_dir, int n_draft, std::string& err, bool use_cjk64k) {
     dflash2_n_draft_ = std::max(1, std::min(15, n_draft));
     dflash2_burst_streak_ = 0;
     if (!dflash2_.load(dflash2_dir,
@@ -1619,6 +1743,61 @@ bool UkaEngine::load_dflash2(const std::string& dflash2_dir, int n_draft, std::s
                        static_cast<int>(tok_.vocab_size()), rt_.primary().id, err)) {
         return false;
     }
+    if (d_ban_mask_) dflash2_.set_ban_mask(d_ban_mask_, ban_penalty_);
+
+    // Build cjk64k gathered draft vocabulary (65,536 rows: ASCII/English/code + Kana + JIS X 0213 + control tokens)!
+    if (use_cjk64k && w_output_.type == TensorType::UKA_Q8) {
+        const uint32_t V = tok_.vocab_size();
+        constexpr size_t kTarget = 65536;
+        std::vector<uint8_t> selected(V, 0);
+        std::vector<uint32_t> ids;
+        ids.reserve(kTarget);
+        auto add_id = [&](uint32_t id) {
+            if (id < V && !selected[id] && ids.size() < kTarget) {
+                selected[id] = 1;
+                ids.push_back(id);
+            }
+        };
+
+        // 1. All special/control tokens (including <think>, </think>, <|im_end|>, etc.)
+        for (uint32_t id = 248000u; id < V; ++id) add_id(id);
+
+        // 2. All pure ASCII / English / code + Hiragana / Katakana / CJK punctuation / JIS X 0213 kanji
+        std::vector<uint32_t> cps;
+        std::vector<uint32_t> ascii_ids, kana_ids, jis_kanji_ids;
+        for (uint32_t id = 0; id < 248000u; ++id) {
+            const std::string s = tok_.decode(static_cast<int32_t>(id));
+            if (s.empty()) continue;
+            if (!utf8_to_codepoints(s, cps)) {
+                if (id < 256u) ascii_ids.push_back(id);
+                continue;
+            }
+            bool all_ascii = true, has_kana_or_jp_punct = false, has_cjk = false, all_jis_cjk = true;
+            for (uint32_t cp : cps) {
+                if (cp >= 0x80u) all_ascii = false;
+                if ((cp >= 0x3000u && cp <= 0x30FFu) || (cp >= 0xFF00u && cp <= 0xFFEFu)) has_kana_or_jp_punct = true;
+                if (is_cjk_ideograph(cp)) {
+                    has_cjk = true;
+                    if (!is_jis_cjk(cp, true)) all_jis_cjk = false;
+                }
+            }
+            if (all_ascii) ascii_ids.push_back(id);
+            else if (has_kana_or_jp_punct && (!has_cjk || all_jis_cjk)) kana_ids.push_back(id);
+            else if (has_cjk && all_jis_cjk) jis_kanji_ids.push_back(id);
+        }
+        // Priority: Kana/JP-punct (~5.5K) -> JIS X 0213 Kanji (~25K) -> top ASCII/English/Code (~35K)
+        for (uint32_t id : kana_ids) add_id(id);
+        for (uint32_t id : jis_kanji_ids) add_id(id);
+        for (uint32_t id : ascii_ids) add_id(id);
+        for (uint32_t id = 0; id < V && ids.size() < kTarget; ++id) add_id(id);
+
+        std::sort(ids.begin(), ids.end());
+        std::string gerr;
+        if (!dflash2_.configure_vocab_gather(ids, rt_.primary_stream(), gerr)) {
+            std::fprintf(stderr, "[uka-dflash2] Warning: cjk64k vocab gather fallback to full vocab (%s)\n", gerr.c_str());
+        }
+    }
+
     if (!init_verify_scratch(dflash2_n_draft_ + 1, err)) return false;
     // Pre-build HIP graphs for adaptive verify sizes T in {2, 3, 4, 6, 8}!
     for (int t : {2, 3, 4, 6, 8}) {
@@ -1655,13 +1834,14 @@ void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps) {
         hipMemcpyAsync(v_ple_norm_, vb_ple_norm_, size_t(T) * hc_dim * sizeof(float), hipMemcpyDeviceToDevice, ps);
     }
 
+    const bool fused_t = (T == 2 || T == 3 || T == 4 || T == 6 || T == 8);
     kernels::launch_rms_norm_grouped(vb_R_, static_cast<const float*>(lw.hc_attn_norm.ptr), vb_xn_, H, T * hc, hc, eps, ps);
-    if (T == 4 && lw.hc_attn_down.type == TensorType::UKA_Q8 && lw.hc_attn_up.type == TensorType::UKA_Q8 &&
+    if (fused_t && lw.hc_attn_down.type == TensorType::UKA_Q8 && lw.hc_attn_up.type == TensorType::UKA_Q8 &&
         lw.hc_attn_inject.type == TensorType::F32) {
-        kernels::launch_hc_down_silu_inject_uka_q8_t4(lw.hc_attn_down.ptr,
+        kernels::launch_hc_down_silu_inject_uka_q8_tN(lw.hc_attn_down.ptr,
                                                       static_cast<const float*>(lw.hc_attn_inject.ptr),
-                                                      vb_xn_, vb_lo_, vb_inj_, hc_lr, hc_dim, hc, ps);
-        kernels::launch_hc_up_pre_gated_uka_q8_t4(lw.hc_attn_up.ptr, vb_lo_, vb_xn_, vb_mixed_, H, hc, hc_lr, ps);
+                                                      vb_xn_, vb_lo_, vb_inj_, T, hc_lr, hc_dim, hc, ps);
+        kernels::launch_hc_up_pre_gated_uka_q8_tN(lw.hc_attn_up.ptr, vb_lo_, vb_xn_, vb_mixed_, T, H, hc, hc_lr, ps);
     } else {
         kernels::launch_gemm(lw.hc_attn_down.type,   lw.hc_attn_down.ptr,   vb_xn_, vb_lo_,      T, hc_lr,  hc_dim, ps);
         kernels::launch_gr_down_silu_batch(vb_lo_, T, hc_lr, hc, ps);
@@ -1674,10 +1854,10 @@ void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps) {
         const int n_head = static_cast<int>(cfg.head_count);
         const int n_kv   = static_cast<int>(cfg.head_count_kv);
         const int hd     = static_cast<int>(cfg.key_length);
-        if (T == 4 && lw.attn_q.type == TensorType::UKA_Q8 && lw.attn_k.type == TensorType::UKA_Q8 && lw.attn_v.type == TensorType::UKA_Q8) {
-            kernels::launch_gemm_uka_q8_triple_t4(lw.attn_q.ptr, vb_qfull_, n_head * 2 * hd,
+        if (fused_t && lw.attn_q.type == TensorType::UKA_Q8 && lw.attn_k.type == TensorType::UKA_Q8 && lw.attn_v.type == TensorType::UKA_Q8) {
+            kernels::launch_gemm_uka_q8_triple_tN(lw.attn_q.ptr, vb_qfull_, n_head * 2 * hd,
                                                   lw.attn_k.ptr, vb_kraw_,  n_kv * hd,
-                                                  lw.attn_v.ptr, vb_vraw_,  n_kv * hd, vb_mixed_, H, ps);
+                                                  lw.attn_v.ptr, vb_vraw_,  n_kv * hd, vb_mixed_, T, H, ps);
         } else {
             kernels::launch_gemm(lw.attn_k.type, lw.attn_k.ptr, vb_mixed_, vb_kraw_,  T, n_kv * hd,       H, ps);
             kernels::launch_gemm(lw.attn_v.type, lw.attn_v.ptr, vb_mixed_, vb_vraw_,  T, n_kv * hd,       H, ps);
@@ -1710,9 +1890,9 @@ void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps) {
         const int h_k = static_cast<int>(cfg.ssm_group_count);
         const int h_v = static_cast<int>(cfg.ssm_time_step_rank);
         const int V   = static_cast<int>(cfg.ssm_inner_size);
-        if (T == 4 && lw.attn_qkv.type == TensorType::UKA_Q8 && lw.attn_gate.type == TensorType::UKA_Q8) {
-            kernels::launch_gemm_uka_q8_pair_t4(lw.attn_qkv.ptr, vb_qkv_, 10240,
-                                                lw.attn_gate.ptr, vb_z_, V, vb_mixed_, H, ps);
+        if (fused_t && lw.attn_qkv.type == TensorType::UKA_Q8 && lw.attn_gate.type == TensorType::UKA_Q8) {
+            kernels::launch_gemm_uka_q8_pair_tN(lw.attn_qkv.ptr, vb_qkv_, 10240,
+                                                lw.attn_gate.ptr, vb_z_, V, vb_mixed_, T, H, ps);
         } else {
             kernels::launch_gemm(lw.attn_qkv.type,  lw.attn_qkv.ptr,  vb_mixed_, vb_qkv_,   T, 10240, H, ps);
             kernels::launch_gemm(lw.attn_gate.type, lw.attn_gate.ptr, vb_mixed_, vb_z_,     T, V,     H, ps);
@@ -1735,12 +1915,12 @@ void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps) {
     kernels::launch_gr_write_batch(vb_R_, vb_bout_, vb_inj_, T, H, hc, ps);
 
     kernels::launch_rms_norm_grouped(vb_R_, static_cast<const float*>(lw.hc_ffn_norm.ptr), vb_xn_, H, T * hc, hc, eps, ps);
-    if (T == 4 && lw.hc_ffn_down.type == TensorType::UKA_Q8 && lw.hc_ffn_up.type == TensorType::UKA_Q8 &&
+    if (fused_t && lw.hc_ffn_down.type == TensorType::UKA_Q8 && lw.hc_ffn_up.type == TensorType::UKA_Q8 &&
         lw.hc_ffn_inject.type == TensorType::F32) {
-        kernels::launch_hc_down_silu_inject_uka_q8_t4(lw.hc_ffn_down.ptr,
+        kernels::launch_hc_down_silu_inject_uka_q8_tN(lw.hc_ffn_down.ptr,
                                                       static_cast<const float*>(lw.hc_ffn_inject.ptr),
-                                                      vb_xn_, vb_lo_, vb_inj_, hc_lr, hc_dim, hc, ps);
-        kernels::launch_hc_up_pre_gated_uka_q8_t4(lw.hc_ffn_up.ptr, vb_lo_, vb_xn_, vb_mixed_, H, hc, hc_lr, ps);
+                                                      vb_xn_, vb_lo_, vb_inj_, T, hc_lr, hc_dim, hc, ps);
+        kernels::launch_hc_up_pre_gated_uka_q8_tN(lw.hc_ffn_up.ptr, vb_lo_, vb_xn_, vb_mixed_, T, H, hc, hc_lr, ps);
     } else {
         kernels::launch_gemm(lw.hc_ffn_down.type, lw.hc_ffn_down.ptr, vb_xn_, vb_lo_,      T, hc_lr,  hc_dim, ps);
         kernels::launch_gr_down_silu_batch(vb_lo_, T, hc_lr, hc, ps);
@@ -1765,9 +1945,10 @@ void UkaEngine::record_verify_layer_shared(int l, int T, hipStream_t ps) {
     const int H      = static_cast<int>(cfg.embedding_length);
     const int FFN    = static_cast<int>(cfg.expert_ffn_length);
 
-    if (T == 4 && lw.ffn_gate_shexp.type == TensorType::UKA_Q8 && lw.ffn_up_shexp.type == TensorType::UKA_Q8) {
-        kernels::launch_shared_gate_up_swiglu_uka_q8_t4(lw.ffn_gate_shexp.ptr, lw.ffn_up_shexp.ptr,
-                                                        vb_mixed_, vb_sh_g_, FFN, H, ps);
+    const bool fused_t = (T == 2 || T == 3 || T == 4 || T == 6 || T == 8);
+    if (fused_t && lw.ffn_gate_shexp.type == TensorType::UKA_Q8 && lw.ffn_up_shexp.type == TensorType::UKA_Q8) {
+        kernels::launch_shared_gate_up_swiglu_uka_q8_tN(lw.ffn_gate_shexp.ptr, lw.ffn_up_shexp.ptr,
+                                                        vb_mixed_, vb_sh_g_, T, FFN, H, ps);
     } else {
         kernels::launch_gemm(lw.ffn_gate_shexp.type, lw.ffn_gate_shexp.ptr, vb_mixed_, vb_sh_g_, T, FFN, H, ps);
         kernels::launch_gemm(lw.ffn_up_shexp.type,   lw.ffn_up_shexp.ptr,   vb_mixed_, vb_sh_u_, T, FFN, H, ps);
@@ -1789,11 +1970,12 @@ void UkaEngine::record_verify_lm(int T, hipStream_t ps) {
         return reinterpret_cast<decltype(hp)>(static_cast<uint8_t*>(vs_d0_) + off);
     };
 
+    const bool fused_t = (T == 2 || T == 3 || T == 4 || T == 6 || T == 8);
     hipMemcpyAsync(v_R_out_, vb_R_, size_t(T) * hc_dim * sizeof(float), hipMemcpyDeviceToDevice, ps);
     kernels::launch_rms_norm_grouped(vb_R_, static_cast<const float*>(w_out_hc_norm_.ptr), vb_xn_, H, T * hc, hc, eps, ps);
-    if (T == 4 && w_out_hc_down_.type == TensorType::UKA_Q8 && w_out_hc_up_.type == TensorType::UKA_Q8) {
-        kernels::launch_hc_down_silu_inject_uka_q8_t4(w_out_hc_down_.ptr, nullptr, vb_xn_, vb_lo_, nullptr, hc_lr, hc_dim, hc, ps);
-        kernels::launch_hc_up_pre_gated_uka_q8_t4(w_out_hc_up_.ptr, vb_lo_, vb_xn_, vb_mixed_, H, hc, hc_lr, ps);
+    if (fused_t && w_out_hc_down_.type == TensorType::UKA_Q8 && w_out_hc_up_.type == TensorType::UKA_Q8) {
+        kernels::launch_hc_down_silu_inject_uka_q8_tN(w_out_hc_down_.ptr, nullptr, vb_xn_, vb_lo_, nullptr, T, hc_lr, hc_dim, hc, ps);
+        kernels::launch_hc_up_pre_gated_uka_q8_tN(w_out_hc_up_.ptr, vb_lo_, vb_xn_, vb_mixed_, T, H, hc, hc_lr, ps);
     } else {
         kernels::launch_gemm(w_out_hc_down_.type, w_out_hc_down_.ptr, vb_xn_, vb_lo_,      T, hc_lr,  hc_dim, ps);
         kernels::launch_gr_down_silu_batch(vb_lo_, T, hc_lr, hc, ps);
@@ -1801,7 +1983,7 @@ void UkaEngine::record_verify_lm(int T, hipStream_t ps) {
         kernels::launch_gr_pre_gated_batch(vb_xn_, vb_gate_hc_, vb_mixed_, T, H, hc, ps);
     }
     kernels::launch_gemm(w_output_.type, w_output_.ptr, vb_mixed_, v_logits_, T, static_cast<int>(tok_.vocab_size()), H, ps);
-    kernels::launch_argmax_f32_batch(v_logits_, T, static_cast<int>(tok_.vocab_size()), to_d0(vs_preds_), ps);
+    kernels::launch_argmax_f32_batch(v_logits_, T, static_cast<int>(tok_.vocab_size()), to_d0(vs_preds_), ps, d_ban_mask_, ban_penalty_);
 }
 
 void UkaEngine::build_verify_graphs(int T) {
@@ -2117,8 +2299,8 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
         int K = K_draft;
         if (K_draft >= 3) {
             auto verify_cost = [](int T) -> double {
-                static constexpr double kCosts[9] = {0.0, 24.0, 30.0, 36.5, 43.0, 53.0, 63.0, 72.0, 81.0};
-                return (T <= 8) ? kCosts[T] : (81.0 + 8.5 * double(T - 8));
+                static constexpr double kCosts[9] = {0.0, 23.0, 30.0, 34.0, 38.0, 44.0, 49.0, 56.0, 63.0};
+                return (T <= 8) ? kCosts[T] : (63.0 + 7.5 * double(T - 8));
             };
             double survival = 1.0;
             double exp_toks = 1.0;

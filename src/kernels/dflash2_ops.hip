@@ -380,12 +380,15 @@ __global__ void dflash2_attn_kernel(
 }
 
 // Stage 1 of Top-16: Grid (32 shards, k rows), Block (256 threads)
-// Each block finds the top-16 in its shard of vocab!
+// Supports optional row_to_tok (cjk64k gathered vocab -> full token ID) and ban_mask/ban_penalty!
 __global__ void dflash2_top16_shard_kernel(
     const float* __restrict__ logits,
     uint32_t* __restrict__ part_ids,
     float* __restrict__ part_vals,
-    int k, int vocab) {
+    int k, int vocab,
+    const uint32_t* __restrict__ row_to_tok,
+    const uint8_t* __restrict__ ban_mask,
+    float ban_penalty) {
     constexpr int kShards = 32;
     const int shard = blockIdx.x;
     const int row   = blockIdx.y;
@@ -399,20 +402,18 @@ __global__ void dflash2_top16_shard_kernel(
     const int end = min(vocab, beg + chunk);
     const float* lrow = logits + static_cast<size_t>(row) * vocab;
 
-    // Each thread keeps top-2 locally, then block extracts top-16 via 16 iterations of max-reduction in LDS!
     __shared__ float    s_v[256];
     __shared__ uint32_t s_i[256];
     __shared__ float    s_wv[8];
     __shared__ uint32_t s_wi[8];
 
-    // Pass 1: find local top-16? Simpler & faster: each thread finds its local best-4, stores best in s_v/s_i,
-    // wait: with 256 threads, if 2 elements in the same thread are both in top-16, keeping local top-4 (4 regs) handles it cleanly!
     float lv[4]    = {-1e30f, -1e30f, -1e30f, -1e30f};
     uint32_t li[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
 
     for (int c = beg + tid; c < end; c += 256) {
+        uint32_t id = row_to_tok ? row_to_tok[c] : static_cast<uint32_t>(c);
         float v = lrow[c];
-        uint32_t id = static_cast<uint32_t>(c);
+        if (ban_mask && ban_mask[id]) v += ban_penalty;
         if (v > lv[3] || (v == lv[3] && id < li[3])) {
             #pragma unroll
             for (int r = 0; r < 4; ++r) {
@@ -541,7 +542,40 @@ __global__ void dflash2_select_edges_kernel(
     }
 }
 
+__global__ void gather_uka_q8_rows_kernel(
+    const int8_t* __restrict__ src_qs,
+    const uint16_t* __restrict__ src_sc,
+    int8_t* __restrict__ dst_qs,
+    uint16_t* __restrict__ dst_sc,
+    const uint32_t* __restrict__ row_to_tok,
+    int dst_N, int K) {
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x; // 0..255
+    if (r >= dst_N) return;
+    const uint32_t src_r = row_to_tok[r];
+    const int nb = K >> 5;
+    const int k_u4 = K >> 4;
+    const uint4* sq = reinterpret_cast<const uint4*>(src_qs + static_cast<size_t>(src_r) * K);
+    uint4*       dq = reinterpret_cast<uint4*>(dst_qs + static_cast<size_t>(r) * K);
+    for (int i = tid; i < k_u4; i += 256) dq[i] = sq[i];
+    const uint16_t* ss = src_sc + static_cast<size_t>(src_r) * nb;
+    uint16_t*       ds = dst_sc + static_cast<size_t>(r) * nb;
+    for (int i = tid; i < nb; i += 256) ds[i] = ss[i];
+}
+
 } // namespace
+
+void launch_gather_uka_q8_rows(
+    const void* src_uka_q8, int src_N,
+    void* dst_uka_q8, int dst_N,
+    const uint32_t* row_to_tok, int K, hipStream_t stream) {
+    const int8_t* sq = static_cast<const int8_t*>(src_uka_q8);
+    const uint16_t* ss = reinterpret_cast<const uint16_t*>(sq + static_cast<size_t>(src_N) * K);
+    int8_t* dq = static_cast<int8_t*>(dst_uka_q8);
+    uint16_t* ds = reinterpret_cast<uint16_t*>(dq + static_cast<size_t>(dst_N) * K);
+    hipLaunchKernelGGL(gather_uka_q8_rows_kernel, dim3(dst_N), dim3(256), 0, stream,
+                       sq, ss, dq, ds, row_to_tok, dst_N, K);
+}
 
 void launch_dflash2_stream_mean(const float* R_hc, float* captured, int rows, int H, int slot_idx, int n_slots, hipStream_t stream) {
     const int total = rows * (H >> 2);
@@ -592,12 +626,13 @@ void launch_dflash2_select(
     const uint16_t* pred_cb_bf16, const uint16_t* succ_cb_bf16,
     uint32_t* part_ids, float* part_vals,
     uint32_t* out_cands, float* out_unary, float* out_edges,
-    int k, int vocab, uint32_t anchor_id, hipStream_t stream) {
+    int k, int active_vocab, int full_vocab, uint32_t anchor_id,
+    const uint32_t* row_to_tok, const uint8_t* ban_mask, float ban_penalty, hipStream_t stream) {
     hipLaunchKernelGGL(dflash2_top16_shard_kernel, dim3(32, k), dim3(256), 0, stream,
-                       logits, part_ids, part_vals, k, vocab);
+                       logits, part_ids, part_vals, k, active_vocab, row_to_tok, ban_mask, ban_penalty);
     hipLaunchKernelGGL(dflash2_select_edges_kernel, dim3(k), dim3(256), 0, stream,
                        part_ids, part_vals, sel_hidden, pred_cb_bf16, succ_cb_bf16,
-                       out_cands, out_unary, out_edges, k, vocab, anchor_id);
+                       out_cands, out_unary, out_edges, k, full_vocab, anchor_id);
 }
 
 } // namespace uka::kernels

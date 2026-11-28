@@ -293,7 +293,8 @@ void launch_shared_gate_up_swiglu_uka_q8(
     hipStream_t stream);
 
 // Fast GPU argmax over vocab logits
-void launch_argmax_f32(const float* logits, int n, int32_t* out_id, hipStream_t stream);
+void launch_argmax_f32(const float* logits, int n, int32_t* out_id, hipStream_t stream,
+                       const uint8_t* ban_mask = nullptr, float ban_penalty = 0.0f);
 
 // Also expose Q5_K GEMV + Hot-MoE on R9700 (supports Q4_K/Q5_K gate/up + Q5_1/Q4_K down)
 void launch_gemv_q5_k(const void* W_q5_k, const float* x, float* y, int N, int K, hipStream_t stream);

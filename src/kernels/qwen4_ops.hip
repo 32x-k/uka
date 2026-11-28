@@ -1296,7 +1296,8 @@ __global__ void gemv_q8_0_triple_kernel(
 }
 
 // Fast single-block GPU argmax over vocab logits (256 threads)
-__global__ void argmax_f32_kernel(const float* __restrict__ logits, int n, int32_t* __restrict__ out_id) {
+__global__ void argmax_f32_kernel(const float* __restrict__ logits, int n, int32_t* __restrict__ out_id,
+                                    const uint8_t* __restrict__ ban_mask, float ban_penalty) {
     __shared__ float s_val[8];
     __shared__ int32_t s_idx[8];
     const int tid = threadIdx.x;
@@ -1307,6 +1308,7 @@ __global__ void argmax_f32_kernel(const float* __restrict__ logits, int n, int32
     int32_t best_i = 0;
     for (int i = tid; i < n; i += 256) {
         float v = logits[i];
+        if (ban_mask && ban_mask[i]) v += ban_penalty;
         if (v > best) { best = v; best_i = i; }
     }
     #pragma unroll
@@ -1545,8 +1547,9 @@ void launch_gemv_q8_0_triple(
                        static_cast<const BlockQ8_0*>(W2), y2, N2, x, K);
 }
 
-void launch_argmax_f32(const float* logits, int n, int32_t* out_id, hipStream_t stream) {
-    hipLaunchKernelGGL(argmax_f32_kernel, dim3(1), dim3(256), 0, stream, logits, n, out_id);
+void launch_argmax_f32(const float* logits, int n, int32_t* out_id, hipStream_t stream,
+                       const uint8_t* ban_mask, float ban_penalty) {
+    hipLaunchKernelGGL(argmax_f32_kernel, dim3(1), dim3(256), 0, stream, logits, n, out_id, ban_mask, ban_penalty);
 }
 
 void launch_fused_experts_r9700(

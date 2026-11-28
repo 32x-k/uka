@@ -81,9 +81,12 @@ public:
     bool has_mtp() const { return mtp_.is_loaded(); }
 
     // Load R9700-resident DFlash2 Parallel Block-Diffusion Speculative Drafter (100% lossless!)
-    bool load_dflash2(const std::string& dflash2_dir, int n_draft, std::string& err);
+    bool load_dflash2(const std::string& dflash2_dir, int n_draft, std::string& err, bool use_cjk64k = true);
     bool has_dflash2() const { return dflash2_.is_loaded(); }
     bool has_speculator() const { return mtp_.is_loaded() || dflash2_.is_loaded(); }
+
+    // Configure Chinese token filter (--ban-zh soft penalty -8.0, --ban-zh-hard -inf, --ban-zh-jis2013 JIS X 0213)
+    bool configure_zh_filter(bool hard_ban, bool use_jis2013, std::string& err);
 
     // Run 1 speculative decode round (MTP or DFlash2): drafts K tokens, verifies K+1 tokens in parallel on main model,
     // rolls back GDN/PLE state on partial rejection (100% lossless!), and returns 1..(K+1) accepted tokens.
@@ -106,6 +109,8 @@ private:
     int32_t ple_prev_[2] = {-1, -1};
     int hot_per_layer_ = 0;
     bool kv_int8_ = false;
+    uint8_t* d_ban_mask_ = nullptr; // optional [vocab_size] 242 KB Chinese token ban mask on R9700 VRAM
+    float ban_penalty_ = 0.0f;
 
     // Global weights on R9700 VRAM
     DeviceTensor w_token_embd_;

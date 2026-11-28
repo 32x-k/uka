@@ -48,7 +48,8 @@ void launch_mtp_moe_q2_0(
     int H, int FFN, int k_used, hipStream_t stream);
 
 // Batched GPU argmax: out_ids[t] = argmax(logits[t * vocab .. (t+1)*vocab])
-void launch_argmax_f32_batch(const float* logits, int T, int vocab, int32_t* out_ids, hipStream_t stream);
+void launch_argmax_f32_batch(const float* logits, int T, int vocab, int32_t* out_ids, hipStream_t stream,
+                             const uint8_t* ban_mask = nullptr, float ban_penalty = 0.0f);
 
 // Scaled BF16 shared expert gate: sh[d] *= sigmoid(dot(x, w_bf16))
 void launch_shared_gate_scale_bf16(const float* x, const uint16_t* w_bf16, float* sh, int H, hipStream_t stream);
@@ -72,6 +73,7 @@ public:
 
     void unload();
     void reset();
+    void set_ban_mask(const uint8_t* ban_mask_dev, float ban_penalty, hipStream_t ps);
 
     bool is_loaded() const { return loaded_; }
 
@@ -110,6 +112,8 @@ private:
     const void* main_embd_q8_0_ = nullptr;
     TensorType  main_out_type_  = TensorType::Q8_0;
     const void* main_out_ptr_   = nullptr;
+    const uint8_t* ban_mask_dev_ = nullptr;
+    float ban_penalty_ = 0.0f;
 
     // MTP weights on R9700 VRAM (~889 MB total)
     void* w_pre_fc_norm_emb_  = nullptr; // F32 [2560] (+1)

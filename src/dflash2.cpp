@@ -241,10 +241,14 @@ DFlash2Drafter::~DFlash2Drafter() {
 void DFlash2Drafter::unload() {
     if (!loaded_ && vram_allocs_.empty() && !h_sel_) return;
     hipSetDevice(primary_dev_id_);
-    if (ev_done_) { hipEventDestroy(ev_done_); ev_done_ = nullptr; }
-    if (h_sel_)   { hipHostFree(h_sel_); h_sel_ = nullptr; d_sel_ = nullptr; }
+    if (ev_done_)      { hipEventDestroy(ev_done_); ev_done_ = nullptr; }
+    if (h_sel_)        { hipHostFree(h_sel_); h_sel_ = nullptr; d_sel_ = nullptr; }
+    if (gathered_out_) { hipFree(gathered_out_); gathered_out_ = nullptr; }
+    if (d_row_to_tok_) { hipFree(d_row_to_tok_); d_row_to_tok_ = nullptr; }
     for (void* p : vram_allocs_) hipFree(p);
     vram_allocs_.clear();
+    active_out_ptr_ = nullptr;
+    active_vocab_ = vocab_size_;
     loaded_ = false;
     context_len_ = 0;
 }
@@ -268,6 +272,8 @@ bool DFlash2Drafter::load(
     main_embd_q8_0_  = main_token_embd_q8_0;
     main_out_type_   = main_output_type;
     main_out_ptr_    = main_output_ptr;
+    active_out_ptr_  = main_output_ptr;
+    active_vocab_    = vocab_size;
 
     std::string st_path = dir_path;
     if (!st_path.empty() && st_path.back() != '/') st_path += '/';
@@ -522,14 +528,15 @@ bool DFlash2Drafter::draft_block(
                                               d_hid_[nxt], next_norm_out, B, kHiddenSize, rms_eps_, ps);
     }
 
-    // 3. Shared Main LM Head + Rank-256 Pairwise Candidate Selector on rows [1 .. k]
+    // 3. Shared Main LM Head (or cjk64k Gathered Head!) + Rank-256 Pairwise Candidate Selector on rows [1 .. k]
     const float* final_k = d_final_ + kHiddenSize;
-    kernels::launch_gemm(main_out_type_, main_out_ptr_, final_k, d_logits_, k, vocab_size_, kHiddenSize, ps);
+    kernels::launch_gemm(main_out_type_, active_out_ptr_, final_k, d_logits_, k, active_vocab_, kHiddenSize, ps);
     kernels::launch_gemm(TensorType::UKA_Q8, w_sel_proj_, final_k, d_sel_hid_, k, kSelectorRank, kHiddenSize, ps);
     kernels::launch_dflash2_select(d_logits_, d_sel_hid_, w_pred_cb_, w_succ_cb_,
                                    d_part_ids_, d_part_vals_,
                                    d_sel_->cands, d_sel_->unary, d_sel_->edges,
-                                   k, vocab_size_, static_cast<uint32_t>(anchor_id), ps);
+                                   k, active_vocab_, vocab_size_, static_cast<uint32_t>(anchor_id),
+                                   d_row_to_tok_, ban_mask_dev_, ban_penalty_, ps);
 
     hipEventRecord(ev_done_, ps);
     while (hipEventQuery(ev_done_) == hipErrorNotReady) _mm_pause();
@@ -558,6 +565,41 @@ bool DFlash2Drafter::draft_block(
         out_confidences[pos] = (mass > 0.0) ? static_cast<float>(1.0 / mass) : 0.0f;
         pred_idx = best_j;
     }
+    return true;
+}
+
+bool DFlash2Drafter::configure_vocab_gather(const std::vector<uint32_t>& token_ids, hipStream_t ps, std::string& err) {
+    if (!loaded_) { err = "DFlash2 not loaded"; return false; }
+    if (main_out_type_ != TensorType::UKA_Q8) {
+        err = "cjk64k vocab gather requires UKA_Q8 main output weights";
+        return false;
+    }
+    const int dst_N = static_cast<int>(token_ids.size());
+    if (dst_N < 256 || dst_N >= vocab_size_ || (dst_N % 32) != 0) {
+        err = "Invalid gathered vocab size";
+        return false;
+    }
+    hipSetDevice(primary_dev_id_);
+    if (gathered_out_) { hipFree(gathered_out_); gathered_out_ = nullptr; }
+    if (d_row_to_tok_) { hipFree(d_row_to_tok_); d_row_to_tok_ = nullptr; }
+
+    const size_t qs_bytes = static_cast<size_t>(dst_N) * kHiddenSize;
+    const size_t sc_bytes = static_cast<size_t>(dst_N) * (kHiddenSize / 32) * sizeof(uint16_t);
+    if (hipMalloc(&gathered_out_, qs_bytes + sc_bytes) != hipSuccess ||
+        hipMalloc(&d_row_to_tok_, static_cast<size_t>(dst_N) * sizeof(uint32_t)) != hipSuccess) {
+        if (gathered_out_) { hipFree(gathered_out_); gathered_out_ = nullptr; }
+        if (d_row_to_tok_) { hipFree(d_row_to_tok_); d_row_to_tok_ = nullptr; }
+        err = "Failed to allocate VRAM for cjk64k gathered LM head";
+        return false;
+    }
+    hipMemcpyAsync(d_row_to_tok_, token_ids.data(), static_cast<size_t>(dst_N) * sizeof(uint32_t), hipMemcpyHostToDevice, ps);
+    kernels::launch_gather_uka_q8_rows(main_out_ptr_, vocab_size_, gathered_out_, dst_N, d_row_to_tok_, kHiddenSize, ps);
+    hipStreamSynchronize(ps);
+
+    active_out_ptr_ = gathered_out_;
+    active_vocab_   = dst_N;
+    std::fprintf(stderr, "[uka-dflash2] Enabled cjk64k gathered draft vocab (%d/%d rows, %.1f MiB UKA_Q8)\n",
+                 dst_N, vocab_size_, double(qs_bytes + sc_bytes) / (1024.0 * 1024.0));
     return true;
 }
 

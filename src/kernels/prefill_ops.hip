@@ -2230,16 +2230,17 @@ __global__ void qsa_verify_splitk_devpos_kernel(
     }
 }
 
-// 4-Token KV-Shared 32-Split FlashDecoding for Speculative Verify (T == 4):
-// Reads the entire KV cache ONCE across all 4 draft tokens -> 4x LESS KV VRAM traffic at 2K..128K!
+// kT-Token KV-Shared 32-Split FlashDecoding for Speculative Verify (kT in {2, 3, 4, 6, 8}):
+// Reads the entire KV cache ONCE across all kT draft tokens -> up to 8x LESS KV VRAM traffic!
 // Grid (n_kv, kVerifyQsaSplits) = (2, 32) = 64 blocks (1:1 match for R9700's 64 CUs!)
-__global__ void qsa_verify_splitk_t4_devpos_kernel(
+template <int kT>
+__global__ void qsa_verify_splitk_tN_devpos_kernel(
     const __half* __restrict__ q_fp16,
     const __half* __restrict__ k_cache,
     const __half* __restrict__ v_cache,
-    float* __restrict__ part_o, // [4, kVerifyQsaSplits, n_head, hd]
-    float* __restrict__ part_m, // [4, kVerifyQsaSplits, n_head]
-    float* __restrict__ part_l, // [4, kVerifyQsaSplits, n_head]
+    float* __restrict__ part_o, // [kT, kVerifyQsaSplits, n_head, hd]
+    float* __restrict__ part_m, // [kT, kVerifyQsaSplits, n_head]
+    float* __restrict__ part_l, // [kT, kVerifyQsaSplits, n_head]
     int n_head, int n_kv, int hd, const int32_t* __restrict__ pos0_ptr, int max_seq, float scale) {
     constexpr int kTileKV = 8;
     const int kvh   = blockIdx.x;
@@ -2249,7 +2250,7 @@ __global__ void qsa_verify_splitk_t4_devpos_kernel(
     const int gqa   = n_head / n_kv;
     const int qh    = kvh * gqa + wave;
     const int pos0  = *pos0_ptr;
-    const int seq_len_max = pos0 + 4;
+    const int seq_len_max = pos0 + kT;
 
     const int chunk = (seq_len_max + kVerifyQsaSplits - 1) / kVerifyQsaSplits;
     const int s_beg = split * chunk;
@@ -2258,7 +2259,7 @@ __global__ void qsa_verify_splitk_t4_devpos_kernel(
     if (s_beg >= s_end) {
         if (lane == 0) {
             #pragma unroll
-            for (int tok = 0; tok < 4; ++tok) {
+            for (int tok = 0; tok < kT; ++tok) {
                 const size_t ml_idx = (static_cast<size_t>(tok) * kVerifyQsaSplits + split) * n_head + qh;
                 part_m[ml_idx] = -1e30f;
                 part_l[ml_idx] = 0.0f;
@@ -2274,11 +2275,11 @@ __global__ void qsa_verify_splitk_t4_devpos_kernel(
     const __half* v_base = v_cache + static_cast<size_t>(kvh) * max_seq * hd;
     const int vec_off = lane * 8;
 
-    float q_reg[4][8];
-    float o_reg[4][8];
-    float m[4], l[4];
+    float q_reg[kT][8];
+    float o_reg[kT][8];
+    float m[kT], l[kT];
     #pragma unroll
-    for (int tok = 0; tok < 4; ++tok) {
+    for (int tok = 0; tok < kT; ++tok) {
         const __half* q_ptr = q_fp16 + (static_cast<size_t>(tok) * n_head + qh) * hd;
         const uint4 q_raw = *reinterpret_cast<const uint4*>(q_ptr + vec_off);
         const __half* q_h = reinterpret_cast<const __half*>(&q_raw);
@@ -2294,7 +2295,6 @@ __global__ void qsa_verify_splitk_t4_devpos_kernel(
     const int tid = threadIdx.x;
     for (int s0 = s_beg; s0 < s_end; s0 += kTileKV) {
         const int n_kv_tile = min(kTileKV, s_end - s0);
-        // Zero-divergence wave-separated 512B-coalesced K/V loads: waves 0..5 load K, waves 6..11 load V!
         if (tid < 192) {
             for (int v_idx = tid; v_idx < n_kv_tile * 32; v_idx += 192) {
                 const int ti = v_idx >> 5;
@@ -2326,7 +2326,7 @@ __global__ void qsa_verify_splitk_t4_devpos_kernel(
             }
 
             #pragma unroll
-            for (int tok = 0; tok < 4; ++tok) {
+            for (int tok = 0; tok < kT; ++tok) {
                 if (k_pos <= pos0 + tok) {
                     float qk = 0.0f;
                     #pragma unroll
@@ -2346,7 +2346,7 @@ __global__ void qsa_verify_splitk_t4_devpos_kernel(
     }
 
     #pragma unroll
-    for (int tok = 0; tok < 4; ++tok) {
+    for (int tok = 0; tok < kT; ++tok) {
         const size_t ml_idx = (static_cast<size_t>(tok) * kVerifyQsaSplits + split) * n_head + qh;
         float* po = part_o + ml_idx * hd + vec_off;
         #pragma unroll
@@ -2427,8 +2427,20 @@ void launch_qsa_verify_attn_gated_splitk_devpos(
     int T, int n_head, int n_kv, int hd, const int32_t* pos0_ptr, int max_seq,
     float scale, hipStream_t stream) {
     const int gqa = n_head / n_kv;
-    if (T == 4) {
-        hipLaunchKernelGGL(qsa_verify_splitk_t4_devpos_kernel, dim3(n_kv, kVerifyQsaSplits), dim3(gqa * 32), 0, stream,
+    if (T == 2) {
+        hipLaunchKernelGGL((qsa_verify_splitk_tN_devpos_kernel<2>), dim3(n_kv, kVerifyQsaSplits), dim3(gqa * 32), 0, stream,
+                           q_fp16, k_cache, v_cache, part_o, part_m, part_l, n_head, n_kv, hd, pos0_ptr, max_seq, scale);
+    } else if (T == 3) {
+        hipLaunchKernelGGL((qsa_verify_splitk_tN_devpos_kernel<3>), dim3(n_kv, kVerifyQsaSplits), dim3(gqa * 32), 0, stream,
+                           q_fp16, k_cache, v_cache, part_o, part_m, part_l, n_head, n_kv, hd, pos0_ptr, max_seq, scale);
+    } else if (T == 4) {
+        hipLaunchKernelGGL((qsa_verify_splitk_tN_devpos_kernel<4>), dim3(n_kv, kVerifyQsaSplits), dim3(gqa * 32), 0, stream,
+                           q_fp16, k_cache, v_cache, part_o, part_m, part_l, n_head, n_kv, hd, pos0_ptr, max_seq, scale);
+    } else if (T == 6) {
+        hipLaunchKernelGGL((qsa_verify_splitk_tN_devpos_kernel<6>), dim3(n_kv, kVerifyQsaSplits), dim3(gqa * 32), 0, stream,
+                           q_fp16, k_cache, v_cache, part_o, part_m, part_l, n_head, n_kv, hd, pos0_ptr, max_seq, scale);
+    } else if (T == 8) {
+        hipLaunchKernelGGL((qsa_verify_splitk_tN_devpos_kernel<8>), dim3(n_kv, kVerifyQsaSplits), dim3(gqa * 32), 0, stream,
                            q_fp16, k_cache, v_cache, part_o, part_m, part_l, n_head, n_kv, hd, pos0_ptr, max_seq, scale);
     } else {
         hipLaunchKernelGGL(qsa_verify_splitk_devpos_kernel, dim3(n_kv, T, kVerifyQsaSplits), dim3(gqa * 32), 0, stream,
@@ -2521,20 +2533,23 @@ void launch_fp16_add_to_fp32(float* dst, const __half* src, int n, hipStream_t s
 }
 
 // ============================================================================
-// Fused T=4 Speculative Verify Kernels (eliminates ~450 barriers + gate VRAM!)
+// Fused T in {2, 3, 4, 6, 8} Speculative Verify Kernels (eliminates ~450 barriers + gate VRAM!)
 // ============================================================================
 
 namespace {
 
-__device__ __forceinline__ void dot_uka_q8_t4_w32(
+template <int kT>
+__device__ __forceinline__ void dot_uka_q8_tN_w32(
     const int8_t* __restrict__ w_qs_row,
     const uint16_t* __restrict__ w_sc_row,
     const float* __restrict__ X,
-    int K, int lane, float out[4]) {
+    int K, int lane, float out[kT]) {
     const int nb = K >> 5;
     const int blk_sub = lane >> 1;
     const int half_b  = (lane & 1) << 4;
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float acc[kT];
+    #pragma unroll
+    for (int ti = 0; ti < kT; ++ti) acc[ti] = 0.0f;
     for (int b = blk_sub; b < nb; b += 16) {
         const int base_k = (b << 5) + half_b;
         const uint4 raw = *reinterpret_cast<const uint4*>(w_qs_row + base_k);
@@ -2543,33 +2558,32 @@ __device__ __forceinline__ void dot_uka_q8_t4_w32(
         float w[16];
         #pragma unroll
         for (int i = 0; i < 16; ++i) w[i] = d * float(q[i]);
-        auto dot16 = [&](const float* xt) {
+        #pragma unroll
+        for (int ti = 0; ti < kT; ++ti) {
+            const float* xt = X + static_cast<size_t>(ti) * K + base_k;
             const float4 x0 = load_f4(xt, 0), x1 = load_f4(xt, 4), x2 = load_f4(xt, 8), x3 = load_f4(xt, 12);
             float s = 0.0f;
             s = fmaf(w[ 0], x0.x, s); s = fmaf(w[ 1], x0.y, s); s = fmaf(w[ 2], x0.z, s); s = fmaf(w[ 3], x0.w, s);
             s = fmaf(w[ 4], x1.x, s); s = fmaf(w[ 5], x1.y, s); s = fmaf(w[ 6], x1.z, s); s = fmaf(w[ 7], x1.w, s);
             s = fmaf(w[ 8], x2.x, s); s = fmaf(w[ 9], x2.y, s); s = fmaf(w[10], x2.z, s); s = fmaf(w[11], x2.w, s);
             s = fmaf(w[12], x3.x, s); s = fmaf(w[13], x3.y, s); s = fmaf(w[14], x3.z, s); s = fmaf(w[15], x3.w, s);
-            return s;
-        };
-        a0 += dot16(X + static_cast<size_t>(0) * K + base_k);
-        a1 += dot16(X + static_cast<size_t>(1) * K + base_k);
-        a2 += dot16(X + static_cast<size_t>(2) * K + base_k);
-        a3 += dot16(X + static_cast<size_t>(3) * K + base_k);
+            acc[ti] += s;
+        }
     }
-    out[0] = wave32_sum(a0); out[1] = wave32_sum(a1);
-    out[2] = wave32_sum(a2); out[3] = wave32_sum(a3);
+    #pragma unroll
+    for (int ti = 0; ti < kT; ++ti) out[ti] = wave32_sum(acc[ti]);
 }
 
-__global__ void hc_down_silu_inject_uka_q8_t4_kernel(
+template <int kT>
+__global__ void hc_down_silu_inject_uka_q8_tN_kernel(
     const int8_t* __restrict__ W_qs,
     const uint16_t* __restrict__ W_sc,
     const float* __restrict__ W_inj,
-    const float* __restrict__ X, // [4, hc_dim]
-    float* __restrict__ lo_out,  // [4, hc_lr]
-    float* __restrict__ inj_out, // [4, hc]
+    const float* __restrict__ X, // [kT, hc_dim]
+    float* __restrict__ lo_out,  // [kT, hc_lr]
+    float* __restrict__ inj_out, // [kT, hc]
     int hc_lr, int hc_dim, int hc, float inv_hc) {
-    __shared__ float s_w[4][8];
+    __shared__ float s_w[kT][8];
     const int row  = blockIdx.x;
     const int tid  = threadIdx.x;
     const int wave = tid >> 5;
@@ -2581,7 +2595,9 @@ __global__ void hc_down_silu_inject_uka_q8_t4_kernel(
         const uint16_t* w_sc_row = W_sc + static_cast<size_t>(row) * nb;
         const int blk_sub = lane >> 1;
         const int half_b  = (lane & 1) << 4;
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float acc[kT];
+        #pragma unroll
+        for (int ti = 0; ti < kT; ++ti) acc[ti] = 0.0f;
         for (int b = wave * 16 + blk_sub; b < nb; b += 128) {
             const int base_k = (b << 5) + half_b;
             const uint4 raw = *reinterpret_cast<const uint4*>(w_qs_row + base_k);
@@ -2590,24 +2606,25 @@ __global__ void hc_down_silu_inject_uka_q8_t4_kernel(
             float w[16];
             #pragma unroll
             for (int i = 0; i < 16; ++i) w[i] = d * float(q[i]);
-            auto dot16 = [&](const float* xt) {
+            #pragma unroll
+            for (int ti = 0; ti < kT; ++ti) {
+                const float* xt = X + static_cast<size_t>(ti) * hc_dim + base_k;
                 const float4 x0 = load_f4(xt, 0), x1 = load_f4(xt, 4), x2 = load_f4(xt, 8), x3 = load_f4(xt, 12);
                 float s = 0.0f;
                 s = fmaf(w[ 0], x0.x, s); s = fmaf(w[ 1], x0.y, s); s = fmaf(w[ 2], x0.z, s); s = fmaf(w[ 3], x0.w, s);
                 s = fmaf(w[ 4], x1.x, s); s = fmaf(w[ 5], x1.y, s); s = fmaf(w[ 6], x1.z, s); s = fmaf(w[ 7], x1.w, s);
                 s = fmaf(w[ 8], x2.x, s); s = fmaf(w[ 9], x2.y, s); s = fmaf(w[10], x2.z, s); s = fmaf(w[11], x2.w, s);
                 s = fmaf(w[12], x3.x, s); s = fmaf(w[13], x3.y, s); s = fmaf(w[14], x3.z, s); s = fmaf(w[15], x3.w, s);
-                return s;
-            };
-            a0 += dot16(X + static_cast<size_t>(0) * hc_dim + base_k);
-            a1 += dot16(X + static_cast<size_t>(1) * hc_dim + base_k);
-            a2 += dot16(X + static_cast<size_t>(2) * hc_dim + base_k);
-            a3 += dot16(X + static_cast<size_t>(3) * hc_dim + base_k);
+                acc[ti] += s;
+            }
         }
-        a0 = wave32_sum(a0); a1 = wave32_sum(a1); a2 = wave32_sum(a2); a3 = wave32_sum(a3);
-        if (lane == 0) { s_w[0][wave] = a0; s_w[1][wave] = a1; s_w[2][wave] = a2; s_w[3][wave] = a3; }
+        #pragma unroll
+        for (int ti = 0; ti < kT; ++ti) {
+            float v = wave32_sum(acc[ti]);
+            if (lane == 0) s_w[ti][wave] = v;
+        }
         __syncthreads();
-        if (wave < 4) {
+        if (wave < kT) {
             float v = wave32_sum((lane < 8) ? s_w[wave][lane] : 0.0f);
             if (lane == 0) lo_out[static_cast<size_t>(wave) * hc_lr + row] = silu_f(v * inv_hc);
         }
@@ -2616,34 +2633,37 @@ __global__ void hc_down_silu_inject_uka_q8_t4_kernel(
         if (c >= hc) return;
         const int K4 = hc_dim >> 2;
         const float4* r4 = reinterpret_cast<const float4*>(W_inj + static_cast<size_t>(c) * hc_dim);
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float acc[kT];
+        #pragma unroll
+        for (int ti = 0; ti < kT; ++ti) acc[ti] = 0.0f;
         for (int k = tid; k < K4; k += 256) {
             const float4 wv = r4[k];
-            const float4 v0 = reinterpret_cast<const float4*>(X + static_cast<size_t>(0) * hc_dim)[k];
-            const float4 v1 = reinterpret_cast<const float4*>(X + static_cast<size_t>(1) * hc_dim)[k];
-            const float4 v2 = reinterpret_cast<const float4*>(X + static_cast<size_t>(2) * hc_dim)[k];
-            const float4 v3 = reinterpret_cast<const float4*>(X + static_cast<size_t>(3) * hc_dim)[k];
-            a0 = fmaf(wv.x, v0.x, fmaf(wv.y, v0.y, fmaf(wv.z, v0.z, fmaf(wv.w, v0.w, a0))));
-            a1 = fmaf(wv.x, v1.x, fmaf(wv.y, v1.y, fmaf(wv.z, v1.z, fmaf(wv.w, v1.w, a1))));
-            a2 = fmaf(wv.x, v2.x, fmaf(wv.y, v2.y, fmaf(wv.z, v2.z, fmaf(wv.w, v2.w, a2))));
-            a3 = fmaf(wv.x, v3.x, fmaf(wv.y, v3.y, fmaf(wv.z, v3.z, fmaf(wv.w, v3.w, a3))));
+            #pragma unroll
+            for (int ti = 0; ti < kT; ++ti) {
+                const float4 vt = reinterpret_cast<const float4*>(X + static_cast<size_t>(ti) * hc_dim)[k];
+                acc[ti] = fmaf(wv.x, vt.x, fmaf(wv.y, vt.y, fmaf(wv.z, vt.z, fmaf(wv.w, vt.w, acc[ti]))));
+            }
         }
-        a0 = wave32_sum(a0); a1 = wave32_sum(a1); a2 = wave32_sum(a2); a3 = wave32_sum(a3);
-        if (lane == 0) { s_w[0][wave] = a0; s_w[1][wave] = a1; s_w[2][wave] = a2; s_w[3][wave] = a3; }
+        #pragma unroll
+        for (int ti = 0; ti < kT; ++ti) {
+            float v = wave32_sum(acc[ti]);
+            if (lane == 0) s_w[ti][wave] = v;
+        }
         __syncthreads();
-        if (wave < 4) {
+        if (wave < kT) {
             float v = wave32_sum((lane < 8) ? s_w[wave][lane] : 0.0f);
             if (lane == 0) inj_out[static_cast<size_t>(wave) * hc + c] = v;
         }
     }
 }
 
-__global__ void hc_up_pre_gated_uka_q8_t4_kernel(
+template <int kT>
+__global__ void hc_up_pre_gated_uka_q8_tN_kernel(
     const int8_t* __restrict__ W_qs,
     const uint16_t* __restrict__ W_sc,
-    const float* __restrict__ lo,   // [4, hc_lr]
-    const float* __restrict__ xn,   // [4, hc * H]
-    float* __restrict__ mixed_out,  // [4, H]
+    const float* __restrict__ lo,   // [kT, hc_lr]
+    const float* __restrict__ xn,   // [kT, hc * H]
+    float* __restrict__ mixed_out,  // [kT, H]
     int H, int hc, int hc_lr) {
     const int d    = blockIdx.x * 8 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
@@ -2651,16 +2671,18 @@ __global__ void hc_up_pre_gated_uka_q8_t4_kernel(
 
     const int nb = hc_lr >> 5;
     const int hc_dim = H * hc;
-    float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float sum[kT];
+    #pragma unroll
+    for (int ti = 0; ti < kT; ++ti) sum[ti] = 0.0f;
     #pragma unroll
     for (int c = 0; c < 4; ++c) {
         if (c < hc) {
             const size_t row = static_cast<size_t>(c) * H + d;
-            float g[4];
-            dot_uka_q8_t4_w32(W_qs + row * hc_lr, W_sc + row * nb, lo, hc_lr, lane, g);
+            float g[kT];
+            dot_uka_q8_tN_w32<kT>(W_qs + row * hc_lr, W_sc + row * nb, lo, hc_lr, lane, g);
             if (lane == 0) {
                 #pragma unroll
-                for (int ti = 0; ti < 4; ++ti) {
+                for (int ti = 0; ti < kT; ++ti) {
                     sum[ti] = fmaf(xn[static_cast<size_t>(ti) * hc_dim + row], sigmoid_f(g[ti]), sum[ti]);
                 }
             }
@@ -2669,37 +2691,39 @@ __global__ void hc_up_pre_gated_uka_q8_t4_kernel(
     if (lane == 0) {
         const float inv_hc = 1.0f / float(hc);
         #pragma unroll
-        for (int ti = 0; ti < 4; ++ti) mixed_out[static_cast<size_t>(ti) * H + d] = sum[ti] * inv_hc;
+        for (int ti = 0; ti < kT; ++ti) mixed_out[static_cast<size_t>(ti) * H + d] = sum[ti] * inv_hc;
     }
 }
 
-__global__ void gemm_uka_q8_pair_t4_kernel(
+template <int kT>
+__global__ void gemm_uka_q8_pair_tN_kernel(
     const int8_t* __restrict__ W0_qs, const uint16_t* __restrict__ W0_sc, float* __restrict__ Y0, int N0,
     const int8_t* __restrict__ W1_qs, const uint16_t* __restrict__ W1_sc, float* __restrict__ Y1, int N1,
     const float* __restrict__ X, int K) {
     const int row  = blockIdx.x * 8 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     const int nb   = K >> 5;
-    float v[4];
+    float v[kT];
     if (row < N0) {
-        dot_uka_q8_t4_w32(W0_qs + static_cast<size_t>(row) * K, W0_sc + static_cast<size_t>(row) * nb, X, K, lane, v);
+        dot_uka_q8_tN_w32<kT>(W0_qs + static_cast<size_t>(row) * K, W0_sc + static_cast<size_t>(row) * nb, X, K, lane, v);
         if (lane == 0) {
             #pragma unroll
-            for (int ti = 0; ti < 4; ++ti) Y0[static_cast<size_t>(ti) * N0 + row] = v[ti];
+            for (int ti = 0; ti < kT; ++ti) Y0[static_cast<size_t>(ti) * N0 + row] = v[ti];
         }
     } else {
         const int r1 = row - N0;
         if (r1 < N1) {
-            dot_uka_q8_t4_w32(W1_qs + static_cast<size_t>(r1) * K, W1_sc + static_cast<size_t>(r1) * nb, X, K, lane, v);
+            dot_uka_q8_tN_w32<kT>(W1_qs + static_cast<size_t>(r1) * K, W1_sc + static_cast<size_t>(r1) * nb, X, K, lane, v);
             if (lane == 0) {
                 #pragma unroll
-                for (int ti = 0; ti < 4; ++ti) Y1[static_cast<size_t>(ti) * N1 + r1] = v[ti];
+                for (int ti = 0; ti < kT; ++ti) Y1[static_cast<size_t>(ti) * N1 + r1] = v[ti];
             }
         }
     }
 }
 
-__global__ void gemm_uka_q8_triple_t4_kernel(
+template <int kT>
+__global__ void gemm_uka_q8_triple_tN_kernel(
     const int8_t* __restrict__ W0_qs, const uint16_t* __restrict__ W0_sc, float* __restrict__ Y0, int N0,
     const int8_t* __restrict__ W1_qs, const uint16_t* __restrict__ W1_sc, float* __restrict__ Y1, int N1,
     const int8_t* __restrict__ W2_qs, const uint16_t* __restrict__ W2_sc, float* __restrict__ Y2, int N2,
@@ -2707,33 +2731,34 @@ __global__ void gemm_uka_q8_triple_t4_kernel(
     const int row  = blockIdx.x * 8 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     const int nb   = K >> 5;
-    float v[4];
+    float v[kT];
     if (row < N0) {
-        dot_uka_q8_t4_w32(W0_qs + static_cast<size_t>(row) * K, W0_sc + static_cast<size_t>(row) * nb, X, K, lane, v);
+        dot_uka_q8_tN_w32<kT>(W0_qs + static_cast<size_t>(row) * K, W0_sc + static_cast<size_t>(row) * nb, X, K, lane, v);
         if (lane == 0) {
             #pragma unroll
-            for (int ti = 0; ti < 4; ++ti) Y0[static_cast<size_t>(ti) * N0 + row] = v[ti];
+            for (int ti = 0; ti < kT; ++ti) Y0[static_cast<size_t>(ti) * N0 + row] = v[ti];
         }
     } else if (row < N0 + N1) {
         const int r1 = row - N0;
-        dot_uka_q8_t4_w32(W1_qs + static_cast<size_t>(r1) * K, W1_sc + static_cast<size_t>(r1) * nb, X, K, lane, v);
+        dot_uka_q8_tN_w32<kT>(W1_qs + static_cast<size_t>(r1) * K, W1_sc + static_cast<size_t>(r1) * nb, X, K, lane, v);
         if (lane == 0) {
             #pragma unroll
-            for (int ti = 0; ti < 4; ++ti) Y1[static_cast<size_t>(ti) * N1 + r1] = v[ti];
+            for (int ti = 0; ti < kT; ++ti) Y1[static_cast<size_t>(ti) * N1 + r1] = v[ti];
         }
     } else {
         const int r2 = row - N0 - N1;
         if (r2 < N2) {
-            dot_uka_q8_t4_w32(W2_qs + static_cast<size_t>(r2) * K, W2_sc + static_cast<size_t>(r2) * nb, X, K, lane, v);
+            dot_uka_q8_tN_w32<kT>(W2_qs + static_cast<size_t>(r2) * K, W2_sc + static_cast<size_t>(r2) * nb, X, K, lane, v);
             if (lane == 0) {
                 #pragma unroll
-                for (int ti = 0; ti < 4; ++ti) Y2[static_cast<size_t>(ti) * N2 + r2] = v[ti];
+                for (int ti = 0; ti < kT; ++ti) Y2[static_cast<size_t>(ti) * N2 + r2] = v[ti];
             }
         }
     }
 }
 
-__global__ void shared_gate_up_swiglu_uka_q8_t4_kernel(
+template <int kT>
+__global__ void shared_gate_up_swiglu_uka_q8_tN_kernel(
     const int8_t* __restrict__ Wg_qs, const uint16_t* __restrict__ Wg_sc,
     const int8_t* __restrict__ Wu_qs, const uint16_t* __restrict__ Wu_sc,
     const float* __restrict__ X, float* __restrict__ out, int FFN, int H) {
@@ -2741,74 +2766,84 @@ __global__ void shared_gate_up_swiglu_uka_q8_t4_kernel(
     const int lane = threadIdx.x & 31;
     if (row >= FFN) return;
     const int nb = H >> 5;
-    float g[4], u[4];
-    dot_uka_q8_t4_w32(Wg_qs + static_cast<size_t>(row) * H, Wg_sc + static_cast<size_t>(row) * nb, X, H, lane, g);
-    dot_uka_q8_t4_w32(Wu_qs + static_cast<size_t>(row) * H, Wu_sc + static_cast<size_t>(row) * nb, X, H, lane, u);
+    float g[kT], u[kT];
+    dot_uka_q8_tN_w32<kT>(Wg_qs + static_cast<size_t>(row) * H, Wg_sc + static_cast<size_t>(row) * nb, X, H, lane, g);
+    dot_uka_q8_tN_w32<kT>(Wu_qs + static_cast<size_t>(row) * H, Wu_sc + static_cast<size_t>(row) * nb, X, H, lane, u);
     if (lane == 0) {
         #pragma unroll
-        for (int ti = 0; ti < 4; ++ti) out[static_cast<size_t>(ti) * FFN + row] = silu_f(g[ti]) * u[ti];
+        for (int ti = 0; ti < kT; ++ti) out[static_cast<size_t>(ti) * FFN + row] = silu_f(g[ti]) * u[ti];
     }
 }
 
 } // namespace
 
-void launch_hc_down_silu_inject_uka_q8_t4(
+#define UKA_DISPATCH_TN(T_VAL, KERN, GRID, BLK, STRM, ...) do { \
+    if ((T_VAL) == 2)      hipLaunchKernelGGL((KERN<2>), GRID, BLK, 0, STRM, __VA_ARGS__); \
+    else if ((T_VAL) == 3) hipLaunchKernelGGL((KERN<3>), GRID, BLK, 0, STRM, __VA_ARGS__); \
+    else if ((T_VAL) == 4) hipLaunchKernelGGL((KERN<4>), GRID, BLK, 0, STRM, __VA_ARGS__); \
+    else if ((T_VAL) == 6) hipLaunchKernelGGL((KERN<6>), GRID, BLK, 0, STRM, __VA_ARGS__); \
+    else if ((T_VAL) == 8) hipLaunchKernelGGL((KERN<8>), GRID, BLK, 0, STRM, __VA_ARGS__); \
+} while (0)
+
+void launch_hc_down_silu_inject_uka_q8_tN(
     const void* W_down_uka_q8, const float* W_inject_f32,
     const float* xn_f32, float* lo_out, float* inject_out,
-    int hc_lr, int hc_dim, int hc, hipStream_t stream) {
+    int T, int hc_lr, int hc_dim, int hc, hipStream_t stream) {
     const int8_t* wq = static_cast<const int8_t*>(W_down_uka_q8);
     const uint16_t* ws = reinterpret_cast<const uint16_t*>(wq + static_cast<size_t>(hc_lr) * hc_dim);
     const int n_blocks = W_inject_f32 ? (hc_lr + hc) : hc_lr;
-    hipLaunchKernelGGL(hc_down_silu_inject_uka_q8_t4_kernel, dim3(n_blocks), dim3(256), 0, stream,
-                       wq, ws, W_inject_f32, xn_f32, lo_out, inject_out, hc_lr, hc_dim, hc, 1.0f / float(hc));
+    UKA_DISPATCH_TN(T, hc_down_silu_inject_uka_q8_tN_kernel, dim3(n_blocks), dim3(256), stream,
+                    wq, ws, W_inject_f32, xn_f32, lo_out, inject_out, hc_lr, hc_dim, hc, 1.0f / float(hc));
 }
 
-void launch_hc_up_pre_gated_uka_q8_t4(
+void launch_hc_up_pre_gated_uka_q8_tN(
     const void* W_up_uka_q8, const float* lo, const float* xn, float* mixed_out,
-    int H, int hc, int hc_lr, hipStream_t stream) {
+    int T, int H, int hc, int hc_lr, hipStream_t stream) {
     const int8_t* wq = static_cast<const int8_t*>(W_up_uka_q8);
     const uint16_t* ws = reinterpret_cast<const uint16_t*>(wq + static_cast<size_t>(H) * hc * hc_lr);
-    hipLaunchKernelGGL(hc_up_pre_gated_uka_q8_t4_kernel, dim3((H + 7) / 8), dim3(256), 0, stream,
-                       wq, ws, lo, xn, mixed_out, H, hc, hc_lr);
+    UKA_DISPATCH_TN(T, hc_up_pre_gated_uka_q8_tN_kernel, dim3((H + 7) / 8), dim3(256), stream,
+                    wq, ws, lo, xn, mixed_out, H, hc, hc_lr);
 }
 
-void launch_gemm_uka_q8_pair_t4(
+void launch_gemm_uka_q8_pair_tN(
     const void* W0, float* Y0, int N0,
     const void* W1, float* Y1, int N1,
-    const float* X, int K, hipStream_t stream) {
+    const float* X, int T, int K, hipStream_t stream) {
     const int8_t* w0q = static_cast<const int8_t*>(W0);
     const uint16_t* w0s = reinterpret_cast<const uint16_t*>(w0q + static_cast<size_t>(N0) * K);
     const int8_t* w1q = static_cast<const int8_t*>(W1);
     const uint16_t* w1s = reinterpret_cast<const uint16_t*>(w1q + static_cast<size_t>(N1) * K);
-    hipLaunchKernelGGL(gemm_uka_q8_pair_t4_kernel, dim3((N0 + N1 + 7) / 8), dim3(256), 0, stream,
-                       w0q, w0s, Y0, N0, w1q, w1s, Y1, N1, X, K);
+    UKA_DISPATCH_TN(T, gemm_uka_q8_pair_tN_kernel, dim3((N0 + N1 + 7) / 8), dim3(256), stream,
+                    w0q, w0s, Y0, N0, w1q, w1s, Y1, N1, X, K);
 }
 
-void launch_gemm_uka_q8_triple_t4(
+void launch_gemm_uka_q8_triple_tN(
     const void* W0, float* Y0, int N0,
     const void* W1, float* Y1, int N1,
     const void* W2, float* Y2, int N2,
-    const float* X, int K, hipStream_t stream) {
+    const float* X, int T, int K, hipStream_t stream) {
     const int8_t* w0q = static_cast<const int8_t*>(W0);
     const uint16_t* w0s = reinterpret_cast<const uint16_t*>(w0q + static_cast<size_t>(N0) * K);
     const int8_t* w1q = static_cast<const int8_t*>(W1);
     const uint16_t* w1s = reinterpret_cast<const uint16_t*>(w1q + static_cast<size_t>(N1) * K);
     const int8_t* w2q = static_cast<const int8_t*>(W2);
     const uint16_t* w2s = reinterpret_cast<const uint16_t*>(w2q + static_cast<size_t>(N2) * K);
-    hipLaunchKernelGGL(gemm_uka_q8_triple_t4_kernel, dim3((N0 + N1 + N2 + 7) / 8), dim3(256), 0, stream,
-                       w0q, w0s, Y0, N0, w1q, w1s, Y1, N1, w2q, w2s, Y2, N2, X, K);
+    UKA_DISPATCH_TN(T, gemm_uka_q8_triple_tN_kernel, dim3((N0 + N1 + N2 + 7) / 8), dim3(256), stream,
+                    w0q, w0s, Y0, N0, w1q, w1s, Y1, N1, w2q, w2s, Y2, N2, X, K);
 }
 
-void launch_shared_gate_up_swiglu_uka_q8_t4(
+void launch_shared_gate_up_swiglu_uka_q8_tN(
     const void* W_gate_uka_q8, const void* W_up_uka_q8,
-    const float* X, float* out, int FFN, int H, hipStream_t stream) {
+    const float* X, float* out, int T, int FFN, int H, hipStream_t stream) {
     const int8_t* wgq = static_cast<const int8_t*>(W_gate_uka_q8);
     const uint16_t* wgs = reinterpret_cast<const uint16_t*>(wgq + static_cast<size_t>(FFN) * H);
     const int8_t* wuq = static_cast<const int8_t*>(W_up_uka_q8);
     const uint16_t* wus = reinterpret_cast<const uint16_t*>(wuq + static_cast<size_t>(FFN) * H);
-    hipLaunchKernelGGL(shared_gate_up_swiglu_uka_q8_t4_kernel, dim3((FFN + 7) / 8), dim3(256), 0, stream,
-                       wgq, wgs, wuq, wus, X, out, FFN, H);
+    UKA_DISPATCH_TN(T, shared_gate_up_swiglu_uka_q8_tN_kernel, dim3((FFN + 7) / 8), dim3(256), stream,
+                    wgq, wgs, wuq, wus, X, out, FFN, H);
 }
+
+#undef UKA_DISPATCH_TN
 
 namespace {
 
@@ -3319,8 +3354,9 @@ __global__ void qsa_prefill_flash_wmma_q8_kernel(
     }
 }
 
-// 4-Token KV-Shared 32-Split FlashDecoding for INT8 KV Cache (1.59 GiB at 128K, read ONCE across all 4 tokens!)
-__global__ void qsa_verify_splitk_t4_devpos_q8_kernel(
+// kT-Token KV-Shared 32-Split FlashDecoding for INT8 KV Cache (kT in {2, 3, 4, 6, 8})
+template <int kT>
+__global__ void qsa_verify_splitk_tN_devpos_q8_kernel(
     const __half* __restrict__ q_fp16,
     const int8_t* __restrict__ k_q8,
     const __half* __restrict__ k_sc,
@@ -3338,7 +3374,7 @@ __global__ void qsa_verify_splitk_t4_devpos_q8_kernel(
     const int gqa   = n_head / n_kv;
     const int qh    = kvh * gqa + wave;
     const int pos0  = *pos0_ptr;
-    const int seq_len_max = pos0 + 4;
+    const int seq_len_max = pos0 + kT;
 
     const int chunk = (seq_len_max + kVerifyQsaSplits - 1) / kVerifyQsaSplits;
     const int s_beg = split * chunk;
@@ -3347,7 +3383,7 @@ __global__ void qsa_verify_splitk_t4_devpos_q8_kernel(
     if (s_beg >= s_end) {
         if (lane == 0) {
             #pragma unroll
-            for (int tok = 0; tok < 4; ++tok) {
+            for (int tok = 0; tok < kT; ++tok) {
                 const size_t ml_idx = (static_cast<size_t>(tok) * kVerifyQsaSplits + split) * n_head + qh;
                 part_m[ml_idx] = -1e30f;
                 part_l[ml_idx] = 0.0f;
@@ -3365,9 +3401,9 @@ __global__ void qsa_verify_splitk_t4_devpos_q8_kernel(
     const __half* vs_base = v_sc + static_cast<size_t>(kvh) * max_seq * 8;
     const int vec_off = lane * 8;
 
-    float q_reg[4][8], o_reg[4][8], m[4], l[4];
+    float q_reg[kT][8], o_reg[kT][8], m[kT], l[kT];
     #pragma unroll
-    for (int tok = 0; tok < 4; ++tok) {
+    for (int tok = 0; tok < kT; ++tok) {
         const __half* q_ptr = q_fp16 + (static_cast<size_t>(tok) * n_head + qh) * hd;
         const uint4 q_raw = *reinterpret_cast<const uint4*>(q_ptr + vec_off);
         const __half* q_h = reinterpret_cast<const __half*>(&q_raw);
@@ -3415,7 +3451,7 @@ __global__ void qsa_verify_splitk_t4_devpos_q8_kernel(
             #pragma unroll
             for (int i = 0; i < 8; ++i) { kv[i] = __half2float(k_h[i]); vv[i] = __half2float(v_h[i]); }
             #pragma unroll
-            for (int tok = 0; tok < 4; ++tok) {
+            for (int tok = 0; tok < kT; ++tok) {
                 if (k_pos <= pos0 + tok) {
                     float qk = 0.0f;
                     #pragma unroll
@@ -3435,7 +3471,7 @@ __global__ void qsa_verify_splitk_t4_devpos_q8_kernel(
     }
 
     #pragma unroll
-    for (int tok = 0; tok < 4; ++tok) {
+    for (int tok = 0; tok < kT; ++tok) {
         const size_t ml_idx = (static_cast<size_t>(tok) * kVerifyQsaSplits + split) * n_head + qh;
         float* po = part_o + ml_idx * hd + vec_off;
         #pragma unroll
@@ -3585,8 +3621,20 @@ void launch_qsa_verify_attn_gated_splitk_devpos_q8(
     int T, int n_head, int n_kv, int hd, const int32_t* pos0_ptr, int max_seq,
     float scale, hipStream_t stream) {
     const int gqa = n_head / n_kv;
-    if (T == 4) {
-        hipLaunchKernelGGL(qsa_verify_splitk_t4_devpos_q8_kernel, dim3(n_kv, kVerifyQsaSplits), dim3(gqa * 32), 0, stream,
+    if (T == 2) {
+        hipLaunchKernelGGL((qsa_verify_splitk_tN_devpos_q8_kernel<2>), dim3(n_kv, kVerifyQsaSplits), dim3(gqa * 32), 0, stream,
+                           q_fp16, k_q8, k_sc, v_q8, v_sc, part_o, part_m, part_l, n_head, n_kv, hd, pos0_ptr, max_seq, scale);
+    } else if (T == 3) {
+        hipLaunchKernelGGL((qsa_verify_splitk_tN_devpos_q8_kernel<3>), dim3(n_kv, kVerifyQsaSplits), dim3(gqa * 32), 0, stream,
+                           q_fp16, k_q8, k_sc, v_q8, v_sc, part_o, part_m, part_l, n_head, n_kv, hd, pos0_ptr, max_seq, scale);
+    } else if (T == 4) {
+        hipLaunchKernelGGL((qsa_verify_splitk_tN_devpos_q8_kernel<4>), dim3(n_kv, kVerifyQsaSplits), dim3(gqa * 32), 0, stream,
+                           q_fp16, k_q8, k_sc, v_q8, v_sc, part_o, part_m, part_l, n_head, n_kv, hd, pos0_ptr, max_seq, scale);
+    } else if (T == 6) {
+        hipLaunchKernelGGL((qsa_verify_splitk_tN_devpos_q8_kernel<6>), dim3(n_kv, kVerifyQsaSplits), dim3(gqa * 32), 0, stream,
+                           q_fp16, k_q8, k_sc, v_q8, v_sc, part_o, part_m, part_l, n_head, n_kv, hd, pos0_ptr, max_seq, scale);
+    } else if (T == 8) {
+        hipLaunchKernelGGL((qsa_verify_splitk_tN_devpos_q8_kernel<8>), dim3(n_kv, kVerifyQsaSplits), dim3(gqa * 32), 0, stream,
                            q_fp16, k_q8, k_sc, v_q8, v_sc, part_o, part_m, part_l, n_head, n_kv, hd, pos0_ptr, max_seq, scale);
     } else {
         hipLaunchKernelGGL(qsa_verify_splitk_devpos_q8_kernel, dim3(n_kv, T, kVerifyQsaSplits), dim3(gqa * 32), 0, stream,

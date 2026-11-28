@@ -68,18 +68,26 @@ void launch_dflash2_attn(
     float* out_f32,          // [B, n_head, hd]
     int B, int cache_len, int n_head, int n_kv, int hd, int window, hipStream_t stream);
 
-// Top-16 per position [k, vocab] -> (cand_ids[k, 16], unary[k, 16]) + Rank-256 bilinear edges[k, 16, 16]
+// Gather selected rows from a UKA_Q8 matrix [src_N, K] into a compact UKA_Q8 matrix [dst_N, K]
+void launch_gather_uka_q8_rows(
+    const void* src_uka_q8, int src_N,
+    void* dst_uka_q8, int dst_N,
+    const uint32_t* row_to_tok, int K, hipStream_t stream);
+
+// Top-16 per position [k, active_vocab] -> (cand_ids[k, 16], unary[k, 16]) + Rank-256 bilinear edges[k, 16, 16]
+// Supports optional row_to_tok (for cjk64k gathered vocab) and ban_mask/ban_penalty!
 void launch_dflash2_select(
-    const float* logits,          // [k, vocab]
+    const float* logits,          // [k, active_vocab]
     const float* sel_hidden,      // [k, 256]
-    const uint16_t* pred_cb_bf16, // [vocab, 256]
-    const uint16_t* succ_cb_bf16, // [vocab, 256]
+    const uint16_t* pred_cb_bf16, // [full_vocab, 256]
+    const uint16_t* succ_cb_bf16, // [full_vocab, 256]
     uint32_t* part_ids,           // [k, 32, 16]
     float* part_vals,             // [k, 32, 16]
     uint32_t* out_cands,          // [k, 16]
     float* out_unary,             // [k, 16]
     float* out_edges,             // [k, 16, 16]
-    int k, int vocab, uint32_t anchor_id, hipStream_t stream);
+    int k, int active_vocab, int full_vocab, uint32_t anchor_id,
+    const uint32_t* row_to_tok, const uint8_t* ban_mask, float ban_penalty, hipStream_t stream);
 
 } // namespace kernels
 
@@ -112,6 +120,11 @@ public:
 
     void unload();
     void reset();
+    void set_ban_mask(const uint8_t* ban_mask_dev, float ban_penalty) {
+        ban_mask_dev_ = ban_mask_dev;
+        ban_penalty_  = ban_penalty;
+    }
+    bool configure_vocab_gather(const std::vector<uint32_t>& token_ids, hipStream_t ps, std::string& err);
 
     bool is_loaded() const { return loaded_; }
     int context_len() const { return context_len_; }
@@ -167,6 +180,12 @@ private:
     const void* main_embd_q8_0_ = nullptr;
     TensorType  main_out_type_  = TensorType::UKA_Q8;
     const void* main_out_ptr_   = nullptr;
+    const void* active_out_ptr_ = nullptr;
+    int         active_vocab_   = 248320;
+    void*       gathered_out_   = nullptr; // optional UKA_Q8 [65536, 2560] (~165 MiB) for cjk64k
+    uint32_t*   d_row_to_tok_   = nullptr; // optional [65536] row -> full vocab ID
+    const uint8_t* ban_mask_dev_ = nullptr;
+    float ban_penalty_ = 0.0f;
 
     void*     w_fc_ = nullptr;            // UKA_Q8 [2560, 12800]
     float*    w_hidden_norm_ = nullptr;   // F32 [2560]

@@ -17,7 +17,11 @@ int main(int argc, char** argv) {
     int mtp_drafts = 3;
     std::string dflash2_dir;
     int dflash2_drafts = 7;
+    bool dflash2_cjk64k = true;
     bool kv_int8 = false;
+    bool ban_zh = false;
+    bool ban_zh_hard = false;
+    bool ban_zh_jis2013 = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -31,7 +35,14 @@ int main(int argc, char** argv) {
         else if (a == "--mtp-drafts" && i + 1 < argc) mtp_drafts = std::atoi(argv[++i]);
         else if (a == "--dflash2" && i + 1 < argc) dflash2_dir = argv[++i];
         else if (a == "--dflash2-drafts" && i + 1 < argc) dflash2_drafts = std::atoi(argv[++i]);
+        else if (a == "--dflash2-vocab" && i + 1 < argc) {
+            std::string v = argv[++i];
+            dflash2_cjk64k = (v != "full");
+        }
         else if (a == "--kv-int8") kv_int8 = true;
+        else if (a == "--ban-zh") ban_zh = true;
+        else if (a == "--ban-zh-hard") { ban_zh = true; ban_zh_hard = true; }
+        else if (a == "--ban-zh-jis2013") { ban_zh = true; ban_zh_jis2013 = true; }
     }
 
     uka::UkaEngine engine;
@@ -41,8 +52,14 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[uka] Load failed: %s\n", err.c_str());
         return 1;
     }
+    if (ban_zh) {
+        if (!engine.configure_zh_filter(ban_zh_hard, ban_zh_jis2013, err)) {
+            std::fprintf(stderr, "[uka] Chinese filter failed: %s\n", err.c_str());
+            return 1;
+        }
+    }
     if (!dflash2_dir.empty()) {
-        if (!engine.load_dflash2(dflash2_dir, dflash2_drafts, err)) {
+        if (!engine.load_dflash2(dflash2_dir, dflash2_drafts, err, dflash2_cjk64k)) {
             std::fprintf(stderr, "[uka] DFlash2 load failed: %s\n", err.c_str());
             return 1;
         }
