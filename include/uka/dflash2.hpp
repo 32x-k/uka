@@ -46,7 +46,7 @@ void launch_dflash2_conv_post_rms(
     float* norm_out,         // [B, H] (RMSNorm(res_out) * norm_w)
     int B, int H, float eps, hipStream_t stream);
 
-// Prepare Q/K/V for block rows B (Q/K RMSNorm + NeoX RoPE at base_pos + r -> FP16)
+// Prepare Q/K/V for block rows B (Q/K RMSNorm + NeoX RoPE at *base_pos_ptr + r -> FP16)
 void launch_dflash2_qkv_prepare(
     const float* q_in,       // [B, n_head * hd]
     const float* k_in,       // [B, n_kv * hd]
@@ -56,7 +56,7 @@ void launch_dflash2_qkv_prepare(
     __half* q_out,           // [B, n_head, hd]
     __half* k_blk,           // [B, n_kv, hd]
     __half* v_blk,           // [B, n_kv, hd]
-    int B, int base_pos, int n_head, int n_kv, int hd, float rope_theta, float eps, hipStream_t stream);
+    int B, const int32_t* base_pos_ptr, int n_head, int n_kv, int hd, float rope_theta, float eps, hipStream_t stream);
 
 // Non-causal Sliding Window Attention over [ring_KV (<=2048), block_KV (B)], GQA=4, HD=128
 void launch_dflash2_attn(
@@ -66,7 +66,7 @@ void launch_dflash2_attn(
     const __half* blk_k,     // [B, n_kv, hd]
     const __half* blk_v,     // [B, n_kv, hd]
     float* out_f32,          // [B, n_head, hd]
-    int B, int cache_len, int n_head, int n_kv, int hd, int window, hipStream_t stream);
+    int B, const int32_t* cache_len_ptr, int n_head, int n_kv, int hd, int window, hipStream_t stream);
 
 // Gather selected rows from a UKA_Q8 matrix [src_N, K] into a compact UKA_Q8 matrix [dst_N, K]
 void launch_gather_uka_q8_rows(
@@ -86,7 +86,7 @@ void launch_dflash2_select(
     uint32_t* out_cands,          // [k, 16]
     float* out_unary,             // [k, 16]
     float* out_edges,             // [k, 16, 16]
-    int k, int active_vocab, int full_vocab, uint32_t anchor_id,
+    int k, int active_vocab, int full_vocab, const uint32_t* anchor_id_ptr,
     const uint32_t* row_to_tok, const uint8_t* ban_mask, float ban_penalty, hipStream_t stream);
 
 } // namespace kernels
@@ -121,6 +121,9 @@ public:
     void unload();
     void reset();
     void set_ban_mask(const uint8_t* ban_mask_dev, float ban_penalty) {
+        if (ban_mask_dev_ != ban_mask_dev || ban_penalty_ != ban_penalty) {
+            destroy_draft_graphs();
+        }
         ban_mask_dev_ = ban_mask_dev;
         ban_penalty_  = ban_penalty;
     }
@@ -231,10 +234,15 @@ private:
         float    unary[15 * 16];
         float    edges[15 * 16 * 16];
         int32_t  blk_toks[16];
+        int32_t  base_pos;
+        uint32_t anchor_id;
     };
     SelectorHostBuf* h_sel_ = nullptr;
     SelectorHostBuf* d_sel_ = nullptr;
     hipEvent_t ev_done_ = nullptr;
+
+    void destroy_draft_graphs();
+    hipGraphExec_t draft_graphs_[16] = {}; // cached HIP Graphs per draft length k (1..15)
 
     std::vector<void*> vram_allocs_;
 };

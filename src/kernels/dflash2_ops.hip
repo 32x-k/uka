@@ -199,13 +199,13 @@ __global__ void dflash2_qkv_prepare_kernel(
     __half* __restrict__ q_out,
     __half* __restrict__ k_blk,
     __half* __restrict__ v_blk,
-    int B, int base_pos, int n_head, int n_kv, int hd, float rope_theta, float eps) {
+    int B, const int32_t* __restrict__ base_pos_ptr, int n_head, int n_kv, int hd, float rope_theta, float eps) {
     const int task = blockIdx.x;
     const int row  = blockIdx.y;
     const int lane = threadIdx.x;
     if (row >= B) return;
 
-    const int pos = base_pos + row;
+    const int pos = (*base_pos_ptr) + row;
     const bool is_q = (task < n_head);
     const int h = is_q ? task : (task - n_head);
 
@@ -255,9 +255,10 @@ __global__ void dflash2_attn_kernel(
     const __half* __restrict__ blk_k,
     const __half* __restrict__ blk_v,
     float* __restrict__ out_f32,
-    int B, int cache_len, int n_head, int n_kv, int hd, int window) {
+    int B, const int32_t* __restrict__ cache_len_ptr, int n_head, int n_kv, int hd, int window) {
     constexpr int kTileKV = 8;
     constexpr float kScale = 0.08838834765f; // 1 / sqrt(128)
+    const int cache_len = *cache_len_ptr;
     const int kvh  = blockIdx.x;
     const int row  = blockIdx.y;
     const int tid  = threadIdx.x; // 0..127
@@ -463,7 +464,7 @@ __global__ void dflash2_select_edges_kernel(
     uint32_t* __restrict__ out_cands,
     float* __restrict__ out_unary,
     float* __restrict__ out_edges,
-    int k, int vocab, uint32_t anchor_id) {
+    int k, int vocab, const uint32_t* __restrict__ anchor_id_ptr) {
     constexpr int kShards = 32;
     const int row  = blockIdx.x;
     const int tid  = threadIdx.x;
@@ -506,7 +507,7 @@ __global__ void dflash2_select_edges_kernel(
         if (lane < 16) out_cands[row * 16 + lane] = s_succ[lane];
     } else if (wave == 1) {
         if (row == 0) {
-            if (lane < 16) s_pred[lane] = anchor_id;
+            if (lane < 16) s_pred[lane] = *anchor_id_ptr;
         } else {
             merge_row(row - 1, s_pred, nullptr);
         }
@@ -608,17 +609,17 @@ void launch_dflash2_qkv_prepare(
     const float* q_in, const float* k_in, const float* v_in,
     const float* q_norm, const float* k_norm,
     __half* q_out, __half* k_blk, __half* v_blk,
-    int B, int base_pos, int n_head, int n_kv, int hd, float rope_theta, float eps, hipStream_t stream) {
+    int B, const int32_t* base_pos_ptr, int n_head, int n_kv, int hd, float rope_theta, float eps, hipStream_t stream) {
     hipLaunchKernelGGL(dflash2_qkv_prepare_kernel, dim3(n_head + n_kv, B), dim3(32), 0, stream,
-                       q_in, k_in, v_in, q_norm, k_norm, q_out, k_blk, v_blk, B, base_pos, n_head, n_kv, hd, rope_theta, eps);
+                       q_in, k_in, v_in, q_norm, k_norm, q_out, k_blk, v_blk, B, base_pos_ptr, n_head, n_kv, hd, rope_theta, eps);
 }
 
 void launch_dflash2_attn(
     const __half* q_fp16, const __half* ring_k, const __half* ring_v,
     const __half* blk_k, const __half* blk_v, float* out_f32,
-    int B, int cache_len, int n_head, int n_kv, int hd, int window, hipStream_t stream) {
+    int B, const int32_t* cache_len_ptr, int n_head, int n_kv, int hd, int window, hipStream_t stream) {
     hipLaunchKernelGGL(dflash2_attn_kernel, dim3(n_kv, B), dim3(128), 0, stream,
-                       q_fp16, ring_k, ring_v, blk_k, blk_v, out_f32, B, cache_len, n_head, n_kv, hd, window);
+                       q_fp16, ring_k, ring_v, blk_k, blk_v, out_f32, B, cache_len_ptr, n_head, n_kv, hd, window);
 }
 
 void launch_dflash2_select(
@@ -626,13 +627,13 @@ void launch_dflash2_select(
     const uint16_t* pred_cb_bf16, const uint16_t* succ_cb_bf16,
     uint32_t* part_ids, float* part_vals,
     uint32_t* out_cands, float* out_unary, float* out_edges,
-    int k, int active_vocab, int full_vocab, uint32_t anchor_id,
+    int k, int active_vocab, int full_vocab, const uint32_t* anchor_id_ptr,
     const uint32_t* row_to_tok, const uint8_t* ban_mask, float ban_penalty, hipStream_t stream) {
     hipLaunchKernelGGL(dflash2_top16_shard_kernel, dim3(32, k), dim3(256), 0, stream,
                        logits, part_ids, part_vals, k, active_vocab, row_to_tok, ban_mask, ban_penalty);
     hipLaunchKernelGGL(dflash2_select_edges_kernel, dim3(k), dim3(256), 0, stream,
                        part_ids, part_vals, sel_hidden, pred_cb_bf16, succ_cb_bf16,
-                       out_cands, out_unary, out_edges, k, full_vocab, anchor_id);
+                       out_cands, out_unary, out_edges, k, full_vocab, anchor_id_ptr);
 }
 
 } // namespace uka::kernels

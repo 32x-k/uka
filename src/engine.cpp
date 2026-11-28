@@ -2108,8 +2108,8 @@ bool UkaEngine::load_dflash2(const std::string& dflash2_dir, int n_draft, std::s
     }
 
     if (!init_verify_scratch(dflash2_n_draft_ + 1, err)) return false;
-    // Pre-build HIP graphs for adaptive verify sizes T in {2, 3, 4, 6, 8}!
-    for (int t : {2, 3, 4, 6, 8}) {
+    // Pre-build HIP graphs for adaptive verify sizes T in {2, 3, 4, 6, 8, 12, 16} (supports Burst-15!)
+    for (int t : {2, 3, 4, 6, 8, 12, 16}) {
         if (t <= dflash2_n_draft_ + 1 && !v_graphs_[t].ready) build_verify_graphs(t);
     }
     return true;
@@ -2615,8 +2615,9 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
         int K = K_draft;
         if (K_draft >= 3) {
             auto verify_cost = [](int T) -> double {
-                static constexpr double kCosts[9] = {0.0, 23.0, 30.0, 34.0, 38.0, 44.0, 49.0, 56.0, 63.0};
-                return (T <= 8) ? kCosts[T] : (63.0 + 7.5 * double(T - 8));
+                // Includes ~2.0 ms HIP-graphed DFlash2 draft + fused verify cost (T=4 ~36ms, T=6 ~46ms, T=8 ~56ms)
+                static constexpr double kCosts[9] = {0.0, 24.0, 30.0, 34.0, 38.0, 43.0, 48.0, 53.0, 58.0};
+                return (T <= 8) ? kCosts[T] : (58.0 + 5.5 * double(T - 8));
             };
             double survival = 1.0;
             double exp_toks = 1.0;

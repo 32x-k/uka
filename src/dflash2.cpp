@@ -238,9 +238,25 @@ DFlash2Drafter::~DFlash2Drafter() {
     unload();
 }
 
+void DFlash2Drafter::destroy_draft_graphs() {
+    bool any = false;
+    for (int i = 0; i < 16; ++i) {
+        if (draft_graphs_[i]) { any = true; break; }
+    }
+    if (!any) return;
+    hipSetDevice(primary_dev_id_);
+    for (int i = 0; i < 16; ++i) {
+        if (draft_graphs_[i]) {
+            hipGraphExecDestroy(draft_graphs_[i]);
+            draft_graphs_[i] = nullptr;
+        }
+    }
+}
+
 void DFlash2Drafter::unload() {
     if (!loaded_ && vram_allocs_.empty() && !h_sel_) return;
     hipSetDevice(primary_dev_id_);
+    destroy_draft_graphs();
     if (ev_done_)      { hipEventDestroy(ev_done_); ev_done_ = nullptr; }
     if (h_sel_)        { hipHostFree(h_sel_); h_sel_ = nullptr; d_sel_ = nullptr; }
     if (gathered_out_) { hipFree(gathered_out_); gathered_out_ = nullptr; }
@@ -489,54 +505,75 @@ bool DFlash2Drafter::draft_block(
     const int B = (k <= 7) ? 8 : 16;
     h_sel_->blk_toks[0] = anchor_id;
     for (int i = 1; i < B; ++i) h_sel_->blk_toks[i] = static_cast<int32_t>(kMaskTokenId);
+    h_sel_->base_pos  = base_pos;
+    h_sel_->anchor_id = static_cast<uint32_t>(anchor_id);
 
-    // 1. Embed anchor + (B-1) mask tokens -> initial RMSNorm
-    kernels::launch_embed_q8_0_batch(main_embd_q8_0_, d_sel_->blk_toks, d_hid_[0], B, kHiddenSize, ps);
-    kernels::launch_rms_norm_grouped(d_hid_[0], layers_[0].input_norm, d_norm_, kHiddenSize, B, 1, rms_eps_, ps);
+    auto record_draft = [&](hipStream_t s) {
+        // 1. Embed anchor + (B-1) mask tokens -> initial RMSNorm
+        kernels::launch_embed_q8_0_batch(main_embd_q8_0_, d_sel_->blk_toks, d_hid_[0], B, kHiddenSize, s);
+        kernels::launch_rms_norm_grouped(d_hid_[0], layers_[0].input_norm, d_norm_, kHiddenSize, B, 1, rms_eps_, s);
 
-    // 2. 5-layer Non-causal Sliding-Window Draft Transformer with 2-tap Dynamic Conv
-    for (int l = 0; l < kNumLayers; ++l) {
-        const int cur = l & 1;
-        const int nxt = cur ^ 1;
-        const auto& lw = layers_[l];
+        // 2. 5-layer Non-causal Sliding-Window Draft Transformer with 2-tap Dynamic Conv
+        for (int l = 0; l < kNumLayers; ++l) {
+            const int cur = l & 1;
+            const int nxt = cur ^ 1;
+            const auto& lw = layers_[l];
 
-        // Attention sublayer
-        kernels::launch_gemm(TensorType::UKA_Q8, lw.attn_conv_proj, d_norm_, d_dyn_, B, 640, kHiddenSize, ps);
-        kernels::launch_dflash2_conv_pre(d_norm_, d_dyn_, lw.attn_conv_base, d_conv_, B, kHiddenSize, ps);
-        kernels::launch_gemm(TensorType::UKA_Q8, lw.q_proj, d_conv_, d_q_, B, kNumQHeads * kHeadDim, kHiddenSize, ps);
-        kernels::launch_gemm(TensorType::UKA_Q8, lw.k_proj, d_conv_, d_k_, B, kNumKVHeads * kHeadDim, kHiddenSize, ps);
-        kernels::launch_gemm(TensorType::UKA_Q8, lw.v_proj, d_conv_, d_v_, B, kNumKVHeads * kHeadDim, kHiddenSize, ps);
-        kernels::launch_dflash2_qkv_prepare(d_q_, d_k_, d_v_, lw.q_norm, lw.k_norm,
-                                            d_q_fp16_, d_k_blk_, d_v_blk_,
-                                            B, base_pos, kNumQHeads, kNumKVHeads, kHeadDim, rope_theta_, rms_eps_, ps);
-        kernels::launch_dflash2_attn(d_q_fp16_, lw.ring_k, lw.ring_v, d_k_blk_, d_v_blk_, d_attn_out_,
-                                     B, base_pos, kNumQHeads, kNumKVHeads, kHeadDim, kSlidingWindow, ps);
-        kernels::launch_gemm(TensorType::UKA_Q8, lw.o_proj, d_attn_out_, d_proj_, B, kHiddenSize, kNumQHeads * kHeadDim, ps);
-        kernels::launch_dflash2_conv_post_rms(d_proj_, d_dyn_, lw.attn_conv_base, d_hid_[cur], lw.post_attn_norm,
-                                              d_res_, d_norm_, B, kHiddenSize, rms_eps_, ps);
+            // Attention sublayer
+            kernels::launch_gemm(TensorType::UKA_Q8, lw.attn_conv_proj, d_norm_, d_dyn_, B, 640, kHiddenSize, s);
+            kernels::launch_dflash2_conv_pre(d_norm_, d_dyn_, lw.attn_conv_base, d_conv_, B, kHiddenSize, s);
+            kernels::launch_gemm(TensorType::UKA_Q8, lw.q_proj, d_conv_, d_q_, B, kNumQHeads * kHeadDim, kHiddenSize, s);
+            kernels::launch_gemm(TensorType::UKA_Q8, lw.k_proj, d_conv_, d_k_, B, kNumKVHeads * kHeadDim, kHiddenSize, s);
+            kernels::launch_gemm(TensorType::UKA_Q8, lw.v_proj, d_conv_, d_v_, B, kNumKVHeads * kHeadDim, kHiddenSize, s);
+            kernels::launch_dflash2_qkv_prepare(d_q_, d_k_, d_v_, lw.q_norm, lw.k_norm,
+                                                d_q_fp16_, d_k_blk_, d_v_blk_,
+                                                B, &d_sel_->base_pos, kNumQHeads, kNumKVHeads, kHeadDim, rope_theta_, rms_eps_, s);
+            kernels::launch_dflash2_attn(d_q_fp16_, lw.ring_k, lw.ring_v, d_k_blk_, d_v_blk_, d_attn_out_,
+                                         B, &d_sel_->base_pos, kNumQHeads, kNumKVHeads, kHeadDim, kSlidingWindow, s);
+            kernels::launch_gemm(TensorType::UKA_Q8, lw.o_proj, d_attn_out_, d_proj_, B, kHiddenSize, kNumQHeads * kHeadDim, s);
+            kernels::launch_dflash2_conv_post_rms(d_proj_, d_dyn_, lw.attn_conv_base, d_hid_[cur], lw.post_attn_norm,
+                                                  d_res_, d_norm_, B, kHiddenSize, rms_eps_, s);
 
-        // MLP sublayer
-        kernels::launch_gemm(TensorType::UKA_Q8, lw.mlp_conv_proj, d_norm_, d_dyn_, B, 640, kHiddenSize, ps);
-        kernels::launch_dflash2_conv_pre(d_norm_, d_dyn_, lw.mlp_conv_base, d_conv_, B, kHiddenSize, ps);
-        kernels::launch_gemm(TensorType::UKA_Q8, lw.gate_proj, d_conv_, d_gate_, B, kInterSize, kHiddenSize, ps);
-        kernels::launch_gemm(TensorType::UKA_Q8, lw.up_proj,   d_conv_, d_up_,   B, kInterSize, kHiddenSize, ps);
-        kernels::launch_swiglu(d_gate_, d_up_, d_gate_, B * kInterSize, ps);
-        kernels::launch_gemm(TensorType::UKA_Q8, lw.down_proj, d_gate_, d_proj_, B, kHiddenSize, kInterSize, ps);
-        const float* next_norm_w = (l + 1 < kNumLayers) ? layers_[l + 1].input_norm : w_final_norm_;
-        float* next_norm_out     = (l + 1 < kNumLayers) ? d_norm_ : d_final_;
-        kernels::launch_dflash2_conv_post_rms(d_proj_, d_dyn_, lw.mlp_conv_base, d_res_, next_norm_w,
-                                              d_hid_[nxt], next_norm_out, B, kHiddenSize, rms_eps_, ps);
+            // MLP sublayer
+            kernels::launch_gemm(TensorType::UKA_Q8, lw.mlp_conv_proj, d_norm_, d_dyn_, B, 640, kHiddenSize, s);
+            kernels::launch_dflash2_conv_pre(d_norm_, d_dyn_, lw.mlp_conv_base, d_conv_, B, kHiddenSize, s);
+            kernels::launch_gemm(TensorType::UKA_Q8, lw.gate_proj, d_conv_, d_gate_, B, kInterSize, kHiddenSize, s);
+            kernels::launch_gemm(TensorType::UKA_Q8, lw.up_proj,   d_conv_, d_up_,   B, kInterSize, kHiddenSize, s);
+            kernels::launch_swiglu(d_gate_, d_up_, d_gate_, B * kInterSize, s);
+            kernels::launch_gemm(TensorType::UKA_Q8, lw.down_proj, d_gate_, d_proj_, B, kHiddenSize, kInterSize, s);
+            const float* next_norm_w = (l + 1 < kNumLayers) ? layers_[l + 1].input_norm : w_final_norm_;
+            float* next_norm_out     = (l + 1 < kNumLayers) ? d_norm_ : d_final_;
+            kernels::launch_dflash2_conv_post_rms(d_proj_, d_dyn_, lw.mlp_conv_base, d_res_, next_norm_w,
+                                                  d_hid_[nxt], next_norm_out, B, kHiddenSize, rms_eps_, s);
+        }
+
+        // 3. Shared Main LM Head (or cjk64k Gathered Head!) + Rank-256 Pairwise Candidate Selector on rows [1 .. k]
+        const float* final_k = d_final_ + kHiddenSize;
+        kernels::launch_gemm(main_out_type_, active_out_ptr_, final_k, d_logits_, k, active_vocab_, kHiddenSize, s);
+        kernels::launch_gemm(TensorType::UKA_Q8, w_sel_proj_, final_k, d_sel_hid_, k, kSelectorRank, kHiddenSize, s);
+        kernels::launch_dflash2_select(d_logits_, d_sel_hid_, w_pred_cb_, w_succ_cb_,
+                                       d_part_ids_, d_part_vals_,
+                                       d_sel_->cands, d_sel_->unary, d_sel_->edges,
+                                       k, active_vocab_, vocab_size_, &d_sel_->anchor_id,
+                                       d_row_to_tok_, ban_mask_dev_, ban_penalty_, s);
+    };
+
+    if (!draft_graphs_[k] && std::getenv("UKA_NO_GRAPH") == nullptr) {
+        hipGraph_t g = nullptr;
+        if (hipStreamBeginCapture(ps, hipStreamCaptureModeThreadLocal) == hipSuccess) {
+            record_draft(ps);
+            if (hipStreamEndCapture(ps, &g) == hipSuccess && g) {
+                hipGraphInstantiate(&draft_graphs_[k], g, nullptr, nullptr, 0);
+                hipGraphDestroy(g);
+            }
+        }
     }
 
-    // 3. Shared Main LM Head (or cjk64k Gathered Head!) + Rank-256 Pairwise Candidate Selector on rows [1 .. k]
-    const float* final_k = d_final_ + kHiddenSize;
-    kernels::launch_gemm(main_out_type_, active_out_ptr_, final_k, d_logits_, k, active_vocab_, kHiddenSize, ps);
-    kernels::launch_gemm(TensorType::UKA_Q8, w_sel_proj_, final_k, d_sel_hid_, k, kSelectorRank, kHiddenSize, ps);
-    kernels::launch_dflash2_select(d_logits_, d_sel_hid_, w_pred_cb_, w_succ_cb_,
-                                   d_part_ids_, d_part_vals_,
-                                   d_sel_->cands, d_sel_->unary, d_sel_->edges,
-                                   k, active_vocab_, vocab_size_, static_cast<uint32_t>(anchor_id),
-                                   d_row_to_tok_, ban_mask_dev_, ban_penalty_, ps);
+    if (draft_graphs_[k]) {
+        hipGraphLaunch(draft_graphs_[k], ps);
+    } else {
+        record_draft(ps);
+    }
 
     hipEventRecord(ev_done_, ps);
     while (hipEventQuery(ev_done_) == hipErrorNotReady) _mm_pause();
@@ -580,6 +617,7 @@ bool DFlash2Drafter::configure_vocab_gather(const std::vector<uint32_t>& token_i
         return false;
     }
     hipSetDevice(primary_dev_id_);
+    destroy_draft_graphs();
     if (gathered_out_) { hipFree(gathered_out_); gathered_out_ = nullptr; }
     if (d_row_to_tok_) { hipFree(d_row_to_tok_); d_row_to_tok_ = nullptr; }
 
