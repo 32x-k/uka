@@ -64,17 +64,127 @@ __global__ void hadamard(const half *x, const half *scale, half *scratch,
     y[idx] = v * norm * float(scale[col]);
 }
 
-__global__ void gemv(Exl3Matrix w, const half *x, float *y) {
-  int lane = threadIdx.x % 32;
-  int n = blockIdx.x * 8 + threadIdx.x / 32;
-  float acc = 0;
-  for (int k = lane; k < w.cols; k += 32)
-    acc = fmaf(float(weight(w, k, n)),
-               float(x[size_t(blockIdx.y) * w.cols + k]), acc);
-  for (int i = 16; i; i /= 2)
-    acc += __shfl_down(acc, i, 32);
-  if (!lane)
-    y[size_t(blockIdx.y) * w.rows + n] = acc;
+using float4 = float __attribute__((ext_vector_type(4)));
+using half2 = half __attribute__((ext_vector_type(2)));
+
+__device__ float4 rotate128(float4 v, int lane) {
+#pragma unroll
+  for (int bit = 1; bit <= 2; bit *= 2) {
+    float4 old = v;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      v[i] = old[i ^ bit] + ((i & bit) ? -old[i] : old[i]);
+  }
+#pragma unroll
+  for (int bit = 1; bit < 32; bit *= 2)
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      v[i] = __shfl_xor(v[i], bit, 32) + ((lane & bit) ? -v[i] : v[i]);
+  return v * 0.08838834764831844f;
+}
+
+template <Exl3Codebook CB>
+__device__ half decode(uint32_t state) {
+  uint32_t x = uint16_t(state);
+  if constexpr (CB == Exl3Codebook::MUL1) {
+    x *= 0x83dcd12d;
+    unsigned sum = __builtin_amdgcn_sad_u8(x, 0, 1024);
+    return float(sum) * float(__builtin_bit_cast(half, uint16_t(0x1eee))) +
+           float(__builtin_bit_cast(half, uint16_t(0xc931)));
+  }
+  x = CB == Exl3Codebook::MCG ? x * 0xcbac1fed : x * 89226354u + 64248484u;
+  x = (x & 0x8fff8fff) ^ 0x3b603b60;
+  half2 pair = __builtin_bit_cast(half2, x);
+  return pair[0] + pair[1];
+}
+
+template <int Bits, Exl3Codebook CB>
+__global__ void fused(Exl3Matrix w, const half *x, float *y) {
+  constexpr int waves = 32, chunk = waves * 128;
+  __shared__ half input[chunk];
+  __shared__ float partial[waves][16];
+  int lane = threadIdx.x % 32, wave = threadIdx.x / 32;
+  int n = blockIdx.x * 128, token = blockIdx.y;
+  float acc[2]{};
+  for (int base = 0; base < w.cols; base += chunk) {
+    int col = base + wave * 128 + lane * 4;
+    if (col < w.cols) {
+      float4 v;
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+        v[i] = float(x[size_t(token) * w.cols + col + i]) *
+               float(static_cast<const half *>(w.suh)[col + i]);
+      v = rotate128(v, lane);
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+        input[col - base + i] = v[i];
+    }
+    __syncthreads();
+    // Eight waves cover 128 outputs. Each group of eight takes a K slice.
+    for (int k = (wave / 8) * 16; k < min(chunk, w.cols - base); k += 64) {
+      auto tile = static_cast<const uint32_t *>(w.trellis) +
+          (size_t((base + k) / 16) * (w.rows / 16) + n / 16 + wave % 8) *
+              (Bits * 8);
+      // The MSB-first stream wraps within a tile. Align its last 32 bits
+      // to the end of this lane's eight consecutive codes.
+      int end = (lane + 1) * Bits * 8;
+      int word = (end - 1) / 32, shift = (32 - end % 32) % 32;
+      uint32_t tail = __builtin_amdgcn_alignbit(
+          tile[word ? word - 1 : Bits * 8 - 1], tile[word], shift);
+      uint32_t prev = __shfl(tail, (lane + 31) % 32, 32);
+      uint32_t head = (prev << (Bits * 4)) |
+                      ((tail & ((1u << (Bits * 8)) - 1)) >> (Bits * 4));
+#pragma unroll
+      for (int side = 0; side < 2; ++side) {
+        uint32_t codes = side ? tail : head;
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+          half2 weights, values;
+#pragma unroll
+          for (int i = 0; i < 2; ++i) {
+            weights[i] = decode<CB>(codes >> ((3 - 2 * r - i) * Bits));
+            values[i] = input[k + 2 * (lane % 4) + 8 * r + i];
+          }
+          acc[side] = __builtin_amdgcn_fdot2(weights, values, acc[side], false);
+        }
+      }
+    }
+    __syncthreads();
+  }
+#pragma unroll
+  for (int side = 0; side < 2; ++side) {
+    float v = acc[side];
+    v += __shfl_xor(v, 1, 32);
+    v += __shfl_xor(v, 2, 32);
+    if (lane % 4 == 0)
+      partial[wave][lane / 4 + side * 8] = v;
+  }
+  __syncthreads();
+  if (wave == 0) {
+    float4 v{};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      int out = lane * 4 + i;
+#pragma unroll
+      for (int split = 0; split < waves / 8; ++split)
+        v[i] += partial[split * 8 + out / 16][out % 16];
+    }
+    v = rotate128(v, lane);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      int col = n + lane * 4 + i;
+      y[size_t(token) * w.rows + col] = v[i] * float(static_cast<const half *>(w.svh)[col]);
+    }
+  }
+}
+
+template <Exl3Codebook CB>
+void launch_fused(Exl3Matrix w, const half *x, float *y, int m, hipStream_t s) {
+  dim3 grid(w.rows / 128, m);
+  if (w.bits == 2)
+    fused<2, CB><<<grid, 1024, 0, s>>>(w, x, y);
+  else
+    fused<3, CB><<<grid, 1024, 0, s>>>(w, x, y);
 }
 
 __global__ void gemm(Exl3Matrix w, const half *x, float *y, int m) {
@@ -110,6 +220,15 @@ hipError_t launch(bool multi, Exl3Matrix w, const half *x, float *y,
       w.trellis_bytes != size_t(w.rows) * w.cols / 8 * w.bits || m < 1 ||
       (multi ? m < 8 : m > 8))
     return hipErrorInvalidValue;
+  if (!multi) {
+    if (w.cb == Exl3Codebook::MUL1)
+      launch_fused<Exl3Codebook::MUL1>(w, x, y, m, s);
+    else if (w.cb == Exl3Codebook::MCG)
+      launch_fused<Exl3Codebook::MCG>(w, x, y, m, s);
+    else
+      launch_fused<Exl3Codebook::ThreeInst>(w, x, y, m, s);
+    return hipGetLastError();
+  }
   if (multi) {
     int device;
     hipDeviceProp_t props;
@@ -127,11 +246,8 @@ hipError_t launch(bool multi, Exl3Matrix w, const half *x, float *y,
   auto err = hipGetLastError();
   if (err != hipSuccess)
     return err;
-  if (multi)
-    gemm<<<dim3(w.rows / 16, (unsigned(m) + 15) / 16), 32, 0, s>>>(w, scratch,
+  gemm<<<dim3(w.rows / 16, (unsigned(m) + 15) / 16), 32, 0, s>>>(w, scratch,
                                                                    y, m);
-  else
-    gemv<<<dim3(w.rows / 8, m), 256, 0, s>>>(w, scratch, y);
   err = hipGetLastError();
   if (err != hipSuccess)
     return err;
