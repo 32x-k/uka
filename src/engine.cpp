@@ -121,6 +121,7 @@ void UkaEngine::unload() {
     }
     destroy_graphs();
     free_verify_scratch();
+    free_prefill_scratch();
     mtp_.unload();
     dflash2_.unload();
     vision_.unload();
@@ -1537,6 +1538,135 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
     return true;
 }
 
+void UkaEngine::free_prefill_scratch() {
+    PfScratch& S = pf_scr_;
+    if (rt_.primary().id >= 0) {
+        hipSetDevice(rt_.primary().id);
+        for (void* p : S.vram) hipFree(p);
+    }
+    if (rt_.has_helper() && rt_.helper().id >= 0) {
+        hipSetDevice(rt_.helper().id);
+        if (S.c_inter) hipFree(S.c_inter);
+        if (S.c_out_f32) hipFree(S.c_out_f32);
+        if (rt_.primary().id >= 0) hipSetDevice(rt_.primary().id);
+    }
+    S.shared.free();
+    S.vram.clear();
+    S.max_T = 0;
+    S.has_dflash = false;
+    S.toks = nullptr;
+    S.R = S.xn = S.lo = S.gate_hc = S.mixed = nullptr;
+    S.bout = S.inj = nullptr;
+    S.qkv = S.h = S.z = S.y = nullptr;
+    S.alpha = S.beta = S.ggate = nullptr;
+    S.qfull = S.kraw = S.vraw = S.attn = nullptr;
+    S.qfp16 = S.xfp16 = nullptr;
+    S.ple_emb = S.ple_key = S.ple_qry = S.ple_val = nullptr;
+    S.ple_g = S.ple_gated = S.ple_norm = nullptr;
+    S.rlogits = S.sh_g = S.sh_u = S.sh_out = nullptr;
+    S.hot_inter = S.hot_out = nullptr;
+    S.hgate_p = S.hup_p = S.hdown_p = nullptr;
+    S.hoff = S.htok = nullptr;
+    S.hw = nullptr;
+    S.htasks = nullptr;
+    S.dflash_cap = nullptr;
+    S.pfs_d0 = S.pfs_d1 = nullptr;
+    S.c_inter = S.c_out_f32 = nullptr;
+}
+
+bool UkaEngine::ensure_prefill_scratch(int max_T, std::string& err) {
+    constexpr int kWmmaMinM = 8;
+    const auto& cfg = model_.config();
+    const int H      = static_cast<int>(cfg.embedding_length);
+    const int FFN    = static_cast<int>(cfg.expert_ffn_length);
+    const int hc     = static_cast<int>(cfg.hc_count);
+    const int hc_dim = H * hc;
+    const int hc_lr  = static_cast<int>(cfg.hc_low_rank);
+    const int k_used = static_cast<int>(cfg.expert_used_count);
+    const int n_exp  = static_cast<int>(cfg.expert_count);
+    const size_t max_pairs = size_t(max_T) * k_used;
+    const size_t max_tasks = max_pairs / kWmmaMinM + n_exp + 16;
+    const bool want_dflash = dflash2_.is_loaded();
+
+    PfScratch& S = pf_scr_;
+    if (S.max_T >= max_T && (!want_dflash || S.has_dflash)) return true;
+    free_prefill_scratch();
+
+    hipSetDevice(rt_.primary().id);
+    auto alloc_tmp = [&](auto*& p, size_t cnt) -> bool {
+        return alloc_vram(p, cnt, S.vram, err);
+    };
+    if (!alloc_tmp(S.toks, max_T) ||
+        !alloc_tmp(S.R, size_t(max_T) * hc_dim) ||
+        !alloc_tmp(S.xn, size_t(max_T) * hc_dim) ||
+        !alloc_tmp(S.lo, size_t(max_T) * hc_lr) ||
+        !alloc_tmp(S.gate_hc, size_t(max_T) * hc_dim) ||
+        !alloc_tmp(S.mixed, size_t(max_T) * H) ||
+        !alloc_tmp(S.bout, size_t(max_T) * H) ||
+        !alloc_tmp(S.inj, size_t(max_T) * hc) ||
+        !alloc_tmp(S.qkv, size_t(max_T) * 10240) ||
+        !alloc_tmp(S.h, size_t(max_T) * 10240) ||
+        !alloc_tmp(S.z, size_t(max_T) * cfg.ssm_inner_size) ||
+        !alloc_tmp(S.y, size_t(max_T) * cfg.ssm_inner_size) ||
+        !alloc_tmp(S.alpha, size_t(max_T) * cfg.ssm_time_step_rank) ||
+        !alloc_tmp(S.beta, size_t(max_T) * cfg.ssm_time_step_rank) ||
+        !alloc_tmp(S.ggate, size_t(max_T) * cfg.ssm_time_step_rank) ||
+        !alloc_tmp(S.qfull, size_t(max_T) * cfg.head_count * 2 * cfg.key_length) ||
+        !alloc_tmp(S.qfp16, size_t(max_T) * cfg.head_count * cfg.key_length) ||
+        !alloc_tmp(S.kraw, size_t(max_T) * cfg.head_count_kv * cfg.key_length) ||
+        !alloc_tmp(S.vraw, size_t(max_T) * cfg.head_count_kv * cfg.value_length) ||
+        !alloc_tmp(S.attn, size_t(max_T) * cfg.head_count * cfg.value_length) ||
+        !alloc_tmp(S.xfp16, size_t(max_T) * H) ||
+        !alloc_tmp(S.ple_emb, size_t(max_T) * H) ||
+        !alloc_tmp(S.ple_key, size_t(max_T) * hc_dim) ||
+        !alloc_tmp(S.ple_qry, size_t(max_T) * hc_dim) ||
+        !alloc_tmp(S.ple_val, size_t(max_T) * H) ||
+        !alloc_tmp(S.ple_g, size_t(max_T) * hc) ||
+        !alloc_tmp(S.ple_gated, size_t(max_T) * hc_dim) ||
+        !alloc_tmp(S.ple_norm, size_t(max_T) * hc_dim) ||
+        !alloc_tmp(S.rlogits, size_t(max_T) * n_exp) ||
+        !alloc_tmp(S.sh_g, size_t(max_T) * FFN) ||
+        !alloc_tmp(S.sh_u, size_t(max_T) * FFN) ||
+        !alloc_tmp(S.sh_out, size_t(max_T) * H) ||
+        !alloc_tmp(S.hot_inter, max_pairs * FFN) ||
+        !alloc_tmp(S.hot_out, size_t(max_T) * H) ||
+        !alloc_tmp(S.hgate_p, n_exp) ||
+        !alloc_tmp(S.hup_p, n_exp) ||
+        !alloc_tmp(S.hdown_p, n_exp) ||
+        !alloc_tmp(S.hoff, n_exp + 1) ||
+        !alloc_tmp(S.htok, max_pairs) ||
+        !alloc_tmp(S.hw, max_pairs) ||
+        !alloc_tmp(S.htasks, max_tasks) ||
+        (want_dflash && !alloc_tmp(S.dflash_cap, size_t(max_T) * 5 * H))) {
+        free_prefill_scratch();
+        return false;
+    }
+    // Shared pinned exchange buffer for batched MoE (X_fp16, cold_out_fp16, router ids/weights, cold metadata)
+    const size_t pf_shared_bytes = 288 * 1024 * 1024; // ~272 MiB for up to T=4096 chunk
+    if (!S.shared.alloc(pf_shared_bytes, err)) { free_prefill_scratch(); return false; }
+    hipHostGetDevicePointer(&S.pfs_d0, S.shared.host_ptr, 0);
+    if (rt_.has_helper()) {
+        hipSetDevice(rt_.helper().id);
+        hipHostGetDevicePointer(&S.pfs_d1, S.shared.host_ptr, 0);
+        if (hipMalloc(&S.c_inter, max_pairs * FFN * sizeof(float)) != hipSuccess ||
+            hipMalloc(&S.c_out_f32, size_t(max_T) * H * sizeof(float)) != hipSuccess) {
+            hipSetDevice(rt_.primary().id);
+            err = "OOM allocating 8060S chunk scratch";
+            free_prefill_scratch();
+            return false;
+        }
+        hipSetDevice(rt_.primary().id);
+    }
+    S.max_T = max_T;
+    S.has_dflash = want_dflash;
+    return true;
+}
+
+bool UkaEngine::warm_prefill_scratch(std::string& err) {
+    const int kMaxChunk = (max_seq_ <= 65536) ? 4096 : 1024;
+    return ensure_prefill_scratch(kMaxChunk, err);
+}
+
 bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& next_token, std::string& err,
                                const std::vector<VisionInjection>* vis_injs) {
     if (token_ids.empty()) {
@@ -1561,7 +1691,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
     const int n_exp  = static_cast<int>(cfg.expert_count);
     const int n_layers = static_cast<int>(cfg.block_count);
     const float eps  = cfg.rms_eps;
-    const int kMaxChunk = (max_seq_ <= 65536) ? 2048 : 1024;
+    const int kMaxChunk = (max_seq_ <= 65536) ? 4096 : 1024;
     constexpr int kWmmaMinM = 8;
     constexpr int kWmmaTaskM = 64;
 
@@ -1572,111 +1702,33 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
     hipStream_t ps = rt_.primary_stream();
     hipStream_t hs = rt_.helper_stream();
 
-    // Allocate temporary chunk scratch on R9700 VRAM (~45 MiB for T=64)
-    std::vector<void*> tmp_vram;
-    auto alloc_tmp = [&](auto*& p, size_t cnt) -> bool {
-        return alloc_vram(p, cnt, tmp_vram, err);
-    };
-    auto cleanup = [&]() {
-        hipSetDevice(rt_.primary().id);
-        for (void* p : tmp_vram) hipFree(p);
-    };
-
-    int32_t* b_toks = nullptr;
-    float *b_R = nullptr, *b_xn = nullptr, *b_lo = nullptr, *b_gate_hc = nullptr, *b_mixed = nullptr;
-    float *b_bout = nullptr, *b_inj = nullptr;
-    float *b_qkv = nullptr, *b_h = nullptr, *b_z = nullptr, *b_y = nullptr;
-    float *b_alpha = nullptr, *b_beta = nullptr, *b_ggate = nullptr;
-    float *b_qfull = nullptr, *b_kraw = nullptr, *b_vraw = nullptr, *b_attn = nullptr;
-    __half *b_qfp16 = nullptr, *b_xfp16 = nullptr;
-    float *b_ple_emb = nullptr, *b_ple_key = nullptr, *b_ple_qry = nullptr, *b_ple_val = nullptr;
-    float *b_ple_g = nullptr, *b_ple_gated = nullptr, *b_ple_norm = nullptr;
-    float *b_rlogits = nullptr, *b_sh_g = nullptr, *b_sh_u = nullptr, *b_sh_out = nullptr;
-    float *b_hot_inter = nullptr, *b_hot_out = nullptr;
-    const void **b_hgate_p = nullptr, **b_hup_p = nullptr, **b_hdown_p = nullptr;
-    int32_t *b_hoff = nullptr, *b_htok = nullptr;
-    float *b_hw = nullptr;
-    kernels::MoeWmmaTask* b_htasks = nullptr;
-
+    // Persistent chunk scratch on R9700 VRAM + pinned shared buffer (~1.7 GiB at T=4096).
+    // Allocated once (warm_prefill_scratch at load, else lazily here) and reused across calls;
+    // re-allocating per request costs ~10 s.
+    if (!ensure_prefill_scratch(max_T, err)) return false;
+    PfScratch& S = pf_scr_;
     const size_t max_pairs = size_t(max_T) * k_used;
     const size_t max_tasks = max_pairs / kWmmaMinM + n_exp + 16;
-    if (!alloc_tmp(b_toks, max_T) ||
-        !alloc_tmp(b_R, size_t(max_T) * hc_dim) ||
-        !alloc_tmp(b_xn, size_t(max_T) * hc_dim) ||
-        !alloc_tmp(b_lo, size_t(max_T) * hc_lr) ||
-        !alloc_tmp(b_gate_hc, size_t(max_T) * hc_dim) ||
-        !alloc_tmp(b_mixed, size_t(max_T) * H) ||
-        !alloc_tmp(b_bout, size_t(max_T) * H) ||
-        !alloc_tmp(b_inj, size_t(max_T) * hc) ||
-        !alloc_tmp(b_qkv, size_t(max_T) * 10240) ||
-        !alloc_tmp(b_h, size_t(max_T) * 10240) ||
-        !alloc_tmp(b_z, size_t(max_T) * cfg.ssm_inner_size) ||
-        !alloc_tmp(b_y, size_t(max_T) * cfg.ssm_inner_size) ||
-        !alloc_tmp(b_alpha, size_t(max_T) * cfg.ssm_time_step_rank) ||
-        !alloc_tmp(b_beta, size_t(max_T) * cfg.ssm_time_step_rank) ||
-        !alloc_tmp(b_ggate, size_t(max_T) * cfg.ssm_time_step_rank) ||
-        !alloc_tmp(b_qfull, size_t(max_T) * cfg.head_count * 2 * cfg.key_length) ||
-        !alloc_tmp(b_qfp16, size_t(max_T) * cfg.head_count * cfg.key_length) ||
-        !alloc_tmp(b_kraw, size_t(max_T) * cfg.head_count_kv * cfg.key_length) ||
-        !alloc_tmp(b_vraw, size_t(max_T) * cfg.head_count_kv * cfg.value_length) ||
-        !alloc_tmp(b_attn, size_t(max_T) * cfg.head_count * cfg.value_length) ||
-        !alloc_tmp(b_xfp16, size_t(max_T) * H) ||
-        !alloc_tmp(b_ple_emb, size_t(max_T) * H) ||
-        !alloc_tmp(b_ple_key, size_t(max_T) * hc_dim) ||
-        !alloc_tmp(b_ple_qry, size_t(max_T) * hc_dim) ||
-        !alloc_tmp(b_ple_val, size_t(max_T) * H) ||
-        !alloc_tmp(b_ple_g, size_t(max_T) * hc) ||
-        !alloc_tmp(b_ple_gated, size_t(max_T) * hc_dim) ||
-        !alloc_tmp(b_ple_norm, size_t(max_T) * hc_dim) ||
-        !alloc_tmp(b_rlogits, size_t(max_T) * n_exp) ||
-        !alloc_tmp(b_sh_g, size_t(max_T) * FFN) ||
-        !alloc_tmp(b_sh_u, size_t(max_T) * FFN) ||
-        !alloc_tmp(b_sh_out, size_t(max_T) * H) ||
-        !alloc_tmp(b_hot_inter, max_pairs * FFN) ||
-        !alloc_tmp(b_hot_out, size_t(max_T) * H) ||
-        !alloc_tmp(b_hgate_p, n_exp) ||
-        !alloc_tmp(b_hup_p, n_exp) ||
-        !alloc_tmp(b_hdown_p, n_exp) ||
-        !alloc_tmp(b_hoff, n_exp + 1) ||
-        !alloc_tmp(b_htok, max_pairs) ||
-        !alloc_tmp(b_hw, max_pairs) ||
-        !alloc_tmp(b_htasks, max_tasks)) {
-        cleanup();
-        return false;
-    }
-    float* b_dflash_cap = nullptr;
-    if (dflash2_.is_loaded()) {
-        if (!alloc_tmp(b_dflash_cap, size_t(max_T) * 5 * H)) {
-            cleanup();
-            return false;
-        }
-    }
 
-    // Shared pinned exchange buffer for batched MoE (X_fp16, cold_out_fp16, router ids/weights, cold metadata)
-    SharedBuffer pf_shared;
-    const size_t pf_shared_bytes = 64 * 1024 * 1024; // 64 MiB for up to T=1024 chunk
-    if (!pf_shared.alloc(pf_shared_bytes, err)) { cleanup(); return false; }
-    void *pfs_d0 = nullptr, *pfs_d1 = nullptr;
-    hipSetDevice(rt_.primary().id);
-    hipHostGetDevicePointer(&pfs_d0, pf_shared.host_ptr, 0);
-    float *c_inter = nullptr, *c_out_f32 = nullptr;
-    if (rt_.has_helper()) {
-        hipSetDevice(rt_.helper().id);
-        hipHostGetDevicePointer(&pfs_d1, pf_shared.host_ptr, 0);
-        hipMalloc(&c_inter, max_pairs * FFN * sizeof(float));
-        hipMalloc(&c_out_f32, size_t(max_T) * H * sizeof(float));
-        hipSetDevice(rt_.primary().id);
-    }
-
-    auto cleanup_all = [&]() {
-        if (rt_.has_helper()) {
-            hipSetDevice(rt_.helper().id);
-            if (c_inter) hipFree(c_inter);
-            if (c_out_f32) hipFree(c_out_f32);
-            hipSetDevice(rt_.primary().id);
-        }
-        cleanup();
-    };
+    int32_t* b_toks = S.toks;
+    float *b_R = S.R, *b_xn = S.xn, *b_lo = S.lo, *b_gate_hc = S.gate_hc, *b_mixed = S.mixed;
+    float *b_bout = S.bout, *b_inj = S.inj;
+    float *b_qkv = S.qkv, *b_h = S.h, *b_z = S.z, *b_y = S.y;
+    float *b_alpha = S.alpha, *b_beta = S.beta, *b_ggate = S.ggate;
+    float *b_qfull = S.qfull, *b_kraw = S.kraw, *b_vraw = S.vraw, *b_attn = S.attn;
+    __half *b_qfp16 = S.qfp16, *b_xfp16 = S.xfp16;
+    float *b_ple_emb = S.ple_emb, *b_ple_key = S.ple_key, *b_ple_qry = S.ple_qry, *b_ple_val = S.ple_val;
+    float *b_ple_g = S.ple_g, *b_ple_gated = S.ple_gated, *b_ple_norm = S.ple_norm;
+    float *b_rlogits = S.rlogits, *b_sh_g = S.sh_g, *b_sh_u = S.sh_u, *b_sh_out = S.sh_out;
+    float *b_hot_inter = S.hot_inter, *b_hot_out = S.hot_out;
+    const void **b_hgate_p = S.hgate_p, **b_hup_p = S.hup_p, **b_hdown_p = S.hdown_p;
+    int32_t *b_hoff = S.hoff, *b_htok = S.htok;
+    float *b_hw = S.hw;
+    kernels::MoeWmmaTask* b_htasks = S.htasks;
+    float* b_dflash_cap = S.dflash_cap;
+    SharedBuffer& pf_shared = S.shared;
+    void *pfs_d0 = S.pfs_d0, *pfs_d1 = S.pfs_d1;
+    float *c_inter = S.c_inter, *c_out_f32 = S.c_out_f32;
 
     uint8_t* psp = static_cast<uint8_t*>(pf_shared.host_ptr);
     auto ptake = [&](size_t bytes) -> void* {
@@ -1966,7 +2018,6 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
             const int remaining_after = n_tot - (offset + T);
             if (remaining_after < DFlash2Drafter::kSlidingWindow) {
                 if (!dflash2_.commit_context(b_dflash_cap, T, pos0, ps, err)) {
-                    cleanup_all();
                     return false;
                 }
             }
@@ -1978,7 +2029,6 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
             const int sync_end = (offset + T < n_tot) ? T : (T - 1);
             if (sync_end > 0) {
                 if (!mtp_.prefill_kv_batch(token_ids.data() + offset + 1, b_R, pos0, sync_end, ps, err)) {
-                    cleanup_all();
                     return false;
                 }
             }
@@ -2011,7 +2061,6 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
         }
     }
 
-    cleanup_all();
     return true;
 }
 

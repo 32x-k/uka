@@ -3,6 +3,7 @@
 #include "uka/gguf.hpp"
 #include "uka/hip_runtime.hpp"
 #include "uka/mtp.hpp"
+#include "uka/prefill_kernels.hpp"
 #include "uka/tokenizer.hpp"
 #include "uka/vision.hpp"
 
@@ -92,6 +93,10 @@ public:
     // Optional vis_injs injects VisionEncoder [N_vis, 2560] embeddings at <|image_pad|> spans!
     bool prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& next_token, std::string& err,
                         const std::vector<VisionInjection>* vis_injs = nullptr);
+
+    // Pre-allocate the persistent prefill chunk scratch (call after all model parts are loaded,
+    // incl. DFlash2). Optional — prefill allocates lazily on first use otherwise.
+    bool warm_prefill_scratch(std::string& err);
 
     // Multi-turn Prefix-Cached Prefill: reuses exact KV + GDN + PLE + DFlash2 state if current state
     // is a strict prefix of full_prompt_ids; otherwise resets state and prefills from scratch.
@@ -344,6 +349,36 @@ private:
     };
     VerifyGraphSet v_graphs_[kMaxVerifyT + 1];
     int dflash2_burst_streak_ = 0;
+    // Persistent prefill chunk scratch: allocated at first use (sized for the chunk cap),
+    // reused across calls. At T=4096 the pinned exchange buffer + VRAM temporaries take
+    // ~10 s to re-alloc, dominating compute when charged per request.
+    struct PfScratch {
+        int max_T = 0;
+        bool has_dflash = false;
+        std::vector<void*> vram;
+        int32_t* toks = nullptr;
+        float *R = nullptr, *xn = nullptr, *lo = nullptr, *gate_hc = nullptr, *mixed = nullptr;
+        float *bout = nullptr, *inj = nullptr;
+        float *qkv = nullptr, *h = nullptr, *z = nullptr, *y = nullptr;
+        float *alpha = nullptr, *beta = nullptr, *ggate = nullptr;
+        float *qfull = nullptr, *kraw = nullptr, *vraw = nullptr, *attn = nullptr;
+        __half *qfp16 = nullptr, *xfp16 = nullptr;
+        float *ple_emb = nullptr, *ple_key = nullptr, *ple_qry = nullptr, *ple_val = nullptr;
+        float *ple_g = nullptr, *ple_gated = nullptr, *ple_norm = nullptr;
+        float *rlogits = nullptr, *sh_g = nullptr, *sh_u = nullptr, *sh_out = nullptr;
+        float *hot_inter = nullptr, *hot_out = nullptr;
+        const void **hgate_p = nullptr, **hup_p = nullptr, **hdown_p = nullptr;
+        int32_t *hoff = nullptr, *htok = nullptr;
+        float *hw = nullptr;
+        kernels::MoeWmmaTask* htasks = nullptr;
+        float* dflash_cap = nullptr;
+        SharedBuffer shared;
+        void *pfs_d0 = nullptr, *pfs_d1 = nullptr;
+        float *c_inter = nullptr, *c_out_f32 = nullptr;
+    };
+    PfScratch pf_scr_;
+    void free_prefill_scratch();
+    bool ensure_prefill_scratch(int max_T, std::string& err);
     bool init_verify_scratch(int graph_T, std::string& err);
     void build_verify_graphs(int T);
     void destroy_verify_graphs();

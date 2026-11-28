@@ -110,6 +110,10 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    if (!engine.warm_prefill_scratch(err)) {
+        std::fprintf(stderr, "[uka] Prefill scratch alloc failed: %s\n", err.c_str());
+        return 1;
+    }
     auto t_load1 = std::chrono::steady_clock::now();
     double load_s = std::chrono::duration<double>(t_load1 - t_load0).count();
     std::fprintf(stderr, "[uka] Loaded in %.2f s\n", load_s);
