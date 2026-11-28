@@ -3392,23 +3392,46 @@ __global__ void qsa_verify_splitk_tN_devpos_q8_kernel(
         return;
     }
 
-    __shared__ __half s_k[kTileKV][256];
-    __shared__ __half s_v[kTileKV][256];
+    __shared__ int8_t s_k[kTileKV][256];
+    __shared__ int8_t s_v[kTileKV][256];
+    __shared__ float  s_ks[kTileKV][8];
+    __shared__ float  s_vs[kTileKV][8];
 
     const int8_t* kq_base = k_q8 + static_cast<size_t>(kvh) * max_seq * hd;
     const __half* ks_base = k_sc + static_cast<size_t>(kvh) * max_seq * 8;
     const int8_t* vq_base = v_q8 + static_cast<size_t>(kvh) * max_seq * hd;
     const __half* vs_base = v_sc + static_cast<size_t>(kvh) * max_seq * 8;
     const int vec_off = lane * 8;
+    const int blk     = lane >> 2;
 
-    float q_reg[kT][8], o_reg[kT][8], m[kT], l[kT];
+    int32_t q_i0[kT], q_i1[kT];
+    float q_d[kT], o_reg[kT][8], m[kT], l[kT];
     #pragma unroll
     for (int tok = 0; tok < kT; ++tok) {
         const __half* q_ptr = q_fp16 + (static_cast<size_t>(tok) * n_head + qh) * hd;
         const uint4 q_raw = *reinterpret_cast<const uint4*>(q_ptr + vec_off);
         const __half* q_h = reinterpret_cast<const __half*>(&q_raw);
+        float qf[8];
+        float q_amax = 0.0f;
         #pragma unroll
-        for (int i = 0; i < 8; ++i) { q_reg[tok][i] = __half2float(q_h[i]) * scale; o_reg[tok][i] = 0.0f; }
+        for (int i = 0; i < 8; ++i) {
+            qf[i] = __half2float(q_h[i]) * scale;
+            q_amax = fmaxf(q_amax, fabsf(qf[i]));
+            o_reg[tok][i] = 0.0f;
+        }
+        q_amax = fmaxf(q_amax, __shfl_xor(q_amax, 1, 32));
+        q_amax = fmaxf(q_amax, __shfl_xor(q_amax, 2, 32));
+        q_d[tok] = q_amax * (1.0f / 127.0f);
+        const float q_inv = (q_amax > 0.0f) ? (127.0f / q_amax) : 0.0f;
+        auto pack4_i8 = [&](float a, float b, float c, float d) -> int32_t {
+            uint32_t b0 = static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(a * q_inv)))));
+            uint32_t b1 = static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(b * q_inv)))));
+            uint32_t b2 = static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(c * q_inv)))));
+            uint32_t b3 = static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(d * q_inv)))));
+            return static_cast<int32_t>(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+        };
+        q_i0[tok] = pack4_i8(qf[0], qf[1], qf[2], qf[3]);
+        q_i1[tok] = pack4_i8(qf[4], qf[5], qf[6], qf[7]);
         m[tok] = -1e30f; l[tok] = 0.0f;
     }
 
@@ -3420,11 +3443,8 @@ __global__ void qsa_verify_splitk_tN_devpos_q8_kernel(
                 const int ti = tid >> 4;
                 const int c16 = (tid & 15) << 4;
                 const size_t pos = static_cast<size_t>(s0 + ti);
-                const float d = __half2float(ks_base[pos * 8 + (c16 >> 5)]);
-                const uint4 raw = *reinterpret_cast<const uint4*>(kq_base + pos * hd + c16);
-                const int8_t* qp = reinterpret_cast<const int8_t*>(&raw);
-                #pragma unroll
-                for (int i = 0; i < 16; ++i) s_k[ti][c16 + i] = __float2half(d * float(qp[i]));
+                *reinterpret_cast<uint4*>(&s_k[ti][c16]) = *reinterpret_cast<const uint4*>(kq_base + pos * hd + c16);
+                if ((c16 & 31) == 0) s_ks[ti][c16 >> 5] = __half2float(ks_base[pos * 8 + (c16 >> 5)]);
             }
         } else {
             const int vtid = tid - 192;
@@ -3432,38 +3452,35 @@ __global__ void qsa_verify_splitk_tN_devpos_q8_kernel(
                 const int ti = vtid >> 4;
                 const int c16 = (vtid & 15) << 4;
                 const size_t pos = static_cast<size_t>(s0 + ti);
-                const float d = __half2float(vs_base[pos * 8 + (c16 >> 5)]);
-                const uint4 raw = *reinterpret_cast<const uint4*>(vq_base + pos * hd + c16);
-                const int8_t* qp = reinterpret_cast<const int8_t*>(&raw);
-                #pragma unroll
-                for (int i = 0; i < 16; ++i) s_v[ti][c16 + i] = __float2half(d * float(qp[i]));
+                *reinterpret_cast<uint4*>(&s_v[ti][c16]) = *reinterpret_cast<const uint4*>(vq_base + pos * hd + c16);
+                if ((c16 & 31) == 0) s_vs[ti][c16 >> 5] = __half2float(vs_base[pos * 8 + (c16 >> 5)]);
             }
         }
         __syncthreads();
 
         for (int ti = 0; ti < n_kv_tile; ++ti) {
             const int k_pos = s0 + ti;
-            const uint4 k_raw = *reinterpret_cast<const uint4*>(s_k[ti] + vec_off);
-            const uint4 v_raw = *reinterpret_cast<const uint4*>(s_v[ti] + vec_off);
-            const __half* k_h = reinterpret_cast<const __half*>(&k_raw);
-            const __half* v_h = reinterpret_cast<const __half*>(&v_raw);
-            float kv[8], vv[8];
+            const uint2 k_u2 = *reinterpret_cast<const uint2*>(&s_k[ti][vec_off]);
+            const uint2 v_u2 = *reinterpret_cast<const uint2*>(&s_v[ti][vec_off]);
+            const int8_t* v_i8 = reinterpret_cast<const int8_t*>(&v_u2);
+            const float ks = s_ks[ti][blk];
+            const float vs = s_vs[ti][blk];
+            float vf[8];
             #pragma unroll
-            for (int i = 0; i < 8; ++i) { kv[i] = __half2float(k_h[i]); vv[i] = __half2float(v_h[i]); }
+            for (int i = 0; i < 8; ++i) vf[i] = float(v_i8[i]) * vs;
             #pragma unroll
             for (int tok = 0; tok < kT; ++tok) {
                 if (k_pos <= pos0 + tok) {
-                    float qk = 0.0f;
-                    #pragma unroll
-                    for (int i = 0; i < 8; ++i) qk = fmaf(q_reg[tok][i], kv[i], qk);
-                    const float score = wave32_sum(qk);
+                    int32_t dot_i = __builtin_amdgcn_sudot4(true, q_i0[tok], true, static_cast<int32_t>(k_u2.x), 0, false);
+                    dot_i = __builtin_amdgcn_sudot4(true, q_i1[tok], true, static_cast<int32_t>(k_u2.y), dot_i, false);
+                    const float score = wave32_sum(float(dot_i) * (q_d[tok] * ks));
                     const float m_new = fmaxf(m[tok], score);
                     const float alpha = __expf(m[tok] - m_new);
                     const float p     = __expf(score - m_new);
                     l[tok] = l[tok] * alpha + p;
                     m[tok] = m_new;
                     #pragma unroll
-                    for (int i = 0; i < 8; ++i) o_reg[tok][i] = fmaf(p, vv[i], o_reg[tok][i] * alpha);
+                    for (int i = 0; i < 8; ++i) o_reg[tok][i] = fmaf(p, vf[i], o_reg[tok][i] * alpha);
                 }
             }
         }
@@ -3511,8 +3528,10 @@ __global__ void qsa_verify_splitk_devpos_q8_kernel(
         return;
     }
 
-    __shared__ __half s_k[kTileKV][256];
-    __shared__ __half s_v[kTileKV][256];
+    __shared__ int8_t s_k[kTileKV][256];
+    __shared__ int8_t s_v[kTileKV][256];
+    __shared__ float  s_ks[kTileKV][8];
+    __shared__ float  s_vs[kTileKV][8];
 
     const __half* q_ptr  = q_fp16 + (static_cast<size_t>(tok) * n_head + qh) * hd;
     const int8_t* kq_base = k_q8 + static_cast<size_t>(kvh) * max_seq * hd;
@@ -3520,12 +3539,31 @@ __global__ void qsa_verify_splitk_devpos_q8_kernel(
     const int8_t* vq_base = v_q8 + static_cast<size_t>(kvh) * max_seq * hd;
     const __half* vs_base = v_sc + static_cast<size_t>(kvh) * max_seq * 8;
 
-    float q_reg[8], o_reg[8];
+    float qf[8], o_reg[8];
     const int vec_off = lane * 8;
+    const int blk     = lane >> 2;
     const uint4 q_raw = *reinterpret_cast<const uint4*>(q_ptr + vec_off);
     const __half* q_h = reinterpret_cast<const __half*>(&q_raw);
+    float q_amax = 0.0f;
     #pragma unroll
-    for (int i = 0; i < 8; ++i) { q_reg[i] = __half2float(q_h[i]) * scale; o_reg[i] = 0.0f; }
+    for (int i = 0; i < 8; ++i) {
+        qf[i] = __half2float(q_h[i]) * scale;
+        q_amax = fmaxf(q_amax, fabsf(qf[i]));
+        o_reg[i] = 0.0f;
+    }
+    q_amax = fmaxf(q_amax, __shfl_xor(q_amax, 1, 32));
+    q_amax = fmaxf(q_amax, __shfl_xor(q_amax, 2, 32));
+    const float q_d   = q_amax * (1.0f / 127.0f);
+    const float q_inv = (q_amax > 0.0f) ? (127.0f / q_amax) : 0.0f;
+    auto pack4_i8 = [&](float a, float b, float c, float d) -> int32_t {
+        uint32_t b0 = static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(a * q_inv)))));
+        uint32_t b1 = static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(b * q_inv)))));
+        uint32_t b2 = static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(c * q_inv)))));
+        uint32_t b3 = static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(d * q_inv)))));
+        return static_cast<int32_t>(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+    };
+    const int32_t q_i0 = pack4_i8(qf[0], qf[1], qf[2], qf[3]);
+    const int32_t q_i1 = pack4_i8(qf[4], qf[5], qf[6], qf[7]);
 
     float m = -1e30f, l = 0.0f;
     const int tid = threadIdx.x;
@@ -3536,11 +3574,8 @@ __global__ void qsa_verify_splitk_devpos_q8_kernel(
                 const int ti = tid >> 4;
                 const int c16 = (tid & 15) << 4;
                 const size_t pos = static_cast<size_t>(s0 + ti);
-                const float d = __half2float(ks_base[pos * 8 + (c16 >> 5)]);
-                const uint4 raw = *reinterpret_cast<const uint4*>(kq_base + pos * hd + c16);
-                const int8_t* qp = reinterpret_cast<const int8_t*>(&raw);
-                #pragma unroll
-                for (int i = 0; i < 16; ++i) s_k[ti][c16 + i] = __float2half(d * float(qp[i]));
+                *reinterpret_cast<uint4*>(&s_k[ti][c16]) = *reinterpret_cast<const uint4*>(kq_base + pos * hd + c16);
+                if ((c16 & 31) == 0) s_ks[ti][c16 >> 5] = __half2float(ks_base[pos * 8 + (c16 >> 5)]);
             }
         } else {
             const int vtid = tid - 192;
@@ -3548,31 +3583,27 @@ __global__ void qsa_verify_splitk_devpos_q8_kernel(
                 const int ti = vtid >> 4;
                 const int c16 = (vtid & 15) << 4;
                 const size_t pos = static_cast<size_t>(s0 + ti);
-                const float d = __half2float(vs_base[pos * 8 + (c16 >> 5)]);
-                const uint4 raw = *reinterpret_cast<const uint4*>(vq_base + pos * hd + c16);
-                const int8_t* qp = reinterpret_cast<const int8_t*>(&raw);
-                #pragma unroll
-                for (int i = 0; i < 16; ++i) s_v[ti][c16 + i] = __float2half(d * float(qp[i]));
+                *reinterpret_cast<uint4*>(&s_v[ti][c16]) = *reinterpret_cast<const uint4*>(vq_base + pos * hd + c16);
+                if ((c16 & 31) == 0) s_vs[ti][c16 >> 5] = __half2float(vs_base[pos * 8 + (c16 >> 5)]);
             }
         }
         __syncthreads();
 
         for (int ti = 0; ti < n_kv_tile; ++ti) {
-            const uint4 k_raw = *reinterpret_cast<const uint4*>(s_k[ti] + vec_off);
-            const uint4 v_raw = *reinterpret_cast<const uint4*>(s_v[ti] + vec_off);
-            const __half* k_h = reinterpret_cast<const __half*>(&k_raw);
-            const __half* v_h = reinterpret_cast<const __half*>(&v_raw);
-            float qk = 0.0f;
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) qk = fmaf(q_reg[i], __half2float(k_h[i]), qk);
-            const float score = wave32_sum(qk);
+            const uint2 k_u2 = *reinterpret_cast<const uint2*>(&s_k[ti][vec_off]);
+            const uint2 v_u2 = *reinterpret_cast<const uint2*>(&s_v[ti][vec_off]);
+            int32_t dot_i = __builtin_amdgcn_sudot4(true, q_i0, true, static_cast<int32_t>(k_u2.x), 0, false);
+            dot_i = __builtin_amdgcn_sudot4(true, q_i1, true, static_cast<int32_t>(k_u2.y), dot_i, false);
+            const float score = wave32_sum(float(dot_i) * (q_d * s_ks[ti][blk]));
             const float m_new = fmaxf(m, score);
             const float alpha = __expf(m - m_new);
             const float p     = __expf(score - m_new);
             l = l * alpha + p;
             m = m_new;
+            const float pv = p * s_vs[ti][blk];
+            const int8_t* v_i8 = reinterpret_cast<const int8_t*>(&v_u2);
             #pragma unroll
-            for (int i = 0; i < 8; ++i) o_reg[i] = fmaf(p, __half2float(v_h[i]), o_reg[i] * alpha);
+            for (int i = 0; i < 8; ++i) o_reg[i] = fmaf(pv, float(v_i8[i]), o_reg[i] * alpha);
         }
         __syncthreads();
     }

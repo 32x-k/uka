@@ -2369,8 +2369,10 @@ __global__ void qsa_decode_splitk_q8_kernel(
         return;
     }
 
-    __shared__ __half s_k[kTileKV][256];
-    __shared__ __half s_v[kTileKV][256];
+    __shared__ int8_t s_k[kTileKV][256];
+    __shared__ int8_t s_v[kTileKV][256];
+    __shared__ float  s_ks[kTileKV][8];
+    __shared__ float  s_vs[kTileKV][8];
 
     const __half* q_ptr  = q_fp16 + static_cast<size_t>(qh) * hd;
     const int8_t* kq_base = k_q8 + static_cast<size_t>(kvh) * max_seq * hd;
@@ -2378,67 +2380,73 @@ __global__ void qsa_decode_splitk_q8_kernel(
     const int8_t* vq_base = v_q8 + static_cast<size_t>(kvh) * max_seq * hd;
     const __half* vs_base = v_sc + static_cast<size_t>(kvh) * max_seq * 8;
 
-    float q_reg[8], o_reg[8];
+    float qf[8], o_reg[8];
     const int vec_off = lane * 8;
+    const int blk     = lane >> 2; // 4 lanes = 32 elements = 1 exact Q8 block!
     const uint4 q_raw = *reinterpret_cast<const uint4*>(q_ptr + vec_off);
     const __half* q_h = reinterpret_cast<const __half*>(&q_raw);
+    float q_amax = 0.0f;
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        q_reg[i] = __half2float(q_h[i]) * scale;
+        qf[i] = __half2float(q_h[i]) * scale;
+        q_amax = fmaxf(q_amax, fabsf(qf[i]));
         o_reg[i] = 0.0f;
     }
+    q_amax = fmaxf(q_amax, __shfl_xor(q_amax, 1, 32));
+    q_amax = fmaxf(q_amax, __shfl_xor(q_amax, 2, 32));
+    const float q_d   = q_amax * (1.0f / 127.0f);
+    const float q_inv = (q_amax > 0.0f) ? (127.0f / q_amax) : 0.0f;
+    auto pack4_i8 = [&](float a, float b, float c, float d) -> int32_t {
+        uint32_t b0 = static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(a * q_inv)))));
+        uint32_t b1 = static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(b * q_inv)))));
+        uint32_t b2 = static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(c * q_inv)))));
+        uint32_t b3 = static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(d * q_inv)))));
+        return static_cast<int32_t>(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+    };
+    const int32_t q_i0 = pack4_i8(qf[0], qf[1], qf[2], qf[3]);
+    const int32_t q_i1 = pack4_i8(qf[4], qf[5], qf[6], qf[7]);
 
     float m = -1e30f, l = 0.0f;
     const int tid = threadIdx.x; // 0..383
 
-    // Wave-separated K/V INT8 -> FP16 LDS load: each uint4 = 16 int8s -> 16 halfs!
-    // 8 KV vectors * 16 uint4s = 128 uint4s (< 192 threads -> 1 single iteration!)
+    // Zero-dequant raw INT8 global->LDS copy + hardware v_dot4_i32_i8 (sdot4) Q*K!
     for (int s0 = s_beg; s0 < s_end; s0 += kTileKV) {
         const int n_kv_tile = min(kTileKV, s_end - s0);
         if (tid < 192) {
             if (tid < n_kv_tile * 16) {
                 const int ti = tid >> 4;
                 const int c16 = (tid & 15) << 4;
-                const int blk = c16 >> 5;
                 const size_t pos = static_cast<size_t>(s0 + ti);
-                const float d = __half2float(ks_base[pos * 8 + blk]);
-                const uint4 raw = *reinterpret_cast<const uint4*>(kq_base + pos * hd + c16);
-                const int8_t* qp = reinterpret_cast<const int8_t*>(&raw);
-                #pragma unroll
-                for (int i = 0; i < 16; ++i) s_k[ti][c16 + i] = __float2half(d * float(qp[i]));
+                *reinterpret_cast<uint4*>(&s_k[ti][c16]) = *reinterpret_cast<const uint4*>(kq_base + pos * hd + c16);
+                if ((c16 & 31) == 0) s_ks[ti][c16 >> 5] = __half2float(ks_base[pos * 8 + (c16 >> 5)]);
             }
         } else {
             const int vtid = tid - 192;
             if (vtid < n_kv_tile * 16) {
                 const int ti = vtid >> 4;
                 const int c16 = (vtid & 15) << 4;
-                const int blk = c16 >> 5;
                 const size_t pos = static_cast<size_t>(s0 + ti);
-                const float d = __half2float(vs_base[pos * 8 + blk]);
-                const uint4 raw = *reinterpret_cast<const uint4*>(vq_base + pos * hd + c16);
-                const int8_t* qp = reinterpret_cast<const int8_t*>(&raw);
-                #pragma unroll
-                for (int i = 0; i < 16; ++i) s_v[ti][c16 + i] = __float2half(d * float(qp[i]));
+                *reinterpret_cast<uint4*>(&s_v[ti][c16]) = *reinterpret_cast<const uint4*>(vq_base + pos * hd + c16);
+                if ((c16 & 31) == 0) s_vs[ti][c16 >> 5] = __half2float(vs_base[pos * 8 + (c16 >> 5)]);
             }
         }
         __syncthreads();
 
         for (int ti = 0; ti < n_kv_tile; ++ti) {
-            const uint4 k_raw = *reinterpret_cast<const uint4*>(s_k[ti] + vec_off);
-            const uint4 v_raw = *reinterpret_cast<const uint4*>(s_v[ti] + vec_off);
-            const __half* k_h = reinterpret_cast<const __half*>(&k_raw);
-            const __half* v_h = reinterpret_cast<const __half*>(&v_raw);
-            float qk = 0.0f;
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) qk = fmaf(q_reg[i], __half2float(k_h[i]), qk);
-            const float score = wave32_sum(qk);
+            const uint2 k_u2 = *reinterpret_cast<const uint2*>(&s_k[ti][vec_off]);
+            const uint2 v_u2 = *reinterpret_cast<const uint2*>(&s_v[ti][vec_off]);
+            int32_t dot_i = __builtin_amdgcn_sudot4(true, q_i0, true, static_cast<int32_t>(k_u2.x), 0, false);
+            dot_i = __builtin_amdgcn_sudot4(true, q_i1, true, static_cast<int32_t>(k_u2.y), dot_i, false);
+            const float score = wave32_sum(float(dot_i) * (q_d * s_ks[ti][blk]));
             const float m_new = fmaxf(m, score);
             const float alpha = __expf(m - m_new);
             const float p     = __expf(score - m_new);
             l = l * alpha + p;
             m = m_new;
+            const float pv = p * s_vs[ti][blk];
+            const int8_t* v_i8 = reinterpret_cast<const int8_t*>(&v_u2);
             #pragma unroll
-            for (int i = 0; i < 8; ++i) o_reg[i] = fmaf(p, __half2float(v_h[i]), o_reg[i] * alpha);
+            for (int i = 0; i < 8; ++i) o_reg[i] = fmaf(pv, float(v_i8[i]), o_reg[i] * alpha);
         }
         __syncthreads();
     }
