@@ -249,6 +249,8 @@ private:
     __half*    s_x_fp16_ = nullptr;     // [2560]
     BlockQ8_1* s_x_q8_1_ = nullptr;     // [80] (3.84 KB for 8060S Cold MoE sudot4!)
     __half*    s_cold_out_ = nullptr;   // [2560]
+    uint32_t*  s_sync_flag_ = nullptr;  // GPU-to-GPU direct stream wait/write flag
+    uint32_t   helper_sync_seq_ = 0;
     int32_t* s_router_ids_ = nullptr;   // [10]
     float*   s_router_w_ = nullptr;     // [10]
     int32_t* s_cold_ids_ = nullptr;     // [10]

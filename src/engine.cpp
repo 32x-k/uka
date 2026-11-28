@@ -841,6 +841,9 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     s_ple_emb_host_  = static_cast<float*>(take(H * sizeof(float)));
     s_next_tok_      = static_cast<int32_t*>(take(sizeof(int32_t)));
     s_pos_           = static_cast<int32_t*>(take(sizeof(int32_t)));
+    s_sync_flag_     = static_cast<uint32_t*>(take(sizeof(uint32_t)));
+    *s_sync_flag_    = 0;
+    helper_sync_seq_ = 0;
 
     kernels::set_uka_q8_x_scratch(d_x_q8_, d_x_d_);
     reset_state();
@@ -1504,7 +1507,8 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
                 lw.exp_down_type, lw.cold_down_base,
                 dev1_ptr(s_x_q8_1_), dev1_ptr(s_x_fp16_), cold_args, h8060_inter_, dev1_ptr(s_cold_out_),
                 H, FFN, k_cold, hs);
-            hipEventRecord(ev_helper_, hs);
+            const uint32_t sync_seq = ++helper_sync_seq_;
+            hipStreamWriteValue32(hs, dev1_ptr(s_sync_flag_), sync_seq, 0);
             hipSetDevice(rt_.primary().id);
         }
 
@@ -1522,11 +1526,9 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
                 H, FFN, k_hot, ps);
         }
 
-        // Spin-wait for 8060S cold experts (returns only 5 KB FP16!) and combine
+        // GPU-to-GPU direct wait for 8060S cold experts (zero CPU spin!)
         if (k_cold > 0 && rt_.has_helper()) {
-            while (hipEventQuery(ev_helper_) == hipErrorNotReady) {
-                _mm_pause();
-            }
+            hipStreamWaitValue32(ps, dev0_ptr(s_sync_flag_), helper_sync_seq_, hipStreamWaitValueGte);
         }
         total_hot += k_hot; total_cold += k_cold;
         kernels::launch_moe_combine_and_gr_write(d_sh_out_, d_hot_out_, dev0_ptr(s_cold_out_),
@@ -2868,7 +2870,8 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
             int8_t* vs_cold_q8 = reinterpret_cast<int8_t*>(vs_cold_fp16_);
             __half* vs_cold_sc = reinterpret_cast<__half*>(vs_cold_q8 + size_t(T) * H);
             kernels::launch_f32_to_q8_32_batch(vc_out_f32_, to_d1(vs_cold_q8), to_d1(vs_cold_sc), T * H, hs);
-            hipEventRecord(ev_helper_, hs);
+            const uint32_t sync_seq = ++helper_sync_seq_;
+            hipStreamWriteValue32(hs, dev1_ptr(s_sync_flag_), sync_seq, 0);
             hipSetDevice(rt_.primary().id);
         }
 
@@ -2892,7 +2895,7 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
         }
 
         if (n_cold_g > 0 && rt_.has_helper()) {
-            while (hipEventQuery(ev_helper_) == hipErrorNotReady) _mm_pause();
+            hipStreamWaitValue32(ps, dev0_ptr(s_sync_flag_), helper_sync_seq_, hipStreamWaitValueGte);
             int8_t* vs_cold_q8 = reinterpret_cast<int8_t*>(vs_cold_fp16_);
             __half* vs_cold_sc = reinterpret_cast<__half*>(vs_cold_q8 + size_t(T) * H);
             kernels::launch_q8_32_add_to_fp32(vb_sh_out_, to_d0(vs_cold_q8), to_d0(vs_cold_sc), T * H, ps);
