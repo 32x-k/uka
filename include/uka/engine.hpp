@@ -8,6 +8,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -66,8 +67,11 @@ public:
     UkaEngine(const UkaEngine&) = delete;
     UkaEngine& operator=(const UkaEngine&) = delete;
 
-    bool load(const std::string& model_dir, int max_seq, int hot_experts_per_layer, std::string& err, bool kv_int8 = false);
+    bool load(const std::string& model_dir, int max_seq, int hot_experts_per_layer, std::string& err, bool kv_int8 = false, bool hot_uniform = false);
     void unload();
+
+    // Optional zero-overhead Expert Routing Profiler (--expert-trace <path>); no GPU syncs
+    bool open_expert_trace(const std::string& path, std::string& err);
     void reset_state();
 
     // Run one token step and return greedy next token ID
@@ -111,6 +115,7 @@ private:
     bool kv_int8_ = false;
     uint8_t* d_ban_mask_ = nullptr; // optional [vocab_size] 242 KB Chinese token ban mask on R9700 VRAM
     float ban_penalty_ = 0.0f;
+    FILE* expert_trace_fp_ = nullptr; // optional --expert-trace CSV profiler (null = 0 overhead)
 
     // Global weights on R9700 VRAM
     DeviceTensor w_token_embd_;

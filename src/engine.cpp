@@ -115,6 +115,10 @@ void UkaEngine::save_hot_profile() const {
 
 void UkaEngine::unload() {
     save_hot_profile();
+    if (expert_trace_fp_) {
+        std::fclose(expert_trace_fp_);
+        expert_trace_fp_ = nullptr;
+    }
     destroy_graphs();
     free_verify_scratch();
     mtp_.unload();
@@ -208,7 +212,23 @@ bool UkaEngine::upload_tensor(const std::string& name, DeviceTensor& dst, std::s
     return true;
 }
 
-bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_per_layer, std::string& err, bool kv_int8) {
+bool UkaEngine::open_expert_trace(const std::string& path, std::string& err) {
+    if (expert_trace_fp_) {
+        std::fclose(expert_trace_fp_);
+        expert_trace_fp_ = nullptr;
+    }
+    if (path.empty()) return true;
+    expert_trace_fp_ = std::fopen(path.c_str(), "w");
+    if (!expert_trace_fp_) {
+        err = "Failed to open expert trace file for writing: " + path;
+        return false;
+    }
+    std::fprintf(expert_trace_fp_, "mode,pos,batch_T,layer,k_hot,k_cold,hot_uniq,cold_uniq,eids\n");
+    std::fprintf(stderr, "[uka] Expert Routing Profiler enabled -> %s\n", path.c_str());
+    return true;
+}
+
+bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_per_layer, std::string& err, bool kv_int8, bool hot_uniform) {
     unload();
     max_seq_ = max_seq;
     hot_per_layer_ = hot_experts_per_layer;
@@ -286,22 +306,109 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         }
     }
 
+    // Compute per-layer hot-expert allocation:
+    //   Default: Latency-Aware Non-Uniform Placement (optimizing critical-path E[max(T_R9700, T_8060S)]
+    //   across all 48 layers within the exact same total VRAM slot budget = n_layers * hot_per_layer_).
+    //   Falls back to uniform if --hot-uniform is passed or profile has no observations yet.
+    const int n_exp_cfg = static_cast<int>(cfg.expert_count);
+    const int n_hot_uniform = std::min<int>(std::max<int>(0, hot_per_layer_), n_exp_cfg);
+    std::vector<int> layer_n_hot(n_layers, n_hot_uniform);
+    if (!hot_uniform && n_hot_uniform > 0 && n_hot_uniform < n_exp_cfg) {
+        uint64_t total_obs = 0;
+        for (uint64_t c : expert_counts_) total_obs += c;
+        if (total_obs > 0) {
+            const int K = static_cast<int>(cfg.expert_used_count); // 10
+            // Exact binomial critical-path expectation:
+            //   R9700 runs (K - c) hot experts (~4 us each) in parallel with
+            //   8060S running c cold experts (0 us if c==0, else 35 us sync + 18 us * c).
+            double binom[16] = {};
+            binom[0] = 1.0;
+            for (int i = 1; i <= K && i < 16; ++i) {
+                binom[i] = binom[i - 1] * double(K - i + 1) / double(i);
+            }
+            auto layer_lat = [&](double ph) -> double {
+                ph = std::clamp(ph, 0.0, 1.0);
+                const double pc = 1.0 - ph;
+                double e = 0.0;
+                double pc_pow = 1.0;
+                for (int c = 0; c <= K && c < 16; ++c) {
+                    const double ph_pow = std::pow(ph, K - c);
+                    const double pr = binom[c] * pc_pow * ph_pow;
+                    const double t_r9700 = double(K - c) * 4.0;
+                    const double t_8060s = (c > 0) ? (35.0 + double(c) * 18.0) : 0.0;
+                    e += pr * std::max(t_r9700, t_8060s);
+                    pc_pow *= pc;
+                }
+                return e;
+            };
+
+            std::vector<std::vector<double>> cum(n_layers, std::vector<double>(n_exp_cfg + 1, 0.0));
+            double uni_hit_sum = 0.0;
+            for (int l = 0; l < n_layers; ++l) {
+                std::vector<uint64_t> sc(expert_counts_.begin() + size_t(l) * n_exp_cfg,
+                                         expert_counts_.begin() + size_t(l + 1) * n_exp_cfg);
+                std::sort(sc.begin(), sc.end(), std::greater<uint64_t>());
+                double ltot = 0.0;
+                for (uint64_t v : sc) ltot += double(v);
+                if (ltot <= 0.0) ltot = 1.0;
+                double acc = 0.0;
+                for (int r = 0; r < n_exp_cfg; ++r) {
+                    acc += double(sc[r]) / ltot;
+                    cum[l][r + 1] = std::min(1.0, acc);
+                }
+                uni_hit_sum += cum[l][n_hot_uniform];
+            }
+
+            // Greedy marginal critical-path latency saving allocation across all layers
+            std::fill(layer_n_hot.begin(), layer_n_hot.end(), 0);
+            std::vector<double> gain(n_layers, 0.0);
+            for (int l = 0; l < n_layers; ++l) {
+                gain[l] = layer_lat(cum[l][0]) - layer_lat(cum[l][1]);
+            }
+            const int total_budget = n_layers * n_hot_uniform;
+            for (int s = 0; s < total_budget; ++s) {
+                int best_l = 0;
+                double best_g = -1e18;
+                for (int l = 0; l < n_layers; ++l) {
+                    if (layer_n_hot[l] < n_exp_cfg && gain[l] > best_g) {
+                        best_g = gain[l];
+                        best_l = l;
+                    }
+                }
+                const int nh = ++layer_n_hot[best_l];
+                gain[best_l] = (nh < n_exp_cfg) ? (layer_lat(cum[best_l][nh]) - layer_lat(cum[best_l][nh + 1])) : -1e18;
+            }
+
+            int min_h = n_exp_cfg, max_h = 0;
+            double opt_hit_sum = 0.0;
+            for (int l = 0; l < n_layers; ++l) {
+                min_h = std::min(min_h, layer_n_hot[l]);
+                max_h = std::max(max_h, layer_n_hot[l]);
+                opt_hit_sum += cum[l][layer_n_hot[l]];
+            }
+            std::fprintf(stderr,
+                         "[uka] Latency-aware hot-expert placement: %d slots (min=%d, max=%d/layer, avg hit %.2f%% -> %.2f%%)\n",
+                         total_budget, min_h, max_h,
+                         100.0 * uni_hit_sum / n_layers, 100.0 * opt_hit_sum / n_layers);
+            std::fflush(stderr);
+        }
+    }
+
     // Compute max per-layer hot expert staged size for double-buffered pinned host staging
     auto align256 = [](size_t v) -> size_t { return (v + 255ULL) & ~255ULL; };
     size_t max_stage_bytes = 0;
-    const int n_hot_max = std::min<int>(hot_per_layer_, static_cast<int>(cfg.expert_count));
-    if (n_hot_max > 0) {
-        for (int l = 0; l < n_layers; ++l) {
-            std::string pfx = "blk." + std::to_string(l) + ".";
-            const GgufTensor* tg = model_.find(pfx + "ffn_gate_exps.weight");
-            const GgufTensor* tu = model_.find(pfx + "ffn_up_exps.weight");
-            const GgufTensor* td = model_.find(pfx + "ffn_down_exps.weight");
-            if (!tg || !tu || !td) continue;
-            const size_t hg = align256(size_t(n_hot_max) * tensor_nbytes(tg->type, H, FFN));
-            const size_t hu = align256(size_t(n_hot_max) * tensor_nbytes(tu->type, H, FFN));
-            const size_t hd = align256(size_t(n_hot_max) * tensor_nbytes(td->type, FFN, H));
-            max_stage_bytes = std::max(max_stage_bytes, hg + hu + hd);
-        }
+    for (int l = 0; l < n_layers; ++l) {
+        const int nh = layer_n_hot[l];
+        if (nh <= 0) continue;
+        std::string pfx = "blk." + std::to_string(l) + ".";
+        const GgufTensor* tg = model_.find(pfx + "ffn_gate_exps.weight");
+        const GgufTensor* tu = model_.find(pfx + "ffn_up_exps.weight");
+        const GgufTensor* td = model_.find(pfx + "ffn_down_exps.weight");
+        if (!tg || !tu || !td) continue;
+        const size_t hg = align256(size_t(nh) * tensor_nbytes(tg->type, H, FFN));
+        const size_t hu = align256(size_t(nh) * tensor_nbytes(tu->type, H, FFN));
+        const size_t hd = align256(size_t(nh) * tensor_nbytes(td->type, FFN, H));
+        max_stage_bytes = std::max(max_stage_bytes, hg + hu + hd);
     }
 
     uint8_t* stage_buf[2] = {nullptr, nullptr};
@@ -488,7 +595,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         lw.cold_down_base = td->ptr;
 
         lw.hot_slot.assign(cfg.expert_count, -1);
-        const int n_hot = std::min<int>(hot_per_layer_, static_cast<int>(cfg.expert_count));
+        const int n_hot = layer_n_hot[l];
         if (n_hot > 0) {
             std::vector<int> order(cfg.expert_count);
             std::iota(order.begin(), order.end(), 0);
@@ -1111,6 +1218,13 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
                 cold_args.w[k_cold]   = w;
                 ++k_cold;
             }
+        }
+        if (expert_trace_fp_) {
+            std::fprintf(expert_trace_fp_, "decode,%d,1,%d,%d,%d,%d,%d,", cur_pos_, l, k_hot, k_cold, k_hot, k_cold);
+            for (int i = 0; i < k_used; ++i) {
+                std::fprintf(expert_trace_fp_, "%s%d", (i ? ";" : ""), s_router_ids_[i]);
+            }
+            std::fputc('\n', expert_trace_fp_);
         }
 
         // Launch 8060S Cold Experts FIRST (runs in parallel with R9700 Shared + Hot Experts!)
@@ -2345,6 +2459,13 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
                 vs_coff_[++n_cold_g] = cold_p;
             }
             b_head[eid] = -1; // O(n_act) reset!
+        }
+        if (expert_trace_fp_) {
+            std::fprintf(expert_trace_fp_, "verify,%d,%d,%d,%d,%d,%d,%d,", cur_pos_, T, l, hot_p, cold_p, n_hot_g, n_cold_g);
+            for (int ai = 0; ai < n_act; ++ai) {
+                std::fprintf(expert_trace_fp_, "%s%d", (ai ? ";" : ""), b_active[ai]);
+            }
+            std::fputc('\n', expert_trace_fp_);
         }
 
         if (n_cold_g > 0 && rt_.has_helper()) {
