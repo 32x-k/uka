@@ -1380,12 +1380,15 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
 // ============================================================================
 
 void UkaEngine::destroy_verify_graphs() {
-    for (auto g : v_pre_graphs_) if (g) hipGraphExecDestroy(g);
-    v_pre_graphs_.clear();
-    for (auto g : v_sh_graphs_) if (g) hipGraphExecDestroy(g);
-    v_sh_graphs_.clear();
-    if (v_lm_graph_) { hipGraphExecDestroy(v_lm_graph_); v_lm_graph_ = nullptr; }
-    verify_graph_T_ = 0;
+    for (int t = 0; t <= kMaxVerifyT; ++t) {
+        auto& gs = v_graphs_[t];
+        for (auto g : gs.pre) if (g) hipGraphExecDestroy(g);
+        gs.pre.clear();
+        for (auto g : gs.sh) if (g) hipGraphExecDestroy(g);
+        gs.sh.clear();
+        if (gs.lm) { hipGraphExecDestroy(gs.lm); gs.lm = nullptr; }
+        gs.ready = false;
+    }
 }
 
 void UkaEngine::free_verify_scratch() {
@@ -1414,7 +1417,9 @@ void UkaEngine::free_verify_scratch() {
 
 bool UkaEngine::init_verify_scratch(int graph_T, std::string& err) {
     if (verify_ready_) {
-        if (verify_graph_T_ != graph_T) build_verify_graphs(graph_T);
+        if (graph_T >= 1 && graph_T <= kMaxVerifyT && !v_graphs_[graph_T].ready) {
+            build_verify_graphs(graph_T);
+        }
         return true;
     }
 
@@ -1555,12 +1560,18 @@ bool UkaEngine::load_mtp(const std::string& mtp_gguf_path, int n_draft, std::str
 
 bool UkaEngine::load_dflash2(const std::string& dflash2_dir, int n_draft, std::string& err) {
     dflash2_n_draft_ = std::max(1, std::min(15, n_draft));
+    dflash2_burst_streak_ = 0;
     if (!dflash2_.load(dflash2_dir,
                        w_token_embd_.ptr, w_output_.type, w_output_.ptr,
                        static_cast<int>(tok_.vocab_size()), rt_.primary().id, err)) {
         return false;
     }
-    return init_verify_scratch(dflash2_n_draft_ + 1, err);
+    if (!init_verify_scratch(dflash2_n_draft_ + 1, err)) return false;
+    // Pre-build HIP graphs for adaptive verify sizes T in {2, 3, 4, 6, 8}!
+    for (int t : {2, 3, 4, 6, 8}) {
+        if (t <= dflash2_n_draft_ + 1 && !v_graphs_[t].ready) build_verify_graphs(t);
+    }
+    return true;
 }
 
 void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps) {
@@ -1728,41 +1739,50 @@ void UkaEngine::record_verify_lm(int T, hipStream_t ps) {
 }
 
 void UkaEngine::build_verify_graphs(int T) {
-    destroy_verify_graphs();
-    if (std::getenv("UKA_NO_GRAPH") != nullptr) return;
+    if (T <= 0 || T > kMaxVerifyT || std::getenv("UKA_NO_GRAPH") != nullptr) return;
+    auto& gs = v_graphs_[T];
+    if (gs.ready) return;
     hipSetDevice(rt_.primary().id);
     hipStream_t ps = rt_.primary_stream();
     const int n_layers = static_cast<int>(layers_.size());
-    v_pre_graphs_.assign(n_layers, nullptr);
-    v_sh_graphs_.assign(n_layers, nullptr);
+    gs.pre.assign(n_layers, nullptr);
+    gs.sh.assign(n_layers, nullptr);
+    auto fail_cleanup = [&]() {
+        for (auto g : gs.pre) if (g) hipGraphExecDestroy(g);
+        gs.pre.clear();
+        for (auto g : gs.sh) if (g) hipGraphExecDestroy(g);
+        gs.sh.clear();
+        if (gs.lm) { hipGraphExecDestroy(gs.lm); gs.lm = nullptr; }
+        gs.ready = false;
+    };
     for (int l = 0; l < n_layers; ++l) {
         hipGraph_t g = nullptr;
-        if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) != hipSuccess) { destroy_verify_graphs(); return; }
+        if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) != hipSuccess) { fail_cleanup(); return; }
         record_verify_layer_pre(l, T, ps);
-        if (hipStreamEndCapture(ps, &g) != hipSuccess || !g) { destroy_verify_graphs(); return; }
-        if (hipGraphInstantiate(&v_pre_graphs_[l], g, nullptr, nullptr, 0) != hipSuccess) {
-            hipGraphDestroy(g); destroy_verify_graphs(); return;
+        if (hipStreamEndCapture(ps, &g) != hipSuccess || !g) { fail_cleanup(); return; }
+        if (hipGraphInstantiate(&gs.pre[l], g, nullptr, nullptr, 0) != hipSuccess) {
+            hipGraphDestroy(g); fail_cleanup(); return;
         }
         hipGraphDestroy(g);
 
         hipGraph_t sg = nullptr;
-        if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) != hipSuccess) { destroy_verify_graphs(); return; }
+        if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) != hipSuccess) { fail_cleanup(); return; }
         record_verify_layer_shared(l, T, ps);
-        if (hipStreamEndCapture(ps, &sg) != hipSuccess || !sg) { destroy_verify_graphs(); return; }
-        if (hipGraphInstantiate(&v_sh_graphs_[l], sg, nullptr, nullptr, 0) != hipSuccess) {
-            hipGraphDestroy(sg); destroy_verify_graphs(); return;
+        if (hipStreamEndCapture(ps, &sg) != hipSuccess || !sg) { fail_cleanup(); return; }
+        if (hipGraphInstantiate(&gs.sh[l], sg, nullptr, nullptr, 0) != hipSuccess) {
+            hipGraphDestroy(sg); fail_cleanup(); return;
         }
         hipGraphDestroy(sg);
     }
     hipGraph_t lg = nullptr;
-    if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) != hipSuccess) { destroy_verify_graphs(); return; }
+    if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) != hipSuccess) { fail_cleanup(); return; }
     record_verify_lm(T, ps);
-    if (hipStreamEndCapture(ps, &lg) != hipSuccess || !lg) { destroy_verify_graphs(); return; }
-    if (hipGraphInstantiate(&v_lm_graph_, lg, nullptr, nullptr, 0) != hipSuccess) {
-        hipGraphDestroy(lg); destroy_verify_graphs(); return;
+    if (hipStreamEndCapture(ps, &lg) != hipSuccess || !lg) { fail_cleanup(); return; }
+    if (hipGraphInstantiate(&gs.lm, lg, nullptr, nullptr, 0) != hipSuccess) {
+        hipGraphDestroy(lg); fail_cleanup(); return;
     }
     hipGraphDestroy(lg);
-    verify_graph_T_ = T;
+    gs.ready = true;
 }
 
 bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vector<int32_t>& out_preds, std::string& err) {
@@ -1780,7 +1800,7 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
     const int k_used   = static_cast<int>(cfg.expert_used_count);
     const int n_exp    = static_cast<int>(cfg.expert_count);
     const int n_layers = static_cast<int>(cfg.block_count);
-    const bool use_vg  = (verify_graph_T_ == T);
+    const bool use_vg  = v_graphs_[T].ready;
 
     hipSetDevice(rt_.primary().id);
     hipStream_t ps = rt_.primary_stream();
@@ -1831,7 +1851,7 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
     for (int l = 0; l < n_layers; ++l) {
         const auto& lw = layers_[l];
         if (use_vg) {
-            hipGraphLaunch(v_pre_graphs_[l], ps);
+            hipGraphLaunch(v_graphs_[T].pre[l], ps);
         } else {
             record_verify_layer_pre(l, T, ps);
         }
@@ -1900,7 +1920,7 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
         }
 
         if (use_vg) {
-            hipGraphLaunch(v_sh_graphs_[l], ps);
+            hipGraphLaunch(v_graphs_[T].sh[l], ps);
         } else {
             record_verify_layer_shared(l, T, ps);
         }
@@ -1932,7 +1952,7 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
     }
 
     if (use_vg) {
-        hipGraphLaunch(v_lm_graph_, ps);
+        hipGraphLaunch(v_graphs_[T].lm, ps);
     } else {
         record_verify_lm(T, ps);
     }
@@ -2017,15 +2037,43 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
     auto now_ms = []() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     double t0 = prof ? now_ms() : 0.0;
 
-    // ---- DFlash2 Parallel Block-Diffusion Speculative Path ----
+    // ---- DFlash2 Parallel Block-Diffusion Speculative Path (with Adaptive Verify Length!) ----
     if (dflash2_.is_loaded()) {
-        const int K = std::min(dflash2_n_draft_, avail - 1);
+        const int K_draft = std::min(dflash2_n_draft_, avail - 1);
         std::vector<int32_t> drafts;
         std::vector<float> confs;
-        if (!dflash2_.draft_block(K, pos0, cur_tok, drafts, confs, ps, err)) {
+        if (!dflash2_.draft_block(K_draft, pos0, cur_tok, drafts, confs, ps, err)) {
             return false;
         }
         double t1 = prof ? now_ms() : 0.0;
+
+        // Confidence-driven Adaptive Verify Budget: maximize E[tokens] / verify_cost(T) over graphed T!
+        int K = K_draft;
+        if (K_draft >= 3) {
+            auto verify_cost = [](int T) -> double {
+                static constexpr double kCosts[9] = {0.0, 24.0, 30.0, 36.5, 43.0, 53.0, 63.0, 72.0, 81.0};
+                return (T <= 8) ? kCosts[T] : (81.0 + 8.5 * double(T - 8));
+            };
+            double survival = 1.0;
+            double exp_toks = 1.0;
+            double best_eff = 0.0;
+            int best_T = std::min(4, K_draft + 1);
+            for (int p = 0; p < K_draft; ++p) {
+                const double q = std::clamp(double(confs[p]), 0.01, 0.995);
+                survival *= q;
+                exp_toks += survival;
+                const int T_cand = p + 2;
+                // Prefer pre-graphed T in {2, 3, 4, 6, 8} or K_draft + 1
+                if (v_graphs_[T_cand].ready || T_cand == K_draft + 1) {
+                    const double eff = exp_toks / verify_cost(T_cand);
+                    if (eff > best_eff) {
+                        best_eff = eff;
+                        best_T = T_cand;
+                    }
+                }
+            }
+            K = best_T - 1;
+        }
 
         std::vector<int32_t> verify_toks;
         verify_toks.reserve(K + 1);

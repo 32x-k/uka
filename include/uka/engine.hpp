@@ -277,11 +277,15 @@ private:
     float*   vs_ple_host_  = nullptr;
     int32_t* vs_preds_     = nullptr;
     int32_t* vs_pos0_      = nullptr;
-    // HIP Graphs for zero-overhead verification!
-    int verify_graph_T_ = 0;
-    std::vector<hipGraphExec_t> v_pre_graphs_;
-    std::vector<hipGraphExec_t> v_sh_graphs_;
-    hipGraphExec_t v_lm_graph_ = nullptr;
+    // Multi-T HIP Graphs for zero-overhead verification (MTP T=4, DFlash2 adaptive T=2,3,4,6,8,16)!
+    struct VerifyGraphSet {
+        bool ready = false;
+        std::vector<hipGraphExec_t> pre;
+        std::vector<hipGraphExec_t> sh;
+        hipGraphExec_t lm = nullptr;
+    };
+    VerifyGraphSet v_graphs_[kMaxVerifyT + 1];
+    int dflash2_burst_streak_ = 0;
     bool init_verify_scratch(int graph_T, std::string& err);
     void build_verify_graphs(int T);
     void destroy_verify_graphs();
