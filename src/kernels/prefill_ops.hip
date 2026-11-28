@@ -194,81 +194,6 @@ __global__ void gemm_wmma_64x64x32_kernel(
     }
 }
 
-#if defined(__gfx1201__)
-using packed_i8x8 = int __attribute__((ext_vector_type(2)));
-using i32x8 = int __attribute__((ext_vector_type(8)));
-
-__device__ __forceinline__ void accumulate_q8_block(
-    packed_i8x8 a0, packed_i8x8 a1, packed_i8x8 b0, packed_i8x8 b1,
-    float8 dx, float dw, float8& c) {
-    i32x8 sum = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b0, i32x8{}, false);
-    sum = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b1, sum, false);
-    c += __builtin_convertvector(sum, float8) * (dx * dw);
-}
-
-// Stage four adjacent scale blocks together so each wave reads contiguous K.
-__device__ __forceinline__ void gemm_uka_q8_i8_tile(
-    const void* W, const float* X, int T, int N, int K,
-    float8& c00, float8& c01, float8& c10, float8& c11) {
-    constexpr int blocks = 4;
-    __shared__ packed_i8x8 a[blocks][4][64], b[blocks][4][128];
-    __shared__ float dx[blocks][64], dw[blocks][128];
-    const auto* qs = static_cast<const int8_t*>(W);
-    const auto* scales = reinterpret_cast<const _Float16*>(qs + size_t(N) * K);
-    const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
-    const int chunk = tid % 4, block = tid / 4 % blocks;
-    const int m = wave / 4 * 32, n = wave % 4 * 32;
-    const int nb = K / 32;
-    for (int base = 0; base < nb; base += blocks) {
-        const int kb = base + block;
-        for (int row = tid / (4 * blocks); row < 64; row += 256 / (4 * blocks)) {
-            const int gm = blockIdx.y * 64 + row;
-            float8 x{};
-            if (gm < T && kb < nb)
-                __builtin_memcpy(&x, X + size_t(gm) * K + kb * 32 + chunk * 8, sizeof(x));
-            float peak = 0;
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) peak = fmaxf(peak, fabsf(x[j]));
-            peak = fmaxf(peak, __shfl_xor(peak, 1, 4));
-            peak = fmaxf(peak, __shfl_xor(peak, 2, 4));
-            const float scale = peak / 127.0f;
-            const float inv = peak > 0 ? 127.0f / peak : 0;
-            using bytes = signed char __attribute__((ext_vector_type(8)));
-            bytes q;
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) q[j] = static_cast<signed char>(rintf(x[j] * inv));
-            a[block][chunk][row] = __builtin_bit_cast(packed_i8x8, q);
-            if (chunk == 0) dx[block][row] = scale;
-        }
-        for (int row = tid / (4 * blocks); row < 128; row += 256 / (4 * blocks)) {
-            const int gn = blockIdx.x * 128 + row;
-            packed_i8x8 q{};
-            if (gn < N && kb < nb)
-                __builtin_memcpy(&q, qs + size_t(gn) * K + kb * 32 + chunk * 8, sizeof(q));
-            b[block][chunk][row] = q;
-            if (chunk == 0) dw[block][row] = gn < N && kb < nb ? float(scales[size_t(gn) * nb + kb]) : 0;
-        }
-        __syncthreads();
-        #pragma unroll
-        for (int k = 0; k < blocks; ++k) {
-            const int h = lane / 16, mr = m + lane % 16, nr = n + lane % 16;
-            float8 x0, x1;
-            __builtin_memcpy(&x0, &dx[k][m + h * 8], sizeof(x0));
-            __builtin_memcpy(&x1, &dx[k][m + h * 8 + 16], sizeof(x1));
-            const auto a00 = a[k][h][mr], a01 = a[k][h + 2][mr];
-            const auto a10 = a[k][h][mr + 16], a11 = a[k][h + 2][mr + 16];
-            const auto b00 = b[k][h][nr], b01 = b[k][h + 2][nr];
-            const auto b10 = b[k][h][nr + 16], b11 = b[k][h + 2][nr + 16];
-            accumulate_q8_block(a00, a01, b00, b01, x0, dw[k][nr], c00);
-            accumulate_q8_block(a00, a01, b10, b11, x0, dw[k][nr + 16], c01);
-            accumulate_q8_block(a10, a11, b00, b01, x1, dw[k][nr], c10);
-            accumulate_q8_block(a10, a11, b10, b11, x1, dw[k][nr + 16], c11);
-        }
-        __syncthreads();
-    }
-}
-#endif
-
 // High-intensity 64x128x32 WMMA Quantized GEMM: each wave computes 2x2 = 4 WMMAs per 16-K step (8 WMMAs per barrier!)
 template <int WMode>
 __global__ void gemm_wmma_64x128x32_kernel(
@@ -293,12 +218,6 @@ __global__ void gemm_wmma_64x128x32_kernel(
     float8 c10 = {0, 0, 0, 0, 0, 0, 0, 0};
     float8 c11 = {0, 0, 0, 0, 0, 0, 0, 0};
 
-#if defined(__gfx1201__)
-    if constexpr (WMode == 2) {
-        gemm_uka_q8_i8_tile(W, X, T, N, K, c00, c01, c10, c11);
-    } else
-#endif
-    {
     const int nb = K >> 5;
     const int load_r = tid >> 2;        // 0..63
     const int load_c = (tid & 3) << 3;  // 0, 8, 16, 24
@@ -394,8 +313,6 @@ __global__ void gemm_wmma_64x128x32_kernel(
 #endif
         }
         __syncthreads();
-    }
-
     }
 
     const int col0 = n0 + wave_n * 32 + (lane & 15);
