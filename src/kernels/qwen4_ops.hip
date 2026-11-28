@@ -2263,4 +2263,214 @@ void launch_shared_gate_up_swiglu_uka_q8(
                        wgq, wgs, wuq, wus, x, out, FFN, H);
 }
 
+namespace {
+
+__global__ void qsa_k_norm_rope_append_q8_kernel(
+    const float* __restrict__ k_raw,
+    const float* __restrict__ v_raw,
+    const float* __restrict__ k_norm,
+    int8_t* __restrict__ k_q8,
+    __half* __restrict__ k_sc,
+    int8_t* __restrict__ v_q8,
+    __half* __restrict__ v_sc,
+    int n_kv, int hd, int n_rot, const int32_t* __restrict__ pos_ptr, int max_seq, float freq_base, float eps) {
+    const int kvh  = blockIdx.x;
+    const int lane = threadIdx.x; // 0..31
+    if (kvh >= n_kv) return;
+    const int pos = *pos_ptr;
+    const float* kin = k_raw + static_cast<size_t>(kvh) * hd;
+    const float* vin = v_raw + static_cast<size_t>(kvh) * hd;
+
+    // 1. RMSNorm + NeoX RoPE on K (hd = 256, 8 blocks of 32)
+    float kv[8];
+    float sq = 0.0f;
+    #pragma unroll
+    for (int b = 0; b < 8; ++b) {
+        const float x = kin[b * 32 + lane];
+        kv[b] = x;
+        sq = fmaf(x, x, sq);
+    }
+    const float inv_rms = rsqrtf(wave32_sum(sq) / float(hd) + eps);
+    #pragma unroll
+    for (int b = 0; b < 8; ++b) kv[b] *= inv_rms * k_norm[b * 32 + lane];
+
+    // NeoX RoPE on first n_rot dims (n_rot = 64 -> half = 32 -> blocks 0 and 1!)
+    if (n_rot == 64) {
+        const float theta = float(pos) * powf(freq_base, -2.0f * float(lane) / float(n_rot));
+        float s, c;
+        sincosf(theta, &s, &c);
+        const float x0 = kv[0], x1 = kv[1];
+        kv[0] = x0 * c - x1 * s;
+        kv[1] = x1 * c + x0 * s;
+    }
+
+    const size_t row_idx = static_cast<size_t>(kvh) * max_seq + pos;
+    int8_t* kq_dst = k_q8 + row_idx * hd;
+    __half* ks_dst = k_sc + row_idx * 8;
+    int8_t* vq_dst = v_q8 + row_idx * hd;
+    __half* vs_dst = v_sc + row_idx * 8;
+
+    // 2. Per-32-element block symmetric INT8 quantization (1 wave = 32 lanes = 1 exact block!)
+    #pragma unroll
+    for (int b = 0; b < 8; ++b) {
+        const float ka = wave32_max(fabsf(kv[b]));
+        const float kd = ka / 127.0f;
+        const __half kd_h = __float2half(kd);
+        const float kdf = __half2float(kd_h);
+        const float kinv = (kdf > 0.0f) ? (1.0f / kdf) : 0.0f;
+        int kq = __float2int_rn(kv[b] * kinv);
+        kq_dst[b * 32 + lane] = static_cast<int8_t>(max(-127, min(127, kq)));
+        if (lane == 0) ks_dst[b] = kd_h;
+
+        const float vv = vin[b * 32 + lane];
+        const float va = wave32_max(fabsf(vv));
+        const float vd = va / 127.0f;
+        const __half vd_h = __float2half(vd);
+        const float vdf = __half2float(vd_h);
+        const float vinv = (vdf > 0.0f) ? (1.0f / vdf) : 0.0f;
+        int vq = __float2int_rn(vv * vinv);
+        vq_dst[b * 32 + lane] = static_cast<int8_t>(max(-127, min(127, vq)));
+        if (lane == 0) vs_dst[b] = vd_h;
+    }
+}
+
+__global__ void qsa_decode_splitk_q8_kernel(
+    const __half* __restrict__ q_fp16,
+    const int8_t* __restrict__ k_q8,
+    const __half* __restrict__ k_sc,
+    const int8_t* __restrict__ v_q8,
+    const __half* __restrict__ v_sc,
+    float* __restrict__ part_o,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    int n_head, int n_kv, int hd, const int32_t* __restrict__ pos_ptr, int max_seq, float scale) {
+    constexpr int kTileKV = 8;
+    const int kvh   = blockIdx.x;
+    const int split = blockIdx.y;
+    const int wave  = threadIdx.x >> 5;
+    const int lane  = threadIdx.x & 31;
+    const int gqa   = n_head / n_kv;
+    const int qh    = kvh * gqa + wave;
+    const int seq_len = (*pos_ptr) + 1;
+
+    const int chunk = (seq_len + kQsaDecodeSplits - 1) / kQsaDecodeSplits;
+    const int s_beg = split * chunk;
+    const int s_end = min(seq_len, s_beg + chunk);
+
+    const size_t ml_idx = static_cast<size_t>(split) * n_head + qh;
+    if (s_beg >= s_end) {
+        if (lane == 0) {
+            part_m[ml_idx] = -1e30f;
+            part_l[ml_idx] = 0.0f;
+        }
+        return;
+    }
+
+    __shared__ __half s_k[kTileKV][256];
+    __shared__ __half s_v[kTileKV][256];
+
+    const __half* q_ptr  = q_fp16 + static_cast<size_t>(qh) * hd;
+    const int8_t* kq_base = k_q8 + static_cast<size_t>(kvh) * max_seq * hd;
+    const __half* ks_base = k_sc + static_cast<size_t>(kvh) * max_seq * 8;
+    const int8_t* vq_base = v_q8 + static_cast<size_t>(kvh) * max_seq * hd;
+    const __half* vs_base = v_sc + static_cast<size_t>(kvh) * max_seq * 8;
+
+    float q_reg[8], o_reg[8];
+    const int vec_off = lane * 8;
+    const uint4 q_raw = *reinterpret_cast<const uint4*>(q_ptr + vec_off);
+    const __half* q_h = reinterpret_cast<const __half*>(&q_raw);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        q_reg[i] = __half2float(q_h[i]) * scale;
+        o_reg[i] = 0.0f;
+    }
+
+    float m = -1e30f, l = 0.0f;
+    const int tid = threadIdx.x; // 0..383
+
+    // Wave-separated K/V INT8 -> FP16 LDS load: each uint4 = 16 int8s -> 16 halfs!
+    // 8 KV vectors * 16 uint4s = 128 uint4s (< 192 threads -> 1 single iteration!)
+    for (int s0 = s_beg; s0 < s_end; s0 += kTileKV) {
+        const int n_kv_tile = min(kTileKV, s_end - s0);
+        if (tid < 192) {
+            if (tid < n_kv_tile * 16) {
+                const int ti = tid >> 4;
+                const int c16 = (tid & 15) << 4;
+                const int blk = c16 >> 5;
+                const size_t pos = static_cast<size_t>(s0 + ti);
+                const float d = __half2float(ks_base[pos * 8 + blk]);
+                const uint4 raw = *reinterpret_cast<const uint4*>(kq_base + pos * hd + c16);
+                const int8_t* qp = reinterpret_cast<const int8_t*>(&raw);
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) s_k[ti][c16 + i] = __float2half(d * float(qp[i]));
+            }
+        } else {
+            const int vtid = tid - 192;
+            if (vtid < n_kv_tile * 16) {
+                const int ti = vtid >> 4;
+                const int c16 = (vtid & 15) << 4;
+                const int blk = c16 >> 5;
+                const size_t pos = static_cast<size_t>(s0 + ti);
+                const float d = __half2float(vs_base[pos * 8 + blk]);
+                const uint4 raw = *reinterpret_cast<const uint4*>(vq_base + pos * hd + c16);
+                const int8_t* qp = reinterpret_cast<const int8_t*>(&raw);
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) s_v[ti][c16 + i] = __float2half(d * float(qp[i]));
+            }
+        }
+        __syncthreads();
+
+        for (int ti = 0; ti < n_kv_tile; ++ti) {
+            const uint4 k_raw = *reinterpret_cast<const uint4*>(s_k[ti] + vec_off);
+            const uint4 v_raw = *reinterpret_cast<const uint4*>(s_v[ti] + vec_off);
+            const __half* k_h = reinterpret_cast<const __half*>(&k_raw);
+            const __half* v_h = reinterpret_cast<const __half*>(&v_raw);
+            float qk = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) qk = fmaf(q_reg[i], __half2float(k_h[i]), qk);
+            const float score = wave32_sum(qk);
+            const float m_new = fmaxf(m, score);
+            const float alpha = __expf(m - m_new);
+            const float p     = __expf(score - m_new);
+            l = l * alpha + p;
+            m = m_new;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) o_reg[i] = fmaf(p, __half2float(v_h[i]), o_reg[i] * alpha);
+        }
+        __syncthreads();
+    }
+
+    float* po_ptr = part_o + ml_idx * hd + vec_off;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) po_ptr[i] = o_reg[i];
+    if (lane == 0) {
+        part_m[ml_idx] = m;
+        part_l[ml_idx] = l;
+    }
+}
+
+} // namespace
+
+void launch_qsa_k_norm_rope_append_q8(
+    const float* k_raw, const float* v_raw, const float* k_norm,
+    int8_t* k_q8, __half* k_sc, int8_t* v_q8, __half* v_sc,
+    int n_kv, int head_dim, int n_rot, const int32_t* pos_ptr,
+    int max_seq, float freq_base, float eps, hipStream_t stream) {
+    hipLaunchKernelGGL(qsa_k_norm_rope_append_q8_kernel, dim3(n_kv), dim3(32), 0, stream,
+                       k_raw, v_raw, k_norm, k_q8, k_sc, v_q8, v_sc, n_kv, head_dim, n_rot, pos_ptr, max_seq, freq_base, eps);
+}
+
+void launch_qsa_decode_attn_gated_q8(
+    const __half* q_fp16, const float* q_full,
+    const int8_t* k_q8, const __half* k_sc, const int8_t* v_q8, const __half* v_sc,
+    float* part_o, float* part_m, float* part_l, float* out_f32,
+    int n_head, int n_kv, int head_dim, const int32_t* pos_ptr,
+    int max_seq, float scale, hipStream_t stream) {
+    const int gqa = n_head / n_kv;
+    hipLaunchKernelGGL(qsa_decode_splitk_q8_kernel, dim3(n_kv, kQsaDecodeSplits), dim3(gqa * 32), 0, stream,
+                       q_fp16, k_q8, k_sc, v_q8, v_sc, part_o, part_m, part_l, n_head, n_kv, head_dim, pos_ptr, max_seq, scale);
+    hipLaunchKernelGGL(qsa_decode_splitk_merge_gated_kernel, dim3(n_head), dim3(32), 0, stream,
+                       part_o, part_m, part_l, q_full, out_f32, n_head, head_dim);
+}
+
 } // namespace uka::kernels

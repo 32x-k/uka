@@ -144,6 +144,20 @@ void launch_qsa_decode_attn_gated(
     float scale,
     hipStream_t stream);
 
+// Per-32-block INT8 KV Cache variants (--kv-int8: 47% less VRAM & nearly 2x less 128K KV bandwidth!)
+void launch_qsa_k_norm_rope_append_q8(
+    const float* k_raw, const float* v_raw, const float* k_norm,
+    int8_t* k_q8, __half* k_sc, int8_t* v_q8, __half* v_sc,
+    int n_kv, int head_dim, int n_rot, const int32_t* pos_ptr,
+    int max_seq, float freq_base, float eps, hipStream_t stream);
+
+void launch_qsa_decode_attn_gated_q8(
+    const __half* q_fp16, const float* q_full,
+    const int8_t* k_q8, const __half* k_sc, const int8_t* v_q8, const __half* v_sc,
+    float* part_o, float* part_m, float* part_l, float* out_f32,
+    int n_head, int n_kv, int head_dim, const int32_t* pos_ptr,
+    int max_seq, float scale, hipStream_t stream);
+
 // MoE ops
 void launch_router_top10(
     const float* logits,   // [512]

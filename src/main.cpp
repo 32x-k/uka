@@ -17,6 +17,7 @@ int main(int argc, char** argv) {
     int mtp_drafts = 3;
     std::string dflash2_dir;
     int dflash2_drafts = 7;
+    bool kv_int8 = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -30,12 +31,13 @@ int main(int argc, char** argv) {
         else if (a == "--mtp-drafts" && i + 1 < argc) mtp_drafts = std::atoi(argv[++i]);
         else if (a == "--dflash2" && i + 1 < argc) dflash2_dir = argv[++i];
         else if (a == "--dflash2-drafts" && i + 1 < argc) dflash2_drafts = std::atoi(argv[++i]);
+        else if (a == "--kv-int8") kv_int8 = true;
     }
 
     uka::UkaEngine engine;
     std::string err;
     auto t_load0 = std::chrono::steady_clock::now();
-    if (!engine.load(model_dir, max_seq, hot_experts, err)) {
+    if (!engine.load(model_dir, max_seq, hot_experts, err, kv_int8)) {
         std::fprintf(stderr, "[uka] Load failed: %s\n", err.c_str());
         return 1;
     }

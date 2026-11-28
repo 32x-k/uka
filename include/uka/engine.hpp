@@ -66,7 +66,7 @@ public:
     UkaEngine(const UkaEngine&) = delete;
     UkaEngine& operator=(const UkaEngine&) = delete;
 
-    bool load(const std::string& model_dir, int max_seq, int hot_experts_per_layer, std::string& err);
+    bool load(const std::string& model_dir, int max_seq, int hot_experts_per_layer, std::string& err, bool kv_int8 = false);
     void unload();
     void reset_state();
 
@@ -105,6 +105,7 @@ private:
     int cur_pos_ = 0;
     int32_t ple_prev_[2] = {-1, -1};
     int hot_per_layer_ = 0;
+    bool kv_int8_ = false;
 
     // Global weights on R9700 VRAM
     DeviceTensor w_token_embd_;
@@ -120,8 +121,12 @@ private:
     // Persistent recurrent & KV states on R9700 VRAM
     std::vector<float*> gdn_state_;      // per GDN layer: [128, 48, 128]
     std::vector<float*> gdn_conv_state_; // per GDN layer: [10240, 3]
-    std::vector<__half*> k_cache_;       // per QSA layer: [2, max_seq, 256]
-    std::vector<__half*> v_cache_;       // per QSA layer: [2, max_seq, 256]
+    std::vector<__half*> k_cache_;       // per QSA layer: [2, max_seq, 256] (FP16 mode)
+    std::vector<__half*> v_cache_;       // per QSA layer: [2, max_seq, 256] (FP16 mode)
+    std::vector<int8_t*> k_cache_q8_;    // per QSA layer: [2, max_seq, 256] (--kv-int8 mode)
+    std::vector<__half*> k_scale_q8_;    // per QSA layer: [2, max_seq, 8]
+    std::vector<int8_t*> v_cache_q8_;    // per QSA layer: [2, max_seq, 256]
+    std::vector<__half*> v_scale_q8_;    // per QSA layer: [2, max_seq, 8]
     float* ple_hist_dev_ = nullptr;      // [10240, 9]
 
     // Scratch buffers on R9700 VRAM

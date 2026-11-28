@@ -131,6 +131,10 @@ void UkaEngine::unload() {
     gdn_conv_state_.clear();
     k_cache_.clear();
     v_cache_.clear();
+    k_cache_q8_.clear();
+    k_scale_q8_.clear();
+    v_cache_q8_.clear();
+    v_scale_q8_.clear();
     model_.close();
     rt_.shutdown();
 }
@@ -184,10 +188,11 @@ bool UkaEngine::upload_tensor(const std::string& name, DeviceTensor& dst, std::s
     return true;
 }
 
-bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_per_layer, std::string& err) {
+bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_per_layer, std::string& err, bool kv_int8) {
     unload();
     max_seq_ = max_seq;
     hot_per_layer_ = hot_experts_per_layer;
+    kv_int8_ = kv_int8;
 
     if (!rt_.init(err)) return false;
     std::fprintf(stderr, "[uka] Primary: %s (%s, %.2f GiB) | Helper: %s (%s)\n",
@@ -226,10 +231,14 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     gdn_conv_state_.assign(n_layers, nullptr);
     k_cache_.assign(n_layers, nullptr);
     v_cache_.assign(n_layers, nullptr);
+    k_cache_q8_.assign(n_layers, nullptr);
+    k_scale_q8_.assign(n_layers, nullptr);
+    v_cache_q8_.assign(n_layers, nullptr);
+    v_scale_q8_.assign(n_layers, nullptr);
     load_hot_profile("/path/to/projects/uka/qwen38_hot.bin");
 
-    std::fprintf(stderr, "[uka] Uploading %d layers to R9700 VRAM (hot_experts/layer=%d)...\n",
-                 n_layers, hot_per_layer_);
+    std::fprintf(stderr, "[uka] Uploading %d layers to R9700 VRAM (hot_experts/layer=%d, kv=%s)...\n",
+                 n_layers, hot_per_layer_, kv_int8_ ? "INT8" : "FP16");
     std::fflush(stderr);
 
     for (int l = 0; l < n_layers; ++l) {
@@ -263,9 +272,19 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
                 return false;
             }
             const size_t kv_elems = size_t(cfg.head_count_kv) * max_seq_ * cfg.key_length;
-            if (!alloc_vram(k_cache_[l], kv_elems, vram_allocs_, err) ||
-                !alloc_vram(v_cache_[l], kv_elems, vram_allocs_, err)) {
-                return false;
+            if (kv_int8_) {
+                const size_t sc_elems = size_t(cfg.head_count_kv) * max_seq_ * (cfg.key_length / 32);
+                if (!alloc_vram(k_cache_q8_[l], kv_elems, vram_allocs_, err) ||
+                    !alloc_vram(k_scale_q8_[l], sc_elems, vram_allocs_, err) ||
+                    !alloc_vram(v_cache_q8_[l], kv_elems, vram_allocs_, err) ||
+                    !alloc_vram(v_scale_q8_[l], sc_elems, vram_allocs_, err)) {
+                    return false;
+                }
+            } else {
+                if (!alloc_vram(k_cache_[l], kv_elems, vram_allocs_, err) ||
+                    !alloc_vram(v_cache_[l], kv_elems, vram_allocs_, err)) {
+                    return false;
+                }
             }
         } else {
             if (!upload_tensor(pfx + "attn_qkv.weight", lw.attn_qkv, err) ||
@@ -554,14 +573,27 @@ void UkaEngine::record_layer_pre(int l, hipStream_t ps) {
             kernels::launch_gemv(lw.attn_v.type, lw.attn_v.ptr, d_mixed_, d_v_raw_, n_kv * hd, H, ps);
             kernels::launch_gemv(lw.attn_q.type, lw.attn_q.ptr, d_mixed_, d_q_full_, n_head * 2 * hd, H, ps);
         }
-        kernels::launch_qsa_k_norm_rope_append(d_k_raw_, d_v_raw_, static_cast<const float*>(lw.attn_k_norm.ptr),
-                                               k_cache_[l], v_cache_[l], n_kv, hd, static_cast<int>(cfg.rope_dim),
-                                               dev0_ptr(s_pos_), max_seq_, cfg.rope_freq_base, eps, ps);
-        kernels::launch_qsa_q_norm_rope(d_q_full_, static_cast<const float*>(lw.attn_q_norm.ptr), d_q_fp16_,
-                                        n_head, hd, static_cast<int>(cfg.rope_dim), dev0_ptr(s_pos_), cfg.rope_freq_base, eps, ps);
-        kernels::launch_qsa_decode_attn_gated(d_q_fp16_, d_q_full_, k_cache_[l], v_cache_[l],
-                                              d_qsa_part_o_, d_qsa_part_m_, d_qsa_part_l_, d_attn_out_,
-                                              n_head, n_kv, hd, dev0_ptr(s_pos_), max_seq_, 1.0f / std::sqrt(float(hd)), ps);
+        if (kv_int8_) {
+            kernels::launch_qsa_k_norm_rope_append_q8(d_k_raw_, d_v_raw_, static_cast<const float*>(lw.attn_k_norm.ptr),
+                                                      k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
+                                                      n_kv, hd, static_cast<int>(cfg.rope_dim),
+                                                      dev0_ptr(s_pos_), max_seq_, cfg.rope_freq_base, eps, ps);
+            kernels::launch_qsa_q_norm_rope(d_q_full_, static_cast<const float*>(lw.attn_q_norm.ptr), d_q_fp16_,
+                                            n_head, hd, static_cast<int>(cfg.rope_dim), dev0_ptr(s_pos_), cfg.rope_freq_base, eps, ps);
+            kernels::launch_qsa_decode_attn_gated_q8(d_q_fp16_, d_q_full_,
+                                                     k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
+                                                     d_qsa_part_o_, d_qsa_part_m_, d_qsa_part_l_, d_attn_out_,
+                                                     n_head, n_kv, hd, dev0_ptr(s_pos_), max_seq_, 1.0f / std::sqrt(float(hd)), ps);
+        } else {
+            kernels::launch_qsa_k_norm_rope_append(d_k_raw_, d_v_raw_, static_cast<const float*>(lw.attn_k_norm.ptr),
+                                                   k_cache_[l], v_cache_[l], n_kv, hd, static_cast<int>(cfg.rope_dim),
+                                                   dev0_ptr(s_pos_), max_seq_, cfg.rope_freq_base, eps, ps);
+            kernels::launch_qsa_q_norm_rope(d_q_full_, static_cast<const float*>(lw.attn_q_norm.ptr), d_q_fp16_,
+                                            n_head, hd, static_cast<int>(cfg.rope_dim), dev0_ptr(s_pos_), cfg.rope_freq_base, eps, ps);
+            kernels::launch_qsa_decode_attn_gated(d_q_fp16_, d_q_full_, k_cache_[l], v_cache_[l],
+                                                  d_qsa_part_o_, d_qsa_part_m_, d_qsa_part_l_, d_attn_out_,
+                                                  n_head, n_kv, hd, dev0_ptr(s_pos_), max_seq_, 1.0f / std::sqrt(float(hd)), ps);
+        }
         kernels::launch_gemv(lw.attn_output.type, lw.attn_output.ptr, d_attn_out_, d_block_out_, H, n_head * hd, ps);
     } else {
         const int S   = static_cast<int>(cfg.ssm_state_size);
@@ -740,6 +772,14 @@ void UkaEngine::reset_state() {
             const size_t bytes = size_t(cfg.head_count_kv) * max_seq_ * cfg.key_length * sizeof(__half);
             hipMemset(k_cache_[l], 0, bytes);
             hipMemset(v_cache_[l], 0, bytes);
+        }
+        if (k_cache_q8_[l]) {
+            const size_t qbytes = size_t(cfg.head_count_kv) * max_seq_ * cfg.key_length * sizeof(int8_t);
+            const size_t sbytes = size_t(cfg.head_count_kv) * max_seq_ * (cfg.key_length / 32) * sizeof(__half);
+            hipMemset(k_cache_q8_[l], 0, qbytes);
+            hipMemset(v_cache_q8_[l], 0, qbytes);
+            hipMemset(k_scale_q8_[l], 0, sbytes);
+            hipMemset(v_scale_q8_[l], 0, sbytes);
         }
     }
     if (ple_hist_dev_) {
@@ -1162,14 +1202,27 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                 const int hd     = static_cast<int>(cfg.key_length);
                 kernels::launch_gemm(lw.attn_k.type, lw.attn_k.ptr, b_mixed, b_kraw,  T, n_kv * hd,       H, ps);
                 kernels::launch_gemm(lw.attn_v.type, lw.attn_v.ptr, b_mixed, b_vraw,  T, n_kv * hd,       H, ps);
-                kernels::launch_qsa_k_norm_rope_append_batch(b_kraw, b_vraw, static_cast<const float*>(lw.attn_k_norm.ptr),
-                                                             k_cache_[l], v_cache_[l], T, n_kv, hd, static_cast<int>(cfg.rope_dim),
-                                                             pos0, max_seq_, cfg.rope_freq_base, eps, ps);
-                kernels::launch_gemm(lw.attn_q.type, lw.attn_q.ptr, b_mixed, b_qfull, T, n_head * 2 * hd, H, ps);
-                kernels::launch_qsa_q_norm_rope_batch(b_qfull, static_cast<const float*>(lw.attn_q_norm.ptr), b_qfp16,
-                                                      T, n_head, hd, static_cast<int>(cfg.rope_dim), pos0, cfg.rope_freq_base, eps, ps);
-                kernels::launch_qsa_prefill_attn_gated(b_qfp16, b_qfull, k_cache_[l], v_cache_[l], b_attn,
-                                                       T, n_head, n_kv, hd, pos0, max_seq_, 1.0f / std::sqrt(float(hd)), ps);
+                if (kv_int8_) {
+                    kernels::launch_qsa_k_norm_rope_append_batch_q8(b_kraw, b_vraw, static_cast<const float*>(lw.attn_k_norm.ptr),
+                                                                    k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
+                                                                    T, n_kv, hd, static_cast<int>(cfg.rope_dim),
+                                                                    pos0, max_seq_, cfg.rope_freq_base, eps, ps);
+                    kernels::launch_gemm(lw.attn_q.type, lw.attn_q.ptr, b_mixed, b_qfull, T, n_head * 2 * hd, H, ps);
+                    kernels::launch_qsa_q_norm_rope_batch(b_qfull, static_cast<const float*>(lw.attn_q_norm.ptr), b_qfp16,
+                                                          T, n_head, hd, static_cast<int>(cfg.rope_dim), pos0, cfg.rope_freq_base, eps, ps);
+                    kernels::launch_qsa_prefill_attn_gated_q8(b_qfp16, b_qfull,
+                                                              k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
+                                                              b_attn, T, n_head, n_kv, hd, pos0, max_seq_, 1.0f / std::sqrt(float(hd)), ps);
+                } else {
+                    kernels::launch_qsa_k_norm_rope_append_batch(b_kraw, b_vraw, static_cast<const float*>(lw.attn_k_norm.ptr),
+                                                                 k_cache_[l], v_cache_[l], T, n_kv, hd, static_cast<int>(cfg.rope_dim),
+                                                                 pos0, max_seq_, cfg.rope_freq_base, eps, ps);
+                    kernels::launch_gemm(lw.attn_q.type, lw.attn_q.ptr, b_mixed, b_qfull, T, n_head * 2 * hd, H, ps);
+                    kernels::launch_qsa_q_norm_rope_batch(b_qfull, static_cast<const float*>(lw.attn_q_norm.ptr), b_qfp16,
+                                                          T, n_head, hd, static_cast<int>(cfg.rope_dim), pos0, cfg.rope_freq_base, eps, ps);
+                    kernels::launch_qsa_prefill_attn_gated(b_qfp16, b_qfull, k_cache_[l], v_cache_[l], b_attn,
+                                                           T, n_head, n_kv, hd, pos0, max_seq_, 1.0f / std::sqrt(float(hd)), ps);
+                }
                 kernels::launch_gemm(lw.attn_output.type, lw.attn_output.ptr, b_attn, b_bout, T, H, n_head * hd, ps);
             } else {
                 const int S   = static_cast<int>(cfg.ssm_state_size);
@@ -1630,14 +1683,27 @@ void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps) {
             kernels::launch_gemm(lw.attn_v.type, lw.attn_v.ptr, vb_mixed_, vb_vraw_,  T, n_kv * hd,       H, ps);
             kernels::launch_gemm(lw.attn_q.type, lw.attn_q.ptr, vb_mixed_, vb_qfull_, T, n_head * 2 * hd, H, ps);
         }
-        kernels::launch_qsa_k_norm_rope_append_batch_devpos(vb_kraw_, vb_vraw_, static_cast<const float*>(lw.attn_k_norm.ptr),
-                                                            k_cache_[l], v_cache_[l], T, n_kv, hd, static_cast<int>(cfg.rope_dim),
-                                                            to_d0(vs_pos0_), max_seq_, cfg.rope_freq_base, eps, ps);
-        kernels::launch_qsa_q_norm_rope_batch_devpos(vb_qfull_, static_cast<const float*>(lw.attn_q_norm.ptr), vb_qfp16_,
-                                                     T, n_head, hd, static_cast<int>(cfg.rope_dim), to_d0(vs_pos0_), cfg.rope_freq_base, eps, ps);
-        kernels::launch_qsa_verify_attn_gated_splitk_devpos(vb_qfp16_, vb_qfull_, k_cache_[l], v_cache_[l],
-                                                            vb_qsa_part_o_, vb_qsa_part_m_, vb_qsa_part_l_, vb_attn_,
-                                                            T, n_head, n_kv, hd, to_d0(vs_pos0_), max_seq_, 1.0f / std::sqrt(float(hd)), ps);
+        if (kv_int8_) {
+            kernels::launch_qsa_k_norm_rope_append_batch_devpos_q8(vb_kraw_, vb_vraw_, static_cast<const float*>(lw.attn_k_norm.ptr),
+                                                                   k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
+                                                                   T, n_kv, hd, static_cast<int>(cfg.rope_dim),
+                                                                   to_d0(vs_pos0_), max_seq_, cfg.rope_freq_base, eps, ps);
+            kernels::launch_qsa_q_norm_rope_batch_devpos(vb_qfull_, static_cast<const float*>(lw.attn_q_norm.ptr), vb_qfp16_,
+                                                         T, n_head, hd, static_cast<int>(cfg.rope_dim), to_d0(vs_pos0_), cfg.rope_freq_base, eps, ps);
+            kernels::launch_qsa_verify_attn_gated_splitk_devpos_q8(vb_qfp16_, vb_qfull_,
+                                                                   k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
+                                                                   vb_qsa_part_o_, vb_qsa_part_m_, vb_qsa_part_l_, vb_attn_,
+                                                                   T, n_head, n_kv, hd, to_d0(vs_pos0_), max_seq_, 1.0f / std::sqrt(float(hd)), ps);
+        } else {
+            kernels::launch_qsa_k_norm_rope_append_batch_devpos(vb_kraw_, vb_vraw_, static_cast<const float*>(lw.attn_k_norm.ptr),
+                                                                k_cache_[l], v_cache_[l], T, n_kv, hd, static_cast<int>(cfg.rope_dim),
+                                                                to_d0(vs_pos0_), max_seq_, cfg.rope_freq_base, eps, ps);
+            kernels::launch_qsa_q_norm_rope_batch_devpos(vb_qfull_, static_cast<const float*>(lw.attn_q_norm.ptr), vb_qfp16_,
+                                                         T, n_head, hd, static_cast<int>(cfg.rope_dim), to_d0(vs_pos0_), cfg.rope_freq_base, eps, ps);
+            kernels::launch_qsa_verify_attn_gated_splitk_devpos(vb_qfp16_, vb_qfull_, k_cache_[l], v_cache_[l],
+                                                                vb_qsa_part_o_, vb_qsa_part_m_, vb_qsa_part_l_, vb_attn_,
+                                                                T, n_head, n_kv, hd, to_d0(vs_pos0_), max_seq_, 1.0f / std::sqrt(float(hd)), ps);
+        }
         kernels::launch_gemm(lw.attn_output.type, lw.attn_output.ptr, vb_attn_, vb_bout_, T, H, n_head * hd, ps);
     } else {
         const int S   = static_cast<int>(cfg.ssm_state_size);

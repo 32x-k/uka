@@ -167,6 +167,34 @@ void launch_qsa_verify_attn_gated_splitk_devpos(
     int T, int n_head, int n_kv, int hd, const int32_t* pos0_ptr, int max_seq,
     float scale, hipStream_t stream);
 
+// Per-32-block INT8 KV Cache variants for Prefill & Speculative Verify (--kv-int8)
+void launch_qsa_k_norm_rope_append_batch_q8(
+    const float* k_raw, const float* v_raw, const float* k_norm,
+    int8_t* k_q8, __half* k_sc, int8_t* v_q8, __half* v_sc,
+    int T, int n_kv, int hd, int n_rot, int pos0, int max_seq,
+    float freq_base, float eps, hipStream_t stream);
+
+void launch_qsa_k_norm_rope_append_batch_devpos_q8(
+    const float* k_raw, const float* v_raw, const float* k_norm,
+    int8_t* k_q8, __half* k_sc, int8_t* v_q8, __half* v_sc,
+    int T, int n_kv, int hd, int n_rot, const int32_t* pos0_ptr, int max_seq,
+    float freq_base, float eps, hipStream_t stream);
+
+void launch_qsa_prefill_attn_gated_q8(
+    const __half* q_fp16, const float* q_full,
+    const int8_t* k_q8, const __half* k_sc, const int8_t* v_q8, const __half* v_sc,
+    float* out_f32,
+    int T, int n_head, int n_kv, int hd, int pos0, int max_seq,
+    float scale, hipStream_t stream);
+
+void launch_qsa_verify_attn_gated_splitk_devpos_q8(
+    const __half* q_fp16, const float* q_full,
+    const int8_t* k_q8, const __half* k_sc, const int8_t* v_q8, const __half* v_sc,
+    float* part_o, float* part_m, float* part_l,
+    float* out_f32,
+    int T, int n_head, int n_kv, int hd, const int32_t* pos0_ptr, int max_seq,
+    float scale, hipStream_t stream);
+
 // Batched MoE Router + Shared + Grouped Experts
 void launch_router_top10_batch(
     const float* logits, // [T, n_expert]
