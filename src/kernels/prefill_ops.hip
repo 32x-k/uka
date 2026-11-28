@@ -4032,6 +4032,7 @@ __global__ void qsa_prefill_flash_wmma_q8_kernel(
     __shared__ float    s_m[64];
     __shared__ float    s_l[64];
     __shared__ float    s_alpha[64];
+    __shared__ int      s_any_active;
 
     const int qh0    = Gqa4 ? (blockIdx.x * 4) : blockIdx.x;
     const int q0     = Gqa4 ? (blockIdx.y * 16) : (blockIdx.y * 64);
@@ -4130,7 +4131,9 @@ __global__ void qsa_prefill_flash_wmma_q8_kernel(
         }
         __syncthreads();
 
-        // C. Parallel 256-thread Online Softmax
+        // C. Parallel 256-thread Online Softmax (with dynamic V-tile skip for negligible blocks)
+        if (tid == 0) s_any_active = (kv0 < 256 || kv0 + 2048 >= max_kv) ? 1 : 0;
+        __syncthreads();
         {
             const int r     = tid >> 2;
             const int sub   = tid & 3;
@@ -4152,7 +4155,14 @@ __global__ void qsa_prefill_flash_wmma_q8_kernel(
             }
             local_max = fmaxf(local_max, __shfl_xor(local_max, 1, 32));
             local_max = fmaxf(local_max, __shfl_xor(local_max, 2, 32));
-            const float m_old   = s_m[r];
+            const float m_old = s_m[r];
+            // Skip V load/dequant/PV if this block contributes < exp(-10) (~4.5e-5) to every row
+            if (sub == 0 && local_max > m_old - 10.0f) {
+                s_any_active = 1;
+            }
+            __syncthreads();
+            if (s_any_active == 0) continue;
+
             const float row_max = fmaxf(m_old, local_max);
             const float alpha   = (row_max > -1e29f && m_old > -1e29f) ? __expf(m_old - row_max) : 0.0f;
             float local_sum = 0.0f;
