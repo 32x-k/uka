@@ -64,6 +64,17 @@ using half8  = _Float16 __attribute__((ext_vector_type(8)));
 using half16 = _Float16 __attribute__((ext_vector_type(16)));
 using float8 = float __attribute__((ext_vector_type(8)));
 
+// gfx11 WMMA fragment helper: load 16 consecutive fp16 elements with 2x 128-bit loads.
+// Requires p to be 16-byte aligned (e.g., LDS rows with a stride that is a multiple of 8 halfs).
+template <typename T>
+__device__ __forceinline__ half16 load_h16(const T* p) {
+    half16 v;
+    uint4* dv = reinterpret_cast<uint4*>(&v);
+    dv[0] = *reinterpret_cast<const uint4*>(p);
+    dv[1] = *reinterpret_cast<const uint4*>(p + 8);
+    return v;
+}
+
 // ---- RDNA 4 (gfx1201) & RDNA 3.5 (gfx1151) Native WMMA Quantized GEMM ----
 // Tile: BM = 64 (M = T), BN = 64 (N), BK = 32 (exact 1 BlockQ8_0 / UKA_Q8 block!).
 // WMode: 0 = F32, 1 = Q8_0, 2 = UKA_Q8 (16B-aligned coalesced qs + scales!)
@@ -73,8 +84,8 @@ __global__ void gemm_wmma_64x64x32_kernel(
     const float* __restrict__ X,
     float* __restrict__ Y,
     int T, int N, int K) {
-    __shared__ _Float16 s_A[64][36];
-    __shared__ _Float16 s_B[64][36];
+    __shared__ _Float16 s_A[64][40];
+    __shared__ _Float16 s_B[64][40];
 
     const int tid    = threadIdx.x; // 0..255
     const int wave   = tid >> 5;    // 0..7
@@ -157,13 +168,9 @@ __global__ void gemm_wmma_64x64x32_kernel(
             c0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b0, c0);
             c1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b0, c1);
 #elif defined(__gfx1151__) || defined(__gfx1100__)
-            half16 a0, a1, b0;
-            #pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                a0[i] = s_A[wm0][ks + i];
-                a1[i] = s_A[wm1][ks + i];
-                b0[i] = s_B[wn][ks + i];
-            }
+            const half16 a0 = load_h16(&s_A[wm0][ks]);
+            const half16 a1 = load_h16(&s_A[wm1][ks]);
+            const half16 b0 = load_h16(&s_B[wn][ks]);
             c0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, c0);
             c1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, c1);
 #endif
@@ -284,14 +291,10 @@ __global__ void gemm_wmma_64x128x32_kernel(
             c10 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b0, c10);
             c11 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b1, c11);
 #elif defined(__gfx1151__) || defined(__gfx1100__)
-            half16 a0, a1, b0, b1;
-            #pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                a0[i] = s_A[wm0][ks + i];
-                a1[i] = s_A[wm1][ks + i];
-                b0[i] = s_B[wn0][ks + i];
-                b1[i] = s_B[wn1][ks + i];
-            }
+            const half16 a0 = load_h16(&s_A[wm0][ks]);
+            const half16 a1 = load_h16(&s_A[wm1][ks]);
+            const half16 b0 = load_h16(&s_B[wn0][ks]);
+            const half16 b1 = load_h16(&s_B[wn1][ks]);
             c00 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, c00);
             c01 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b1, c01);
             c10 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, c10);
@@ -710,12 +713,8 @@ __device__ __forceinline__ float8 gdn_wmma_step(
     }
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc);
 #elif defined(__gfx1151__) || defined(__gfx1100__)
-    half16 a, b;
-    #pragma unroll
-    for (int i = 0; i < 16; ++i) {
-        a[i] = a_row[ks + i];
-        b[i] = b_row[ks + i];
-    }
+    const half16 a = load_h16(a_row + ks);
+    const half16 b = load_h16(b_row + ks);
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc);
 #else
     return acc;
@@ -1502,14 +1501,10 @@ __global__ void grouped_moe_stage1_wmma_q4k_kernel(
             cu0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, bu, cu0);
             cu1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, bu, cu1);
 #elif defined(__gfx1151__) || defined(__gfx1100__)
-            half16 a0, a1, bg, bu;
-            #pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                a0[i] = s_A[wm0][ks + i];
-                a1[i] = s_A[wm1][ks + i];
-                bg[i] = s_Bg[wn][ks + i];
-                bu[i] = s_Bu[wn][ks + i];
-            }
+            const half16 a0 = load_h16(&s_A[wm0][ks]);
+            const half16 a1 = load_h16(&s_A[wm1][ks]);
+            const half16 bg = load_h16(&s_Bg[wn][ks]);
+            const half16 bu = load_h16(&s_Bu[wn][ks]);
             cg0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bg, cg0);
             cg1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bg, cg1);
             cu0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bu, cu0);
@@ -1651,13 +1646,9 @@ __global__ void grouped_moe_stage2_wmma_kernel(
             c0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b0, c0);
             c1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b0, c1);
 #elif defined(__gfx1151__) || defined(__gfx1100__)
-            half16 a0, a1, b0;
-            #pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                a0[i] = s_A[wm0][ks + i];
-                a1[i] = s_A[wm1][ks + i];
-                b0[i] = s_B[wn][ks + i];
-            }
+            const half16 a0 = load_h16(&s_A[wm0][ks]);
+            const half16 a1 = load_h16(&s_A[wm1][ks]);
+            const half16 b0 = load_h16(&s_B[wn][ks]);
             c0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, c0);
             c1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, c1);
 #endif
@@ -2335,12 +2326,8 @@ __global__ void qsa_prefill_flash_wmma_kernel(
             const half8 b0 = *reinterpret_cast<const half8*>(&s_KV[wn_kv][kh]);
             s_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b0, s_acc);
 #elif defined(__gfx1151__) || defined(__gfx1100__)
-            half16 a0, b0;
-            #pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                a0[i] = s_Q[wm][ks + i];
-                b0[i] = s_KV[wn_kv][ks + i];
-            }
+            const half16 a0 = load_h16(&s_Q[wm][ks]);
+            const half16 b0 = load_h16(&s_KV[wn_kv][ks]);
             s_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, s_acc);
 #endif
         }
@@ -2440,9 +2427,7 @@ __global__ void qsa_prefill_flash_wmma_kernel(
                 o[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(p_vec, v_vec, o[dt]);
             }
 #elif defined(__gfx1151__) || defined(__gfx1100__)
-            half16 p_vec;
-            #pragma unroll
-            for (int i = 0; i < 16; ++i) p_vec[i] = s_P[wm][k_step + i];
+            const half16 p_vec = load_h16(&s_P[wm][k_step]);
             #pragma unroll
             for (int dt = 0; dt < 8; ++dt) {
                 const int d_col = wave_k * 128 + dt * 16 + (lane & 15);
@@ -3688,9 +3673,8 @@ __global__ void qsa_prefill_flash_wmma_q8_kernel(
             const half8 b0 = *reinterpret_cast<const half8*>(&s_KV[wn_kv][kh]);
             s_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b0, s_acc);
 #elif defined(__gfx1151__) || defined(__gfx1100__)
-            half16 a0, b0;
-            #pragma unroll
-            for (int i = 0; i < 16; ++i) { a0[i] = s_Q[wm][ks + i]; b0[i] = s_KV[wn_kv][ks + i]; }
+            const half16 a0 = load_h16(&s_Q[wm][ks]);
+            const half16 b0 = load_h16(&s_KV[wn_kv][ks]);
             s_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, s_acc);
 #endif
         }
@@ -3796,9 +3780,7 @@ __global__ void qsa_prefill_flash_wmma_q8_kernel(
                 o[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(p_vec, v_vec, o[dt]);
             }
 #elif defined(__gfx1151__) || defined(__gfx1100__)
-            half16 p_vec;
-            #pragma unroll
-            for (int i = 0; i < 16; ++i) p_vec[i] = s_P[wm][k_step + i];
+            const half16 p_vec = load_h16(&s_P[wm][k_step]);
             #pragma unroll
             for (int dt = 0; dt < 8; ++dt) {
                 const int d_col = wave_k * 128 + dt * 16 + (lane & 15);

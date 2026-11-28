@@ -1563,6 +1563,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
     const float eps  = cfg.rms_eps;
     const int kMaxChunk = (max_seq_ <= 65536) ? 2048 : 1024;
     constexpr int kWmmaMinM = 8;
+    constexpr int kWmmaTaskM = 64;
 
     const int n_tot = static_cast<int>(token_ids.size());
     const int max_T = std::min(kMaxChunk, n_tot);
@@ -1717,6 +1718,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
     const bool prof = (std::getenv("UKA_PROF") != nullptr);
     auto now_ms = []() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     double pf_hc1 = 0, pf_gdn = 0, pf_qsa = 0, pf_hc2_rt = 0, pf_moe_r97 = 0, pf_moe_cold = 0;
+    long long pf_cold_pairs = 0, pf_cold_groups = 0, pf_cold_tasks = 0, pf_hot_pairs = 0, pf_hot_groups = 0;
 
     for (int offset = 0; offset < n_tot; offset += kMaxChunk) {
         const int T = std::min(kMaxChunk, n_tot - offset);
@@ -1873,8 +1875,8 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                     }
                     sh_hoff[++n_hot_g] = hot_p;
                     if (hot_p - beg >= kWmmaMinM) {
-                        for (int p0 = beg; p0 < hot_p; p0 += 64) {
-                            sh_htasks[n_htasks++] = {g, p0, std::min(64, hot_p - p0)};
+                        for (int p0 = beg; p0 < hot_p; p0 += kWmmaTaskM) {
+                            sh_htasks[n_htasks++] = {g, p0, std::min(kWmmaTaskM, hot_p - p0)};
                         }
                     }
                 } else {
@@ -1890,8 +1892,8 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                     }
                     sh_coff[++n_cold_g] = cold_p;
                     if (cold_p - beg >= kWmmaMinM) {
-                        for (int p0 = beg; p0 < cold_p; p0 += 64) {
-                            sh_ctasks[n_ctasks++] = {g, p0, std::min(64, cold_p - p0)};
+                        for (int p0 = beg; p0 < cold_p; p0 += kWmmaTaskM) {
+                            sh_ctasks[n_ctasks++] = {g, p0, std::min(kWmmaTaskM, cold_p - p0)};
                         }
                     }
                 }
@@ -1943,7 +1945,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                 kernels::launch_add_fp32_to_fp32(b_sh_out, b_hot_out, T * H, ps);
             }
             double t4 = 0.0;
-            if (prof) { hipStreamSynchronize(ps); t4 = now_ms(); pf_moe_r97 += t4 - t3; }
+            if (prof) { hipStreamSynchronize(ps); t4 = now_ms(); pf_moe_r97 += t4 - t3; pf_cold_pairs += cold_p; pf_cold_groups += n_cold_g; pf_cold_tasks += n_ctasks; pf_hot_pairs += hot_p; pf_hot_groups += n_hot_g; }
 
             if (n_cold_g > 0 && rt_.has_helper()) {
                 hipStreamSynchronize(hs);
@@ -1989,8 +1991,9 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
         if (offset + T >= n_tot) {
             if (prof) {
                 double tot = pf_hc1 + pf_gdn + pf_qsa + pf_hc2_rt + pf_moe_r97 + pf_moe_cold;
-                std::fprintf(stderr, "[uka-pf-prof T=%d] total=%.1fms | hc1=%.1f | gdn=%.1f | qsa=%.1f | hc2+rt=%.1f | moe_r97=%.1f | moe_cold_wait=%.1f\n",
-                             n_tot, tot, pf_hc1, pf_gdn, pf_qsa, pf_hc2_rt, pf_moe_r97, pf_moe_cold);
+                std::fprintf(stderr, "[uka-pf-prof T=%d] total=%.1fms | hc1=%.1f | gdn=%.1f | qsa=%.1f | hc2+rt=%.1f | moe_r97=%.1f | moe_cold_wait=%.1f | cold(pairs=%lld,uniq=%lld,tasks=%lld) hot(pairs=%lld,uniq=%lld)\n",
+                             n_tot, tot, pf_hc1, pf_gdn, pf_qsa, pf_hc2_rt, pf_moe_r97, pf_moe_cold,
+                             pf_cold_pairs, pf_cold_groups, pf_cold_tasks, pf_hot_pairs, pf_hot_groups);
                 std::fflush(stderr);
             }
             hipMemcpyAsync(d_R_, b_R + size_t(T - 1) * hc_dim, size_t(hc_dim) * sizeof(float), hipMemcpyDeviceToDevice, ps);
