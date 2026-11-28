@@ -1,4 +1,5 @@
 #pragma once
+#include "uka/dflash2.hpp"
 #include "uka/gguf.hpp"
 #include "uka/hip_runtime.hpp"
 #include "uka/mtp.hpp"
@@ -79,7 +80,12 @@ public:
     bool load_mtp(const std::string& mtp_gguf_path, int n_draft, std::string& err);
     bool has_mtp() const { return mtp_.is_loaded(); }
 
-    // Run 1 speculative decode round: drafts K tokens on MTP, verifies K+1 tokens in parallel on main model,
+    // Load R9700-resident DFlash2 Parallel Block-Diffusion Speculative Drafter (100% lossless!)
+    bool load_dflash2(const std::string& dflash2_dir, int n_draft, std::string& err);
+    bool has_dflash2() const { return dflash2_.is_loaded(); }
+    bool has_speculator() const { return mtp_.is_loaded() || dflash2_.is_loaded(); }
+
+    // Run 1 speculative decode round (MTP or DFlash2): drafts K tokens, verifies K+1 tokens in parallel on main model,
     // rolls back GDN/PLE state on partial rejection (100% lossless!), and returns 1..(K+1) accepted tokens.
     bool speculative_step(int32_t cur_tok, std::vector<int32_t>& out_tokens, int& out_n_draft, int& out_n_acc, std::string& err);
 
@@ -209,10 +215,12 @@ private:
     void record_layer_shared(int l, hipStream_t ps);
     void record_lm_head(hipStream_t ps);
 
-    // MTP Speculative Decoding state (allocated only when load_mtp() is called)
+    // Speculative Decoding state (MTP and/or DFlash2, allocated only when load_mtp()/load_dflash2() is called)
     MtpDrafter mtp_;
+    DFlash2Drafter dflash2_;
     int mtp_n_draft_ = 3;
-    static constexpr int kMaxVerifyT = 8;
+    int dflash2_n_draft_ = 7;
+    static constexpr int kMaxVerifyT = 16;
     bool verify_ready_ = false;
     std::vector<void*> verify_vram_allocs_;
     std::vector<float*> gdn_state_snap_;  // [n_layers] snapshot for exact GDN rollback
@@ -224,6 +232,7 @@ private:
     float* ple_hist_snap_ = nullptr;      // [10240, 9]
     float* v_ple_norm_    = nullptr;      // [kMaxVerifyT, 10240]
     float* v_R_out_       = nullptr;      // [kMaxVerifyT, 10240]
+    float* v_dflash_cap_  = nullptr;      // [kMaxVerifyT, 5 * 2560] tapped target hidden states for DFlash2
     float* mtp_R_chain_   = nullptr;      // [10240]
     float* v_logits_      = nullptr;      // [kMaxVerifyT, vocab]
     // Persistent tiny scratch for T <= kMaxVerifyT verification (0 malloc/free per step!)
@@ -241,12 +250,12 @@ private:
     float *vb_rlogits_ = nullptr, *vb_sh_g_ = nullptr, *vb_sh_u_ = nullptr, *vb_sh_out_ = nullptr;
     float *vb_hot_inter_ = nullptr, *vb_hot_out_ = nullptr;
     struct VerifyHotMeta {
-        const void* hgate[80];
-        const void* hup[80];
-        const void* hdown[80];
-        int32_t     hoff[81];
-        int32_t     htok[80];
-        float       hw[80];
+        const void* hgate[160];
+        const void* hup[160];
+        const void* hdown[160];
+        int32_t     hoff[161];
+        int32_t     htok[160];
+        float       hw[160];
     };
     VerifyHotMeta* vb_hot_meta_ = nullptr;
     SharedBuffer v_shared_;
@@ -268,11 +277,12 @@ private:
     float*   vs_ple_host_  = nullptr;
     int32_t* vs_preds_     = nullptr;
     int32_t* vs_pos0_      = nullptr;
-    // HIP Graphs for zero-overhead T = mtp_n_draft_ + 1 verification!
+    // HIP Graphs for zero-overhead verification!
     int verify_graph_T_ = 0;
     std::vector<hipGraphExec_t> v_pre_graphs_;
     std::vector<hipGraphExec_t> v_sh_graphs_;
     hipGraphExec_t v_lm_graph_ = nullptr;
+    bool init_verify_scratch(int graph_T, std::string& err);
     void build_verify_graphs(int T);
     void destroy_verify_graphs();
     void record_verify_layer_pre(int l, int T, hipStream_t ps);

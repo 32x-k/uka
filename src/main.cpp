@@ -15,6 +15,8 @@ int main(int argc, char** argv) {
     int bench_prefill = 0;
     std::string mtp_path;
     int mtp_drafts = 3;
+    std::string dflash2_dir;
+    int dflash2_drafts = 7;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -26,6 +28,8 @@ int main(int argc, char** argv) {
         else if (a == "--bench-prefill" && i + 1 < argc) bench_prefill = std::atoi(argv[++i]);
         else if (a == "--mtp" && i + 1 < argc) mtp_path = argv[++i];
         else if (a == "--mtp-drafts" && i + 1 < argc) mtp_drafts = std::atoi(argv[++i]);
+        else if (a == "--dflash2" && i + 1 < argc) dflash2_dir = argv[++i];
+        else if (a == "--dflash2-drafts" && i + 1 < argc) dflash2_drafts = std::atoi(argv[++i]);
     }
 
     uka::UkaEngine engine;
@@ -35,7 +39,12 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[uka] Load failed: %s\n", err.c_str());
         return 1;
     }
-    if (!mtp_path.empty()) {
+    if (!dflash2_dir.empty()) {
+        if (!engine.load_dflash2(dflash2_dir, dflash2_drafts, err)) {
+            std::fprintf(stderr, "[uka] DFlash2 load failed: %s\n", err.c_str());
+            return 1;
+        }
+    } else if (!mtp_path.empty()) {
         if (!engine.load_mtp(mtp_path, mtp_drafts, err)) {
             std::fprintf(stderr, "[uka] MTP load failed: %s\n", err.c_str());
             return 1;
@@ -83,7 +92,7 @@ int main(int argc, char** argv) {
     auto t_dec0 = std::chrono::steady_clock::now();
     int generated = 0;
     int total_drafts = 0, total_accepted = 0, spec_steps = 0;
-    if (engine.has_mtp()) {
+    if (engine.has_speculator()) {
         while (generated < max_tokens) {
             if (next_tok == engine.tokenizer().eos_id()) break;
             std::string piece = engine.tokenizer().decode(next_tok);
@@ -140,8 +149,9 @@ int main(int argc, char** argv) {
     std::printf("Decode : %d tok in %.3f s (%.2f tok/s)\n",
                 generated, dec_s, generated / std::max(1e-6, dec_s));
     if (spec_steps > 0) {
-        std::printf("MTP    : %d steps, accepted %d/%d drafts (%.1f%%), avg %.2f tok/step\n",
-                    spec_steps, total_accepted, total_drafts,
+        const char* tag = engine.has_dflash2() ? "DFlash2" : "MTP    ";
+        std::printf("%s: %d steps, accepted %d/%d drafts (%.1f%%), avg %.2f tok/step\n",
+                    tag, spec_steps, total_accepted, total_drafts,
                     100.0 * total_accepted / std::max(1, total_drafts),
                     double(total_accepted + spec_steps) / spec_steps);
     }

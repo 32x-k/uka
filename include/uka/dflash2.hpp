@@ -1,0 +1,223 @@
+#pragma once
+#include "uka/quant.hpp"
+
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+#include <array>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace uka {
+
+namespace kernels {
+
+// 4-stream mean capture: dst[row, slot * H .. (slot+1)*H - 1] = 0.25 * sum_{c=0..3} R[row, c * H + d]
+void launch_dflash2_stream_mean(
+    const float* R_hc,       // [rows, 4 * H]
+    float* captured,         // [rows, n_slots * H]
+    int rows, int H, int slot_idx, int n_slots, hipStream_t stream);
+
+// Write context K (RMSNorm + NeoX RoPE theta=10000) and V into FP16 ring buffer [n_kv, window, hd]
+void launch_dflash2_context_kv_write(
+    const float* k_in,       // [rows, n_kv * hd]
+    const float* v_in,       // [rows, n_kv * hd]
+    const float* k_norm,     // [hd]
+    __half* ring_k,          // [n_kv, window, hd]
+    __half* ring_v,          // [n_kv, window, hd]
+    int rows, int start_pos, int n_kv, int hd, int window, float rope_theta, float eps, hipStream_t stream);
+
+// 2-tap grouped dynamic depthwise conv (pre-attention / pre-MLP, group_size=16)
+void launch_dflash2_conv_pre(
+    const float* input,      // [B, H]
+    const float* dynamic,    // [B, 640] (4 * (H/16))
+    const float* base,       // [2, 2, H]
+    float* output,           // [B, H]
+    int B, int H, hipStream_t stream);
+
+// Fused 2-tap dynamic conv (post) + residual + RMSNorm!
+void launch_dflash2_conv_post_rms(
+    const float* proj,       // [B, H]
+    const float* dynamic,    // [B, 640]
+    const float* base,       // [2, 2, H]
+    const float* residual,   // [B, H]
+    const float* norm_w,     // [H]
+    float* res_out,          // [B, H] (updated hidden state)
+    float* norm_out,         // [B, H] (RMSNorm(res_out) * norm_w)
+    int B, int H, float eps, hipStream_t stream);
+
+// Prepare Q/K/V for block rows B (Q/K RMSNorm + NeoX RoPE at base_pos + r -> FP16)
+void launch_dflash2_qkv_prepare(
+    const float* q_in,       // [B, n_head * hd]
+    const float* k_in,       // [B, n_kv * hd]
+    const float* v_in,       // [B, n_kv * hd]
+    const float* q_norm,     // [hd]
+    const float* k_norm,     // [hd]
+    __half* q_out,           // [B, n_head, hd]
+    __half* k_blk,           // [B, n_kv, hd]
+    __half* v_blk,           // [B, n_kv, hd]
+    int B, int base_pos, int n_head, int n_kv, int hd, float rope_theta, float eps, hipStream_t stream);
+
+// Non-causal Sliding Window Attention over [ring_KV (<=2048), block_KV (B)], GQA=4, HD=128
+void launch_dflash2_attn(
+    const __half* q_fp16,    // [B, n_head, hd]
+    const __half* ring_k,    // [n_kv, window, hd]
+    const __half* ring_v,    // [n_kv, window, hd]
+    const __half* blk_k,     // [B, n_kv, hd]
+    const __half* blk_v,     // [B, n_kv, hd]
+    float* out_f32,          // [B, n_head, hd]
+    int B, int cache_len, int n_head, int n_kv, int hd, int window, hipStream_t stream);
+
+// Top-16 per position [k, vocab] -> (cand_ids[k, 16], unary[k, 16]) + Rank-256 bilinear edges[k, 16, 16]
+void launch_dflash2_select(
+    const float* logits,          // [k, vocab]
+    const float* sel_hidden,      // [k, 256]
+    const uint16_t* pred_cb_bf16, // [vocab, 256]
+    const uint16_t* succ_cb_bf16, // [vocab, 256]
+    uint32_t* part_ids,           // [k, 32, 16]
+    float* part_vals,             // [k, 32, 16]
+    uint32_t* out_cands,          // [k, 16]
+    float* out_unary,             // [k, 16]
+    float* out_edges,             // [k, 16, 16]
+    int k, int vocab, uint32_t anchor_id, hipStream_t stream);
+
+} // namespace kernels
+
+// Self-contained R9700-resident DFlash2 Parallel Block-Diffusion Speculative Drafter
+// Loads safetensors directly, quantizes linear weights to 16B-aligned UKA_Q8 (~780 MB total VRAM!)
+class DFlash2Drafter {
+public:
+    static constexpr int kNumLayers      = 5;
+    static constexpr int kHiddenSize     = 2560;
+    static constexpr int kInterSize      = 7680;
+    static constexpr int kNumQHeads      = 32;
+    static constexpr int kNumKVHeads     = 8;
+    static constexpr int kHeadDim        = 128;
+    static constexpr int kSlidingWindow  = 2048;
+    static constexpr int kSelectorRank   = 256;
+    static constexpr int kSelectorTopK   = 16;
+    static constexpr int kMaxBlockRows   = 16;
+    static constexpr uint32_t kMaskTokenId = 248077;
+    static constexpr std::array<int, 5> kTargetLayers = {5, 15, 25, 35, 45};
+
+    ~DFlash2Drafter();
+
+    bool load(const std::string& dir_path,
+              const void* main_token_embd_q8_0,
+              TensorType main_output_type,
+              const void* main_output_ptr,
+              int vocab_size,
+              int primary_dev_id,
+              std::string& err);
+
+    void unload();
+    void reset();
+
+    bool is_loaded() const { return loaded_; }
+    int context_len() const { return context_len_; }
+    void truncate(int pos) { if (pos < context_len_) context_len_ = pos; }
+
+    // Commit `rows` captured target hidden states [rows, 5 * 2560] at positions [start_pos .. start_pos + rows - 1]
+    bool commit_context(const float* captured_dev, int rows, int start_pos, hipStream_t ps, std::string& err);
+
+    // Parallel block-diffusion draft: produces `k` (1..15) draft tokens given `anchor_id` at `base_pos`!
+    bool draft_block(int k,
+                     int base_pos,
+                     int32_t anchor_id,
+                     std::vector<int32_t>& out_drafts,
+                     std::vector<float>& out_confidences,
+                     hipStream_t ps,
+                     std::string& err);
+
+    static int tap_slot_for_layer(int layer_idx) {
+        for (int s = 0; s < 5; ++s) {
+            if (kTargetLayers[s] == layer_idx) return s;
+        }
+        return -1;
+    }
+
+private:
+    struct LayerWeights {
+        float* input_norm = nullptr;      // F32 [2560]
+        float* attn_conv_base = nullptr;  // F32 [2, 2, 2560]
+        void*  attn_conv_proj = nullptr;  // UKA_Q8 [640, 2560]
+        void*  q_proj = nullptr;          // UKA_Q8 [4096, 2560]
+        void*  k_proj = nullptr;          // UKA_Q8 [1024, 2560]
+        void*  v_proj = nullptr;          // UKA_Q8 [1024, 2560]
+        float* q_norm = nullptr;          // F32 [128]
+        float* k_norm = nullptr;          // F32 [128]
+        void*  o_proj = nullptr;          // UKA_Q8 [2560, 4096]
+        float* post_attn_norm = nullptr;  // F32 [2560]
+        float* mlp_conv_base = nullptr;   // F32 [2, 2, 2560]
+        void*  mlp_conv_proj = nullptr;   // UKA_Q8 [640, 2560]
+        void*  gate_proj = nullptr;       // UKA_Q8 [7680, 2560]
+        void*  up_proj = nullptr;         // UKA_Q8 [7680, 2560]
+        void*  down_proj = nullptr;       // UKA_Q8 [2560, 7680]
+        __half* ring_k = nullptr;         // FP16 [8, 2048, 128]
+        __half* ring_v = nullptr;         // FP16 [8, 2048, 128]
+    };
+
+    bool loaded_ = false;
+    int primary_dev_id_ = 0;
+    int vocab_size_ = 248320;
+    int context_len_ = 0;
+    float rms_eps_ = 1e-6f;
+    float rope_theta_ = 10000.0f;
+
+    const void* main_embd_q8_0_ = nullptr;
+    TensorType  main_out_type_  = TensorType::UKA_Q8;
+    const void* main_out_ptr_   = nullptr;
+
+    void*     w_fc_ = nullptr;            // UKA_Q8 [2560, 12800]
+    float*    w_hidden_norm_ = nullptr;   // F32 [2560]
+    float*    w_final_norm_ = nullptr;    // F32 [2560]
+    void*     w_sel_proj_ = nullptr;      // UKA_Q8 [256, 2560]
+    uint16_t* w_pred_cb_ = nullptr;       // BF16 [vocab, 256]
+    uint16_t* w_succ_cb_ = nullptr;       // BF16 [vocab, 256]
+    LayerWeights layers_[kNumLayers];
+
+    // Context commit scratch (up to 512 rows per chunk)
+    static constexpr int kCommitChunk = 512;
+    float* d_c_proj_ = nullptr; // [512, 2560]
+    float* d_c_hid_  = nullptr; // [512, 2560]
+    float* d_c_k_    = nullptr; // [512, 1024]
+    float* d_c_v_    = nullptr; // [512, 1024]
+
+    // Draft block scratch (up to B = 16 rows)
+    int32_t* d_blk_toks_ = nullptr; // [16]
+    float* d_hid_[2]     = {nullptr, nullptr}; // [16, 2560]
+    float* d_norm_       = nullptr; // [16, 2560]
+    float* d_dyn_        = nullptr; // [16, 640]
+    float* d_conv_       = nullptr; // [16, 2560]
+    float* d_q_          = nullptr; // [16, 4096]
+    float* d_k_          = nullptr; // [16, 1024]
+    float* d_v_          = nullptr; // [16, 1024]
+    __half* d_q_fp16_    = nullptr; // [16, 32, 128]
+    __half* d_k_blk_     = nullptr; // [16, 8, 128]
+    __half* d_v_blk_     = nullptr; // [16, 8, 128]
+    float* d_attn_out_   = nullptr; // [16, 4096]
+    float* d_proj_       = nullptr; // [16, 2560]
+    float* d_res_        = nullptr; // [16, 2560]
+    float* d_gate_       = nullptr; // [16, 7680]
+    float* d_up_         = nullptr; // [16, 7680]
+    float* d_final_      = nullptr; // [16, 2560]
+    float* d_logits_     = nullptr; // [15, vocab]
+    float* d_sel_hid_    = nullptr; // [15, 256]
+    uint32_t* d_part_ids_  = nullptr; // [15, 32, 16]
+    float*    d_part_vals_ = nullptr; // [15, 32, 16]
+
+    // Pinned host/device selector output buffer
+    struct SelectorHostBuf {
+        uint32_t cands[15 * 16];
+        float    unary[15 * 16];
+        float    edges[15 * 16 * 16];
+        int32_t  blk_toks[16];
+    };
+    SelectorHostBuf* h_sel_ = nullptr;
+    SelectorHostBuf* d_sel_ = nullptr;
+    hipEvent_t ev_done_ = nullptr;
+
+    std::vector<void*> vram_allocs_;
+};
+
+} // namespace uka

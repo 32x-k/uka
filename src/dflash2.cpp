@@ -1,0 +1,564 @@
+#include "uka/dflash2.hpp"
+#include "uka/mtp.hpp"
+#include "uka/qwen4_kernels.hpp"
+#include "uka/prefill_kernels.hpp"
+#include "uka/kernels.hpp"
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <immintrin.h>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace uka {
+
+namespace {
+
+inline float bf16_bits_to_f32(uint16_t b) {
+    uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+inline uint16_t f32_to_fp16_bits(float v) {
+    __half h = __float2half(v);
+    uint16_t bits = 0;
+    std::memcpy(&bits, &h, 2);
+    return bits;
+}
+
+template <typename T>
+bool alloc_dev(T*& ptr, size_t count, std::vector<void*>& pool, std::string& err) {
+    void* p = nullptr;
+    hipError_t st = hipMalloc(&p, count * sizeof(T));
+    if (st != hipSuccess) {
+        err = std::string("DFlash2 hipMalloc failed: ") + hipGetErrorString(st);
+        return false;
+    }
+    ptr = static_cast<T*>(p);
+    pool.push_back(p);
+    return true;
+}
+
+struct SafeTensorEntry {
+    std::string dtype;
+    std::vector<int64_t> shape;
+    size_t off_beg = 0;
+    size_t off_end = 0;
+};
+
+// Minimal zero-dependency safetensors JSON header parser
+bool parse_safetensors_header(const char* json, size_t len, std::unordered_map<std::string, SafeTensorEntry>& out, std::string& err) {
+    size_t pos = 0;
+    auto skip_ws = [&]() {
+        while (pos < len && (json[pos] == ' ' || json[pos] == '\n' || json[pos] == '\r' || json[pos] == '\t')) ++pos;
+    };
+    auto parse_str = [&](std::string& s) -> bool {
+        skip_ws();
+        if (pos >= len || json[pos] != '"') return false;
+        ++pos;
+        s.clear();
+        while (pos < len && json[pos] != '"') {
+            if (json[pos] == '\\' && pos + 1 < len) ++pos;
+            s.push_back(json[pos++]);
+        }
+        if (pos >= len || json[pos] != '"') return false;
+        ++pos;
+        return true;
+    };
+    auto parse_int = [&](int64_t& v) -> bool {
+        skip_ws();
+        if (pos >= len) return false;
+        bool neg = false;
+        if (json[pos] == '-') { neg = true; ++pos; }
+        if (pos >= len || json[pos] < '0' || json[pos] > '9') return false;
+        int64_t x = 0;
+        while (pos < len && json[pos] >= '0' && json[pos] <= '9') {
+            x = x * 10 + (json[pos++] - '0');
+        }
+        v = neg ? -x : x;
+        return true;
+    };
+    std::function<void()> skip_val = [&]() {
+        skip_ws();
+        if (pos >= len) return;
+        if (json[pos] == '"') {
+            std::string dummy;
+            parse_str(dummy);
+        } else if (json[pos] == '{') {
+            ++pos;
+            while (pos < len) {
+                skip_ws();
+                if (pos < len && json[pos] == '}') { ++pos; return; }
+                std::string k;
+                if (!parse_str(k)) return;
+                skip_ws();
+                if (pos < len && json[pos] == ':') ++pos;
+                skip_val();
+                skip_ws();
+                if (pos < len && json[pos] == ',') ++pos;
+            }
+        } else if (json[pos] == '[') {
+            ++pos;
+            while (pos < len) {
+                skip_ws();
+                if (pos < len && json[pos] == ']') { ++pos; return; }
+                skip_val();
+                skip_ws();
+                if (pos < len && json[pos] == ',') ++pos;
+            }
+        } else {
+            while (pos < len && json[pos] != ',' && json[pos] != '}' && json[pos] != ']' &&
+                   json[pos] != ' ' && json[pos] != '\n' && json[pos] != '\r' && json[pos] != '\t') ++pos;
+        }
+    };
+
+    skip_ws();
+    if (pos >= len || json[pos] != '{') { err = "Invalid safetensors JSON header"; return false; }
+    ++pos;
+    while (pos < len) {
+        skip_ws();
+        if (pos < len && json[pos] == '}') break;
+        std::string key;
+        if (!parse_str(key)) { err = "Failed to parse safetensors key"; return false; }
+        skip_ws();
+        if (pos >= len || json[pos] != ':') { err = "Expected ':' in safetensors header"; return false; }
+        ++pos;
+        skip_ws();
+        if (key == "__metadata__") {
+            skip_val();
+        } else {
+            if (pos >= len || json[pos] != '{') { err = "Expected object for tensor " + key; return false; }
+            ++pos;
+            SafeTensorEntry e;
+            while (pos < len) {
+                skip_ws();
+                if (pos < len && json[pos] == '}') { ++pos; break; }
+                std::string fk;
+                if (!parse_str(fk)) { err = "Failed to parse tensor field"; return false; }
+                skip_ws();
+                if (pos < len && json[pos] == ':') ++pos;
+                skip_ws();
+                if (fk == "dtype") {
+                    parse_str(e.dtype);
+                } else if (fk == "shape") {
+                    if (pos < len && json[pos] == '[') ++pos;
+                    while (pos < len) {
+                        skip_ws();
+                        if (pos < len && json[pos] == ']') { ++pos; break; }
+                        int64_t dim = 0;
+                        parse_int(dim);
+                        e.shape.push_back(dim);
+                        skip_ws();
+                        if (pos < len && json[pos] == ',') ++pos;
+                    }
+                } else if (fk == "data_offsets") {
+                    if (pos < len && json[pos] == '[') ++pos;
+                    int64_t b = 0, ed = 0;
+                    parse_int(b);
+                    skip_ws();
+                    if (pos < len && json[pos] == ',') ++pos;
+                    parse_int(ed);
+                    skip_ws();
+                    if (pos < len && json[pos] == ']') ++pos;
+                    e.off_beg = static_cast<size_t>(b);
+                    e.off_end = static_cast<size_t>(ed);
+                } else {
+                    skip_val();
+                }
+                skip_ws();
+                if (pos < len && json[pos] == ',') ++pos;
+            }
+            out.emplace(std::move(key), std::move(e));
+        }
+        skip_ws();
+        if (pos < len && json[pos] == ',') ++pos;
+    }
+    return true;
+}
+
+// Parallel CPU quantize BF16 [N, K] -> 16B-aligned UKA_Q8 (qs[N][K] + fp16 d[N][K/32])
+void quantize_bf16_to_uka_q8(const uint16_t* src, int N, int K, std::vector<uint8_t>& dst) {
+    const int nb = K / 32;
+    const size_t qs_bytes = static_cast<size_t>(N) * K;
+    const size_t sc_bytes = static_cast<size_t>(N) * nb * sizeof(uint16_t);
+    dst.resize(qs_bytes + sc_bytes);
+    int8_t* qs = reinterpret_cast<int8_t*>(dst.data());
+    uint16_t* sc = reinterpret_cast<uint16_t*>(dst.data() + qs_bytes);
+
+    const int n_threads = std::min(16, std::max(1, static_cast<int>(std::thread::hardware_concurrency())));
+    std::vector<std::thread> threads;
+    threads.reserve(n_threads);
+    for (int t = 0; t < n_threads; ++t) {
+        const int r0 = (N * t) / n_threads;
+        const int r1 = (N * (t + 1)) / n_threads;
+        threads.emplace_back([=]() {
+            for (int r = r0; r < r1; ++r) {
+                const uint16_t* srow = src + static_cast<size_t>(r) * K;
+                int8_t* qrow = qs + static_cast<size_t>(r) * K;
+                uint16_t* drow = sc + static_cast<size_t>(r) * nb;
+                for (int b = 0; b < nb; ++b) {
+                    float vals[32];
+                    float amax = 0.0f;
+                    for (int j = 0; j < 32; ++j) {
+                        float v = bf16_bits_to_f32(srow[b * 32 + j]);
+                        vals[j] = v;
+                        amax = std::max(amax, std::fabs(v));
+                    }
+                    const float d = amax / 127.0f;
+                    const uint16_t d16 = f32_to_fp16_bits(d);
+                    drow[b] = d16;
+                    __half dh;
+                    std::memcpy(&dh, &d16, 2);
+                    const float df = __half2float(dh);
+                    const float inv_d = (df > 0.0f) ? (1.0f / df) : 0.0f;
+                    for (int j = 0; j < 32; ++j) {
+                        int q = static_cast<int>(std::lrintf(vals[j] * inv_d));
+                        qrow[b * 32 + j] = static_cast<int8_t>(std::clamp(q, -127, 127));
+                    }
+                }
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+}
+
+} // namespace
+
+DFlash2Drafter::~DFlash2Drafter() {
+    unload();
+}
+
+void DFlash2Drafter::unload() {
+    if (!loaded_ && vram_allocs_.empty() && !h_sel_) return;
+    hipSetDevice(primary_dev_id_);
+    if (ev_done_) { hipEventDestroy(ev_done_); ev_done_ = nullptr; }
+    if (h_sel_)   { hipHostFree(h_sel_); h_sel_ = nullptr; d_sel_ = nullptr; }
+    for (void* p : vram_allocs_) hipFree(p);
+    vram_allocs_.clear();
+    loaded_ = false;
+    context_len_ = 0;
+}
+
+void DFlash2Drafter::reset() {
+    if (!loaded_) return;
+    context_len_ = 0;
+}
+
+bool DFlash2Drafter::load(
+    const std::string& dir_path,
+    const void* main_token_embd_q8_0,
+    TensorType main_output_type,
+    const void* main_output_ptr,
+    int vocab_size,
+    int primary_dev_id,
+    std::string& err) {
+    unload();
+    primary_dev_id_  = primary_dev_id;
+    vocab_size_      = vocab_size;
+    main_embd_q8_0_  = main_token_embd_q8_0;
+    main_out_type_   = main_output_type;
+    main_out_ptr_    = main_output_ptr;
+
+    std::string st_path = dir_path;
+    if (!st_path.empty() && st_path.back() != '/') st_path += '/';
+    if (st_path.size() < 12 || st_path.substr(st_path.size() - 12) != ".safetensors") {
+        st_path += "model.safetensors";
+    } else {
+        st_path = dir_path;
+    }
+
+    int fd = ::open(st_path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        err = "Failed to open DFlash2 safetensors: " + st_path;
+        return false;
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || st.st_size < 16) {
+        ::close(fd);
+        err = "Invalid DFlash2 safetensors file size";
+        return false;
+    }
+    const size_t file_size = static_cast<size_t>(st.st_size);
+    void* mapped = ::mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    ::close(fd);
+    if (mapped == MAP_FAILED) {
+        err = "mmap failed for DFlash2 safetensors";
+        return false;
+    }
+    auto unmap_file = [&]() { ::munmap(mapped, file_size); };
+
+    const uint8_t* base = static_cast<const uint8_t*>(mapped);
+    uint64_t hdr_len = 0;
+    std::memcpy(&hdr_len, base, 8);
+    if (8 + hdr_len > file_size) {
+        unmap_file();
+        err = "Corrupt DFlash2 safetensors header length";
+        return false;
+    }
+
+    std::unordered_map<std::string, SafeTensorEntry> tensors;
+    if (!parse_safetensors_header(reinterpret_cast<const char*>(base + 8), hdr_len, tensors, err)) {
+        unmap_file();
+        return false;
+    }
+    const uint8_t* data_base = base + 8 + hdr_len;
+
+    hipSetDevice(primary_dev_id_);
+
+    size_t total_vram = 0;
+    auto upload_f32 = [&](const std::string& name, float*& dst, size_t expected_elems) -> bool {
+        auto it = tensors.find(name);
+        if (it == tensors.end()) { err = "Missing DFlash2 tensor: " + name; return false; }
+        const size_t nbytes = it->second.off_end - it->second.off_beg;
+        if (nbytes != expected_elems * 2) { err = "Shape mismatch for DFlash2 tensor: " + name; return false; }
+        const uint16_t* src = reinterpret_cast<const uint16_t*>(data_base + it->second.off_beg);
+        std::vector<float> tmp(expected_elems);
+        for (size_t i = 0; i < expected_elems; ++i) tmp[i] = bf16_bits_to_f32(src[i]);
+        if (!alloc_dev(dst, expected_elems, vram_allocs_, err)) return false;
+        hipMemcpy(dst, tmp.data(), expected_elems * sizeof(float), hipMemcpyHostToDevice);
+        total_vram += expected_elems * sizeof(float);
+        return true;
+    };
+
+    auto upload_bf16 = [&](const std::string& name, uint16_t*& dst, size_t expected_elems) -> bool {
+        auto it = tensors.find(name);
+        if (it == tensors.end()) { err = "Missing DFlash2 tensor: " + name; return false; }
+        const size_t nbytes = it->second.off_end - it->second.off_beg;
+        if (nbytes != expected_elems * 2) { err = "Shape mismatch for DFlash2 tensor: " + name; return false; }
+        if (!alloc_dev(dst, expected_elems, vram_allocs_, err)) return false;
+        hipMemcpy(dst, data_base + it->second.off_beg, nbytes, hipMemcpyHostToDevice);
+        total_vram += nbytes;
+        return true;
+    };
+
+    auto upload_uka_q8 = [&](const std::string& name, void*& dst, int N, int K) -> bool {
+        auto it = tensors.find(name);
+        if (it == tensors.end()) { err = "Missing DFlash2 tensor: " + name; return false; }
+        const size_t nbytes = it->second.off_end - it->second.off_beg;
+        if (nbytes != static_cast<size_t>(N) * K * 2) { err = "Shape mismatch for DFlash2 tensor: " + name; return false; }
+        const uint16_t* src = reinterpret_cast<const uint16_t*>(data_base + it->second.off_beg);
+        std::vector<uint8_t> qbuf;
+        quantize_bf16_to_uka_q8(src, N, K, qbuf);
+        uint8_t* dp = nullptr;
+        if (!alloc_dev(dp, qbuf.size(), vram_allocs_, err)) return false;
+        hipMemcpy(dp, qbuf.data(), qbuf.size(), hipMemcpyHostToDevice);
+        dst = dp;
+        total_vram += qbuf.size();
+        return true;
+    };
+
+    // Global tensors
+    if (!upload_uka_q8("fc.weight", w_fc_, kHiddenSize, 5 * kHiddenSize) ||
+        !upload_f32("hidden_norm.weight", w_hidden_norm_, kHiddenSize) ||
+        !upload_f32("norm.weight", w_final_norm_, kHiddenSize) ||
+        !upload_uka_q8("candidate_selector.hidden_projection.weight", w_sel_proj_, kSelectorRank, kHiddenSize) ||
+        !upload_bf16("candidate_selector.predecessor_codebook", w_pred_cb_, static_cast<size_t>(vocab_size_) * kSelectorRank) ||
+        !upload_bf16("candidate_selector.successor_codebook", w_succ_cb_, static_cast<size_t>(vocab_size_) * kSelectorRank)) {
+        unmap_file();
+        unload();
+        return false;
+    }
+
+    // 5 Draft Transformer layers + 2048-slot ring KV caches
+    for (int l = 0; l < kNumLayers; ++l) {
+        const std::string p = "layers." + std::to_string(l) + ".";
+        auto& lw = layers_[l];
+        if (!upload_f32(p + "input_layernorm.weight", lw.input_norm, kHiddenSize) ||
+            !upload_f32(p + "attention_conv.base_kernel", lw.attn_conv_base, 4 * kHiddenSize) ||
+            !upload_uka_q8(p + "attention_conv.kernel_projection.weight", lw.attn_conv_proj, 640, kHiddenSize) ||
+            !upload_uka_q8(p + "self_attn.q_proj.weight", lw.q_proj, kNumQHeads * kHeadDim, kHiddenSize) ||
+            !upload_uka_q8(p + "self_attn.k_proj.weight", lw.k_proj, kNumKVHeads * kHeadDim, kHiddenSize) ||
+            !upload_uka_q8(p + "self_attn.v_proj.weight", lw.v_proj, kNumKVHeads * kHeadDim, kHiddenSize) ||
+            !upload_f32(p + "self_attn.q_norm.weight", lw.q_norm, kHeadDim) ||
+            !upload_f32(p + "self_attn.k_norm.weight", lw.k_norm, kHeadDim) ||
+            !upload_uka_q8(p + "self_attn.o_proj.weight", lw.o_proj, kHiddenSize, kNumQHeads * kHeadDim) ||
+            !upload_f32(p + "post_attention_layernorm.weight", lw.post_attn_norm, kHiddenSize) ||
+            !upload_f32(p + "mlp_conv.base_kernel", lw.mlp_conv_base, 4 * kHiddenSize) ||
+            !upload_uka_q8(p + "mlp_conv.kernel_projection.weight", lw.mlp_conv_proj, 640, kHiddenSize) ||
+            !upload_uka_q8(p + "mlp.gate_proj.weight", lw.gate_proj, kInterSize, kHiddenSize) ||
+            !upload_uka_q8(p + "mlp.up_proj.weight", lw.up_proj, kInterSize, kHiddenSize) ||
+            !upload_uka_q8(p + "mlp.down_proj.weight", lw.down_proj, kHiddenSize, kInterSize) ||
+            !alloc_dev(lw.ring_k, static_cast<size_t>(kNumKVHeads) * kSlidingWindow * kHeadDim, vram_allocs_, err) ||
+            !alloc_dev(lw.ring_v, static_cast<size_t>(kNumKVHeads) * kSlidingWindow * kHeadDim, vram_allocs_, err)) {
+            unmap_file();
+            unload();
+            return false;
+        }
+        total_vram += 2 * static_cast<size_t>(kNumKVHeads) * kSlidingWindow * kHeadDim * sizeof(__half);
+    }
+    unmap_file();
+
+    // Scratch buffers
+    if (!alloc_dev(d_c_proj_,    size_t(kCommitChunk) * kHiddenSize, vram_allocs_, err) ||
+        !alloc_dev(d_c_hid_,     size_t(kCommitChunk) * kHiddenSize, vram_allocs_, err) ||
+        !alloc_dev(d_c_k_,       size_t(kCommitChunk) * kNumKVHeads * kHeadDim, vram_allocs_, err) ||
+        !alloc_dev(d_c_v_,       size_t(kCommitChunk) * kNumKVHeads * kHeadDim, vram_allocs_, err) ||
+        !alloc_dev(d_blk_toks_,  kMaxBlockRows, vram_allocs_, err) ||
+        !alloc_dev(d_hid_[0],    size_t(kMaxBlockRows) * kHiddenSize, vram_allocs_, err) ||
+        !alloc_dev(d_hid_[1],    size_t(kMaxBlockRows) * kHiddenSize, vram_allocs_, err) ||
+        !alloc_dev(d_norm_,      size_t(kMaxBlockRows) * kHiddenSize, vram_allocs_, err) ||
+        !alloc_dev(d_dyn_,       size_t(kMaxBlockRows) * 640, vram_allocs_, err) ||
+        !alloc_dev(d_conv_,      size_t(kMaxBlockRows) * kHiddenSize, vram_allocs_, err) ||
+        !alloc_dev(d_q_,         size_t(kMaxBlockRows) * kNumQHeads * kHeadDim, vram_allocs_, err) ||
+        !alloc_dev(d_k_,         size_t(kMaxBlockRows) * kNumKVHeads * kHeadDim, vram_allocs_, err) ||
+        !alloc_dev(d_v_,         size_t(kMaxBlockRows) * kNumKVHeads * kHeadDim, vram_allocs_, err) ||
+        !alloc_dev(d_q_fp16_,    size_t(kMaxBlockRows) * kNumQHeads * kHeadDim, vram_allocs_, err) ||
+        !alloc_dev(d_k_blk_,     size_t(kMaxBlockRows) * kNumKVHeads * kHeadDim, vram_allocs_, err) ||
+        !alloc_dev(d_v_blk_,     size_t(kMaxBlockRows) * kNumKVHeads * kHeadDim, vram_allocs_, err) ||
+        !alloc_dev(d_attn_out_,  size_t(kMaxBlockRows) * kNumQHeads * kHeadDim, vram_allocs_, err) ||
+        !alloc_dev(d_proj_,      size_t(kMaxBlockRows) * kHiddenSize, vram_allocs_, err) ||
+        !alloc_dev(d_res_,       size_t(kMaxBlockRows) * kHiddenSize, vram_allocs_, err) ||
+        !alloc_dev(d_gate_,      size_t(kMaxBlockRows) * kInterSize, vram_allocs_, err) ||
+        !alloc_dev(d_up_,        size_t(kMaxBlockRows) * kInterSize, vram_allocs_, err) ||
+        !alloc_dev(d_final_,     size_t(kMaxBlockRows) * kHiddenSize, vram_allocs_, err) ||
+        !alloc_dev(d_logits_,    size_t(15) * vocab_size_, vram_allocs_, err) ||
+        !alloc_dev(d_sel_hid_,   size_t(15) * kSelectorRank, vram_allocs_, err) ||
+        !alloc_dev(d_part_ids_,  size_t(15) * 32 * 16, vram_allocs_, err) ||
+        !alloc_dev(d_part_vals_, size_t(15) * 32 * 16, vram_allocs_, err)) {
+        unload();
+        return false;
+    }
+
+    if (hipHostMalloc(&h_sel_, sizeof(SelectorHostBuf), hipHostMallocMapped) != hipSuccess ||
+        hipHostGetDevicePointer(reinterpret_cast<void**>(&d_sel_), h_sel_, 0) != hipSuccess) {
+        err = "Failed to allocate DFlash2 pinned selector buffer";
+        unload();
+        return false;
+    }
+    hipEventCreateWithFlags(&ev_done_, hipEventDisableTiming);
+
+    loaded_ = true;
+    context_len_ = 0;
+    std::fprintf(stderr, "[uka-dflash2] Loaded %s (%.1f MiB UKA_Q8+BF16+RingKV on R9700 VRAM, 5 layers, window=%d)\n",
+                 st_path.c_str(), double(total_vram) / (1024.0 * 1024.0), kSlidingWindow);
+    return true;
+}
+
+bool DFlash2Drafter::commit_context(const float* captured_dev, int rows, int start_pos, hipStream_t ps, std::string& err) {
+    if (!loaded_) { err = "DFlash2 not loaded"; return false; }
+    if (rows <= 0) return true;
+
+    // Only commit rows within the last sliding window (older rows would be overwritten in the ring buffer anyway!)
+    const int skip = std::max(0, rows - kSlidingWindow);
+    const int kInDim = 5 * kHiddenSize;
+
+    for (int off = skip; off < rows; off += kCommitChunk) {
+        const int chunk = std::min(kCommitChunk, rows - off);
+        const float* in_ptr = captured_dev + static_cast<size_t>(off) * kInDim;
+        kernels::launch_gemm(TensorType::UKA_Q8, w_fc_, in_ptr, d_c_proj_, chunk, kHiddenSize, kInDim, ps);
+        kernels::launch_rms_norm_grouped(d_c_proj_, w_hidden_norm_, d_c_hid_, kHiddenSize, chunk, 1, rms_eps_, ps);
+        for (int l = 0; l < kNumLayers; ++l) {
+            kernels::launch_gemm(TensorType::UKA_Q8, layers_[l].k_proj, d_c_hid_, d_c_k_, chunk, kNumKVHeads * kHeadDim, kHiddenSize, ps);
+            kernels::launch_gemm(TensorType::UKA_Q8, layers_[l].v_proj, d_c_hid_, d_c_v_, chunk, kNumKVHeads * kHeadDim, kHiddenSize, ps);
+            kernels::launch_dflash2_context_kv_write(
+                d_c_k_, d_c_v_, layers_[l].k_norm, layers_[l].ring_k, layers_[l].ring_v,
+                chunk, start_pos + off, kNumKVHeads, kHeadDim, kSlidingWindow, rope_theta_, rms_eps_, ps);
+        }
+    }
+    context_len_ = start_pos + rows;
+    return true;
+}
+
+bool DFlash2Drafter::draft_block(
+    int k,
+    int base_pos,
+    int32_t anchor_id,
+    std::vector<int32_t>& out_drafts,
+    std::vector<float>& out_confidences,
+    hipStream_t ps,
+    std::string& err) {
+    if (!loaded_) { err = "DFlash2 not loaded"; return false; }
+    if (k < 1 || k > 15) { err = "Invalid DFlash2 draft count"; return false; }
+
+    const int B = (k <= 7) ? 8 : 16;
+    h_sel_->blk_toks[0] = anchor_id;
+    for (int i = 1; i < B; ++i) h_sel_->blk_toks[i] = static_cast<int32_t>(kMaskTokenId);
+
+    // 1. Embed anchor + (B-1) mask tokens -> initial RMSNorm
+    kernels::launch_embed_q8_0_batch(main_embd_q8_0_, d_sel_->blk_toks, d_hid_[0], B, kHiddenSize, ps);
+    kernels::launch_rms_norm_grouped(d_hid_[0], layers_[0].input_norm, d_norm_, kHiddenSize, B, 1, rms_eps_, ps);
+
+    // 2. 5-layer Non-causal Sliding-Window Draft Transformer with 2-tap Dynamic Conv
+    for (int l = 0; l < kNumLayers; ++l) {
+        const int cur = l & 1;
+        const int nxt = cur ^ 1;
+        const auto& lw = layers_[l];
+
+        // Attention sublayer
+        kernels::launch_gemm(TensorType::UKA_Q8, lw.attn_conv_proj, d_norm_, d_dyn_, B, 640, kHiddenSize, ps);
+        kernels::launch_dflash2_conv_pre(d_norm_, d_dyn_, lw.attn_conv_base, d_conv_, B, kHiddenSize, ps);
+        kernels::launch_gemm(TensorType::UKA_Q8, lw.q_proj, d_conv_, d_q_, B, kNumQHeads * kHeadDim, kHiddenSize, ps);
+        kernels::launch_gemm(TensorType::UKA_Q8, lw.k_proj, d_conv_, d_k_, B, kNumKVHeads * kHeadDim, kHiddenSize, ps);
+        kernels::launch_gemm(TensorType::UKA_Q8, lw.v_proj, d_conv_, d_v_, B, kNumKVHeads * kHeadDim, kHiddenSize, ps);
+        kernels::launch_dflash2_qkv_prepare(d_q_, d_k_, d_v_, lw.q_norm, lw.k_norm,
+                                            d_q_fp16_, d_k_blk_, d_v_blk_,
+                                            B, base_pos, kNumQHeads, kNumKVHeads, kHeadDim, rope_theta_, rms_eps_, ps);
+        kernels::launch_dflash2_attn(d_q_fp16_, lw.ring_k, lw.ring_v, d_k_blk_, d_v_blk_, d_attn_out_,
+                                     B, base_pos, kNumQHeads, kNumKVHeads, kHeadDim, kSlidingWindow, ps);
+        kernels::launch_gemm(TensorType::UKA_Q8, lw.o_proj, d_attn_out_, d_proj_, B, kHiddenSize, kNumQHeads * kHeadDim, ps);
+        kernels::launch_dflash2_conv_post_rms(d_proj_, d_dyn_, lw.attn_conv_base, d_hid_[cur], lw.post_attn_norm,
+                                              d_res_, d_norm_, B, kHiddenSize, rms_eps_, ps);
+
+        // MLP sublayer
+        kernels::launch_gemm(TensorType::UKA_Q8, lw.mlp_conv_proj, d_norm_, d_dyn_, B, 640, kHiddenSize, ps);
+        kernels::launch_dflash2_conv_pre(d_norm_, d_dyn_, lw.mlp_conv_base, d_conv_, B, kHiddenSize, ps);
+        kernels::launch_gemm(TensorType::UKA_Q8, lw.gate_proj, d_conv_, d_gate_, B, kInterSize, kHiddenSize, ps);
+        kernels::launch_gemm(TensorType::UKA_Q8, lw.up_proj,   d_conv_, d_up_,   B, kInterSize, kHiddenSize, ps);
+        kernels::launch_swiglu(d_gate_, d_up_, d_gate_, B * kInterSize, ps);
+        kernels::launch_gemm(TensorType::UKA_Q8, lw.down_proj, d_gate_, d_proj_, B, kHiddenSize, kInterSize, ps);
+        const float* next_norm_w = (l + 1 < kNumLayers) ? layers_[l + 1].input_norm : w_final_norm_;
+        float* next_norm_out     = (l + 1 < kNumLayers) ? d_norm_ : d_final_;
+        kernels::launch_dflash2_conv_post_rms(d_proj_, d_dyn_, lw.mlp_conv_base, d_res_, next_norm_w,
+                                              d_hid_[nxt], next_norm_out, B, kHiddenSize, rms_eps_, ps);
+    }
+
+    // 3. Shared Main LM Head + Rank-256 Pairwise Candidate Selector on rows [1 .. k]
+    const float* final_k = d_final_ + kHiddenSize;
+    kernels::launch_gemm(main_out_type_, main_out_ptr_, final_k, d_logits_, k, vocab_size_, kHiddenSize, ps);
+    kernels::launch_gemm(TensorType::UKA_Q8, w_sel_proj_, final_k, d_sel_hid_, k, kSelectorRank, kHiddenSize, ps);
+    kernels::launch_dflash2_select(d_logits_, d_sel_hid_, w_pred_cb_, w_succ_cb_,
+                                   d_part_ids_, d_part_vals_,
+                                   d_sel_->cands, d_sel_->unary, d_sel_->edges,
+                                   k, vocab_size_, static_cast<uint32_t>(anchor_id), ps);
+
+    hipEventRecord(ev_done_, ps);
+    while (hipEventQuery(ev_done_) == hipErrorNotReady) _mm_pause();
+
+    // 4. Greedy Path Selection over Top-16 Candidate Lattice (10 us on CPU!)
+    out_drafts.resize(k);
+    out_confidences.resize(k);
+    int pred_idx = 0;
+    for (int pos = 0; pos < k; ++pos) {
+        const uint32_t* pos_cands = h_sel_->cands + pos * 16;
+        const float*    pos_unary = h_sel_->unary + pos * 16;
+        const float*    pos_edges = h_sel_->edges + (pos * 16 + pred_idx) * 16;
+        float scores[16];
+        int best_j = 0;
+        float best_s = -1e30f;
+        for (int j = 0; j < 16; ++j) {
+            scores[j] = pos_unary[j] + pos_edges[j];
+            if (scores[j] > best_s || (scores[j] == best_s && pos_cands[j] < pos_cands[best_j])) {
+                best_s = scores[j];
+                best_j = j;
+            }
+        }
+        double mass = 0.0;
+        for (int j = 0; j < 16; ++j) mass += std::exp(double(scores[j] - best_s));
+        out_drafts[pos] = static_cast<int32_t>(pos_cands[best_j]);
+        out_confidences[pos] = (mass > 0.0) ? static_cast<float>(1.0 / mass) : 0.0f;
+        pred_idx = best_j;
+    }
+    return true;
+}
+
+} // namespace uka

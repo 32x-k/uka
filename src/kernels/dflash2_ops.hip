@@ -1,0 +1,603 @@
+#include "uka/dflash2.hpp"
+
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+#include <cmath>
+#include <cstdint>
+
+namespace uka::kernels {
+
+namespace {
+
+__device__ __forceinline__ float wave32_sum(float v) {
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) v += __shfl_xor(v, mask, 32);
+    return v;
+}
+
+__device__ __forceinline__ float wave32_max(float v) {
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) v = fmaxf(v, __shfl_xor(v, mask, 32));
+    return v;
+}
+
+__device__ __forceinline__ uint32_t wave32_min_u32(uint32_t v) {
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        uint32_t o = __shfl_xor(v, mask, 32);
+        if (o < v) v = o;
+    }
+    return v;
+}
+
+__device__ __forceinline__ float bf16_to_f32(uint16_t b) {
+    uint32_t u = static_cast<uint32_t>(b) << 16;
+    return __uint_as_float(u);
+}
+
+__global__ void dflash2_stream_mean_kernel(
+    const float* __restrict__ R_hc,
+    float* __restrict__ captured,
+    int rows, int H, int slot_idx, int n_slots) {
+    const int quads = H >> 2;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= rows * quads) return;
+    const int row = idx / quads;
+    const int col4 = (idx % quads) << 2;
+    const float* src = R_hc + static_cast<size_t>(row) * (4 * H);
+    const float4 s0 = *reinterpret_cast<const float4*>(src + 0 * H + col4);
+    const float4 s1 = *reinterpret_cast<const float4*>(src + 1 * H + col4);
+    const float4 s2 = *reinterpret_cast<const float4*>(src + 2 * H + col4);
+    const float4 s3 = *reinterpret_cast<const float4*>(src + 3 * H + col4);
+    float4 mean;
+    mean.x = 0.25f * ((s0.x + s1.x) + (s2.x + s3.x));
+    mean.y = 0.25f * ((s0.y + s1.y) + (s2.y + s3.y));
+    mean.z = 0.25f * ((s0.z + s1.z) + (s2.z + s3.z));
+    mean.w = 0.25f * ((s0.w + s1.w) + (s2.w + s3.w));
+    float* dst = captured + static_cast<size_t>(row) * (n_slots * H) + static_cast<size_t>(slot_idx) * H + col4;
+    *reinterpret_cast<float4*>(dst) = mean;
+}
+
+// 1 wave (32 threads) per (head, row), hd = 128 (4 elements/lane)
+__global__ void dflash2_context_kv_write_kernel(
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    const float* __restrict__ k_norm,
+    __half* __restrict__ ring_k,
+    __half* __restrict__ ring_v,
+    int rows, int start_pos, int n_kv, int hd, int window, float rope_theta, float eps) {
+    const int kvh  = blockIdx.x;
+    const int row  = blockIdx.y;
+    const int lane = threadIdx.x; // 0..31
+    if (row >= rows || kvh >= n_kv) return;
+
+    const int pos  = start_pos + row;
+    const int slot = pos % window;
+    const float* ks = k_in + (static_cast<size_t>(row) * n_kv + kvh) * hd;
+    const float* vs = v_in + (static_cast<size_t>(row) * n_kv + kvh) * hd;
+    __half* kd = ring_k + (static_cast<size_t>(kvh) * window + slot) * hd;
+    __half* vd = ring_v + (static_cast<size_t>(kvh) * window + slot) * hd;
+
+    float k0 = ks[lane],      k1 = ks[lane + 32];
+    float k2 = ks[lane + 64], k3 = ks[lane + 96];
+    float sq = k0 * k0 + k1 * k1 + k2 * k2 + k3 * k3;
+    float inv_rms = rsqrtf(wave32_sum(sq) * (1.0f / 128.0f) + eps);
+
+    k0 *= inv_rms * k_norm[lane];
+    k1 *= inv_rms * k_norm[lane + 32];
+    k2 *= inv_rms * k_norm[lane + 64];
+    k3 *= inv_rms * k_norm[lane + 96];
+
+    // NeoX half-split RoPE: pair (lane, lane+64) and (lane+32, lane+96)
+    float inv_f0 = powf(rope_theta, -2.0f * float(lane)      / 128.0f);
+    float inv_f1 = powf(rope_theta, -2.0f * float(lane + 32) / 128.0f);
+    float c0, s0, c1, s1;
+    sincosf(float(pos) * inv_f0, &s0, &c0);
+    sincosf(float(pos) * inv_f1, &s1, &c1);
+
+    kd[lane]      = __float2half(k0 * c0 - k2 * s0);
+    kd[lane + 64] = __float2half(k2 * c0 + k0 * s0);
+    kd[lane + 32] = __float2half(k1 * c1 - k3 * s1);
+    kd[lane + 96] = __float2half(k3 * c1 + k1 * s1);
+
+    vd[lane]      = __float2half(vs[lane]);
+    vd[lane + 32] = __float2half(vs[lane + 32]);
+    vd[lane + 64] = __float2half(vs[lane + 64]);
+    vd[lane + 96] = __float2half(vs[lane + 96]);
+}
+
+__global__ void dflash2_conv_pre_kernel(
+    const float* __restrict__ input,
+    const float* __restrict__ dynamic,
+    const float* __restrict__ base,
+    float* __restrict__ output,
+    int B, int H) {
+    const int quads = H >> 2;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= B * quads) return;
+    const int row = idx / quads;
+    const int q_in_row = idx % quads;
+    const int ch = q_in_row << 2;
+    const int conv_groups = H >> 4;
+    const int dyn_width = conv_groups << 2;
+    const int cg = q_in_row >> 2;
+
+    const float4 x0 = reinterpret_cast<const float4*>(input)[idx];
+    const float4 b0 = *reinterpret_cast<const float4*>(base + ch);
+    const float  d0 = dynamic[row * dyn_width + cg];
+    float4 val;
+    val.x = x0.x * (b0.x + d0);
+    val.y = x0.y * (b0.y + d0);
+    val.z = x0.z * (b0.z + d0);
+    val.w = x0.w * (b0.w + d0);
+    if (row > 0) {
+        const float4 x1 = *reinterpret_cast<const float4*>(input + static_cast<size_t>(row - 1) * H + ch);
+        const float4 b1 = *reinterpret_cast<const float4*>(base + H + ch);
+        const float  d1 = dynamic[row * dyn_width + conv_groups + cg];
+        val.x = fmaf(x1.x, b1.x + d1, val.x);
+        val.y = fmaf(x1.y, b1.y + d1, val.y);
+        val.z = fmaf(x1.z, b1.z + d1, val.z);
+        val.w = fmaf(x1.w, b1.w + d1, val.w);
+    }
+    reinterpret_cast<float4*>(output)[idx] = val;
+}
+
+// Fused post-conv + residual + RMSNorm: 1 block (256 threads) per row r in 0..B-1
+__global__ void dflash2_conv_post_rms_kernel(
+    const float* __restrict__ proj,
+    const float* __restrict__ dynamic,
+    const float* __restrict__ base,
+    const float* __restrict__ residual,
+    const float* __restrict__ norm_w,
+    float* __restrict__ res_out,
+    float* __restrict__ norm_out,
+    int B, int H, float eps) {
+    __shared__ float s_part[8];
+    const int row  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    if (row >= B) return;
+
+    const int conv_groups = H >> 4;
+    const int dyn_width   = conv_groups << 2;
+    const float* p0_row   = proj + static_cast<size_t>(row) * H;
+    const float* p1_row   = (row > 0) ? (proj + static_cast<size_t>(row - 1) * H) : nullptr;
+    const float* r_row    = residual + static_cast<size_t>(row) * H;
+    const float* dyn_row  = dynamic + static_cast<size_t>(row) * dyn_width;
+    const float* base2    = base + 2 * H;
+    const float* base3    = base + 3 * H;
+    float* dst_r          = res_out + static_cast<size_t>(row) * H;
+    float* dst_n          = norm_out + static_cast<size_t>(row) * H;
+
+    float sq_sum = 0.0f;
+    for (int c = tid; c < H; c += 256) {
+        const int cg = c >> 4;
+        float v = fmaf(p0_row[c], base2[c] + dyn_row[2 * conv_groups + cg], r_row[c]);
+        if (p1_row) {
+            v = fmaf(p1_row[c], base3[c] + dyn_row[3 * conv_groups + cg], v);
+        }
+        dst_r[c] = v;
+        sq_sum = fmaf(v, v, sq_sum);
+    }
+    sq_sum = wave32_sum(sq_sum);
+    if (lane == 0) s_part[wave] = sq_sum;
+    __syncthreads();
+    const float inv_rms = rsqrtf(wave32_sum((lane < 8) ? s_part[lane] : 0.0f) / float(H) + eps);
+    for (int c = tid; c < H; c += 256) {
+        dst_n[c] = dst_r[c] * inv_rms * norm_w[c];
+    }
+}
+
+// Grid: (n_head + n_kv, B), Block: (32) -> 1 wave per head per row (hd = 128)
+__global__ void dflash2_qkv_prepare_kernel(
+    const float* __restrict__ q_in,
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    const float* __restrict__ q_norm,
+    const float* __restrict__ k_norm,
+    __half* __restrict__ q_out,
+    __half* __restrict__ k_blk,
+    __half* __restrict__ v_blk,
+    int B, int base_pos, int n_head, int n_kv, int hd, float rope_theta, float eps) {
+    const int task = blockIdx.x;
+    const int row  = blockIdx.y;
+    const int lane = threadIdx.x;
+    if (row >= B) return;
+
+    const int pos = base_pos + row;
+    const bool is_q = (task < n_head);
+    const int h = is_q ? task : (task - n_head);
+
+    const float* src = is_q
+        ? (q_in + (static_cast<size_t>(row) * n_head + h) * hd)
+        : (k_in + (static_cast<size_t>(row) * n_kv   + h) * hd);
+    const float* nw  = is_q ? q_norm : k_norm;
+    __half* dst = is_q
+        ? (q_out + (static_cast<size_t>(row) * n_head + h) * hd)
+        : (k_blk + (static_cast<size_t>(row) * n_kv   + h) * hd);
+
+    float x0 = src[lane],      x1 = src[lane + 32];
+    float x2 = src[lane + 64], x3 = src[lane + 96];
+    float inv_rms = rsqrtf(wave32_sum(x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3) * (1.0f / 128.0f) + eps);
+    x0 *= inv_rms * nw[lane];
+    x1 *= inv_rms * nw[lane + 32];
+    x2 *= inv_rms * nw[lane + 64];
+    x3 *= inv_rms * nw[lane + 96];
+
+    float inv_f0 = powf(rope_theta, -2.0f * float(lane)      / 128.0f);
+    float inv_f1 = powf(rope_theta, -2.0f * float(lane + 32) / 128.0f);
+    float c0, s0, c1, s1;
+    sincosf(float(pos) * inv_f0, &s0, &c0);
+    sincosf(float(pos) * inv_f1, &s1, &c1);
+
+    dst[lane]      = __float2half(x0 * c0 - x2 * s0);
+    dst[lane + 64] = __float2half(x2 * c0 + x0 * s0);
+    dst[lane + 32] = __float2half(x1 * c1 - x3 * s1);
+    dst[lane + 96] = __float2half(x3 * c1 + x1 * s1);
+
+    if (!is_q) {
+        const float* vs = v_in  + (static_cast<size_t>(row) * n_kv + h) * hd;
+        __half*      vd = v_blk + (static_cast<size_t>(row) * n_kv + h) * hd;
+        vd[lane]      = __float2half(vs[lane]);
+        vd[lane + 32] = __float2half(vs[lane + 32]);
+        vd[lane + 64] = __float2half(vs[lane + 64]);
+        vd[lane + 96] = __float2half(vs[lane + 96]);
+    }
+}
+
+// Non-causal Sliding Window Attention: Grid (n_kv = 8, B = 8 or 16) = 64 or 128 blocks, Block (4 * 32 = 128 threads, GQA=4, HD=128)
+// 8-KV-tiled LDS with 128-bit uint4 loads -> attends to [ring_KV (<=2048), blk_KV (B)]!
+__global__ void dflash2_attn_kernel(
+    const __half* __restrict__ q_fp16,
+    const __half* __restrict__ ring_k,
+    const __half* __restrict__ ring_v,
+    const __half* __restrict__ blk_k,
+    const __half* __restrict__ blk_v,
+    float* __restrict__ out_f32,
+    int B, int cache_len, int n_head, int n_kv, int hd, int window) {
+    constexpr int kTileKV = 8;
+    constexpr float kScale = 0.08838834765f; // 1 / sqrt(128)
+    const int kvh  = blockIdx.x;
+    const int row  = blockIdx.y;
+    const int tid  = threadIdx.x; // 0..127
+    const int wave = tid >> 5;    // 0..3 (GQA = 4)
+    const int lane = tid & 31;    // 0..31 (4 elements per lane -> 128)
+    const int gqa  = n_head / n_kv;
+    const int qh   = kvh * gqa + wave;
+
+    __shared__ __half s_k[kTileKV][128];
+    __shared__ __half s_v[kTileKV][128];
+
+    const int vec_off = lane * 4;
+    const __half* q_ptr = q_fp16 + (static_cast<size_t>(row) * n_head + qh) * hd + vec_off;
+    const uint2 q_raw = *reinterpret_cast<const uint2*>(q_ptr);
+    const __half* q_h = reinterpret_cast<const __half*>(&q_raw);
+    float q_reg[4], o_reg[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        q_reg[i] = __half2float(q_h[i]) * kScale;
+        o_reg[i] = 0.0f;
+    }
+
+    float m = -1e30f;
+    float l = 0.0f;
+
+    const __half* rk_base = ring_k + static_cast<size_t>(kvh) * window * hd;
+    const __half* rv_base = ring_v + static_cast<size_t>(kvh) * window * hd;
+
+    const int q_pos   = cache_len + row;
+    const int ctx_beg = (q_pos >= window - 1) ? (q_pos - (window - 1)) : 0;
+    const int ctx_end = cache_len;
+
+    // 1. Context KV in ring buffer [ctx_beg .. ctx_end)
+    for (int p0 = ctx_beg; p0 < ctx_end; p0 += kTileKV) {
+        const int n_tile = min(kTileKV, ctx_end - p0);
+        // Zero-divergence wave-separated K/V load: waves 0..1 load K, waves 2..3 load V
+        if (tid < 64) {
+            for (int v_idx = tid; v_idx < n_tile * 16; v_idx += 64) {
+                const int ti = v_idx >> 4;
+                const int c  = v_idx & 15;
+                const int slot = (p0 + ti) % window;
+                reinterpret_cast<uint4*>(s_k[ti])[c] =
+                    reinterpret_cast<const uint4*>(rk_base + static_cast<size_t>(slot) * hd)[c];
+            }
+        } else {
+            for (int v_idx = tid - 64; v_idx < n_tile * 16; v_idx += 64) {
+                const int ti = v_idx >> 4;
+                const int c  = v_idx & 15;
+                const int slot = (p0 + ti) % window;
+                reinterpret_cast<uint4*>(s_v[ti])[c] =
+                    reinterpret_cast<const uint4*>(rv_base + static_cast<size_t>(slot) * hd)[c];
+            }
+        }
+        __syncthreads();
+
+        for (int ti = 0; ti < n_tile; ++ti) {
+            const uint2 k_raw = *reinterpret_cast<const uint2*>(s_k[ti] + vec_off);
+            const uint2 v_raw = *reinterpret_cast<const uint2*>(s_v[ti] + vec_off);
+            const __half* k_h = reinterpret_cast<const __half*>(&k_raw);
+            const __half* v_h = reinterpret_cast<const __half*>(&v_raw);
+            float qk = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) qk = fmaf(q_reg[i], __half2float(k_h[i]), qk);
+            const float score = wave32_sum(qk);
+            const float m_new = fmaxf(m, score);
+            const float alpha = __expf(m - m_new);
+            const float p     = __expf(score - m_new);
+            l = l * alpha + p;
+            m = m_new;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) o_reg[i] = fmaf(p, __half2float(v_h[i]), o_reg[i] * alpha);
+        }
+        __syncthreads();
+    }
+
+    // 2. Non-causal Block KV [0 .. B)
+    for (int b0 = 0; b0 < B; b0 += kTileKV) {
+        const int n_tile = min(kTileKV, B - b0);
+        if (tid < 64) {
+            for (int v_idx = tid; v_idx < n_tile * 16; v_idx += 64) {
+                const int ti = v_idx >> 4;
+                const int c  = v_idx & 15;
+                reinterpret_cast<uint4*>(s_k[ti])[c] =
+                    reinterpret_cast<const uint4*>(blk_k + (static_cast<size_t>(b0 + ti) * n_kv + kvh) * hd)[c];
+            }
+        } else {
+            for (int v_idx = tid - 64; v_idx < n_tile * 16; v_idx += 64) {
+                const int ti = v_idx >> 4;
+                const int c  = v_idx & 15;
+                reinterpret_cast<uint4*>(s_v[ti])[c] =
+                    reinterpret_cast<const uint4*>(blk_v + (static_cast<size_t>(b0 + ti) * n_kv + kvh) * hd)[c];
+            }
+        }
+        __syncthreads();
+
+        for (int ti = 0; ti < n_tile; ++ti) {
+            const uint2 k_raw = *reinterpret_cast<const uint2*>(s_k[ti] + vec_off);
+            const uint2 v_raw = *reinterpret_cast<const uint2*>(s_v[ti] + vec_off);
+            const __half* k_h = reinterpret_cast<const __half*>(&k_raw);
+            const __half* v_h = reinterpret_cast<const __half*>(&v_raw);
+            float qk = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) qk = fmaf(q_reg[i], __half2float(k_h[i]), qk);
+            const float score = wave32_sum(qk);
+            const float m_new = fmaxf(m, score);
+            const float alpha = __expf(m - m_new);
+            const float p     = __expf(score - m_new);
+            l = l * alpha + p;
+            m = m_new;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) o_reg[i] = fmaf(p, __half2float(v_h[i]), o_reg[i] * alpha);
+        }
+        __syncthreads();
+    }
+
+    const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    float* out_ptr = out_f32 + (static_cast<size_t>(row) * n_head + qh) * hd + vec_off;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) out_ptr[i] = o_reg[i] * inv_l;
+}
+
+// Stage 1 of Top-16: Grid (32 shards, k rows), Block (256 threads)
+// Each block finds the top-16 in its shard of vocab!
+__global__ void dflash2_top16_shard_kernel(
+    const float* __restrict__ logits,
+    uint32_t* __restrict__ part_ids,
+    float* __restrict__ part_vals,
+    int k, int vocab) {
+    constexpr int kShards = 32;
+    const int shard = blockIdx.x;
+    const int row   = blockIdx.y;
+    const int tid   = threadIdx.x;
+    const int wave  = tid >> 5;
+    const int lane  = tid & 31;
+    if (row >= k) return;
+
+    const int chunk = (vocab + kShards - 1) / kShards;
+    const int beg = shard * chunk;
+    const int end = min(vocab, beg + chunk);
+    const float* lrow = logits + static_cast<size_t>(row) * vocab;
+
+    // Each thread keeps top-2 locally, then block extracts top-16 via 16 iterations of max-reduction in LDS!
+    __shared__ float    s_v[256];
+    __shared__ uint32_t s_i[256];
+    __shared__ float    s_wv[8];
+    __shared__ uint32_t s_wi[8];
+
+    // Pass 1: find local top-16? Simpler & faster: each thread finds its local best-4, stores best in s_v/s_i,
+    // wait: with 256 threads, if 2 elements in the same thread are both in top-16, keeping local top-4 (4 regs) handles it cleanly!
+    float lv[4]    = {-1e30f, -1e30f, -1e30f, -1e30f};
+    uint32_t li[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+
+    for (int c = beg + tid; c < end; c += 256) {
+        float v = lrow[c];
+        uint32_t id = static_cast<uint32_t>(c);
+        if (v > lv[3] || (v == lv[3] && id < li[3])) {
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                if (v > lv[r] || (v == lv[r] && id < li[r])) {
+                    float pv = lv[r]; uint32_t pi = li[r];
+                    lv[r] = v; li[r] = id;
+                    v = pv; id = pi;
+                }
+            }
+        }
+    }
+
+    int cur_ptr = 0;
+    const size_t out_off = (static_cast<size_t>(row) * kShards + shard) * 16;
+    for (int rank = 0; rank < 16; ++rank) {
+        float cv = (cur_ptr < 4) ? lv[cur_ptr] : -1e30f;
+        uint32_t ci = (cur_ptr < 4) ? li[cur_ptr] : 0xFFFFFFFFu;
+        float wmax = wave32_max(cv);
+        uint32_t wid = wave32_min_u32((cv == wmax) ? ci : 0xFFFFFFFFu);
+        if (lane == 0) { s_wv[wave] = wmax; s_wi[wave] = wid; }
+        __syncthreads();
+        if (wave == 0) {
+            float bv = (lane < 8) ? s_wv[lane] : -1e30f;
+            uint32_t bi = (lane < 8) ? s_wi[lane] : 0xFFFFFFFFu;
+            float bmax = wave32_max(bv);
+            uint32_t bid = wave32_min_u32((bv == bmax) ? bi : 0xFFFFFFFFu);
+            if (lane == 0) {
+                s_v[0] = bmax;
+                s_i[0] = bid;
+                part_vals[out_off + rank] = bmax;
+                part_ids[out_off + rank]  = bid;
+            }
+        }
+        __syncthreads();
+        if (ci == s_i[0] && cur_ptr < 4) ++cur_ptr;
+    }
+}
+
+// Stage 2: Merge 32 shards -> Top-16 per row AND compute Rank-256 bilinear edge table [k, 16, 16]!
+// Grid: (k), Block: (256 threads = 8 waves)
+__global__ void dflash2_select_edges_kernel(
+    const uint32_t* __restrict__ part_ids,
+    const float* __restrict__ part_vals,
+    const float* __restrict__ sel_hidden,
+    const uint16_t* __restrict__ pred_cb,
+    const uint16_t* __restrict__ succ_cb,
+    uint32_t* __restrict__ out_cands,
+    float* __restrict__ out_unary,
+    float* __restrict__ out_edges,
+    int k, int vocab, uint32_t anchor_id) {
+    constexpr int kShards = 32;
+    const int row  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    if (row >= k) return;
+
+    __shared__ uint32_t s_succ[16];
+    __shared__ uint32_t s_pred[16];
+
+    // Wave 0 merges `row` shards (32 lanes = 32 shards, each lane walks its 16 sorted entries!)
+    // Wave 1 merges `row - 1` shards (or sets anchor_id if row == 0)
+    auto merge_row = [&](int target_row, uint32_t* dst_ids, float* dst_vals) {
+        const size_t base = (static_cast<size_t>(target_row) * kShards + lane) * 16;
+        int ptr = 0;
+        float cv = part_vals[base];
+        uint32_t ci = part_ids[base];
+        for (int rank = 0; rank < 16; ++rank) {
+            float bmax = wave32_max(cv);
+            uint32_t bid = wave32_min_u32((cv == bmax) ? ci : 0xFFFFFFFFu);
+            if (lane == 0) {
+                dst_ids[rank] = bid;
+                if (dst_vals) dst_vals[rank] = bmax;
+            }
+            if (ci == bid) {
+                ++ptr;
+                if (ptr < 16) {
+                    cv = part_vals[base + ptr];
+                    ci = part_ids[base + ptr];
+                } else {
+                    cv = -1e30f;
+                    ci = 0xFFFFFFFFu;
+                }
+            }
+        }
+    };
+
+    if (wave == 0) {
+        merge_row(row, s_succ, out_unary + row * 16);
+        if (lane < 16) out_cands[row * 16 + lane] = s_succ[lane];
+    } else if (wave == 1) {
+        if (row == 0) {
+            if (lane < 16) s_pred[lane] = anchor_id;
+        } else {
+            merge_row(row - 1, s_pred, nullptr);
+        }
+    }
+    __syncthreads();
+
+    // Compute edge scores: 8 waves cover pred_idx in [0 .. (row==0 ? 1 : 16)) x succ_idx in [0..15]
+    const int n_pred = (row == 0) ? 1 : 16;
+    const float* h_row = sel_hidden + static_cast<size_t>(row) * 256;
+    float* edge_tbl = out_edges + static_cast<size_t>(row) * 256;
+
+    // Load h_row[lane + i*32] into registers (8 floats/lane)
+    float hr[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) hr[i] = h_row[lane + i * 32];
+
+    for (int pidx = wave; pidx < n_pred; pidx += 8) {
+        const uint32_t ptok = min(s_pred[pidx], static_cast<uint32_t>(vocab - 1));
+        const uint16_t* pcb = pred_cb + static_cast<size_t>(ptok) * 256;
+        float ctx[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) ctx[i] = bf16_to_f32(pcb[lane + i * 32]) * hr[i];
+
+        for (int j = 0; j < 16; ++j) {
+            const uint32_t stok = min(s_succ[j], static_cast<uint32_t>(vocab - 1));
+            const uint16_t* scb = succ_cb + static_cast<size_t>(stok) * 256;
+            float sc = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) sc = fmaf(ctx[i], bf16_to_f32(scb[lane + i * 32]), sc);
+            sc = wave32_sum(sc);
+            if (lane == 0) edge_tbl[pidx * 16 + j] = sc;
+        }
+    }
+}
+
+} // namespace
+
+void launch_dflash2_stream_mean(const float* R_hc, float* captured, int rows, int H, int slot_idx, int n_slots, hipStream_t stream) {
+    const int total = rows * (H >> 2);
+    hipLaunchKernelGGL(dflash2_stream_mean_kernel, dim3((total + 255) / 256), dim3(256), 0, stream,
+                       R_hc, captured, rows, H, slot_idx, n_slots);
+}
+
+void launch_dflash2_context_kv_write(
+    const float* k_in, const float* v_in, const float* k_norm,
+    __half* ring_k, __half* ring_v,
+    int rows, int start_pos, int n_kv, int hd, int window, float rope_theta, float eps, hipStream_t stream) {
+    hipLaunchKernelGGL(dflash2_context_kv_write_kernel, dim3(n_kv, rows), dim3(32), 0, stream,
+                       k_in, v_in, k_norm, ring_k, ring_v, rows, start_pos, n_kv, hd, window, rope_theta, eps);
+}
+
+void launch_dflash2_conv_pre(const float* input, const float* dynamic, const float* base, float* output, int B, int H, hipStream_t stream) {
+    const int total = B * (H >> 2);
+    hipLaunchKernelGGL(dflash2_conv_pre_kernel, dim3((total + 255) / 256), dim3(256), 0, stream,
+                       input, dynamic, base, output, B, H);
+}
+
+void launch_dflash2_conv_post_rms(
+    const float* proj, const float* dynamic, const float* base, const float* residual,
+    const float* norm_w, float* res_out, float* norm_out, int B, int H, float eps, hipStream_t stream) {
+    hipLaunchKernelGGL(dflash2_conv_post_rms_kernel, dim3(B), dim3(256), 0, stream,
+                       proj, dynamic, base, residual, norm_w, res_out, norm_out, B, H, eps);
+}
+
+void launch_dflash2_qkv_prepare(
+    const float* q_in, const float* k_in, const float* v_in,
+    const float* q_norm, const float* k_norm,
+    __half* q_out, __half* k_blk, __half* v_blk,
+    int B, int base_pos, int n_head, int n_kv, int hd, float rope_theta, float eps, hipStream_t stream) {
+    hipLaunchKernelGGL(dflash2_qkv_prepare_kernel, dim3(n_head + n_kv, B), dim3(32), 0, stream,
+                       q_in, k_in, v_in, q_norm, k_norm, q_out, k_blk, v_blk, B, base_pos, n_head, n_kv, hd, rope_theta, eps);
+}
+
+void launch_dflash2_attn(
+    const __half* q_fp16, const __half* ring_k, const __half* ring_v,
+    const __half* blk_k, const __half* blk_v, float* out_f32,
+    int B, int cache_len, int n_head, int n_kv, int hd, int window, hipStream_t stream) {
+    hipLaunchKernelGGL(dflash2_attn_kernel, dim3(n_kv, B), dim3(128), 0, stream,
+                       q_fp16, ring_k, ring_v, blk_k, blk_v, out_f32, B, cache_len, n_head, n_kv, hd, window);
+}
+
+void launch_dflash2_select(
+    const float* logits, const float* sel_hidden,
+    const uint16_t* pred_cb_bf16, const uint16_t* succ_cb_bf16,
+    uint32_t* part_ids, float* part_vals,
+    uint32_t* out_cands, float* out_unary, float* out_edges,
+    int k, int vocab, uint32_t anchor_id, hipStream_t stream) {
+    hipLaunchKernelGGL(dflash2_top16_shard_kernel, dim3(32, k), dim3(256), 0, stream,
+                       logits, part_ids, part_vals, k, vocab);
+    hipLaunchKernelGGL(dflash2_select_edges_kernel, dim3(k), dim3(256), 0, stream,
+                       part_ids, part_vals, sel_hidden, pred_cb_bf16, succ_cb_bf16,
+                       out_cands, out_unary, out_edges, k, vocab, anchor_id);
+}
+
+} // namespace uka::kernels

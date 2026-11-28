@@ -748,6 +748,8 @@ void UkaEngine::reset_state() {
     cur_pos_ = 0;
     ple_prev_[0] = -1;
     ple_prev_[1] = -1;
+    mtp_.reset();
+    dflash2_.reset();
 }
 
 void UkaEngine::compute_ple_host(int32_t token_id, float* out_2560) {
@@ -1038,6 +1040,13 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
         cleanup();
         return false;
     }
+    float* b_dflash_cap = nullptr;
+    if (dflash2_.is_loaded()) {
+        if (!alloc_tmp(b_dflash_cap, size_t(max_T) * 5 * H)) {
+            cleanup();
+            return false;
+        }
+    }
 
     // Shared pinned exchange buffer for batched MoE (X_fp16, cold_out_fp16, router ids/weights, cold metadata)
     SharedBuffer pf_shared;
@@ -1309,7 +1318,24 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                 kernels::launch_fp16_add_to_fp32(b_sh_out, to_d0(sh_cold_fp16), T * H, ps);
             }
             kernels::launch_gr_write_batch(b_R, b_sh_out, b_inj, T, H, hc, ps);
+            if (b_dflash_cap) {
+                const int dslot = DFlash2Drafter::tap_slot_for_layer(l);
+                if (dslot >= 0) {
+                    kernels::launch_dflash2_stream_mean(b_R, b_dflash_cap, T, H, dslot, 5, ps);
+                }
+            }
             if (prof) { hipStreamSynchronize(ps); pf_moe_cold += now_ms() - t4; }
+        }
+
+        // If DFlash2 is loaded, commit captured 5-layer hidden states within the 2048 sliding window!
+        if (dflash2_.is_loaded() && b_dflash_cap) {
+            const int remaining_after = n_tot - (offset + T);
+            if (remaining_after < DFlash2Drafter::kSlidingWindow) {
+                if (!dflash2_.commit_context(b_dflash_cap, T, pos0, ps, err)) {
+                    cleanup_all();
+                    return false;
+                }
+            }
         }
 
         // If MTP is loaded, sync MTP's KV cache on prompt tokens [offset .. offset + T - 1]
@@ -1386,14 +1412,10 @@ void UkaEngine::free_verify_scratch() {
     verify_ready_ = false;
 }
 
-bool UkaEngine::load_mtp(const std::string& mtp_gguf_path, int n_draft, std::string& err) {
-    free_verify_scratch();
-    mtp_n_draft_ = std::max(1, std::min(kMaxVerifyT - 1, n_draft));
-
-    if (!mtp_.load(mtp_gguf_path, model_.config(), max_seq_,
-                   w_token_embd_.ptr, w_output_.type, w_output_.ptr,
-                   static_cast<int>(tok_.vocab_size()), rt_.primary().id, err)) {
-        return false;
+bool UkaEngine::init_verify_scratch(int graph_T, std::string& err) {
+    if (verify_ready_) {
+        if (verify_graph_T_ != graph_T) build_verify_graphs(graph_T);
+        return true;
     }
 
     const auto& cfg = model_.config();
@@ -1437,6 +1459,7 @@ bool UkaEngine::load_mtp(const std::string& mtp_gguf_path, int n_draft, std::str
     if (!alloc_v(ple_hist_snap_, size_t(hc_dim) * 9) ||
         !alloc_v(v_ple_norm_,    size_t(max_T) * hc_dim) ||
         !alloc_v(v_R_out_,       size_t(max_T) * hc_dim) ||
+        !alloc_v(v_dflash_cap_,  size_t(max_T) * 5 * H) ||
         !alloc_v(mtp_R_chain_,   size_t(hc_dim)) ||
         !alloc_v(v_logits_,      size_t(max_T) * tok_.vocab_size()) ||
         !alloc_v(vb_toks_,       max_T) ||
@@ -1516,8 +1539,28 @@ bool UkaEngine::load_mtp(const std::string& mtp_gguf_path, int n_draft, std::str
     vs_pos0_      = static_cast<int32_t*>(ptake(sizeof(int32_t)));
 
     verify_ready_ = true;
-    build_verify_graphs(mtp_n_draft_ + 1);
+    build_verify_graphs(graph_T);
     return true;
+}
+
+bool UkaEngine::load_mtp(const std::string& mtp_gguf_path, int n_draft, std::string& err) {
+    mtp_n_draft_ = std::max(1, std::min(kMaxVerifyT - 1, n_draft));
+    if (!mtp_.load(mtp_gguf_path, model_.config(), max_seq_,
+                   w_token_embd_.ptr, w_output_.type, w_output_.ptr,
+                   static_cast<int>(tok_.vocab_size()), rt_.primary().id, err)) {
+        return false;
+    }
+    return init_verify_scratch(mtp_n_draft_ + 1, err);
+}
+
+bool UkaEngine::load_dflash2(const std::string& dflash2_dir, int n_draft, std::string& err) {
+    dflash2_n_draft_ = std::max(1, std::min(15, n_draft));
+    if (!dflash2_.load(dflash2_dir,
+                       w_token_embd_.ptr, w_output_.type, w_output_.ptr,
+                       static_cast<int>(tok_.vocab_size()), rt_.primary().id, err)) {
+        return false;
+    }
+    return init_verify_scratch(dflash2_n_draft_ + 1, err);
 }
 
 void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps) {
@@ -1774,10 +1817,10 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
 
     // Zero-alloc O(T * k_used) flat linked-list bucketer (no heap allocs, no 512-loop clear!)
     int32_t b_head[512];
-    int32_t b_active[80];
-    int32_t b_next[80];
-    int32_t b_tok[80];
-    float   b_wt[80];
+    int32_t b_active[160];
+    int32_t b_next[160];
+    int32_t b_tok[160];
+    float   b_wt[160];
     std::memset(b_head, -1, sizeof(b_head));
 
     auto spin_wait = [](hipStream_t st, hipEvent_t ev) {
@@ -1880,6 +1923,12 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
             kernels::launch_fp16_add_to_fp32(vb_sh_out_, to_d0(vs_cold_fp16_), T * H, ps);
         }
         kernels::launch_gr_write_batch(vb_R_, vb_sh_out_, vb_inj_, T, H, hc, ps);
+        if (dflash2_.is_loaded()) {
+            const int dslot = DFlash2Drafter::tap_slot_for_layer(l);
+            if (dslot >= 0) {
+                kernels::launch_dflash2_stream_mean(vb_R_, v_dflash_cap_, T, H, dslot, 5, ps);
+            }
+        }
     }
 
     if (use_vg) {
@@ -1941,7 +1990,7 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
     out_tokens.clear();
     out_n_draft = 0;
     out_n_acc = 0;
-    if (!mtp_.is_loaded() || !verify_ready_) {
+    if ((!mtp_.is_loaded() && !dflash2_.is_loaded()) || !verify_ready_) {
         int32_t nxt = 0;
         if (!forward_token(cur_tok, nxt, err)) return false;
         out_tokens.push_back(nxt);
@@ -1956,7 +2005,6 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
         return true;
     }
 
-    const int K = std::min(mtp_n_draft_, avail - 1);
     const int pos0 = cur_pos_;
     const int H = static_cast<int>(model_.config().embedding_length);
     const int hc = static_cast<int>(model_.config().hc_count);
@@ -1965,11 +2013,66 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
     hipSetDevice(rt_.primary().id);
     hipStream_t ps = rt_.primary_stream();
 
-    // 1. Draft K tokens on R9700-resident MTP drafter!
     const bool prof = (std::getenv("UKA_PROF") != nullptr);
     auto now_ms = []() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     double t0 = prof ? now_ms() : 0.0;
 
+    // ---- DFlash2 Parallel Block-Diffusion Speculative Path ----
+    if (dflash2_.is_loaded()) {
+        const int K = std::min(dflash2_n_draft_, avail - 1);
+        std::vector<int32_t> drafts;
+        std::vector<float> confs;
+        if (!dflash2_.draft_block(K, pos0, cur_tok, drafts, confs, ps, err)) {
+            return false;
+        }
+        double t1 = prof ? now_ms() : 0.0;
+
+        std::vector<int32_t> verify_toks;
+        verify_toks.reserve(K + 1);
+        verify_toks.push_back(cur_tok);
+        for (int d = 0; d < K; ++d) verify_toks.push_back(drafts[d]);
+
+        const int32_t ple_prev_snap[2] = {ple_prev_[0], ple_prev_[1]};
+        std::vector<int32_t> preds;
+        if (!verify_tokens_batch(verify_toks, preds, err)) return false;
+        double t2 = prof ? now_ms() : 0.0;
+
+        int n_acc = 0;
+        while (n_acc < K && preds[n_acc] == verify_toks[n_acc + 1]) {
+            out_tokens.push_back(verify_toks[n_acc + 1]);
+            ++n_acc;
+        }
+        out_tokens.push_back(preds[n_acc]);
+        const int n_keep = n_acc + 1;
+
+        if (n_keep < static_cast<int>(verify_toks.size())) {
+            rollback_verified_state(pos0, n_keep, ple_prev_snap, verify_toks, ps);
+        }
+        double t3 = 0.0;
+        if (prof) { hipStreamSynchronize(ps); t3 = now_ms(); }
+
+        if (!dflash2_.commit_context(v_dflash_cap_, n_keep, pos0, ps, err)) {
+            return false;
+        }
+        if (prof) {
+            hipStreamSynchronize(ps);
+            double t4 = now_ms();
+            static int df_step_cnt = 0;
+            if (++df_step_cnt <= 8) {
+                std::fprintf(stderr, "\n[uka-dflash2-prof step=%d acc=%d/%d] total=%.2fms | draft=%.2f | verify=%.2f | rollback=%.2f | commit=%.2f\n",
+                             df_step_cnt, n_acc, K, t4 - t0, t1 - t0, t2 - t1, t3 - t2, t4 - t3);
+                std::fflush(stderr);
+            }
+        }
+        out_n_draft = K;
+        out_n_acc = n_acc;
+        return true;
+    }
+
+    // ---- MTP Speculative Path ----
+    const int K = std::min(mtp_n_draft_, avail - 1);
+
+    // 1. Draft K tokens on R9700-resident MTP drafter!
     std::vector<int32_t> verify_toks;
     verify_toks.reserve(K + 1);
     verify_toks.push_back(cur_tok);
