@@ -122,6 +122,8 @@ private:
     std::vector<void*> vram_allocs_; // tracked for cleanup
     std::vector<void*> uma_registered_;
     SharedBuffer cold_experts_fallback_; // used only if file mmap cannot be hipHostRegistered directly
+    void* repack_tmp_ = nullptr;
+    size_t repack_tmp_cap_ = 0;
 
     // Persistent recurrent & KV states on R9700 VRAM
     std::vector<float*> gdn_state_;      // per GDN layer: [128, 48, 128]
