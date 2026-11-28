@@ -303,6 +303,13 @@ void launch_shared_gate_up_swiglu_uka_q8(
 void launch_argmax_f32(const float* logits, int n, int32_t* out_id, hipStream_t stream,
                        const uint8_t* ban_mask = nullptr, float ban_penalty = 0.0f);
 
+// Sorting-free GPU Top-K/Top-P sampler for huge vocab (e.g. 248,320):
+// 2-level (count, mass) histogram dual-pivot search + masked Gumbel-Max pick.
+// Writes exactly ONE int32 token id; no host copy, no full-vocab sort.
+void launch_gpu_sample_top_kp(const float* logits, int32_t* out_token, int vocab,
+                              float temperature, int top_k, float top_p,
+                              uint64_t seed, hipStream_t stream);
+
 // Also expose Q5_K GEMV + Hot-MoE on R9700 (supports Q4_K/Q5_K gate/up + Q5_1/Q4_K down)
 void launch_gemv_q5_k(const void* W_q5_k, const float* x, float* y, int N, int K, hipStream_t stream);
 

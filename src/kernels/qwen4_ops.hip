@@ -1332,6 +1332,365 @@ __global__ void argmax_f32_kernel(const float* __restrict__ logits, int n, int32
     }
 }
 
+// ==================== Sorting-free GPU Top-K / Top-P Sampler ====================
+// 248K-vocab categorical sampling with zero host copies and no full vocab sort:
+//   pass 1: multi-block max reduction (sortable-key atomicMax + packed argmax fallback)
+//   pass 2: level-1 (count, mass) histogram over scaled drop d = (M - x) / T in [0, R)
+//   pass 3: single-block prefix scan -> top-K mass S_K -> top-p boundary band
+//   pass 4: level-2 (count, mass) histogram restricted to the boundary band
+//   pass 5: single-block sub-bin scan -> refined threshold tau_d (+ top-K count cap)
+//   pass 6: masked Gumbel-Max argmax over { d < tau_d } -> single int32 token id
+// Elements with d >= R = 48 have relative probability < exp(-48) ~ 1e-21 (unsampleable),
+// so truncating the histogram range changes the distribution by < ~1e-16 total variation.
+
+constexpr int   kSampleB1      = 4096;  // level-1 histogram bins
+constexpr int   kSampleB2      = 2048;  // level-2 refinement bins over the boundary band
+constexpr float kSampleR       = 48.0f; // scaled-drop cutoff in units of temperature
+constexpr int   kSampleBlocks  = 128;
+constexpr int   kSampleThreads = 256;
+
+__device__ __forceinline__ uint32_t f32_sortable_key(float f) {
+    const uint32_t u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+__device__ __forceinline__ float sortable_key_f32(uint32_t k) {
+    const uint32_t u = (k & 0x80000000u) ? (k & 0x7FFFFFFFu) : ~k;
+    return __uint_as_float(u);
+}
+
+__device__ __forceinline__ uint64_t mix_u64(uint64_t z) {
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+struct GpuSampleWs {
+    uint32_t key_max;               // atomicMax sortable float key of the max logit
+    uint32_t pad0;
+    uint64_t argmax_slot;           // packed (key << 32) | (V-1-i): plain argmax fallback
+    uint64_t pick_slot;             // packed (key << 32) | (V-1-i): Gumbel-Max winner
+    float    tau_d;                 // final sampled-set threshold in scaled-drop units
+    float    band_lo, band_hi;      // level-2 refinement band in scaled-drop units
+    float    m_pre;                 // reconstructed exp-mass strictly below band_lo
+    float    n_cap;                 // max elements allowed inside band (top-K cap) or 1e30
+    float    target;                // top_p * S_K exp-mass target
+    float    w2;                    // level-2 sub-bin width
+    float    pad1[3];
+    uint32_t cnt1[kSampleB1];       // count-only histograms: bin mass is reconstructed as
+    uint32_t cnt2[kSampleB2];       //   cnt * exp(-(bin_center)) (<=0.6% rel err L1, ~3e-6 L2)
+};
+
+GpuSampleWs* g_gpu_sample_ws = nullptr;
+
+__global__ void gpu_sample_stats_kernel(const float* __restrict__ logits, int n, GpuSampleWs* __restrict__ ws) {
+    __shared__ float s_val[8];
+    __shared__ int32_t s_idx[8];
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+
+    float best = -1e30f;
+    int32_t best_i = 0;
+    for (int i = blockIdx.x * kSampleThreads + tid; i < n; i += gridDim.x * kSampleThreads) {
+        const float v = logits[i];
+        if (v > best) { best = v; best_i = i; }
+    }
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        const float ov = __shfl_xor(best, mask, 32);
+        const int32_t oi = __shfl_xor(best_i, mask, 32);
+        if (ov > best || (ov == best && oi < best_i)) { best = ov; best_i = oi; }
+    }
+    if (lane == 0) { s_val[wave] = best; s_idx[wave] = best_i; }
+    __syncthreads();
+    if (wave == 0) {
+        float v = (lane < 8) ? s_val[lane] : -1e30f;
+        int32_t idx = (lane < 8) ? s_idx[lane] : 0;
+        #pragma unroll
+        for (int mask = 4; mask > 0; mask >>= 1) {
+            const float ov = __shfl_xor(v, mask, 32);
+            const int32_t oi = __shfl_xor(idx, mask, 32);
+            if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
+        }
+        if (lane == 0) {
+            const uint32_t k = f32_sortable_key(v);
+            atomicMax(&ws->key_max, k);
+            atomicMax(&ws->argmax_slot, (uint64_t(k) << 32) | uint32_t(n - 1 - idx));
+        }
+    }
+}
+
+// Wave-aggregated u32 atomicAdd: one atomic per distinct bin per wave (32x fewer atomics
+// on pathological tie distributions where a whole wave hits the same bin).
+__device__ __forceinline__ void wave_add_count(uint32_t* __restrict__ cnt, int b) {
+    const unsigned long long act = __activemask();
+    const unsigned long long grp = __match_any_sync(act, b);
+    const int lane = threadIdx.x & 31;
+    if ((act & grp) && lane == (__ffsll(grp) - 1)) atomicAdd(&cnt[b], uint32_t(__popcll(grp)));
+}
+
+__global__ void gpu_sample_hist1_kernel(const float* __restrict__ logits, int n, float inv_T, GpuSampleWs* __restrict__ ws) {
+    const float M = sortable_key_f32(ws->key_max);
+    const float scale = float(kSampleB1) / kSampleR;
+    for (int i = blockIdx.x * kSampleThreads + threadIdx.x; i < n; i += gridDim.x * kSampleThreads) {
+        const float d = (M - logits[i]) * inv_T;
+        if (d >= 0.0f && d < kSampleR) {
+            const int b = min(kSampleB1 - 1, int(d * scale));
+            wave_add_count(ws->cnt1, b);
+        }
+    }
+}
+
+// Single-block prefix-scan over cnt1 to locate the top-p boundary band.
+// Bin exp-mass is reconstructed as cnt * exp(-(bin_center)) on the fly (no float atomics).
+__global__ void gpu_sample_scan1_kernel(GpuSampleWs* __restrict__ ws, int top_k, float top_p) {
+    constexpr int T = 512;
+    constexpr int CH = kSampleB1 / T; // 8 bins per thread, contiguous
+    const float w1 = kSampleR / float(kSampleB1);
+    __shared__ float s_mass[16];
+    __shared__ uint32_t s_cnt[16];
+    __shared__ int s_bK, s_bP;
+    __shared__ float s_m_bK;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int base = tid * CH;
+
+    uint32_t c[CH];
+    float mt = 0.0f;
+    uint32_t ct = 0;
+    #pragma unroll
+    for (int j = 0; j < CH; ++j) {
+        c[j] = ws->cnt1[base + j];
+        ct += c[j];
+        mt += float(c[j]) * __expf(-(float(base + j) + 0.5f) * w1);
+    }
+
+    // Inclusive wave scan of (ct, mt), then exclusive scan of the 16 wave sums.
+    float mrun = mt;
+    uint32_t crun = ct;
+    #pragma unroll
+    for (int m = 1; m < 32; m <<= 1) {
+        const float om = __shfl_up(mrun, m, 32);
+        const uint32_t oc = __shfl_up(crun, m, 32);
+        if (lane >= m) { mrun += om; crun += oc; }
+    }
+    if (lane == 31) { s_mass[wave] = mrun; s_cnt[wave] = crun; }
+    __syncthreads();
+    if (wave == 0) {
+        float mw = (lane < 16) ? s_mass[lane] : 0.0f;
+        uint32_t cw = (lane < 16) ? s_cnt[lane] : 0u;
+        float mi = mw;
+        uint32_t ci = cw;
+        #pragma unroll
+        for (int m = 1; m < 16; m <<= 1) {
+            const float om = __shfl_up(mi, m, 32);
+            const uint32_t oc = __shfl_up(ci, m, 32);
+            if (lane >= m) { mi += om; ci += oc; }
+        }
+        if (lane < 16) { s_mass[lane] = mi - mw; s_cnt[lane] = ci - cw; } // exclusive wave base
+    }
+    __syncthreads();
+    const float m_excl = s_mass[wave] + (mrun - mt);
+    const uint32_t c_excl = s_cnt[wave] + (crun - ct);
+
+    if (tid == 0) { s_bK = kSampleB1; s_bP = kSampleB1; s_m_bK = 0.0f; }
+    __syncthreads();
+
+    {   // bK = first bin whose inclusive cumulative count reaches top_k
+        uint32_t cum = c_excl;
+        #pragma unroll
+        for (int j = 0; j < CH; ++j) {
+            cum += c[j];
+            if (cum >= uint32_t(top_k)) atomicMin(&s_bK, base + j);
+        }
+    }
+    __syncthreads();
+    if (s_bK >= base && s_bK < base + CH) {
+        float m = m_excl;
+        for (int j = 0; j <= s_bK - base; ++j) m += float(c[j]) * __expf(-(float(base + j) + 0.5f) * w1);
+        s_m_bK = m; // S_K = exp-mass over the top-K prefix (whole boundary bin included)
+    }
+    __syncthreads();
+    const float target = top_p * s_m_bK;
+
+    {   // bP = first bin whose inclusive cumulative exp-mass reaches target
+        float cum = m_excl;
+        #pragma unroll
+        for (int j = 0; j < CH; ++j) {
+            cum += float(c[j]) * __expf(-(float(base + j) + 0.5f) * w1);
+            if (cum >= target) atomicMin(&s_bP, base + j);
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        ws->target = target;
+        ws->tau_d  = kSampleR; // default: everything inside the histogram range
+        ws->w2     = w1 / float(kSampleB2);
+        if (s_bP >= kSampleB1) {
+            ws->band_lo = kSampleR;
+            ws->band_hi = kSampleR; // empty band -> keep default tau_d
+        } else {
+            ws->band_lo = float(s_bP) * w1;
+            ws->band_hi = float(s_bP + 1) * w1;
+        }
+    }
+    // The thread owning bin s_bP writes the mass below it and the intra-band top-K cap.
+    if (s_bP >= base && s_bP < base + CH) {
+        float m = m_excl;
+        uint32_t cc = c_excl;
+        for (int j = 0; j < s_bP - base; ++j) {
+            m += float(c[j]) * __expf(-(float(base + j) + 0.5f) * w1);
+            cc += c[j];
+        }
+        ws->m_pre = m;
+        ws->n_cap = (s_bP == s_bK) ? float(int(top_k) - int(cc)) : 1e30f;
+    }
+}
+
+__global__ void gpu_sample_hist2_kernel(const float* __restrict__ logits, int n, float inv_T, GpuSampleWs* __restrict__ ws) {
+    const float M = sortable_key_f32(ws->key_max);
+    const float lo = ws->band_lo;
+    const float hi = ws->band_hi;
+    const float inv_w2 = 1.0f / ws->w2;
+    for (int i = blockIdx.x * kSampleThreads + threadIdx.x; i < n; i += gridDim.x * kSampleThreads) {
+        const float d = (M - logits[i]) * inv_T;
+        if (d >= lo && d < hi) {
+            const int b = min(kSampleB2 - 1, int((d - lo) * inv_w2));
+            wave_add_count(ws->cnt2, b);
+        }
+    }
+}
+
+// Single-block prefix-scan over cnt2 to refine tau_d inside the boundary band.
+__global__ void gpu_sample_scan2_kernel(GpuSampleWs* __restrict__ ws) {
+    constexpr int T = 256;
+    constexpr int CH = kSampleB2 / T; // 8 bins per thread, contiguous
+    __shared__ float s_mass[8];
+    __shared__ uint32_t s_cnt[8];
+    __shared__ int s_sm, s_sc;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int base = tid * CH;
+    const float lo = ws->band_lo;
+    const float w2 = ws->w2;
+    const float m_pre = ws->m_pre;
+    const float n_cap = ws->n_cap;
+    const float target = ws->target;
+
+    uint32_t c[CH];
+    float mt = 0.0f;
+    uint32_t ct = 0;
+    #pragma unroll
+    for (int j = 0; j < CH; ++j) {
+        c[j] = ws->cnt2[base + j];
+        ct += c[j];
+        mt += float(c[j]) * __expf(-(lo + (float(base + j) + 0.5f) * w2));
+    }
+
+    float mrun = mt;
+    uint32_t crun = ct;
+    #pragma unroll
+    for (int m = 1; m < 32; m <<= 1) {
+        const float om = __shfl_up(mrun, m, 32);
+        const uint32_t oc = __shfl_up(crun, m, 32);
+        if (lane >= m) { mrun += om; crun += oc; }
+    }
+    if (lane == 31) { s_mass[wave] = mrun; s_cnt[wave] = crun; }
+    __syncthreads();
+    if (wave == 0) {
+        float mw = (lane < 8) ? s_mass[lane] : 0.0f;
+        uint32_t cw = (lane < 8) ? s_cnt[lane] : 0u;
+        float mi = mw;
+        uint32_t ci = cw;
+        #pragma unroll
+        for (int m = 1; m < 8; m <<= 1) {
+            const float om = __shfl_up(mi, m, 32);
+            const uint32_t oc = __shfl_up(ci, m, 32);
+            if (lane >= m) { mi += om; ci += oc; }
+        }
+        if (lane < 8) { s_mass[lane] = mi - mw; s_cnt[lane] = ci - cw; }
+    }
+    __syncthreads();
+    const float m_excl = s_mass[wave] + (mrun - mt);
+    const uint32_t c_excl = s_cnt[wave] + (crun - ct);
+
+    if (tid == 0) { s_sm = kSampleB2; s_sc = kSampleB2; }
+    __syncthreads();
+
+    {   // s_sm = first sub-bin where mass below band + cumulative reaches target
+        float cum = m_excl;
+        #pragma unroll
+        for (int j = 0; j < CH; ++j) {
+            cum += float(c[j]) * __expf(-(lo + (float(base + j) + 0.5f) * w2));
+            if (m_pre + cum >= target) atomicMin(&s_sm, base + j);
+        }
+    }
+    {   // s_sc = sub-bin containing the top-K boundary element (cap only when band == bK)
+        uint32_t cum = c_excl;
+        #pragma unroll
+        for (int j = 0; j < CH; ++j) {
+            cum += c[j];
+            if (float(cum) >= n_cap) atomicMin(&s_sc, base + j);
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const int s = min(s_sm, s_sc);
+        ws->tau_d = (s < kSampleB2) ? fminf(lo + float(s + 1) * w2, ws->band_hi) : ws->band_hi;
+    }
+}
+
+// Masked Gumbel-Max: exact categorical sample from { d < tau_d } with prob ~ exp(-d).
+__global__ void gpu_sample_pick_kernel(const float* __restrict__ logits, int n, float inv_T,
+                                       uint64_t seed, GpuSampleWs* __restrict__ ws) {
+    const float M = sortable_key_f32(ws->key_max);
+    const float tau = ws->tau_d;
+    __shared__ unsigned long long s_pack[8];
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+
+    unsigned long long best = 0;
+    for (int i = blockIdx.x * kSampleThreads + tid; i < n; i += gridDim.x * kSampleThreads) {
+        const float d = (M - logits[i]) * inv_T;
+        if (d >= 0.0f && d < tau) {
+            const uint64_t h = mix_u64(seed + uint64_t(i) * 0x9E3779B97F4A7C15ULL);
+            const double u = double(h >> 11) * 0x1p-53 + 0x1p-54; // in (0, 1)
+            const float g = float(-log(-log(u)));                 // standard Gumbel
+            const float score = g - d;                            // == (x - M)/T + g
+            const unsigned long long pack =
+                (static_cast<unsigned long long>(f32_sortable_key(score)) << 32) | uint32_t(n - 1 - i);
+            if (pack > best) best = pack;
+        }
+    }
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        best = max(best, __shfl_xor(best, mask, 32));
+    }
+    if (lane == 0) s_pack[wave] = best;
+    __syncthreads();
+    if (wave == 0) {
+        unsigned long long v = (lane < 8) ? s_pack[lane] : 0;
+        #pragma unroll
+        for (int mask = 4; mask > 0; mask >>= 1) {
+            v = max(v, __shfl_xor(v, mask, 32));
+        }
+        if (lane == 0) atomicMax(&ws->pick_slot, v);
+    }
+}
+
+__global__ void gpu_sample_finalize_kernel(GpuSampleWs* __restrict__ ws, int n, int32_t* __restrict__ out) {
+    if (threadIdx.x == 0) {
+        uint64_t s = ws->pick_slot;
+        if (!s) s = ws->argmax_slot; // unreachable in practice; kept as a safe fallback
+        *out = s ? (n - 1 - int32_t(s & 0xFFFFFFFFu)) : 0;
+    }
+}
+
 } // namespace
 
 void launch_gemv_q5_k(const void* W_q5_k, const float* x, float* y, int N, int K, hipStream_t stream) {
@@ -1550,6 +1909,37 @@ void launch_gemv_q8_0_triple(
 void launch_argmax_f32(const float* logits, int n, int32_t* out_id, hipStream_t stream,
                        const uint8_t* ban_mask, float ban_penalty) {
     hipLaunchKernelGGL(argmax_f32_kernel, dim3(1), dim3(256), 0, stream, logits, n, out_id, ban_mask, ban_penalty);
+}
+
+void launch_gpu_sample_top_kp(const float* logits, int32_t* out_token, int vocab,
+                              float temperature, int top_k, float top_p,
+                              uint64_t seed, hipStream_t stream) {
+    if (!logits || !out_token || vocab <= 0) return;
+    if (!g_gpu_sample_ws) {
+        void* p = nullptr;
+        if (hipMalloc(&p, sizeof(GpuSampleWs)) != hipSuccess) { // ~48 KB persistent scratch
+            // Degenerate fallback: greedy argmax only (still fully on-device)
+            hipLaunchKernelGGL(argmax_f32_kernel, dim3(1), dim3(256), 0, stream, logits, vocab, out_token, nullptr, 0.0f);
+            return;
+        }
+        g_gpu_sample_ws = static_cast<GpuSampleWs*>(p);
+    }
+    const float inv_T = 1.0f / (temperature > 1e-4f ? temperature : 1e-4f);
+    const int K = top_k > 0 ? (top_k < vocab ? top_k : vocab) : (vocab < 256 ? vocab : 256);
+    const float P = top_p < 0.01f ? 0.01f : (top_p > 1.0f ? 1.0f : top_p);
+    GpuSampleWs* ws = g_gpu_sample_ws;
+    hipMemsetAsync(ws, 0, sizeof(GpuSampleWs), stream);
+    hipLaunchKernelGGL(gpu_sample_stats_kernel, dim3(kSampleBlocks), dim3(kSampleThreads), 0, stream,
+                       logits, vocab, ws);
+    hipLaunchKernelGGL(gpu_sample_hist1_kernel, dim3(kSampleBlocks), dim3(kSampleThreads), 0, stream,
+                       logits, vocab, inv_T, ws);
+    hipLaunchKernelGGL(gpu_sample_scan1_kernel, dim3(1), dim3(512), 0, stream, ws, K, P);
+    hipLaunchKernelGGL(gpu_sample_hist2_kernel, dim3(kSampleBlocks), dim3(kSampleThreads), 0, stream,
+                       logits, vocab, inv_T, ws);
+    hipLaunchKernelGGL(gpu_sample_scan2_kernel, dim3(1), dim3(256), 0, stream, ws);
+    hipLaunchKernelGGL(gpu_sample_pick_kernel, dim3(kSampleBlocks), dim3(kSampleThreads), 0, stream,
+                       logits, vocab, inv_T, seed, ws);
+    hipLaunchKernelGGL(gpu_sample_finalize_kernel, dim3(1), dim3(32), 0, stream, ws, vocab, out_token);
 }
 
 void launch_fused_experts_r9700(

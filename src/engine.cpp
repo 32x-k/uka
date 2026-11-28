@@ -1337,6 +1337,15 @@ void UkaEngine::set_sampling(const SamplingParams& sp) {
 }
 
 int32_t UkaEngine::sample_from_logits(const float* d_logits, int vocab_size, hipStream_t ps) {
+    // Fast path: sorting-free GPU Top-K/Top-P sampling (no 248K host copy, no CPU sort).
+    // Repeat-penalty and ban-mask paths stay 100% bit-compatible on the CPU sampler below.
+    if (sampling_.temperature > 0.0f && sampling_.repeat_penalty <= 1.0f && ban_penalty_ == 0.0f && s_next_tok_) {
+        const int K = std::clamp(sampling_.top_k > 0 ? sampling_.top_k : 256, 1, vocab_size);
+        kernels::launch_gpu_sample_top_kp(d_logits, dev0_ptr(s_next_tok_), vocab_size,
+                                          sampling_.temperature, K, sampling_.top_p, rng_(), ps);
+        hipStreamSynchronize(ps);
+        return *s_next_tok_;
+    }
     if (!h_sample_logits_) {
         hipHostMalloc(&h_sample_logits_, size_t(vocab_size) * sizeof(float), hipHostMallocDefault);
     }
