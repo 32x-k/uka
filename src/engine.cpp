@@ -1491,6 +1491,20 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
         if (prof) t_pre += tp1 - tp0;
 
         // Partition Top-10 into Hot (R9700 VRAM) vs Cold (8060S UMA) using by-value kernarg structs
+        // Optional Training-Free Cold Expert Pruning + ASET (UKA_COLD_PRUNE=<ratio>):
+        // Keeps top-10 router normalization intact & runs all Hot experts, skipping low-weight Cold experts (< top1_w * ratio).
+        static const float cold_prune_ratio = []() {
+            const char* e = std::getenv("UKA_COLD_PRUNE");
+            return e ? static_cast<float>(std::atof(e)) : 0.0f;
+        }();
+        float top1_w = 0.0f;
+        int top1_idx = 0;
+        if (cold_prune_ratio > 0.0f) {
+            for (int i = 0; i < k_used; ++i) {
+                if (s_router_w_[i] > top1_w) { top1_w = s_router_w_[i]; top1_idx = i; }
+            }
+        }
+        const float cold_thresh = top1_w * cold_prune_ratio;
         kernels::HotExpertsArgs hot_args{};
         kernels::ColdExpertsArgs cold_args{};
         int k_hot = 0, k_cold = 0;
@@ -1507,6 +1521,7 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
                 hot_args.w[k_hot]    = w;
                 ++k_hot;
             } else {
+                if (cold_prune_ratio > 0.0f && i != top1_idx && w < cold_thresh) continue;
                 cold_args.ids[k_cold] = eid;
                 cold_args.w[k_cold]   = w;
                 ++k_cold;
@@ -2040,14 +2055,28 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
             finish_pending_cold();
 
             // Group (tok, weight) pairs by expert ID into Hot (R9700) and Cold (8060S) buckets
+            static const float pf_cold_prune = []() {
+                const char* e = std::getenv("UKA_COLD_PRUNE");
+                return e ? static_cast<float>(std::atof(e)) : 0.0f;
+            }();
             for (auto& b : buckets) b.clear();
             for (int t = 0; t < mT; ++t) {
+                float top1_w = 0.0f;
+                int top1_j = 0;
+                if (pf_cold_prune > 0.0f) {
+                    for (int j = 0; j < k_used; ++j) {
+                        const float w = sh_rw[t * k_used + j];
+                        if (w > top1_w) { top1_w = w; top1_j = j; }
+                    }
+                }
+                const float cold_thresh = top1_w * pf_cold_prune;
                 for (int j = 0; j < k_used; ++j) {
                     const int eid = sh_rids[t * k_used + j];
                     const float w = sh_rw[t * k_used + j];
                     if (eid >= 0 && eid < n_exp) {
-                        buckets[eid].push_back({t, w});
                         ++expert_counts_[size_t(l) * n_exp + eid];
+                        if (pf_cold_prune > 0.0f && lw.hot_slot[eid] < 0 && j != top1_j && w < cold_thresh) continue;
+                        buckets[eid].push_back({t, w});
                     }
                 }
             }
