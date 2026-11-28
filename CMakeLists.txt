@@ -46,6 +46,7 @@ add_library(uka_core STATIC
     src/mtp.cpp
     src/dflash2.cpp
     src/engine.cpp
+    src/server.cpp
     ${UKA_HIP_SOURCES}
 )
 target_include_directories(uka_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

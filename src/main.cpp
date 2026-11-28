@@ -1,4 +1,5 @@
 #include "uka/engine.hpp"
+#include "uka/server.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -24,6 +25,8 @@ int main(int argc, char** argv) {
     bool ban_zh = false;
     bool ban_zh_hard = false;
     bool ban_zh_jis2013 = false;
+    uka::SamplingParams sampling{};
+    std::string serve_addr;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -47,6 +50,12 @@ int main(int argc, char** argv) {
         else if (a == "--ban-zh") ban_zh = true;
         else if (a == "--ban-zh-hard") { ban_zh = true; ban_zh_hard = true; }
         else if (a == "--ban-zh-jis2013") { ban_zh = true; ban_zh_jis2013 = true; }
+        else if (a == "--temp" && i + 1 < argc) sampling.temperature = static_cast<float>(std::atof(argv[++i]));
+        else if (a == "--top-p" && i + 1 < argc) sampling.top_p = static_cast<float>(std::atof(argv[++i]));
+        else if (a == "--top-k" && i + 1 < argc) sampling.top_k = std::atoi(argv[++i]);
+        else if (a == "--repeat-penalty" && i + 1 < argc) sampling.repeat_penalty = static_cast<float>(std::atof(argv[++i]));
+        else if (a == "--seed" && i + 1 < argc) sampling.seed = static_cast<uint64_t>(std::strtoull(argv[++i], nullptr, 10));
+        else if (a == "--serve" && i + 1 < argc) serve_addr = argv[++i];
     }
 
     uka::UkaEngine engine;
@@ -82,6 +91,21 @@ int main(int argc, char** argv) {
     auto t_load1 = std::chrono::steady_clock::now();
     double load_s = std::chrono::duration<double>(t_load1 - t_load0).count();
     std::fprintf(stderr, "[uka] Loaded in %.2f s\n", load_s);
+    engine.set_sampling(sampling);
+
+    if (!serve_addr.empty()) {
+        uka::ServerConfig scfg{};
+        const size_t colon = serve_addr.rfind(':');
+        if (colon != std::string::npos) {
+            scfg.host = serve_addr.substr(0, colon);
+            scfg.port = std::atoi(serve_addr.c_str() + colon + 1);
+        } else {
+            scfg.port = std::atoi(serve_addr.c_str());
+        }
+        scfg.default_sampling = sampling;
+        scfg.default_max_tokens = std::max(max_tokens, 512);
+        return uka::run_http_server(engine, scfg);
+    }
 
     // Format with Qwen chat template
     std::vector<int32_t> prompt_ids;

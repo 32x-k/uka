@@ -151,7 +151,13 @@ void UkaEngine::unload() {
     v_cache_q8_.clear();
     v_scale_q8_.clear();
     d_ban_mask_ = nullptr;
+    h_ban_mask_.clear();
     ban_penalty_ = 0.0f;
+    if (h_sample_logits_) {
+        hipHostFree(h_sample_logits_);
+        h_sample_logits_ = nullptr;
+    }
+    cached_tokens_.clear();
     model_.close();
     rt_.shutdown();
 }
@@ -1092,10 +1098,240 @@ void UkaEngine::reset_state() {
         hipMemset(ple_hist_dev_, 0, size_t(cfg.embedding_length) * cfg.hc_count * 9 * sizeof(float));
     }
     cur_pos_ = 0;
+    cached_tokens_.clear();
     ple_prev_[0] = -1;
     ple_prev_[1] = -1;
     mtp_.reset();
     dflash2_.reset();
+}
+
+void UkaEngine::set_sampling(const SamplingParams& sp) {
+    sampling_ = sp;
+    if (sp.seed != 0) {
+        rng_.seed(sp.seed);
+    } else {
+        std::random_device rd;
+        uint64_t s = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+        rng_.seed(s ? s : 0x554B4132303236ULL);
+    }
+}
+
+int32_t UkaEngine::sample_from_logits(const float* d_logits, int vocab_size, hipStream_t ps) {
+    if (!h_sample_logits_) {
+        hipHostMalloc(&h_sample_logits_, size_t(vocab_size) * sizeof(float), hipHostMallocDefault);
+    }
+    hipMemcpyAsync(h_sample_logits_, d_logits, size_t(vocab_size) * sizeof(float), hipMemcpyDeviceToHost, ps);
+    hipStreamSynchronize(ps);
+
+    float* logits = h_sample_logits_;
+    // Apply Chinese token filter mask on host if active
+    if (!h_ban_mask_.empty() && static_cast<int>(h_ban_mask_.size()) == vocab_size && ban_penalty_ != 0.0f) {
+        const bool hard = std::isinf(ban_penalty_);
+        for (int i = 0; i < vocab_size; ++i) {
+            if (h_ban_mask_[i]) logits[i] = hard ? -1e30f : (logits[i] + ban_penalty_);
+        }
+    }
+    // Apply repeat penalty over last 128 tokens if enabled
+    if (sampling_.repeat_penalty > 1.0f && !cached_tokens_.empty()) {
+        const size_t n = cached_tokens_.size();
+        const size_t beg = (n > 128) ? (n - 128) : 0;
+        const float rp = sampling_.repeat_penalty;
+        for (size_t i = beg; i < n; ++i) {
+            const int32_t tid = cached_tokens_[i];
+            if (tid >= 0 && tid < vocab_size) {
+                logits[tid] = (logits[tid] > 0.0f) ? (logits[tid] / rp) : (logits[tid] * rp);
+            }
+        }
+    }
+
+    if (sampling_.temperature <= 0.0f) {
+        int32_t best = 0;
+        float best_v = logits[0];
+        for (int i = 1; i < vocab_size; ++i) {
+            if (logits[i] > best_v) { best_v = logits[i]; best = i; }
+        }
+        return best;
+    }
+
+    const int K = std::clamp(sampling_.top_k > 0 ? sampling_.top_k : 256, 1, vocab_size);
+    std::vector<std::pair<float, int32_t>> top;
+    top.reserve(K + 1);
+    float kth_min = -1e30f;
+    for (int i = 0; i < vocab_size; ++i) {
+        const float v = logits[i];
+        if (static_cast<int>(top.size()) < K) {
+            top.push_back({v, i});
+            if (static_cast<int>(top.size()) == K) {
+                std::make_heap(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+                kth_min = top.front().first;
+            }
+        } else if (v > kth_min) {
+            std::pop_heap(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            top.back() = {v, i};
+            std::push_heap(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            kth_min = top.front().first;
+        }
+    }
+    std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+
+    const float inv_t = 1.0f / std::max(1e-4f, sampling_.temperature);
+    const float max_l = top[0].first;
+    double sum = 0.0;
+    std::vector<double> probs(top.size());
+    for (size_t i = 0; i < top.size(); ++i) {
+        probs[i] = std::exp(double(top[i].first - max_l) * double(inv_t));
+        sum += probs[i];
+    }
+    const double inv_sum = (sum > 0.0) ? (1.0 / sum) : 1.0;
+    double cum = 0.0;
+    size_t keep = top.size();
+    const double top_p = std::clamp(double(sampling_.top_p), 0.01, 1.0);
+    for (size_t i = 0; i < top.size(); ++i) {
+        probs[i] *= inv_sum;
+        cum += probs[i];
+        if (cum >= top_p) { keep = i + 1; break; }
+    }
+    double r = std::uniform_real_distribution<double>(0.0, cum)(rng_);
+    double acc = 0.0;
+    for (size_t i = 0; i < keep; ++i) {
+        acc += probs[i];
+        if (r <= acc) return top[i].second;
+    }
+    return top[keep - 1].second;
+}
+
+// Exact lossless speculative rejection sampling for deterministic drafter Q(draft_tok)=1:
+//   Accept draft_tok with prob P(draft_tok); otherwise sample from P with P(draft_tok) zeroed & renormalized.
+void UkaEngine::sample_verify_step(const float* d_logits, int vocab_size, int32_t draft_tok, bool& out_accepted, int32_t& out_tok, hipStream_t ps) {
+    if (!h_sample_logits_) {
+        hipHostMalloc(&h_sample_logits_, size_t(vocab_size) * sizeof(float), hipHostMallocDefault);
+    }
+    hipMemcpyAsync(h_sample_logits_, d_logits, size_t(vocab_size) * sizeof(float), hipMemcpyDeviceToHost, ps);
+    hipStreamSynchronize(ps);
+
+    float* logits = h_sample_logits_;
+    if (!h_ban_mask_.empty() && static_cast<int>(h_ban_mask_.size()) == vocab_size && ban_penalty_ != 0.0f) {
+        const bool hard = std::isinf(ban_penalty_);
+        for (int i = 0; i < vocab_size; ++i) {
+            if (h_ban_mask_[i]) logits[i] = hard ? -1e30f : (logits[i] + ban_penalty_);
+        }
+    }
+    if (sampling_.repeat_penalty > 1.0f && !cached_tokens_.empty()) {
+        const size_t n = cached_tokens_.size();
+        const size_t beg = (n > 128) ? (n - 128) : 0;
+        const float rp = sampling_.repeat_penalty;
+        for (size_t i = beg; i < n; ++i) {
+            const int32_t tid = cached_tokens_[i];
+            if (tid >= 0 && tid < vocab_size) {
+                logits[tid] = (logits[tid] > 0.0f) ? (logits[tid] / rp) : (logits[tid] * rp);
+            }
+        }
+    }
+
+    if (sampling_.temperature <= 0.0f) {
+        int32_t best = 0;
+        float best_v = logits[0];
+        for (int i = 1; i < vocab_size; ++i) {
+            if (logits[i] > best_v) { best_v = logits[i]; best = i; }
+        }
+        out_accepted = (best == draft_tok);
+        out_tok = best;
+        return;
+    }
+
+    const int K = std::clamp(sampling_.top_k > 0 ? sampling_.top_k : 256, 1, vocab_size);
+    std::vector<std::pair<float, int32_t>> top;
+    top.reserve(K + 1);
+    float kth_min = -1e30f;
+    for (int i = 0; i < vocab_size; ++i) {
+        const float v = logits[i];
+        if (static_cast<int>(top.size()) < K) {
+            top.push_back({v, i});
+            if (static_cast<int>(top.size()) == K) {
+                std::make_heap(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+                kth_min = top.front().first;
+            }
+        } else if (v > kth_min) {
+            std::pop_heap(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            top.back() = {v, i};
+            std::push_heap(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            kth_min = top.front().first;
+        }
+    }
+    std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+
+    const float inv_t = 1.0f / std::max(1e-4f, sampling_.temperature);
+    const float max_l = top[0].first;
+    double sum = 0.0;
+    std::vector<double> probs(top.size());
+    for (size_t i = 0; i < top.size(); ++i) {
+        probs[i] = std::exp(double(top[i].first - max_l) * double(inv_t));
+        sum += probs[i];
+    }
+    const double inv_sum = (sum > 0.0) ? (1.0 / sum) : 1.0;
+    double cum = 0.0;
+    size_t keep = top.size();
+    const double top_p = std::clamp(double(sampling_.top_p), 0.01, 1.0);
+    for (size_t i = 0; i < top.size(); ++i) {
+        probs[i] *= inv_sum;
+        cum += probs[i];
+        if (cum >= top_p) { keep = i + 1; break; }
+    }
+    // Renormalize truncated top-p distribution
+    const double norm = (cum > 0.0) ? (1.0 / cum) : 1.0;
+    double p_draft = 0.0;
+    int draft_idx = -1;
+    for (size_t i = 0; i < keep; ++i) {
+        probs[i] *= norm;
+        if (top[i].second == draft_tok) {
+            p_draft = probs[i];
+            draft_idx = static_cast<int>(i);
+        }
+    }
+
+    const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng_);
+    if (u < p_draft) {
+        out_accepted = true;
+        out_tok = draft_tok;
+        return;
+    }
+
+    // Rejected: sample from residual distribution (probs with draft_idx zeroed out)
+    out_accepted = false;
+    double rem_sum = 0.0;
+    for (size_t i = 0; i < keep; ++i) {
+        if (static_cast<int>(i) != draft_idx) rem_sum += probs[i];
+    }
+    if (rem_sum <= 0.0) {
+        out_tok = top[0].second;
+        return;
+    }
+    double r = std::uniform_real_distribution<double>(0.0, rem_sum)(rng_);
+    double acc = 0.0;
+    for (size_t i = 0; i < keep; ++i) {
+        if (static_cast<int>(i) == draft_idx) continue;
+        acc += probs[i];
+        if (r <= acc) { out_tok = top[i].second; return; }
+    }
+    out_tok = top[0].second;
+}
+
+bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& full_prompt_ids, int32_t& next_token, int& out_cache_hit_tokens, std::string& err) {
+    if (full_prompt_ids.empty()) {
+        err = "Empty prompt";
+        return false;
+    }
+    const size_t cached_n = cached_tokens_.size();
+    if (cached_n > 0 && cached_n == static_cast<size_t>(cur_pos_) &&
+        cached_n < full_prompt_ids.size() &&
+        std::equal(cached_tokens_.begin(), cached_tokens_.end(), full_prompt_ids.begin())) {
+        out_cache_hit_tokens = static_cast<int>(cached_n);
+        std::vector<int32_t> suffix(full_prompt_ids.begin() + cached_n, full_prompt_ids.end());
+        return prefill_tokens(suffix, next_token, err);
+    }
+    out_cache_hit_tokens = 0;
+    reset_state();
+    return prefill_tokens(full_prompt_ids, next_token, err);
 }
 
 void UkaEngine::compute_ple_host(int32_t token_id, float* out_2560) {
@@ -1283,7 +1519,12 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
         std::fflush(stderr);
     }
 
-    next_token = *s_next_tok_;
+    cached_tokens_.push_back(token_id);
+    if (use_host_sampling()) {
+        next_token = sample_from_logits(d_logits_, static_cast<int>(tok_.vocab_size()), ps);
+    } else {
+        next_token = *s_next_tok_;
+    }
     ++cur_pos_;
     return true;
 }
@@ -1717,8 +1958,9 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
         }
 
         cur_pos_ += T;
+        cached_tokens_.insert(cached_tokens_.end(), token_ids.begin() + offset, token_ids.begin() + offset + T);
 
-        // On the final chunk, copy the last token's R[4, H] into d_R_ and run LM Head -> Argmax!
+        // On the final chunk, copy the last token's R[4, H] into d_R_ and run LM Head -> Argmax/Sample!
         if (offset + T >= n_tot) {
             if (prof) {
                 double tot = pf_hc1 + pf_gdn + pf_qsa + pf_hc2_rt + pf_moe_r97 + pf_moe_cold;
@@ -1733,7 +1975,11 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                 record_lm_head(ps);
             }
             hipStreamSynchronize(ps);
-            next_token = *s_next_tok_;
+            if (use_host_sampling()) {
+                next_token = sample_from_logits(d_logits_, static_cast<int>(tok_.vocab_size()), ps);
+            } else {
+                next_token = *s_next_tok_;
+            }
         }
     }
 
@@ -2010,6 +2256,7 @@ bool UkaEngine::configure_zh_filter(bool hard_ban, bool use_jis2013, std::string
         if (!alloc_vram(d_ban_mask_, V, vram_allocs_, err)) return false;
     }
     hipMemcpy(d_ban_mask_, h_mask.data(), V, hipMemcpyHostToDevice);
+    h_ban_mask_ = std::move(h_mask);
     ban_penalty_ = hard_ban ? -1e30f : -8.0f;
 
     // Rebuild LM Head HIP Graph & any active Verify / MTP graphs with the new ban mask!
@@ -2651,12 +2898,36 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
         double t2 = prof ? now_ms() : 0.0;
 
         int n_acc = 0;
-        while (n_acc < K && preds[n_acc] == verify_toks[n_acc + 1]) {
-            out_tokens.push_back(verify_toks[n_acc + 1]);
-            ++n_acc;
+        if (use_host_sampling()) {
+            const int V = static_cast<int>(tok_.vocab_size());
+            int32_t bonus_tok = 0;
+            bool rejected = false;
+            for (int p = 0; p < K; ++p) {
+                bool acc_p = false;
+                int32_t tok_p = 0;
+                sample_verify_step(v_logits_ + size_t(p) * V, V, verify_toks[p + 1], acc_p, tok_p, ps);
+                if (acc_p) {
+                    out_tokens.push_back(verify_toks[p + 1]);
+                    ++n_acc;
+                } else {
+                    bonus_tok = tok_p;
+                    rejected = true;
+                    break;
+                }
+            }
+            if (!rejected) {
+                bonus_tok = sample_from_logits(v_logits_ + size_t(K) * V, V, ps);
+            }
+            out_tokens.push_back(bonus_tok);
+        } else {
+            while (n_acc < K && preds[n_acc] == verify_toks[n_acc + 1]) {
+                out_tokens.push_back(verify_toks[n_acc + 1]);
+                ++n_acc;
+            }
+            out_tokens.push_back(preds[n_acc]);
         }
-        out_tokens.push_back(preds[n_acc]);
         const int n_keep = n_acc + 1;
+        cached_tokens_.insert(cached_tokens_.end(), verify_toks.begin(), verify_toks.begin() + n_keep);
 
         if (n_keep < static_cast<int>(verify_toks.size())) {
             rollback_verified_state(pos0, n_keep, ple_prev_snap, verify_toks, ps);
@@ -2709,15 +2980,39 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
     if (!verify_tokens_batch(verify_toks, preds, err)) return false;
     double t2 = prof ? now_ms() : 0.0;
 
-    // 3. Exact lossless greedy acceptance check!
+    // 3. Exact lossless greedy / rejection-sampling acceptance check!
     int n_acc = 0;
-    while (n_acc < K && preds[n_acc] == verify_toks[n_acc + 1]) {
-        out_tokens.push_back(verify_toks[n_acc + 1]);
-        ++n_acc;
+    if (use_host_sampling()) {
+        const int V = static_cast<int>(tok_.vocab_size());
+        int32_t bonus_tok = 0;
+        bool rejected = false;
+        for (int p = 0; p < K; ++p) {
+            bool acc_p = false;
+            int32_t tok_p = 0;
+            sample_verify_step(v_logits_ + size_t(p) * V, V, verify_toks[p + 1], acc_p, tok_p, ps);
+            if (acc_p) {
+                out_tokens.push_back(verify_toks[p + 1]);
+                ++n_acc;
+            } else {
+                bonus_tok = tok_p;
+                rejected = true;
+                break;
+            }
+        }
+        if (!rejected) {
+            bonus_tok = sample_from_logits(v_logits_ + size_t(K) * V, V, ps);
+        }
+        out_tokens.push_back(bonus_tok);
+    } else {
+        while (n_acc < K && preds[n_acc] == verify_toks[n_acc + 1]) {
+            out_tokens.push_back(verify_toks[n_acc + 1]);
+            ++n_acc;
+        }
+        // Always append the bonus token from main model at index n_acc!
+        out_tokens.push_back(preds[n_acc]);
     }
-    // Always append the bonus token from main model at index n_acc!
-    out_tokens.push_back(preds[n_acc]);
     const int n_keep = n_acc + 1;
+    cached_tokens_.insert(cached_tokens_.end(), verify_toks.begin(), verify_toks.begin() + n_keep);
 
     // 4. Copy the exact main-model hidden state of the last kept token into d_R_!
     hipMemcpyAsync(d_R_, v_R_out_ + size_t(n_acc) * hc_dim, size_t(hc_dim) * sizeof(float), hipMemcpyDeviceToDevice, ps);

@@ -9,10 +9,19 @@
 #include <hip/hip_runtime.h>
 #include <cstdint>
 #include <cstdio>
+#include <random>
 #include <string>
 #include <vector>
 
 namespace uka {
+
+struct SamplingParams {
+    float    temperature    = 0.0f;  // 0.0 = greedy (fast GPU argmax)
+    float    top_p          = 0.95f;
+    int      top_k          = 40;
+    float    repeat_penalty = 1.0f;  // > 1.0 penalizes recent tokens
+    uint64_t seed           = 0;     // 0 = std::random_device
+};
 
 struct DeviceTensor {
     void* ptr = nullptr;
@@ -77,8 +86,18 @@ public:
     // Run one token step and return greedy next token ID
     bool forward_token(int32_t token_id, int32_t& next_token, std::string& err);
 
-    // Batched prefill for prompt tokens (processes in chunks up to 512 tokens using WMMA GEMM + grouped MoE)
+    // Batched prefill for prompt tokens (processes in chunks up to 2048 tokens using WMMA GEMM + grouped MoE)
     bool prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& next_token, std::string& err);
+
+    // Multi-turn Prefix-Cached Prefill: reuses exact KV + GDN + PLE + DFlash2 state if current state
+    // is a strict prefix of full_prompt_ids; otherwise resets state and prefills from scratch.
+    bool prefill_tokens_cached(const std::vector<int32_t>& full_prompt_ids, int32_t& next_token, int& out_cache_hit_tokens, std::string& err);
+
+    // Configure sampling (temperature=0.0 uses fast GPU argmax; >0 uses top-k/top-p + lossless rejection sampling)
+    void set_sampling(const SamplingParams& sp);
+    const SamplingParams& sampling() const { return sampling_; }
+    int cur_pos() const { return cur_pos_; }
+    int max_seq() const { return max_seq_; }
 
     // Optional MTP Speculative Decoding (loads mtp-q2_0.gguf 100% into R9700 VRAM!)
     bool load_mtp(const std::string& mtp_gguf_path, int n_draft, std::string& err);
@@ -103,6 +122,9 @@ public:
 private:
     bool upload_tensor(const std::string& name, DeviceTensor& dst, std::string& err);
     void compute_ple_host(int32_t token_id, float* out_2560);
+    bool use_host_sampling() const { return sampling_.temperature > 0.0f || sampling_.repeat_penalty > 1.0f; }
+    int32_t sample_from_logits(const float* d_logits, int vocab_size, hipStream_t ps);
+    void sample_verify_step(const float* d_logits, int vocab_size, int32_t draft_tok, bool& out_accepted, int32_t& out_tok, hipStream_t ps);
 
     UkaRuntime rt_;
     GgufModel model_;
@@ -114,8 +136,15 @@ private:
     int hot_per_layer_ = 0;
     bool kv_int8_ = false;
     uint8_t* d_ban_mask_ = nullptr; // optional [vocab_size] 242 KB Chinese token ban mask on R9700 VRAM
+    std::vector<uint8_t> h_ban_mask_; // host copy for host-side temperature sampling
     float ban_penalty_ = 0.0f;
     FILE* expert_trace_fp_ = nullptr; // optional --expert-trace CSV profiler (null = 0 overhead)
+
+    // Sampling & Multi-turn Prefix Cache state
+    SamplingParams sampling_;
+    std::mt19937_64 rng_{0x554B4132303236ULL};
+    float* h_sample_logits_ = nullptr; // pinned [vocab_size] staging for host sampling (allocated lazily)
+    std::vector<int32_t> cached_tokens_; // exact token prefix currently resident in KV/GDN/PLE/DFlash2 (size == cur_pos_)
 
     // Global weights on R9700 VRAM
     DeviceTensor w_token_embd_;
