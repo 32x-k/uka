@@ -42,8 +42,10 @@ struct LayerWeights {
     // GDN (SSM)
     DeviceTensor attn_qkv, attn_gate, ssm_conv1d, ssm_alpha, ssm_beta, ssm_dt_bias, ssm_a, ssm_norm, ssm_out;
 
-    // QSA (Full Attention)
+    // QSA (Full Attention) + Sparse Indexer
     DeviceTensor attn_q, attn_k, attn_v, attn_q_norm, attn_k_norm, attn_output;
+    bool has_indexer = false;
+    DeviceTensor idx_q_proj, idx_k_proj, idx_q_norm, idx_k_norm;
 
     // PLE (Layer 1 only)
     bool has_ple = false;
@@ -187,6 +189,7 @@ private:
     std::vector<__half*> k_scale_q8_;    // per QSA layer: [2, max_seq, 8]
     std::vector<int8_t*> v_cache_q8_;    // per QSA layer: [2, max_seq, 256]
     std::vector<__half*> v_scale_q8_;    // per QSA layer: [2, max_seq, 8]
+    std::vector<__half*> idx_k_cache_;   // per QSA layer: [max_seq / 4, 128] (4-tok compressed indexer K)
     float* ple_hist_dev_ = nullptr;      // [10240, 9]
 
     // Scratch buffers on R9700 VRAM
@@ -368,6 +371,9 @@ private:
         float *alpha = nullptr, *beta = nullptr, *ggate = nullptr;
         float *qfull = nullptr, *kraw = nullptr, *vraw = nullptr, *attn = nullptr;
         __half *qfp16 = nullptr, *xfp16 = nullptr;
+        float *idx_q_raw = nullptr, *idx_k_raw = nullptr;
+        __half *idx_q_fp16 = nullptr;
+        int32_t *idx_tile_ids = nullptr, *idx_tile_cnt = nullptr;
         float *ple_emb = nullptr, *ple_key = nullptr, *ple_qry = nullptr, *ple_val = nullptr;
         float *ple_g = nullptr, *ple_gated = nullptr, *ple_norm = nullptr;
         float *rlogits = nullptr, *sh_g = nullptr, *sh_u = nullptr, *sh_out = nullptr;

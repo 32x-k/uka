@@ -156,6 +156,7 @@ void UkaEngine::unload() {
     k_scale_q8_.clear();
     v_cache_q8_.clear();
     v_scale_q8_.clear();
+    idx_k_cache_.clear();
     d_ban_mask_ = nullptr;
     h_ban_mask_.clear();
     ban_penalty_ = 0.0f;
@@ -288,6 +289,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     k_scale_q8_.assign(n_layers, nullptr);
     v_cache_q8_.assign(n_layers, nullptr);
     v_scale_q8_.assign(n_layers, nullptr);
+    idx_k_cache_.assign(n_layers, nullptr);
     load_hot_profile("/path/to/projects/uka/qwen38_hot.bin");
 
     std::fprintf(stderr, "[uka] Uploading %d layers to R9700 VRAM (hot_experts/layer=%d, kv=%s)...\n",
@@ -547,6 +549,23 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
                 for (auto& th : uma_threads) if (th.joinable()) th.join();
                 cleanup_load_tmp();
                 return false;
+            }
+            if (model_.find(pfx + "indexer.q_proj.weight") != nullptr) {
+                if (!upload_tensor(pfx + "indexer.q_proj.weight", lw.idx_q_proj, err) ||
+                    !upload_tensor(pfx + "indexer.k_proj.weight", lw.idx_k_proj, err) ||
+                    !upload_tensor(pfx + "indexer.q_norm.weight", lw.idx_q_norm, err) ||
+                    !upload_tensor(pfx + "indexer.k_norm.weight", lw.idx_k_norm, err)) {
+                    for (auto& th : uma_threads) if (th.joinable()) th.join();
+                    cleanup_load_tmp();
+                    return false;
+                }
+                const size_t idx_k_elems = size_t((max_seq_ + 3) / 4) * cfg.indexer_key_length;
+                if (!alloc_vram(idx_k_cache_[l], idx_k_elems, vram_allocs_, err)) {
+                    for (auto& th : uma_threads) if (th.joinable()) th.join();
+                    cleanup_load_tmp();
+                    return false;
+                }
+                lw.has_indexer = true;
             }
             const size_t kv_elems = size_t(cfg.head_count_kv) * max_seq_ * cfg.key_length;
             if (kv_int8_) {
@@ -1122,6 +1141,9 @@ void UkaEngine::reset_state() {
             hipMemset(k_scale_q8_[l], 0, sbytes);
             hipMemset(v_scale_q8_[l], 0, sbytes);
         }
+        if (idx_k_cache_[l]) {
+            hipMemset(idx_k_cache_[l], 0, size_t((max_seq_ + 3) / 4) * cfg.indexer_key_length * sizeof(__half));
+        }
     }
     if (ple_hist_dev_) {
         hipMemset(ple_hist_dev_, 0, size_t(cfg.embedding_length) * cfg.hc_count * 9 * sizeof(float));
@@ -1641,6 +1663,11 @@ bool UkaEngine::ensure_prefill_scratch(int max_T, std::string& err) {
         !alloc_tmp(S.kraw, size_t(max_T) * cfg.head_count_kv * cfg.key_length) ||
         !alloc_tmp(S.vraw, size_t(max_T) * cfg.head_count_kv * cfg.value_length) ||
         !alloc_tmp(S.attn, size_t(max_T) * cfg.head_count * cfg.value_length) ||
+        !alloc_tmp(S.idx_q_raw, size_t(max_T) * cfg.indexer_head_count * cfg.indexer_key_length) ||
+        !alloc_tmp(S.idx_k_raw, size_t(max_T) * cfg.indexer_key_length) ||
+        !alloc_tmp(S.idx_q_fp16, size_t(max_T) * cfg.indexer_head_count * cfg.indexer_key_length) ||
+        !alloc_tmp(S.idx_tile_ids, size_t((max_T + 15) / 16) * kernels::kMaxSparseTiles) ||
+        !alloc_tmp(S.idx_tile_cnt, size_t((max_T + 15) / 16)) ||
         !alloc_tmp(S.xfp16, size_t(max_T) * H) ||
         !alloc_tmp(S.ple_emb, size_t(max_T) * H) ||
         !alloc_tmp(S.ple_key, size_t(max_T) * hc_dim) ||
@@ -1873,9 +1900,41 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                     kernels::launch_gemm(lw.attn_q.type, lw.attn_q.ptr, b_mixed, b_qfull, T, n_head * 2 * hd, H, ps);
                     kernels::launch_qsa_q_norm_rope_batch(b_qfull, static_cast<const float*>(lw.attn_q_norm.ptr), b_qfp16,
                                                           T, n_head, hd, static_cast<int>(cfg.rope_dim), pos0, cfg.rope_freq_base, eps, ps);
-                    kernels::launch_qsa_prefill_attn_gated_q8(b_qfp16, b_qfull,
-                                                              k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
-                                                              b_attn, T, n_head, n_kv, hd, pos0, max_seq_, 1.0f / std::sqrt(float(hd)), ps);
+                    static const bool sparse_enabled = []() {
+                        const char* e = std::getenv("UKA_QSA_SPARSE");
+                        return !(e && e[0] == '0');
+                    }();
+                    const bool use_idx = sparse_enabled && lw.has_indexer && idx_k_cache_[l] != nullptr;
+                    if (use_idx) {
+                        const int idx_hd = static_cast<int>(cfg.indexer_key_length);
+                        kernels::launch_gemm(lw.idx_k_proj.type, lw.idx_k_proj.ptr, b_mixed, S.idx_k_raw, T, idx_hd, H, ps);
+                        kernels::launch_qsa_idx_k_norm_rope_pool_batch(
+                            S.idx_k_raw, static_cast<const float*>(lw.idx_k_norm.ptr), idx_k_cache_[l],
+                            T, idx_hd, static_cast<int>(cfg.rope_dim), pos0, cfg.rope_freq_base, eps, ps);
+                    }
+                    const int max_kv_chunk = pos0 + T;
+                    const int idx_budget   = static_cast<int>(cfg.indexer_top_k);
+                    if (use_idx && max_kv_chunk > idx_budget) {
+                        const int idx_hd = static_cast<int>(cfg.indexer_key_length);
+                        const int idx_nh = static_cast<int>(cfg.indexer_head_count);
+                        kernels::launch_gemm(lw.idx_q_proj.type, lw.idx_q_proj.ptr, b_mixed, S.idx_q_raw, T, idx_nh * idx_hd, H, ps);
+                        kernels::launch_qsa_idx_q_norm_rope_batch(
+                            S.idx_q_raw, static_cast<const float*>(lw.idx_q_norm.ptr), S.idx_q_fp16,
+                            T, idx_nh, idx_hd, static_cast<int>(cfg.rope_dim), pos0, cfg.rope_freq_base, eps, ps);
+                        const int top_k_tiles = idx_budget / 32; // 2048 / 32 = 64 tiles
+                        kernels::launch_qsa_idx_select_tiles(
+                            S.idx_q_fp16, idx_k_cache_[l], S.idx_tile_ids, S.idx_tile_cnt,
+                            T, pos0, top_k_tiles, 8, 32, kernels::kMaxSparseTiles, ps);
+                        kernels::launch_qsa_prefill_attn_gated_q8_sparse(
+                            b_qfp16, b_qfull,
+                            k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
+                            S.idx_tile_ids, S.idx_tile_cnt, kernels::kMaxSparseTiles,
+                            b_attn, T, n_head, n_kv, hd, pos0, max_seq_, 1.0f / std::sqrt(float(hd)), ps);
+                    } else {
+                        kernels::launch_qsa_prefill_attn_gated_q8(b_qfp16, b_qfull,
+                                                                  k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
+                                                                  b_attn, T, n_head, n_kv, hd, pos0, max_seq_, 1.0f / std::sqrt(float(hd)), ps);
+                    }
                 } else {
                     kernels::launch_qsa_k_norm_rope_append_batch(b_kraw, b_vraw, static_cast<const float*>(lw.attn_k_norm.ptr),
                                                                  k_cache_[l], v_cache_[l], T, n_kv, hd, static_cast<int>(cfg.rope_dim),

@@ -257,6 +257,17 @@ __global__ void gemm_wmma_64x128x32_kernel(
                     const int8_t* qp = reinterpret_cast<const int8_t*>(&raw);
                     #pragma unroll
                     for (int i = 0; i < 8; ++i) s_B[br][load_c + i] = (_Float16)(d * float(qp[i]));
+                } else if constexpr (WMode == 3) {
+                    const uint4 raw = *reinterpret_cast<const uint4*>(
+                        static_cast<const uint16_t*>(W) + static_cast<size_t>(gn) * K + k0 + load_c);
+                    const uint16_t* bp = reinterpret_cast<const uint16_t*>(&raw);
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        uint32_t u = static_cast<uint32_t>(bp[i]) << 16;
+                        float fv;
+                        __builtin_memcpy(&fv, &u, sizeof(float));
+                        s_B[br][load_c + i] = (_Float16)fv;
+                    }
                 } else {
                     const float* wp = static_cast<const float*>(W) + static_cast<size_t>(gn) * K + k0 + load_c;
                     const float4 w0 = load_f4(wp, 0);
@@ -2433,7 +2444,7 @@ static void dispatch_exact_t_gemm(TensorType type, const void* W, const float* X
 }
 
 void launch_gemm(TensorType type, const void* W, const float* X, float* Y, int T, int N, int K, hipStream_t stream) {
-    if (T >= 16 && N >= 64 && (K & 31) == 0 && (type == TensorType::Q8_0 || type == TensorType::UKA_Q8 || type == TensorType::F32)) {
+    if (T >= 16 && N >= 64 && (K & 31) == 0 && (type == TensorType::Q8_0 || type == TensorType::UKA_Q8 || type == TensorType::F32 || (type == TensorType::BF16 && N >= 128))) {
         dim3 block(256);
         if (N >= 128) {
             dim3 grid((N + 127) / 128, (T + 63) / 64);
@@ -2441,6 +2452,8 @@ void launch_gemm(TensorType type, const void* W, const float* X, float* Y, int T
                 hipLaunchKernelGGL((gemm_wmma_64x128x32_kernel<1>), grid, block, 0, stream, W, X, Y, T, N, K);
             } else if (type == TensorType::UKA_Q8) {
                 hipLaunchKernelGGL((gemm_wmma_64x128x32_kernel<2>), grid, block, 0, stream, W, X, Y, T, N, K);
+            } else if (type == TensorType::BF16) {
+                hipLaunchKernelGGL((gemm_wmma_64x128x32_kernel<3>), grid, block, 0, stream, W, X, Y, T, N, K);
             } else {
                 hipLaunchKernelGGL((gemm_wmma_64x128x32_kernel<0>), grid, block, 0, stream, W, X, Y, T, N, K);
             }
@@ -4015,7 +4028,8 @@ __global__ void qsa_k_norm_rope_append_batch_q8_kernel(
 }
 
 // BQ=64 (or 4 Q-heads x 16 tokens when Gqa4=true), BKV=32 WMMA FlashAttention-2 reading Per-32-block INT8 KV Cache!
-template <bool Gqa4>
+// When Sparse=true, iterates only over the active 32-token KV tiles selected by the QSA Indexer.
+template <bool Gqa4, bool Sparse = false>
 __global__ void qsa_prefill_flash_wmma_q8_kernel(
     const __half* __restrict__ q_fp16,
     const float* __restrict__ q_full,
@@ -4023,6 +4037,9 @@ __global__ void qsa_prefill_flash_wmma_q8_kernel(
     const __half* __restrict__ k_sc,
     const int8_t* __restrict__ v_q8,
     const __half* __restrict__ v_sc,
+    const int32_t* __restrict__ tile_ids,
+    const int32_t* __restrict__ tile_cnt,
+    int max_tiles_per_q,
     float* __restrict__ out_f32,
     int T, int n_head, int n_kv, int hd, int pos0, int max_seq, float scale) {
     __shared__ _Float16 s_Q[64][264];
@@ -4081,7 +4098,10 @@ __global__ void qsa_prefill_flash_wmma_q8_kernel(
     [[maybe_unused]] const int wm    = wave_m * 16 + (lane & 15);
     [[maybe_unused]] const int wn_kv = wave_k * 16 + (lane & 15);
 
-    for (int kv0 = 0; kv0 < max_kv; kv0 += 32) {
+    const int n_tiles_loop = Sparse ? tile_cnt[blockIdx.y] : ((max_kv + 31) >> 5);
+    const int32_t* my_tiles = Sparse ? (tile_ids + static_cast<size_t>(blockIdx.y) * max_tiles_per_q) : nullptr;
+    for (int ti = 0; ti < n_tiles_loop; ++ti) {
+        const int kv0 = Sparse ? (my_tiles[ti] << 5) : (ti << 5);
         // A. Load & dequant K[kv0..kv0+31, 0..255]: 32 rows * 16 uint4s = 512 uint4s / 256 threads = 2 iters!
         for (int idx = tid; idx < 32 * 16; idx += 256) {
             const int r   = idx >> 4;
@@ -4556,12 +4576,269 @@ void launch_qsa_prefill_attn_gated_q8(
     float scale, hipStream_t stream) {
     const int gqa = n_head / n_kv;
     if ((gqa & 3) == 0 && gqa >= 4) {
-        hipLaunchKernelGGL((qsa_prefill_flash_wmma_q8_kernel<true>), dim3(n_head / 4, (T + 15) / 16), dim3(256), 0, stream,
-                           q_fp16, q_full, k_q8, k_sc, v_q8, v_sc, out_f32, T, n_head, n_kv, hd, pos0, max_seq, scale);
+        hipLaunchKernelGGL((qsa_prefill_flash_wmma_q8_kernel<true, false>), dim3(n_head / 4, (T + 15) / 16), dim3(256), 0, stream,
+                           q_fp16, q_full, k_q8, k_sc, v_q8, v_sc, nullptr, nullptr, 0, out_f32, T, n_head, n_kv, hd, pos0, max_seq, scale);
     } else {
-        hipLaunchKernelGGL((qsa_prefill_flash_wmma_q8_kernel<false>), dim3(n_head, (T + 63) / 64), dim3(256), 0, stream,
-                           q_fp16, q_full, k_q8, k_sc, v_q8, v_sc, out_f32, T, n_head, n_kv, hd, pos0, max_seq, scale);
+        hipLaunchKernelGGL((qsa_prefill_flash_wmma_q8_kernel<false, false>), dim3(n_head, (T + 63) / 64), dim3(256), 0, stream,
+                           q_fp16, q_full, k_q8, k_sc, v_q8, v_sc, nullptr, nullptr, 0, out_f32, T, n_head, n_kv, hd, pos0, max_seq, scale);
     }
+}
+
+namespace {
+
+// QSA Indexer K: RMSNorm + NeoX RoPE + 4-token average pooling into idx_k_cache[pos_blk, 128]
+__global__ void qsa_idx_k_norm_rope_pool_batch_kernel(
+    const float* __restrict__ k_raw, const float* __restrict__ k_norm, __half* __restrict__ idx_k_cache,
+    int T, int hd, int n_rot, int pos0, float freq_base, float eps) {
+    __shared__ __half s_tmp[128];
+    const int b_loc = blockIdx.x;
+    const int lane  = threadIdx.x; // 0..31
+    const int t0    = b_loc * 4;
+    if (t0 >= T) return;
+    const int pos_blk = (pos0 + t0) >> 2;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    int cnt = 0;
+    for (int sub = 0; sub < 4; ++sub) {
+        const int t = t0 + sub;
+        if (t >= T) break;
+        rms_norm_neox_rope_row_batch(k_raw + static_cast<size_t>(t) * hd, k_norm, s_tmp, hd, n_rot, pos0 + t, freq_base, eps, lane);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int c = i * 32 + lane;
+            acc[i] += __half2float(s_tmp[c]);
+        }
+        cnt++;
+    }
+    const float inv = (cnt > 0) ? (1.0f / float(cnt)) : 0.0f;
+    __half* dst = idx_k_cache + static_cast<size_t>(pos_blk) * hd;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int c = i * 32 + lane;
+        dst[c] = __float2half(acc[i] * inv);
+    }
+}
+
+// QSA Indexer Q: RMSNorm + NeoX RoPE -> idx_q_fp16[T, 4, 128]
+__global__ void qsa_idx_q_norm_rope_batch_kernel(
+    const float* __restrict__ q_raw, const float* __restrict__ q_norm, __half* __restrict__ idx_q_fp16,
+    int T, int n_idx_head, int hd, int n_rot, int pos0, float freq_base, float eps) {
+    const int h    = blockIdx.x;
+    const int t    = blockIdx.y;
+    const int lane = threadIdx.x;
+    if (t >= T) return;
+    const float* in_row = q_raw + (static_cast<size_t>(t) * n_idx_head + h) * hd;
+    __half* out_row     = idx_q_fp16 + (static_cast<size_t>(t) * n_idx_head + h) * hd;
+    rms_norm_neox_rope_row_batch(in_row, q_norm, out_row, hd, n_rot, pos0 + t, freq_base, eps, lane);
+}
+
+// QSA Indexer Tile Selector: WMMA 64x32 scoring over 4-token compressed keys + parallel Top-K 32-token tile selection
+__global__ void qsa_idx_select_tiles_kernel(
+    const __half* __restrict__ idx_q_fp16,
+    const __half* __restrict__ idx_k_cache,
+    int32_t* __restrict__ tile_ids,
+    int32_t* __restrict__ tile_cnt,
+    int T, int pos0, int top_k_tiles, int sink_tiles, int local_tiles, int max_tiles_per_q) {
+    constexpr int kMaxScoreTiles = 4096; // covers up to 131,072 tokens (128K)
+    __shared__ _Float16 s_IQ[64][136];
+    __shared__ _Float16 s_IK[32][136];
+    __shared__ float    s_S[64][32];
+    __shared__ float    s_tile_scores[kMaxScoreTiles];
+    __shared__ float    s_wmax[8];
+    __shared__ int32_t  s_widx[8];
+
+    const int q_tile = blockIdx.x;
+    const int q0     = q_tile * 16;
+    const int tid    = threadIdx.x; // 0..255
+    const int wave   = tid >> 5;
+    const int lane   = tid & 31;
+    const int wave_m = wave >> 1;
+    const int wave_k = wave & 1;
+
+    const int n_q_valid = min(16, T - q0);
+    const int q_max_kv  = pos0 + q0 + n_q_valid;
+    const int n_tiles   = (q_max_kv + 31) >> 5;
+    int32_t* my_tiles   = tile_ids + static_cast<size_t>(q_tile) * max_tiles_per_q;
+
+    // Fast path: all tiles fit within budget (sink + local + top_k)
+    const int budget_tiles = min(max_tiles_per_q, sink_tiles + local_tiles + top_k_tiles);
+    if (n_tiles <= budget_tiles) {
+        for (int i = tid; i < n_tiles; i += 256) my_tiles[i] = i;
+        if (tid == 0) tile_cnt[q_tile] = n_tiles;
+        return;
+    }
+
+    // 1. Load 16 Q-tokens x 4 indexer heads = 64 rows x 128 dims into s_IQ[64][136]
+    for (int idx = tid; idx < 64 * 16; idx += 256) {
+        const int r  = idx >> 4;        // 0..63 (t_loc*4 + h)
+        const int c8 = (idx & 15) << 3; // 0..120
+        const int gt = q0 + (r >> 2);
+        if (gt < T) {
+            *reinterpret_cast<uint4*>(&s_IQ[r][c8]) = *reinterpret_cast<const uint4*>(
+                idx_q_fp16 + (static_cast<size_t>(gt) * 4 + (r & 3)) * 128 + c8);
+        } else {
+            *reinterpret_cast<uint4*>(&s_IQ[r][c8]) = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+    __syncthreads();
+
+    const int local_start = max(sink_tiles, n_tiles - local_tiles);
+    const int score_end   = min(local_start, kMaxScoreTiles);
+
+    [[maybe_unused]] const int wm    = wave_m * 16 + (lane & 15);
+    [[maybe_unused]] const int wn_kv = wave_k * 16 + (lane & 15);
+
+    // 2. Score middle tiles [sink_tiles .. score_end) in groups of 4 tiles (= 32 compressed 4-tok blocks)
+    for (int t0 = sink_tiles; t0 < score_end; t0 += 4) {
+        const int blk0 = t0 * 8;
+        const int max_blk = score_end * 8;
+        for (int idx = tid; idx < 32 * 16; idx += 256) {
+            const int r  = idx >> 4;
+            const int c8 = (idx & 15) << 3;
+            const int b  = blk0 + r;
+            if (b < max_blk) {
+                *reinterpret_cast<uint4*>(&s_IK[r][c8]) = *reinterpret_cast<const uint4*>(
+                    idx_k_cache + static_cast<size_t>(b) * 128 + c8);
+            } else {
+                *reinterpret_cast<uint4*>(&s_IK[r][c8]) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        float8 s_acc = {0, 0, 0, 0, 0, 0, 0, 0};
+        #pragma unroll
+        for (int ks = 0; ks < 128; ks += 16) {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+            const int kh = ks + ((lane >> 4) << 3);
+            const half8 a0 = *reinterpret_cast<const half8*>(&s_IQ[wm][kh]);
+            const half8 b0 = *reinterpret_cast<const half8*>(&s_IK[wn_kv][kh]);
+            s_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b0, s_acc);
+#elif defined(__gfx1151__) || defined(__gfx1100__)
+            const half16 a0 = load_h16(&s_IQ[wm][ks]);
+            const half16 b0 = load_h16(&s_IK[wn_kv][ks]);
+            s_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, s_acc);
+#endif
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+            const int sr = ((lane >> 4) << 3) + i;
+#else
+            const int sr = i * 2 + (lane >> 4);
+#endif
+            s_S[wave_m * 16 + sr][wave_k * 16 + (lane & 15)] = s_acc[i];
+        }
+        __syncthreads();
+
+        // Reduce 4 tiles in parallel (64 threads = 2 waves per tile)
+        const int u      = tid >> 6;        // 0..3 (tile offset)
+        const int lt     = tid & 63;        // 0..63
+        const int t_loc  = lt >> 2;         // 0..15 (Q token)
+        const int sub_hi = lt & 3;          // 0..3 (pairs of 4-tok blocks)
+        float tmax = -1e30f;
+        if (t_loc < n_q_valid && (t0 + u) < score_end) {
+            #pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const int j = u * 8 + sub_hi * 2 + p;
+                float sum_relu = 0.0f;
+                #pragma unroll
+                for (int h = 0; h < 4; ++h) {
+                    sum_relu += fmaxf(0.0f, s_S[t_loc * 4 + h][j]);
+                }
+                tmax = fmaxf(tmax, sum_relu);
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            tmax = fmaxf(tmax, __shfl_xor(tmax, off, 32));
+        }
+        if (lane == 0) s_wmax[wave] = tmax;
+        __syncthreads();
+        if (tid < 4 && (t0 + tid) < score_end) {
+            s_tile_scores[t0 + tid] = fmaxf(s_wmax[tid * 2], s_wmax[tid * 2 + 1]);
+        }
+        __syncthreads();
+    }
+
+    // 3. Emit sink tiles [0 .. sink_tiles)
+    for (int i = tid; i < sink_tiles; i += 256) my_tiles[i] = i;
+    int out_cnt = sink_tiles;
+
+    // 4. Parallel Top-K selection over [sink_tiles .. score_end)
+    const int k_sel = min(top_k_tiles, max(0, max_tiles_per_q - sink_tiles - (n_tiles - local_start)));
+    for (int k = 0; k < k_sel; ++k) {
+        float best_v = -1e30f;
+        int32_t best_i = -1;
+        for (int i = sink_tiles + tid; i < score_end; i += 256) {
+            const float v = s_tile_scores[i];
+            if (v > best_v) { best_v = v; best_i = i; }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor(best_v, off, 32);
+            const int32_t oi = __shfl_xor(best_i, off, 32);
+            if (ov > best_v) { best_v = ov; best_i = oi; }
+        }
+        if (lane == 0) { s_wmax[wave] = best_v; s_widx[wave] = best_i; }
+        __syncthreads();
+        if (tid == 0) {
+            float gv = s_wmax[0];
+            int32_t gi = s_widx[0];
+            for (int w = 1; w < 8; ++w) {
+                if (s_wmax[w] > gv) { gv = s_wmax[w]; gi = s_widx[w]; }
+            }
+            if (gi >= 0) {
+                my_tiles[out_cnt] = gi;
+                s_tile_scores[gi] = -1e30f;
+            }
+        }
+        out_cnt++;
+        __syncthreads();
+    }
+
+    // 5. Emit local window tiles [local_start .. n_tiles)
+    const int n_loc = n_tiles - local_start;
+    for (int i = tid; i < n_loc; i += 256) {
+        if (out_cnt + i < max_tiles_per_q) my_tiles[out_cnt + i] = local_start + i;
+    }
+    if (tid == 0) tile_cnt[q_tile] = min(max_tiles_per_q, out_cnt + n_loc);
+}
+
+} // namespace
+
+void launch_qsa_idx_k_norm_rope_pool_batch(
+    const float* k_raw, const float* k_norm, __half* idx_k_cache,
+    int T, int hd, int n_rot, int pos0, float freq_base, float eps, hipStream_t stream) {
+    hipLaunchKernelGGL(qsa_idx_k_norm_rope_pool_batch_kernel, dim3((T + 3) / 4), dim3(32), 0, stream,
+                       k_raw, k_norm, idx_k_cache, T, hd, n_rot, pos0, freq_base, eps);
+}
+
+void launch_qsa_idx_q_norm_rope_batch(
+    const float* q_raw, const float* q_norm, __half* idx_q_fp16,
+    int T, int n_idx_head, int hd, int n_rot, int pos0, float freq_base, float eps, hipStream_t stream) {
+    hipLaunchKernelGGL(qsa_idx_q_norm_rope_batch_kernel, dim3(n_idx_head, T), dim3(32), 0, stream,
+                       q_raw, q_norm, idx_q_fp16, T, n_idx_head, hd, n_rot, pos0, freq_base, eps);
+}
+
+void launch_qsa_idx_select_tiles(
+    const __half* idx_q_fp16, const __half* idx_k_cache,
+    int32_t* tile_ids, int32_t* tile_cnt,
+    int T, int pos0, int top_k_tiles, int sink_tiles, int local_tiles,
+    int max_tiles_per_q, hipStream_t stream) {
+    hipLaunchKernelGGL(qsa_idx_select_tiles_kernel, dim3((T + 15) / 16), dim3(256), 0, stream,
+                       idx_q_fp16, idx_k_cache, tile_ids, tile_cnt,
+                       T, pos0, top_k_tiles, sink_tiles, local_tiles, max_tiles_per_q);
+}
+
+void launch_qsa_prefill_attn_gated_q8_sparse(
+    const __half* q_fp16, const float* q_full,
+    const int8_t* k_q8, const __half* k_sc, const int8_t* v_q8, const __half* v_sc,
+    const int32_t* tile_ids, const int32_t* tile_cnt, int max_tiles_per_q,
+    float* out_f32,
+    int T, int n_head, int n_kv, int hd, int pos0, int max_seq,
+    float scale, hipStream_t stream) {
+    hipLaunchKernelGGL((qsa_prefill_flash_wmma_q8_kernel<true, true>), dim3(n_head / 4, (T + 15) / 16), dim3(256), 0, stream,
+                       q_fp16, q_full, k_q8, k_sc, v_q8, v_sc, tile_ids, tile_cnt, max_tiles_per_q,
+                       out_f32, T, n_head, n_kv, hd, pos0, max_seq, scale);
 }
 
 void launch_qsa_verify_attn_gated_splitk_devpos_q8(

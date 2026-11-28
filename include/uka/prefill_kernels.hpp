@@ -187,6 +187,31 @@ void launch_qsa_prefill_attn_gated_q8(
     int T, int n_head, int n_kv, int hd, int pos0, int max_seq,
     float scale, hipStream_t stream);
 
+// QSA Sparse Indexer + Tile-Sparse FlashAttention-2 (128K Prefill acceleration)
+constexpr int kMaxSparseTiles = 128;
+
+void launch_qsa_idx_k_norm_rope_pool_batch(
+    const float* k_raw, const float* k_norm, __half* idx_k_cache,
+    int T, int hd, int n_rot, int pos0, float freq_base, float eps, hipStream_t stream);
+
+void launch_qsa_idx_q_norm_rope_batch(
+    const float* q_raw, const float* q_norm, __half* idx_q_fp16,
+    int T, int n_idx_head, int hd, int n_rot, int pos0, float freq_base, float eps, hipStream_t stream);
+
+void launch_qsa_idx_select_tiles(
+    const __half* idx_q_fp16, const __half* idx_k_cache,
+    int32_t* tile_ids, int32_t* tile_cnt,
+    int T, int pos0, int top_k_tiles, int sink_tiles, int local_tiles,
+    int max_tiles_per_q, hipStream_t stream);
+
+void launch_qsa_prefill_attn_gated_q8_sparse(
+    const __half* q_fp16, const float* q_full,
+    const int8_t* k_q8, const __half* k_sc, const int8_t* v_q8, const __half* v_sc,
+    const int32_t* tile_ids, const int32_t* tile_cnt, int max_tiles_per_q,
+    float* out_f32,
+    int T, int n_head, int n_kv, int hd, int pos0, int max_seq,
+    float scale, hipStream_t stream);
+
 void launch_qsa_verify_attn_gated_splitk_devpos_q8(
     const __half* q_fp16, const float* q_full,
     const int8_t* k_q8, const __half* k_sc, const int8_t* v_q8, const __half* v_sc,
