@@ -125,6 +125,7 @@ void UkaEngine::unload() {
     free_prefill_scratch();
     mtp_.unload();
     dflash2_.unload();
+    suffix_drafter_.reset();
     vision_.unload();
     if (h8060_inter_ && rt_.has_helper()) {
         hipSetDevice(rt_.helper().id);
@@ -1183,6 +1184,7 @@ void UkaEngine::reset_state() {
     ple_prev_[1] = -1;
     mtp_.reset();
     dflash2_.reset();
+    if (suffix_drafter_) suffix_drafter_->reset();
 }
 
 void UkaEngine::set_sampling(const SamplingParams& sp) {
@@ -1622,6 +1624,7 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
     }
 
     cached_tokens_.push_back(token_id);
+    if (suffix_drafter_) suffix_drafter_->append_tokens(&token_id, 1);
     if (use_host_sampling()) {
         next_token = sample_from_logits(d_logits_, static_cast<int>(tok_.vocab_size()), ps);
     } else {
@@ -2268,6 +2271,8 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
 
         cur_pos_ += T;
         cached_tokens_.insert(cached_tokens_.end(), token_ids.begin() + offset, token_ids.begin() + offset + T);
+
+        if (suffix_drafter_) suffix_drafter_->append_tokens(token_ids.data() + offset, T);
 
         // On the final chunk, copy the last token's R[4, H] into d_R_ and run LM Head -> Argmax/Sample!
         if (offset + T >= n_tot) {
@@ -3135,24 +3140,26 @@ void UkaEngine::rollback_verified_state(int pos0, int n_keep, const int32_t ple_
     cur_pos_ = pos0 + n_keep;
 }
 
+bool UkaEngine::enable_suffix_draft(std::string& err) {
+    if (suffix_drafter_) return true;
+    if (!init_verify_scratch(kSuffixDraftLimit + 1, err)) return false;
+    suffix_drafter_ = std::make_unique<SuffixDrafter>();
+    suffix_drafter_->append_tokens(cached_tokens_.data(), cached_tokens_.size());
+    return true;
+}
+
 bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_tokens, int& out_n_draft, int& out_n_acc, std::string& err) {
     out_tokens.clear();
     out_n_draft = 0;
     out_n_acc = 0;
-    if ((!mtp_.is_loaded() && !dflash2_.is_loaded()) || !verify_ready_) {
-        int32_t nxt = 0;
-        if (!forward_token(cur_tok, nxt, err)) return false;
-        out_tokens.push_back(nxt);
+    auto decode_one = [&]() {
+        int32_t next = 0;
+        if (!forward_token(cur_tok, next, err)) return false;
+        out_tokens.push_back(next);
         return true;
-    }
-
+    };
     const int avail = max_seq_ - cur_pos_;
-    if (avail <= 1) {
-        int32_t nxt = 0;
-        if (!forward_token(cur_tok, nxt, err)) return false;
-        out_tokens.push_back(nxt);
-        return true;
-    }
+    if (!has_speculator() || !verify_ready_ || avail <= 1) return decode_one();
 
     const int pos0 = cur_pos_;
     const int H = static_cast<int>(model_.config().embedding_length);
@@ -3166,19 +3173,30 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
     auto now_ms = []() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     double t0 = prof ? now_ms() : 0.0;
 
-    // ---- DFlash2 Parallel Block-Diffusion Speculative Path (with Adaptive Verify Length!) ----
-    if (dflash2_.is_loaded()) {
-        const int K_draft = std::min(dflash2_n_draft_, avail - 1);
+    if (dflash2_.is_loaded() || (suffix_drafter_ && !mtp_.is_loaded())) {
         std::vector<int32_t> drafts;
+        if (suffix_drafter_) {
+            // cur_tok is the pending target prediction, just beyond the cached prefix.
+            std::array<int32_t, 32> recent;
+            const size_t n = std::min(cached_tokens_.size(), recent.size() - 1);
+            std::copy_n(cached_tokens_.end() - n, n, recent.begin());
+            recent[n] = cur_tok;
+            auto proposal = suffix_drafter_->speculate(recent.data(), n + 1, std::min(kSuffixDraftLimit, avail - 1));
+            if (!dflash2_.is_loaded() || (proposal.expected_accept >= 1.5f && proposal.match_len >= 4)) {
+                drafts = std::move(proposal.tokens);
+            }
+        }
+
         std::vector<float> confs;
-        if (!dflash2_.draft_block(K_draft, pos0, cur_tok, drafts, confs, ps, err)) {
-            return false;
+        if (drafts.empty()) {
+            if (!dflash2_.is_loaded()) return decode_one();
+            const int limit = std::min(dflash2_n_draft_, avail - 1);
+            if (!dflash2_.draft_block(limit, pos0, cur_tok, drafts, confs, ps, err)) return false;
         }
         double t1 = prof ? now_ms() : 0.0;
-
-        // Confidence-driven Adaptive Verify Budget: maximize E[tokens] / verify_cost(T) over graphed T!
+        const int K_draft = static_cast<int>(drafts.size());
         int K = K_draft;
-        if (K_draft >= 3) {
+        if (!confs.empty() && K_draft >= 3) {
             auto verify_cost = [](int T) -> double {
                 // Calibrated from real DFlash2 + verify timings (T=3 ~42ms, T=4 ~43ms, T=6 ~55ms)
                 static constexpr double kCosts[9] = {0.0, 22.0, 34.0, 42.0, 43.0, 49.0, 55.0, 60.0, 65.0};
@@ -3216,6 +3234,8 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
         double t2 = prof ? now_ms() : 0.0;
 
         int n_acc = 0;
+        const bool update_sampling_history = suffix_drafter_ && use_host_sampling() && sampling_.repeat_penalty > 1.0f;
+        if (update_sampling_history) cached_tokens_.push_back(cur_tok);
         if (use_host_sampling()) {
             const int V = static_cast<int>(tok_.vocab_size());
             int32_t bonus_tok = 0;
@@ -3226,6 +3246,7 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
                 sample_verify_step(v_logits_ + size_t(p) * V, V, verify_toks[p + 1], acc_p, tok_p, ps);
                 if (acc_p) {
                     out_tokens.push_back(verify_toks[p + 1]);
+                    if (update_sampling_history) cached_tokens_.push_back(tok_p);
                     ++n_acc;
                 } else {
                     bonus_tok = tok_p;
@@ -3245,7 +3266,10 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
             out_tokens.push_back(preds[n_acc]);
         }
         const int n_keep = n_acc + 1;
-        cached_tokens_.insert(cached_tokens_.end(), verify_toks.begin(), verify_toks.begin() + n_keep);
+        if (!update_sampling_history) {
+            cached_tokens_.insert(cached_tokens_.end(), verify_toks.begin(), verify_toks.begin() + n_keep);
+        }
+        if (suffix_drafter_) suffix_drafter_->append_tokens(verify_toks.data(), n_keep);
 
         if (n_keep < static_cast<int>(verify_toks.size())) {
             rollback_verified_state(pos0, n_keep, ple_prev_snap, verify_toks, ps);
@@ -3253,7 +3277,7 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
         double t3 = 0.0;
         if (prof) { hipStreamSynchronize(ps); t3 = now_ms(); }
 
-        if (!dflash2_.commit_context(v_dflash_cap_, n_keep, pos0, ps, err)) {
+        if (dflash2_.is_loaded() && !dflash2_.commit_context(v_dflash_cap_, n_keep, pos0, ps, err)) {
             return false;
         }
         if (prof) {
@@ -3261,8 +3285,8 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
             double t4 = now_ms();
             static int df_step_cnt = 0;
             if (++df_step_cnt <= 8) {
-                std::fprintf(stderr, "\n[uka-dflash2-prof step=%d acc=%d/%d] total=%.2fms | draft=%.2f | verify=%.2f | rollback=%.2f | commit=%.2f\n",
-                             df_step_cnt, n_acc, K, t4 - t0, t1 - t0, t2 - t1, t3 - t2, t4 - t3);
+                std::fprintf(stderr, "\n[uka-%s-prof step=%d acc=%d/%d] total=%.2fms | draft=%.2f | verify=%.2f | rollback=%.2f | commit=%.2f\n",
+                             confs.empty() ? "suffix" : "dflash2", df_step_cnt, n_acc, K, t4 - t0, t1 - t0, t2 - t1, t3 - t2, t4 - t3);
                 std::fflush(stderr);
             }
         }
@@ -3331,6 +3355,7 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
     }
     const int n_keep = n_acc + 1;
     cached_tokens_.insert(cached_tokens_.end(), verify_toks.begin(), verify_toks.begin() + n_keep);
+    if (suffix_drafter_) suffix_drafter_->append_tokens(verify_toks.data(), n_keep);
 
     // 4. Copy the exact main-model hidden state of the last kept token into d_R_!
     hipMemcpyAsync(d_R_, v_R_out_ + size_t(n_acc) * hc_dim, size_t(hc_dim) * sizeof(float), hipMemcpyDeviceToDevice, ps);

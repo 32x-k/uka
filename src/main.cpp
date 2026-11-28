@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <string_view>
 #include <vector>
 
 int main(int argc, char** argv) {
@@ -18,6 +19,8 @@ int main(int argc, char** argv) {
     int mtp_drafts = 3;
     std::string dflash2_dir;
     int dflash2_drafts = 7;
+    const char* suffix_env = std::getenv("UKA_SUFFIX_DRAFT");
+    bool suffix_draft = suffix_env && std::string_view(suffix_env) == "1";
     bool dflash2_cjk64k = true;
     std::string mmproj_path;
     std::string image_path;
@@ -48,6 +51,7 @@ int main(int argc, char** argv) {
         else if (a == "--bench-prefill" && i + 1 < argc) bench_prefill = std::atoi(argv[++i]);
         else if (a == "--mtp" && i + 1 < argc) mtp_path = argv[++i];
         else if (a == "--mtp-drafts" && i + 1 < argc) mtp_drafts = std::atoi(argv[++i]);
+        else if (a == "--suffix-draft") suffix_draft = true;
         else if (a == "--dflash2" && i + 1 < argc) dflash2_dir = argv[++i];
         else if (a == "--dflash2-drafts" && i + 1 < argc) dflash2_drafts = std::atoi(argv[++i]);
         else if (a == "--dflash2-vocab" && i + 1 < argc) {
@@ -105,6 +109,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[uka] MTP load failed: %s\n", err.c_str());
             return 1;
         }
+    }
+    if (suffix_draft && !engine.enable_suffix_draft(err)) {
+        std::fprintf(stderr, "[uka] Suffix draft setup failed: %s\n", err.c_str());
+        return 1;
     }
     if (!mmproj_path.empty()) {
         if (!engine.load_vision(mmproj_path, err)) {
@@ -251,6 +259,8 @@ int main(int argc, char** argv) {
                 generated, dec_s, generated / std::max(1e-6, dec_s));
     if (spec_steps > 0) {
         const char* tag = engine.has_dflash2() ? "DFlash2" : "MTP    ";
+        if (suffix_draft && engine.has_dflash2()) tag = "Suffix/DFlash2";
+        else if (suffix_draft && mtp_path.empty()) tag = "Suffix";
         std::printf("%s: %d steps, accepted %d/%d drafts (%.1f%%), avg %.2f tok/step\n",
                     tag, spec_steps, total_accepted, total_drafts,
                     100.0 * total_accepted / std::max(1, total_drafts),

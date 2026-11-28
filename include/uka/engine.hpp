@@ -4,6 +4,7 @@
 #include "uka/hip_runtime.hpp"
 #include "uka/mtp.hpp"
 #include "uka/prefill_kernels.hpp"
+#include "uka/suffix_tree.hpp"
 #include "uka/tokenizer.hpp"
 #include "uka/vision.hpp"
 
@@ -12,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <mutex>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -123,8 +125,9 @@ public:
 
     // Load R9700-resident DFlash2 Parallel Block-Diffusion Speculative Drafter (100% lossless!)
     bool load_dflash2(const std::string& dflash2_dir, int n_draft, std::string& err, bool use_cjk64k = true);
+    bool enable_suffix_draft(std::string& err);
     bool has_dflash2() const { return dflash2_.is_loaded(); }
-    bool has_speculator() const { return mtp_.is_loaded() || dflash2_.is_loaded(); }
+    bool has_speculator() const { return mtp_.is_loaded() || dflash2_.is_loaded() || suffix_drafter_; }
 
     // Configure Chinese token filter (--ban-zh soft penalty -8.0, --ban-zh-hard -inf, --ban-zh-jis2013 JIS X 0213)
     bool configure_zh_filter(bool hard_ban, bool use_jis2013, std::string& err);
@@ -294,6 +297,8 @@ private:
     // Speculative Decoding state (MTP and/or DFlash2, allocated only when load_mtp()/load_dflash2() is called)
     MtpDrafter mtp_;
     DFlash2Drafter dflash2_;
+    std::unique_ptr<SuffixDrafter> suffix_drafter_;
+    static constexpr int kSuffixDraftLimit = 7;
     VisionEncoder vision_;
     int mtp_n_draft_ = 3;
     int dflash2_n_draft_ = 7;
