@@ -105,7 +105,7 @@ void UkaEngine::load_hot_profile(const std::string& path) {
 }
 
 void UkaEngine::save_hot_profile() const {
-    if (profile_path_.empty() || expert_counts_.empty()) return;
+    if (!save_profile_ || profile_path_.empty() || expert_counts_.empty()) return;
     std::ofstream f(profile_path_, std::ios::binary | std::ios::trunc);
     if (f) {
         f.write(reinterpret_cast<const char*>(expert_counts_.data()),

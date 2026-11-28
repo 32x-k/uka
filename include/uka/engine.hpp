@@ -81,6 +81,7 @@ public:
 
     // Optional zero-overhead Expert Routing Profiler (--expert-trace <path>); no GPU syncs
     bool open_expert_trace(const std::string& path, std::string& err);
+    void set_save_profile(bool enable) { save_profile_ = enable; }
     void reset_state();
 
     // Run one token step and return greedy next token ID
@@ -139,6 +140,7 @@ private:
     std::vector<uint8_t> h_ban_mask_; // host copy for host-side temperature sampling
     float ban_penalty_ = 0.0f;
     FILE* expert_trace_fp_ = nullptr; // optional --expert-trace CSV profiler (null = 0 overhead)
+    bool save_profile_ = true;        // false during --bench-prefill to prevent synthetic prompt pollution
 
     // Sampling & Multi-turn Prefix Cache state
     SamplingParams sampling_;

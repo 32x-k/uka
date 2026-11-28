@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
-UKA Offline Expert Placement Oracle
-Evaluates dual-GPU (R9700 + 8060S + OCuLink) critical-path MoE latency across:
+UKA Offline Expert Placement Simulator / Evaluator
+Evaluates a simplified dual-GPU (R9700 + 8060S + OCuLink) critical-path MoE latency model across:
   1. Uniform Prior (qwen38_hot.bin, 155/layer)
   2. Non-Uniform Frequency Prior (qwen38_hot.bin, global top-B)
   3. UKA Latency-Aware Prior (exact replica of UKA's binomial critical-path allocator)
-  4. Static Oracle (future-aware optimal fixed placement on the trace)
-  5. Belady MIN (both 0-cost unrealistic lower bound & real OCuLink 400us swap cost)
-  6. Dynamic Delayed-Hits Oracle & Provable Lower Bound (real OCuLink 400us swap vs 18us 8060S direct exec)
+  4. Future-Aware Static Reference (1-swap local search heuristic; NOT guaranteed exact ILP optimum)
+  5. Belady MIN (both 0-cost transfer & fixed OCuLink swap cost)
+  6. Simplified Swap Break-Even Estimate (ignores eviction opportunity cost, bandwidth contention,
+     and delayed-hit stalls, while parameterizing compute/transfer overlap via --overlap)
 """
 
 import argparse
@@ -289,20 +290,16 @@ def eval_belady(trace, init_hot_sets, t_swap_us=400.0, k_used=10, t_r97=4.0, t_s
     }
 
 
-def eval_delayed_hits_dynamic_bound(trace, static_hot_sets, t_swap_us=400.0, k_used=10, t_r97=4.0, t_sync=35.0, t_8060=18.0):
+def eval_swap_breakeven_estimate(trace, static_hot_sets, t_swap_us=400.0, overlap=0.0, k_used=10, t_r97=4.0, t_sync=35.0, t_8060=18.0):
     """
-    Provable Dynamic Delayed-Hits Lower Bound with real OCuLink swap cost Z = t_swap_us!
-    Key theorem for UKA's heterogeneous GPU model:
-      - Every cold hit to expert e adds AT MOST d_max = t_8060 (18.0 us) to the critical path
-        (exact marginal cost is 13 us for c: 0->1 and 18 us for c: k->k+1).
-      - Fetching an initially-cold expert e over OCuLink costs Z = t_swap_us (400 us).
-      - Therefore, ANY dynamic policy (even with perfect future knowledge and ZERO eviction penalty!)
-        can save at most: max(0, d_max * total_hits(e) - Z) on each initially-cold expert e!
-      - Summing max(0, d_max * hits(e) - Z) over all initially-cold experts gives a
-        MATHEMATICALLY PROVABLE LOWER BOUND on the latency of ANY dynamic schedule starting from static_hot_sets!
+    Simplified single-expert swap break-even estimate starting from a heuristic static reference.
+    Note: This is NOT a global exact lower bound. It ignores eviction opportunity cost, bandwidth
+    contention, delayed-hit stalls (which increase cost), and batch sync sharing (which changes
+    marginal cold cost), while modeling effective exposed transfer cost as Z_eff = t_swap_us * (1 - overlap).
     """
     static_res = eval_static_placement(trace, static_hot_sets, k_used, t_r97, t_sync, t_8060)
-    max_possible_dynamic_saving_us = 0.0
+    z_eff = t_swap_us * max(0.0, 1.0 - overlap)
+    est_saving_us = 0.0
     n_profitable_experts = 0
     for l, steps in enumerate(trace):
         hs = static_hot_sets[l]
@@ -312,29 +309,30 @@ def eval_delayed_hits_dynamic_bound(trace, static_hot_sets, t_swap_us=400.0, k_u
                 if e not in hs:
                     cold_hits[e] += 1
         for e, cnt in cold_hits.items():
-            # Even if fetching e never evicted anything useful, net saving <= 18*cnt - 400
-            gain = t_8060 * cnt - t_swap_us
+            gain = t_8060 * cnt - z_eff
             if gain > 0.0:
-                max_possible_dynamic_saving_us += gain
+                est_saving_us += gain
                 n_profitable_experts += 1
 
     n_tok = max(1, len(trace[0]))
-    lb_ms = static_res["total_ms"] - max_possible_dynamic_saving_us / 1000.0
+    est_ms = static_res["total_ms"] - est_saving_us / 1000.0
     return {
-        "static_oracle_ms": static_res["total_ms"],
-        "max_dynamic_saving_ms": max_possible_dynamic_saving_us / 1000.0,
+        "static_ref_ms": static_res["total_ms"],
+        "z_eff_us": z_eff,
+        "est_saving_ms": est_saving_us / 1000.0,
         "profitable_cold_experts": n_profitable_experts,
-        "dynamic_lb_ms": lb_ms,
-        "dynamic_lb_ms_per_tok": lb_ms / n_tok,
+        "est_ms": est_ms,
+        "est_ms_per_tok": est_ms / n_tok,
     }
 
 
 def main():
-    ap = argparse.ArgumentParser(description="UKA Offline Expert Placement Oracle")
+    ap = argparse.ArgumentParser(description="UKA Offline Expert Placement Simulator / Evaluator")
     ap.add_argument("--trace", required=True, help="Path to --expert-trace CSV")
     ap.add_argument("--profile", default="/path/to/projects/uka/qwen38_hot.bin", help="Prior frequency profile")
     ap.add_argument("--hot-experts", type=int, default=155, help="Average hot experts per layer")
-    ap.add_argument("--swap-us", type=float, default=400.0, help="OCuLink transfer cost per expert (us)")
+    ap.add_argument("--swap-us", type=float, default=400.0, help="Raw OCuLink transfer cost per expert (us)")
+    ap.add_argument("--overlap", type=float, default=0.0, help="Fraction of OCuLink transfer hidden by compute (0.0..0.95)")
     ap.add_argument("--r97-us", type=float, default=4.0, help="R9700 compute per hot expert (us)")
     ap.add_argument("--sync-us", type=float, default=35.0, help="8060S wake/sync overhead if cold>0 (us)")
     ap.add_argument("--helper-us", type=float, default=18.0, help="8060S compute per cold expert (us)")
@@ -344,45 +342,45 @@ def main():
     trace = load_trace(args.trace, n_layers=48)
     n_tok = len(trace[0])
     total_budget = 48 * args.hot_experts
-    print(f"=== UKA Offline Expert Placement Oracle ===")
+    z_eff = args.swap_us * max(0.0, 1.0 - args.overlap)
+    print(f"=== UKA Offline Expert Placement Evaluator (Simplified Critical-Path Model) ===")
     print(f"Trace  : {args.trace} ({n_tok} tokens x 48 layers = {n_tok * 48} routing steps)")
-    print(f"Budget : {total_budget} slots ({args.hot_experts}/layer avg) | OCuLink swap = {args.swap_us:.0f} us | 8060S = {args.sync_us:.0f} + {args.helper_us:.0f}*c us\n")
+    print(f"Budget : {total_budget} slots ({args.hot_experts}/layer avg) | Z_eff = {z_eff:.0f} us (raw={args.swap_us:.0f} us, overlap={args.overlap*100:.0f}%) | 8060S = {args.sync_us:.0f} + {args.helper_us:.0f}*c us\n")
 
     uni_sets = make_uniform_prior(counts, args.hot_experts)
     freq_sets = make_nonuniform_freq_prior(counts, total_budget)
     uka_sets, uka_alloc = make_uka_latency_aware_prior(counts, total_budget, 10, args.r97_us, args.sync_us, args.helper_us)
-    stat_oracle_sets = make_static_oracle(trace, total_budget, 512, 10, args.r97_us, args.sync_us, args.helper_us)
+    stat_ref_sets = make_static_oracle(trace, total_budget, 512, 10, args.r97_us, args.sync_us, args.helper_us)
 
     r_uni  = eval_static_placement(trace, uni_sets, 10, args.r97_us, args.sync_us, args.helper_us)
     r_freq = eval_static_placement(trace, freq_sets, 10, args.r97_us, args.sync_us, args.helper_us)
     r_uka  = eval_static_placement(trace, uka_sets, 10, args.r97_us, args.sync_us, args.helper_us)
-    r_stat = eval_static_placement(trace, stat_oracle_sets, 10, args.r97_us, args.sync_us, args.helper_us)
-    r_bel  = eval_belady(trace, uka_sets, args.swap_us, 10, args.r97_us, args.sync_us, args.helper_us)
-    r_dyn  = eval_delayed_hits_dynamic_bound(trace, stat_oracle_sets, args.swap_us, 10, args.r97_us, args.sync_us, args.helper_us)
+    r_stat = eval_static_placement(trace, stat_ref_sets, 10, args.r97_us, args.sync_us, args.helper_us)
+    r_bel  = eval_belady(trace, uka_sets, z_eff, 10, args.r97_us, args.sync_us, args.helper_us)
+    r_est  = eval_swap_breakeven_estimate(trace, stat_ref_sets, args.swap_us, args.overlap, 10, args.r97_us, args.sync_us, args.helper_us)
 
     def gap(val, ref):
         return 100.0 * (val - ref) / max(1e-9, ref)
 
-    print(f"{'Policy':<38} | {'MoE ms/tok':>10} | {'Hit%':>6} | {'Skip%':>6} | {'Gap vs StaticOpt':>16} | {'Gap vs DynLB':>12}")
-    print("-" * 104)
+    print(f"{'Policy':<40} | {'MoE ms/tok':>10} | {'Hit%':>6} | {'Skip%':>6} | {'vs StaticRef':>12}")
+    print("-" * 88)
     rows = [
-        ("1. Uniform Prior (155/layer)",          r_uni["ms_per_tok"],  r_uni["hit_rate"],  r_uni["skip_rate"]),
-        ("2. Non-Uniform Freq Prior",             r_freq["ms_per_tok"], r_freq["hit_rate"], r_freq["skip_rate"]),
-        ("3. UKA Latency-Aware Prior (Current)",  r_uka["ms_per_tok"],  r_uka["hit_rate"],  r_uka["skip_rate"]),
-        ("4. Static Oracle (Future-Aware Opt)",   r_stat["ms_per_tok"], r_stat["hit_rate"], r_stat["skip_rate"]),
-        ("5a. Belady MIN (Real 400us OCuLink!)",  r_bel["total_real_ms_per_tok"], r_bel["hit_rate"], r_bel["skip_rate"]),
-        ("5b. Belady MIN (Unrealistic 0us swap)", r_bel["exec_ms_per_tok"], r_bel["hit_rate"], r_bel["skip_rate"]),
-        ("6. Dynamic Delayed-Hits Lower Bound",   r_dyn["dynamic_lb_ms_per_tok"], r_stat["hit_rate"], r_stat["skip_rate"]),
+        ("1. Uniform Prior (155/layer)",            r_uni["ms_per_tok"],  r_uni["hit_rate"],  r_uni["skip_rate"]),
+        ("2. Non-Uniform Freq Prior",               r_freq["ms_per_tok"], r_freq["hit_rate"], r_freq["skip_rate"]),
+        ("3. UKA Latency-Aware Prior (Current)",    r_uka["ms_per_tok"],  r_uka["hit_rate"],  r_uka["skip_rate"]),
+        ("4. Static Reference (Future 1-Swap Heur)", r_stat["ms_per_tok"], r_stat["hit_rate"], r_stat["skip_rate"]),
+        (f"5a. Belady MIN (Z_eff={z_eff:.0f}us)",   r_bel["total_real_ms_per_tok"], r_bel["hit_rate"], r_bel["skip_rate"]),
+        ("5b. Belady MIN (0us transfer)",           r_bel["exec_ms_per_tok"], r_bel["hit_rate"], r_bel["skip_rate"]),
+        (f"6. Swap Break-Even Est (Z_eff={z_eff:.0f}us)", r_est["est_ms_per_tok"], r_stat["hit_rate"], r_stat["skip_rate"]),
     ]
     for name, ms, hit, skip in rows:
-        print(f"{name:<38} | {ms:>10.3f} | {hit:>5.1f}% | {skip:>5.1f}% | {gap(ms, r_stat['ms_per_tok']):>+15.2f}% | {gap(ms, r_dyn['dynamic_lb_ms_per_tok']):>+11.2f}%")
+        print(f"{name:<40} | {ms:>10.3f} | {hit:>5.1f}% | {skip:>5.1f}% | {gap(ms, r_stat['ms_per_tok']):>+11.2f}%")
 
-    print(f"\n[Dynamic Swapping Feasibility Check (OCuLink = {args.swap_us:.0f} us vs 8060S = {args.helper_us:.0f} us/hit -> break-even = {math.ceil(args.swap_us / args.helper_us)} hits)]")
-    print(f"  Belady swaps executed        : {r_bel['swaps']:,} swaps (OCuLink penalty = +{r_bel['swap_ms']:.1f} ms = +{r_bel['swap_ms']/n_tok:.2f} ms/tok!)")
-    print(f"  Cold experts reaching break-even (>={math.ceil(args.swap_us/args.helper_us)} hits): {r_dyn['profitable_cold_experts']} / {48*512 - total_budget}")
-    print(f"  Max provable dynamic saving over Static Oracle : {r_dyn['max_dynamic_saving_ms']:.3f} ms total ({r_dyn['max_dynamic_saving_ms']/n_tok:.4f} ms/tok)")
-    print(f"  UKA Current vs Static Oracle Optimality Gap    : {gap(r_uka['ms_per_tok'], r_stat['ms_per_tok']):+.2f}%")
-    print(f"  UKA Current vs Dynamic Lower Bound Upper Gap   : {gap(r_uka['ms_per_tok'], r_dyn['dynamic_lb_ms_per_tok']):+.2f}%")
+    be = math.ceil(z_eff / args.helper_us) if z_eff > 0 else 1
+    print(f"\n[Simplified Swap Break-Even Sensitivity (Z_eff={z_eff:.0f} us / {args.helper_us:.0f} us = {be} hits; excludes eviction/contention/delayed-hit stalls)]")
+    print(f"  Belady swaps executed : {r_bel['swaps']:,} (exposed transfer penalty = +{r_bel['swap_ms']:.1f} ms = +{r_bel['swap_ms']/n_tok:.2f} ms/tok)")
+    print(f"  Cold experts >= {be} hits (from StaticRef): {r_est['profitable_cold_experts']} -> est. max gain {r_est['est_saving_ms']/n_tok:.4f} ms/tok")
+    print(f"  UKA Current vs Future Static Reference    : {gap(r_uka['ms_per_tok'], r_stat['ms_per_tok']):+.2f}%")
 
 
 if __name__ == "__main__":

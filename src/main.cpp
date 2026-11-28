@@ -21,6 +21,8 @@ int main(int argc, char** argv) {
     bool dflash2_cjk64k = true;
     bool kv_int8 = false;
     bool hot_uniform = false;
+    bool no_save_profile = false;
+    bool reset_profile = false;
     std::string expert_trace_path;
     bool ban_zh = false;
     bool ban_zh_hard = false;
@@ -36,6 +38,8 @@ int main(int argc, char** argv) {
         else if (a == "--max-seq" && i + 1 < argc) max_seq = std::atoi(argv[++i]);
         else if (a == "--hot-experts" && i + 1 < argc) hot_experts = std::atoi(argv[++i]);
         else if (a == "--hot-uniform") hot_uniform = true;
+        else if (a == "--no-save-profile") no_save_profile = true;
+        else if (a == "--reset-profile") reset_profile = true;
         else if (a == "--expert-trace" && i + 1 < argc) expert_trace_path = argv[++i];
         else if (a == "--bench-prefill" && i + 1 < argc) bench_prefill = std::atoi(argv[++i]);
         else if (a == "--mtp" && i + 1 < argc) mtp_path = argv[++i];
@@ -58,12 +62,20 @@ int main(int argc, char** argv) {
         else if (a == "--serve" && i + 1 < argc) serve_addr = argv[++i];
     }
 
+    if (reset_profile) {
+        std::remove("/path/to/projects/uka/qwen38_hot.bin");
+        std::fprintf(stderr, "[uka] Reset hot-expert frequency profile\n");
+    }
+
     uka::UkaEngine engine;
     std::string err;
     auto t_load0 = std::chrono::steady_clock::now();
     if (!engine.load(model_dir, max_seq, hot_experts, err, kv_int8, hot_uniform)) {
         std::fprintf(stderr, "[uka] Load failed: %s\n", err.c_str());
         return 1;
+    }
+    if (bench_prefill > 0 || no_save_profile) {
+        engine.set_save_profile(false);
     }
     if (!expert_trace_path.empty()) {
         if (!engine.open_expert_trace(expert_trace_path, err)) {
