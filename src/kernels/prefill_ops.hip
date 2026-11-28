@@ -1412,7 +1412,47 @@ __device__ __forceinline__ void dequant_q4k_8(
     }
 }
 
+__device__ __forceinline__ void dequant_q5k_8(
+    const BlockQ5_K& blk, int sub, int load_c, _Float16* dst) {
+    const float d    = fp16_to_f32(blk.d);
+    const float dmin = fp16_to_f32(blk.dmin);
+    uint8_t sc, mn;
+    get_scale_min_k4(sub, blk.scales, sc, mn);
+    const float scale = d * float(sc);
+    const float min_v = dmin * float(mn);
+    const int p  = sub >> 1;
+    const int hi = sub & 1;
+    const uint2 raw = *reinterpret_cast<const uint2*>(blk.qs + p * 32 + load_c);
+    const uint8_t* qp = reinterpret_cast<const uint8_t*>(&raw);
+    const uint2 qh_raw = *reinterpret_cast<const uint2*>(blk.qh + load_c);
+    const uint8_t* qhp = reinterpret_cast<const uint8_t*>(&qh_raw);
+    if (hi == 0) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t q = (qp[i] & 0x0Fu) | (((qhp[i] >> sub) & 1u) << 4);
+            dst[i] = (_Float16)fmaf(scale, float(q), -min_v);
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t q = (qp[i] >> 4) | (((qhp[i] >> sub) & 1u) << 4);
+            dst[i] = (_Float16)fmaf(scale, float(q), -min_v);
+        }
+    }
+}
+
+template <TensorType T>
+__device__ __forceinline__ void dequant_k_8(
+    const void* base_ptr, size_t blk_idx, int sub, int load_c, _Float16* dst) {
+    if constexpr (T == TensorType::Q4_K) {
+        dequant_q4k_8(static_cast<const BlockQ4_K*>(base_ptr)[blk_idx], sub, load_c, dst);
+    } else {
+        dequant_q5k_8(static_cast<const BlockQ5_K*>(base_ptr)[blk_idx], sub, load_c, dst);
+    }
+}
+
 // Native RDNA 4 (gfx1201) & RDNA 3.5 (gfx1151) 32x64x32 FP16 WMMA Grouped MoE Stage 1 (Fused Gate + Up + SiLU*Up)
+template <TensorType GateT, TensorType UpT>
 __global__ void grouped_moe_stage1_wmma_q4k_kernel(
     const void* const* __restrict__ gate_ptrs,
     const void* const* __restrict__ up_ptrs,
@@ -1445,8 +1485,8 @@ __global__ void grouped_moe_stage1_wmma_q4k_kernel(
     }
     __syncthreads();
 
-    const BlockQ4_K* gate_w = static_cast<const BlockQ4_K*>(gate_ptrs[g]);
-    const BlockQ4_K* up_w   = static_cast<const BlockQ4_K*>(up_ptrs[g]);
+    const void* gate_w = gate_ptrs[g];
+    const void* up_w   = up_ptrs[g];
     const int nb = H >> 8;
 
     float8 cg0 = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -1473,8 +1513,8 @@ __global__ void grouped_moe_stage1_wmma_q4k_kernel(
             const int b   = k0 >> 8;
             const int sub = (k0 >> 5) & 7;
             const size_t blk_idx = static_cast<size_t>(gn) * nb + b;
-            dequant_q4k_8(gate_w[blk_idx], sub, load_c, &s_Bg[load_r][load_c]);
-            dequant_q4k_8(up_w[blk_idx],   sub, load_c, &s_Bu[load_r][load_c]);
+            dequant_k_8<GateT>(gate_w, blk_idx, sub, load_c, &s_Bg[load_r][load_c]);
+            dequant_k_8<UpT>(up_w,     blk_idx, sub, load_c, &s_Bu[load_r][load_c]);
         } else {
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
@@ -2119,8 +2159,21 @@ __global__ void f32_to_fp16_batch_kernel(const float* __restrict__ src, __half* 
 }
 
 __global__ void fp16_add_to_f32_kernel(float* __restrict__ dst, const __half* __restrict__ src, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] += __half2float(src[i]);
+    const int i8 = (blockIdx.x * blockDim.x + threadIdx.x) << 3;
+    if (i8 + 8 <= n) {
+        const uint4 raw = *reinterpret_cast<const uint4*>(src + i8);
+        const __half* h = reinterpret_cast<const __half*>(&raw);
+        float4 d0 = *reinterpret_cast<const float4*>(dst + i8);
+        float4 d1 = *reinterpret_cast<const float4*>(dst + i8 + 4);
+        d0.x += __half2float(h[0]); d0.y += __half2float(h[1]);
+        d0.z += __half2float(h[2]); d0.w += __half2float(h[3]);
+        d1.x += __half2float(h[4]); d1.y += __half2float(h[5]);
+        d1.z += __half2float(h[6]); d1.w += __half2float(h[7]);
+        *reinterpret_cast<float4*>(dst + i8)     = d0;
+        *reinterpret_cast<float4*>(dst + i8 + 4) = d1;
+    } else {
+        for (int i = i8; i < n; ++i) dst[i] += __half2float(src[i]);
+    }
 }
 
 } // namespace
@@ -3222,13 +3275,26 @@ void launch_grouped_moe_experts(
     int n_active, int H, int FFN, hipStream_t stream) {
     if (n_active <= 0) return;
 
-    const bool use_wmma_s1 = (n_wmma_tasks > 0 && gate_type == TensorType::Q4_K && up_type == TensorType::Q4_K);
+    const bool s1_q45_ok = ((gate_type == TensorType::Q4_K || gate_type == TensorType::Q5_K) &&
+                            (up_type   == TensorType::Q4_K || up_type   == TensorType::Q5_K));
+    const bool use_wmma_s1 = (n_wmma_tasks > 0 && s1_q45_ok);
     const int s1_max_m = (use_wmma_s1 || n_pair_tasks > 0) ? wmma_min_m : 1000000;
     if (use_wmma_s1) {
         dim3 block_w(256);
         dim3 grid_w((FFN + 63) / 64, n_wmma_tasks);
-        hipLaunchKernelGGL(grouped_moe_stage1_wmma_q4k_kernel, grid_w, block_w, 0, stream,
-                           gate_ptrs, up_ptrs, wmma_tasks, pair_tok_idx, X_fp16, inter_buf, n_wmma_tasks, H, FFN);
+        if (gate_type == TensorType::Q4_K && up_type == TensorType::Q4_K) {
+            hipLaunchKernelGGL((grouped_moe_stage1_wmma_q4k_kernel<TensorType::Q4_K, TensorType::Q4_K>), grid_w, block_w, 0, stream,
+                               gate_ptrs, up_ptrs, wmma_tasks, pair_tok_idx, X_fp16, inter_buf, n_wmma_tasks, H, FFN);
+        } else if (gate_type == TensorType::Q5_K && up_type == TensorType::Q5_K) {
+            hipLaunchKernelGGL((grouped_moe_stage1_wmma_q4k_kernel<TensorType::Q5_K, TensorType::Q5_K>), grid_w, block_w, 0, stream,
+                               gate_ptrs, up_ptrs, wmma_tasks, pair_tok_idx, X_fp16, inter_buf, n_wmma_tasks, H, FFN);
+        } else if (gate_type == TensorType::Q5_K) {
+            hipLaunchKernelGGL((grouped_moe_stage1_wmma_q4k_kernel<TensorType::Q5_K, TensorType::Q4_K>), grid_w, block_w, 0, stream,
+                               gate_ptrs, up_ptrs, wmma_tasks, pair_tok_idx, X_fp16, inter_buf, n_wmma_tasks, H, FFN);
+        } else {
+            hipLaunchKernelGGL((grouped_moe_stage1_wmma_q4k_kernel<TensorType::Q4_K, TensorType::Q5_K>), grid_w, block_w, 0, stream,
+                               gate_ptrs, up_ptrs, wmma_tasks, pair_tok_idx, X_fp16, inter_buf, n_wmma_tasks, H, FFN);
+        }
     }
     if (n_pair_tasks > 0 && gate_type == TensorType::Q4_K && up_type == TensorType::Q4_K) {
         dim3 block_w(256);
@@ -3300,7 +3366,8 @@ void launch_f32_to_fp16_batch(const float* src, __half* dst, int n, hipStream_t 
 }
 
 void launch_fp16_add_to_fp32(float* dst, const __half* src, int n, hipStream_t stream) {
-    hipLaunchKernelGGL(fp16_add_to_f32_kernel, dim3((n + 255) / 256), dim3(256), 0, stream, dst, src, n);
+    const int n8 = (n + 7) >> 3;
+    hipLaunchKernelGGL(fp16_add_to_f32_kernel, dim3((n8 + 255) / 256), dim3(256), 0, stream, dst, src, n);
 }
 
 // ============================================================================
