@@ -122,6 +122,8 @@ void UkaEngine::unload() {
     destroy_graphs();
     free_verify_scratch();
     mtp_.unload();
+    dflash2_.unload();
+    vision_.unload();
     if (h8060_inter_ && rt_.has_helper()) {
         hipSetDevice(rt_.helper().id);
         hipFree(h8060_inter_);
@@ -1316,22 +1318,28 @@ void UkaEngine::sample_verify_step(const float* d_logits, int vocab_size, int32_
     out_tok = top[0].second;
 }
 
-bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& full_prompt_ids, int32_t& next_token, int& out_cache_hit_tokens, std::string& err) {
+bool UkaEngine::load_vision(const std::string& mmproj_gguf_path, std::string& err) {
+    return vision_.load(mmproj_gguf_path, rt_.primary().id, err);
+}
+
+bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& full_prompt_ids, int32_t& next_token, int& out_cache_hit_tokens, std::string& err,
+                                      const std::vector<VisionInjection>* vis_injs) {
     if (full_prompt_ids.empty()) {
         err = "Empty prompt";
         return false;
     }
+    const bool has_vis = (vis_injs && !vis_injs->empty());
     const size_t cached_n = cached_tokens_.size();
-    if (cached_n > 0 && cached_n == static_cast<size_t>(cur_pos_) &&
+    if (!has_vis && cached_n > 0 && cached_n == static_cast<size_t>(cur_pos_) &&
         cached_n < full_prompt_ids.size() &&
         std::equal(cached_tokens_.begin(), cached_tokens_.end(), full_prompt_ids.begin())) {
         out_cache_hit_tokens = static_cast<int>(cached_n);
         std::vector<int32_t> suffix(full_prompt_ids.begin() + cached_n, full_prompt_ids.end());
-        return prefill_tokens(suffix, next_token, err);
+        return prefill_tokens(suffix, next_token, err, nullptr);
     }
     out_cache_hit_tokens = 0;
     reset_state();
-    return prefill_tokens(full_prompt_ids, next_token, err);
+    return prefill_tokens(full_prompt_ids, next_token, err, vis_injs);
 }
 
 void UkaEngine::compute_ple_host(int32_t token_id, float* out_2560) {
@@ -1529,12 +1537,13 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
     return true;
 }
 
-bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& next_token, std::string& err) {
+bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& next_token, std::string& err,
+                               const std::vector<VisionInjection>* vis_injs) {
     if (token_ids.empty()) {
         err = "Empty prompt";
         return false;
     }
-    if (token_ids.size() == 1) {
+    if (token_ids.size() == 1 && (!vis_injs || vis_injs->empty())) {
         return forward_token(token_ids[0], next_token, err);
     }
     if (cur_pos_ + static_cast<int>(token_ids.size()) > max_seq_) {
@@ -1722,6 +1731,23 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
 
         // 1. Batched Embedding -> b_R[T, hc, H]
         kernels::launch_embed_q8_0_to_hc_batch(w_token_embd_.ptr, b_toks, b_R, T, H, hc, ps);
+
+        // 1b. Optional Multimodal Vision Embedding Injection at <|image_pad|> positions
+        if (vis_injs && !vis_injs->empty()) {
+            for (const auto& inj : *vis_injs) {
+                const int ov_beg = std::max(offset, inj.start_pos);
+                const int ov_end = std::min(offset + T, inj.start_pos + inj.n_tokens);
+                if (ov_beg < ov_end) {
+                    const int n_ov = ov_end - ov_beg;
+                    const int dst_row = ov_beg - offset;
+                    const int src_row = ov_beg - inj.start_pos;
+                    const float* src_h = inj.embeds.data() + static_cast<size_t>(src_row) * H;
+                    // Reuse b_bout [max_T, H] as temporary device staging buffer for visual embeddings!
+                    hipMemcpyAsync(b_bout, src_h, static_cast<size_t>(n_ov) * H * sizeof(float), hipMemcpyHostToDevice, ps);
+                    kernels::launch_embed_override_hc(b_bout, b_R, dst_row, n_ov, H, hc, ps);
+                }
+            }
+        }
 
         // 2. 48 Layers
         for (int l = 0; l < n_layers; ++l) {

@@ -36,6 +36,7 @@ set(UKA_HIP_SOURCES
     src/kernels/prefill_ops.hip
     src/kernels/mtp_ops.hip
     src/kernels/dflash2_ops.hip
+    src/kernels/vision_ops.hip
 )
 set_source_files_properties(${UKA_HIP_SOURCES} PROPERTIES LANGUAGE CXX)
 
@@ -45,6 +46,7 @@ add_library(uka_core STATIC
     src/hip_runtime.cpp
     src/mtp.cpp
     src/dflash2.cpp
+    src/vision.cpp
     src/engine.cpp
     src/server.cpp
     ${UKA_HIP_SOURCES}

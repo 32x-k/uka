@@ -4,6 +4,7 @@
 #include "uka/hip_runtime.hpp"
 #include "uka/mtp.hpp"
 #include "uka/tokenizer.hpp"
+#include "uka/vision.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -88,11 +89,19 @@ public:
     bool forward_token(int32_t token_id, int32_t& next_token, std::string& err);
 
     // Batched prefill for prompt tokens (processes in chunks up to 2048 tokens using WMMA GEMM + grouped MoE)
-    bool prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& next_token, std::string& err);
+    // Optional vis_injs injects VisionEncoder [N_vis, 2560] embeddings at <|image_pad|> spans!
+    bool prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& next_token, std::string& err,
+                        const std::vector<VisionInjection>* vis_injs = nullptr);
 
     // Multi-turn Prefix-Cached Prefill: reuses exact KV + GDN + PLE + DFlash2 state if current state
     // is a strict prefix of full_prompt_ids; otherwise resets state and prefills from scratch.
-    bool prefill_tokens_cached(const std::vector<int32_t>& full_prompt_ids, int32_t& next_token, int& out_cache_hit_tokens, std::string& err);
+    bool prefill_tokens_cached(const std::vector<int32_t>& full_prompt_ids, int32_t& next_token, int& out_cache_hit_tokens, std::string& err,
+                               const std::vector<VisionInjection>* vis_injs = nullptr);
+
+    // Optional Vision Encoder (Qwen3-VL / Qwen3.8-Flash-Next mmproj GGUF -> UKA_Q8 on R9700 VRAM!)
+    bool load_vision(const std::string& mmproj_gguf_path, std::string& err);
+    bool has_vision() const { return vision_.is_loaded(); }
+    VisionEncoder& vision() { return vision_; }
 
     // Configure sampling (temperature=0.0 uses fast GPU argmax; >0 uses top-k/top-p + lossless rejection sampling)
     void set_sampling(const SamplingParams& sp);
@@ -266,6 +275,7 @@ private:
     // Speculative Decoding state (MTP and/or DFlash2, allocated only when load_mtp()/load_dflash2() is called)
     MtpDrafter mtp_;
     DFlash2Drafter dflash2_;
+    VisionEncoder vision_;
     int mtp_n_draft_ = 3;
     int dflash2_n_draft_ = 7;
     static constexpr int kMaxVerifyT = 16;

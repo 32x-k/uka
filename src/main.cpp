@@ -19,6 +19,8 @@ int main(int argc, char** argv) {
     std::string dflash2_dir;
     int dflash2_drafts = 7;
     bool dflash2_cjk64k = true;
+    std::string mmproj_path;
+    std::string image_path;
     bool kv_int8 = false;
     bool hot_uniform = false;
     bool no_save_profile = false;
@@ -50,6 +52,8 @@ int main(int argc, char** argv) {
             std::string v = argv[++i];
             dflash2_cjk64k = (v != "full");
         }
+        else if (a == "--mmproj" && i + 1 < argc) mmproj_path = argv[++i];
+        else if (a == "--image" && i + 1 < argc) image_path = argv[++i];
         else if (a == "--kv-int8") kv_int8 = true;
         else if (a == "--ban-zh") ban_zh = true;
         else if (a == "--ban-zh-hard") { ban_zh = true; ban_zh_hard = true; }
@@ -100,6 +104,12 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    if (!mmproj_path.empty()) {
+        if (!engine.load_vision(mmproj_path, err)) {
+            std::fprintf(stderr, "[uka] Vision mmproj load failed: %s\n", err.c_str());
+            return 1;
+        }
+    }
     auto t_load1 = std::chrono::steady_clock::now();
     double load_s = std::chrono::duration<double>(t_load1 - t_load0).count();
     std::fprintf(stderr, "[uka] Loaded in %.2f s\n", load_s);
@@ -119,9 +129,29 @@ int main(int argc, char** argv) {
         return uka::run_http_server(engine, scfg);
     }
 
-    // Format with Qwen chat template
+    // Format with Qwen chat template (with optional --image multimodal injection!)
     std::vector<int32_t> prompt_ids;
-    if (bench_prefill > 0) {
+    std::vector<uka::VisionInjection> vis_injs;
+    if (!image_path.empty()) {
+        if (!engine.has_vision()) {
+            std::fprintf(stderr, "[uka] --image requires --mmproj <path>\n");
+            return 1;
+        }
+        uka::VisionInjection inj{};
+        if (!engine.vision().encode_image_file(image_path, inj.embeds, inj.n_tokens, engine.runtime().primary_stream(), err)) {
+            std::fprintf(stderr, "[uka] Image encode failed: %s\n", err.c_str());
+            return 1;
+        }
+        auto head = engine.tokenizer().encode("<|im_start|>user\n");
+        auto tail = engine.tokenizer().encode(prompt + "<|im_end|>\n<|im_start|>assistant\n");
+        prompt_ids.insert(prompt_ids.end(), head.begin(), head.end());
+        prompt_ids.push_back(uka::VisionEncoder::kVisionStartId);
+        inj.start_pos = static_cast<int>(prompt_ids.size());
+        prompt_ids.insert(prompt_ids.end(), inj.n_tokens, uka::VisionEncoder::kImagePadId);
+        prompt_ids.push_back(uka::VisionEncoder::kVisionEndId);
+        prompt_ids.insert(prompt_ids.end(), tail.begin(), tail.end());
+        vis_injs.push_back(std::move(inj));
+    } else if (bench_prefill > 0) {
         auto head = engine.tokenizer().encode("<|im_start|>user\n");
         auto body = engine.tokenizer().encode(prompt + " ");
         auto tail = engine.tokenizer().encode("<|im_end|>\n<|im_start|>assistant\n");
@@ -146,7 +176,7 @@ int main(int argc, char** argv) {
     // Batched Prefill
     auto t_pf0 = std::chrono::steady_clock::now();
     int32_t next_tok = 0;
-    if (!engine.prefill_tokens(prompt_ids, next_tok, err)) {
+    if (!engine.prefill_tokens(prompt_ids, next_tok, err, vis_injs.empty() ? nullptr : &vis_injs)) {
         std::fprintf(stderr, "[uka] Prefill error: %s\n", err.c_str());
         return 1;
     }

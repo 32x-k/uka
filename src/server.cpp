@@ -323,6 +323,43 @@ bool read_http_request(int fd, HttpRequest& req) {
     return true;
 }
 
+std::vector<uint8_t> decode_base64(const std::string& in) {
+    static constexpr int8_t kLut[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+        52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+    };
+    std::vector<uint8_t> out;
+    out.reserve((in.size() * 3) / 4);
+    uint32_t val = 0;
+    int valb = -8;
+    for (unsigned char c : in) {
+        if (c == '=') break;
+        int8_t d = kLut[c];
+        if (d < 0) continue;
+        val = (val << 6) | static_cast<uint32_t>(d);
+        valb += 6;
+        if (valb >= 0) {
+            out.push_back(static_cast<uint8_t>((val >> valb) & 0xFFu));
+            valb -= 8;
+        }
+    }
+    return out;
+}
+
 volatile sig_atomic_t g_stop_server = 0;
 
 void handle_stop_signal(int) {
@@ -435,24 +472,69 @@ int run_http_server(UkaEngine& engine, const ServerConfig& cfg) {
             continue;
         }
 
-        // Format Qwen3 chat template
-        std::string formatted;
+        // Format Qwen3 chat template (supports both text and OpenAI Vision image_url base64/file!)
+        std::vector<int32_t> prompt_ids;
+        std::vector<VisionInjection> vis_injs;
+        std::string vis_err;
+        auto append_text = [&](const std::string& s) {
+            if (s.empty()) return;
+            auto ids = engine.tokenizer().encode(s);
+            prompt_ids.insert(prompt_ids.end(), ids.begin(), ids.end());
+        };
         for (const auto& m : msgs->arr) {
             const JsonVal* r = m.get("role");
             const JsonVal* c = m.get("content");
             if (!r || r->type != JsonVal::String) continue;
-            std::string content_str;
+            append_text("<|im_start|>" + r->sval + "\n");
             if (c && c->type == JsonVal::String) {
-                content_str = c->sval;
+                append_text(c->sval);
             } else if (c && c->type == JsonVal::Array) {
                 for (const auto& part : c->arr) {
-                    const JsonVal* txt = part.get("text");
-                    if (txt && txt->type == JsonVal::String) content_str += txt->sval;
+                    const JsonVal* ptype = part.get("type");
+                    if (ptype && ptype->type == JsonVal::String && ptype->sval == "image_url") {
+                        const JsonVal* iu = part.get("image_url");
+                        const JsonVal* urlv = (iu && iu->type == JsonVal::Object) ? iu->get("url") : iu;
+                        if (urlv && urlv->type == JsonVal::String && !urlv->sval.empty()) {
+                            if (!engine.has_vision()) {
+                                vis_err = "Image input requires server started with --mmproj <path>";
+                                break;
+                            }
+                            VisionInjection inj{};
+                            bool ok = false;
+                            const std::string& u = urlv->sval;
+                            const size_t b64_pos = u.find("base64,");
+                            if (u.rfind("data:", 0) == 0 && b64_pos != std::string::npos) {
+                                auto raw = decode_base64(u.substr(b64_pos + 7));
+                                ok = engine.vision().encode_image_bytes(
+                                    raw.data(), raw.size(), inj.embeds, inj.n_tokens,
+                                    engine.runtime().primary_stream(), vis_err);
+                            } else {
+                                ok = engine.vision().encode_image_file(
+                                    u, inj.embeds, inj.n_tokens,
+                                    engine.runtime().primary_stream(), vis_err);
+                            }
+                            if (!ok) break;
+                            prompt_ids.push_back(VisionEncoder::kVisionStartId);
+                            inj.start_pos = static_cast<int>(prompt_ids.size());
+                            prompt_ids.insert(prompt_ids.end(), inj.n_tokens, VisionEncoder::kImagePadId);
+                            prompt_ids.push_back(VisionEncoder::kVisionEndId);
+                            vis_injs.push_back(std::move(inj));
+                        }
+                    } else {
+                        const JsonVal* txt = part.get("text");
+                        if (txt && txt->type == JsonVal::String) append_text(txt->sval);
+                    }
                 }
             }
-            formatted += "<|im_start|>" + r->sval + "\n" + content_str + "<|im_end|>\n";
+            if (!vis_err.empty()) break;
+            append_text("<|im_end|>\n");
         }
-        formatted += "<|im_start|>assistant\n";
+        if (!vis_err.empty()) {
+            send_http_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"" + json_escape(vis_err) + "\"}}");
+            ::close(cfd);
+            continue;
+        }
+        append_text("<|im_start|>assistant\n");
 
         int max_tokens = cfg.default_max_tokens;
         if (const JsonVal* v = root.get("max_tokens"); v && v->type == JsonVal::Number && v->nval > 0) {
@@ -494,7 +576,6 @@ int run_http_server(UkaEngine& engine, const ServerConfig& cfg) {
         }
 
         engine.set_sampling(sp);
-        std::vector<int32_t> prompt_ids = engine.tokenizer().encode(formatted);
         const int prompt_tokens = static_cast<int>(prompt_ids.size());
         if (prompt_tokens >= engine.max_seq()) {
             send_http_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"Prompt exceeds max_seq\"}}");
@@ -511,7 +592,7 @@ int run_http_server(UkaEngine& engine, const ServerConfig& cfg) {
         int32_t next_tok = 0;
         int cache_hit = 0;
         std::string err;
-        if (!engine.prefill_tokens_cached(prompt_ids, next_tok, cache_hit, err)) {
+        if (!engine.prefill_tokens_cached(prompt_ids, next_tok, cache_hit, err, vis_injs.empty() ? nullptr : &vis_injs)) {
             send_http_json(cfd, 500, "Internal Server Error",
                            "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
             ::close(cfd);
