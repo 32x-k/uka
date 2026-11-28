@@ -5,6 +5,7 @@
 #include "uka/quant.hpp"
 #include "uka/zh_filter_tables.hpp"
 
+#include <sys/mman.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -276,6 +277,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     const GgufTensor* ple_t = model_.find("per_layer_token_embd.weight");
     if (!ple_t) { err = "Missing per_layer_token_embd.weight"; return false; }
     ple_table_host_ = ple_t->ptr;
+    ::madvise(const_cast<uint8_t*>(ple_t->ptr), ple_t->nbytes, MADV_WILLNEED);
 
     layers_.resize(n_layers);
     gdn_state_.assign(n_layers, nullptr);
