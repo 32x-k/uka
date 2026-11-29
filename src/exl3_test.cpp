@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <hip/hip_runtime.h>
+#include <numeric>
 #include <random>
 #include <unistd.h>
 
@@ -261,6 +262,188 @@ bool run_moe(const Exl3Expert *real = nullptr) {
   check(hipEventDestroy(stop));
   return cosine > 0.9999 && (real || error < 0.0005f) && ms > 0;
 }
+// Grouped MoE (Expert Union Grouping): T tokens x k_used picks bucketed by
+// (expert, token's expert count), each <=8-row group sharing one trellis
+// decode. Must reproduce the per-token launches BITWISE — verified here by
+// exact float comparison against per-token calls.
+bool run_moe_grouped() {
+  const int hidden = 2560, ffn = 640, n_exp = 24, k_used = 10, T = 12;
+  std::mt19937 rng(4242);
+  std::vector<std::unique_ptr<Projection>> weights;
+  std::vector<Exl3Expert> experts(n_exp);
+  for (int e = 0; e < n_exp; ++e) {
+    auto build = [&](int n, int k, Exl3Matrix &m) {
+      std::vector<uint16_t> packed(size_t(n) * k / 8);
+      std::vector<_Float16> u(k), v(n);
+      for (auto &a : packed)
+        a = rng();
+      for (auto &a : u)
+        a = (rng() % 2 ? 1 : -1) * (0.75f + (rng() % 5) * 0.125f);
+      for (auto &a : v)
+        a = (rng() % 2 ? 1 : -1) * (0.75f + (rng() % 5) * 0.125f) /
+            std::sqrt(float(k));
+      Exl3Matrix host = {packed.data(), u.data(),           v.data(), n, k, 2,
+                         false,         Exl3Codebook::MUL1, packed.size() * 2};
+      auto &w = weights.emplace_back(std::make_unique<Projection>(host));
+      m = w->matrix;
+    };
+    build(ffn, hidden, experts[e].gate);
+    build(ffn, hidden, experts[e].up);
+    build(hidden, ffn, experts[e].down);
+  }
+  // Random hot/cold split so tokens get varying expert counts (split classes).
+  std::vector<int> hot_slot(n_exp, -1);
+  int nh = 0;
+  for (int e = 0; e < n_exp; ++e)
+    if (rng() % 5 < 3)
+      hot_slot[e] = nh++;
+  if (!nh)
+    hot_slot[0] = nh++;
+  // Routing: each token picks k_used distinct experts in router order.
+  std::vector<int32_t> rids(T * k_used);
+  std::vector<float> rw(T * k_used);
+  for (int t = 0; t < T; ++t) {
+    std::vector<int> perm(n_exp);
+    std::iota(perm.begin(), perm.end(), 0);
+    std::shuffle(perm.begin(), perm.end(), rng);
+    for (int j = 0; j < k_used; ++j) {
+      rids[t * k_used + j] = perm[j];
+      rw[t * k_used + j] = 1.f / (j + 2);
+    }
+  }
+  // Force coverage of extreme split classes: token 0 has no hot picks
+  // (khot=0), token 1 exactly one (splits=16/8 with zero-filled slots).
+  for (int j = 0; j < k_used; ++j)
+    rids[j] = -1;
+  for (int j = 1; j < k_used; ++j)
+    rids[k_used + j] = -1;
+  rids[k_used] = -1;
+  for (int e = 0; e < n_exp; ++e)
+    if (hot_slot[e] >= 0) {
+      rids[k_used] = e;
+      break;
+    }
+  std::vector<_Float16> x(T * hidden);
+  for (auto &v : x)
+    v = (int(rng() % 2049) - 1024) / 1024.f;
+  // Per-token reference: same launches decode/verify use per token.
+  std::vector<int> khot(T);
+  std::vector<std::vector<Exl3Expert>> tok_exp(T);
+  std::vector<std::vector<float>> tok_w(T);
+  for (int t = 0; t < T; ++t)
+    for (int j = 0; j < k_used; ++j) {
+      int e = rids[t * k_used + j];
+      if (e >= 0 && hot_slot[e] >= 0) {
+        tok_exp[t].push_back(experts[e]);
+        tok_w[t].push_back(rw[t * k_used + j]);
+        ++khot[t];
+      }
+    }
+  const size_t max_pairs = size_t(T) * k_used;
+  Device<Exl3Expert> dte(max_pairs);
+  Device<float> dtw(max_pairs);
+  Device<_Float16> dx(x), dscr(max_pairs * ffn);
+  Device<float> dy_ref(size_t(T) * hidden), dy_out(size_t(T) * hidden);
+  check(hipMemset(dy_ref.p, 0xCC, size_t(T) * hidden * sizeof(float)));
+  check(hipMemset(dy_out.p, 0x33, size_t(T) * hidden * sizeof(float)));
+  for (int t = 0; t < T; ++t) {
+    if (!khot[t])
+      continue;
+    check(hipMemcpy(dte.p, tok_exp[t].data(), khot[t] * sizeof(Exl3Expert),
+                    hipMemcpyHostToDevice));
+    check(hipMemcpy(dtw.p, tok_w[t].data(), khot[t] * sizeof(float),
+                    hipMemcpyHostToDevice));
+    check(launch_exl3_moe_gate_up_swiglu(dte.p, khot[t], ffn, dx.p + size_t(t) * hidden, dscr.p));
+    check(launch_exl3_moe_down_weighted(dte.p, khot[t], hidden, dscr.p, dtw.p,
+                                        dy_ref.p + size_t(t) * hidden));
+  }
+  // Grouped emit — identical bucketing to verify_tokens_batch_exl3.
+  auto moe_pick = [](int blocks, int cols, int target) {
+    if (blocks >= target || cols < 256)
+      return 1;
+    int splits = (target + blocks - 1) / blocks;
+    int bound = cols / 256;
+    if (splits > bound)
+      splits = bound;
+    return splits > 32 ? 32 : splits;
+  };
+  std::vector<int32_t> b_head(size_t(n_exp) * 32, -1), b_active, b_next, b_tok,
+      b_jdx;
+  int n_p = 0;
+  for (int t = 0; t < T; ++t)
+    for (int j = 0; j < k_used; ++j) {
+      const int eid = rids[t * k_used + j];
+      if (eid < 0 || hot_slot[eid] < 0)
+        continue;
+      const int key = (eid << 5) | 16 | khot[t];
+      if (b_head[key] < 0)
+        b_active.push_back(key);
+      b_tok.push_back(t);
+      b_jdx.push_back(j);
+      b_next.push_back(b_head[key]);
+      b_head[key] = n_p++;
+    }
+  std::vector<Exl3Expert> ge(max_pairs);
+  std::vector<int32_t> goff(1, 0), gtok(max_pairs), ggrp(max_pairs),
+      gsgu(max_pairs), gsdn(max_pairs), tpair(T * k_used, -1);
+  int G = 0, P = 0, smax_gu = 0, smax_dn = 0;
+  for (int key : b_active) {
+    int idx = b_head[key];
+    const int eid = key >> 5;
+    const int cnt = key & 15;
+    const int sgu = moe_pick((ffn / 128) * cnt * 2, 4096, 640);
+    const int sdn = moe_pick((hidden / 128) * cnt, 4096, 160);
+    while (idx >= 0) {
+      const int g = G++;
+      ge[g] = experts[eid];
+      gsgu[g] = sgu;
+      gsdn[g] = sdn;
+      for (int r = 0; r < 8 && idx >= 0; ++r) {
+        gtok[P] = b_tok[idx];
+        ggrp[P] = g;
+        tpair[b_tok[idx] * k_used + b_jdx[idx]] = P++;
+        idx = b_next[idx];
+      }
+      goff.push_back(P);
+    }
+    smax_gu = std::max(smax_gu, sgu);
+    smax_dn = std::max(smax_dn, sdn);
+  }
+  Device<Exl3Expert> dge(ge);
+  Device<int32_t> dgoff(goff), dgtok(gtok), dggrp(ggrp), dgsgu(gsgu),
+      dgsdn(gsdn), dtpair(tpair);
+  Device<float> drw(rw);
+  check(launch_exl3_moe_grouped_gate_up_swiglu(
+      dge.p, dgoff.p, dgtok.p, dggrp.p, dgsgu.p, G, P, smax_gu, ffn, dx.p,
+      dscr.p));
+  check(launch_exl3_moe_grouped_down_weighted(
+      dge.p, dgoff.p, dggrp.p, dgsdn.p, G, P, smax_dn, hidden, dscr.p, dtpair.p,
+      drw.p, T, k_used, dy_out.p));
+  check(hipDeviceSynchronize());
+  std::vector<float> ref(T * hidden), out(T * hidden);
+  check(hipMemcpy(ref.data(), dy_ref.p, ref.size() * 4, hipMemcpyDeviceToHost));
+  check(hipMemcpy(out.data(), dy_out.p, out.size() * 4, hipMemcpyDeviceToHost));
+  int mismatches = 0, checked_rows = 0;
+  float max_abs = 0;
+  for (int t = 0; t < T; ++t) {
+    if (!khot[t])
+      continue;
+    ++checked_rows;
+    for (int i = 0; i < hidden; ++i) {
+      float a = ref[size_t(t) * hidden + i], b = out[size_t(t) * hidden + i];
+      if (!std::isfinite(b))
+        return false;
+      max_abs = std::max(max_abs, std::abs(a - b));
+      if (std::memcmp(&a, &b, 4))
+        ++mismatches;
+    }
+  }
+  printf("Grouped MoE: groups=%d pairs=%d rows=%d max_abs=%.8g bitwise_diffs=%d "
+         "(%s)\n",
+         G, P, checked_rows, max_abs, mismatches,
+         mismatches ? "FAIL" : "bitwise-identical");
+  return mismatches == 0;
+}
 // Parse real safetensors headers when the quantized checkpoint is present.
 bool run_checkpoint(const char *directory) {
   Exl3Checkpoint ckpt;
@@ -361,6 +544,7 @@ int main() {
     // Exercise the partial WMMA tile as well as the 16-token tiled kernel.
     ok &= run(128, 256, 5, Exl3Codebook::MUL1, true, {1, 8, 16, 17, 64}, true);
     ok &= run_moe();
+    ok &= run_moe_grouped();
   }
   if (!found_primary)
     fprintf(stderr, "gfx1201 device unavailable\n");

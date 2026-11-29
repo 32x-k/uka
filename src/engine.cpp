@@ -4314,12 +4314,30 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
         auto off = reinterpret_cast<uintptr_t>(hp) - reinterpret_cast<uintptr_t>(v_shared_.host_ptr);
         return reinterpret_cast<decltype(hp)>(static_cast<uint8_t*>(vs_d0_) + off);
     };
+    auto v_to_d1 = [&](auto* hp) {
+        auto off = reinterpret_cast<uintptr_t>(hp) - reinterpret_cast<uintptr_t>(v_shared_.host_ptr);
+        return reinterpret_cast<decltype(hp)>(static_cast<uint8_t*>(vs_d1_) + off);
+    };
 
     __half*     sh_x_fp16   = static_cast<__half*>(ptake(size_t(kMaxVerifyT) * H * sizeof(__half)));
     Exl3Expert* sh_hot_e    = static_cast<Exl3Expert*>(ptake(max_pairs * sizeof(Exl3Expert)));
     Exl3Expert* sh_cold_e   = static_cast<Exl3Expert*>(ptake(max_pairs * sizeof(Exl3Expert)));
     float*      sh_hot_w    = static_cast<float*>(ptake(max_pairs * sizeof(float)));
     float*      sh_cold_w   = static_cast<float*>(ptake(max_pairs * sizeof(float)));
+    // Expert-Union Grouped MoE metadata: group offsets, per-pair token/group,
+    // per-group K-split counts and per-token pair maps (router order).
+    int32_t*    sh_ghot_off    = static_cast<int32_t*>(ptake((max_pairs + 1) * sizeof(int32_t)));
+    int32_t*    sh_gcold_off   = static_cast<int32_t*>(ptake((max_pairs + 1) * sizeof(int32_t)));
+    int32_t*    sh_ghot_tok    = static_cast<int32_t*>(ptake(max_pairs * sizeof(int32_t)));
+    int32_t*    sh_gcold_tok   = static_cast<int32_t*>(ptake(max_pairs * sizeof(int32_t)));
+    int32_t*    sh_ghot_grp    = static_cast<int32_t*>(ptake(max_pairs * sizeof(int32_t)));
+    int32_t*    sh_gcold_grp   = static_cast<int32_t*>(ptake(max_pairs * sizeof(int32_t)));
+    int32_t*    sh_ghot_sgu    = static_cast<int32_t*>(ptake(max_pairs * sizeof(int32_t)));
+    int32_t*    sh_ghot_sdn    = static_cast<int32_t*>(ptake(max_pairs * sizeof(int32_t)));
+    int32_t*    sh_gcold_sgu   = static_cast<int32_t*>(ptake(max_pairs * sizeof(int32_t)));
+    int32_t*    sh_gcold_sdn   = static_cast<int32_t*>(ptake(max_pairs * sizeof(int32_t)));
+    int32_t*    sh_ghot_tpair  = static_cast<int32_t*>(ptake(max_pairs * sizeof(int32_t)));
+    int32_t*    sh_gcold_tpair = static_cast<int32_t*>(ptake(max_pairs * sizeof(int32_t)));
     float*      sh_cold_out = static_cast<float*>(ptake(size_t(kMaxVerifyT) * H * sizeof(float)));
     int32_t*    sh_pos      = static_cast<int32_t*>(ptake(size_t(kMaxVerifyT) * sizeof(int32_t)));
     int32_t*    sh_flags    = static_cast<int32_t*>(ptake(size_t(kMaxVerifyT) * sizeof(int32_t)));
@@ -4372,6 +4390,36 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
     for (int t = 0; t < T; ++t) sh_toks[t] = toks[t];
     launch_exl3_embed_batch_hc(static_cast<const uint16_t*>(w_token_embd_.ptr),
                                to_d0(sh_toks), vb_R_, T, H, hc, ps);
+
+    // Expert-Union Grouped MoE: bucket (token, expert) pairs by
+    // (eid << 5) | side<<4 | token's expert count, so every row in a group has
+    // identical K-split params and the grouped kernels reproduce the
+    // per-token/decode launches bitwise while sharing each expert's trellis
+    // decode across all of the group's rows.
+    const bool moe_grouped = !std::getenv("UKA_EXL3_MOE_PERTOKEN");
+    std::vector<int32_t> b_head_vec(size_t(n_exp) * 32, -1);
+    int32_t* b_head = b_head_vec.data();
+    std::vector<int32_t> b_active(max_pairs), b_next(max_pairs),
+        b_tok(max_pairs), b_jdx(max_pairs);
+    // Mirrors pick_splits() in exl3_ops.hip (incl. env overrides) so grouped
+    // grids/split buffers match the per-token launches exactly.
+    auto moe_pick = [](int blocks, int cols, int target, const char* env) {
+        int splits = 1;
+        if (blocks < target && cols >= 256) {
+            splits = (target + blocks - 1) / blocks;
+            const int bound = cols / 256;
+            if (splits > bound) splits = bound;
+            if (splits > 32) splits = 32;
+        }
+        if (const char* e = std::getenv(env)) splits = std::atoi(e) < 1 ? 1 : std::atoi(e);
+        return splits;
+    };
+    auto moe_splits_gu = [&](int cnt) {
+        return moe_pick((FFN / 128) * cnt * 2, 4096, 640, "UKA_PREP_SPLITS");
+    };
+    auto moe_splits_dn = [&](int cnt) {
+        return moe_pick((H / 128) * cnt, 4096, 160, "UKA_DOWN_SPLITS");
+    };
 
     for (int l = 0; l < n_layers; ++l) {
         const auto& lw = layers_[l];
@@ -4544,38 +4592,138 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
             std::fputc('\n', expert_trace_fp_);
         }
 
+        int gh = 0, ph = 0, gc = 0, pc = 0;
+        int gh_smax_gu = 0, gh_smax_dn = 0, gc_smax_gu = 0, gc_smax_dn = 0;
+        if (moe_grouped) {
+            // Bucket every (token, expert) pair by (eid, side, count); each
+            // bucket emits <=8-row groups sharing one trellis decode.
+            int n_act = 0, n_p = 0;
+            for (int t = 0; t < T; ++t) {
+                for (int j = 0; j < k_used; ++j) {
+                    const int eid = vs_rids_[t * k_used + j];
+                    if (eid < 0 || eid >= n_exp) continue;
+                    const bool hot = lw.hot_slot[eid] >= 0;
+                    const int key = (eid << 5) | (hot ? 16 : 0) |
+                                    (hot ? tok_khot[t] : tok_kcold[t]);
+                    if (b_head[key] < 0) b_active[n_act++] = key;
+                    b_tok[n_p] = t;
+                    b_jdx[n_p] = j;
+                    b_next[n_p] = b_head[key];
+                    b_head[key] = n_p++;
+                }
+            }
+            for (int i = 0; i < T * k_used; ++i) {
+                sh_ghot_tpair[i] = -1;
+                sh_gcold_tpair[i] = -1;
+            }
+            sh_ghot_off[0] = 0;
+            sh_gcold_off[0] = 0;
+            for (int ai = 0; ai < n_act; ++ai) {
+                const int key = b_active[ai];
+                int idx = b_head[key];
+                b_head[key] = -1;
+                const bool hot = (key >> 4) & 1;
+                const int eid = key >> 5;
+                const int cnt = key & 15;
+                const int sgu = moe_splits_gu(cnt);
+                const int sdn = moe_splits_dn(cnt);
+                Exl3Expert* ge  = hot ? sh_hot_e       : sh_cold_e;
+                int32_t* goff   = hot ? sh_ghot_off    : sh_gcold_off;
+                int32_t* gtok   = hot ? sh_ghot_tok    : sh_gcold_tok;
+                int32_t* ggrp   = hot ? sh_ghot_grp    : sh_gcold_grp;
+                int32_t* gsgu   = hot ? sh_ghot_sgu    : sh_gcold_sgu;
+                int32_t* gsdn   = hot ? sh_ghot_sdn    : sh_gcold_sdn;
+                int32_t* tpair  = hot ? sh_ghot_tpair  : sh_gcold_tpair;
+                int& G = hot ? gh : gc;
+                int& P = hot ? ph : pc;
+                while (idx >= 0) {
+                    const int g = G++;
+                    ge[g] = lw.exl3_experts[eid];
+                    gsgu[g] = sgu;
+                    gsdn[g] = sdn;
+                    for (int r = 0; r < 8 && idx >= 0; ++r) {
+                        const int t = b_tok[idx];
+                        gtok[P] = t;
+                        ggrp[P] = g;
+                        tpair[t * k_used + b_jdx[idx]] = P++;
+                        idx = b_next[idx];
+                    }
+                    goff[G] = P;
+                }
+                if (hot) {
+                    gh_smax_gu = std::max(gh_smax_gu, sgu);
+                    gh_smax_dn = std::max(gh_smax_dn, sdn);
+                } else {
+                    gc_smax_gu = std::max(gc_smax_gu, sgu);
+                    gc_smax_dn = std::max(gc_smax_dn, sdn);
+                }
+            }
+        }
+
         // 8060S Cold Experts first (overlaps the R9700 shared-expert tail above)
         if (n_cold_t > 0) {
             if (!rt_.has_helper()) { err = "EXL3 cold experts require the 8060S helper"; return false; }
             hipSetDevice(rt_.helper().id);
-            auto cscratch = reinterpret_cast<_Float16*>(h8060_inter_);
-            for (int t = 0; t < T; ++t) {
-                if (!tok_kcold[t]) continue;
-                hipError_t st = launch_exl3_moe_gate_up_swiglu(
-                    to_d1(sh_cold_e + t * k_used), tok_kcold[t], FFN,
-                    reinterpret_cast<const _Float16*>(to_d1(sh_x_fp16) + size_t(t) * H), cscratch, hs);
+            if (moe_grouped) {
+                auto cscratch = reinterpret_cast<_Float16*>(vc_inter_);
+                hipError_t st = launch_exl3_moe_grouped_gate_up_swiglu(
+                    to_d1(sh_cold_e), to_d1(sh_gcold_off), to_d1(sh_gcold_tok),
+                    to_d1(sh_gcold_grp), to_d1(sh_gcold_sgu), gc, pc, gc_smax_gu,
+                    FFN, reinterpret_cast<const _Float16*>(to_d1(sh_x_fp16)),
+                    cscratch, hs);
                 if (st == hipSuccess)
-                    st = launch_exl3_moe_down_weighted(
-                        to_d1(sh_cold_e + t * k_used), tok_kcold[t], H, cscratch,
-                        to_d1(sh_cold_w + t * k_used), to_d1(sh_cold_out) + size_t(t) * H, hs);
+                    st = launch_exl3_moe_grouped_down_weighted(
+                        to_d1(sh_cold_e), to_d1(sh_gcold_off), to_d1(sh_gcold_grp),
+                        to_d1(sh_gcold_sdn), gc, pc, gc_smax_dn, H, cscratch,
+                        to_d1(sh_gcold_tpair), v_to_d1(vs_rw_), T, k_used,
+                        to_d1(sh_cold_out), hs);
                 if (!exl3_status(st, err)) { hipSetDevice(rt_.primary().id); return false; }
+            } else {
+                auto cscratch = reinterpret_cast<_Float16*>(h8060_inter_);
+                for (int t = 0; t < T; ++t) {
+                    if (!tok_kcold[t]) continue;
+                    hipError_t st = launch_exl3_moe_gate_up_swiglu(
+                        to_d1(sh_cold_e + t * k_used), tok_kcold[t], FFN,
+                        reinterpret_cast<const _Float16*>(to_d1(sh_x_fp16) + size_t(t) * H), cscratch, hs);
+                    if (st == hipSuccess)
+                        st = launch_exl3_moe_down_weighted(
+                            to_d1(sh_cold_e + t * k_used), tok_kcold[t], H, cscratch,
+                            to_d1(sh_cold_w + t * k_used), to_d1(sh_cold_out) + size_t(t) * H, hs);
+                    if (!exl3_status(st, err)) { hipSetDevice(rt_.primary().id); return false; }
+                }
             }
             hipSetDevice(rt_.primary().id);
         }
 
-        // R9700 Hot Experts (per-token fused kernels, shared scratch — sequential on ps)
+        // R9700 Hot Experts (grouped fused kernels — one launch per stage)
         if (n_hot_t > 0) {
-            auto hscratch = reinterpret_cast<_Float16*>(d_hot_inter_);
-            for (int t = 0; t < T; ++t) {
-                if (!tok_khot[t]) continue;
-                hipError_t st = launch_exl3_moe_gate_up_swiglu(
-                    to_d0(sh_hot_e + t * k_used), tok_khot[t], FFN,
-                    reinterpret_cast<const _Float16*>(vb_xfp16_ + size_t(t) * H), hscratch, ps);
+            if (moe_grouped) {
+                auto hscratch = reinterpret_cast<_Float16*>(vb_hot_inter_);
+                hipError_t st = launch_exl3_moe_grouped_gate_up_swiglu(
+                    to_d0(sh_hot_e), to_d0(sh_ghot_off), to_d0(sh_ghot_tok),
+                    to_d0(sh_ghot_grp), to_d0(sh_ghot_sgu), gh, ph, gh_smax_gu,
+                    FFN, reinterpret_cast<const _Float16*>(vb_xfp16_),
+                    hscratch, ps);
                 if (st == hipSuccess)
-                    st = launch_exl3_moe_down_weighted(
-                        to_d0(sh_hot_e + t * k_used), tok_khot[t], H, hscratch,
-                        to_d0(sh_hot_w + t * k_used), vb_hot_out_ + size_t(t) * H, ps);
+                    st = launch_exl3_moe_grouped_down_weighted(
+                        to_d0(sh_hot_e), to_d0(sh_ghot_off), to_d0(sh_ghot_grp),
+                        to_d0(sh_ghot_sdn), gh, ph, gh_smax_dn, H, hscratch,
+                        to_d0(sh_ghot_tpair), v_to_d0(vs_rw_), T, k_used,
+                        vb_hot_out_, ps);
                 if (!exl3_status(st, err)) return false;
+            } else {
+                auto hscratch = reinterpret_cast<_Float16*>(d_hot_inter_);
+                for (int t = 0; t < T; ++t) {
+                    if (!tok_khot[t]) continue;
+                    hipError_t st = launch_exl3_moe_gate_up_swiglu(
+                        to_d0(sh_hot_e + t * k_used), tok_khot[t], FFN,
+                        reinterpret_cast<const _Float16*>(vb_xfp16_ + size_t(t) * H), hscratch, ps);
+                    if (st == hipSuccess)
+                        st = launch_exl3_moe_down_weighted(
+                            to_d0(sh_hot_e + t * k_used), tok_khot[t], H, hscratch,
+                            to_d0(sh_hot_w + t * k_used), vb_hot_out_ + size_t(t) * H, ps);
+                    if (!exl3_status(st, err)) return false;
+                }
             }
         }
 
@@ -4744,8 +4892,9 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
         if (!confs.empty() && K_draft >= 3) {
             auto verify_cost = [&](int T) -> double {
                 if (exl3_) {
-                    // EXL3 verify is weight-read bound: T adds little marginal cost.
-                    return 34.0 + 2.5 * double(T);
+                    // Calibrated from UKA_PROF verify timings with grouped MoE
+                    // (T=3 ~64ms, T=8 ~125ms): ~30ms fixed + ~12ms/token.
+                    return 30.0 + 12.0 * double(T);
                 }
                 // Calibrated from real DFlash2 + verify timings (T=3 ~42ms, T=4 ~43ms, T=6 ~55ms)
                 static constexpr double kCosts[9] = {0.0, 22.0, 34.0, 42.0, 43.0, 49.0, 55.0, 60.0, 65.0};

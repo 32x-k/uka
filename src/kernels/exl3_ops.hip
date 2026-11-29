@@ -313,6 +313,127 @@ __device__ float4 project(Exl3Matrix w, const half *x, int k0, int k1) {
   return v;
 }
 
+// Multi-row variant of project(): every row in an expert's group shares each
+// decoded trellis tile, so the weights are fetched and decoded once per block
+// instead of once per token row. Each row accumulates in exactly the
+// single-row order, keeping results bitwise identical to project(). The emit
+// callback runs on wave 0 once per row with that row's raw 128-output
+// partial, before the output Hadamard/svh (callers apply it, both linear).
+template <int BitsX2, Exl3Codebook CB, int MaxRows, bool Rotated = false,
+          bool Streaming = false, class Emit>
+__device__ void project_rows(Exl3Matrix w, const half *const *x, int m, int k0,
+                             int k1, Emit emit) {
+  constexpr int waves = 32, chunk = waves * 128 / MaxRows;
+  __shared__ half input[MaxRows][chunk];
+  __shared__ float partial[waves][16];
+  __shared__ uint4 staged[waves][2][BitsX2];
+  int lane = threadIdx.x % 32, wave = threadIdx.x / 32;
+  int n = blockIdx.x * 128;
+  float acc[MaxRows][2]{};
+  auto trellis = static_cast<const uint32_t *>(w.trellis);
+  for (int base = k0; base < k1; base += chunk) {
+    int limit = min(chunk, k1 - base);
+    // All threads cooperatively stage every row's K slice via a linear index;
+    // each element gets the same input Hadamard math as project().
+    for (int idx = threadIdx.x * 4; idx < m * chunk; idx += waves * 128) {
+      int p = idx / chunk, c = idx % chunk;
+      if (c >= limit)
+        continue;
+      if constexpr (Rotated) {
+        for (int i = 0; i < 4; ++i)
+          input[p][c + i] = x[p][base + c + i];
+      } else {
+        float4 v;
+        for (int i = 0; i < 4; ++i)
+          v[i] = float(x[p][base + c + i]) *
+                 float(static_cast<const half *>(w.suh)[base + c + i]);
+        v = rotate128(v, lane);
+        for (int i = 0; i < 4; ++i)
+          input[p][c + i] = v[i];
+      }
+    }
+    __syncthreads();
+    // Same 16x16 tile decomposition as project(): each wave owns a disjoint
+    // K residue class (wave/8) and a 16-output tile (wave%8).
+    auto tile_at = [&](int k) {
+      return trellis + (size_t((base + k) / 16) * (w.rows / 16) + n / 16 +
+                        wave % 8) *
+                           (BitsX2 * 4);
+    };
+    int k = (wave / 8) * 16;
+    int buf = 0;
+    if (k < limit && lane < BitsX2)
+      staged[wave][0][lane] =
+          reinterpret_cast<const uint4 *>(tile_at(k))[lane];
+    __syncwarp();
+    for (; k < limit; k += 64) {
+      if (k + 64 < limit && lane < BitsX2)
+        staged[wave][buf ^ 1][lane] =
+            reinterpret_cast<const uint4 *>(tile_at(k + 64))[lane];
+      LaneCodes<BitsX2> codes(
+          reinterpret_cast<const uint32_t *>(staged[wave][buf]), lane);
+#pragma unroll
+      for (int side = 0; side < 2; ++side) {
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+          half2 weights;
+#pragma unroll
+          for (int i = 0; i < 2; ++i)
+            weights[i] = decode<CB>(codes.state(side * 4 + r * 2 + i));
+#pragma unroll
+          for (int p = 0; p < MaxRows; ++p) {
+            if (p >= m)
+              break;
+            half2 values = *reinterpret_cast<const half2 *>(
+                &input[p][k + 2 * (lane % 4) + 8 * r]);
+            acc[p][side] =
+                __builtin_amdgcn_fdot2(weights, values, acc[p][side], false);
+          }
+        }
+      }
+      buf ^= 1;
+      if (k + 64 < limit)
+        __syncwarp();
+    }
+    __syncthreads();
+  }
+  // Wave-local partial -> cross-split reduce -> raw 128 outputs, per row.
+  for (int p = 0; p < m; ++p) {
+#pragma unroll
+    for (int side = 0; side < 2; ++side) {
+      float v = acc[p][side];
+      v += __shfl_xor(v, 1, 32);
+      v += __shfl_xor(v, 2, 32);
+      if (lane % 4 == 0)
+        partial[wave][lane / 4 + side * 8] = v;
+    }
+    __syncthreads();
+    if (wave == 0) {
+      float4 v{};
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        int out = lane * 4 + i;
+#pragma unroll
+        for (int split = 0; split < waves / 8; ++split)
+          v[i] += partial[split * 8 + out / 16][out % 16];
+      }
+      emit(p, v);
+    }
+    __syncthreads();
+  }
+}
+
+template <int MaxRows, bool Rotated, class Emit>
+__device__ void expert_project_rows(Exl3Matrix w, const half *const *x, int m,
+                                    int k0, int k1, Emit emit) {
+  if (w.half_k)
+    project_rows<5, Exl3Codebook::MUL1, MaxRows, Rotated, false>(w, x, m, k0,
+                                                               k1, emit);
+  else
+    project_rows<4, Exl3Codebook::MUL1, MaxRows, Rotated, false>(w, x, m, k0,
+                                                               k1, emit);
+}
+
 // Applies the output Hadamard and svh to a raw wave-0 partial and stores or
 // atomically accumulates the block's 128 outputs.
 template <bool Atomic>
@@ -506,6 +627,141 @@ __global__ void moe_down_reduce(const float *part, const float *router,
       acc += w * part[(size_t(s) * count + e) * hidden + col];
   }
   y[col] = acc;
+}
+
+// ============================================================================
+// Expert-Union Grouped MoE (batched verify). One launch per stage per layer:
+// blockIdx.y selects an expert group whose <=8 token rows share every decoded
+// trellis tile, while each pair keeps the per-token kernel's bitwise
+// accumulation order (same K-split count => same grouping). gu layout mirrors
+// moe_prep: gu[((split*2) + which) * pairs * ffn + pair * ffn + col].
+// ============================================================================
+__global__ void gmoe_prep(const Exl3Expert *experts, const int *off,
+                          const int *gsplits, const int *tok, const half *x,
+                          float *gu, int pairs, int ffn) {
+  const int g = blockIdx.y;
+  Exl3Matrix w = (blockIdx.z & 1) ? experts[g].up : experts[g].gate;
+  const int sp = gsplits[g];
+  const int split = blockIdx.z >> 1;
+  if (split >= sp)
+    return;
+  const int ksl = moe_kslice(w.cols, sp);
+  const int k0 = split * ksl;
+  if (k0 >= w.cols)
+    return;
+  const int p0 = off[g], m = off[g + 1] - p0;
+  const half *xrows[8];
+  for (int i = 0; i < m; ++i)
+    xrows[i] = x + size_t(tok[p0 + i]) * w.cols;
+  const int which = blockIdx.z & 1;
+  expert_project_rows<8, false>(
+      w, xrows, m, k0, min(w.cols, k0 + ksl), [&](int i, float4 v) {
+        float *dst = gu + (size_t(split) * 2 + which) * pairs * ffn +
+                     size_t(p0 + i) * ffn + blockIdx.x * 128 + threadIdx.x * 4;
+        for (int e = 0; e < 4; ++e)
+          dst[e] = v[e];
+      });
+}
+
+// Same math as moe_swiglu per (pair, ffn tile): split partial sums, output
+// Hadamards + svh scales, silu(gate)*up, then rotate into the down domain.
+__global__ void gmoe_swiglu(const Exl3Expert *experts, const int *grp,
+                            const int *gsplits, int pairs, int ffn,
+                            const float *gu, half *scratch) {
+  int lane = threadIdx.x % 32;
+  int tiles = ffn / 128;
+  int tile = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  if (tile >= pairs * tiles)
+    return;
+  int p = tile / tiles, t = tile % tiles;
+  auto &w = experts[grp[p]];
+  int ksl = moe_kslice(w.gate.cols, gsplits[grp[p]]);
+  int live = (w.gate.cols + ksl - 1) / ksl;
+  const float *base = gu + size_t(p) * ffn + t * 128 + lane * 4;
+  float4 gv{}, uv{};
+  for (int s = 0; s < live; ++s) {
+    const float *g = base + size_t(s) * 2 * pairs * ffn;
+    const float *u = g + size_t(pairs) * ffn;
+    for (int i = 0; i < 4; ++i) {
+      gv[i] += g[i];
+      uv[i] += u[i];
+    }
+  }
+  gv = rotate128(gv, lane);
+  uv = rotate128(uv, lane);
+  int col = t * 128 + lane * 4;
+  auto sg = static_cast<const half *>(w.gate.svh);
+  auto su = static_cast<const half *>(w.up.svh);
+  auto sd = static_cast<const half *>(w.down.suh);
+  float4 h;
+  for (int i = 0; i < 4; ++i) {
+    float gg = gv[i] * float(sg[col + i]);
+    float uu = uv[i] * float(su[col + i]);
+    h[i] = gg / (1.f + expf(-gg)) * uu * float(sd[col + i]);
+  }
+  h = rotate128(h, lane);
+  for (int i = 0; i < 4; ++i)
+    scratch[size_t(p) * w.down.cols + col + i] = h[i];
+}
+
+// Grouped moe_down_part: deterministic partials part[(split*pairs + pair) *
+// hidden + col], same zero-fill for splits beyond the live range.
+__global__ void gmoe_down_part(const Exl3Expert *experts, const int *off,
+                               const int *gsplits, const half *scratch,
+                               float *part, int pairs, int hidden) {
+  const int g = blockIdx.y;
+  Exl3Matrix w = experts[g].down;
+  const int sp = gsplits[g];
+  const int z = blockIdx.z;
+  if (z >= sp)
+    return;
+  const int ksl = moe_kslice(w.cols, sp);
+  const int k0 = z * ksl;
+  const int p0 = off[g], m = off[g + 1] - p0;
+  const int col = blockIdx.x * 128 + threadIdx.x * 4;
+  float *dst = part + (size_t(z) * pairs + p0) * hidden + col;
+  if (k0 >= w.cols) {
+    if (threadIdx.x < 32)
+      for (int i = 0; i < m; ++i)
+        for (int e = 0; e < 4; ++e)
+          dst[i * hidden + e] = 0.f;
+    return;
+  }
+  const half *xrows[8];
+  for (int i = 0; i < m; ++i)
+    xrows[i] = scratch + size_t(p0 + i) * w.cols;
+  expert_project_rows<8, true>(w, xrows, m, k0, min(w.cols, k0 + ksl),
+                               [&](int i, float4 v) {
+                                 v = rotate128(v, threadIdx.x);
+                                 for (int e = 0; e < 4; ++e)
+                                   dst[i * hidden + e] =
+                                       v[e] * float(static_cast<const half *>(
+                                                w.svh)[col + e]);
+                               });
+}
+
+// Per-token router-ordered reduce: for each token walks its picks in router
+// order and sums the pair's split partials, matching moe_down_reduce's
+// (expert, split) accumulation order bitwise.
+__global__ void gmoe_down_reduce(const float *part, const int *tpair,
+                                 const float *trw, const int *grp,
+                                 const int *gsplits, int T, int k_used,
+                                 int pairs, int hidden, float *y) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= T * hidden)
+    return;
+  int t = idx / hidden, col = idx % hidden;
+  float acc = 0.f;
+  for (int j = 0; j < k_used; ++j) {
+    int p = tpair[t * k_used + j];
+    if (p < 0)
+      continue;
+    float w = trw[t * k_used + j];
+    int sp = gsplits[grp[p]];
+    for (int s = 0; s < sp; ++s)
+      acc += w * part[(size_t(s) * pairs + p) * hidden + col];
+  }
+  y[size_t(t) * hidden + col] = acc;
 }
 
 template <class F> void dispatch_rate(int bits_x2, F f) {
@@ -908,6 +1164,44 @@ hipError_t launch_exl3_moe_down_weighted(const Exl3Expert *experts, int count,
   }
   moe_down<<<dim3(hidden / 128, count, splits), 1024, 0, stream>>>(
       experts, count, scratch, router, y, splits);
+  return hipGetLastError();
+}
+hipError_t launch_exl3_moe_grouped_gate_up_swiglu(
+    const Exl3Expert *experts, const int32_t *off, const int32_t *tok,
+    const int32_t *grp, const int32_t *splits, int groups, int pairs,
+    int splits_max, int ffn, const _Float16 *x, _Float16 *scratch,
+    hipStream_t stream) {
+  if (!experts || !off || !tok || !grp || !splits || groups <= 0 || pairs <= 0 ||
+      splits_max <= 0 || ffn <= 0 || ffn % 128 || !x || !scratch)
+    return hipErrorInvalidValue;
+  float *gu = moe_buffer(2 * size_t(splits_max) * pairs * ffn);
+  if (!gu)
+    return hipErrorMemoryAllocation;
+  gmoe_prep<<<dim3(ffn / 128, groups, 2 * splits_max), 1024, 0, stream>>>(
+      experts, off, splits, tok, reinterpret_cast<const half *>(x), gu, pairs,
+      ffn);
+  int tiles = pairs * (ffn / 128);
+  gmoe_swiglu<<<(tiles + 7) / 8, 256, 0, stream>>>(
+      experts, grp, splits, pairs, ffn, gu, reinterpret_cast<half *>(scratch));
+  return hipGetLastError();
+}
+hipError_t launch_exl3_moe_grouped_down_weighted(
+    const Exl3Expert *experts, const int32_t *off, const int32_t *grp,
+    const int32_t *splits, int groups, int pairs, int splits_max, int hidden,
+    const _Float16 *scratch, const int32_t *tpair, const float *trw, int T,
+    int k_used, float *y, hipStream_t stream) {
+  if (!experts || !off || !grp || !splits || groups <= 0 || pairs <= 0 ||
+      splits_max <= 0 || hidden <= 0 || hidden % 128 || !scratch || !tpair ||
+      !trw || !y || T <= 0 || k_used <= 0)
+    return hipErrorInvalidValue;
+  float *part = moe_buffer(size_t(splits_max) * pairs * hidden);
+  if (!part)
+    return hipErrorMemoryAllocation;
+  gmoe_down_part<<<dim3(hidden / 128, groups, splits_max), 1024, 0, stream>>>(
+      experts, off, splits, reinterpret_cast<const half *>(scratch), part,
+      pairs, hidden);
+  gmoe_down_reduce<<<(unsigned(T) * hidden + 255) / 256, 256, 0, stream>>>(
+      part, tpair, trw, grp, splits, T, k_used, pairs, hidden, y);
   return hipGetLastError();
 }
 } // namespace uka
