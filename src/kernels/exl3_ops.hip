@@ -1109,8 +1109,9 @@ __global__ void tiled_gemm(Exl3Matrix w, const half *x, float *y, int m) {
         b[i] = lds.tile[wave][col][base + i];
       for (int g = 0; g < Groups; ++g) {
         fragment a;
+        const int row = first_row + g * 16 + col;
         for (int i = 0; i < fragment_size; ++i)
-          a[i] = x[size_t(g * 16 + col) * w.cols + k + base + i];
+          a[i] = row < m ? x[size_t(row) * w.cols + k + base + i] : half(0);
         acc[g] = wmma(a, b, acc[g]);
       }
     }
