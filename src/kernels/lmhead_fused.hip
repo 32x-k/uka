@@ -173,12 +173,13 @@ __global__ void lmh_gemm_uka_q8_tile8_argmax_kernel(
                 }
             }
         }
-        if (lane == 0) {
-            #pragma unroll
-            for (int ti = 0; ti < kLmhTileT; ++ti) {
-                if (ti < nt) {
-                    s_val[wave][ti] = lmh_penalize(wave32_sum(acc[ti]), row,
-                                                 ban_mask, ban_penalty, tok_hist, repeat_penalty);
+        #pragma unroll
+        for (int ti = 0; ti < kLmhTileT; ++ti) {
+            if (ti < nt) {
+                const float v = wave32_sum(acc[ti]); // warp-collective: all lanes
+                if (lane == 0) {
+                    s_val[wave][ti] = lmh_penalize(v, row,
+                                                   ban_mask, ban_penalty, tok_hist, repeat_penalty);
                     s_idx[wave][ti] = row;
                 }
             }
@@ -245,10 +246,11 @@ __global__ void lmh_gemm_uka_q8_exact_t_argmax_kernel(
                 acc[ti] = s;
             }
         }
-        if (lane == 0) {
-            #pragma unroll
-            for (int ti = 0; ti < kT; ++ti) {
-                s_val[wave][ti] = lmh_penalize(wave32_sum(acc[ti]), row,
+        #pragma unroll
+        for (int ti = 0; ti < kT; ++ti) {
+            const float v = wave32_sum(acc[ti]); // warp-collective: all lanes
+            if (lane == 0) {
+                s_val[wave][ti] = lmh_penalize(v, row,
                                                ban_mask, ban_penalty, tok_hist, repeat_penalty);
                 s_idx[wave][ti] = row;
             }
