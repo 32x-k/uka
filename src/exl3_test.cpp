@@ -63,6 +63,14 @@ bool run_matrix(Exl3Matrix w, std::mt19937 &rng, bool bench,
   check(hipGetDeviceProperties(&props, device));
   bool rdna4 = !strncmp(props.gcnArchName, "gfx1201", 7);
   bool ok = true;
+  // A shared decode must retain the single-row dot order. Cache independent
+  // GEMV rows for exact comparison in addition to the CPU accuracy check.
+  const int exact_rows = std::min(8, max_m);
+  std::vector<float> single(size_t(exact_rows) * n);
+  for (int row = 0; row < exact_rows; ++row)
+    check(launch_exl3_gemv_f16(w, dx.p + size_t(row) * k, dy.p + size_t(row) * n,
+                               scratch.p, 1, nullptr));
+  check(hipMemcpy(single.data(), dy.p, single.size() * sizeof(float), hipMemcpyDeviceToHost));
   for (int m : batches) {
     auto kernel = m < 8 || (m == 8 && !wmma8) ? launch_exl3_gemv_f16
                                               : launch_exl3_gemm_wmma;
@@ -70,6 +78,22 @@ bool run_matrix(Exl3Matrix w, std::mt19937 &rng, bool bench,
     launch();
     std::vector<float> out(m * n);
     check(hipMemcpy(out.data(), dy.p, out.size() * 4, hipMemcpyDeviceToHost));
+    if (kernel == launch_exl3_gemv_f16 && std::memcmp(out.data(), single.data(), out.size() * sizeof(float))) {
+      std::fprintf(stderr, "Shared GEMV differs from single rows: bits_x2=%d M=%d\n", w.bits_x2(), m);
+      ok = false;
+    }
+    if (m == 32) {
+      // The two 16-row WMMA accumulators consume the same B fragment.
+      for (int row : {0, 16})
+        check(launch_exl3_gemm_wmma(w, dx.p + size_t(row) * k,
+                                    dy.p + size_t(row) * n, scratch.p, 16, nullptr));
+      std::vector<float> halves(out.size());
+      check(hipMemcpy(halves.data(), dy.p, halves.size() * sizeof(float), hipMemcpyDeviceToHost));
+      if (std::memcmp(out.data(), halves.data(), out.size() * sizeof(float))) {
+        std::fprintf(stderr, "M32 differs from two M16 tiles: bits_x2=%d\n", w.bits_x2());
+        ok = false;
+      }
+    }
     double xx = 0, yy = 0, xy = 0, err = 0;
     for (size_t i = 0; i < out.size(); ++i) {
       double a = ref[i], b = out[i];
@@ -107,7 +131,7 @@ bool run_matrix(Exl3Matrix w, std::mt19937 &rng, bool bench,
   return ok;
 }
 bool run(int n, int k, int bits_x2, Exl3Codebook cb, bool bench,
-         std::initializer_list<int> batches = {1, 4, 8, 16, 64},
+         std::initializer_list<int> batches = {1, 2, 4, 8, 16, 32, 64},
          bool wmma8 = false) {
   std::mt19937 rng(137 + n + bits_x2 / 2);
   std::vector<uint16_t> packed(size_t(n) * k / 32 * bits_x2);
@@ -266,14 +290,17 @@ bool run_moe(const Exl3Expert *real = nullptr) {
 // (expert, token's expert count), each <=8-row group sharing one trellis
 // decode. Must reproduce the per-token launches BITWISE — verified here by
 // exact float comparison against per-token calls.
-bool run_moe_grouped() {
-  const int hidden = 2560, ffn = 640, n_exp = 24, k_used = 10, T = 12;
+bool run_moe_grouped(int forced_rows = 0) {
+  const int hidden = 2560, ffn = 640, n_exp = 24, k_used = 10, random_rows = 12;
+  // One dedicated expert per size/rate, in addition to the mixed routes.
+  const int sizes[] = {1, 2, 4, 8, 16, 32};
+  const int T = forced_rows ? forced_rows : random_rows + 2 * (1 + 2 + 4 + 8 + 16 + 32);
   std::mt19937 rng(4242);
   std::vector<std::unique_ptr<Projection>> weights;
   std::vector<Exl3Expert> experts(n_exp);
   for (int e = 0; e < n_exp; ++e) {
     auto build = [&](int n, int k, Exl3Matrix &m) {
-      std::vector<uint16_t> packed(size_t(n) * k / 8);
+      std::vector<uint16_t> packed(size_t(n) * k * (4 + (e & 1)) / 32);
       std::vector<_Float16> u(k), v(n);
       for (auto &a : packed)
         a = rng();
@@ -283,7 +310,7 @@ bool run_moe_grouped() {
         a = (rng() % 2 ? 1 : -1) * (0.75f + (rng() % 5) * 0.125f) /
             std::sqrt(float(k));
       Exl3Matrix host = {packed.data(), u.data(),           v.data(), n, k, 2,
-                         false,         Exl3Codebook::MUL1, packed.size() * 2};
+                         bool(e & 1),   Exl3Codebook::MUL1, packed.size() * 2};
       auto &w = weights.emplace_back(std::make_unique<Projection>(host));
       m = w->matrix;
     };
@@ -299,11 +326,12 @@ bool run_moe_grouped() {
       hot_slot[e] = nh++;
   if (!nh)
     hot_slot[0] = nh++;
+  for (int e = 12; e < n_exp; ++e) hot_slot[e] = nh++;
   // Routing: each token picks k_used distinct experts in router order.
   std::vector<int32_t> rids(T * k_used);
   std::vector<float> rw(T * k_used);
   for (int t = 0; t < T; ++t) {
-    std::vector<int> perm(n_exp);
+    std::vector<int> perm(12);
     std::iota(perm.begin(), perm.end(), 0);
     std::shuffle(perm.begin(), perm.end(), rng);
     for (int j = 0; j < k_used; ++j) {
@@ -311,18 +339,36 @@ bool run_moe_grouped() {
       rw[t * k_used + j] = 1.f / (j + 2);
     }
   }
-  // Force coverage of extreme split classes: token 0 has no hot picks
-  // (khot=0), token 1 exactly one (splits=16/8 with zero-filled slots).
-  for (int j = 0; j < k_used; ++j)
-    rids[j] = -1;
-  for (int j = 1; j < k_used; ++j)
-    rids[k_used + j] = -1;
-  rids[k_used] = -1;
-  for (int e = 0; e < n_exp; ++e)
-    if (hot_slot[e] >= 0) {
-      rids[k_used] = e;
-      break;
+  if (forced_rows) {
+    std::fill(rids.begin(), rids.end(), -1);
+    for (int t = 0; t < T; ++t) {
+      rids[t * k_used] = 12;
+      rids[t * k_used + 1] = 13;
     }
+  } else {
+    // Force coverage of extreme split classes: token 0 has no hot picks
+    // (khot=0), token 1 exactly one (splits=16/8 with zero-filled slots).
+    for (int j = 0; j < k_used; ++j)
+      rids[j] = -1;
+    for (int j = 1; j < k_used; ++j)
+      rids[k_used + j] = -1;
+    rids[k_used] = -1;
+    for (int e = 0; e < n_exp; ++e)
+      if (hot_slot[e] >= 0) {
+        rids[k_used] = e;
+        break;
+      }
+    int row = random_rows, eid = 12;
+    for (int m : sizes) {
+      for (int rate = 0; rate < 2; ++rate, ++eid) {
+        for (int i = 0; i < m; ++i, ++row) {
+          auto first = rids.begin() + row * k_used;
+          std::fill_n(first, k_used, -1);
+          *first = eid;
+        }
+      }
+    }
+  }
   std::vector<_Float16> x(T * hidden);
   for (auto &v : x)
     v = (int(rng() % 2049) - 1024) / 1024.f;
@@ -398,7 +444,7 @@ bool run_moe_grouped() {
       ge[g] = experts[eid];
       gsgu[g] = sgu;
       gsdn[g] = sdn;
-      for (int r = 0; r < 8 && idx >= 0; ++r) {
+      for (int r = 0; r < 32 && idx >= 0; ++r) {
         gtok[P] = b_tok[idx];
         ggrp[P] = g;
         tpair[b_tok[idx] * k_used + b_jdx[idx]] = P++;
@@ -415,7 +461,7 @@ bool run_moe_grouped() {
   Device<float> drw(rw);
   check(launch_exl3_moe_grouped_gate_up_swiglu(
       dge.p, dgoff.p, dgtok.p, dggrp.p, dgsgu.p, G, P, smax_gu, ffn, dx.p,
-      dscr.p));
+      dscr.p, nullptr, T));
   check(launch_exl3_moe_grouped_down_weighted(
       dge.p, dgoff.p, dggrp.p, dgsdn.p, G, P, smax_dn, hidden, dscr.p, dtpair.p,
       drw.p, T, k_used, dy_out.p));
@@ -529,7 +575,7 @@ int main() {
     if (!access(ckpt_dir, R_OK))
       ok &= run_checkpoint(ckpt_dir);
     for (int rate : {8, 12})
-      ok &= run(256, 256, rate, Exl3Codebook::MUL1, true, {1, 8, 16, 17, 64},
+      ok &= run(256, 256, rate, Exl3Codebook::MUL1, true, {1, 2, 4, 8, 16, 17, 32, 64},
                 true);
     if (primary) {
       found_primary = true;
@@ -539,12 +585,13 @@ int main() {
         for (int rate : {4, 6})
           ok &= run(n, 2560, rate, Exl3Codebook::MUL1, true);
       for (int rate : {3, 5, 7})
-        ok &= run(640, 2560, rate, Exl3Codebook::MUL1, true, {1, 8, 16});
+        ok &= run(640, 2560, rate, Exl3Codebook::MUL1, true, {1, 2, 4, 8, 16, 32});
     }
     // Exercise the partial WMMA tile as well as the 16-token tiled kernel.
-    ok &= run(128, 256, 5, Exl3Codebook::MUL1, true, {1, 8, 16, 17, 64}, true);
+    ok &= run(128, 256, 5, Exl3Codebook::MUL1, true, {1, 2, 4, 8, 16, 17, 32, 64}, true);
     ok &= run_moe();
-    ok &= run_moe_grouped();
+    for (int m : {1, 2, 4, 8, 0})
+      ok &= run_moe_grouped(m);
   }
   if (!found_primary)
     fprintf(stderr, "gfx1201 device unavailable\n");
