@@ -5139,8 +5139,9 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
             auto verify_cost = [&](int T) -> double {
                 if (exl3_) {
                     // Calibrated from UKA_PROF verify timings with grouped MoE
-                    // (T=3 ~64ms, T=8 ~125ms): ~30ms fixed + ~12ms/token.
-                    return 30.0 + 12.0 * double(T);
+                    // and fused GDN verify (T=2 ~46ms, T=4 ~69ms, T=6 ~89ms):
+                    // ~25ms fixed + ~11ms/token.
+                    return 25.0 + 11.0 * double(T);
                 }
                 // Calibrated from real DFlash2 + verify timings (T=3 ~42ms, T=4 ~43ms, T=6 ~55ms)
                 static constexpr double kCosts[9] = {0.0, 22.0, 34.0, 42.0, 43.0, 49.0, 55.0, 60.0, 65.0};
