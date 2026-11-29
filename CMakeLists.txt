@@ -97,3 +97,8 @@ target_compile_options(uka-suffix-test PRIVATE -O3 -Wall -Wextra)
 add_executable(uka-bandit-test src/bandit_spec_test.cpp)
 target_include_directories(uka-bandit-test PRIVATE include)
 target_compile_options(uka-bandit-test PRIVATE -O3 -Wall -Wextra)
+
+# DForkTree core (TreeSpec + fork-aware builder + suffix PMI) CPU oracle test
+add_executable(uka-dforktree-test src/dforktree_test.cpp src/dforktree.cpp src/tree_spec.cpp)
+target_include_directories(uka-dforktree-test PRIVATE include)
+target_compile_options(uka-dforktree-test PRIVATE -O3 -Wall -Wextra -Werror)
