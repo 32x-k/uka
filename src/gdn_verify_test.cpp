@@ -59,23 +59,47 @@ struct Dev {
     }
 };
 
+// Per-row (128-elem) mismatch histogram for a single token row of an expanded
+// [q|k|v] buffer — for debugging only.
+void row_hist(const char* name, const Dev<float>& a, const Dev<float>& b, size_t t, int hv, int S) {
+    const size_t n = size_t(3) * hv * S;
+    std::vector<float> ha(n), hb(n);
+    HIP_CHECK(hipMemcpy(ha.data(), a.p + t * n, n * sizeof(float), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(hb.data(), b.p + t * n, n * sizeof(float), hipMemcpyDeviceToHost));
+    std::fprintf(stderr, "  ROWHIST %s t=%zu:", name, t);
+    for (int r = 0; r < 3 * hv; ++r) {
+        int cnt = 0;
+        float md = 0;
+        for (int d = 0; d < S; ++d) {
+            const size_t i = size_t(r) * S + d;
+            if (std::memcmp(&ha[i], &hb[i], sizeof(float)) != 0) {
+                ++cnt;
+                md = std::max(md, std::fabs(ha[i] - hb[i]));
+            }
+        }
+        if (cnt) std::fprintf(stderr, " r%d:%d(%.3g)", r, cnt, md);
+    }
+    std::fprintf(stderr, "\n");
+}
+
 // Bitwise compare device buffer vs device buffer; returns true if identical.
 bool cmp_dev(const char* name, const Dev<float>& a, const Dev<float>& b, size_t n) {
     std::vector<float> ha(n), hb(n);
     HIP_CHECK(hipMemcpy(ha.data(), a.p, n * sizeof(float), hipMemcpyDeviceToHost));
     HIP_CHECK(hipMemcpy(hb.data(), b.p, n * sizeof(float), hipMemcpyDeviceToHost));
-    size_t bad = 0, first = n;
+    size_t bad = 0, first = n, maxi = n;
     float maxd = 0.0f;
     for (size_t i = 0; i < n; ++i) {
         if (std::memcmp(&ha[i], &hb[i], sizeof(float)) != 0) {
             if (first == n) first = i;
             ++bad;
-            maxd = std::max(maxd, std::fabs(ha[i] - hb[i]));
+            const float d = std::fabs(ha[i] - hb[i]);
+            if (d > maxd) { maxd = d; maxi = i; }
         }
     }
     if (bad) {
-        std::fprintf(stderr, "  MISMATCH %-10s: %zu/%zu elems differ (first @%zu: %g vs %g, max|d|=%g)\n",
-                     name, bad, n, first, ha[first], hb[first], maxd);
+        std::fprintf(stderr, "  MISMATCH %-10s: %zu/%zu elems differ (first @%zu: %g vs %g, max|d|=%g @%zu: %g vs %g)\n",
+                     name, bad, n, first, ha[first], hb[first], maxd, maxi, ha[maxi], hb[maxi]);
         return false;
     }
     return true;
@@ -145,7 +169,7 @@ bool test_gguf(int T, const Inputs& in, hipStream_t st) {
                                     alpha_r.p /*same raw alpha (read-only)*/, in.d_beta->p,
                                     nullptr, nullptr, nullptr, 0,
                                     in.d_dt->p, in.d_sa->p, gate_f.p, beta_f.p, ctr.p,
-                                    T, C, HK, HV, kEps, st);
+                                    T, C, HK, HV, kEps, false, st);
     kernels::launch_gdn_verify_step_norm(state_f.p, h_f.p, h_f.p + QK, h_f.p + 2 * QK, C, HK,
                                          gate_f.p, beta_f.p, in.d_z->p, in.d_norm->p, y_f.p,
                                          ctr.p, T, HV, S, kEps, st);
@@ -195,7 +219,7 @@ bool test_exl3(int T, const Inputs& in, hipStream_t st) {
                                     nullptr, nullptr,
                                     in.d_wa->p, in.d_wb->p, in.d_xab->p, H,
                                     in.d_dt->p, in.d_sa->p, gate_f.p, beta_f.p, ctr.p,
-                                    T, C, HK, HV, kEps, st);
+                                    T, C, HK, HV, kEps, true, st);
     kernels::launch_gdn_verify_step_norm(state_f.p, exp_f.p, exp_f.p + V, exp_f.p + 2 * V,
                                          size_t(CEXP), HV,
                                          gate_f.p, beta_f.p, in.d_z->p, in.d_norm->p, y_f.p,
@@ -203,7 +227,11 @@ bool test_exl3(int T, const Inputs& in, hipStream_t st) {
     HIP_CHECK(hipStreamSynchronize(st));
     bool ok = true;
     ok &= cmp_dev("conv", conv_r, conv_f, size_t(C) * 3);
-    ok &= cmp_dev("exp", exp_r, exp_f, size_t(T) * CEXP);
+    if (!cmp_dev("exp", exp_r, exp_f, size_t(T) * CEXP)) {
+        row_hist("exp", exp_r, exp_f, 0, HV, S);
+        row_hist("exp", exp_r, exp_f, size_t(T - 1), HV, S);
+        ok = false;
+    }
     ok &= cmp_dev("gate", gate_r, gate_f, thv);
     ok &= cmp_dev("beta", beta_r, beta_f, thv);
     ok &= cmp_dev("y", y_r, y_f, tv);

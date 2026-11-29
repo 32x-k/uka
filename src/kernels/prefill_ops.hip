@@ -2807,6 +2807,7 @@ void launch_gdn_chunk_step_out_norm(float* state, const float* h_all, const floa
 //     or fused F32 GEMV mode (W_alpha != nullptr, one block per (t, head),
 //     bit-identical to gdn_fused_ab_gate_batch_kernel). Block row_blocks also
 //     zeroes done_ctr for launch_gdn_verify_step_norm.
+template <bool exl3_conv>
 __global__ void gdn_verify_prep_kernel(
     float* __restrict__ conv_state,   // [C,3] in-out
     const float* __restrict__ qkv,    // [T,C]
@@ -2836,6 +2837,8 @@ __global__ void gdn_verify_prep_kernel(
         const int c0 = row * S;
         const bool normed = row < 2 * h_k;
         const int rep = (h_expanded != nullptr) ? (h_v / h_k) : 1;
+        // q/k rows replicate rep times in the expanded layout; v rows do not.
+        const int nwr = (row < 2 * h_k) ? rep : 1;
         // Expanded-layout destination row for this source row:
         //   q row r        -> [rep*r .. rep*r+rep)
         //   k row r (>=h_k)-> h_v + [rep*(r-h_k) .. )
@@ -2862,7 +2865,12 @@ __global__ void gdn_verify_prep_kernel(
                 const int c = c0 + i * 32 + lane;
                 const float x = qkv[static_cast<size_t>(t) * C + c];
                 if (qkv_save) qkv_save[static_cast<size_t>(t) * C + c] = x;
-                const float sum = fmaf(x, w3[i], fmaf(v2[i], w2[i], fmaf(v1[i], w1[i], v0[i] * w0[i])));
+                // Bit-identical conv sum: exl3_conv matches the single-token
+                // gdn_conv_silu_kernel contraction (v1*w1 innermost); otherwise
+                // matches gdn_chunk_conv_silu_par_kernel (v0*w0 innermost).
+                const float sum = exl3_conv
+                    ? fmaf(x, w3[i], fmaf(v2[i], w2[i], fmaf(v0[i], w0[i], v1[i] * w1[i])))
+                    : fmaf(x, w3[i], fmaf(v2[i], w2[i], fmaf(v1[i], w1[i], v0[i] * w0[i])));
                 hv[i] = silu_f(sum);
                 v0[i] = v1[i]; v1[i] = v2[i]; v2[i] = x;
                 acc = fmaf(hv[i], hv[i], acc);
@@ -2876,7 +2884,7 @@ __global__ void gdn_verify_prep_kernel(
                 if (h_expanded) {
                     const size_t base = static_cast<size_t>(t) * exp_pitch + static_cast<size_t>(e_row) * S + d;
                     #pragma unroll
-                    for (int j = 0; j < rep; ++j) h_expanded[base + static_cast<size_t>(j) * S] = out;
+                    for (int j = 0; j < nwr; ++j) h_expanded[base + static_cast<size_t>(j) * S] = out;
                 }
             }
         }
@@ -2943,16 +2951,25 @@ void launch_gdn_verify_prep(
     const float* W_alpha, const float* W_beta, const float* x_ab, int H,
     const float* dt_bias, const float* ssm_a,
     float* gate_out, float* beta_out, unsigned* done_ctr,
-    int T, int C, int h_k, int h_v, float eps, hipStream_t stream) {
+    int T, int C, int h_k, int h_v, float eps, bool exl3_conv, hipStream_t stream) {
     const int row_blocks = (C / 128 + 7) / 8;
     int ab_blocks = 1; // always >= 1 so done_ctr gets zeroed
     if (W_alpha != nullptr)      ab_blocks = T * h_v;
     else if (alpha_in != nullptr) ab_blocks = (T * h_v + 255) / 256;
-    hipLaunchKernelGGL(gdn_verify_prep_kernel, dim3(row_blocks + ab_blocks), dim3(256), 0, stream,
-                       conv_state, qkv, conv_w, qkv_save, h_packed, h_expanded,
-                       alpha_in, beta_in, W_alpha, W_beta, x_ab,
-                       dt_bias, ssm_a, gate_out, beta_out, done_ctr,
-                       row_blocks, T, C, h_k, h_v, H, eps);
+    const dim3 grid(row_blocks + ab_blocks), block(256);
+    if (exl3_conv) {
+        hipLaunchKernelGGL(gdn_verify_prep_kernel<true>, grid, block, 0, stream,
+                           conv_state, qkv, conv_w, qkv_save, h_packed, h_expanded,
+                           alpha_in, beta_in, W_alpha, W_beta, x_ab,
+                           dt_bias, ssm_a, gate_out, beta_out, done_ctr,
+                           row_blocks, T, C, h_k, h_v, H, eps);
+    } else {
+        hipLaunchKernelGGL(gdn_verify_prep_kernel<false>, grid, block, 0, stream,
+                           conv_state, qkv, conv_w, qkv_save, h_packed, h_expanded,
+                           alpha_in, beta_in, W_alpha, W_beta, x_ab,
+                           dt_bias, ssm_a, gate_out, beta_out, done_ctr,
+                           row_blocks, T, C, h_k, h_v, H, eps);
+    }
 }
 
 // Register-resident GDN verify scan + fused output RMSNorm/sigmoid(z) gate.

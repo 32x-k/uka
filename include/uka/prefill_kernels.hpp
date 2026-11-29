@@ -104,6 +104,8 @@ void launch_gdn_chunk_step_out_norm(
 //   W_alpha/W_beta/x_ab: fused F32 alpha+beta GEMV mode, one 256-thread block
 //     per (t, head) (EXL3 path; W_alpha != nullptr selects this mode).
 //   done_ctr[h_v] is zeroed for launch_gdn_verify_step_norm.
+//   exl3_conv: conv-sum operand order matching gdn_conv_silu_kernel (single-
+//     token, EXL3 path); false matches gdn_chunk_conv_silu_par_kernel (GGUF).
 void launch_gdn_verify_prep(
     float* conv_state,          // [C,3] in-out
     const float* qkv,           // [T,C]
@@ -127,6 +129,7 @@ void launch_gdn_verify_prep(
     int h_k,
     int h_v,
     float eps,
+    bool exl3_conv,
     hipStream_t stream);
 
 // Register-resident GDN verify scan + fused output RMSNorm/sigmoid(z) gate in

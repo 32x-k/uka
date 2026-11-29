@@ -4114,7 +4114,7 @@ void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps) {
                                             static_cast<const float*>(lw.ssm_dt_bias.ptr),
                                             static_cast<const float*>(lw.ssm_a.ptr),
                                             v_gdn_gate_[l], v_gdn_beta_[l], vb_gdn_ctr_,
-                                            T, 10240, h_k, h_v, eps, ps);
+                                            T, 10240, h_k, h_v, eps, false, ps);
             kernels::launch_gdn_verify_step_norm(gdn_state_[l],
                                                  v_gdn_h_[l], v_gdn_h_[l] + qk, v_gdn_h_[l] + 2 * qk,
                                                  10240, h_k,
@@ -4705,7 +4705,7 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
                                                 static_cast<const float*>(lw.ssm_dt_bias.ptr),
                                                 static_cast<const float*>(lw.ssm_a.ptr),
                                                 v_gdn_gate_[l], v_gdn_beta_[l], vb_gdn_ctr_,
-                                                T, 10240, h_k, h_v, eps, ps);
+                                                T, 10240, h_k, h_v, eps, true, ps);
                 kernels::launch_gdn_verify_step_norm(gdn_state_[l],
                                                      v_gdn_exp_[l], v_gdn_exp_[l] + V, v_gdn_exp_[l] + 2 * V,
                                                      size_t(Cexp), h_v,
