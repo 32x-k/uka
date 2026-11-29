@@ -203,6 +203,11 @@ void UkaEngine::unload() {
     d_tok_hist_ = nullptr;
     d_pen_logits_ = nullptr;
     d_hist_ops_ = nullptr;
+    ckpt_store_.clear();
+    if (ckpt_stage_) {
+        hipHostFree(ckpt_stage_);
+        ckpt_stage_ = nullptr;
+    }
     model_.close();
     rt_.shutdown();
 }
@@ -1421,6 +1426,21 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
             hipSetDevice(rt_.primary().id);
         }
     }
+    // Single-Sequence Checkpoint Cache RAM budgets (0 MiB disables checkpoint saves)
+    {
+        size_t ckpt_mb = CheckpointStore::kDefaultMaxBytes >> 20;
+        size_t ckpt_slots = CheckpointStore::kDefaultMaxSlots;
+        if (const char* e = std::getenv("UKA_CKPT_MAX_MB")) {
+            const long v = std::atol(e);
+            ckpt_mb = (v > 0) ? static_cast<size_t>(v) : 0;
+        }
+        if (const char* e = std::getenv("UKA_CKPT_MAX_SLOTS")) {
+            const long v = std::atol(e);
+            if (v > 0) ckpt_slots = static_cast<size_t>(v);
+        }
+        ckpt_store_.set_max_bytes(ckpt_mb << 20);
+        ckpt_store_.set_max_slots(ckpt_slots);
+    }
     reset_state();
     build_graphs();
     std::fprintf(stderr, "[uka] Model ready (HIP Graphs: %s).\n", graphs_ready_ ? "ON" : "OFF");
@@ -1896,6 +1916,292 @@ void UkaEngine::reset_state() {
     if (suffix_drafter_) suffix_drafter_->reset();
 }
 
+bool UkaEngine::ensure_ckpt_stage(std::string& err) {
+    if (ckpt_stage_) return true;
+    hipError_t st = hipHostMalloc(&ckpt_stage_, kCkptStageBytes, hipHostMallocDefault);
+    if (st != hipSuccess) {
+        err = std::string("checkpoint stage hipHostMalloc failed: ") + hipGetErrorString(st);
+        return false;
+    }
+    return true;
+}
+
+// Chunked D2H into pageable host memory via the pinned staging buffer (~4-5 GB/s
+// effective on OCuLink vs ~2-3 GB/s for direct pageable copies).
+bool UkaEngine::ckpt_d2h(uint8_t* dst_host, const void* src_dev, size_t bytes, hipStream_t ps, std::string& err) {
+    const uint8_t* src = static_cast<const uint8_t*>(src_dev);
+    for (size_t off = 0; off < bytes; off += kCkptStageBytes) {
+        const size_t n = std::min(kCkptStageBytes, bytes - off);
+        hipError_t st = hipMemcpyAsync(ckpt_stage_, src + off, n, hipMemcpyDeviceToHost, ps);
+        if (st == hipSuccess) st = hipStreamSynchronize(ps);
+        if (st != hipSuccess) {
+            err = std::string("checkpoint D2H failed: ") + hipGetErrorString(st);
+            return false;
+        }
+        std::memcpy(dst_host + off, ckpt_stage_, n);
+    }
+    return true;
+}
+
+bool UkaEngine::ckpt_h2d(void* dst_dev, const uint8_t* src_host, size_t bytes, hipStream_t ps, std::string& err) {
+    uint8_t* dst = static_cast<uint8_t*>(dst_dev);
+    for (size_t off = 0; off < bytes; off += kCkptStageBytes) {
+        const size_t n = std::min(kCkptStageBytes, bytes - off);
+        std::memcpy(ckpt_stage_, src_host + off, n);
+        hipError_t st = hipMemcpyAsync(dst + off, ckpt_stage_, n, hipMemcpyHostToDevice, ps);
+        if (st == hipSuccess) st = hipStreamSynchronize(ps); // stage-reuse barrier
+        if (st != hipSuccess) {
+            err = std::string("checkpoint H2D failed: ") + hipGetErrorString(st);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int32_t next_token_hint, bool had_vision) {
+    if (layers_.empty()) {
+        err = "save_checkpoint requires a loaded model";
+        return false;
+    }
+    if (cached_tokens_.size() != static_cast<size_t>(cur_pos_)) {
+        err = "save_checkpoint: engine state inconsistent (cur_pos != cached tokens)";
+        return false;
+    }
+    if (!ensure_ckpt_stage(err)) return false;
+    hipSetDevice(rt_.primary().id);
+    hipStream_t ps = rt_.primary_stream();
+    const auto& cfg = model_.config();
+    const int n_layers = static_cast<int>(layers_.size());
+    const size_t n_kv = cfg.head_count_kv;
+    const size_t pos = static_cast<size_t>(cur_pos_);
+
+    SequenceCheckpoint ck;
+    char auto_key[32];
+    if (key_in.empty()) {
+        std::snprintf(auto_key, sizeof(auto_key), "auto:%016llx",
+                      static_cast<unsigned long long>(ckpt_hash_tokens(cached_tokens_)));
+        ck.key = auto_key;
+    } else {
+        ck.key = key_in;
+    }
+    ck.tokens = cached_tokens_;
+    ck.cur_pos = cur_pos_;
+    ck.ple_prev[0] = ple_prev_[0];
+    ck.ple_prev[1] = ple_prev_[1];
+    ck.decode_index_valid = decode_index_valid_;
+    ck.had_vision = had_vision;
+    ck.kv_int8 = kv_int8_;
+    ck.next_token_hint = next_token_hint;
+
+    char name[64];
+    // Contiguous single-tensor dump
+    auto snap = [&](const char* fmt, int l, const void* dev, size_t bytes) -> bool {
+        CheckpointBlob b;
+        std::snprintf(name, sizeof(name), fmt, l);
+        b.name = name;
+        b.bytes.resize(bytes);
+        if (!ckpt_d2h(b.bytes.data(), dev, bytes, ps, err)) return false;
+        ck.blobs.push_back(std::move(b));
+        return true;
+    };
+    // Compact multi-head KV dump: [n_kv heads, pos rows each] (drops the max_seq tail)
+    auto snap_kv = [&](const char* fmt, int l, const void* dev, size_t head_stride_elems,
+                       size_t head_bytes, size_t elem_size) -> bool {
+        CheckpointBlob b;
+        std::snprintf(name, sizeof(name), fmt, l);
+        b.name = name;
+        b.bytes.resize(n_kv * head_bytes);
+        for (size_t h = 0; h < n_kv; ++h) {
+            const uint8_t* src = static_cast<const uint8_t*>(dev) + h * head_stride_elems * elem_size;
+            if (!ckpt_d2h(b.bytes.data() + h * head_bytes, src, head_bytes, ps, err)) return false;
+        }
+        ck.blobs.push_back(std::move(b));
+        return true;
+    };
+
+    for (int l = 0; l < n_layers; ++l) {
+        if (gdn_state_[l]) {
+            if (!snap("gdn_state[%d]", l, gdn_state_[l],
+                      size_t(cfg.ssm_state_size) * cfg.ssm_time_step_rank * cfg.ssm_state_size * sizeof(float)) ||
+                !snap("gdn_conv[%d]", l, gdn_conv_state_[l],
+                      size_t(10240) * (cfg.ssm_conv_kernel - 1) * sizeof(float))) {
+                return false;
+            }
+        }
+        const size_t kv_stride = size_t(max_seq_) * cfg.key_length;
+        const size_t pos_rows = pos * cfg.key_length;
+        if (kv_int8_) {
+            if (k_cache_q8_[l] &&
+                (!snap_kv("k_q8[%d]", l, k_cache_q8_[l], kv_stride, pos_rows, 1) ||
+                 !snap_kv("v_q8[%d]", l, v_cache_q8_[l], kv_stride, pos_rows, 1) ||
+                 !snap_kv("ks_q8[%d]", l, k_scale_q8_[l], size_t(max_seq_) * (cfg.key_length / 32),
+                          pos * (cfg.key_length / 32) * sizeof(__half), sizeof(__half)) ||
+                 !snap_kv("vs_q8[%d]", l, v_scale_q8_[l], size_t(max_seq_) * (cfg.key_length / 32),
+                          pos * (cfg.key_length / 32) * sizeof(__half), sizeof(__half)))) {
+                return false;
+            }
+        } else if (k_cache_[l] &&
+                   (!snap_kv("k[%d]", l, k_cache_[l], kv_stride, pos_rows * sizeof(__half), sizeof(__half)) ||
+                    !snap_kv("v[%d]", l, v_cache_[l], kv_stride, pos_rows * sizeof(__half), sizeof(__half)))) {
+            return false;
+        }
+        if (idx_k_cache_[l]) {
+            const size_t idx_rows = (pos + 3) >> 2; // incl. partial-block running average row
+            if (!snap("idx_k[%d]", l, idx_k_cache_[l],
+                      idx_rows * cfg.indexer_key_length * sizeof(__half))) {
+                return false;
+            }
+        }
+    }
+    if (ple_hist_dev_ &&
+        !snap("ple_hist", -1, ple_hist_dev_,
+              size_t(cfg.embedding_length) * cfg.hc_count * 9 * sizeof(float))) {
+        return false;
+    }
+    hipStreamSynchronize(ps);
+
+    const size_t bytes = ck.tokens.size() * sizeof(int32_t) +
+        [&]() { size_t s = 0; for (const auto& b : ck.blobs) s += b.bytes.size(); return s; }();
+    const std::string key = ck.key;
+    if (!ckpt_store_.put(std::move(ck))) {
+        err = "save_checkpoint: snapshot (" + std::to_string(bytes >> 20) +
+              " MiB) exceeds the UKA_CKPT_MAX_MB budget";
+        return false;
+    }
+    std::fprintf(stderr, "[uka] Checkpoint '%s' saved: pos=%d, %.1f MiB RAM (%zu slots, %.1f MiB total)\n",
+                 key.c_str(), cur_pos_, double(bytes) / (1 << 20),
+                 ckpt_store_.size(), double(ckpt_store_.total_bytes()) / (1 << 20));
+    return true;
+}
+
+bool UkaEngine::restore_checkpoint(const std::string& key, std::string& err) {
+    const SequenceCheckpoint* ck = ckpt_store_.find(key);
+    if (!ck) {
+        err = "no checkpoint '" + key + "'";
+        return false;
+    }
+    return restore_checkpoint_state_(*ck, err);
+}
+
+// H2D-restore every committed tensor + rebuild all host-derived state so the
+// engine resumes exactly at ck.cur_pos with zero drift.
+bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::string& err) {
+    if (ck.kv_int8 != kv_int8_) {
+        err = "checkpoint KV layout differs from --kv-int8 mode";
+        return false;
+    }
+    if (ck.cur_pos < 0 || ck.cur_pos > max_seq_ ||
+        ck.tokens.size() != static_cast<size_t>(ck.cur_pos)) {
+        err = "checkpoint metadata inconsistent";
+        return false;
+    }
+    if (!ensure_ckpt_stage(err)) return false;
+    hipSetDevice(rt_.primary().id);
+    hipStream_t ps = rt_.primary_stream();
+    const auto& cfg = model_.config();
+    const int n_layers = static_cast<int>(layers_.size());
+    const size_t n_kv = cfg.head_count_kv;
+    const size_t pos = static_cast<size_t>(ck.cur_pos);
+
+    std::unordered_map<std::string, const CheckpointBlob*> blobs;
+    for (const auto& b : ck.blobs) blobs[b.name] = &b;
+
+    char name[64];
+    auto load = [&](const char* fmt, int l, void* dev, size_t bytes) -> bool {
+        std::snprintf(name, sizeof(name), fmt, l);
+        auto it = blobs.find(name);
+        if (it == blobs.end() || it->second->bytes.size() != bytes) {
+            err = std::string("checkpoint blob '") + name + "' missing or wrong size";
+            return false;
+        }
+        return ckpt_h2d(dev, it->second->bytes.data(), bytes, ps, err);
+    };
+    auto load_kv = [&](const char* fmt, int l, void* dev, size_t head_stride_elems,
+                       size_t head_bytes, size_t elem_size) -> bool {
+        std::snprintf(name, sizeof(name), fmt, l);
+        auto it = blobs.find(name);
+        if (it == blobs.end() || it->second->bytes.size() != n_kv * head_bytes) {
+            err = std::string("checkpoint blob '") + name + "' missing or wrong size";
+            return false;
+        }
+        const uint8_t* src = it->second->bytes.data();
+        for (size_t h = 0; h < n_kv; ++h) {
+            uint8_t* dst = static_cast<uint8_t*>(dev) + h * head_stride_elems * elem_size;
+            if (!ckpt_h2d(dst, src + h * head_bytes, head_bytes, ps, err)) return false;
+        }
+        return true;
+    };
+
+    for (int l = 0; l < n_layers; ++l) {
+        if (gdn_state_[l] &&
+            (!load("gdn_state[%d]", l, gdn_state_[l],
+                   size_t(cfg.ssm_state_size) * cfg.ssm_time_step_rank * cfg.ssm_state_size * sizeof(float)) ||
+             !load("gdn_conv[%d]", l, gdn_conv_state_[l],
+                   size_t(10240) * (cfg.ssm_conv_kernel - 1) * sizeof(float)))) {
+            return false;
+        }
+        const size_t kv_stride = size_t(max_seq_) * cfg.key_length;
+        const size_t pos_rows = pos * cfg.key_length;
+        if (kv_int8_) {
+            if (k_cache_q8_[l] &&
+                (!load_kv("k_q8[%d]", l, k_cache_q8_[l], kv_stride, pos_rows, 1) ||
+                 !load_kv("v_q8[%d]", l, v_cache_q8_[l], kv_stride, pos_rows, 1) ||
+                 !load_kv("ks_q8[%d]", l, k_scale_q8_[l], size_t(max_seq_) * (cfg.key_length / 32),
+                          pos * (cfg.key_length / 32) * sizeof(__half), sizeof(__half)) ||
+                 !load_kv("vs_q8[%d]", l, v_scale_q8_[l], size_t(max_seq_) * (cfg.key_length / 32),
+                          pos * (cfg.key_length / 32) * sizeof(__half), sizeof(__half)))) {
+                return false;
+            }
+        } else if (k_cache_[l] &&
+                   (!load_kv("k[%d]", l, k_cache_[l], kv_stride, pos_rows * sizeof(__half), sizeof(__half)) ||
+                    !load_kv("v[%d]", l, v_cache_[l], kv_stride, pos_rows * sizeof(__half), sizeof(__half)))) {
+            return false;
+        }
+        if (idx_k_cache_[l] &&
+            !load("idx_k[%d]", l, idx_k_cache_[l],
+                  ((pos + 3) >> 2) * cfg.indexer_key_length * sizeof(__half))) {
+            return false;
+        }
+    }
+    if (ple_hist_dev_ &&
+        !load("ple_hist", -1, ple_hist_dev_,
+              size_t(cfg.embedding_length) * cfg.hc_count * 9 * sizeof(float))) {
+        return false;
+    }
+
+    // Logical state + host-side derived state
+    cur_pos_ = ck.cur_pos;
+    ple_prev_[0] = ck.ple_prev[0];
+    ple_prev_[1] = ck.ple_prev[1];
+    decode_index_valid_ = ck.decode_index_valid;
+    cached_tokens_ = ck.tokens;
+    hist_ops_.clear();
+    if (d_tok_hist_) {
+        // Rebuild the repeat-penalty window: last kRepeatHistWindow tokens, +1 each.
+        hipMemsetAsync(d_tok_hist_, 0, size_t(tok_.vocab_size()) * sizeof(uint32_t), ps);
+        const int V = static_cast<int>(tok_.vocab_size());
+        const size_t n = cached_tokens_.size();
+        const size_t beg = (n > kRepeatHistWindow) ? (n - kRepeatHistWindow) : 0;
+        for (size_t i = beg; i < n; ++i) {
+            const int32_t t = cached_tokens_[i];
+            if (t >= 0 && t < V) {
+                hist_ops_.push_back(t);
+                hist_ops_.push_back(+1);
+            }
+        }
+    }
+    hipStreamSynchronize(ps);
+    mtp_.reset();
+    dflash2_.reset();
+    if (suffix_drafter_) {
+        suffix_drafter_->reset();
+        if (!cached_tokens_.empty()) {
+            suffix_drafter_->append_tokens(cached_tokens_.data(), cached_tokens_.size());
+        }
+    }
+    return true;
+}
+
 void UkaEngine::set_sampling(const SamplingParams& sp) {
     sampling_ = sp;
     if (sp.seed != 0) {
@@ -2206,11 +2512,33 @@ bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& full_prompt_id
     }
     const bool has_vis = (vis_injs && !vis_injs->empty());
     const size_t cached_n = cached_tokens_.size();
+    size_t live_hit = 0;
     if (!has_vis && cached_n > 0 && cached_n == static_cast<size_t>(cur_pos_) &&
         cached_n < full_prompt_ids.size() &&
         std::equal(cached_tokens_.begin(), cached_tokens_.end(), full_prompt_ids.begin())) {
-        out_cache_hit_tokens = static_cast<int>(cached_n);
-        std::vector<int32_t> suffix(full_prompt_ids.begin() + cached_n, full_prompt_ids.end());
+        live_hit = cached_n;
+    }
+    // RAM checkpoint fallback: restore the stored snapshot with the longest prompt
+    // prefix when it beats the live KV state, then prefill only the suffix. An
+    // exact prompt match with a recorded next-token hint needs no prefill at all.
+    if (!has_vis) {
+        size_t ck_hit = 0;
+        const SequenceCheckpoint* ck = ckpt_store_.best_prefix_match(full_prompt_ids, ck_hit);
+        if (ck && ck_hit > live_hit) {
+            const int32_t hint = ck->next_token_hint;
+            if (!restore_checkpoint_state_(*ck, err)) return false;
+            out_cache_hit_tokens = static_cast<int>(ck_hit);
+            if (ck_hit == full_prompt_ids.size()) {
+                next_token = hint;
+                return true;
+            }
+            std::vector<int32_t> suffix(full_prompt_ids.begin() + ck_hit, full_prompt_ids.end());
+            return prefill_tokens(suffix, next_token, err, nullptr);
+        }
+    }
+    if (live_hit > 0) {
+        out_cache_hit_tokens = static_cast<int>(live_hit);
+        std::vector<int32_t> suffix(full_prompt_ids.begin() + live_hit, full_prompt_ids.end());
         return prefill_tokens(suffix, next_token, err, nullptr);
     }
     out_cache_hit_tokens = 0;

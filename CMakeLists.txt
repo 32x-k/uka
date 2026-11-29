@@ -97,3 +97,8 @@ target_compile_options(uka-suffix-test PRIVATE -O3 -Wall -Wextra)
 add_executable(uka-bandit-test src/bandit_spec_test.cpp)
 target_include_directories(uka-bandit-test PRIVATE include)
 target_compile_options(uka-bandit-test PRIVATE -O3 -Wall -Wextra)
+
+# Single-Sequence Checkpoint Cache store test (header-only, CPU-only)
+add_executable(uka-ckpt-test src/checkpoint_cache_test.cpp)
+target_include_directories(uka-ckpt-test PRIVATE include)
+target_compile_options(uka-ckpt-test PRIVATE -O3 -Wall -Wextra)
