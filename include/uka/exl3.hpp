@@ -113,6 +113,41 @@ hipError_t launch_exl3_moe_grouped_down_weighted(
     const int32_t *splits, int groups, int pairs, int splits_max, int hidden,
     const _Float16 *scratch, const int32_t *tpair, const float *trw, int T,
     int k_used, float *y, hipStream_t stream = nullptr);
+// Prefill MoE gather/scatter (slot convention: cold pairs [0,pc) then hot
+// pairs [pc,P); both buffers indexed by slot). gather copies x rows
+// x[pair_src[p]] into cold_x (pinned, 8060S-visible) or hot_x (VRAM);
+// scatter computes out[t] = sum pair_w[p]*out_row[p] over tok_off/tok_list in
+// append order — bitwise identical to the host loop.
+void launch_exl3_moe_gather(const _Float16 *x, const int32_t *pair_src,
+                            _Float16 *cold_x, _Float16 *hot_x, int pc, int p0,
+                            int pairs, int width, hipStream_t stream);
+void launch_exl3_moe_scatter(const float *cold_out, const float *hot_out,
+                             int pc, const int32_t *tok_off,
+                             const int32_t *tok_list, const float *pair_w,
+                             int T, int width, float *out, hipStream_t stream);
+// Batched per-stage dispatch over every routed hot expert for prefill: emits
+// prep -> (fp8 tiled | gemm | fused) GEMM -> epilogue launches covering all
+// pair slots [pair0, pair0+ph) in one call per projection. Each pair follows
+// the kernel path per-slice dispatch would use for its slice m, so results
+// are bitwise identical. which: 0=gate,1=up,2=down. Task lists:
+//   ata {g,row0,m<=16} per 16-row tile of m>=16 slices (fp8 tiled, gfx1201)
+//   bta {g,row0,m}    per 8..15-row slice (gemm)
+//   cpa {p}           per pair of m<8 slices (fused_reduce scatter map)
+//   cta {g,row0,16}   per 16-row tile of fp16 tiled_gemm slices (gfx1151
+//                     cold path: launch() picks tiled for m==16/64)
+//   fta {g,p0,m,c0}   per m<8 slice (gmoe_fused_rows; c0 = cpa ordinal base)
+// grp[p] maps hot pair slot p to a compact expert index into experts[];
+// path[p] is 0/1/2 as above (>=2 = untouched by grouped prep/epilogue). x is
+// the stage input (perm_x or hh), xr the per-pair rotated-input scratch
+// (stride w.cols halves per slot), y the slot-indexed fp32 output
+// (w.rows per slot).
+hipError_t launch_exl3_pf_moe_stage(
+    const Exl3Expert *experts, const int32_t *grp, const int32_t *path,
+    const int32_t *ata, int nA, const int32_t *bta, int nB, const int32_t *cpa,
+    int nC, const int32_t *cta, int nCt, const int32_t *fta, int nF, int npairs,
+    int c0_base, int which, int pair0, int ph, int rows, int cols,
+    const _Float16 *x, _Float16 *xr, float *y, hipStream_t stream,
+    int part_id = 0);
 // Pre-grows the lazily sized shared MoE/partial scratch on the current device.
 // Must be called before HIP graph capture so no allocation can ever move a
 // pointer baked into captured kernel arguments.
