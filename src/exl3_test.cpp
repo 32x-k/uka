@@ -210,6 +210,13 @@ bool run_moe(const Exl3Expert *real = nullptr) {
     check(launch_exl3_moe_down_weighted(de.p, count, hidden, scratch.p, dr.p,
                                         dy.p));
   };
+  auto launch1 = [&] {
+    check(launch_exl3_moe_gate_up_swiglu(de.p, count, ffn, dx.p, scratch.p));
+  };
+  auto launch2 = [&] {
+    check(launch_exl3_moe_down_weighted(de.p, count, hidden, scratch.p, dr.p,
+                                        dy.p));
+  };
   launch();
   std::vector<float> out(hidden);
   check(hipMemcpy(out.data(), dy.p, hidden * sizeof(float),
@@ -234,13 +241,24 @@ bool run_moe(const Exl3Expert *real = nullptr) {
   check(hipEventSynchronize(stop));
   float ms;
   check(hipEventElapsedTime(&ms, start, stop));
-  check(hipEventDestroy(start));
-  check(hipEventDestroy(stop));
+  auto time_stage = [&](auto fn) {
+    hipEventRecord(start);
+    for (int i = 0; i < 25; ++i)
+      fn();
+    hipEventRecord(stop);
+    check(hipEventSynchronize(stop));
+    float s;
+    check(hipEventElapsedTime(&s, start, stop));
+    return s * 1000 / 25;
+  };
   double cosine = dot / std::sqrt(xx * yy);
   printf("MoE experts=%d H=%d FFN=%d bpw=%.1f M=1 us=%.2f max_abs=%.8g "
-         "cosine=%.10f\n",
+         "cosine=%.10f stage1=%.2f stage2=%.2f\n",
          count, hidden, ffn, experts.front().gate.bits_x2() / 2.,
-         ms * 1000 / 25, error, cosine);
+         ms * 1000 / 25, error, cosine, time_stage(launch1),
+         time_stage(launch2));
+  check(hipEventDestroy(start));
+  check(hipEventDestroy(stop));
   return cosine > 0.9999 && (real || error < 0.0005f) && ms > 0;
 }
 // Parse real safetensors headers when the quantized checkpoint is present.

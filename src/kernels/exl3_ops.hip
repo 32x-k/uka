@@ -1,6 +1,7 @@
 #include "uka/exl3.hpp"
 #include <cstring>
 #include <hip/hip_runtime.h>
+#include <cstdlib>
 
 namespace uka {
 namespace {
@@ -182,13 +183,25 @@ template <int Rate, bool Streaming = false> struct LaneCodes {
   const uint32_t *tile;
   int lane;
   uint32_t head, tail;
+  // Issues the tile loads for a lane early so the next K step's memory
+  // latency overlaps the current decode; the shfl stays with the consumer.
+  __device__ static uint32_t prefetch_tail(const uint32_t *p, int l) {
+    return tile_tail<Rate, Streaming>(p, l);
+  }
+  __device__ void init_tail(uint32_t t) {
+    tail = t;
+    uint32_t prev = __shfl(tail, (lane + 31) % 32, 32);
+    head = (prev << (Rate * 2)) |
+           ((tail >> (Rate * 2)) & ((1u << (Rate * 2)) - 1));
+  }
   __device__ LaneCodes(const uint32_t *p, int l) : tile(p), lane(l) {
-    if constexpr (Rate <= 8) {
-      tail = tile_tail<Rate, Streaming>(tile, lane);
-      uint32_t prev = __shfl(tail, (lane + 31) % 32, 32);
-      head = (prev << (Rate * 2)) |
-             ((tail >> (Rate * 2)) & ((1u << (Rate * 2)) - 1));
-    }
+    if constexpr (Rate <= 8)
+      init_tail(prefetch_tail(tile, lane));
+  }
+  __device__ LaneCodes(const uint32_t *p, int l, uint32_t pre)
+      : tile(p), lane(l) {
+    if constexpr (Rate <= 8)
+      init_tail(pre);
   }
   __device__ uint16_t state(int j) const {
     if constexpr (Rate > 8) {
@@ -202,18 +215,22 @@ template <int Rate, bool Streaming = false> struct LaneCodes {
   }
 };
 
+// Reduces a [k0,k1) slice of the K dimension into raw dot products on wave 0
+// (four outputs per lane over the block's 128 rows). Callers apply the output
+// Hadamard and svh, both linear, so K-split partials sum correctly.
 template <int BitsX2, Exl3Codebook CB, bool Rotated = false,
           bool Streaming = false>
-__device__ float4 project(Exl3Matrix w, const half *x) {
+__device__ float4 project(Exl3Matrix w, const half *x, int k0, int k1) {
   constexpr int waves = 32, chunk = waves * 128;
   __shared__ half input[chunk];
   __shared__ float partial[waves][16];
   int lane = threadIdx.x % 32, wave = threadIdx.x / 32;
   int n = blockIdx.x * 128;
   float acc[2]{};
-  for (int base = 0; base < w.cols; base += chunk) {
+  auto trellis = static_cast<const uint32_t *>(w.trellis);
+  for (int base = k0; base < k1; base += chunk) {
     int col = base + wave * 128 + lane * 4;
-    if (col < w.cols) {
+    if (col < k1) {
       if constexpr (Rotated) {
         for (int i = 0; i < 4; ++i)
           input[col - base + i] = x[col + i];
@@ -228,15 +245,31 @@ __device__ float4 project(Exl3Matrix w, const half *x) {
       }
     }
     __syncthreads();
+    int limit = min(chunk, k1 - base);
     // Eight waves cover 128 outputs. Each group of eight takes a K slice.
-    for (int k = (wave / 8) * 16; k < min(chunk, w.cols - base); k += 64) {
-      auto tile =
-          static_cast<const uint32_t *>(w.trellis) +
-          (size_t((base + k) / 16) * (w.rows / 16) + n / 16 + wave % 8) *
-              (BitsX2 * 4);
+    auto tile_at = [&](int k) {
+      return trellis + (size_t((base + k) / 16) * (w.rows / 16) + n / 16 +
+                        wave % 8) *
+                           (BitsX2 * 4);
+    };
+    int k = (wave / 8) * 16;
+    uint32_t next = 0;
+    if constexpr (BitsX2 <= 8)
+      if (k < limit)
+        next = LaneCodes<BitsX2, Streaming>::prefetch_tail(tile_at(k), lane);
+    for (; k < limit; k += 64) {
+      auto tile = tile_at(k);
       // The MSB-first stream wraps within a tile. Align its last 32 bits
-      // to the end of this lane's eight consecutive codes.
-      LaneCodes<BitsX2, Streaming> codes(tile, lane);
+      // to the end of this lane's eight consecutive codes. For narrow codes
+      // the next step's loads issue before this step's decode.
+      uint32_t pre = 0;
+      if constexpr (BitsX2 <= 8) {
+        pre = next;
+        if (k + 64 < limit)
+          next = LaneCodes<BitsX2, Streaming>::prefetch_tail(tile_at(k + 64),
+                                                           lane);
+      }
+      LaneCodes<BitsX2, Streaming> codes(tile, lane, pre);
 #pragma unroll
       for (int side = 0; side < 2; ++side) {
 #pragma unroll
@@ -247,7 +280,8 @@ __device__ float4 project(Exl3Matrix w, const half *x) {
             weights[i] = decode<CB>(codes.state(side * 4 + r * 2 + i));
             values[i] = input[k + 2 * (lane % 4) + 8 * r + i];
           }
-          acc[side] = __builtin_amdgcn_fdot2(weights, values, acc[side], false);
+          acc[side] =
+              __builtin_amdgcn_fdot2(weights, values, acc[side], false);
         }
       }
     }
@@ -271,61 +305,131 @@ __device__ float4 project(Exl3Matrix w, const half *x) {
       for (int split = 0; split < waves / 8; ++split)
         v[i] += partial[split * 8 + out / 16][out % 16];
     }
-    v = rotate128(v, lane);
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      int col = n + lane * 4 + i;
-      v[i] *= float(static_cast<const half *>(w.svh)[col]);
-    }
   }
   __syncthreads();
   return v;
 }
 
-template <int BitsX2, Exl3Codebook CB>
-__global__ void fused(Exl3Matrix w, const half *x, float *y) {
-  float4 v =
-      project<BitsX2, CB, false, true>(w, x + size_t(blockIdx.y) * w.cols);
-  if (threadIdx.x < 32)
-    for (int i = 0; i < 4; ++i)
-      y[size_t(blockIdx.y) * w.rows + blockIdx.x * 128 + threadIdx.x * 4 + i] =
-          v[i];
+// Applies the output Hadamard and svh to a raw wave-0 partial and stores or
+// atomically accumulates the block's 128 outputs.
+template <bool Atomic>
+__device__ void emit(float4 v, const void *svh, int col, float *dst,
+                     float scale) {
+  if (threadIdx.x >= 32)
+    return;
+  v = rotate128(v, threadIdx.x);
+  for (int i = 0; i < 4; ++i) {
+    float val =
+        v[i] * float(static_cast<const half *>(svh)[col + i]) * scale;
+    if constexpr (Atomic)
+      atomicAdd(&dst[col + i], val);
+    else
+      dst[col + i] = val;
+  }
 }
 
-template <bool Rotated = false>
-__device__ float4 expert_project(Exl3Matrix w, const half *x) {
+template <int BitsX2, Exl3Codebook CB, bool Split = false>
+__global__ void fused(Exl3Matrix w, const half *x, float *y, int kslice = 0) {
+  int k0 = 0, k1 = w.cols;
+  if constexpr (Split) {
+    k0 = blockIdx.z * kslice;
+    k1 = min(w.cols, k0 + kslice);
+  }
+  float4 v = project<BitsX2, CB, false, false>(
+      w, x + size_t(blockIdx.y) * w.cols, k0, k1);
+  emit<Split>(v, w.svh, blockIdx.x * 128 + threadIdx.x * 4,
+              y + size_t(blockIdx.y) * w.rows, 1.f);
+}
+
+template <bool Rotated = false, bool Streaming = false>
+__device__ float4 expert_project(Exl3Matrix w, const half *x, int k0, int k1) {
   if (w.half_k)
-    return project<5, Exl3Codebook::MUL1, Rotated>(w, x);
-  return project<4, Exl3Codebook::MUL1, Rotated>(w, x);
+    return project<5, Exl3Codebook::MUL1, Rotated, Streaming>(w, x, k0, k1);
+  return project<4, Exl3Codebook::MUL1, Rotated, Streaming>(w, x, k0, k1);
 }
 
-__global__ void moe_gate(const Exl3Expert *experts, const half *x,
-                         half *scratch) {
-  auto e = experts[blockIdx.y];
-  float4 g = expert_project(e.gate, x);
-  float4 u = expert_project(e.up, x);
+__host__ __device__ int moe_kslice(int cols, int splits) {
+  return ((cols + splits - 1) / splits + 127) / 128 * 128;
+}
+
+// Writes raw gate/up dots for one expert FFN tile into a fp32 buffer laid out
+// gu[(split*2 + which) * count * ffn + e * ffn + col], one slot per K split so
+// no atomics or pre-zeroing are needed. blockIdx.z: even gate, odd up.
+__global__ void moe_prep(const Exl3Expert *experts, int count, int ffn,
+                         const half *x, float *gu, int splits) {
+  auto w = (blockIdx.z & 1) ? experts[blockIdx.y].up : experts[blockIdx.y].gate;
+  int k0 = (blockIdx.z >> 1) * moe_kslice(w.cols, splits);
+  if (k0 >= w.cols)
+    return;
+  float4 v = expert_project<false, false>(
+      w, x, k0, min(w.cols, k0 + moe_kslice(w.cols, splits)));
   if (threadIdx.x < 32) {
-    int col = blockIdx.x * 128 + threadIdx.x * 4;
+    float *dst = gu + (size_t(blockIdx.z >> 1) * 2 + (blockIdx.z & 1)) * count *
+                          ffn +
+                 size_t(blockIdx.y) * ffn + blockIdx.x * 128 + threadIdx.x * 4;
     for (int i = 0; i < 4; ++i)
-      g[i] = (g[i] / (1.f + expf(-g[i]))) * u[i] *
-             float(static_cast<const half *>(e.down.suh)[col + i]);
-    g = rotate128(g, threadIdx.x);
-    for (int i = 0; i < 4; ++i)
-      scratch[size_t(blockIdx.y) * e.down.cols + col + i] = g[i];
+      dst[i] = v[i];
   }
 }
 
-__global__ void moe_down(const Exl3Expert *experts, int count,
-                         const half *scratch, const float *router, float *y) {
-  float4 sum{};
-  for (int e = 0; e < count; ++e) {
-    auto w = experts[e].down;
-    float4 v = expert_project<true>(w, scratch + size_t(e) * w.cols);
-    sum += v * router[e];
+// Applies the output Hadamards, svh scales and silu(gate)*up*suh(down), then
+// rotates into the down projection's input domain. One wave per 128-FFN tile.
+__global__ void moe_swiglu(const Exl3Expert *experts, int count, int ffn,
+                           const float *gu, half *scratch, int splits) {
+  int lane = threadIdx.x % 32;
+  int tiles = ffn / 128;
+  int tile = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  if (tile >= count * tiles)
+    return;
+  int e = tile / tiles, t = tile % tiles;
+  auto &w = experts[e];
+  int live = (w.gate.cols + moe_kslice(w.gate.cols, splits) - 1) /
+             moe_kslice(w.gate.cols, splits);
+  const float *base = gu + size_t(e) * ffn + t * 128 + lane * 4;
+  float4 gv{}, uv{};
+  for (int s = 0; s < live; ++s) {
+    const float *g = base + size_t(s) * 2 * count * ffn;
+    const float *u = g + size_t(count) * ffn;
+    for (int i = 0; i < 4; ++i) {
+      gv[i] += g[i];
+      uv[i] += u[i];
+    }
   }
-  if (threadIdx.x < 32)
-    for (int i = 0; i < 4; ++i)
-      y[blockIdx.x * 128 + threadIdx.x * 4 + i] = sum[i];
+  gv = rotate128(gv, lane);
+  uv = rotate128(uv, lane);
+  int col = t * 128 + lane * 4;
+  auto sg = static_cast<const half *>(w.gate.svh);
+  auto su = static_cast<const half *>(w.up.svh);
+  auto sd = static_cast<const half *>(w.down.suh);
+  float4 h;
+  for (int i = 0; i < 4; ++i) {
+    float gg = gv[i] * float(sg[col + i]);
+    float uu = uv[i] * float(su[col + i]);
+    h[i] = gg / (1.f + expf(-gg)) * uu * float(sd[col + i]);
+  }
+  h = rotate128(h, lane);
+  for (int i = 0; i < 4; ++i)
+    scratch[size_t(e) * w.down.cols + col + i] = h[i];
+}
+
+// One block per (output tile, expert, K split). Linear epilogue means split
+// partials accumulate atomically after rotation and the router weight.
+__global__ void moe_down(const Exl3Expert *experts, int count,
+                         const half *scratch, const float *router, float *y,
+                         int splits) {
+  auto w = experts[blockIdx.y].down;
+  int kslice = ((w.cols + splits - 1) / splits + 127) / 128 * 128;
+  int k0 = blockIdx.z * kslice;
+  if (k0 >= w.cols)
+    return;
+  float4 v = expert_project<true, false>(w, scratch + size_t(blockIdx.y) * w.cols,
+                                        k0, min(w.cols, k0 + kslice));
+  if (count * splits > 1)
+    emit<true>(v, w.svh, blockIdx.x * 128 + threadIdx.x * 4, y,
+               router[blockIdx.y]);
+  else
+    emit<false>(v, w.svh, blockIdx.x * 128 + threadIdx.x * 4, y,
+                router[blockIdx.y]);
 }
 
 template <class F> void dispatch_rate(int bits_x2, F f) {
@@ -354,11 +458,65 @@ template <class F> void dispatch_rate(int bits_x2, F f) {
   }
 }
 
+__global__ void zero_f32(float *p, size_t n) {
+  size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n)
+    p[i] = 0.f;
+}
+
+// M=1 GEMV launches far too few workgroups on 64 CUs when rows/128*m is small,
+// so the K dimension is split across blockIdx.z and reduced with atomics.
+// Target ~160 blocks; keep each split at least 256 K-elements to amortize the
+// per-block staging and epilogue.
+int pick_splits(int blocks, int cols, int target = 160) {
+  if (blocks >= target || cols < 256)
+    return 1;
+  int splits = (target + blocks - 1) / blocks;
+  int bound = cols / 256;
+  if (splits > bound)
+    splits = bound;
+  return splits > 32 ? 32 : splits;
+}
+
 template <Exl3Codebook CB>
 void launch_fused(Exl3Matrix w, const half *x, float *y, int m, hipStream_t s) {
+  int splits = pick_splits((w.rows / 128) * m, w.cols);
+  if (const char *e = getenv("UKA_SPLITS"))
+    splits = atoi(e) < 1 ? 1 : atoi(e);
+  int kslice = ((w.cols + splits - 1) / splits + 127) / 128 * 128;
+  unsigned z = (w.cols + kslice - 1) / kslice;
+  if (z > 1) {
+    size_t n = size_t(m) * w.rows;
+    zero_f32<<<(unsigned(n) + 255) / 256, 256, 0, s>>>(y, n);
+  }
   dispatch_rate(w.bits_x2(), [&]<int Rate>() {
-    fused<Rate, CB><<<dim3(w.rows / 128, m), 1024, 0, s>>>(w, x, y);
+    if (z > 1)
+      fused<Rate, CB, true><<<dim3(w.rows / 128, m, z), 1024, 0, s>>>(w, x, y,
+                                                                     kslice);
+    else
+      fused<Rate, CB><<<dim3(w.rows / 128, m), 1024, 0, s>>>(w, x, y, 0);
   });
+}
+
+// Lazily grown fp32 gate/up dot buffer for the fused MoE epilogue (the API's
+// fp16 scratch is only count*ffn halves, too small for raw dot pairs).
+float *moe_buffer(size_t floats) {
+  static float *buf[16];
+  static size_t cap[16];
+  int dev;
+  if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 16)
+    return nullptr;
+  if (cap[dev] < floats) {
+    if (buf[dev])
+      hipFree(buf[dev]);
+    if (hipMalloc(&buf[dev], floats * sizeof(float)) != hipSuccess) {
+      buf[dev] = nullptr;
+      cap[dev] = 0;
+      return nullptr;
+    }
+    cap[dev] = floats;
+  }
+  return buf[dev];
 }
 
 #if defined(__gfx1151__)
@@ -589,7 +747,17 @@ hipError_t launch_exl3_moe_gate_up_swiglu(const Exl3Expert *experts, int count,
                                           hipStream_t stream) {
   if (!experts || count <= 0 || ffn <= 0 || ffn % 128 || !x || !scratch)
     return hipErrorInvalidValue;
-  moe_gate<<<dim3(ffn / 128, count), 1024, 0, stream>>>(experts, x, scratch);
+  int splits = pick_splits((ffn / 128) * count * 2, 4096, 640);
+  if (const char *e = getenv("UKA_PREP_SPLITS"))
+    splits = atoi(e) < 1 ? 1 : atoi(e);
+  float *gu = moe_buffer(2 * size_t(splits) * count * ffn);
+  if (!gu)
+    return hipErrorMemoryAllocation;
+  moe_prep<<<dim3(ffn / 128, count, 2 * splits), 1024, 0, stream>>>(
+      experts, count, ffn, x, gu, splits);
+  int tiles = count * (ffn / 128);
+  moe_swiglu<<<(tiles + 7) / 8, 256, 0, stream>>>(experts, count, ffn, gu,
+                                                  scratch, splits);
   return hipGetLastError();
 }
 hipError_t launch_exl3_moe_down_weighted(const Exl3Expert *experts, int count,
@@ -599,8 +767,18 @@ hipError_t launch_exl3_moe_down_weighted(const Exl3Expert *experts, int count,
   if (!experts || count <= 0 || hidden <= 0 || hidden % 128 || !scratch ||
       !router || !y)
     return hipErrorInvalidValue;
-  moe_down<<<hidden / 128, 1024, 0, stream>>>(experts, count, scratch, router,
-                                              y);
+  int splits = pick_splits((hidden / 128) * count, 4096);
+  if (const char *e = getenv("UKA_DOWN_SPLITS"))
+    splits = atoi(e) < 1 ? 1 : atoi(e);
+  if (count * splits > 1) {
+    size_t n = hidden;
+    zero_f32<<<(unsigned(n) + 255) / 256, 256, 0, stream>>>(y, n);
+    auto err = hipGetLastError();
+    if (err != hipSuccess)
+      return err;
+  }
+  moe_down<<<dim3(hidden / 128, count, splits), 1024, 0, stream>>>(
+      experts, count, scratch, router, y, splits);
   return hipGetLastError();
 }
 } // namespace uka
