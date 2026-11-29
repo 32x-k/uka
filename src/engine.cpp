@@ -2589,10 +2589,15 @@ bool UkaEngine::ensure_prefill_scratch(int max_T, std::string& err) {
                    !alloc_tmp(S.exl3_idx, size_t(max_T) * (cfg.indexer_head_count + 1) * cfg.indexer_key_length) ||
                    !alloc_tmp(S.exl3_perm_x, max_pairs * cfg.embedding_length) ||
                    !alloc_tmp(S.exl3_perm_out, max_pairs * cfg.embedding_length) ||
-                   !alloc_tmp(S.moe_meta, 6 * max_pairs + size_t(max_T) + 1 +
-                                            3 * (max_pairs / 16 + n_exp) +
-                                            7 * (n_exp + max_pairs / 64 + 8)) ||
-                   !alloc_tmp(S.moe_exp, n_exp)))) {
+                   !alloc_tmp(S.moe_meta, size_t(Exl3MoeMeta{
+                                  int(max_pairs), max_T,
+                                  int(max_pairs) / 16 + n_exp,
+                                  n_exp + int(max_pairs) / 64 + 8}.total())) ||
+                   !alloc_tmp(S.moe_exp, n_exp) ||
+                   !alloc_tmp(S.dev_hot, n_exp) ||
+                   !alloc_tmp(S.dev_exp, n_exp) ||
+                   !alloc_tmp(S.moe_scratch, n_exp + size_t(max_T) +
+                                           17 * n_exp + max_pairs)))) {
         free_prefill_scratch();
         return false;
     }
@@ -3533,10 +3538,36 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             kernels::launch_shared_gate_scale_batch(b_mixed, static_cast<const float*>(lw.ffn_gate_inp_shexp.ptr), f_sh_out, fT, H, ps);
             pf_mark(pf_ev_sh);
             if (prof) pf_t_bucket = now_ms();
-            if (gpu_moe_enabled) hipEventSynchronize(pf_ev_router_);
-            else                 hipStreamSynchronize(ps);
+            // Device-side routing-table build: when every cold expert is
+            // grouped-dispatchable (no path3 slices) and no debug feature
+            // needs host-side routing data, the pair slots / task lists /
+            // counts / split are produced on-stream — no router sync, no
+            // bucketing, no meta H2D on the host.
+            bool moe_psl_free = true;
+            for (const auto& e : lw.exl3_experts) {
+                const bool mul1 = e.gate.cb == Exl3Codebook::MUL1 &&
+                                  e.up.cb == Exl3Codebook::MUL1 &&
+                                  e.down.cb == Exl3Codebook::MUL1;
+                const bool r45 = (e.gate.bits_x2() == 4 || e.gate.bits_x2() == 5) &&
+                                 (e.up.bits_x2() == 4 || e.up.bits_x2() == 5) &&
+                                 (e.down.bits_x2() == 4 || e.down.bits_x2() == 5);
+                if (!(mul1 && r45)) { moe_psl_free = false; break; }
+            }
+            const bool gpu_meta = gpu_moe_enabled && moe_psl_free &&
+                rt_.has_helper() &&
+                (rt_.helper().arch.rfind("gfx1151", 0) == 0 ||
+                 rt_.helper().arch.rfind("gfx1201", 0) == 0) &&
+                rt_.primary().arch.rfind("gfx1201", 0) == 0 &&
+                !expert_trace_fp_ && !getenv("UKA_NO_GPU_META") &&
+                !getenv("UKA_COLD_PRUNE");
+            if (gpu_moe_enabled && !gpu_meta) hipEventSynchronize(pf_ev_router_);
+            else if (!gpu_moe_enabled)        hipStreamSynchronize(ps);
             if (prof) { pf_rt_ts.push_back(now_ms()); pf_host_wait += pf_rt_ts.back() - pf_t_bucket; pf_t_bucket = pf_rt_ts.back(); }
 
+            int pc = 0, ph = 0, P = 0, cold_p0_2 = 0;
+            hot_slices.clear();
+            cold_slices.clear();
+            if (!gpu_moe_enabled || !gpu_meta) {
             // Group routed (token, weight) pairs by expert: cold (8060S UMA) slices
             // first, hot (R9700 VRAM) slices after — each expert gets one batched GEMM.
             for (auto& b : buckets) b.clear();
@@ -3553,15 +3584,12 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     }
                 }
             }
-            int pc = 0, ph = 0;
             for (int eid = 0; eid < n_exp; ++eid) {
                 if (buckets[eid].empty()) continue;
                 if (lw.hot_slot[eid] >= 0) ph += static_cast<int>(buckets[eid].size());
                 else                       pc += static_cast<int>(buckets[eid].size());
             }
-            const int P = pc + ph;
-            hot_slices.clear();
-            cold_slices.clear();
+            P = pc + ph;
             // Slots are ordered cold-slices-first ([0,pc) cold, [pc,P) hot), but
             // experts are visited in eid order — pair metadata must be indexed by
             // the assigned slot, not append order, or gather/scatter cross pairs.
@@ -3594,51 +3622,72 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                 }
                 std::fputc('\n', expert_trace_fp_);
             }
+            } // !gpu_moe_enabled || !gpu_meta
             if (gpu_moe_enabled) {
                 // Peer access (enabled once at init) lets the 8060S gather
                 // cold rows straight out of dev0 b_xfp16 and write cold
                 // outputs straight into dev0 exl3_perm_out (cold slots [0,pc)
                 // are unused by hot experts), so the scatter reads VRAM
                 // instead of pinned over OCuLink.
-                const bool p2p_ok = pf_p2p_ok_;
-                // Pack pair metadata: [src P | w P | list P | off fT+1 | grp P |
-                //   path P | ata 3*capA | bta 3*capB | cpa P | fta 4*capB |
-                //   cbta 3*capB | ccpa P | cta 3*capA | cfta 4*capB]
-                // grp/path cover every slot: [0,pc) index the cold expert table,
-                // [pc,P) the hot table — hot kernels only read hot slots and the
-                // 8060S grouped kernels only read cold slots (via pinned VA).
-                const int capA = P / 16 + n_exp;
-                // Cold gemm slices emit one cbta task per 64 rows, so a slice
-                // with m>64 contributes multiple tasks: nBc <= n_exp + P/64.
-                const int capB = n_exp + P / 64 + 8;
-                // dev1 grouped kernels dereference the pinned task lists at
-                // kernel-run time, not launch time. Without a fence, the host
-                // would rewrite them while last layers' cold work is still
-                // queued. Alternate two generations and only overwrite one
-                // after the cold dispatch from two layers ago has drained.
-                const int mgen = l & 1;
-                if (pf_ev_meta_[0][0]) {
+                const bool p2p_ok = pf_p2p_ok_ && !gpu_meta;
+                const Exl3MoeMeta lay{int(max_pairs), max_T,
+                                      int(max_pairs) / 16 + n_exp,
+                                      n_exp + int(max_pairs) / 64 + 8};
+                // Pack pair metadata: [src MP | w MP | list MP | off MT+1 |
+                //   grp MP | path MP | ata 3capA | bta 3capB | cpa MP |
+                //   fta 4capB | cbta 3capB | ccpa MP | cta 3capA | cfta 4capB |
+                //   hdr 32] at static Exl3MoeMeta offsets (same layout in dev0
+                //   VRAM and pinned, each device reads only its own sections).
+                const int mgen = gpu_meta ? 0 : (l & 1);
+                if (!gpu_meta && pf_ev_meta_[0][0]) {
+                    // dev1 grouped kernels dereference the pinned task lists at
+                    // kernel-run time, not launch time. Without a fence, the
+                    // host would rewrite them while last layers' cold work is
+                    // still queued. Alternate two generations and only
+                    // overwrite one after the cold dispatch from two layers
+                    // ago has drained. (The device build is stream-ordered
+                    // through ps and needs no parity fence.)
                     hipEventSynchronize(pf_ev_meta_[mgen][0]);
                     hipEventSynchronize(pf_ev_meta_[mgen][1]);
                 }
-                const size_t meta_ints = 7 * max_pairs + size_t(max_T) + 1 +
-                    6 * (max_pairs / 16 + n_exp) + 14 * (n_exp + max_pairs / 64 + 8);
+                const size_t meta_ints = size_t(lay.total());
                 int32_t* sh_meta_g = sh_meta + mgen * meta_ints;
                 Exl3Expert* sh_exp_g = sh_exp + size_t(mgen) * n_exp;
-                int32_t* m_src  = sh_meta_g;
-                float*   m_w    = reinterpret_cast<float*>(sh_meta_g + P);
-                int32_t* m_list = sh_meta_g + 2 * P;
-                int32_t* m_off  = sh_meta_g + 3 * P;
-                int32_t* m_grp  = m_off + fT + 1;
-                int32_t* m_path = m_grp + P;
-                int32_t* m_ata  = m_path + P;
-                int32_t* m_bta  = m_ata + 3 * capA;
-                int32_t* m_cpa  = m_bta + 3 * capB;
-                int32_t* m_fta  = m_cpa + P;
-                int32_t* m_cbta = m_fta + 4 * capB;
-                int32_t* m_ccpa = m_cbta + 3 * capB;
-                int32_t* m_cta  = m_ccpa + P;
-                int32_t* m_cfta = m_cta + 3 * capA;
+                int32_t* m_src  = sh_meta_g + lay.o_src();
+                float*   m_w    = reinterpret_cast<float*>(sh_meta_g + lay.o_w());
+                int32_t* m_list = sh_meta_g + lay.o_list();
+                int32_t* m_off  = sh_meta_g + lay.o_off();
+                int32_t* m_grp  = sh_meta_g + lay.o_grp();
+                int32_t* m_path = sh_meta_g + lay.o_path();
+                int32_t* m_ata  = sh_meta_g + lay.o_ata();
+                int32_t* m_bta  = sh_meta_g + lay.o_bta();
+                int32_t* m_cpa  = sh_meta_g + lay.o_cpa();
+                int32_t* m_fta  = sh_meta_g + lay.o_fta();
+                int32_t* m_cbta = sh_meta_g + lay.o_cbta();
+                int32_t* m_ccpa = sh_meta_g + lay.o_ccpa();
+                int32_t* m_cta  = sh_meta_g + lay.o_cta();
+                int32_t* m_cfta = sh_meta_g + lay.o_cfta();
+                int32_t* m_hdr  = sh_meta_g + lay.o_hdr();
+                if (gpu_meta) {
+                    // Stream-ordered table build on dev0 — writes dev0 meta
+                    // and the pinned cold sections dev1 reads.
+                    hipMemcpyAsync(S.dev_hot, lw.hot_slot.data(),
+                                   size_t(n_exp) * sizeof(int32_t),
+                                   hipMemcpyHostToDevice, ps);
+                    hipMemcpyAsync(S.dev_exp, lw.exl3_experts.data(),
+                                   size_t(n_exp) * sizeof(Exl3Expert),
+                                   hipMemcpyHostToDevice, ps);
+                    if (launch_exl3_moe_meta_build(
+                            to_d0(sh_rids), to_d0(sh_rw), fT, k_used, n_exp,
+                            S.dev_hot, S.dev_exp, S.moe_meta,
+                            to_d0(sh_meta_g), S.moe_exp, to_d0(sh_exp_g),
+                            S.moe_scratch, lay, ps) != hipSuccess) {
+                        err = "EXL3 MoE meta build launch failed";
+                        return false;
+                    }
+                    // Host does not learn pc/ph/P: consumers read the hdr.
+                }
+                if (!gpu_meta) {
                 int acc = 0;
                 for (int t = 0; t < fT; ++t) {
                     m_off[t] = acc;
@@ -3683,7 +3732,6 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                 // rough decode cost, not pairs: a gemm/tiled task decodes the
                 // full weight matrix via weight() while a fused slice shares
                 // one decode over its <=8 rows — approx 2:1.
-                int cold_p0_2 = 0, nBc1 = 0, nCc1 = 0, nCt1 = 0, nFc1 = 0;
                 cold_psl.clear();
                 // First pass: total weighted cost to find the midpoint.
                 int ccost = 0;
@@ -3692,10 +3740,8 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                 int cacc = 0;
                 for (const Slice& sl : cold_slices) {
                     const int wgt = sl.m >= 8 ? 2 : 1;
-                    if (!cold_p0_2 && ccost > 0 && cacc >= ccost / 2 && cacc > 0) {
+                    if (!cold_p0_2 && ccost > 0 && cacc >= ccost / 2 && cacc > 0)
                         cold_p0_2 = sl.p0;
-                        nBc1 = nBc; nCc1 = nCc; nCt1 = nCt; nFc1 = nFc;
-                    }
                     cacc += wgt;
                     const Exl3Expert& e = lw.exl3_experts[sl.eid];
                     const bool mul1 = e.gate.cb == Exl3Codebook::MUL1 &&
@@ -3709,8 +3755,10 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     else if (sl.m == 16 || sl.m == 64)
                                                mpath = (mul1 && r45) ? 1 : 3;
                     else                       mpath = 1;
-                    if (mpath == 3) cold_psl.push_back(sl);
-                    else {
+                    if (mpath == 3) {
+                        cold_psl.push_back(sl);
+                        for (int p = sl.p0; p < sl.p0 + sl.m; ++p) { m_grp[p] = -1; m_path[p] = 3; }
+                    } else {
                         const int g = nG++;
                         sh_exp_g[g] = e;
                         for (int p = sl.p0; p < sl.p0 + sl.m; ++p) { m_grp[p] = g; m_path[p] = mpath; }
@@ -3733,55 +3781,51 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     }
                 }
                 if (prof) { pf_host_meta += now_ms() - pf_t_meta; pf_nA += nA; pf_nB += nB; pf_nC += nC; pf_nBc += nBc; pf_nCc += nCc; pf_nCt += nCt; pf_nF += nF; pf_nFc += nFc; }
-                if (getenv("UKA_TRACE_MOE")) {
-                    int maxh = 0, maxc = 0;
-                    for (auto& s : hot_slices) maxh = std::max(maxh, s.m);
-                    for (auto& s : cold_slices) maxc = std::max(maxc, s.m);
-                    std::fprintf(stderr, "[moe-trace] l=%d fT=%d P=%d pc=%d ph=%d hslices=%zu cslices=%zu maxh=%d maxc=%d | A=%d B=%d C=%d F=%d cB=%d cC=%d cT=%d cF=%d psl=%zu split=%d\n",
-                                 l, fT, P, pc, ph, hot_slices.size(), cold_slices.size(), maxh, maxc,
-                                 nA, nB, nC, nF, nBc, nCc, nCt, nFc, cold_psl.size(), cold_p0_2);
-                    const char* tl = getenv("UKA_TRACE_MOE_L");
-                    if (tl && l == atoi(tl)) {
-                        for (auto& s : cold_slices)
-                            std::fprintf(stderr, "  [cold] p0=%d m=%d e=%d\n", s.p0, s.m, s.eid);
-                    }
-                }
+                // hdr mirrors what the device build emits — the grouped
+                // kernels read all counts/split from it.
+                m_hdr[kMoePc] = pc; m_hdr[kMoePh] = ph;
+                m_hdr[kMoeNa] = nA; m_hdr[kMoeNb] = nB;
+                m_hdr[kMoeNc] = nC; m_hdr[kMoeNf] = nF;
+                m_hdr[kMoeNbc] = nBc; m_hdr[kMoeNcc] = nCc;
+                m_hdr[kMoeNct] = nCt; m_hdr[kMoeNfc] = nFc;
+                m_hdr[kMoeSp] = cold_p0_2; m_hdr[kMoeP] = P;
+                m_hdr[kMoeNg] = nG;
                 hipMemcpyAsync(S.moe_meta, sh_meta_g,
-                               size_t(6 * P + fT + 1 + 3 * capA + 7 * capB) * sizeof(int32_t),
+                               size_t(lay.o_cbta()) * sizeof(int32_t),
                                hipMemcpyHostToDevice, ps);
+                hipMemcpyAsync(S.moe_meta + lay.o_hdr(), m_hdr,
+                               32 * sizeof(int32_t), hipMemcpyHostToDevice, ps);
                 if (nG > 0)
                     hipMemcpyAsync(S.moe_exp, sh_exp_g, size_t(nG) * sizeof(Exl3Expert),
                                    hipMemcpyHostToDevice, ps);
-                const int32_t* d_src  = S.moe_meta;
-                const float*   d_w    = reinterpret_cast<const float*>(S.moe_meta + P);
-                const int32_t* d_list = S.moe_meta + 2 * P;
-                const int32_t* d_off  = S.moe_meta + 3 * P;
-                const int32_t* d_grp  = d_off + fT + 1;
-                const int32_t* d_path = d_grp + P;
-                const int32_t* d_ata  = d_path + P;
-                const int32_t* d_bta  = d_ata + 3 * capA;
-                const int32_t* d_cpa  = d_bta + 3 * capB;
-                const int32_t* d_fta  = d_cpa + P;
+                } // !gpu_meta
+                const int32_t* d_src  = S.moe_meta + lay.o_src();
+                const float*   d_w    = reinterpret_cast<const float*>(S.moe_meta + lay.o_w());
+                const int32_t* d_list = S.moe_meta + lay.o_list();
+                const int32_t* d_off  = S.moe_meta + lay.o_off();
+                const int32_t* d_grp  = S.moe_meta + lay.o_grp();
+                const int32_t* d_path = S.moe_meta + lay.o_path();
+                const int32_t* d_ata  = S.moe_meta + lay.o_ata();
+                const int32_t* d_bta  = S.moe_meta + lay.o_bta();
+                const int32_t* d_cpa  = S.moe_meta + lay.o_cpa();
+                const int32_t* d_fta  = S.moe_meta + lay.o_fta();
+                const int32_t* d_hdr  = S.moe_meta + lay.o_hdr();
+                const int32_t* m_hdr_p = sh_meta_g + lay.o_hdr();
                 // GPU gather: hot slots -> VRAM. With peer access the 8060S
                 // gathers its own cold rows from b_xfp16; without it this one
                 // kernel covers cold -> pinned as well.
                 const int g0 = p2p_ok ? pc : 0;
-                if (P - g0 > 0)
+                if (gpu_meta || P - g0 > 0)
                     launch_exl3_moe_gather(reinterpret_cast<const _Float16*>(b_xfp16), d_src,
                                            reinterpret_cast<_Float16*>(to_d0(sh_perm_x)),
-                                           reinterpret_cast<_Float16*>(S.exl3_perm_x), pc, g0, P - g0, H, ps);
+                                           reinterpret_cast<_Float16*>(S.exl3_perm_x), d_hdr, g0,
+                                           gpu_meta ? int(max_pairs) : P - g0, H, ps);
                 if (!p2p_ok) hipEventRecord(pf_ev_gather_, ps);
                 pf_mark(pf_ev_gat);
-                if (const char* xl = getenv("UKA_DUMP_X_L"); xl && l == atoi(xl)) {
-                    hipStreamSynchronize(ps);
-                    std::FILE* fp = std::fopen(getenv("UKA_DUMP_X"), "wb");
-                    std::fwrite(sh_perm_x, sizeof(__half), size_t(pc) * H, fp);
-                    std::fclose(fp);
-                }
 
                 // 8060S Cold Experts first (overlaps R9700 hot work); everything is UMA.
                 bool cold_two = false;
-                if (pc > 0) {
+                if (pc > 0 || gpu_meta) {
                     if (!rt_.has_helper()) { err = "EXL3 cold experts require the 8060S helper"; return false; }
                     hipSetDevice(rt_.helper().id);
                     // Second helper stream: the two cold chunks' gu->sw->down
@@ -3816,14 +3860,10 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     const int32_t* ccta  = to_d1(m_cta);
                     const int32_t* cfta  = to_d1(m_cfta);
                     const Exl3Expert* cexp = to_d1(sh_exp_g);
-                    static hipEvent_t t_ev_gu = nullptr, t_ev_sw = nullptr;
-                    if (!t_ev_gu) {
-                        hipEventCreateWithFlags(&t_ev_gu, hipEventDisableTiming);
-                        hipEventCreateWithFlags(&t_ev_sw, hipEventDisableTiming);
-                    }
+                    const int32_t* chdr  = to_d1(m_hdr_p);
                     if (grouped_cold) {
                         pf_mark(pf_ev_cs, hs);
-                        cold_two = cold_p0_2 > 0 && !getenv("UKA_NO_COLD2");
+                        cold_two = gpu_meta || cold_p0_2 > 0;
                         if (p2p_ok) {
                             // Each stream gathers its own chunk's rows over
                             // P2P (m_src is host-written pinned, b_xfp16 dev0).
@@ -3833,87 +3873,85 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                                 reinterpret_cast<const _Float16*>(b_xfp16),
                                 to_d1(m_src),
                                 reinterpret_cast<_Float16*>(to_d1(sh_perm_x)),
-                                nullptr, pc, 0, gc1, H, hs);
+                                nullptr, to_d1(m_hdr_p), 0, gc1, H, hs);
                             if (cold_two) {
                                 hipStreamWaitEvent(hs2, pf_ev_router_, 0);
                                 launch_exl3_moe_gather(
                                     reinterpret_cast<const _Float16*>(b_xfp16),
                                     to_d1(m_src),
                                     reinterpret_cast<_Float16*>(to_d1(sh_perm_x)),
-                                    nullptr, pc, gc1, pc - gc1, H, hs2);
+                                    nullptr, to_d1(m_hdr_p), gc1, pc - gc1, H, hs2);
                             }
                         }
-                        auto cold_chunk = [&](int p0c, int pcc, const int32_t* cbt,
-                                              int nB_, const int32_t* ccp, int nC_,
-                                              int cb0, const int32_t* cct, int nCt_,
-                                              const int32_t* cft, int nF_,
-                                              __half* cxr_, int pid,
+                        // Both chunks are always dispatched: kernels read the
+                        // split/counts from hdr and self-prune, so the host
+                        // needs no routing data (mode 0 = [0, sp or pc),
+                        // mode 1 = [sp, pc)).
+                        auto cold_chunk = [&](int mode, __half* cxr_, int pid,
                                               hipStream_t s2, bool mark) -> hipError_t {
                             hipError_t st = launch_exl3_pf_moe_stage(
-                                cexp, cgrp, cpath, nullptr, 0, cbt, nB_, ccp, nC_,
-                                cct, nCt_, cft, nF_, pc, cb0, 0, p0c, pcc, FFN, H,
+                                cexp, cgrp, cpath, chdr, mode, nullptr, cbta,
+                                ccpa, ccta, cfta, int(max_pairs), n_exp, 0,
+                                FFN, H,
                                 reinterpret_cast<const _Float16*>(cx),
-                                reinterpret_cast<_Float16*>(cxr_), cg, s2, pid);
+                                reinterpret_cast<_Float16*>(cxr_), cg, s2, pid, 64);
                             if (st == hipSuccess)
                                 st = launch_exl3_pf_moe_stage(
-                                    cexp, cgrp, cpath, nullptr, 0, cbt, nB_, ccp,
-                                    nC_, cct, nCt_, cft, nF_, pc, cb0, 1, p0c,
-                                    pcc, FFN, H,
+                                    cexp, cgrp, cpath, chdr, mode, nullptr,
+                                    cbta, ccpa, ccta, cfta, int(max_pairs),
+                                    n_exp, 1, FFN, H,
                                     reinterpret_cast<const _Float16*>(cx),
-                                    reinterpret_cast<_Float16*>(cxr_), cu, s2, pid);
+                                    reinterpret_cast<_Float16*>(cxr_), cu, s2, pid, 64);
                             if (st != hipSuccess) return st;
-                            for (const Slice& sl : cold_psl) {
-                                if (sl.p0 < p0c || sl.p0 >= p0c + pcc) continue;
-                                const Exl3Expert& e = lw.exl3_experts[sl.eid];
-                                const __half* x = cx + size_t(sl.p0) * H;
-                                st = exl3_gemm(e.gate, x, cg + size_t(sl.p0) * FFN, cxr_, sl.m, s2);
-                                if (st == hipSuccess)
-                                    st = exl3_gemm(e.up, x, cu + size_t(sl.p0) * FFN, cxr_, sl.m, s2);
-                                if (st != hipSuccess) return st;
+                            if (!gpu_meta) {
+                                const int p0c = mode == 0 ? 0 : cold_p0_2;
+                                const int pcc = mode == 0
+                                    ? (cold_p0_2 > 0 ? cold_p0_2 : pc)
+                                    : (cold_p0_2 > 0 ? pc - cold_p0_2 : 0);
+                                for (const Slice& sl : cold_psl) {
+                                    if (sl.p0 < p0c || sl.p0 >= p0c + pcc) continue;
+                                    const Exl3Expert& e = lw.exl3_experts[sl.eid];
+                                    const __half* x = cx + size_t(sl.p0) * H;
+                                    st = exl3_gemm(e.gate, x, cg + size_t(sl.p0) * FFN, cxr_, sl.m, s2);
+                                    if (st == hipSuccess)
+                                        st = exl3_gemm(e.up, x, cu + size_t(sl.p0) * FFN, cxr_, sl.m, s2);
+                                    if (st != hipSuccess) return st;
+                                }
                             }
                             if (mark) pf_mark(pf_ev_cgu, s2);
-                            if (mark) hipEventRecord(t_ev_gu, s2);
-                            kernels::launch_swiglu(cg + size_t(p0c) * FFN, cu + size_t(p0c) * FFN,
-                                                   cg + size_t(p0c) * FFN, pcc * FFN, s2);
-                            kernels::launch_f32_to_fp16_batch(cg + size_t(p0c) * FFN,
-                                                              ch + size_t(p0c) * FFN, pcc * FFN, s2);
+                            launch_exl3_moe_swiglu_rng(cg, cu, chdr, mode, FFN,
+                                                       int(max_pairs), s2);
+                            launch_exl3_moe_f32_to_fp16_rng(
+                                cg, reinterpret_cast<_Float16*>(ch), chdr,
+                                mode, FFN, int(max_pairs), s2);
                             if (mark) pf_mark(pf_ev_csw, s2);
-                            if (mark) hipEventRecord(t_ev_sw, s2);
                             st = launch_exl3_pf_moe_stage(
-                                cexp, cgrp, cpath, nullptr, 0, cbt, nB_, ccp, nC_,
-                                cct, nCt_, cft, nF_, pc, cb0, 2, p0c, pcc, H, FFN,
+                                cexp, cgrp, cpath, chdr, mode, nullptr, cbta,
+                                ccpa, ccta, cfta, int(max_pairs), n_exp, 2,
+                                H, FFN,
                                 reinterpret_cast<const _Float16*>(ch),
-                                reinterpret_cast<_Float16*>(cxr_), co, s2, pid);
+                                reinterpret_cast<_Float16*>(cxr_), co, s2, pid, 64);
                             if (st != hipSuccess) return st;
-                            for (const Slice& sl : cold_psl) {
-                                if (sl.p0 < p0c || sl.p0 >= p0c + pcc) continue;
-                                const Exl3Expert& e = lw.exl3_experts[sl.eid];
-                                st = exl3_gemm(e.down, ch + size_t(sl.p0) * FFN, co + size_t(sl.p0) * H, cxr_, sl.m, s2);
-                                if (st != hipSuccess) return st;
+                            if (!gpu_meta) {
+                                const int p0c = mode == 0 ? 0 : cold_p0_2;
+                                const int pcc = mode == 0
+                                    ? (cold_p0_2 > 0 ? cold_p0_2 : pc)
+                                    : (cold_p0_2 > 0 ? pc - cold_p0_2 : 0);
+                                for (const Slice& sl : cold_psl) {
+                                    if (sl.p0 < p0c || sl.p0 >= p0c + pcc) continue;
+                                    const Exl3Expert& e = lw.exl3_experts[sl.eid];
+                                    st = exl3_gemm(e.down, ch + size_t(sl.p0) * FFN, co + size_t(sl.p0) * H, cxr_, sl.m, s2);
+                                    if (st != hipSuccess) return st;
+                                }
                             }
                             return hipSuccess;
                         };
-                        hipError_t st = cold_chunk(0, cold_two ? cold_p0_2 : pc,
-                                                   cbta, cold_two ? nBc1 : nBc,
-                                                   ccpa, cold_two ? nCc1 : nCc, 0,
-                                                   ccta, cold_two ? nCt1 : nCt,
-                                                   cfta, cold_two ? nFc1 : nFc,
-                                                   cxr, 0, hs, true);
+                        hipError_t st = cold_chunk(0, cxr, 0, hs, true);
                         if (cold_two) {
-                            const int wm = getenv("UKA_COLD2_W") ? atoi(getenv("UKA_COLD2_W")) : 0;
-                            if (wm == 1) hipStreamWaitEvent(hs2, t_ev_gu, 0);
-                            if (wm == 2) hipStreamWaitEvent(hs2, t_ev_sw, 0);
-                            const bool seq = getenv("UKA_COLD2_SEQ") != nullptr;
-                            const hipError_t st2 = cold_chunk(
-                                cold_p0_2, pc - cold_p0_2,
-                                cbta + 3 * nBc1, nBc - nBc1,
-                                ccpa + nCc1, nCc - nCc1, nCc1,
-                                ccta + 3 * nCt1, nCt - nCt1,
-                                cfta + 4 * nFc1, nFc - nFc1,
-                                seq ? cxr : cxr2, 1, seq ? hs : hs2, false);
+                            const hipError_t st2 = cold_chunk(1, cxr2, 1, hs2, false);
                             if (st == hipSuccess) st = st2;
-                            hipEventRecord(pf_ev_cold2_, seq ? hs : hs2);
                         }
+                        hipEventRecord(pf_ev_cold2_, hs2);
                         if (!exl3_status(st, err)) { hipSetDevice(rt_.primary().id); return false; }
                     } else {
                         if (p2p_ok) {
@@ -3922,7 +3960,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                                 reinterpret_cast<const _Float16*>(b_xfp16),
                                 to_d1(m_src),
                                 reinterpret_cast<_Float16*>(to_d1(sh_perm_x)),
-                                nullptr, pc, 0, pc, H, hs);
+                                nullptr, to_d1(m_hdr_p), 0, pc, H, hs);
                         }
                         for (const Slice& sl : cold_slices) {
                             const Exl3Expert& e = lw.exl3_experts[sl.eid];
@@ -3957,7 +3995,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                 }
 
                 // R9700 Hot Experts: gathered rows + outputs stay in VRAM.
-                if (ph > 0) {
+                if (ph > 0 || gpu_meta) {
                     const __half* hx = S.exl3_perm_x;
                     float* hg = b_hot_inter;
                     float* hu = e_hu;
@@ -3968,28 +4006,33 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     static const bool grouped_moe =
                         rt_.primary().arch.rfind("gfx1201", 0) == 0;
                     if (grouped_moe) {
+                        // Hot stage mode -1: kernels read pc/P/counts from hdr
+                        // and self-prune, so the host needs no routing data.
                         hipError_t st = launch_exl3_pf_moe_stage(
-                            S.moe_exp, d_grp, d_path, d_ata, nA, d_bta, nB,
-                            d_cpa, nC, nullptr, 0, d_fta, nF, nC, 0, 0, pc, ph,
-                            FFN, H,
+                            S.moe_exp, d_grp, d_path, d_hdr, -1,
+                            d_ata, d_bta, d_cpa, nullptr, d_fta,
+                            int(max_pairs), n_exp, 0, FFN, H,
                             reinterpret_cast<const _Float16*>(hx),
                             reinterpret_cast<_Float16*>(e_xr), hg, ps);
                         if (st == hipSuccess)
                             st = launch_exl3_pf_moe_stage(
-                                S.moe_exp, d_grp, d_path, d_ata, nA, d_bta, nB,
-                                d_cpa, nC, nullptr, 0, d_fta, nF, nC, 0, 1, pc,
-                                ph, FFN, H,
+                                S.moe_exp, d_grp, d_path, d_hdr, -1,
+                                d_ata, d_bta, d_cpa, nullptr, d_fta,
+                                int(max_pairs), n_exp, 1, FFN, H,
                                 reinterpret_cast<const _Float16*>(hx),
                                 reinterpret_cast<_Float16*>(e_xr), hu, ps);
                         if (!exl3_status(st, err)) return false;
                         pf_mark(pf_ev_gu);
-                        kernels::launch_swiglu(hg + size_t(pc) * FFN, hu + size_t(pc) * FFN, hg + size_t(pc) * FFN, ph * FFN, ps);
-                        kernels::launch_f32_to_fp16_batch(hg + size_t(pc) * FFN, hh + size_t(pc) * FFN, ph * FFN, ps);
+                        launch_exl3_moe_swiglu_rng(hg, hu, d_hdr, -1, FFN,
+                                                   int(max_pairs), ps);
+                        launch_exl3_moe_f32_to_fp16_rng(
+                            hg, reinterpret_cast<_Float16*>(hh), d_hdr, -1,
+                            FFN, int(max_pairs), ps);
                         pf_mark(pf_ev_sw);
                         st = launch_exl3_pf_moe_stage(
-                            S.moe_exp, d_grp, d_path, d_ata, nA, d_bta, nB,
-                            d_cpa, nC, nullptr, 0, d_fta, nF, nC, 0, 2, pc, ph,
-                            H, FFN,
+                            S.moe_exp, d_grp, d_path, d_hdr, -1,
+                            d_ata, d_bta, d_cpa, nullptr, d_fta,
+                            int(max_pairs), n_exp, 2, H, FFN,
                             reinterpret_cast<const _Float16*>(hh),
                             reinterpret_cast<_Float16*>(e_xr), ho, ps);
                         if (!exl3_status(st, err)) return false;
@@ -4019,27 +4062,14 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
 
                 pf_mark(pf_ev_hot);
                 // Weighted scatter on GPU — same per-token append order as the host loop.
-                if (pc > 0) {
+                if (pc > 0 || gpu_meta) {
                     hipStreamWaitEvent(ps, pf_ev_cold_, 0);
                     if (cold_two) hipStreamWaitEvent(ps, pf_ev_cold2_, 0);
                 }
                 pf_mark(pf_ev_cw);
-                if (getenv("UKA_DUMP_MOE")) {
-                    hipStreamSynchronize(ps);
-                    static std::vector<float> h(max_pairs * H);
-                    hipMemcpy(h.data() + size_t(pc) * H, S.exl3_perm_out + size_t(pc) * H,
-                              size_t(ph) * H * 4, hipMemcpyDeviceToHost);
-                    std::memcpy(h.data(), sh_perm_out, size_t(pc) * H * 4);
-                    static FILE* fp = nullptr;
-                    if (!fp) fp = std::fopen(getenv("UKA_DUMP_MOE"), "wb");
-                    for (int p = 0; p < P; ++p)
-                        std::fwrite(h.data() + size_t(p) * H, 4, H, fp);
-                    std::fprintf(stderr, "[moe-dump] pos0=%d l=%d fT=%d P=%d pc=%d rows=%d\n",
-                                 pos0, l, fT, P, pc, P);
-                }
                 launch_exl3_moe_scatter(p2p_ok ? S.exl3_perm_out
                                               : to_d0(sh_perm_out),
-                                        S.exl3_perm_out, pc,
+                                        S.exl3_perm_out, d_hdr,
                                         d_off, d_list, d_w, fT, H, b_hot_out, ps);
                 kernels::launch_add_fp32_to_fp32(f_sh_out, b_hot_out, fT * H, ps);
                 kernels::launch_gr_write_batch(f_R, f_sh_out, f_inj, fT, H, hc, ps);
@@ -4049,11 +4079,6 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                 std::memcpy(sh_perm_x + i * H, sh_x_fp16 + size_t(pair_src[i]) * H, size_t(H) * sizeof(__half));
             });
             pf_mark(pf_ev_gat);
-            if (const char* xl = getenv("UKA_DUMP_X_L"); xl && l == atoi(xl)) {
-                std::FILE* fp = std::fopen(getenv("UKA_DUMP_X"), "wb");
-                std::fwrite(sh_perm_x, sizeof(__half), size_t(pc) * H, fp);
-                std::fclose(fp);
-            }
 
             // 8060S Cold Experts first (overlaps R9700 hot work); everything is UMA.
             if (pc > 0) {
@@ -4119,15 +4144,6 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             hipStreamSynchronize(ps);
             if (pc > 0) hipStreamSynchronize(hs);
             pf_mark(pf_ev_hot);
-
-            if (getenv("UKA_DUMP_MOE")) {
-                static FILE* fp = nullptr;
-                if (!fp) fp = std::fopen(getenv("UKA_DUMP_MOE"), "wb");
-                for (int p = 0; p < P; ++p)
-                    std::fwrite(sh_perm_out + size_t(p) * H, 4, H, fp);
-                std::fprintf(stderr, "[moe-dump] pos0=%d l=%d fT=%d P=%d pc=%d rows=%d\n",
-                             pos0, l, fT, P, pc, P);
-            }
             // Weighted scatter-add expert outputs back to token rows (host, pinned)
             parallel_elems(0, fT, [&](size_t i) {
                 float* dst = sh_moe_out + i * H;

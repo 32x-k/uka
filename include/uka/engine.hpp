@@ -502,6 +502,9 @@ private:
         float  *exl3_perm_out = nullptr;            // [max_pairs*H] hot expert outputs for GPU scatter
         int32_t *moe_meta = nullptr;                // pair_src|pair_w|tok_list|tok_off|grp|path|tasks
         Exl3Expert *moe_exp = nullptr;              // [n_exp] compacted hot-expert table for grouped MoE
+        int32_t *dev_hot = nullptr;                 // [n_exp] hot_slot mirror for device meta build
+        Exl3Expert *dev_exp = nullptr;              // [n_exp] per-layer expert table mirror
+        int32_t *moe_scratch = nullptr;             // ecnt|vc|srec|slot for device meta build
     };
     PfScratch pf_scr_;
     void free_prefill_scratch();

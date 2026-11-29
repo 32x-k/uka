@@ -119,10 +119,11 @@ hipError_t launch_exl3_moe_grouped_down_weighted(
 // scatter computes out[t] = sum pair_w[p]*out_row[p] over tok_off/tok_list in
 // append order — bitwise identical to the host loop.
 void launch_exl3_moe_gather(const _Float16 *x, const int32_t *pair_src,
-                            _Float16 *cold_x, _Float16 *hot_x, int pc, int p0,
+                            _Float16 *cold_x, _Float16 *hot_x,
+                            const int32_t *hdr, int p0,
                             int pairs, int width, hipStream_t stream);
 void launch_exl3_moe_scatter(const float *cold_out, const float *hot_out,
-                             int pc, const int32_t *tok_off,
+                             const int32_t *hdr, const int32_t *tok_off,
                              const int32_t *tok_list, const float *pair_w,
                              int T, int width, float *out, hipStream_t stream);
 // Batched per-stage dispatch over every routed hot expert for prefill: emits
@@ -141,13 +142,66 @@ void launch_exl3_moe_scatter(const float *cold_out, const float *hot_out,
 // the stage input (perm_x or hh), xr the per-pair rotated-input scratch
 // (stride w.cols halves per slot), y the slot-indexed fp32 output
 // (w.rows per slot).
+// MoE meta block layout — static section offsets shared by the host-written
+// and device-built forms. dev0 keeps the whole block in VRAM; the 8060S reads
+// its cold sections (grp/path/cbta/ccpa/cta/cfta/hdr + compact expert table)
+// through a pinned copy written at the same offsets.
+struct Exl3MoeMeta {
+  int mp, mt, capa, capb;
+  __host__ __device__ int o_src()  const { return 0; }
+  __host__ __device__ int o_w()    const { return mp; }
+  __host__ __device__ int o_list() const { return 2 * mp; }
+  __host__ __device__ int o_off()  const { return 3 * mp; }
+  __host__ __device__ int o_grp()  const { return 3 * mp + mt + 1; }
+  __host__ __device__ int o_path() const { return 4 * mp + mt + 1; }
+  __host__ __device__ int o_ata()  const { return 5 * mp + mt + 1; }
+  __host__ __device__ int o_bta()  const { return o_ata() + 3 * capa; }
+  __host__ __device__ int o_cpa()  const { return o_bta() + 3 * capb; }
+  __host__ __device__ int o_fta()  const { return o_cpa() + mp; }
+  __host__ __device__ int o_cbta() const { return o_fta() + 4 * capb; }
+  __host__ __device__ int o_ccpa() const { return o_cbta() + 3 * capb; }
+  __host__ __device__ int o_cta()  const { return o_ccpa() + mp; }
+  __host__ __device__ int o_cfta() const { return o_cta() + 3 * capa; }
+  __host__ __device__ int o_hdr()  const { return o_cfta() + 4 * capb; }
+  __host__ __device__ int total()  const { return o_hdr() + 32; }
+};
+// hdr ints: pair/task counts and the cold two-chunk split boundary that
+// self-pruning kernels read at run time (host never learns them).
+enum {
+  kMoePc = 0, kMoePh, kMoeNa, kMoeNb, kMoeNc, kMoeNf,
+  kMoeNbc, kMoeNcc, kMoeNct, kMoeNfc, kMoeSp, kMoeP, kMoeNg,
+};
+// Stage mode: -1 hot stage, 0 cold chunk A (pairs [0, sp or pc)),
+// 1 cold chunk B (pairs [sp, pc) — empty when sp==0).
 hipError_t launch_exl3_pf_moe_stage(
     const Exl3Expert *experts, const int32_t *grp, const int32_t *path,
-    const int32_t *ata, int nA, const int32_t *bta, int nB, const int32_t *cpa,
-    int nC, const int32_t *cta, int nCt, const int32_t *fta, int nF, int npairs,
-    int c0_base, int which, int pair0, int ph, int rows, int cols,
+    const int32_t *hdr, int mode,
+    const int32_t *ata, const int32_t *bta, const int32_t *cpa,
+    const int32_t *cta, const int32_t *fta,
+    int npairs, int n_exp, int which, int rows, int cols,
     const _Float16 *x, _Float16 *xr, float *y, hipStream_t stream,
-    int part_id = 0);
+    int part_id = 0, unsigned gcap = 128);
+// Range-limited element ops for cold chunks: element i belongs to pair
+// i/ffn and is processed only when the pair falls in the chunk's slot
+// range (same filter as the grouped kernels).
+void launch_exl3_moe_swiglu_rng(float *g, const float *u,
+                                const int32_t *hdr, int mode, int ffn,
+                                int npairs, hipStream_t stream);
+void launch_exl3_moe_f32_to_fp16_rng(const float *src, _Float16 *dst,
+                                     const int32_t *hdr, int mode, int ffn,
+                                     int npairs, hipStream_t stream);
+// Device-side routing-table build: buckets the router top-k rows by expert
+// (cold slices [0,pc), hot [pc,P), intra-bucket order = host's (token,j)
+// scan, per-token list = expert-ascending), emits the slice task lists and
+// the counts/split hdr. meta_p/exp_p are the dev0-visible pinned
+// destinations the 8060S reads through to_d1. scratch layout (ints):
+//   ecnt[n_exp] | vc[mt] | srec[16*n_exp] | slot[mp]
+hipError_t launch_exl3_moe_meta_build(
+    const int32_t *rids, const float *rw, int fT, int k_used, int n_exp,
+    const int32_t *hot_slot, const Exl3Expert *exp_src,
+    int32_t *meta_d, int32_t *meta_p,
+    Exl3Expert *exp_d, Exl3Expert *exp_p,
+    int32_t *scratch, Exl3MoeMeta lay, hipStream_t stream);
 // Pre-grows the lazily sized shared MoE/partial scratch on the current device.
 // Must be called before HIP graph capture so no allocation can ever move a
 // pointer baked into captured kernel arguments.
