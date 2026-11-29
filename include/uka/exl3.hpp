@@ -60,9 +60,10 @@ hipError_t launch_exl3_gemm_wmma(Exl3Matrix w, const _Float16 *x, float *y,
                                  _Float16 *scratch, int m,
                                  hipStream_t stream = nullptr);
 // Single-token, active experts in router order. All arrays reside on device.
-// Matrices must be 2-bit MUL1, gate/up [ffn,hidden], down [hidden,ffn],
-// with dimensions divisible by 128. Scratch holds count*ffn rotated halves.
-// The second launch overwrites y[hidden] with the weighted expert sum.
+// Matrices must use 2.0 or 2.5 bpw MUL1, gate/up [ffn,hidden], down
+// [hidden,ffn], with dimensions divisible by 128. Scratch holds count*ffn
+// rotated halves. The second launch overwrites y[hidden] with the weighted
+// expert sum.
 struct Exl3Expert {
   Exl3Matrix gate, up, down;
 };

@@ -156,10 +156,9 @@ bool Exl3Checkpoint::matrix(const std::string &prefix, Exl3Matrix &result,
   }
   size_t k = u.shape[0], n = v.shape[0], words = t.shape[2];
   if (!k || !n || k > INT32_MAX || n > INT32_MAX || k % 128 || n % 128 ||
-      words % 8 || words < 24 || words > 64 || t.shape[0] != k / 16 ||
+      words % 8 || words < 24 || words > 128 || t.shape[0] != k / 16 ||
       t.shape[1] != n / 16 || u.bytes != k * 2 || v.bytes != n * 2 ||
-      t.bytes != (k * n / 256) * words * 2 ||
-      (uintptr_t(t.ptr) | uintptr_t(u.ptr) | uintptr_t(v.ptr)) % 2) {
+      t.bytes != (k * n / 256) * words * 2) {
     error = "unsupported EXL3 dimensions or payload size";
     return false;
   }
@@ -218,13 +217,18 @@ static void rotate(float *p, int stride) {
 std::vector<float> exl3_dequantize(const Exl3Matrix &w) {
   int k = w.cols, n = w.rows, words = 8 * w.bits_x2();
   if (!w.valid() || k <= 0 || n <= 0 || k % 128 || n % 128 || words < 24 ||
-      words > 64 || w.trellis_bytes != size_t(k) * n / 256 * words * 2)
+      words > 128 || w.trellis_bytes != size_t(k) * n / 256 * words * 2)
     return {};
   std::vector<float> dense(size_t(k) * n);
   for (int kt = 0; kt < k / 16; ++kt)
     for (int nt = 0; nt < n / 16; ++nt) {
-      auto p = static_cast<const uint16_t *>(w.trellis) +
-               (size_t(kt) * (n / 16) + nt) * words;
+      // Checkpoint tensors may start at an odd offset within the shard.
+      uint16_t p[128];
+      size_t tile = size_t(kt) * (n / 16) + nt;
+      std::memcpy(p,
+                  static_cast<const std::byte *>(w.trellis) +
+                      tile * words * sizeof(uint16_t),
+                  words * sizeof(uint16_t));
       // Seed the rolling window with the ring's trailing 16 bits.
       uint16_t state = p[words - 2];
       for (int i = 0; i < 256; ++i) {
@@ -244,11 +248,12 @@ std::vector<float> exl3_dequantize(const Exl3Matrix &w) {
   for (int i = 0; i < n; i += 128)
     for (int j = 0; j < k; ++j)
       rotate(&dense[size_t(i) * k + j], k);
+  std::vector<_Float16> suh(k), svh(n);
+  std::memcpy(suh.data(), w.suh, suh.size() * sizeof(_Float16));
+  std::memcpy(svh.data(), w.svh, svh.size() * sizeof(_Float16));
   for (int i = 0; i < n; ++i)
     for (int j = 0; j < k; ++j)
-      dense[size_t(i) * k + j] *=
-          float(static_cast<const _Float16 *>(w.suh)[j]) *
-          float(static_cast<const _Float16 *>(w.svh)[i]) / 128;
+      dense[size_t(i) * k + j] *= float(suh[j]) * float(svh[i]) / 128;
   return dense;
 }
 } // namespace uka

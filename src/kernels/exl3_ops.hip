@@ -176,6 +176,32 @@ __device__ uint32_t tile_tail(const uint32_t *tile, int lane) {
                                    tile[word], shift);
 }
 
+// Each lane decodes eight successive states. At six bits per weight a
+// four-code group spans more than one 32-bit window, including its history.
+template <int Rate, bool Streaming = false> struct LaneCodes {
+  const uint32_t *tile;
+  int lane;
+  uint32_t head, tail;
+  __device__ LaneCodes(const uint32_t *p, int l) : tile(p), lane(l) {
+    if constexpr (Rate <= 8) {
+      tail = tile_tail<Rate, Streaming>(tile, lane);
+      uint32_t prev = __shfl(tail, (lane + 31) % 32, 32);
+      head = (prev << (Rate * 2)) |
+             ((tail >> (Rate * 2)) & ((1u << (Rate * 2)) - 1));
+    }
+  }
+  __device__ uint16_t state(int j) const {
+    if constexpr (Rate > 8) {
+      int end = (lane * 8 + j + 1) * Rate / 2;
+      int word = (end - 1) / 32;
+      return __builtin_amdgcn_alignbit(tile[word ? word - 1 : Rate * 4 - 1],
+                                       tile[word], (32 - end % 32) % 32);
+    } else {
+      return (j < 4 ? head : tail) >> (2 * Rate - (j % 4 + 1) * Rate / 2);
+    }
+  }
+};
+
 template <int BitsX2, Exl3Codebook CB, bool Rotated = false,
           bool Streaming = false>
 __device__ float4 project(Exl3Matrix w, const half *x) {
@@ -210,20 +236,15 @@ __device__ float4 project(Exl3Matrix w, const half *x) {
               (BitsX2 * 4);
       // The MSB-first stream wraps within a tile. Align its last 32 bits
       // to the end of this lane's eight consecutive codes.
-      uint32_t tail = tile_tail<BitsX2, Streaming>(tile, lane);
-      uint32_t prev = __shfl(tail, (lane + 31) % 32, 32);
-      uint32_t head = (prev << (BitsX2 * 2)) |
-                      ((tail & ((1u << (BitsX2 * 4)) - 1)) >> (BitsX2 * 2));
+      LaneCodes<BitsX2, Streaming> codes(tile, lane);
 #pragma unroll
       for (int side = 0; side < 2; ++side) {
-        uint32_t codes = side ? tail : head;
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
           half2 weights, values;
 #pragma unroll
           for (int i = 0; i < 2; ++i) {
-            weights[i] = decode<CB>(
-                codes >> (2 * BitsX2 - (2 * r + i + 1) * BitsX2 / 2));
+            weights[i] = decode<CB>(codes.state(side * 4 + r * 2 + i));
             values[i] = input[k + 2 * (lane % 4) + 8 * r + i];
           }
           acc[side] = __builtin_amdgcn_fdot2(weights, values, acc[side], false);
@@ -271,11 +292,18 @@ __global__ void fused(Exl3Matrix w, const half *x, float *y) {
           v[i];
 }
 
+template <bool Rotated = false>
+__device__ float4 expert_project(Exl3Matrix w, const half *x) {
+  if (w.half_k)
+    return project<5, Exl3Codebook::MUL1, Rotated>(w, x);
+  return project<4, Exl3Codebook::MUL1, Rotated>(w, x);
+}
+
 __global__ void moe_gate(const Exl3Expert *experts, const half *x,
                          half *scratch) {
   auto e = experts[blockIdx.y];
-  float4 g = project<4, Exl3Codebook::MUL1>(e.gate, x);
-  float4 u = project<4, Exl3Codebook::MUL1>(e.up, x);
+  float4 g = expert_project(e.gate, x);
+  float4 u = expert_project(e.up, x);
   if (threadIdx.x < 32) {
     int col = blockIdx.x * 128 + threadIdx.x * 4;
     for (int i = 0; i < 4; ++i)
@@ -292,8 +320,7 @@ __global__ void moe_down(const Exl3Expert *experts, int count,
   float4 sum{};
   for (int e = 0; e < count; ++e) {
     auto w = experts[e].down;
-    float4 v =
-        project<4, Exl3Codebook::MUL1, true>(w, scratch + size_t(e) * w.cols);
+    float4 v = expert_project<true>(w, scratch + size_t(e) * w.cols);
     sum += v * router[e];
   }
   if (threadIdx.x < 32)
@@ -314,6 +341,12 @@ template <class F> void dispatch_rate(int bits_x2, F f) {
     break;
   case 6:
     f.template operator()<6>();
+    break;
+  case 8:
+    f.template operator()<8>();
+    break;
+  case 12:
+    f.template operator()<12>();
     break;
   case 7:
     f.template operator()<7>();
@@ -366,13 +399,9 @@ __global__ void tiled_gemm(Exl3Matrix w, const half *x, float *y, int m) {
   for (int k = wave * 16; k < w.cols; k += waves * 16) {
     auto tile = static_cast<const uint32_t *>(w.trellis) +
                 (size_t(k / 16) * (w.rows / 16) + blockIdx.x) * (BitsX2 * 4);
-    uint32_t tail = tile_tail<BitsX2>(tile, lane);
-    uint32_t prev = __shfl(tail, (lane + 31) % 32, 32);
-    uint32_t head = (prev << (BitsX2 * 2)) |
-                    ((tail & ((1u << (BitsX2 * 4)) - 1)) >> (BitsX2 * 2));
+    LaneCodes<BitsX2> codes(tile, lane);
     for (int j = 0; j < 8; ++j) {
-      uint16_t state =
-          (j < 4 ? head : tail) >> (2 * BitsX2 - (j % 4 + 1) * BitsX2 / 2);
+      uint16_t state = codes.state(j);
       auto &v = lds.tile[wave][lane / 4 + (j / 4) * 8]
                         [lane % 4 * 2 + j % 2 + (j % 4 / 2) * 8];
 #if defined(__gfx1201__)
@@ -463,7 +492,8 @@ __global__ void gemm(Exl3Matrix w, const half *x, float *y, int m) {
 hipError_t launch(bool multi, Exl3Matrix w, const half *x, float *y,
                   half *scratch, int m, hipStream_t s) {
   if (!w.valid() || !x || !y || !scratch || w.rows <= 0 || w.cols <= 0 ||
-      w.rows % 128 || w.cols % 128 || w.bits_x2() < 3 || w.bits_x2() > 7 ||
+      w.rows % 128 || w.cols % 128 || w.bits_x2() < 3 ||
+      (w.bits_x2() > 8 && w.bits_x2() != 12) ||
       w.trellis_bytes != size_t(w.rows) * w.cols / 16 * w.bits_x2() || m < 1 ||
       (multi ? m < 8 : m > 8))
     return hipErrorInvalidValue;
