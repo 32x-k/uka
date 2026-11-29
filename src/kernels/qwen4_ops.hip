@@ -661,19 +661,21 @@ __global__ void ple_history_advance_kernel(float* __restrict__ hist, const float
 
 // ---- GDN (Gated DeltaNet) ----
 __global__ void gdn_conv_silu_kernel(
-    float* __restrict__ hist,
+    const float* __restrict__ hist_in,
+    float* __restrict__ hist_out,
     const float* __restrict__ qkv,
     const float* __restrict__ w,
     float* __restrict__ h_out,
     int C) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
-    float* hs = hist + static_cast<size_t>(c) * 3;
-    const float v0 = hs[0], v1 = hs[1], v2 = hs[2], v3 = qkv[c];
+    const float* hin = hist_in + static_cast<size_t>(c) * 3;
+    const float v0 = hin[0], v1 = hin[1], v2 = hin[2], v3 = qkv[c];
     const float* wc = w + static_cast<size_t>(c) * 4;
     const float sum = v0 * wc[0] + v1 * wc[1] + v2 * wc[2] + v3 * wc[3];
     h_out[c] = silu_f(sum);
-    hs[0] = v1; hs[1] = v2; hs[2] = v3;
+    float* hout = hist_out + static_cast<size_t>(c) * 3;
+    hout[0] = v1; hout[1] = v2; hout[2] = v3;
 }
 
 __global__ void gdn_l2_norm_kernel(float* __restrict__ data, int S, float eps) {
@@ -714,7 +716,8 @@ __global__ void gdn_alpha_beta_gate_kernel(
 // Grid: (n_v_heads), Block: 128 threads (4 waves) -> each thread owns 1 column of S=128!
 // Actually for coalesced state[i, h, col], 1 wave per 4 cols or 1 block per head with 4 waves:
 __global__ void gdn_step_kernel(
-    float* __restrict__ state, // [S, n_v_heads, S]
+    const float* __restrict__ state_in, // [S, n_v_heads, S]
+    float* __restrict__ state_out,      // [S, n_v_heads, S]
     const float* __restrict__ q,
     const float* __restrict__ k,
     const float* __restrict__ v,
@@ -732,12 +735,13 @@ __global__ void gdn_step_kernel(
     const int qh   = head % h_k;
 
     // Coalesced state layout: state[(head * S + col) * S + i] -> 32 lanes read 128B contiguous!
-    float* s_col = state + (static_cast<size_t>(head) * S + col) * S;
+    const float* s_in  = state_in  + (static_cast<size_t>(head) * S + col) * S;
+    float*       s_out = state_out + (static_cast<size_t>(head) * S + col) * S;
     float s_sh[4], k_r[4], q_r[4];
     #pragma unroll
     for (int r = 0; r < 4; ++r) {
         const int i = r * 32 + lane;
-        s_sh[r] = s_col[i];
+        s_sh[r] = s_in[i];
         k_r[r]  = k[qh * S + i];
         q_r[r]  = q[qh * S + i];
     }
@@ -762,7 +766,7 @@ __global__ void gdn_step_kernel(
     #pragma unroll
     for (int r = 0; r < 4; ++r) {
         const int i = r * 32 + lane;
-        s_col[i] = s_sh[r];
+        s_out[i] = s_sh[r];
     }
 }
 
@@ -2091,8 +2095,8 @@ void launch_ple_history_advance(float* history, const float* normalized, int hc_
     hipLaunchKernelGGL(ple_history_advance_kernel, dim3((hc_dim + 255) / 256), dim3(256), 0, stream, history, normalized, hc_dim);
 }
 
-void launch_gdn_conv_silu_l2(float* conv_state, const float* qkv, const float* conv_w, float* h_out, int C, int n_k_heads, int head_dim, float eps, hipStream_t stream) {
-    hipLaunchKernelGGL(gdn_conv_silu_kernel, dim3((C + 255) / 256), dim3(256), 0, stream, conv_state, qkv, conv_w, h_out, C);
+void launch_gdn_conv_silu_l2(const float* conv_in, float* conv_out, const float* qkv, const float* conv_w, float* h_out, int C, int n_k_heads, int head_dim, float eps, hipStream_t stream) {
+    hipLaunchKernelGGL(gdn_conv_silu_kernel, dim3((C + 255) / 256), dim3(256), 0, stream, conv_in, conv_out, qkv, conv_w, h_out, C);
     hipLaunchKernelGGL(gdn_l2_norm_kernel, dim3(2 * n_k_heads), dim3(32), 0, stream, h_out, head_dim, eps);
 }
 
@@ -2101,13 +2105,13 @@ void launch_gdn_alpha_beta_gate(const float* alpha, const float* dt_bias, const 
 }
 
 void launch_gdn_step_out_norm(
-    float* state, const float* q, const float* k, const float* v,
+    const float* state_in, float* state_out, const float* q, const float* k, const float* v,
     const float* gate, const float* beta, const float* z, const float* ssm_norm,
     float* y_out, int n_k_heads, int n_v_heads, int S, float eps, hipStream_t stream) {
     // Reuse y_out as temporary o_out before in-place out-norm? No, o_out and y_out can alias safely since each head is independent in stage 2!
     dim3 grid(n_v_heads, S / 4);
     dim3 block(4 * 32);
-    hipLaunchKernelGGL(gdn_step_kernel, grid, block, 0, stream, state, q, k, v, gate, beta, y_out, n_k_heads, n_v_heads);
+    hipLaunchKernelGGL(gdn_step_kernel, grid, block, 0, stream, state_in, state_out, q, k, v, gate, beta, y_out, n_k_heads, n_v_heads);
     hipLaunchKernelGGL(gdn_out_norm_sigmoid_kernel, dim3(n_v_heads), dim3(32), 0, stream, y_out, z, ssm_norm, y_out, S, eps);
 }
 

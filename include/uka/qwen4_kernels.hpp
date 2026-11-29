@@ -79,8 +79,11 @@ void launch_ple_dilated_conv_residual(
 void launch_ple_history_advance(float* history, const float* normalized, int hc_dim, hipStream_t stream);
 
 // GDN (Gated DeltaNet) ops
+// conv_in/conv_out may alias (in-place update) or point at distinct parity-pool
+// slots (immutable base -> scratch, zero-copy commit/rollback).
 void launch_gdn_conv_silu_l2(
-    float* conv_state,     // [C, 3]
+    const float* conv_in,  // [C, 3]
+    float* conv_out,       // [C, 3]
     const float* qkv,      // [C]
     const float* conv_w,   // [C, 4]
     float* h_out,          // [C] (q: 0..2048, k: 2048..4096, v: 4096..10240)
@@ -100,8 +103,10 @@ void launch_gdn_alpha_beta_gate(
     hipStream_t stream);
 
 // Fused GDN recurrence + output RMSNorm + sigmoid(z) gate
+// state_in/state_out may alias (in-place) or be distinct parity-pool slots.
 void launch_gdn_step_out_norm(
-    float* state,          // [S, n_v_heads, S]
+    const float* state_in, // [S, n_v_heads, S]
+    float* state_out,      // [S, n_v_heads, S]
     const float* q,        // [n_k_heads, S]
     const float* k,        // [n_k_heads, S]
     const float* v,        // [n_v_heads, S]

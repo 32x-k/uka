@@ -445,14 +445,41 @@ private:
     int32_t* vs_preds_     = nullptr;
     int32_t* vs_pos0_      = nullptr;
     // Multi-T HIP Graphs for zero-overhead verification (MTP T=4, DFlash2 adaptive T=2,3,4,6,8,16)!
+    // pre/sh exist in two parity variants: verify reads the committed base pool
+    // slot and writes the other, so the captured GDN state pointers alternate
+    // per step. [0] is the only variant captured when the pool is disabled.
     struct VerifyGraphSet {
         bool ready = false;
-        std::vector<hipGraphExec_t> pre;
-        std::vector<hipGraphExec_t> sh;
+        std::vector<hipGraphExec_t> pre[2];
+        std::vector<hipGraphExec_t> sh[2];
         hipGraphExec_t lm = nullptr;
     };
     VerifyGraphSet v_graphs_[kMaxVerifyT + 1];
     int dflash2_burst_streak_ = 0;
+
+    // Parity State Pool (UKA_NO_PARITY_POOL=1 restores legacy snapshots).
+    // gdn_state_[l]/gdn_state_snap_[l] and gdn_conv_state_[l]/gdn_conv_snap_[l]
+    // form a 2-slot pool per GDN layer at zero extra VRAM: pool[gdn_parity_] is
+    // the immutable committed base and verify writes pool[gdn_parity_ ^ 1].
+    // Full accept flips gdn_parity_ (O(1), 0B copied); partial accept replays
+    // the kept prefix base -> scratch on gdn_commit_stream_, overlapped with the
+    // next DFlash2 draft on the primary stream. ev_gdn_commit_ is recorded on
+    // the commit stream after the replay; GDN consumers on other streams call
+    // gdn_commit_wait() first. Decode HIP Graphs bake the slot pointers captured
+    // at decode_graphs_parity_.
+    bool        parity_pool_ = false;
+    int         gdn_parity_ = 0;
+    int         decode_graphs_parity_ = 0;
+    hipStream_t gdn_commit_stream_ = nullptr;
+    hipEvent_t  ev_gdn_commit_ = nullptr; // recorded on commit stream after replay
+    hipEvent_t  ev_gdn_pre_    = nullptr; // orders commit stream after the ps frontier
+    float* gdn_state_base(int l) const { return gdn_parity_ ? gdn_state_snap_[l] : gdn_state_[l]; }
+    float* gdn_state_stag(int l) const { return gdn_parity_ ? gdn_state_[l] : gdn_state_snap_[l]; }
+    float* gdn_conv_base(int l)  const { return gdn_parity_ ? gdn_conv_snap_[l]  : gdn_conv_state_[l]; }
+    float* gdn_conv_stag(int l)  const { return gdn_parity_ ? gdn_conv_state_[l]  : gdn_conv_snap_[l]; }
+    void gdn_commit_wait(hipStream_t ps) const {
+        if (ev_gdn_commit_) hipStreamWaitEvent(ps, ev_gdn_commit_, 0);
+    }
     // Persistent prefill chunk scratch: allocated at first use (sized for the chunk cap),
     // reused across calls. At T=4096 the pinned exchange buffer + VRAM temporaries take
     // ~10 s to re-alloc, dominating compute when charged per request.
@@ -496,7 +523,7 @@ private:
     bool init_verify_scratch(int graph_T, std::string& err);
     void build_verify_graphs(int T);
     void destroy_verify_graphs();
-    void record_verify_layer_pre(int l, int T, hipStream_t ps);
+    void record_verify_layer_pre(int l, int T, hipStream_t ps, int parity);
     void record_verify_layer_shared(int l, int T, hipStream_t ps);
     void record_verify_lm(int T, hipStream_t ps);
     void free_verify_scratch();
