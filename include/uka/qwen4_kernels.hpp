@@ -333,7 +333,22 @@ void launch_shared_gate_up_swiglu_uka_q8(
 
 // Fast GPU argmax over vocab logits
 void launch_argmax_f32(const float* logits, int n, int32_t* out_id, hipStream_t stream,
-                       const uint8_t* ban_mask = nullptr, float ban_penalty = 0.0f);
+                       const uint8_t* ban_mask = nullptr, float ban_penalty = 0.0f,
+                       const uint32_t* tok_hist = nullptr, float repeat_penalty = 1.0f);
+
+// Out-of-place repeat-penalty + ban-mask logits transform (host-sampler-identical order).
+void launch_apply_logit_bias(const float* in, float* out, int n,
+                             const uint8_t* ban_mask, float ban_penalty,
+                             const uint32_t* tok_hist, float repeat_penalty, hipStream_t stream);
+
+// Apply (token_id, delta) int32 op pairs to the GPU-resident sliding-window token
+// histogram used for repeat-penalty sampling (atomic, order-insensitive).
+void launch_hist_apply_ops(uint32_t* hist, const int32_t* ops, int n_ops, hipStream_t stream);
+
+// Fast multi-block argmax (same max-value / lowest-index-tie semantics as
+// launch_argmax_f32) reusing the sampler workspace — no ban/hist params; apply
+// launch_apply_logit_bias first when penalties are needed.
+void launch_gpu_argmax_fast(const float* logits, int32_t* out_token, int vocab, hipStream_t stream);
 
 // Sorting-free GPU Top-K/Top-P sampler for huge vocab (e.g. 248,320):
 // 2-level (count, mass) histogram dual-pivot search + masked Gumbel-Max pick.

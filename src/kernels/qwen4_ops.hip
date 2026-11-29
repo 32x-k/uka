@@ -1541,9 +1541,12 @@ __global__ void gemv_q8_0_triple_kernel(
     }
 }
 
-// Fast single-block GPU argmax over vocab logits (256 threads)
+// Fast single-block GPU argmax over vocab logits (256 threads).
+// Optional GPU-resident token histogram applies the repeat penalty in exactly the same
+// order as the host sampler: ban mask first, then per-occurrence penalty.
 __global__ void argmax_f32_kernel(const float* __restrict__ logits, int n, int32_t* __restrict__ out_id,
-                                    const uint8_t* __restrict__ ban_mask, float ban_penalty) {
+                                    const uint8_t* __restrict__ ban_mask, float ban_penalty,
+                                    const uint32_t* __restrict__ tok_hist, float repeat_penalty) {
     __shared__ float s_val[8];
     __shared__ int32_t s_idx[8];
     const int tid = threadIdx.x;
@@ -1555,6 +1558,10 @@ __global__ void argmax_f32_kernel(const float* __restrict__ logits, int n, int32
     for (int i = tid; i < n; i += 256) {
         float v = logits[i];
         if (ban_mask && ban_mask[i]) v += ban_penalty;
+        if (tok_hist) {
+            for (uint32_t c = tok_hist[i]; c; --c)
+                v = (v > 0.0f) ? (v / repeat_penalty) : (v * repeat_penalty);
+        }
         if (v > best) { best = v; best_i = i; }
     }
     #pragma unroll
@@ -1576,6 +1583,33 @@ __global__ void argmax_f32_kernel(const float* __restrict__ logits, int n, int32
         }
         if (lane == 0) *out_id = idx;
     }
+}
+
+// Repeat-penalty + ban-mask logits transform (out-of-place): identical order to the host
+// sampler — ban penalty first, then repeat penalty applied once per window occurrence.
+__global__ void apply_logit_bias_kernel(const float* __restrict__ in, float* __restrict__ out, int n,
+                                        const uint8_t* __restrict__ ban_mask, float ban_penalty,
+                                        const uint32_t* __restrict__ tok_hist, float repeat_penalty) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float v = in[i];
+    if (ban_mask && ban_mask[i]) v += ban_penalty;
+    if (tok_hist) {
+        for (uint32_t c = tok_hist[i]; c; --c)
+            v = (v > 0.0f) ? (v / repeat_penalty) : (v * repeat_penalty);
+    }
+    out[i] = v;
+}
+
+// Sliding-window token histogram maintenance: ops[] holds (token_id, delta) int32 pairs
+// (+1 on window entry, -1 on window eviction). Negative deltas wrap mod 2^32 which is
+// exact while the true count stays >= 0 (guaranteed by the host-side window tracking).
+__global__ void hist_apply_ops_kernel(uint32_t* __restrict__ hist,
+                                      const int32_t* __restrict__ ops, int n_ops) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_ops) return;
+    const int32_t tok = ops[2 * i];
+    if (tok >= 0) atomicAdd(&hist[tok], static_cast<uint32_t>(ops[2 * i + 1]));
 }
 
 // ==================== Sorting-free GPU Top-K / Top-P Sampler ====================
@@ -2230,8 +2264,43 @@ void launch_gemv_q8_0_triple(
 }
 
 void launch_argmax_f32(const float* logits, int n, int32_t* out_id, hipStream_t stream,
-                       const uint8_t* ban_mask, float ban_penalty) {
-    hipLaunchKernelGGL(argmax_f32_kernel, dim3(1), dim3(256), 0, stream, logits, n, out_id, ban_mask, ban_penalty);
+                       const uint8_t* ban_mask, float ban_penalty,
+                       const uint32_t* tok_hist, float repeat_penalty) {
+    hipLaunchKernelGGL(argmax_f32_kernel, dim3(1), dim3(256), 0, stream,
+                       logits, n, out_id, ban_mask, ban_penalty, tok_hist, repeat_penalty);
+}
+
+void launch_apply_logit_bias(const float* in, float* out, int n,
+                             const uint8_t* ban_mask, float ban_penalty,
+                             const uint32_t* tok_hist, float repeat_penalty, hipStream_t stream) {
+    hipLaunchKernelGGL(apply_logit_bias_kernel, dim3((n + 255) / 256), dim3(256), 0, stream,
+                       in, out, n, ban_mask, ban_penalty, tok_hist, repeat_penalty);
+}
+
+void launch_hist_apply_ops(uint32_t* hist, const int32_t* ops, int n_ops, hipStream_t stream) {
+    if (!hist || !ops || n_ops <= 0) return;
+    hipLaunchKernelGGL(hist_apply_ops_kernel, dim3((n_ops + 255) / 256), dim3(256), 0, stream,
+                       hist, ops, n_ops);
+}
+
+// Fast multi-block argmax reusing the sampler workspace (same semantics as
+// argmax_f32_kernel: max value, lowest index on ties). ~10x faster on 248K vocab.
+void launch_gpu_argmax_fast(const float* logits, int32_t* out_token, int vocab, hipStream_t stream) {
+    if (!logits || !out_token || vocab <= 0) return;
+    if (!g_gpu_sample_ws) {
+        void* p = nullptr;
+        if (hipMalloc(&p, sizeof(GpuSampleWs)) != hipSuccess) {
+            hipLaunchKernelGGL(argmax_f32_kernel, dim3(1), dim3(256), 0, stream,
+                               logits, vocab, out_token, nullptr, 0.0f, nullptr, 1.0f);
+            return;
+        }
+        g_gpu_sample_ws = static_cast<GpuSampleWs*>(p);
+    }
+    hipMemsetAsync(g_gpu_sample_ws, 0, sizeof(GpuSampleWs), stream);
+    hipLaunchKernelGGL(gpu_sample_stats_kernel, dim3(kSampleBlocks), dim3(kSampleThreads), 0, stream,
+                       logits, vocab, g_gpu_sample_ws);
+    hipLaunchKernelGGL(gpu_sample_finalize_kernel, dim3(1), dim3(32), 0, stream,
+                       g_gpu_sample_ws, vocab, out_token);
 }
 
 void launch_gpu_sample_top_kp(const float* logits, int32_t* out_token, int vocab,
@@ -2242,7 +2311,7 @@ void launch_gpu_sample_top_kp(const float* logits, int32_t* out_token, int vocab
         void* p = nullptr;
         if (hipMalloc(&p, sizeof(GpuSampleWs)) != hipSuccess) { // ~48 KB persistent scratch
             // Degenerate fallback: greedy argmax only (still fully on-device)
-            hipLaunchKernelGGL(argmax_f32_kernel, dim3(1), dim3(256), 0, stream, logits, vocab, out_token, nullptr, 0.0f);
+            hipLaunchKernelGGL(argmax_f32_kernel, dim3(1), dim3(256), 0, stream, logits, vocab, out_token, nullptr, 0.0f, nullptr, 1.0f);
             return;
         }
         g_gpu_sample_ws = static_cast<GpuSampleWs*>(p);

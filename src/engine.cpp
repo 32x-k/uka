@@ -199,6 +199,10 @@ void UkaEngine::unload() {
         h_sample_logits_ = nullptr;
     }
     cached_tokens_.clear();
+    hist_ops_.clear();
+    d_tok_hist_ = nullptr;
+    d_pen_logits_ = nullptr;
+    d_hist_ops_ = nullptr;
     model_.close();
     rt_.shutdown();
 }
@@ -1343,7 +1347,10 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         !alloc_vram(d_qsa_part_o_, size_t(kernels::kQsaDecodeSplits) * cfg.head_count * cfg.value_length, vram_allocs_, err) ||
         !alloc_vram(d_qsa_part_m_, size_t(kernels::kQsaDecodeSplits) * cfg.head_count, vram_allocs_, err) ||
         !alloc_vram(d_qsa_part_l_, size_t(kernels::kQsaDecodeSplits) * cfg.head_count, vram_allocs_, err) ||
-        !alloc_vram(d_logits_, tok_.vocab_size(), vram_allocs_, err)) {
+        !alloc_vram(d_logits_, tok_.vocab_size(), vram_allocs_, err) ||
+        !alloc_vram(d_tok_hist_, tok_.vocab_size(), vram_allocs_, err) ||
+        !alloc_vram(d_pen_logits_, tok_.vocab_size(), vram_allocs_, err) ||
+        !alloc_vram(d_hist_ops_, size_t(2) * kHistOpCap, vram_allocs_, err)) {
         return false;
     }
 
@@ -1854,6 +1861,10 @@ void UkaEngine::reset_state() {
     cur_pos_ = 0;
     decode_index_valid_ = true;
     cached_tokens_.clear();
+    hist_ops_.clear();
+    if (d_tok_hist_) {
+        hipMemset(d_tok_hist_, 0, size_t(tok_.vocab_size()) * sizeof(uint32_t));
+    }
     ple_prev_[0] = -1;
     ple_prev_[1] = -1;
     mtp_.reset();
@@ -1872,12 +1883,72 @@ void UkaEngine::set_sampling(const SamplingParams& sp) {
     }
 }
 
+// Queue GPU token-histogram deltas for cached_tokens_[first_idx, first_idx+count).
+// The histogram mirrors the CPU sampler's penalty window = last kRepeatHistWindow tokens:
+// each appended token enters the window (+1); the token sliding out of the window (-1)
+// is cached_tokens_[j - kRepeatHistWindow].
+void UkaEngine::hist_note_appended(size_t first_idx, size_t count) {
+    const int V = static_cast<int>(tok_.vocab_size());
+    for (size_t j = first_idx; j < first_idx + count && j < cached_tokens_.size(); ++j) {
+        const int32_t add = cached_tokens_[j];
+        if (add >= 0 && add < V) {
+            hist_ops_.push_back(add);
+            hist_ops_.push_back(+1);
+        }
+        if (j >= kRepeatHistWindow) {
+            const int32_t del = cached_tokens_[j - kRepeatHistWindow];
+            if (del >= 0 && del < V) {
+                hist_ops_.push_back(del);
+                hist_ops_.push_back(-1);
+            }
+        }
+    }
+}
+
+// Flush pending (token, delta) ops to the GPU histogram. Stream-ordered before the
+// sampling/argmax kernel that consumes it — zero extra syncs.
+void UkaEngine::hist_flush(hipStream_t ps) {
+    if (!d_tok_hist_ || hist_ops_.empty()) return;
+    const size_t total = hist_ops_.size() / 2;
+    for (size_t off = 0; off < total; off += kHistOpCap) {
+        const int n = static_cast<int>(std::min<size_t>(kHistOpCap, total - off));
+        hipMemcpyAsync(d_hist_ops_, hist_ops_.data() + 2 * off,
+                       size_t(n) * 2 * sizeof(int32_t), hipMemcpyHostToDevice, ps);
+        kernels::launch_hist_apply_ops(d_tok_hist_, d_hist_ops_, n, ps);
+    }
+    hist_ops_.clear();
+}
+
 int32_t UkaEngine::sample_from_logits(const float* d_logits, int vocab_size, hipStream_t ps) {
-    // Fast path: sorting-free GPU Top-K/Top-P sampling (no 248K host copy, no CPU sort).
-    // Repeat-penalty and ban-mask paths stay 100% bit-compatible on the CPU sampler below.
-    if (sampling_.temperature > 0.0f && sampling_.repeat_penalty <= 1.0f && ban_penalty_ == 0.0f && s_next_tok_) {
+    // GPU-resident path: sorting-free Top-K/Top-P sampling (or argmax for temp<=0) with
+    // repeat penalty + ban mask applied on-device from the 128-token window histogram.
+    // No 248K-logit D2H copy; the CPU sampler below is only a degenerate fallback.
+    const float rp = sampling_.repeat_penalty;
+    const bool penalize = (rp > 1.0f) || (ban_penalty_ != 0.0f);
+    if (s_next_tok_ && (!penalize || d_tok_hist_)) {
+        if (sampling_.temperature <= 0.0f) {
+            hist_flush(ps);
+            const float* logits_in = d_logits;
+            if (penalize) {
+                kernels::launch_apply_logit_bias(d_logits, d_pen_logits_, vocab_size,
+                                                 d_ban_mask_, ban_penalty_,
+                                                 (rp > 1.0f) ? d_tok_hist_ : nullptr, rp, ps);
+                logits_in = d_pen_logits_;
+            }
+            kernels::launch_gpu_argmax_fast(logits_in, dev0_ptr(s_next_tok_), vocab_size, ps);
+            hipStreamSynchronize(ps);
+            return *s_next_tok_;
+        }
+        const float* logits_in = d_logits;
+        if (penalize) {
+            hist_flush(ps);
+            kernels::launch_apply_logit_bias(d_logits, d_pen_logits_, vocab_size,
+                                             d_ban_mask_, ban_penalty_,
+                                             (rp > 1.0f) ? d_tok_hist_ : nullptr, rp, ps);
+            logits_in = d_pen_logits_;
+        }
         const int K = std::clamp(sampling_.top_k > 0 ? sampling_.top_k : 256, 1, vocab_size);
-        kernels::launch_gpu_sample_top_kp(d_logits, dev0_ptr(s_next_tok_), vocab_size,
+        kernels::launch_gpu_sample_top_kp(logits_in, dev0_ptr(s_next_tok_), vocab_size,
                                           sampling_.temperature, K, sampling_.top_p, rng_(), ps);
         hipStreamSynchronize(ps);
         return *s_next_tok_;
@@ -1968,6 +2039,24 @@ int32_t UkaEngine::sample_from_logits(const float* d_logits, int vocab_size, hip
 // Exact lossless speculative rejection sampling for deterministic drafter Q(draft_tok)=1:
 //   Accept draft_tok with prob P(draft_tok); otherwise sample from P with P(draft_tok) zeroed & renormalized.
 void UkaEngine::sample_verify_step(const float* d_logits, int vocab_size, int32_t draft_tok, bool& out_accepted, int32_t& out_tok, hipStream_t ps) {
+    // Greedy verify: penalized GPU argmax (ban mask + repeat-penalty histogram) — no D2H.
+    const float rp = sampling_.repeat_penalty;
+    const bool penalize = (rp > 1.0f) || (ban_penalty_ != 0.0f);
+    if (s_next_tok_ && sampling_.temperature <= 0.0f && (!penalize || d_tok_hist_)) {
+        hist_flush(ps);
+        const float* logits_in = d_logits;
+        if (penalize) {
+            kernels::launch_apply_logit_bias(d_logits, d_pen_logits_, vocab_size,
+                                             d_ban_mask_, ban_penalty_,
+                                             (rp > 1.0f) ? d_tok_hist_ : nullptr, rp, ps);
+            logits_in = d_pen_logits_;
+        }
+        kernels::launch_gpu_argmax_fast(logits_in, dev0_ptr(s_next_tok_), vocab_size, ps);
+        hipStreamSynchronize(ps);
+        out_tok = *s_next_tok_;
+        out_accepted = (out_tok == draft_tok);
+        return;
+    }
     if (!h_sample_logits_) {
         hipHostMalloc(&h_sample_logits_, size_t(vocab_size) * sizeof(float), hipHostMallocDefault);
     }
@@ -2326,6 +2415,7 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
     }
 
     cached_tokens_.push_back(token_id);
+    hist_note_appended(cached_tokens_.size() - 1, 1);
     if (suffix_drafter_) suffix_drafter_->append_tokens(&token_id, 1);
     if (exl3_ && d_dflash_cap_ && dflash2_.is_loaded()) {
         if (!dflash2_.commit_context(d_dflash_cap_, 1, cur_pos_, ps, err)) return false;
@@ -2989,7 +3079,9 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
         }
 
         cur_pos_ += T;
+        const size_t hist_base = cached_tokens_.size();
         cached_tokens_.insert(cached_tokens_.end(), token_ids.begin() + offset, token_ids.begin() + offset + T);
+        hist_note_appended(hist_base, T);
 
         if (suffix_drafter_) suffix_drafter_->append_tokens(token_ids.data() + offset, T);
 
@@ -3421,7 +3513,9 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
         }
 
         cur_pos_ += T;
+        const size_t hist_base = cached_tokens_.size();
         cached_tokens_.insert(cached_tokens_.end(), token_ids.begin() + offset, token_ids.begin() + offset + T);
+        hist_note_appended(hist_base, T);
 
         if (suffix_drafter_) suffix_drafter_->append_tokens(token_ids.data() + offset, T);
 
@@ -4933,7 +5027,10 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
 
         int n_acc = 0;
         const bool update_sampling_history = suffix_drafter_ && use_host_sampling() && sampling_.repeat_penalty > 1.0f;
-        if (update_sampling_history) cached_tokens_.push_back(cur_tok);
+        if (update_sampling_history) {
+            cached_tokens_.push_back(cur_tok);
+            hist_note_appended(cached_tokens_.size() - 1, 1);
+        }
         if (use_host_sampling()) {
             const int V = static_cast<int>(tok_.vocab_size());
             int32_t bonus_tok = 0;
@@ -4944,7 +5041,10 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
                 sample_verify_step(v_logits_ + size_t(p) * V, V, verify_toks[p + 1], acc_p, tok_p, ps);
                 if (acc_p) {
                     out_tokens.push_back(verify_toks[p + 1]);
-                    if (update_sampling_history) cached_tokens_.push_back(tok_p);
+                    if (update_sampling_history) {
+                        cached_tokens_.push_back(tok_p);
+                        hist_note_appended(cached_tokens_.size() - 1, 1);
+                    }
                     ++n_acc;
                 } else {
                     bonus_tok = tok_p;
@@ -4965,7 +5065,9 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
         }
         const int n_keep = n_acc + 1;
         if (!update_sampling_history) {
+            const size_t hist_base = cached_tokens_.size();
             cached_tokens_.insert(cached_tokens_.end(), verify_toks.begin(), verify_toks.begin() + n_keep);
+            hist_note_appended(hist_base, n_keep);
         }
         if (suffix_drafter_) suffix_drafter_->append_tokens(verify_toks.data(), n_keep);
 
@@ -5052,7 +5154,9 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
         out_tokens.push_back(preds[n_acc]);
     }
     const int n_keep = n_acc + 1;
+    const size_t hist_base = cached_tokens_.size();
     cached_tokens_.insert(cached_tokens_.end(), verify_toks.begin(), verify_toks.begin() + n_keep);
+    hist_note_appended(hist_base, n_keep);
     if (suffix_drafter_) suffix_drafter_->append_tokens(verify_toks.data(), n_keep);
 
     // 4. Copy the exact main-model hidden state of the last kept token into d_R_!
