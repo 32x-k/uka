@@ -2578,6 +2578,16 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
     long long pf_cold_pairs = 0, pf_cold_groups = 0, pf_cold_tasks = 0, pf_hot_pairs = 0, pf_hot_groups = 0;
     long long pf_ct_le32 = 0, pf_ct_gt32 = 0, pf_csmall_g = 0, pf_csmall_p = 0, pf_ct_pack = 0;
 
+    // Last-layer MoE pruning: only the final chunk's last row feeds lm_head, so with
+    // no drafter (DFlash2/MTP capture all-token hidden states) the last layer's
+    // MoE/FFN half is run for that single row only. Attention, KV/GDN state and
+    // PLE history updates still run for all T tokens.
+    static const bool ll_prune_enabled = []() {
+        const char* e = std::getenv("UKA_NO_LAST_LAYER_PRUNE");
+        return !(e && e[0] == '1');
+    }();
+    const bool ll_prune = ll_prune_enabled && !dflash2_.is_loaded() && !mtp_.is_loaded();
+
     for (int offset = 0; offset < n_tot; offset += kMaxChunk) {
         const int T = std::min(kMaxChunk, n_tot - offset);
         const int pos0 = cur_pos_;
@@ -2652,8 +2662,11 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
             pending_cold.active = false;
         };
 
+        const bool last_chunk = (offset + T >= n_tot);
+
         for (int l = 0; l < n_layers; ++l) {
             const auto& lw = layers_[l];
+            const bool prune_l = ll_prune && (l == n_layers - 1);
 
             if (lw.has_ple) {
                 // PLE uses sequential ple_hist_dev_ across all T tokens; flush pending cold before modifying b_R
@@ -2674,9 +2687,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                 const int mT     = mb_T_arr[mb];
                 const int m_pos0 = pos0 + m_off;
                 float* m_R       = b_R + size_t(m_off) * hc_dim;
-                float* m_sh_out  = b_sh_out + size_t(m_off) * H;
                 float* m_inj     = b_inj + size_t(m_off) * hc;
-                __half* m_sh_x   = sh_x_fp16 + size_t(m_off) * H;
 
             double t0 = prof ? now_ms() : 0.0;
             // Half 1: HC read -> GDN or QSA -> HC write
@@ -2771,17 +2782,33 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
             double t2 = 0.0;
             if (prof) { hipStreamSynchronize(ps); t2 = now_ms(); (lw.is_qsa ? pf_qsa : pf_gdn) += t2 - t1; }
 
-            // Half 2: HC read -> Router -> Grouped Dual-GPU MoE -> HC write
-            kernels::launch_rms_norm_grouped(m_R, static_cast<const float*>(lw.hc_ffn_norm.ptr), b_xn, H, mT * hc, hc, eps, ps);
-            kernels::launch_gemm(lw.hc_ffn_down.type,   lw.hc_ffn_down.ptr,   b_xn, b_lo,      mT, hc_lr,  hc_dim, ps);
-            kernels::launch_gr_down_silu_batch(b_lo, mT, hc_lr, hc, ps);
-            kernels::launch_gemm(lw.hc_ffn_up.type,     lw.hc_ffn_up.ptr,     b_lo, b_gate_hc, mT, hc_dim, hc_lr,  ps);
-            kernels::launch_gr_pre_gated_batch(b_xn, b_gate_hc, b_mixed, mT, H, hc, ps);
+            // Last-layer MoE pruning: only the final chunk's last row feeds lm_head,
+            // so Half 2 runs on that row alone (fT == 1). For earlier chunks the
+            // last layer's MoE output is never consumed; skip it entirely (fT == 0).
+            const int  fT    = !prune_l ? mT : (last_chunk && mb == n_mb - 1) ? 1 : 0;
+            const int  f_off = prune_l ? (m_off + mT - 1) : m_off;
+            if (fT == 0) {
+                // Still flush the previous micro-batch's pending cold MoE so the next
+                // micro-batch's Half 1 (and the next chunk) observe the written rows.
+                finish_pending_cold();
+                continue;
+            }
+            float*  f_R      = b_R       + size_t(f_off) * hc_dim;
+            float*  f_sh_out = b_sh_out  + size_t(f_off) * H;
+            float*  f_inj    = b_inj     + size_t(f_off) * hc;
+            __half* f_sh_x   = sh_x_fp16 + size_t(f_off) * H;
 
-            kernels::launch_gemm(lw.ffn_gate_inp.type, lw.ffn_gate_inp.ptr, b_mixed, b_rlogits, mT, n_exp, H, ps);
-            kernels::launch_router_top10_batch(b_rlogits, to_d0(sh_rids), to_d0(sh_rw), mT, n_exp, k_used, ps);
-            kernels::launch_f32_to_fp16_batch(b_mixed, b_xfp16, mT * H, ps);
-            hipMemcpyAsync(m_sh_x, b_xfp16, size_t(mT) * H * sizeof(__half), hipMemcpyDeviceToHost, ps);
+            // Half 2: HC read -> Router -> Grouped Dual-GPU MoE -> HC write
+            kernels::launch_rms_norm_grouped(f_R, static_cast<const float*>(lw.hc_ffn_norm.ptr), b_xn, H, fT * hc, hc, eps, ps);
+            kernels::launch_gemm(lw.hc_ffn_down.type,   lw.hc_ffn_down.ptr,   b_xn, b_lo,      fT, hc_lr,  hc_dim, ps);
+            kernels::launch_gr_down_silu_batch(b_lo, fT, hc_lr, hc, ps);
+            kernels::launch_gemm(lw.hc_ffn_up.type,     lw.hc_ffn_up.ptr,     b_lo, b_gate_hc, fT, hc_dim, hc_lr,  ps);
+            kernels::launch_gr_pre_gated_batch(b_xn, b_gate_hc, b_mixed, fT, H, hc, ps);
+
+            kernels::launch_gemm(lw.ffn_gate_inp.type, lw.ffn_gate_inp.ptr, b_mixed, b_rlogits, fT, n_exp, H, ps);
+            kernels::launch_router_top10_batch(b_rlogits, to_d0(sh_rids), to_d0(sh_rw), fT, n_exp, k_used, ps);
+            kernels::launch_f32_to_fp16_batch(b_mixed, b_xfp16, fT * H, ps);
+            hipMemcpyAsync(f_sh_x, b_xfp16, size_t(fT) * H * sizeof(__half), hipMemcpyDeviceToHost, ps);
             hipStreamSynchronize(ps);
             double t3 = prof ? now_ms() : 0.0;
             if (prof) pf_hc2_rt += t3 - t2;
@@ -2795,7 +2822,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                 return e ? static_cast<float>(std::atof(e)) : 0.0f;
             }();
             for (auto& b : buckets) b.clear();
-            for (int t = 0; t < mT; ++t) {
+            for (int t = 0; t < fT; ++t) {
                 float top1_w = 0.0f;
                 int top1_j = 0;
                 if (pf_cold_prune > 0.0f) {
@@ -2879,7 +2906,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
             if (ctails.size() & 1) sh_ctasks[n_ctasks++] = ctails.back();
             pf_ct_pack += n_cptasks;
             if (expert_trace_fp_) {
-                std::fprintf(expert_trace_fp_, "prefill,%d,%d,%d,%d,%d,%d,%d,", m_pos0, mT, l, hot_p, cold_p, n_hot_g, n_cold_g);
+                std::fprintf(expert_trace_fp_, "prefill,%d,%d,%d,%d,%d,%d,%d,", m_pos0, fT, l, hot_p, cold_p, n_hot_g, n_cold_g);
                 bool first = true;
                 for (int eid = 0; eid < n_exp; ++eid) {
                     if (buckets[eid].empty()) continue;
@@ -2893,28 +2920,28 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
             const bool has_cold = (n_cold_g > 0 && rt_.has_helper());
             if (has_cold) {
                 hipSetDevice(rt_.helper().id);
-                hipMemsetAsync(c_out_f32, 0, size_t(mT) * H * sizeof(float), hs);
+                hipMemsetAsync(c_out_f32, 0, size_t(fT) * H * sizeof(float), hs);
                 kernels::launch_grouped_moe_experts(
                     lw.exp_gate_type, to_d1(sh_cgate),
                     lw.exp_up_type,   to_d1(sh_cup),
                     lw.exp_down_type, to_d1(sh_cdown),
                     to_d1(sh_coff), to_d1(sh_ctok), to_d1(sh_cw),
                     to_d1(sh_ctasks), n_ctasks, to_d1(sh_cptasks), n_cptasks, kWmmaMinM,
-                    to_d1(m_sh_x), c_inter, c_out_f32,
+                    to_d1(f_sh_x), c_inter, c_out_f32,
                     n_cold_g, H, FFN, hs);
-                int8_t* sh_cold_q8 = reinterpret_cast<int8_t*>(sh_cold_fp16) + size_t(m_off) * H;
-                __half* sh_cold_sc = reinterpret_cast<__half*>(reinterpret_cast<int8_t*>(sh_cold_fp16) + size_t(max_T) * H) + size_t(m_off) * (H / 32);
-                kernels::launch_f32_to_q8_32_batch(c_out_f32, to_d1(sh_cold_q8), to_d1(sh_cold_sc), mT * H, hs);
+                int8_t* sh_cold_q8 = reinterpret_cast<int8_t*>(sh_cold_fp16) + size_t(f_off) * H;
+                __half* sh_cold_sc = reinterpret_cast<__half*>(reinterpret_cast<int8_t*>(sh_cold_fp16) + size_t(max_T) * H) + size_t(f_off) * (H / 32);
+                kernels::launch_f32_to_q8_32_batch(c_out_f32, to_d1(sh_cold_q8), to_d1(sh_cold_sc), fT * H, hs);
                 hipSetDevice(rt_.primary().id);
             }
 
             // Meanwhile on R9700: hc_ffn_inject + Shared Expert + Hot Grouped MoE
-            kernels::launch_gemm(lw.hc_ffn_inject.type, lw.hc_ffn_inject.ptr, b_xn, m_inj, mT, hc, hc_dim, ps);
-            kernels::launch_gemm(lw.ffn_gate_shexp.type, lw.ffn_gate_shexp.ptr, b_mixed, b_sh_g, mT, FFN, H, ps);
-            kernels::launch_gemm(lw.ffn_up_shexp.type,   lw.ffn_up_shexp.ptr,   b_mixed, b_sh_u, mT, FFN, H, ps);
-            kernels::launch_swiglu(b_sh_g, b_sh_u, b_sh_g, mT * FFN, ps);
-            kernels::launch_gemm(lw.ffn_down_shexp.type, lw.ffn_down_shexp.ptr, b_sh_g, m_sh_out, mT, H, FFN, ps);
-            kernels::launch_shared_gate_scale_batch(b_mixed, static_cast<const float*>(lw.ffn_gate_inp_shexp.ptr), m_sh_out, mT, H, ps);
+            kernels::launch_gemm(lw.hc_ffn_inject.type, lw.hc_ffn_inject.ptr, b_xn, f_inj, fT, hc, hc_dim, ps);
+            kernels::launch_gemm(lw.ffn_gate_shexp.type, lw.ffn_gate_shexp.ptr, b_mixed, b_sh_g, fT, FFN, H, ps);
+            kernels::launch_gemm(lw.ffn_up_shexp.type,   lw.ffn_up_shexp.ptr,   b_mixed, b_sh_u, fT, FFN, H, ps);
+            kernels::launch_swiglu(b_sh_g, b_sh_u, b_sh_g, fT * FFN, ps);
+            kernels::launch_gemm(lw.ffn_down_shexp.type, lw.ffn_down_shexp.ptr, b_sh_g, f_sh_out, fT, H, FFN, ps);
+            kernels::launch_shared_gate_scale_batch(b_mixed, static_cast<const float*>(lw.ffn_gate_inp_shexp.ptr), f_sh_out, fT, H, ps);
 
             if (n_hot_g > 0) {
                 hipMemcpyAsync(b_hgate_p, sh_hgate, size_t(n_hot_g) * sizeof(void*), hipMemcpyHostToDevice, ps);
@@ -2926,7 +2953,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                 if (n_htasks > 0) {
                     hipMemcpyAsync(b_htasks, sh_htasks, size_t(n_htasks) * sizeof(kernels::MoeWmmaTask), hipMemcpyHostToDevice, ps);
                 }
-                hipMemsetAsync(b_hot_out, 0, size_t(mT) * H * sizeof(float), ps);
+                hipMemsetAsync(b_hot_out, 0, size_t(fT) * H * sizeof(float), ps);
                 kernels::launch_grouped_moe_experts(
                     lw.exp_gate_type, b_hgate_p,
                     lw.exp_up_type,   b_hup_p,
@@ -2935,12 +2962,12 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                     b_htasks, n_htasks, nullptr, 0, kWmmaMinM,
                     b_xfp16, b_hot_inter, b_hot_out,
                     n_hot_g, H, FFN, ps);
-                kernels::launch_add_fp32_to_fp32(m_sh_out, b_hot_out, mT * H, ps);
+                kernels::launch_add_fp32_to_fp32(f_sh_out, b_hot_out, fT * H, ps);
             }
             double t4 = 0.0;
             if (prof) { hipStreamSynchronize(ps); t4 = now_ms(); pf_moe_r97 += t4 - t3; pf_cold_pairs += cold_p; pf_cold_groups += n_cold_g; pf_cold_tasks += n_ctasks; pf_hot_pairs += hot_p; pf_hot_groups += n_hot_g; }
 
-            pending_cold = {true, l, m_off, mT, has_cold};
+            pending_cold = {true, l, f_off, fT, has_cold};
             if (!use_asap) {
                 finish_pending_cold();
                 if (prof) { hipStreamSynchronize(ps); pf_moe_cold += now_ms() - t4; }
@@ -3091,6 +3118,15 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
     hot_slices.reserve(n_exp);
     cold_slices.reserve(n_exp);
 
+    // Last-layer MoE pruning: only the final chunk's last row feeds lm_head, so with
+    // no drafter the last layer's MoE/FFN half is run for that single row only.
+    // Attention, KV/GDN state and PLE history updates still run for all T tokens.
+    static const bool ll_prune_enabled = []() {
+        const char* e = std::getenv("UKA_NO_LAST_LAYER_PRUNE");
+        return !(e && e[0] == '1');
+    }();
+    const bool ll_prune = ll_prune_enabled && !dflash2_.is_loaded() && !mtp_.is_loaded();
+
     // EXL3 projection: fp32 activations -> fp16 -> Trellis GEMM (GEMV for tiny m).
     auto exl3_gemm = [](const Exl3Matrix& w, const __half* x, float* y, __half* xr, int m, hipStream_t s) {
         auto xf = reinterpret_cast<const _Float16*>(x);
@@ -3118,8 +3154,11 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                               b_R + size_t(t) * hc_dim, H, hc, ps);
         }
 
+        const bool last_chunk = (offset + T >= n_tot);
+
         for (int l = 0; l < n_layers; ++l) {
             const auto& lw = layers_[l];
+            const bool prune_l = ll_prune && (l == n_layers - 1);
 
             if (lw.has_ple) {
                 kernels::launch_gemm(lw.ple_key.type,   lw.ple_key.ptr,   b_ple_emb, b_ple_key, T, hc_dim, H, ps);
@@ -3225,34 +3264,45 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             }
             kernels::launch_gr_write_batch(b_R, b_bout, b_inj, T, H, hc, ps);
 
-            // Half 2: HC read -> Router -> grouped dual-GPU MoE -> HC write
-            kernels::launch_rms_norm_grouped(b_R, static_cast<const float*>(lw.hc_ffn_norm.ptr), b_xn, H, T * hc, hc, eps, ps);
-            kernels::launch_gemm(lw.hc_ffn_down.type,   lw.hc_ffn_down.ptr,   b_xn, b_lo,      T, hc_lr,  hc_dim, ps);
-            kernels::launch_gr_down_silu_batch(b_lo, T, hc_lr, hc, ps);
-            kernels::launch_gemm(lw.hc_ffn_up.type,     lw.hc_ffn_up.ptr,     b_lo, b_gate_hc, T, hc_dim, hc_lr,  ps);
-            kernels::launch_gr_pre_gated_batch(b_xn, b_gate_hc, b_mixed, T, H, hc, ps);
+            // Last-layer MoE pruning: only the final chunk's last row feeds lm_head,
+            // so Half 2 runs on that row alone (fT == 1). For earlier chunks the
+            // last layer's MoE output is never consumed; skip it entirely (fT == 0).
+            const int  fT    = !prune_l ? T : (last_chunk ? 1 : 0);
+            const int  f_off = prune_l ? (T - 1) : 0;
+            if (fT == 0) continue;
+            float* f_R      = b_R      + size_t(f_off) * hc_dim;
+            float* f_sh_out = b_sh_out + size_t(f_off) * H;
+            float* f_inj    = b_inj    + size_t(f_off) * hc;
 
-            kernels::launch_gemm(lw.ffn_gate_inp.type, lw.ffn_gate_inp.ptr, b_mixed, b_rlogits, T, n_exp, H, ps);
-            kernels::launch_router_top10_batch(b_rlogits, to_d0(sh_rids), to_d0(sh_rw), T, n_exp, k_used, ps);
-            kernels::launch_f32_to_fp16_batch(b_mixed, b_xfp16, T * H, ps);
-            hipMemcpyAsync(sh_x_fp16, b_xfp16, size_t(T) * H * sizeof(__half), hipMemcpyDeviceToHost, ps);
+            // Half 2: HC read -> Router -> grouped dual-GPU MoE -> HC write
+            kernels::launch_rms_norm_grouped(f_R, static_cast<const float*>(lw.hc_ffn_norm.ptr), b_xn, H, fT * hc, hc, eps, ps);
+            kernels::launch_gemm(lw.hc_ffn_down.type,   lw.hc_ffn_down.ptr,   b_xn, b_lo,      fT, hc_lr,  hc_dim, ps);
+            kernels::launch_gr_down_silu_batch(b_lo, fT, hc_lr, hc, ps);
+            kernels::launch_gemm(lw.hc_ffn_up.type,     lw.hc_ffn_up.ptr,     b_lo, b_gate_hc, fT, hc_dim, hc_lr,  ps);
+            kernels::launch_gr_pre_gated_batch(b_xn, b_gate_hc, b_mixed, fT, H, hc, ps);
+
+            kernels::launch_gemm(lw.ffn_gate_inp.type, lw.ffn_gate_inp.ptr, b_mixed, b_rlogits, fT, n_exp, H, ps);
+            kernels::launch_router_top10_batch(b_rlogits, to_d0(sh_rids), to_d0(sh_rw), fT, n_exp, k_used, ps);
+            kernels::launch_f32_to_fp16_batch(b_mixed, b_xfp16, fT * H, ps);
+            hipMemcpyAsync(sh_x_fp16, b_xfp16, size_t(fT) * H * sizeof(__half), hipMemcpyDeviceToHost, ps);
 
             // Inject + Shared Expert (EXL3) run while the host gathers expert rows below
-            kernels::launch_gemm(lw.hc_ffn_inject.type, lw.hc_ffn_inject.ptr, b_xn, b_inj, T, hc, hc_dim, ps);
-            if (!exl3_mm(lw.ffn_gate_shexp, e_x, b_sh_g, T) || !exl3_mm(lw.ffn_up_shexp, e_x, b_sh_u, T)) return false;
-            kernels::launch_swiglu(b_sh_g, b_sh_u, b_sh_g, T * FFN, ps);
-            kernels::launch_f32_to_fp16_batch(b_sh_g, e_x, T * FFN, ps);
-            if (!exl3_mm(lw.ffn_down_shexp, e_x, b_sh_out, T)) return false;
-            kernels::launch_shared_gate_scale_batch(b_mixed, static_cast<const float*>(lw.ffn_gate_inp_shexp.ptr), b_sh_out, T, H, ps);
+            kernels::launch_gemm(lw.hc_ffn_inject.type, lw.hc_ffn_inject.ptr, b_xn, f_inj, fT, hc, hc_dim, ps);
+            if (!exl3_mm(lw.ffn_gate_shexp, e_x + size_t(f_off) * H, b_sh_g, fT) ||
+                !exl3_mm(lw.ffn_up_shexp,   e_x + size_t(f_off) * H, b_sh_u, fT)) return false;
+            kernels::launch_swiglu(b_sh_g, b_sh_u, b_sh_g, fT * FFN, ps);
+            kernels::launch_f32_to_fp16_batch(b_sh_g, e_x, fT * FFN, ps);
+            if (!exl3_mm(lw.ffn_down_shexp, e_x, f_sh_out, fT)) return false;
+            kernels::launch_shared_gate_scale_batch(b_mixed, static_cast<const float*>(lw.ffn_gate_inp_shexp.ptr), f_sh_out, fT, H, ps);
             hipStreamSynchronize(ps);
 
             // Group routed (token, weight) pairs by expert: cold (8060S UMA) slices
             // first, hot (R9700 VRAM) slices after — each expert gets one batched GEMM.
             for (auto& b : buckets) b.clear();
-            for (int t = 0; t < T; ++t) tok_pairs[t].clear();
+            for (int t = 0; t < fT; ++t) tok_pairs[t].clear();
             pair_src.clear();
             pair_w.clear();
-            for (int t = 0; t < T; ++t) {
+            for (int t = 0; t < fT; ++t) {
                 for (int j = 0; j < k_used; ++j) {
                     const int eid = sh_rids[t * k_used + j];
                     const float w = sh_rw[t * k_used + j];
@@ -3287,7 +3337,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                 }
             }
             if (expert_trace_fp_) {
-                std::fprintf(expert_trace_fp_, "prefill,%d,%d,%d,%d,%d,%d,%d,", pos0, T, l, ph, pc,
+                std::fprintf(expert_trace_fp_, "prefill,%d,%d,%d,%d,%d,%d,%d,", pos0, fT, l, ph, pc,
                              static_cast<int>(hot_slices.size()), static_cast<int>(cold_slices.size()));
                 bool first = true;
                 for (int eid = 0; eid < n_exp; ++eid) {
@@ -3358,7 +3408,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             if (pc > 0) hipStreamSynchronize(hs);
 
             // Weighted scatter-add expert outputs back to token rows (host, pinned)
-            parallel_elems(0, T, [&](size_t i) {
+            parallel_elems(0, fT, [&](size_t i) {
                 float* dst = sh_moe_out + i * H;
                 const auto& plist = tok_pairs[i];
                 if (plist.empty()) { std::memset(dst, 0, size_t(H) * sizeof(float)); return; }
@@ -3370,9 +3420,9 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     else        for (int e2 = 0; e2 < H; ++e2) dst[e2] += w * src[e2];
                 }
             });
-            hipMemcpyAsync(b_hot_out, sh_moe_out, size_t(T) * H * sizeof(float), hipMemcpyHostToDevice, ps);
-            kernels::launch_add_fp32_to_fp32(b_sh_out, b_hot_out, T * H, ps);
-            kernels::launch_gr_write_batch(b_R, b_sh_out, b_inj, T, H, hc, ps);
+            hipMemcpyAsync(b_hot_out, sh_moe_out, size_t(fT) * H * sizeof(float), hipMemcpyHostToDevice, ps);
+            kernels::launch_add_fp32_to_fp32(f_sh_out, b_hot_out, fT * H, ps);
+            kernels::launch_gr_write_batch(f_R, f_sh_out, f_inj, fT, H, hc, ps);
         }
 
         // If MTP is loaded, sync MTP's KV cache on prompt tokens [offset .. offset + T - 1]
