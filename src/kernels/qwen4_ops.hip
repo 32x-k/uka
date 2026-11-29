@@ -316,14 +316,16 @@ __global__ void gemv_bf16_kernel(const uint16_t* __restrict__ W, const float* __
 // Batched variants for EXL3 verify: one block computes its row's dot product
 // for ALL T inputs, reading W once. Per (row, t) accumulation order is
 // identical to the single-vector kernels, so results are bit-identical.
-__global__ void gemv_f32_batch_kernel(const float* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int N, int K, int T) {
+template <int Rows>
+__global__ void gemv_f32_batch_kernel(const float* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int N, int K, int count) {
+    const int T = Rows ? Rows : count;
     const int row = blockIdx.x * kWaves + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (row >= N) return;
     const int K4 = K >> 2;
     const float4* r4 = reinterpret_cast<const float4*>(W + static_cast<size_t>(row) * K);
     const float4* x4 = reinterpret_cast<const float4*>(x);
-    float acc[16];
+    float acc[Rows ? Rows : 16];
     for (int t = 0; t < T; ++t) acc[t] = 0.0f;
     for (int k = lane; k < K4; k += 32) {
         const float4 wv = r4[k];
@@ -341,7 +343,9 @@ __global__ void gemv_f32_batch_kernel(const float* __restrict__ W, const float* 
     }
 }
 
-__global__ void gemv_f32_small_n_batch_kernel(const float* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int N, int K, int T) {
+template <int Rows>
+__global__ void gemv_f32_small_n_batch_kernel(const float* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int N, int K, int count) {
+    const int T = Rows ? Rows : count;
     __shared__ float s_wave[8];
     const int row  = blockIdx.x;
     const int tid  = threadIdx.x;
@@ -353,7 +357,7 @@ __global__ void gemv_f32_small_n_batch_kernel(const float* __restrict__ W, const
     const float4* r4 = reinterpret_cast<const float4*>(W + static_cast<size_t>(row) * K);
     const float4* x4 = reinterpret_cast<const float4*>(x);
 
-    float acc[16];
+    float acc[Rows ? Rows : 16];
     for (int t = 0; t < T; ++t) acc[t] = 0.0f;
     for (int k = tid; k < K4; k += 256) {
         const float4 wv = r4[k];
@@ -378,12 +382,14 @@ __global__ void gemv_f32_small_n_batch_kernel(const float* __restrict__ W, const
     }
 }
 
-__global__ void gemv_bf16_batch_kernel(const uint16_t* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int N, int K, int T) {
+template <int Rows>
+__global__ void gemv_bf16_batch_kernel(const uint16_t* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int N, int K, int count) {
+    const int T = Rows ? Rows : count;
     const int row = blockIdx.x * kWaves + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (row >= N) return;
     const uint16_t* r = W + static_cast<size_t>(row) * K;
-    float acc[16];
+    float acc[Rows ? Rows : 16];
     for (int t = 0; t < T; ++t) acc[t] = 0.0f;
     for (int k = lane; k < K; k += 32) {
         const float w = bf16_bits_to_f32(r[k]);
@@ -1996,21 +2002,33 @@ void launch_gemv_batch(TensorType type, const void* W, const float* x, float* y,
     dim3 block(kWaves * 32);
     dim3 grid((N + kWaves - 1) / kWaves);
     if (T <= 1) { launch_gemv(type, W, x, y, N, K, stream); return; }
-    switch (type) {
-        case TensorType::F32:
-            if (N <= 512 && (K & 3) == 0) {
-                hipLaunchKernelGGL(gemv_f32_small_n_batch_kernel, dim3(N), dim3(256), 0, stream, static_cast<const float*>(W), x, y, N, K, T);
-            } else {
-                hipLaunchKernelGGL(gemv_f32_batch_kernel, grid, block, 0, stream, static_cast<const float*>(W), x, y, N, K, T);
-            }
-            break;
-        case TensorType::BF16:
-            hipLaunchKernelGGL(gemv_bf16_batch_kernel, grid, block, 0, stream, static_cast<const uint16_t*>(W), x, y, N, K, T);
-            break;
-        default: // other types: per-row fallback keeps identical results
-            for (int t = 0; t < T; ++t)
-                launch_gemv(type, W, x + size_t(t) * K, y + size_t(t) * N, N, K, stream);
-            break;
+    auto launch = [&]<int Rows>() {
+        switch (type) {
+            case TensorType::F32:
+                if (N <= 512 && (K & 3) == 0) {
+                    hipLaunchKernelGGL(gemv_f32_small_n_batch_kernel<Rows>, dim3(N), dim3(256), 0, stream, static_cast<const float*>(W), x, y, N, K, T);
+                } else {
+                    hipLaunchKernelGGL(gemv_f32_batch_kernel<Rows>, grid, block, 0, stream, static_cast<const float*>(W), x, y, N, K, T);
+                }
+                break;
+            case TensorType::BF16:
+                hipLaunchKernelGGL(gemv_bf16_batch_kernel<Rows>, grid, block, 0, stream, static_cast<const uint16_t*>(W), x, y, N, K, T);
+                break;
+            default: // other types: per-row fallback keeps identical results
+                for (int t = 0; t < T; ++t)
+                    launch_gemv(type, W, x + size_t(t) * K, y + size_t(t) * N, N, K, stream);
+                break;
+        }
+    };
+    switch (T) {
+        case 2: return launch.template operator()<2>();
+        case 3: return launch.template operator()<3>();
+        case 4: return launch.template operator()<4>();
+        case 5: return launch.template operator()<5>();
+        case 6: return launch.template operator()<6>();
+        case 7: return launch.template operator()<7>();
+        case 8: return launch.template operator()<8>();
+        default: return launch.template operator()<0>();
     }
 }
 

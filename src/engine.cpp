@@ -5869,11 +5869,8 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
     launch_exl3_embed_batch_hc(static_cast<const uint16_t*>(w_token_embd_.ptr),
                                to_d0(sh_toks), vb_R_, T, H, hc, ps);
 
-    // Expert-Union Grouped MoE: bucket (token, expert) pairs by
-    // (eid << 5) | side<<4 | token's expert count, so every row in a group has
-    // identical K-split params and the grouped kernels reproduce the
-    // per-token/decode launches bitwise while sharing each expert's trellis
-    // decode across all of the group's rows.
+    // Counts that produce the same gate/up and down split counts can
+    // share weights without changing either projection's reduction order.
     const bool moe_grouped = !std::getenv("UKA_EXL3_MOE_PERTOKEN");
     std::vector<int32_t> b_head_vec(size_t(n_exp) * 32, -1);
     int32_t* b_head = b_head_vec.data();
@@ -5898,6 +5895,15 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
     auto moe_splits_dn = [&](int cnt) {
         return moe_pick((H / 128) * cnt, 4096, 160, "UKA_DOWN_SPLITS");
     };
+
+    int split_class[16]{}, gu_splits[16]{}, down_splits[16]{};
+    for (int c = 1; c <= k_used; ++c) {
+        gu_splits[c] = moe_splits_gu(c);
+        down_splits[c] = moe_splits_dn(c);
+        int rep = 1;
+        while (gu_splits[rep] != gu_splits[c] || down_splits[rep] != down_splits[c]) ++rep;
+        split_class[c] = rep;
+    }
 
     for (int l = 0; l < n_layers; ++l) {
         const auto& lw = layers_[l];
@@ -6049,6 +6055,7 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
         kernels::launch_f32_to_fp16_batch(vb_mixed_, vb_xfp16_, T * H, ps);
         hipMemcpyAsync(sh_x_fp16, vb_xfp16_, size_t(T) * H * sizeof(__half), hipMemcpyDeviceToHost, ps);
 
+        hipEventRecord(ev_primary_, ps);
         // Inject + Shared Expert (EXL3) run while the host gathers expert rows below
         dense_mm(lw.hc_ffn_inject, vb_xn_, vb_inj_, hc, hc_dim);
         if (!exl3_mm(lw.ffn_gate_shexp, vb_xfp16_, vb_sh_g_, T) || !exl3_mm(lw.ffn_up_shexp, vb_xfp16_, vb_sh_u_, T)) return false;
@@ -6056,7 +6063,7 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
         kernels::launch_f32_to_fp16_batch(vb_sh_g_, e_x, T * FFN, ps);
         if (!exl3_mm(lw.ffn_down_shexp, e_x, vb_sh_out_, T)) return false;
         kernels::launch_shared_gate_scale_batch(vb_mixed_, static_cast<const float*>(lw.ffn_gate_inp_shexp.ptr), vb_sh_out_, T, H, ps);
-        hipStreamSynchronize(ps);
+        hipEventSynchronize(ev_primary_);
 
         // Partition each token's Top-10 into Hot (R9700 VRAM) / Cold (8060S UMA)
         // in router order — identical to run_exl3_experts so the fused MoE
@@ -6100,8 +6107,8 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
         int gh = 0, ph = 0, gc = 0, pc = 0;
         int gh_smax_gu = 0, gh_smax_dn = 0, gc_smax_gu = 0, gc_smax_dn = 0;
         if (moe_grouped) {
-            // Bucket every (token, expert) pair by (eid, side, count); each
-            // bucket emits <=8-row groups sharing one trellis decode.
+            // Bucket every (token, expert) pair by expert, side and split class; each
+            // bucket emits <=32-row groups sharing one trellis decode.
             int n_act = 0, n_p = 0;
             for (int t = 0; t < T; ++t) {
                 for (int j = 0; j < k_used; ++j) {
@@ -6109,7 +6116,7 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
                     if (eid < 0 || eid >= n_exp) continue;
                     const bool hot = lw.hot_slot[eid] >= 0;
                     const int key = (eid << 5) | (hot ? 16 : 0) |
-                                    (hot ? tok_khot[t] : tok_kcold[t]);
+                                    split_class[hot ? tok_khot[t] : tok_kcold[t]];
                     if (b_head[key] < 0) b_active[n_act++] = key;
                     b_tok[n_p] = t;
                     b_jdx[n_p] = j;
@@ -6130,8 +6137,8 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
                 const bool hot = (key >> 4) & 1;
                 const int eid = key >> 5;
                 const int cnt = key & 15;
-                const int sgu = moe_splits_gu(cnt);
-                const int sdn = moe_splits_dn(cnt);
+                const int sgu = gu_splits[cnt];
+                const int sdn = down_splits[cnt];
                 Exl3Expert* ge  = hot ? sh_hot_e       : sh_cold_e;
                 int32_t* goff   = hot ? sh_ghot_off    : sh_gcold_off;
                 int32_t* gtok   = hot ? sh_ghot_tok    : sh_gcold_tok;
@@ -6146,7 +6153,7 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
                     ge[g] = lw.exl3_experts[eid];
                     gsgu[g] = sgu;
                     gsdn[g] = sdn;
-                    for (int r = 0; r < 8 && idx >= 0; ++r) {
+                    for (int r = 0; r < 32 && idx >= 0; ++r) {
                         const int t = b_tok[idx];
                         gtok[P] = t;
                         ggrp[P] = g;
@@ -6175,7 +6182,7 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
                     to_d1(sh_cold_e), to_d1(sh_gcold_off), to_d1(sh_gcold_tok),
                     to_d1(sh_gcold_grp), to_d1(sh_gcold_sgu), gc, pc, gc_smax_gu,
                     FFN, reinterpret_cast<const _Float16*>(to_d1(sh_x_fp16)),
-                    cscratch, hs);
+                    cscratch, hs, T);
                 if (st == hipSuccess)
                     st = launch_exl3_moe_grouped_down_weighted(
                         to_d1(sh_cold_e), to_d1(sh_gcold_off), to_d1(sh_gcold_grp),
@@ -6208,7 +6215,7 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
                     to_d0(sh_hot_e), to_d0(sh_ghot_off), to_d0(sh_ghot_tok),
                     to_d0(sh_ghot_grp), to_d0(sh_ghot_sgu), gh, ph, gh_smax_gu,
                     FFN, reinterpret_cast<const _Float16*>(vb_xfp16_),
-                    hscratch, ps);
+                    hscratch, ps, T);
                 if (st == hipSuccess)
                     st = launch_exl3_moe_grouped_down_weighted(
                         to_d0(sh_hot_e), to_d0(sh_ghot_off), to_d0(sh_ghot_grp),
@@ -6477,10 +6484,9 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
         if (!confs.empty() && K_draft >= 3) {
             auto verify_cost = [&](int T) -> double {
                 if (exl3_) {
-                    // Calibrated from UKA_PROF verify timings with grouped MoE
-                    // and fused GDN verify (T=2 ~46ms, T=4 ~69ms, T=6 ~89ms):
-                    // ~25ms fixed + ~11ms/token.
-                    return 25.0 + 11.0 * double(T);
+                    // R9700 + 8060S, fixed-T DFlash2 verify in milliseconds.
+                    static constexpr double costs[] = {0, 0, 35, 37, 41, 49, 52, 54, 57};
+                    return T <= 8 ? costs[T] : costs[8] + 4.0 * (T - 8);
                 }
                 // Calibrated from real DFlash2 + verify timings (T=3 ~42ms, T=4 ~43ms, T=6 ~55ms)
                 static constexpr double kCosts[9] = {0.0, 22.0, 34.0, 42.0, 43.0, 49.0, 55.0, 60.0, 65.0};
