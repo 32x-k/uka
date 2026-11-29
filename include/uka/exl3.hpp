@@ -68,6 +68,17 @@ hipError_t launch_exl3_gemv_f16(Exl3Matrix w, const _Float16 *x, float *y,
 hipError_t launch_exl3_gemm_wmma(Exl3Matrix w, const _Float16 *x, float *y,
                                  _Float16 *scratch, int m,
                                  hipStream_t stream = nullptr);
+// Fused LM head + exact argmax (greedy): bit-exact vs
+// launch_exl3_gemv_f16 + ban/repeat penalty + argmax with the
+// lowest-token-id tie-break, but the full logits are never written.
+// out_ids[m] receives the argmax token ids. Returns
+// hipErrorNotSupported when the projection would K-split (only reachable via
+// the UKA_SPLITS env override) so callers can fall back to the unfused path.
+hipError_t launch_exl3_lmhead_argmax(Exl3Matrix w, const _Float16 *x, int m,
+                                     const uint8_t *ban_mask, float ban_penalty,
+                                     const uint32_t *tok_hist,
+                                     float repeat_penalty, int32_t *out_ids,
+                                     hipStream_t stream = nullptr);
 // Fused pair: two same-geometry EXL3 projections over the same input in a
 // single launch set. Outputs are bitwise identical to two gemv_f16 calls.
 // Falls back internally to separate launches when the pair cannot share a

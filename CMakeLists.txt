@@ -32,6 +32,7 @@ set(UKA_COMMON_FLAGS
 set(UKA_HIP_SOURCES
     src/kernels/exl3_ops.hip
     src/kernels/gemv_q.hip
+    src/kernels/lmhead_fused.hip
     src/kernels/splitk_attn.hip
     src/kernels/qwen4_ops.hip
     src/kernels/prefill_ops.hip
@@ -88,6 +89,12 @@ target_link_libraries(uka-sample-test PRIVATE uka_core)
 add_executable(uka-gdn-verify-test src/gdn_verify_test.cpp)
 target_compile_options(uka-gdn-verify-test PRIVATE ${UKA_COMMON_FLAGS})
 target_link_libraries(uka-gdn-verify-test PRIVATE uka_core)
+
+# Fused LM-Head + exact argmax vs unfused pipeline (random weights, exact ties,
+# ban mask, repeat penalty) for T in {1,2,4,8} + EXL3 m in {1,4}.
+add_executable(uka-lmhead-test src/lmhead_argmax_test.cpp)
+target_compile_options(uka-lmhead-test PRIVATE ${UKA_COMMON_FLAGS})
+target_link_libraries(uka-lmhead-test PRIVATE uka_core)
 
 add_executable(uka-suffix-test src/suffix_tree_test.cpp src/suffix_tree.cpp)
 target_include_directories(uka-suffix-test PRIVATE include)

@@ -369,6 +369,17 @@ private:
     void record_layer_pre(int l, hipStream_t ps, bool sparse = false);
     void record_layer_shared(int l, hipStream_t ps);
     void record_lm_head(hipStream_t ps);
+    // Fused LM-head + exact argmax (greedy): skips the full logits write +
+    // re-read. The predicates are pure functions of state that is either
+    // static or triggers rebuild_lm_graphs() on change, so a captured graph
+    // always agrees with the predicate at replay time.
+    bool lmhead_decode_fused() const;
+    bool lmhead_verify_fused() const;
+    void rebuild_lm_graphs();
+    bool lmhead_ws_ready_       = false; // partial workspace reserved pre-capture
+    bool lm_head_record_fused_  = false; // what record_lm_head emitted last
+    bool verify_lm_record_fused_= false; // what record_verify_lm emitted last
+    bool last_verify_fused_     = false; // set by verify_tokens_batch{,_exl3}
 
     // Speculative Decoding state (MTP and/or DFlash2, allocated only when load_mtp()/load_dflash2() is called)
     MtpDrafter mtp_;
@@ -450,6 +461,7 @@ private:
         std::vector<hipGraphExec_t> pre;
         std::vector<hipGraphExec_t> sh;
         hipGraphExec_t lm = nullptr;
+        bool lm_fused = false; // lm graph captured with the fused argmax epilogue
     };
     VerifyGraphSet v_graphs_[kMaxVerifyT + 1];
     int dflash2_burst_streak_ = 0;

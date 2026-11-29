@@ -1,4 +1,5 @@
 #include "uka/exl3.hpp"
+#include "uka/lmhead_fused.hpp"
 #include <cstring>
 #include <hip/hip_runtime.h>
 #include <cstdlib>
@@ -530,6 +531,65 @@ __device__ void emit(float4 v, const void *svh, int col, float *dst,
       atomicAdd(&dst[col + i], val);
     else
       dst[col + i] = val;
+  }
+}
+
+// ban penalty first, then one repeat-penalty step per histogram occurrence —
+// identical order to apply_logit_bias_kernel / argmax_f32_kernel.
+__device__ __forceinline__ float
+lmh_penalize(float v, int idx, const uint8_t *__restrict__ ban_mask,
+             float ban_penalty, const uint32_t *__restrict__ tok_hist,
+             float repeat_penalty) {
+  if (ban_mask && ban_mask[idx])
+    v += ban_penalty;
+  if (tok_hist) {
+    for (uint32_t c = tok_hist[idx]; c; --c)
+      v = (v > 0.0f) ? (v / repeat_penalty) : (v * repeat_penalty);
+  }
+  return v;
+}
+
+// Fused LM-head + exact argmax epilogue for the unsplit (z == 1) fused<> path:
+// identical project()+rotate+svh math, but instead of storing 128 logits the
+// block emits a single (value, index) partial with the argmax_f32_kernel
+// tie-break (greater wins, lowest index on exact ties).
+template <int BitsX2, Exl3Codebook CB>
+__global__ void fused_argmax(Exl3Matrix w, const half *x,
+                             const uint8_t *__restrict__ ban_mask,
+                             float ban_penalty,
+                             const uint32_t *__restrict__ tok_hist,
+                             float repeat_penalty,
+                             kernels::LmhPart *__restrict__ part) {
+  float4 v = project<BitsX2, CB, false, false>(
+      w, x + size_t(blockIdx.y) * w.cols, 0, w.cols);
+  if (threadIdx.x >= 32)
+    return;
+  v = rotate128(v, threadIdx.x);
+  const int col = blockIdx.x * 128 + int(threadIdx.x) * 4;
+  float best = __int_as_float(0xFF800000); // -inf
+  int32_t bi = 0x7FFFFFFF;
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    float val = v[i] * float(static_cast<const half *>(w.svh)[col + i]);
+    val = lmh_penalize(val, col + i, ban_mask, ban_penalty, tok_hist,
+                       repeat_penalty);
+    if (val > best || (val == best && col + i < bi)) {
+      best = val;
+      bi = col + i;
+    }
+  }
+  #pragma unroll
+  for (int mask = 16; mask > 0; mask >>= 1) {
+    float ov = __shfl_xor(best, mask, 32);
+    int32_t oi = __shfl_xor(bi, mask, 32);
+    if (ov > best || (ov == best && oi < bi)) {
+      best = ov;
+      bi = oi;
+    }
+  }
+  if (threadIdx.x == 0) {
+    part[size_t(blockIdx.y) * gridDim.x + blockIdx.x].v = best;
+    part[size_t(blockIdx.y) * gridDim.x + blockIdx.x].i = bi;
   }
 }
 
@@ -1400,4 +1460,48 @@ hipError_t launch_exl3_moe_grouped_down_weighted(
 // inside capture (or after pointers were baked into captured kernels) would
 // leave graphs replaying into a stale/moved allocation.
 void exl3_moe_reserve(size_t floats) { (void)moe_buffer(floats); }
+
+// Fused LM-head + exact argmax (greedy): the logits are never materialized.
+// Emits per-(128-col tile, token) (value, index) partials from the fused<>
+// epilogue, then reduces them. Requires the unsplit GEMV path (z == 1);
+// returns hipErrorNotSupported when a K split would be used so the caller can
+// fall back to launch_exl3_gemv_f16 + a separate argmax.
+hipError_t launch_exl3_lmhead_argmax(Exl3Matrix w, const _Float16 *x, int m,
+                                     const uint8_t *ban_mask, float ban_penalty,
+                                     const uint32_t *tok_hist,
+                                     float repeat_penalty, int32_t *out_ids,
+                                     hipStream_t s) {
+  if (!w.valid() || !x || !out_ids || w.rows <= 0 || w.cols <= 0 ||
+      w.rows % 128 || w.cols % 128 || w.bits_x2() < 3 ||
+      (w.bits_x2() > 8 && w.bits_x2() != 12) ||
+      w.trellis_bytes != size_t(w.rows) * w.cols / 16 * w.bits_x2() || m < 1 ||
+      m > 8)
+    return hipErrorInvalidValue;
+  int splits = pick_splits(w.rows / 128, w.cols);
+  if (const char *e = getenv("UKA_SPLITS"))
+    splits = atoi(e) < 1 ? 1 : atoi(e);
+  int kslice = ((w.cols + splits - 1) / splits + 127) / 128 * 128;
+  unsigned z = (w.cols + kslice - 1) / kslice;
+  if (z != 1)
+    return hipErrorNotSupported;
+  const int nbx = w.rows / 128;
+  kernels::LmhPart *part = kernels::lmhead_partials(size_t(m) * nbx);
+  if (!part)
+    return hipErrorMemoryAllocation;
+  auto go = [&]<Exl3Codebook CB>() {
+    dispatch_rate(w.bits_x2(), [&]<int Rate>() {
+      fused_argmax<Rate, CB><<<dim3(nbx, m), 1024, 0, s>>>(
+          w, reinterpret_cast<const half *>(x), ban_mask, ban_penalty,
+          tok_hist, repeat_penalty, part);
+    });
+  };
+  if (w.cb == Exl3Codebook::MUL1)
+    go.template operator()<Exl3Codebook::MUL1>();
+  else if (w.cb == Exl3Codebook::MCG)
+    go.template operator()<Exl3Codebook::MCG>();
+  else
+    go.template operator()<Exl3Codebook::ThreeInst>();
+  kernels::launch_lmhead_argmax_reduce(part, nbx, m, out_ids, s);
+  return hipGetLastError();
+}
 } // namespace uka

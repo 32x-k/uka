@@ -1,5 +1,6 @@
 #include "uka/engine.hpp"
 #include "uka/kernels.hpp"
+#include "uka/lmhead_fused.hpp"
 #include "uka/prefill_kernels.hpp"
 #include "uka/qwen4_kernels.hpp"
 #include "uka/quant.hpp"
@@ -1421,6 +1422,11 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
             hipSetDevice(rt_.primary().id);
         }
     }
+    // Pre-reserve the fused LM-head partial workspace BEFORE HIP graph
+    // capture so no hipMalloc can run inside a capture (the pointer is baked
+    // into captured kernel args).
+    lmhead_ws_ready_ = kernels::reserve_lmhead_argmax_ws(
+        static_cast<int>(tok_.vocab_size()), kMaxVerifyT);
     reset_state();
     build_graphs();
     std::fprintf(stderr, "[uka] Model ready (HIP Graphs: %s).\n", graphs_ready_ ? "ON" : "OFF");
@@ -1653,8 +1659,27 @@ void UkaEngine::record_lm_head(hipStream_t ps) {
         kernels::launch_gr_pre_gated(d_xn_, d_gate_hc_, d_mixed_, H, hc, ps);
     }
 
+    if (lmhead_decode_fused()) {
+        const uint32_t* hist = (sampling_.repeat_penalty > 1.0f) ? d_tok_hist_ : nullptr;
+        if (exl3_) {
+            kernels::launch_f32_to_fp16(d_mixed_, exl3_input_, H, ps);
+            const hipError_t st = launch_exl3_lmhead_argmax(
+                w_output_.matrix, reinterpret_cast<const _Float16*>(exl3_input_), 1,
+                d_ban_mask_, ban_penalty_, hist, sampling_.repeat_penalty,
+                dev0_ptr(s_next_tok_), ps);
+            if (st == hipSuccess) { lm_head_record_fused_ = true; return; }
+        } else if (kernels::launch_lmhead_argmax(
+                       w_output_.type, w_output_.ptr, d_mixed_, 1,
+                       static_cast<int>(tok_.vocab_size()), H,
+                       d_ban_mask_, ban_penalty_, hist, sampling_.repeat_penalty,
+                       dev0_ptr(s_next_tok_), ps)) {
+            lm_head_record_fused_ = true;
+            return;
+        }
+    }
     project(w_output_, d_mixed_, d_logits_, static_cast<int>(tok_.vocab_size()), H, ps);
     kernels::launch_argmax_f32(d_logits_, static_cast<int>(tok_.vocab_size()), dev0_ptr(s_next_tok_), ps, d_ban_mask_, ban_penalty_);
+    lm_head_record_fused_ = false;
 }
 
 void UkaEngine::build_graphs() {
@@ -1897,6 +1922,11 @@ void UkaEngine::reset_state() {
 }
 
 void UkaEngine::set_sampling(const SamplingParams& sp) {
+    // temperature / repeat_penalty decide the fused-vs-unfused LM-head argmax
+    // and are baked into captured HIP graphs — recapture them on change.
+    const bool lm_rebuild =
+        sp.temperature != sampling_.temperature ||
+        sp.repeat_penalty != sampling_.repeat_penalty;
     sampling_ = sp;
     if (sp.seed != 0) {
         rng_.seed(sp.seed);
@@ -1904,6 +1934,59 @@ void UkaEngine::set_sampling(const SamplingParams& sp) {
         std::random_device rd;
         uint64_t s = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
         rng_.seed(s ? s : 0x554B4132303236ULL);
+    }
+    if (lm_rebuild) rebuild_lm_graphs();
+}
+
+// Greedy fused LM-head predicates. Every input is either static (env, weight
+// type, reserved workspace) or triggers rebuild_lm_graphs() when it changes
+// (temperature / repeat_penalty via set_sampling, ban args via the ban-mask
+// rebuild, suffix_drafter_ via enable_suffix_draft) — so a captured graph
+// always agrees with the predicate at replay time.
+bool UkaEngine::lmhead_decode_fused() const {
+    static const bool disabled = std::getenv("UKA_NO_FUSED_LMHEAD") != nullptr;
+    if (disabled || !lmhead_ws_ready_ || !s_next_tok_) return false;
+    if (sampling_.temperature > 0.0f) return false;
+    if (sampling_.repeat_penalty > 1.0f && !d_tok_hist_) return false;
+    if (exl3_) {
+        const Exl3Matrix& w = w_output_.matrix;
+        return w.valid() && w.rows % 128 == 0 && w.cols % 128 == 0 &&
+               w.bits_x2() >= 3 && (w.bits_x2() <= 8 || w.bits_x2() == 12);
+    }
+    return w_output_.type == TensorType::UKA_Q8;
+}
+
+bool UkaEngine::lmhead_verify_fused() const {
+    if (!lmhead_decode_fused()) return false;
+    // With a suffix drafter + repeat penalty, accepted tokens mutate the GPU
+    // histogram between verify positions — keep the sequential per-row
+    // sampling loop for that case.
+    if (sampling_.repeat_penalty > 1.0f && suffix_drafter_) return false;
+    return true;
+}
+
+void UkaEngine::rebuild_lm_graphs() {
+    // Recapture the LM-head decode graph and all ready verify graphs (same
+    // capture pattern as the ban-mask rebuild).
+    if (graphs_ready_) {
+        if (lm_graph_) { hipGraphExecDestroy(lm_graph_); lm_graph_ = nullptr; }
+        hipGraph_t lg = nullptr;
+        hipStream_t ps = rt_.primary_stream();
+        if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) == hipSuccess) {
+            record_lm_head(ps);
+            if (hipStreamEndCapture(ps, &lg) == hipSuccess && lg) {
+                hipGraphInstantiate(&lm_graph_, lg, nullptr, nullptr, 0);
+                hipGraphDestroy(lg);
+            }
+        }
+    }
+    if (verify_ready_) {
+        std::vector<int> rebuild_ts;
+        for (int t = 1; t <= kMaxVerifyT; ++t) {
+            if (v_graphs_[t].ready) rebuild_ts.push_back(t);
+        }
+        destroy_verify_graphs();
+        for (int t : rebuild_ts) build_verify_graphs(t);
     }
 }
 
@@ -2423,6 +2506,15 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
 
     double tp_lm0 = prof ? now_ms() : 0.0;
     // 3. Final HC collapse -> LM Head -> Argmax
+    // The fused argmax consumes d_tok_hist_ inside the (possibly graphed) LM
+    // head, so the penalty-window update must be staged + flushed BEFORE the
+    // launch instead of after it.
+    const bool lm_fused = lmhead_decode_fused();
+    if (lm_fused) {
+        cached_tokens_.push_back(token_id);
+        hist_note_appended(cached_tokens_.size() - 1, 1);
+        hist_flush(ps);
+    }
     if (use_graphs) {
         hipGraphLaunch(lm_graph_, ps);
     } else {
@@ -2438,13 +2530,15 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
         std::fflush(stderr);
     }
 
-    cached_tokens_.push_back(token_id);
-    hist_note_appended(cached_tokens_.size() - 1, 1);
+    if (!lm_fused) {
+        cached_tokens_.push_back(token_id);
+        hist_note_appended(cached_tokens_.size() - 1, 1);
+    }
     if (suffix_drafter_) suffix_drafter_->append_tokens(&token_id, 1);
     if (exl3_ && d_dflash_cap_ && dflash2_.is_loaded()) {
         if (!dflash2_.commit_context(d_dflash_cap_, 1, cur_pos_, ps, err)) return false;
     }
-    if (use_host_sampling()) {
+    if (!lm_head_record_fused_ && use_host_sampling()) {
         next_token = sample_from_logits(d_logits_, static_cast<int>(tok_.vocab_size()), ps);
     } else {
         next_token = *s_next_tok_;
@@ -3148,13 +3242,14 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                 std::fflush(stderr);
             }
             hipMemcpyAsync(d_R_, b_R + size_t(T - 1) * hc_dim, size_t(hc_dim) * sizeof(float), hipMemcpyDeviceToDevice, ps);
+            if (lmhead_decode_fused()) hist_flush(ps); // fused argmax reads d_tok_hist_ inside the lm head
             if (graphs_ready_) {
                 hipGraphLaunch(lm_graph_, ps);
             } else {
                 record_lm_head(ps);
             }
             hipStreamSynchronize(ps);
-            if (use_host_sampling()) {
+            if (!lm_head_record_fused_ && use_host_sampling()) {
                 next_token = sample_from_logits(d_logits_, static_cast<int>(tok_.vocab_size()), ps);
             } else {
                 next_token = *s_next_tok_;
@@ -3600,13 +3695,14 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
         // On the final chunk, copy the last token's R[4, H] into d_R_ and run LM Head -> Argmax/Sample!
         if (offset + T >= n_tot) {
             hipMemcpyAsync(d_R_, b_R + size_t(T - 1) * hc_dim, size_t(hc_dim) * sizeof(float), hipMemcpyDeviceToDevice, ps);
+            if (lmhead_decode_fused()) hist_flush(ps); // fused argmax reads d_tok_hist_ inside the lm head
             if (graphs_ready_) {
                 hipGraphLaunch(lm_graph_, ps);
             } else {
                 record_lm_head(ps);
             }
             hipStreamSynchronize(ps);
-            if (use_host_sampling()) {
+            if (!lm_head_record_fused_ && use_host_sampling()) {
                 next_token = sample_from_logits(d_logits_, static_cast<int>(tok_.vocab_size()), ps);
             } else {
                 next_token = *s_next_tok_;
@@ -3630,6 +3726,7 @@ void UkaEngine::destroy_verify_graphs() {
         gs.sh.clear();
         if (gs.lm) { hipGraphExecDestroy(gs.lm); gs.lm = nullptr; }
         gs.ready = false;
+        gs.lm_fused = false;
     }
 }
 
@@ -3897,26 +3994,7 @@ bool UkaEngine::configure_zh_filter(bool hard_ban, bool use_jis2013, std::string
     ban_penalty_ = hard_ban ? -1e30f : -8.0f;
 
     // Rebuild LM Head HIP Graph & any active Verify / MTP graphs with the new ban mask!
-    if (graphs_ready_) {
-        if (lm_graph_) { hipGraphExecDestroy(lm_graph_); lm_graph_ = nullptr; }
-        hipGraph_t lg = nullptr;
-        hipStream_t ps = rt_.primary_stream();
-        if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) == hipSuccess) {
-            record_lm_head(ps);
-            if (hipStreamEndCapture(ps, &lg) == hipSuccess && lg) {
-                hipGraphInstantiate(&lm_graph_, lg, nullptr, nullptr, 0);
-                hipGraphDestroy(lg);
-            }
-        }
-    }
-    if (verify_ready_) {
-        std::vector<int> rebuild_ts;
-        for (int t = 1; t <= kMaxVerifyT; ++t) {
-            if (v_graphs_[t].ready) rebuild_ts.push_back(t);
-        }
-        destroy_verify_graphs();
-        for (int t : rebuild_ts) build_verify_graphs(t);
-    }
+    rebuild_lm_graphs();
     if (mtp_.is_loaded()) mtp_.set_ban_mask(d_ban_mask_, ban_penalty_, rt_.primary_stream());
     if (dflash2_.is_loaded()) dflash2_.set_ban_mask(d_ban_mask_, ban_penalty_);
 
@@ -4208,8 +4286,19 @@ void UkaEngine::record_verify_lm(int T, hipStream_t ps) {
         kernels::launch_gemm(w_out_hc_up_.type,   w_out_hc_up_.ptr,   vb_lo_, vb_gate_hc_, T, hc_dim, hc_lr,  ps);
         kernels::launch_gr_pre_gated_batch(vb_xn_, vb_gate_hc_, vb_mixed_, T, H, hc, ps);
     }
+    if (lmhead_verify_fused() &&
+        kernels::launch_lmhead_argmax(w_output_.type, w_output_.ptr, vb_mixed_, T,
+                                      static_cast<int>(tok_.vocab_size()), H,
+                                      d_ban_mask_, ban_penalty_,
+                                      (sampling_.repeat_penalty > 1.0f) ? d_tok_hist_ : nullptr,
+                                      sampling_.repeat_penalty,
+                                      to_d0(vs_preds_), ps)) {
+        verify_lm_record_fused_ = true;
+        return;
+    }
     kernels::launch_gemm(w_output_.type, w_output_.ptr, vb_mixed_, v_logits_, T, static_cast<int>(tok_.vocab_size()), H, ps);
     kernels::launch_argmax_f32_batch(v_logits_, T, static_cast<int>(tok_.vocab_size()), to_d0(vs_preds_), ps, d_ban_mask_, ban_penalty_);
+    verify_lm_record_fused_ = false;
 }
 
 void UkaEngine::build_verify_graphs(int T) {
@@ -4258,6 +4347,7 @@ void UkaEngine::build_verify_graphs(int T) {
         hipGraphDestroy(lg); fail_cleanup(); return;
     }
     hipGraphDestroy(lg);
+    gs.lm_fused = verify_lm_record_fused_;
     gs.ready = true;
 }
 
@@ -4442,11 +4532,15 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
         }
     }
 
+    // The fused lm epilogue consumes d_tok_hist_ inside the (possibly graphed)
+    // lm pass — flush staged window updates before it, not after.
+    if (use_vg ? v_graphs_[T].lm_fused : lmhead_verify_fused()) hist_flush(ps);
     if (use_vg) {
         hipGraphLaunch(v_graphs_[T].lm, ps);
     } else {
         record_verify_lm(T, ps);
     }
+    last_verify_fused_ = use_vg ? v_graphs_[T].lm_fused : verify_lm_record_fused_;
     spin_wait(ps, ev_primary_);
 
     out_preds.resize(T);
@@ -4975,15 +5069,34 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
     dense_mm(w_out_hc_up_,   vb_lo_, vb_gate_hc_, hc_dim, hc_lr);
     kernels::launch_gr_pre_gated_batch(vb_xn_, vb_gate_hc_, vb_mixed_, T, H, hc, ps);
     kernels::launch_f32_to_fp16_batch(vb_mixed_, e_x, T * H, ps);
-    for (int off = 0; off < T; off += 8) {
-        const int mm = std::min(8, T - off);
-        hipError_t st = launch_exl3_gemv_f16(w_output_.matrix,
-                                             reinterpret_cast<const _Float16*>(e_x + size_t(off) * H),
-                                             v_logits_ + size_t(off) * vocab,
-                                             reinterpret_cast<_Float16*>(e_xr), mm, ps);
-        if (!exl3_status(st, err)) return false;
+    bool fused_ok = false;
+    if (lmhead_verify_fused()) {
+        hist_flush(ps); // the fused epilogue consumes d_tok_hist_ inside the lm pass
+        fused_ok = true;
+        for (int off = 0; off < T; off += 8) {
+            const int mm = std::min(8, T - off);
+            hipError_t st = launch_exl3_lmhead_argmax(
+                w_output_.matrix,
+                reinterpret_cast<const _Float16*>(e_x + size_t(off) * H), mm,
+                d_ban_mask_, ban_penalty_,
+                (sampling_.repeat_penalty > 1.0f) ? d_tok_hist_ : nullptr,
+                sampling_.repeat_penalty, v_to_d0(vs_preds_) + off, ps);
+            if (st == hipErrorNotSupported) { fused_ok = false; break; } // UKA_SPLITS-forced K split
+            if (!exl3_status(st, err)) return false;
+        }
     }
-    kernels::launch_argmax_f32_batch(v_logits_, T, vocab, v_to_d0(vs_preds_), ps, d_ban_mask_, ban_penalty_);
+    if (!fused_ok) {
+        for (int off = 0; off < T; off += 8) {
+            const int mm = std::min(8, T - off);
+            hipError_t st = launch_exl3_gemv_f16(w_output_.matrix,
+                                                 reinterpret_cast<const _Float16*>(e_x + size_t(off) * H),
+                                                 v_logits_ + size_t(off) * vocab,
+                                                 reinterpret_cast<_Float16*>(e_xr), mm, ps);
+            if (!exl3_status(st, err)) return false;
+        }
+        kernels::launch_argmax_f32_batch(v_logits_, T, vocab, v_to_d0(vs_preds_), ps, d_ban_mask_, ban_penalty_);
+    }
+    last_verify_fused_ = fused_ok;
     spin_wait(ps, ev_primary_);
 
     out_preds.resize(T);
@@ -5057,6 +5170,9 @@ bool UkaEngine::enable_suffix_draft(std::string& err) {
     if (!init_verify_scratch(kSuffixDraftLimit + 1, err)) return false;
     suffix_drafter_ = std::make_unique<SuffixDrafter>();
     suffix_drafter_->append_tokens(cached_tokens_.data(), cached_tokens_.size());
+    // The fused-verify predicate depends on suffix_drafter_ — recapture any
+    // graphs baked while it was still null.
+    rebuild_lm_graphs();
     return true;
 }
 
@@ -5184,7 +5300,9 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
             cached_tokens_.push_back(cur_tok);
             hist_note_appended(cached_tokens_.size() - 1, 1);
         }
-        if (use_host_sampling()) {
+        // When the verify lm head ran fused it already applied ban/repeat
+        // penalties into preds — skip the per-position sampling loop.
+        if (use_host_sampling() && !last_verify_fused_) {
             const int V = static_cast<int>(tok_.vocab_size());
             int32_t bonus_tok = 0;
             bool rejected = false;
@@ -5284,7 +5402,8 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
 
     // 3. Exact lossless greedy / rejection-sampling acceptance check!
     int n_acc = 0;
-    if (use_host_sampling()) {
+    // A fused verify lm head already applied ban/repeat penalties into preds.
+    if (use_host_sampling() && !last_verify_fused_) {
         const int V = static_cast<int>(tok_.vocab_size());
         int32_t bonus_tok = 0;
         bool rejected = false;
