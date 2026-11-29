@@ -93,15 +93,6 @@ void launch_gdn_conv_silu_l2(
     float eps,
     hipStream_t stream);
 
-void launch_gdn_alpha_beta_gate(
-    const float* alpha,
-    const float* dt_bias,
-    const float* ssm_a,
-    float* beta_inout,
-    float* gate_out,
-    int n_v_heads,
-    hipStream_t stream);
-
 // Fused GDN recurrence + output RMSNorm + sigmoid(z) gate
 // state_in/state_out may alias (in-place) or be distinct parity-pool slots.
 void launch_gdn_step_out_norm(
@@ -202,17 +193,6 @@ void launch_swiglu(const float* gate, const float* up, float* out, int n, hipStr
 void launch_shared_gate_scale(const float* x, const float* w_ginp_f32, float* shared_inout, int H, hipStream_t stream);
 void launch_f32_to_fp16(const float* src, __half* dst, int n, hipStream_t stream);
 
-// Combine shared (F32) + hot experts (F32) + cold experts (FP16 from 8060S UMA) -> out (F32)
-void launch_moe_combine_all(
-    const float* shared_f32,
-    const __half* hot_fp16,
-    const __half* cold_fp16,
-    bool has_hot,
-    bool has_cold,
-    float* out_f32,
-    int H,
-    hipStream_t stream);
-
 // Fused kernels to eliminate wave drain / barrier tail latency across 48 layers:
 // 1. Fused Q8_0 pair GEMV: y0 = W0*x (N0), y1 = W1*x (N1) in a single launch (reads x once!)
 void launch_gemv_q8_0_pair(
@@ -220,12 +200,7 @@ void launch_gemv_q8_0_pair(
     const void* W1, float* y1, int N1,
     const float* x, int K, hipStream_t stream);
 
-// 2. Fused Shared Expert Gate+Up+SwiGLU (both Q8_0): out[FFN] = SiLU(W_gate*x) * (W_up*x)
-void launch_shared_gate_up_swiglu_q8_0(
-    const void* W_gate, const void* W_up,
-    const float* x, float* out, int FFN, int H, hipStream_t stream);
-
-// 3. Fused GDN alpha + beta + dt_bias + ssm_a -> beta_out, gate_out (all F32, 1 launch instead of 3!)
+// 2. Fused GDN alpha + beta + dt_bias + ssm_a -> beta_out, gate_out (all F32, 1 launch instead of 3!)
 void launch_gdn_fused_ab_gate(
     const float* W_alpha, const float* W_beta,
     const float* dt_bias, const float* ssm_a,
@@ -406,19 +381,6 @@ void launch_fused_cold_moe_generic(
 // ---- Ultra-fast BlockQ8_1 + Hardware v_dot4_i32_iu8 (sudot4) Decode Kernels ----
 // Quantizes activation x ONCE per shared input vector; all downstream Q8_0 / Q4_K GEMVs use hardware 4-way int8 dot!
 void launch_quantize_q8_1(const float* x, BlockQ8_1* x_q8, int K, hipStream_t stream);
-
-void launch_gemv_q8_0_q8_1(const void* W_q8_0, const BlockQ8_1* x_q8, float* y, int N, int K, hipStream_t stream);
-
-void launch_gemv_q8_0_pair_q8_1(
-    const void* W0, float* y0, int N0,
-    const void* W1, float* y1, int N1,
-    const BlockQ8_1* x_q8, int K, hipStream_t stream);
-
-void launch_gemv_q8_0_triple_q8_1(
-    const void* W0, float* y0, int N0,
-    const void* W1, float* y1, int N1,
-    const void* W2, float* y2, int N2,
-    const BlockQ8_1* x_q8, int K, hipStream_t stream);
 
 // Fuses hc_down (Q8_0 x F32 -> SiLU) AND hc_inject (F32) in 1 single launch (0 quantize overhead)!
 void launch_hc_down_silu_inject_q8_0(

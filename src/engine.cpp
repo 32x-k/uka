@@ -2227,15 +2227,6 @@ bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int
     return true;
 }
 
-bool UkaEngine::restore_checkpoint(const std::string& key, std::string& err) {
-    const SequenceCheckpoint* ck = ckpt_store_.find(key);
-    if (!ck) {
-        err = "no checkpoint '" + key + "'";
-        return false;
-    }
-    return restore_checkpoint_state_(*ck, err);
-}
-
 // H2D-restore every committed tensor + rebuild all host-derived state so the
 // engine resumes exactly at ck.cur_pos with zero drift.
 bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::string& err) {

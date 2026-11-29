@@ -165,7 +165,7 @@ bool BpeTokenizer::load_from_gguf(const std::string& path, std::string& err) {
         } else if (key == "tokenizer.ggml.eos_token_id" && (vt == 4 || vt == 5)) {
             uint32_t v = 0; r.read(v); eos_id_ = static_cast<int32_t>(v);
         } else if (key == "tokenizer.ggml.bos_token_id" && (vt == 4 || vt == 5)) {
-            uint32_t v = 0; r.read(v); bos_id_ = static_cast<int32_t>(v);
+            uint32_t v = 0; r.read(v);
         } else {
             if (!skip_val(r, vt)) { err = "Failed skipping KV " + key; return false; }
         }
@@ -180,16 +180,6 @@ bool BpeTokenizer::load_from_gguf(const std::string& path, std::string& err) {
         return false;
     }
     return true;
-}
-
-std::string BpeTokenizer::bytes_to_gpt2_unicode(const std::string& bytes) const {
-    const auto& bt = byte_table();
-    std::string out;
-    out.reserve(bytes.size() * 2);
-    for (unsigned char c : bytes) {
-        out += bt.byte_to_utf8[c];
-    }
-    return out;
 }
 
 std::string BpeTokenizer::gpt2_unicode_to_bytes(const std::string& piece) const {

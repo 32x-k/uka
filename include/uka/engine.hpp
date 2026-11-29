@@ -124,8 +124,6 @@ public:
     // prompt match can skip prefill entirely. RAM budget: UKA_CKPT_MAX_MB (default
     // 8192) / UKA_CKPT_MAX_SLOTS (default 8); exceeding entries are LRU-evicted.
     bool save_checkpoint(const std::string& key, std::string& err, int32_t next_token_hint = -1, bool had_vision = false);
-    bool restore_checkpoint(const std::string& key, std::string& err);
-    const CheckpointStore& checkpoint_store() const { return ckpt_store_; }
 
     // Optional Vision Encoder (Qwen3-VL / Qwen3.8-Flash-Next mmproj GGUF -> UKA_Q8 on R9700 VRAM!)
     bool load_vision(const std::string& mmproj_gguf_path, std::string& err);
@@ -140,7 +138,6 @@ public:
 
     // Optional MTP Speculative Decoding (loads mtp-q2_0.gguf 100% into R9700 VRAM!)
     bool load_mtp(const std::string& mtp_gguf_path, int n_draft, std::string& err);
-    bool has_mtp() const { return mtp_.is_loaded(); }
 
     // Load R9700-resident DFlash2 Parallel Block-Diffusion Speculative Drafter (100% lossless!)
     bool load_dflash2(const std::string& dflash2_dir, int n_draft, std::string& err, bool use_cjk64k = true);

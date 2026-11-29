@@ -38,9 +38,7 @@ struct TreeSpec {
 //          so sibling branches can never leak into each other's conv window.
 //   <  0 : a committed token; absolute position = base_pos + conv_src[i][j]
 //          (always in {-3,-2,-1}), i.e. committed conv_state column 3 + v.
-inline constexpr bool tree_conv_is_prefix(int32_t v) { return v < 0; }
 inline constexpr int32_t tree_conv_prefix_pos(int32_t v, int32_t base_pos) { return base_pos + v; }
-inline constexpr int32_t tree_conv_prefix_col(int32_t v) { return v + kTreeConvTaps - 1; }
 
 // Strict ancestor set for sequential state ops (GDN): ancestors excluding self.
 inline constexpr uint32_t tree_strict_ancestors(const TreeSpec& t, int32_t i) {

@@ -222,12 +222,6 @@ void launch_qsa_q_norm_rope_batch_devpos(
     int T, int n_head, int hd, int n_rot, const int32_t* pos0_ptr,
     float freq_base, float eps, hipStream_t stream);
 
-void launch_qsa_prefill_attn_gated_devpos(
-    const __half* q_fp16, const float* q_full,
-    const __half* k_cache, const __half* v_cache, float* out_f32,
-    int T, int n_head, int n_kv, int hd, const int32_t* pos0_ptr, int max_seq,
-    float scale, hipStream_t stream);
-
 constexpr int kVerifyQsaSplits = 32;
 
 void launch_qsa_verify_attn_gated_splitk_devpos(
@@ -349,7 +343,6 @@ void launch_grouped_moe_experts(
 
 void launch_add_fp32_to_fp32(float* dst, const float* src, int n, hipStream_t stream);
 void launch_f32_to_fp16_batch(const float* src, __half* dst, int n, hipStream_t stream);
-void launch_fp16_add_to_fp32(float* dst, const __half* src, int n, hipStream_t stream);
 void launch_f32_to_q8_32_batch(const float* src, int8_t* dst_q, __half* dst_sc, int n, hipStream_t stream);
 void launch_q8_32_add_to_fp32(float* dst, const int8_t* src_q, const __half* src_sc, int n, hipStream_t stream);
 

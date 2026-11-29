@@ -2344,24 +2344,6 @@ __global__ void f32_to_fp16_batch_kernel(const float* __restrict__ src, __half* 
     if (i < n) dst[i] = __float2half(src[i]);
 }
 
-__global__ void fp16_add_to_f32_kernel(float* __restrict__ dst, const __half* __restrict__ src, int n) {
-    const int i8 = (blockIdx.x * blockDim.x + threadIdx.x) << 3;
-    if (i8 + 8 <= n) {
-        const uint4 raw = *reinterpret_cast<const uint4*>(src + i8);
-        const __half* h = reinterpret_cast<const __half*>(&raw);
-        float4 d0 = *reinterpret_cast<const float4*>(dst + i8);
-        float4 d1 = *reinterpret_cast<const float4*>(dst + i8 + 4);
-        d0.x += __half2float(h[0]); d0.y += __half2float(h[1]);
-        d0.z += __half2float(h[2]); d0.w += __half2float(h[3]);
-        d1.x += __half2float(h[4]); d1.y += __half2float(h[5]);
-        d1.z += __half2float(h[6]); d1.w += __half2float(h[7]);
-        *reinterpret_cast<float4*>(dst + i8)     = d0;
-        *reinterpret_cast<float4*>(dst + i8 + 4) = d1;
-    } else {
-        for (int i = i8; i < n; ++i) dst[i] += __half2float(src[i]);
-    }
-}
-
 __global__ void f32_to_q8_32_batch_kernel(const float* __restrict__ src, int8_t* __restrict__ dst_q, __half* __restrict__ dst_sc, int n) {
     const int blk  = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const int lane = threadIdx.x & 31;
@@ -3407,89 +3389,6 @@ __global__ void qsa_q_norm_rope_batch_devpos_kernel(
     rms_norm_neox_rope_row_batch(in_row, q_norm, out_row, hd, n_rot, (*pos0_ptr) + t, freq_base, eps, lane);
 }
 
-__global__ void qsa_prefill_attn_gated_devpos_kernel(
-    const __half* __restrict__ q_fp16,
-    const float* __restrict__ q_full,
-    const __half* __restrict__ k_cache,
-    const __half* __restrict__ v_cache,
-    float* __restrict__ out_f32,
-    int T, int n_head, int n_kv, int hd, const int32_t* __restrict__ pos0_ptr, int max_seq, float scale) {
-    constexpr int kTileKV = 8;
-    const int kvh  = blockIdx.x;
-    const int tok  = blockIdx.y;
-    const int wave = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int gqa  = n_head / n_kv;
-    const int qh   = kvh * gqa + wave;
-    const int seq_len = (*pos0_ptr) + tok + 1;
-
-    __shared__ __half s_k[kTileKV][256];
-    __shared__ __half s_v[kTileKV][256];
-
-    const __half* q_ptr  = q_fp16 + (static_cast<size_t>(tok) * n_head + qh) * hd;
-    const __half* k_base = k_cache + static_cast<size_t>(kvh) * max_seq * hd;
-    const __half* v_base = v_cache + static_cast<size_t>(kvh) * max_seq * hd;
-
-    float q_reg[8], o_reg[8];
-    const int vec_off = lane * 8;
-    const uint4 q_raw = *reinterpret_cast<const uint4*>(q_ptr + vec_off);
-    const __half* q_h = reinterpret_cast<const __half*>(&q_raw);
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        q_reg[i] = __half2float(q_h[i]) * scale;
-        o_reg[i] = 0.0f;
-    }
-
-    float m = -1e30f;
-    float l = 0.0f;
-    const int tid = threadIdx.x;
-
-    for (int s0 = 0; s0 < seq_len; s0 += kTileKV) {
-        const int n_kv_tile = min(kTileKV, seq_len - s0);
-        for (int idx = tid; idx < n_kv_tile * 64; idx += blockDim.x) {
-            const int is_v  = idx & 1;
-            const int v_idx = idx >> 1;
-            const int ti    = v_idx >> 5;
-            const int c     = v_idx & 31;
-            if (is_v == 0) {
-                reinterpret_cast<uint4*>(s_k[ti])[c] =
-                    reinterpret_cast<const uint4*>(k_base + static_cast<size_t>(s0 + ti) * hd)[c];
-            } else {
-                reinterpret_cast<uint4*>(s_v[ti])[c] =
-                    reinterpret_cast<const uint4*>(v_base + static_cast<size_t>(s0 + ti) * hd)[c];
-            }
-        }
-        __syncthreads();
-
-        for (int ti = 0; ti < n_kv_tile; ++ti) {
-            const uint4 k_raw = *reinterpret_cast<const uint4*>(s_k[ti] + vec_off);
-            const __half* k_h = reinterpret_cast<const __half*>(&k_raw);
-            float qk = 0.0f;
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) qk = fmaf(q_reg[i], __half2float(k_h[i]), qk);
-            const float score = wave32_sum(qk);
-
-            const float m_new = fmaxf(m, score);
-            const float alpha = expf(m - m_new);
-            const float p     = expf(score - m_new);
-            l = l * alpha + p;
-            m = m_new;
-
-            const uint4 v_raw = *reinterpret_cast<const uint4*>(s_v[ti] + vec_off);
-            const __half* v_h = reinterpret_cast<const __half*>(&v_raw);
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) o_reg[i] = fmaf(p, __half2float(v_h[i]), o_reg[i] * alpha);
-        }
-        __syncthreads();
-    }
-
-    const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
-    const float* gate_ptr = q_full + (static_cast<size_t>(tok) * n_head + qh) * (2 * hd) + hd + vec_off;
-    float* out_ptr = out_f32 + (static_cast<size_t>(tok) * n_head + qh) * hd + vec_off;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) out_ptr[i] = (o_reg[i] * inv_l) * sigmoid_f(gate_ptr[i]);
-}
-
 // 16-Split 8-KV-Tiled FlashDecoding for Speculative Verify (T <= 8):
 // Grid (n_kv, T, kVerifyQsaSplits) = (2, 4, 16) = 128 blocks -> saturates all 64 CUs on R9700 at 2K..128K!
 __global__ void qsa_verify_splitk_devpos_kernel(
@@ -3775,12 +3674,6 @@ void launch_qsa_q_norm_rope_batch_devpos(const float* q_full, const float* q_nor
                        q_full, q_norm, q_out_fp16, T, n_head, hd, n_rot, pos0_ptr, freq_base, eps);
 }
 
-void launch_qsa_prefill_attn_gated_devpos(const __half* q_fp16, const float* q_full, const __half* k_cache, const __half* v_cache, float* out_f32, int T, int n_head, int n_kv, int hd, const int32_t* pos0_ptr, int max_seq, float scale, hipStream_t stream) {
-    const int gqa = n_head / n_kv;
-    hipLaunchKernelGGL(qsa_prefill_attn_gated_devpos_kernel, dim3(n_kv, T), dim3(gqa * 32), 0, stream,
-                       q_fp16, q_full, k_cache, v_cache, out_f32, T, n_head, n_kv, hd, pos0_ptr, max_seq, scale);
-}
-
 void launch_qsa_verify_attn_gated_splitk_devpos(
     const __half* q_fp16, const float* q_full,
     const __half* k_cache, const __half* v_cache,
@@ -3930,11 +3823,6 @@ void launch_add_fp32_to_fp32(float* dst, const float* src, int n, hipStream_t st
 
 void launch_f32_to_fp16_batch(const float* src, __half* dst, int n, hipStream_t stream) {
     hipLaunchKernelGGL(f32_to_fp16_batch_kernel, dim3((n + 255) / 256), dim3(256), 0, stream, src, dst, n);
-}
-
-void launch_fp16_add_to_fp32(float* dst, const __half* src, int n, hipStream_t stream) {
-    const int n8 = (n + 7) >> 3;
-    hipLaunchKernelGGL(fp16_add_to_f32_kernel, dim3((n8 + 255) / 256), dim3(256), 0, stream, dst, src, n);
 }
 
 void launch_f32_to_q8_32_batch(const float* src, int8_t* dst_q, __half* dst_sc, int n, hipStream_t stream) {
