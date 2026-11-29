@@ -224,6 +224,7 @@ __device__ float4 project(Exl3Matrix w, const half *x, int k0, int k1) {
   constexpr int waves = 32, chunk = waves * 128;
   __shared__ half input[chunk];
   __shared__ float partial[waves][16];
+  __shared__ uint4 staged[waves][2][BitsX2];
   int lane = threadIdx.x % 32, wave = threadIdx.x / 32;
   int n = blockIdx.x * 128;
   float acc[2]{};
@@ -253,23 +254,22 @@ __device__ float4 project(Exl3Matrix w, const half *x, int k0, int k1) {
                            (BitsX2 * 4);
     };
     int k = (wave / 8) * 16;
-    uint32_t next = 0;
-    if constexpr (BitsX2 <= 8)
-      if (k < limit)
-        next = LaneCodes<BitsX2, Streaming>::prefetch_tail(tile_at(k), lane);
+    // Each 16x16 tile holds BitsX2*4 words. Lane i copies its i-th uint4
+    // into a double-buffered LDS slot so the next step's wide loads issue
+    // before this step's decode instead of per-lane 4-byte trellis reads.
+    int buf = 0;
+    if (k < limit && lane < BitsX2)
+      staged[wave][0][lane] =
+          reinterpret_cast<const uint4 *>(tile_at(k))[lane];
+    __syncwarp();
     for (; k < limit; k += 64) {
-      auto tile = tile_at(k);
-      // The MSB-first stream wraps within a tile. Align its last 32 bits
-      // to the end of this lane's eight consecutive codes. For narrow codes
-      // the next step's loads issue before this step's decode.
-      uint32_t pre = 0;
-      if constexpr (BitsX2 <= 8) {
-        pre = next;
-        if (k + 64 < limit)
-          next = LaneCodes<BitsX2, Streaming>::prefetch_tail(tile_at(k + 64),
-                                                           lane);
-      }
-      LaneCodes<BitsX2, Streaming> codes(tile, lane, pre);
+      if (k + 64 < limit && lane < BitsX2)
+        staged[wave][buf ^ 1][lane] =
+            reinterpret_cast<const uint4 *>(tile_at(k + 64))[lane];
+      // The MSB-first stream wraps within a tile. LaneCodes aligns its last
+      // 32 bits to the end of this lane's eight consecutive codes.
+      LaneCodes<BitsX2> codes(
+          reinterpret_cast<const uint32_t *>(staged[wave][buf]), lane);
 #pragma unroll
       for (int side = 0; side < 2; ++side) {
 #pragma unroll
@@ -284,6 +284,9 @@ __device__ float4 project(Exl3Matrix w, const half *x, int k0, int k1) {
               __builtin_amdgcn_fdot2(weights, values, acc[side], false);
         }
       }
+      buf ^= 1;
+      if (k + 64 < limit)
+        __syncwarp();
     }
     __syncthreads();
   }
