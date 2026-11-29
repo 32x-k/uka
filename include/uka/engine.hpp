@@ -206,7 +206,8 @@ private:
     DeviceTensor w_token_embd_;
     DeviceTensor w_out_hc_norm_, w_out_hc_down_, w_out_hc_up_;
     DeviceTensor w_output_;
-    const uint8_t* ple_table_host_ = nullptr; // IQ4_NL mmap'd on host
+    const uint8_t* ple_table_host_ = nullptr; // IQ4_NL or Q8_0 mmap'd on host
+    TensorType   ple_table_type_   = TensorType::IQ4_NL;
 
     std::vector<LayerWeights> layers_;
     std::vector<void*> vram_allocs_; // tracked for cleanup
@@ -284,6 +285,7 @@ private:
     float*  d_hot_inter_ = nullptr;     // [10 * 640]
     __half* d_hot_out_ = nullptr;       // [2560]
     float*  d_logits_ = nullptr;        // [vocab]
+    float*  d_dflash_cap_ = nullptr;    // [5 * 2560] decode-time DFlash2 hidden-state capture (EXL3 only)
 
     // 8060S scratch
     float*  h8060_inter_ = nullptr;     // [10 * 640] on 8060S
@@ -374,6 +376,7 @@ private:
     std::vector<float*> v_gdn_h_;         // [n_layers] saved [T, 10240]
     std::vector<float*> v_gdn_gate_;      // [n_layers] saved [T, 48]
     std::vector<float*> v_gdn_beta_;      // [n_layers] saved [T, 48]
+    std::vector<float*> v_gdn_exp_;       // [n_layers] EXL3 only: saved expanded GDN rows [T, 3*V]
     float* ple_hist_snap_ = nullptr;      // [10240, 9]
     float* v_ple_norm_    = nullptr;      // [kMaxVerifyT, 10240]
     float* v_R_out_       = nullptr;      // [kMaxVerifyT, 10240]
@@ -479,6 +482,7 @@ private:
     void record_verify_lm(int T, hipStream_t ps);
     void free_verify_scratch();
     bool verify_tokens_batch(const std::vector<int32_t>& toks, std::vector<int32_t>& out_preds, std::string& err);
+    bool verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::vector<int32_t>& out_preds, std::string& err);
     void rollback_verified_state(int pos0, int n_keep, const int32_t ple_prev_snap[2], const std::vector<int32_t>& toks, hipStream_t ps);
 
     template <typename T>

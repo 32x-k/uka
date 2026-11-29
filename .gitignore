@@ -6,3 +6,5 @@ build/
 .cache/
 compile_commands.json
 models/
+run_4mode_test.sh
+src/verify_debug_test.cpp

@@ -21,6 +21,20 @@ void launch_gemv(
     int K,
     hipStream_t stream);
 
+// Batched GEMV for EXL3 verify: y[t*N + n] = W[N, K] * x[t*K + k].
+// Each weight element is read once and reused for all T inputs; per-row
+// accumulation order matches launch_gemv exactly (bit-identical results).
+// Supports F32 and BF16 only.
+void launch_gemv_batch(
+    TensorType type,
+    const void* W,
+    const float* x,
+    float* y,
+    int N,
+    int K,
+    int T,
+    hipStream_t stream);
+
 // Dequantize one Q8_0 row from token_embd and replicate to R[hc, H]
 void launch_embed_q8_0_to_hc(
     const void* token_embd_q8_0,
@@ -49,6 +63,11 @@ void launch_gr_write(float* R, const float* block_out, const float* inject, int 
 // PLE (Layer 1) post-ops
 void launch_ple_gate(const float* key, const float* query, float* g, int H, int hc, hipStream_t stream);
 void launch_ple_mul_gate(const float* value, const float* g, float* gated, int H, int hc, hipStream_t stream);
+// Fused per-token PLE step (bit-exact vs the 6-kernel sequence). One launch per token.
+void launch_ple_token_step(float* R, const float* key, const float* val,
+                           const float* gam_q, const float* gam_c, const float* conv_w,
+                           float* hist, float* gated_out, float* norm_out,
+                           int T, int H, int hc, float eps, hipStream_t stream);
 void launch_ple_dilated_conv_residual(
     float* R_inout,
     const float* gated,
@@ -207,8 +226,21 @@ void launch_gdn_fused_ab_gate(
     const float* dt_bias, const float* ssm_a,
     const float* x, float* beta_out, float* gate_out,
     int n_v_heads, int H, hipStream_t stream);
+void launch_gdn_fused_ab_gate_batch(
+    const float* W_alpha, const float* W_beta,
+    const float* dt_bias, const float* ssm_a,
+    const float* x, float* beta_out, float* gate_out,
+    int n_v_heads, int H, int T, hipStream_t stream);
 
 // 4. Fused MoE combine + Hyper-Connection residual write: R += 2*sigmoid(inject/hc) * (sh + hot + cold)
+void launch_moe_combine_and_gr_write_batch(
+    const float* shared_f32,
+    const __half* hot_fp16,
+    const __half* cold_fp16,
+    const int* flags,
+    const float* inject,
+    float* R_inout,
+    int T, int H, int hc, hipStream_t stream);
 void launch_moe_combine_and_gr_write(
     const float* shared_f32,
     const __half* hot_fp16,

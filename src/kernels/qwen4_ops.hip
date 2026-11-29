@@ -313,6 +313,88 @@ __global__ void gemv_bf16_kernel(const uint16_t* __restrict__ W, const float* __
     if (lane == 0) y[row] = acc;
 }
 
+// Batched variants for EXL3 verify: one block computes its row's dot product
+// for ALL T inputs, reading W once. Per (row, t) accumulation order is
+// identical to the single-vector kernels, so results are bit-identical.
+__global__ void gemv_f32_batch_kernel(const float* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int N, int K, int T) {
+    const int row = blockIdx.x * kWaves + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= N) return;
+    const int K4 = K >> 2;
+    const float4* r4 = reinterpret_cast<const float4*>(W + static_cast<size_t>(row) * K);
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    float acc[16];
+    for (int t = 0; t < T; ++t) acc[t] = 0.0f;
+    for (int k = lane; k < K4; k += 32) {
+        const float4 wv = r4[k];
+        for (int t = 0; t < T; ++t) {
+            const float4 xv = x4[size_t(t) * K4 + k];
+            acc[t] = fmaf(wv.x, xv.x, acc[t]);
+            acc[t] = fmaf(wv.y, xv.y, acc[t]);
+            acc[t] = fmaf(wv.z, xv.z, acc[t]);
+            acc[t] = fmaf(wv.w, xv.w, acc[t]);
+        }
+    }
+    for (int t = 0; t < T; ++t) {
+        const float v = wave32_sum(acc[t]);
+        if (lane == 0) y[size_t(t) * N + row] = v;
+    }
+}
+
+__global__ void gemv_f32_small_n_batch_kernel(const float* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int N, int K, int T) {
+    __shared__ float s_wave[8];
+    const int row  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    if (row >= N) return;
+
+    const int K4 = K >> 2;
+    const float4* r4 = reinterpret_cast<const float4*>(W + static_cast<size_t>(row) * K);
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+
+    float acc[16];
+    for (int t = 0; t < T; ++t) acc[t] = 0.0f;
+    for (int k = tid; k < K4; k += 256) {
+        const float4 wv = r4[k];
+        for (int t = 0; t < T; ++t) {
+            const float4 xv = x4[size_t(t) * K4 + k];
+            acc[t] = fmaf(wv.x, xv.x, acc[t]);
+            acc[t] = fmaf(wv.y, xv.y, acc[t]);
+            acc[t] = fmaf(wv.z, xv.z, acc[t]);
+            acc[t] = fmaf(wv.w, xv.w, acc[t]);
+        }
+    }
+    for (int t = 0; t < T; ++t) {
+        const float a = wave32_sum(acc[t]);
+        if (lane == 0) s_wave[wave] = a;
+        __syncthreads();
+        if (wave == 0) {
+            float v = (lane < 8) ? s_wave[lane] : 0.0f;
+            v = wave32_sum(v);
+            if (lane == 0) y[size_t(t) * N + row] = v;
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void gemv_bf16_batch_kernel(const uint16_t* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int N, int K, int T) {
+    const int row = blockIdx.x * kWaves + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= N) return;
+    const uint16_t* r = W + static_cast<size_t>(row) * K;
+    float acc[16];
+    for (int t = 0; t < T; ++t) acc[t] = 0.0f;
+    for (int k = lane; k < K; k += 32) {
+        const float w = bf16_bits_to_f32(r[k]);
+        for (int t = 0; t < T; ++t) acc[t] = fmaf(w, x[size_t(t) * K + k], acc[t]);
+    }
+    for (int t = 0; t < T; ++t) {
+        const float v = wave32_sum(acc[t]);
+        if (lane == 0) y[size_t(t) * N + row] = v;
+    }
+}
+
 __global__ void gemv_q5_k_kernel(const BlockQ5_K* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int N, int K) {
     const int row = blockIdx.x * kWaves + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
@@ -431,6 +513,123 @@ __global__ void ple_mul_gate_kernel(const float* __restrict__ val, const float* 
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= H * hc) return;
     gated[i] = val[i % H] * g[i / H];
+}
+
+// Fused per-token PLE step for EXL3 verify — replaces the 6-kernel sequence
+// (norm_query -> gate -> mul_gate -> norm_conv -> conv_residual -> advance)
+// with identical per-op math, so results are bit-exact. One block per token
+// because R/history mutation must stay sequential across tokens.
+__global__ void ple_token_step_kernel(
+    float* __restrict__ R,           // [T][hc_dim] inout
+    const float* __restrict__ key,   // [T][hc_dim] already normed
+    const float* __restrict__ val,   // [T][H]
+    const float* __restrict__ gam_q, // [hc_dim]
+    const float* __restrict__ gam_c, // [hc_dim]
+    const float* __restrict__ conv_w,// [hc_dim*4]
+    float* __restrict__ hist,        // [hc_dim*9] global, mutated
+    float* __restrict__ gated_out,   // [T][hc_dim]
+    float* __restrict__ norm_out,    // [T][hc_dim]
+    int H, int hc, float eps, float inv_sqrt_H) {
+    __shared__ float s_part[8];
+    __shared__ float s_g[8];
+    __shared__ float s_scale[8];
+    const int t = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int hc_dim = H * hc;
+    R         += size_t(t) * hc_dim;
+    key       += size_t(t) * hc_dim;
+    val       += size_t(t) * H;
+    gated_out += size_t(t) * hc_dim;
+    norm_out  += size_t(t) * hc_dim;
+
+    // 1) norm_query scales (qry is not materialized; recomputed inline below)
+    for (int r = 0; r < hc; ++r) {
+        const float* in = R + size_t(r) * H;
+        float sum = 0.0f;
+        for (int c = tid; c < H; c += 256) { const float v = in[c]; sum = fmaf(v, v, sum); }
+        sum = wave32_sum(sum);
+        if (lane == 0) s_part[wave] = sum;
+        __syncthreads();
+        if (wave == 0) {
+            float total = (lane < 8) ? s_part[lane] : 0.0f;
+            total = wave32_sum(total);
+            if (lane == 0) s_scale[r] = rsqrtf(total / float(H) + eps);
+        }
+        __syncthreads();
+    }
+    // 2) gate per channel: g[r] = sigmoid(sign * sqrt(|sum key*qry| / H))
+    for (int r = 0; r < hc; ++r) {
+        const float* krow = key  + size_t(r) * H;
+        const float* rrow = R    + size_t(r) * H;
+        const float* qg   = gam_q + size_t(r) * H;
+        const float sc = s_scale[r];
+        float acc = 0.0f;
+        for (int c = tid; c < H; c += 256) {
+            const float qry = (rrow[c] * sc) * qg[c];
+            acc += krow[c] * qry;
+        }
+        acc = wave32_sum(acc);
+        if (lane == 0) s_part[wave] = acc;
+        __syncthreads();
+        if (wave == 0) {
+            float total = (lane < 8) ? s_part[lane] : 0.0f;
+            total = wave32_sum(total);
+            if (lane == 0) {
+                const float s = total * inv_sqrt_H;
+                const float mag = sqrtf(fmaxf(fabsf(s), 1e-6f));
+                const float sign = (s > 0.0f) ? 1.0f : ((s < 0.0f) ? -1.0f : 0.0f);
+                s_g[r] = sigmoid_f(sign * mag);
+            }
+        }
+        __syncthreads();
+    }
+    // 3) mul_gate
+    for (int c = tid; c < hc_dim; c += 256) {
+        gated_out[c] = val[c % H] * s_g[c / H];
+    }
+    __syncthreads();
+    // 4) norm_conv -> norm_out
+    for (int r = 0; r < hc; ++r) {
+        const float* in = gated_out + size_t(r) * H;
+        float sum = 0.0f;
+        for (int c = tid; c < H; c += 256) { const float v = in[c]; sum = fmaf(v, v, sum); }
+        sum = wave32_sum(sum);
+        if (lane == 0) s_part[wave] = sum;
+        __syncthreads();
+        if (wave == 0) {
+            float total = (lane < 8) ? s_part[lane] : 0.0f;
+            total = wave32_sum(total);
+            if (lane == 0) s_scale[r] = rsqrtf(total / float(H) + eps);
+        }
+        __syncthreads();
+        const float sc = s_scale[r];
+        float* out = norm_out + size_t(r) * H;
+        const float* ga = gam_c + size_t(r) * H;
+        for (int c = tid; c < H; c += 256) {
+            out[c] = (in[c] * sc) * ga[c];
+        }
+        __syncthreads();
+    }
+    // 5) conv residual (reads history before advance)
+    for (int c = tid; c < hc_dim; c += 256) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float x = (k == 3) ? norm_out[c] : hist[static_cast<size_t>(c) * 9 + 3 * k];
+            sum += x * conv_w[static_cast<size_t>(c) * 4 + k];
+        }
+        R[c] = R[c] + (gated_out[c] + silu_f(sum));
+    }
+    __syncthreads();
+    // 6) history advance
+    for (int c = tid; c < hc_dim; c += 256) {
+        float* col = hist + static_cast<size_t>(c) * 9;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) col[r] = col[r + 1];
+        col[8] = norm_out[c];
+    }
 }
 
 __global__ void ple_dilated_conv_residual_kernel(
@@ -1120,6 +1319,53 @@ __global__ void shared_gate_up_swiglu_q8_0_kernel(
 
 // 3. Fused GDN alpha + beta + softplus*a + sigmoid (1 launch instead of 3!)
 // Grid: (n_v_heads), Block: 256 threads (8 waves per head)
+// Batched variant for EXL3 verify: blockIdx.y selects the token row; each
+// (head, t) dot product accumulates in the same order as the single-token
+// kernel, so results are bit-identical.
+__global__ void gdn_fused_ab_gate_batch_kernel(
+    const float* __restrict__ W_alpha,
+    const float* __restrict__ W_beta,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ ssm_a,
+    const float* __restrict__ x,
+    float* __restrict__ beta_out,
+    float* __restrict__ gate_out,
+    int H, int n_v_heads) {
+    __shared__ float s_a[8], s_b[8];
+    const int head = blockIdx.x;
+    const int t    = blockIdx.y;
+    const int tid  = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int H4 = H >> 2;
+    const float4* wa4 = reinterpret_cast<const float4*>(W_alpha + static_cast<size_t>(head) * H);
+    const float4* wb4 = reinterpret_cast<const float4*>(W_beta  + static_cast<size_t>(head) * H);
+    const float4* x4  = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * H);
+
+    float aa = 0.0f, bb = 0.0f;
+    for (int k = tid; k < H4; k += 256) {
+        const float4 xv = x4[k];
+        const float4 av = wa4[k];
+        const float4 bv = wb4[k];
+        aa = fmaf(av.x, xv.x, fmaf(av.y, xv.y, fmaf(av.z, xv.z, fmaf(av.w, xv.w, aa))));
+        bb = fmaf(bv.x, xv.x, fmaf(bv.y, xv.y, fmaf(bv.z, xv.z, fmaf(bv.w, xv.w, bb))));
+    }
+    aa = wave32_sum(aa);
+    bb = wave32_sum(bb);
+    if (lane == 0) { s_a[wave] = aa; s_b[wave] = bb; }
+    __syncthreads();
+    if (wave == 0) {
+        float ta = wave32_sum((lane < 8) ? s_a[lane] : 0.0f);
+        float tb = wave32_sum((lane < 8) ? s_b[lane] : 0.0f);
+        if (lane == 0) {
+            beta_out[size_t(t) * n_v_heads + head] = sigmoid_f(tb);
+            const float val = ta + dt_bias[head];
+            const float sp = (val > 20.0f) ? val : log1pf(expf(val));
+            gate_out[size_t(t) * n_v_heads + head] = sp * ssm_a[head];
+        }
+    }
+}
+
 __global__ void gdn_fused_ab_gate_kernel(
     const float* __restrict__ W_alpha,
     const float* __restrict__ W_beta,
@@ -1708,6 +1954,28 @@ void set_uka_q8_x_scratch(int8_t* x_q, float* x_d) {
     g_uka_x_d = x_d;
 }
 
+void launch_gemv_batch(TensorType type, const void* W, const float* x, float* y, int N, int K, int T, hipStream_t stream) {
+    dim3 block(kWaves * 32);
+    dim3 grid((N + kWaves - 1) / kWaves);
+    if (T <= 1) { launch_gemv(type, W, x, y, N, K, stream); return; }
+    switch (type) {
+        case TensorType::F32:
+            if (N <= 512 && (K & 3) == 0) {
+                hipLaunchKernelGGL(gemv_f32_small_n_batch_kernel, dim3(N), dim3(256), 0, stream, static_cast<const float*>(W), x, y, N, K, T);
+            } else {
+                hipLaunchKernelGGL(gemv_f32_batch_kernel, grid, block, 0, stream, static_cast<const float*>(W), x, y, N, K, T);
+            }
+            break;
+        case TensorType::BF16:
+            hipLaunchKernelGGL(gemv_bf16_batch_kernel, grid, block, 0, stream, static_cast<const uint16_t*>(W), x, y, N, K, T);
+            break;
+        default: // other types: per-row fallback keeps identical results
+            for (int t = 0; t < T; ++t)
+                launch_gemv(type, W, x + size_t(t) * K, y + size_t(t) * N, N, K, stream);
+            break;
+    }
+}
+
 void launch_gemv(TensorType type, const void* W, const float* x, float* y, int N, int K, hipStream_t stream) {
     dim3 block(kWaves * 32);
     dim3 grid((N + kWaves - 1) / kWaves);
@@ -1769,6 +2037,15 @@ void launch_ple_gate(const float* key, const float* query, float* g, int H, int 
 
 void launch_ple_mul_gate(const float* value, const float* g, float* gated, int H, int hc, hipStream_t stream) {
     hipLaunchKernelGGL(ple_mul_gate_kernel, dim3((H * hc + 255) / 256), dim3(256), 0, stream, value, g, gated, H, hc);
+}
+
+void launch_ple_token_step(float* R, const float* key, const float* val,
+                           const float* gam_q, const float* gam_c, const float* conv_w,
+                           float* hist, float* gated_out, float* norm_out,
+                           int T, int H, int hc, float eps, hipStream_t stream) {
+    hipLaunchKernelGGL(ple_token_step_kernel, dim3(T), dim3(256), 0, stream,
+                       R, key, val, gam_q, gam_c, conv_w, hist, gated_out, norm_out,
+                       H, hc, eps, 1.0f / std::sqrt(float(H)));
 }
 
 void launch_ple_dilated_conv_residual(float* R_inout, const float* gated, const float* normalized, const float* history, const float* conv_w, int hc_dim, hipStream_t stream) {
@@ -1872,6 +2149,15 @@ void launch_gdn_fused_ab_gate(
                        W_alpha, W_beta, dt_bias, ssm_a, x, beta_out, gate_out, H);
 }
 
+void launch_gdn_fused_ab_gate_batch(
+    const float* W_alpha, const float* W_beta,
+    const float* dt_bias, const float* ssm_a,
+    const float* x, float* beta_out, float* gate_out,
+    int n_v_heads, int H, int T, hipStream_t stream) {
+    hipLaunchKernelGGL(gdn_fused_ab_gate_batch_kernel, dim3(n_v_heads, T), dim3(256), 0, stream,
+                       W_alpha, W_beta, dt_bias, ssm_a, x, beta_out, gate_out, H, n_v_heads);
+}
+
 void launch_moe_combine_and_gr_write(
     const float* shared_f32, const __half* hot_fp16, const __half* cold_fp16,
     bool has_hot, bool has_cold, const float* inject, float* R_inout,
@@ -1879,6 +2165,43 @@ void launch_moe_combine_and_gr_write(
     hipLaunchKernelGGL(moe_combine_and_gr_write_kernel, dim3((H + 255) / 256), dim3(256), 0, stream,
                        shared_f32, hot_fp16, cold_fp16, has_hot ? 1 : 0, has_cold ? 1 : 0,
                        inject, R_inout, H, hc);
+}
+
+// Batched for EXL3 verify: blockIdx.y selects the token; flags[t] bit0=has_hot,
+// bit1=has_cold. Per-token math identical to the single-token kernel.
+__global__ void moe_combine_and_gr_write_batch_kernel(
+    const float* __restrict__ sh,
+    const __half* __restrict__ hot,
+    const __half* __restrict__ cold,
+    const int* __restrict__ flags,
+    const float* __restrict__ inject,
+    float* __restrict__ R,
+    int H,
+    int hc) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= H) return;
+    const int t = blockIdx.y;
+    const int fl = flags[t];
+    float v = sh[size_t(t) * H + d];
+    if (fl & 1) v += __half2float(hot[size_t(t) * H + d]);
+    if (fl & 2) v += __half2float(cold[size_t(t) * H + d]);
+    const float inv_hc = 1.0f / float(hc);
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        if (c < hc) {
+            const float w = 2.0f * sigmoid_f(inject[size_t(t) * hc + c] * inv_hc);
+            R[size_t(t) * hc * H + static_cast<size_t>(c) * H + d] =
+                fmaf(v, w, R[size_t(t) * hc * H + static_cast<size_t>(c) * H + d]);
+        }
+    }
+}
+
+void launch_moe_combine_and_gr_write_batch(
+    const float* shared_f32, const __half* hot_fp16, const __half* cold_fp16,
+    const int* flags, const float* inject, float* R_inout,
+    int T, int H, int hc, hipStream_t stream) {
+    hipLaunchKernelGGL(moe_combine_and_gr_write_batch_kernel, dim3((H + 255) / 256, T), dim3(256), 0, stream,
+                       shared_f32, hot_fp16, cold_fp16, flags, inject, R_inout, H, hc);
 }
 
 void launch_hc_down_silu_q8_0(const void* W_down_q8_0, const float* xn, float* lo_out, int hc_lr, int hc_dim, int hc, hipStream_t stream) {

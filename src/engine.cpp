@@ -780,7 +780,11 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
 
     const GgufTensor* ple_t = model_.find("per_layer_token_embd.weight");
     if (!ple_t) { err = "Missing per_layer_token_embd.weight"; return false; }
+    if (ple_t->type != TensorType::IQ4_NL && ple_t->type != TensorType::Q8_0) {
+        err = "Unsupported per_layer_token_embd.weight type"; return false;
+    }
     ple_table_host_ = ple_t->ptr;
+    ple_table_type_ = ple_t->type;
     ::madvise(const_cast<uint8_t*>(ple_t->ptr), ple_t->nbytes, MADV_WILLNEED);
 
     layers_.resize(n_layers);
@@ -2106,7 +2110,8 @@ void UkaEngine::compute_ple_host(int32_t token_id, float* out_2560) {
     constexpr int kNgram = 3;
     constexpr int kHeadsPerNgram = 8;
     constexpr int kHeadDim = 160;
-    constexpr size_t kRowBytes = (kHeadDim / 32) * sizeof(BlockIQ4_NL); // 5 * 18 = 90 bytes
+    const bool q8 = ple_table_type_ == TensorType::Q8_0;
+    const size_t kRowBytes = (kHeadDim / 32) * (q8 ? sizeof(BlockQ8_0) : sizeof(BlockIQ4_NL));
     const int32_t eos = static_cast<int32_t>(cfg.ple_eos_token_id);
 
     int64_t ctx[kNgram];
@@ -2129,14 +2134,18 @@ void UkaEngine::compute_ple_host(int32_t token_id, float* out_2560) {
             const uint8_t* src = ple_table_host_ + row * kRowBytes;
             float* dst = out_2560 + head_idx * kHeadDim;
             for (int b = 0; b < kHeadDim / 32; ++b) {
-                const uint8_t* blk = src + b * 18;
+                const uint8_t* blk = src + b * (q8 ? sizeof(BlockQ8_0) : 18);
                 uint16_t dbits;
                 std::memcpy(&dbits, blk, 2);
                 const float d = f16_to_f32_host(dbits);
                 const uint8_t* qs = blk + 2;
-                for (int j = 0; j < 16; ++j) {
-                    dst[b * 32 + j]      = d * float(kIQ4NLValues[qs[j] & 0x0F]);
-                    dst[b * 32 + j + 16] = d * float(kIQ4NLValues[qs[j] >> 4]);
+                if (q8) {
+                    for (int j = 0; j < 32; ++j) dst[b * 32 + j] = d * float(int8_t(qs[j]));
+                } else {
+                    for (int j = 0; j < 16; ++j) {
+                        dst[b * 32 + j]      = d * float(kIQ4NLValues[qs[j] & 0x0F]);
+                        dst[b * 32 + j + 16] = d * float(kIQ4NLValues[qs[j] >> 4]);
+                    }
                 }
             }
         }
@@ -2208,6 +2217,12 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
 
         if (exl3_) {
             if (!run_exl3_experts(l, err)) return false;
+            if (d_dflash_cap_) {
+                const int dslot = DFlash2Drafter::tap_slot_for_layer(l);
+                if (dslot >= 0) {
+                    kernels::launch_dflash2_stream_mean(d_R_, d_dflash_cap_, 1, H, dslot, 5, ps);
+                }
+            }
             continue;
         }
         // Partition Top-10 into Hot (R9700 VRAM) vs Cold (8060S UMA) using by-value kernarg structs
@@ -2312,6 +2327,9 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
 
     cached_tokens_.push_back(token_id);
     if (suffix_drafter_) suffix_drafter_->append_tokens(&token_id, 1);
+    if (exl3_ && d_dflash_cap_ && dflash2_.is_loaded()) {
+        if (!dflash2_.commit_context(d_dflash_cap_, 1, cur_pos_, ps, err)) return false;
+    }
     if (use_host_sampling()) {
         next_token = sample_from_logits(d_logits_, static_cast<int>(tok_.vocab_size()), ps);
     } else {
@@ -3047,6 +3065,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
     float *b_ple_g = S.ple_g, *b_ple_gated = S.ple_gated, *b_ple_norm = S.ple_norm;
     float *b_rlogits = S.rlogits, *b_sh_g = S.sh_g, *b_sh_u = S.sh_u, *b_sh_out = S.sh_out;
     float *b_hot_inter = S.hot_inter, *b_hot_out = S.hot_out;
+    float *b_dflash_cap = S.dflash_cap;
     __half *e_x = S.exl3_x, *e_xr = S.exl3_xr, *e_hh = S.exl3_hh;
     float *e_hu = S.exl3_hu, *e_qkexp = S.exl3_qkexp, *e_idx = S.exl3_idx;
     SharedBuffer& pf_shared = S.shared;
@@ -3239,7 +3258,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
 
             // Inject + Shared Expert (EXL3) run while the host gathers expert rows below
             kernels::launch_gemm(lw.hc_ffn_inject.type, lw.hc_ffn_inject.ptr, b_xn, b_inj, T, hc, hc_dim, ps);
-            if (!exl3_mm(lw.ffn_gate_shexp, e_x, b_sh_g, T) || !exl3_mm(lw.ffn_up_shexp, e_x, b_sh_u, T)) return false;
+            if (!exl3_mm(lw.ffn_gate_shexp, b_xfp16, b_sh_g, T) || !exl3_mm(lw.ffn_up_shexp, b_xfp16, b_sh_u, T)) return false;
             kernels::launch_swiglu(b_sh_g, b_sh_u, b_sh_g, T * FFN, ps);
             kernels::launch_f32_to_fp16_batch(b_sh_g, e_x, T * FFN, ps);
             if (!exl3_mm(lw.ffn_down_shexp, e_x, b_sh_out, T)) return false;
@@ -3373,6 +3392,22 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             hipMemcpyAsync(b_hot_out, sh_moe_out, size_t(T) * H * sizeof(float), hipMemcpyHostToDevice, ps);
             kernels::launch_add_fp32_to_fp32(b_sh_out, b_hot_out, T * H, ps);
             kernels::launch_gr_write_batch(b_R, b_sh_out, b_inj, T, H, hc, ps);
+            if (b_dflash_cap) {
+                const int dslot = DFlash2Drafter::tap_slot_for_layer(l);
+                if (dslot >= 0) {
+                    kernels::launch_dflash2_stream_mean(b_R, b_dflash_cap, T, H, dslot, 5, ps);
+                }
+            }
+        }
+
+        // If DFlash2 is loaded, commit captured 5-layer hidden states within the 2048 sliding window!
+        if (dflash2_.is_loaded() && b_dflash_cap) {
+            const int remaining_after = n_tot - (offset + T);
+            if (remaining_after < DFlash2Drafter::kSlidingWindow) {
+                if (!dflash2_.commit_context(b_dflash_cap, T, pos0, ps, err)) {
+                    return false;
+                }
+            }
         }
 
         // If MTP is loaded, sync MTP's KV cache on prompt tokens [offset .. offset + T - 1]
@@ -3445,6 +3480,7 @@ void UkaEngine::free_verify_scratch() {
     v_gdn_h_.clear();
     v_gdn_gate_.clear();
     v_gdn_beta_.clear();
+    v_gdn_exp_.clear();
     v_shared_.free();
     vs_d0_ = vs_d1_ = nullptr;
     verify_ready_ = false;
@@ -3481,6 +3517,7 @@ bool UkaEngine::init_verify_scratch(int graph_T, std::string& err) {
     v_gdn_h_.assign(n_layers, nullptr);
     v_gdn_gate_.assign(n_layers, nullptr);
     v_gdn_beta_.assign(n_layers, nullptr);
+    v_gdn_exp_.assign(n_layers, nullptr);
 
     for (int l = 0; l < n_layers; ++l) {
         if (!layers_[l].is_qsa) {
@@ -3489,7 +3526,8 @@ bool UkaEngine::init_verify_scratch(int graph_T, std::string& err) {
                 !alloc_v(v_gdn_qkv_[l],      size_t(max_T) * 10240) ||
                 !alloc_v(v_gdn_h_[l],        size_t(max_T) * 10240) ||
                 !alloc_v(v_gdn_gate_[l],     size_t(max_T) * cfg.ssm_time_step_rank) ||
-                !alloc_v(v_gdn_beta_[l],     size_t(max_T) * cfg.ssm_time_step_rank)) {
+                !alloc_v(v_gdn_beta_[l],     size_t(max_T) * cfg.ssm_time_step_rank) ||
+                (exl3_ && !alloc_v(v_gdn_exp_[l], size_t(max_T) * 3 * cfg.ssm_inner_size))) {
                 free_verify_scratch();
                 return false;
             }
@@ -3723,9 +3761,21 @@ bool UkaEngine::load_dflash2(const std::string& dflash2_dir, int n_draft, std::s
         return false;
     }
     if (d_ban_mask_) dflash2_.set_ban_mask(d_ban_mask_, ban_penalty_);
+    if (exl3_) {
+        // Rebind the drafter's embedding gather + shared LM head to the EXL3
+        // BF16 table and Trellis matrix, and allocate the single-token capture
+        // buffer used by forward_token's hidden-state tap.
+        if (!dflash2_.bind_exl3_main(static_cast<const uint16_t*>(w_token_embd_.ptr), w_output_.matrix, err)) {
+            return false;
+        }
+        if (!d_dflash_cap_ && !alloc_vram(d_dflash_cap_, size_t(5) * model_.config().embedding_length, vram_allocs_, err)) {
+            return false;
+        }
+    }
 
     // Build cjk64k gathered draft vocabulary (65,536 rows: ASCII/English/code + Kana + JIS X 0213 + control tokens)!
-    if (use_cjk64k && w_output_.type == TensorType::UKA_Q8) {
+    // (EXL3 uses the full-vocab Trellis head — a gathered vocab would misalign the selector.)
+    if (use_cjk64k && !exl3_ && w_output_.type == TensorType::UKA_Q8) {
         const uint32_t V = tok_.vocab_size();
         constexpr size_t kTarget = 65536;
         std::vector<uint8_t> selected(V, 0);
@@ -3966,7 +4016,9 @@ void UkaEngine::record_verify_lm(int T, hipStream_t ps) {
 }
 
 void UkaEngine::build_verify_graphs(int T) {
-    if (T <= 0 || T > kMaxVerifyT || std::getenv("UKA_NO_GRAPH") != nullptr) return;
+    // EXL3 verify uses direct kernel launches (the dual-GPU MoE exchange needs
+    // host gathers + stream syncs that cannot be captured into HIP Graphs).
+    if (exl3_ || T <= 0 || T > kMaxVerifyT || std::getenv("UKA_NO_GRAPH") != nullptr) return;
     auto& gs = v_graphs_[T];
     if (gs.ready) return;
     hipSetDevice(rt_.primary().id);
@@ -4018,6 +4070,7 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
         err = "Invalid verify batch size";
         return false;
     }
+    if (exl3_) return verify_tokens_batch_exl3(toks, out_preds, err);
 
     const auto& cfg = model_.config();
     const int H        = static_cast<int>(cfg.embedding_length);
@@ -4205,6 +4258,373 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
     return true;
 }
 
+// ============================================================================
+// EXL3 Speculative Verify (Trellis WMMA projections + dual-GPU MoE exchange)
+// Mirrors verify_tokens_batch semantics exactly: identical greedy argmax,
+// identical GDN/PLE snapshot & replay state, identical KV writes, identical
+// DFlash2 hidden-state taps. No HIP Graphs (host gathers + stream syncs).
+// ============================================================================
+bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::vector<int32_t>& out_preds, std::string& err) {
+    const int T = static_cast<int>(toks.size());
+    const auto& cfg = model_.config();
+    const int H        = static_cast<int>(cfg.embedding_length);
+    const int FFN      = static_cast<int>(cfg.expert_ffn_length);
+    const int hc       = static_cast<int>(cfg.hc_count);
+    const int hc_dim   = H * hc;
+    const int hc_lr    = static_cast<int>(cfg.hc_low_rank);
+    const int k_used   = static_cast<int>(cfg.expert_used_count);
+    const int n_exp    = static_cast<int>(cfg.expert_count);
+    const int n_layers = static_cast<int>(cfg.block_count);
+    const int Sd       = static_cast<int>(cfg.ssm_state_size);
+    const int h_k      = static_cast<int>(cfg.ssm_group_count);
+    const int h_v      = static_cast<int>(cfg.ssm_time_step_rank);
+    const int V        = static_cast<int>(cfg.ssm_inner_size);
+    const int qk       = Sd * h_k;
+    const int Cexp     = 3 * V;
+    const float eps    = cfg.rms_eps;
+    const size_t max_pairs = size_t(kMaxVerifyT) * k_used;
+
+    hipSetDevice(rt_.primary().id);
+    hipStream_t ps = rt_.primary_stream();
+    hipStream_t hs = rt_.helper_stream();
+
+    // Reuse the prefill scratch (sized for T<=512 chunks) for fp16 GEMM inputs,
+    // expanded GDN rows, and the pinned dual-GPU MoE exchange buffer.
+    if (!ensure_prefill_scratch(512, err)) return false;
+    PfScratch& S = pf_scr_;
+    __half *e_x = S.exl3_x, *e_xr = S.exl3_xr, *e_hh = S.exl3_hh;
+    SharedBuffer& pf_shared = S.shared;
+    void *pfs_d0 = S.pfs_d0, *pfs_d1 = S.pfs_d1;
+
+    uint8_t* psp = static_cast<uint8_t*>(pf_shared.host_ptr);
+    auto ptake = [&](size_t bytes) -> void* {
+        void* p = psp;
+        psp += (bytes + 63) & ~size_t(63);
+        return p;
+    };
+    auto to_d0 = [&](auto* hp) {
+        auto off = reinterpret_cast<uintptr_t>(hp) - reinterpret_cast<uintptr_t>(pf_shared.host_ptr);
+        return reinterpret_cast<decltype(hp)>(static_cast<uint8_t*>(pfs_d0) + off);
+    };
+    auto to_d1 = [&](auto* hp) {
+        auto off = reinterpret_cast<uintptr_t>(hp) - reinterpret_cast<uintptr_t>(pf_shared.host_ptr);
+        return reinterpret_cast<decltype(hp)>(static_cast<uint8_t*>(pfs_d1) + off);
+    };
+    auto v_to_d0 = [&](auto* hp) {
+        auto off = reinterpret_cast<uintptr_t>(hp) - reinterpret_cast<uintptr_t>(v_shared_.host_ptr);
+        return reinterpret_cast<decltype(hp)>(static_cast<uint8_t*>(vs_d0_) + off);
+    };
+
+    __half*     sh_x_fp16   = static_cast<__half*>(ptake(size_t(kMaxVerifyT) * H * sizeof(__half)));
+    Exl3Expert* sh_hot_e    = static_cast<Exl3Expert*>(ptake(max_pairs * sizeof(Exl3Expert)));
+    Exl3Expert* sh_cold_e   = static_cast<Exl3Expert*>(ptake(max_pairs * sizeof(Exl3Expert)));
+    float*      sh_hot_w    = static_cast<float*>(ptake(max_pairs * sizeof(float)));
+    float*      sh_cold_w   = static_cast<float*>(ptake(max_pairs * sizeof(float)));
+    float*      sh_cold_out = static_cast<float*>(ptake(size_t(kMaxVerifyT) * H * sizeof(float)));
+    int32_t*    sh_pos      = static_cast<int32_t*>(ptake(size_t(kMaxVerifyT) * sizeof(int32_t)));
+    int32_t*    sh_flags    = static_cast<int32_t*>(ptake(size_t(kMaxVerifyT) * sizeof(int32_t)));
+    int32_t*    sh_toks     = static_cast<int32_t*>(ptake(size_t(kMaxVerifyT) * sizeof(int32_t)));
+    __half*     hot16       = e_hh;
+    __half*     cold16      = e_hh + size_t(kMaxVerifyT) * H;
+
+    // Decode-identical math: the fused EXL3 GEMV is row-independent, so run it in
+    // m<=8 chunks (the WMMA GEMM at m>=16 diverges numerically and flips argmax).
+    auto exl3_mm = [&](const DeviceTensor& w, const __half* x, float* y, int m) -> bool {
+        for (int off = 0; off < m; off += 8) {
+            const int mm = std::min(8, m - off);
+            hipError_t st = launch_exl3_gemv_f16(
+                w.matrix, reinterpret_cast<const _Float16*>(x) + size_t(off) * w.matrix.cols,
+                y + size_t(off) * w.matrix.rows, reinterpret_cast<_Float16*>(e_xr), mm, ps);
+            if (!exl3_status(st, err)) return false;
+        }
+        return true;
+    };
+    // Dense weights: launch_gemv_batch reads W once for all T rows with the
+    // same per-row accumulation order as launch_gemv (bit-identical output).
+    auto dense_mm = [&](const DeviceTensor& w, const float* x, float* y, int N, int K) {
+        kernels::launch_gemv_batch(w.type, w.ptr, x, y, N, K, T, ps);
+    };
+    auto spin_wait = [](hipStream_t st, hipEvent_t ev) {
+        hipEventRecord(ev, st);
+        while (hipEventQuery(ev) == hipErrorNotReady) _mm_pause();
+    };
+
+    // Batched verification writes KV without maintaining pooled index keys.
+    decode_index_valid_ = false;
+    *vs_pos0_ = cur_pos_;
+    for (int t = 0; t < T; ++t) sh_pos[t] = cur_pos_ + t;
+
+    // Snapshot GDN + PLE recurrent states before mutating
+    for (int l = 0; l < n_layers; ++l) {
+        if (!layers_[l].is_qsa) {
+            hipMemcpyAsync(gdn_state_snap_[l], gdn_state_[l],
+                           size_t(cfg.ssm_state_size) * cfg.ssm_time_step_rank * cfg.ssm_state_size * sizeof(float),
+                           hipMemcpyDeviceToDevice, ps);
+            hipMemcpyAsync(gdn_conv_snap_[l], gdn_conv_state_[l],
+                           size_t(10240) * (cfg.ssm_conv_kernel - 1) * sizeof(float),
+                           hipMemcpyDeviceToDevice, ps);
+        }
+    }
+    hipMemcpyAsync(ple_hist_snap_, ple_hist_dev_, size_t(hc_dim) * 9 * sizeof(float), hipMemcpyDeviceToDevice, ps);
+
+    for (int t = 0; t < T; ++t) compute_ple_host(toks[t], vs_ple_host_ + size_t(t) * H);
+    hipMemcpyAsync(vb_ple_emb_, vs_ple_host_, size_t(T) * H * sizeof(float), hipMemcpyHostToDevice, ps);
+    for (int t = 0; t < T; ++t) sh_toks[t] = toks[t];
+    launch_exl3_embed_batch_hc(static_cast<const uint16_t*>(w_token_embd_.ptr),
+                               to_d0(sh_toks), vb_R_, T, H, hc, ps);
+
+    for (int l = 0; l < n_layers; ++l) {
+        const auto& lw = layers_[l];
+
+        // PLE + GDN + QSA use the same per-token kernels as decode — the batched
+        // chunked kernels accumulate differently and the residual logits error
+        // (~0.1 abs) flips argmax on near-ties. Row-local ops stay batched.
+        if (lw.has_ple) {
+            dense_mm(lw.ple_key,   vb_ple_emb_, vb_ple_key_, hc_dim, H);
+            dense_mm(lw.ple_value, vb_ple_emb_, vb_ple_val_, H,      H);
+            kernels::launch_rms_norm_grouped(vb_ple_key_, static_cast<const float*>(lw.ple_norm_key.ptr),
+                                             vb_ple_key_, H, T * hc, hc, eps, ps);
+            for (int t = 0; t < T; ++t) {
+                kernels::launch_ple_token_step(vb_R_ + size_t(t) * hc_dim, vb_ple_key_ + size_t(t) * hc_dim,
+                                               vb_ple_val_ + size_t(t) * H,
+                                               static_cast<const float*>(lw.ple_norm_query.ptr),
+                                               static_cast<const float*>(lw.ple_norm_conv.ptr),
+                                               static_cast<const float*>(lw.ple_conv1d.ptr),
+                                               ple_hist_dev_, vb_ple_gated_ + size_t(t) * hc_dim,
+                                               vb_ple_norm_ + size_t(t) * hc_dim,
+                                               1, H, hc, eps, ps);
+            }
+            hipMemcpyAsync(v_ple_norm_, vb_ple_norm_, size_t(T) * hc_dim * sizeof(float), hipMemcpyDeviceToDevice, ps);
+        }
+
+        // Half 1: HC read -> GDN or QSA -> HC write
+        kernels::launch_rms_norm_grouped(vb_R_, static_cast<const float*>(lw.hc_attn_norm.ptr), vb_xn_, H, T * hc, hc, eps, ps);
+        dense_mm(lw.hc_attn_down,   vb_xn_, vb_lo_,      hc_lr,  hc_dim);
+        kernels::launch_gr_down_silu_batch(vb_lo_, T, hc_lr, hc, ps);
+        dense_mm(lw.hc_attn_up,     vb_lo_, vb_gate_hc_, hc_dim, hc_lr);
+        kernels::launch_gr_pre_gated_batch(vb_xn_, vb_gate_hc_, vb_mixed_, T, H, hc, ps);
+        dense_mm(lw.hc_attn_inject, vb_xn_, vb_inj_,     hc,     hc_dim);
+        kernels::launch_f32_to_fp16_batch(vb_mixed_, e_x, T * H, ps);
+        if (lw.is_qsa) {
+            const int n_head = static_cast<int>(cfg.head_count);
+            const int n_kv   = static_cast<int>(cfg.head_count_kv);
+            const int hd     = static_cast<int>(cfg.key_length);
+            const int32_t* dpos = to_d0(sh_pos);
+            if (!exl3_mm(lw.attn_k, e_x, vb_kraw_, T) || !exl3_mm(lw.attn_v, e_x, vb_vraw_, T)) return false;
+            if (!exl3_mm(lw.attn_q, e_x, vb_qfull_, T)) return false;
+            // Sequential per-token KV append + attention, exactly like decode.
+            for (int t = 0; t < T; ++t) {
+                const size_t o_kv = size_t(t) * n_kv * hd;
+                const size_t o_q  = size_t(t) * n_head * 2 * hd;
+                const size_t o_p  = size_t(t) * kernels::kQsaDecodeSplits;
+                if (kv_int8_) {
+                    kernels::launch_qsa_k_norm_rope_append_q8(vb_kraw_ + o_kv, vb_vraw_ + o_kv, static_cast<const float*>(lw.attn_k_norm.ptr),
+                                                              k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
+                                                              n_kv, hd, static_cast<int>(cfg.rope_dim),
+                                                              dpos + t, max_seq_, cfg.rope_freq_base, eps, ps);
+                    kernels::launch_qsa_q_norm_rope(vb_qfull_ + o_q, static_cast<const float*>(lw.attn_q_norm.ptr), vb_qfp16_ + size_t(t) * n_head * hd,
+                                                    n_head, hd, static_cast<int>(cfg.rope_dim), dpos + t, cfg.rope_freq_base, eps, ps);
+                    kernels::launch_qsa_decode_attn_gated_q8(vb_qfp16_ + size_t(t) * n_head * hd, vb_qfull_ + o_q,
+                                                               k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
+                                                               vb_qsa_part_o_ + o_p * n_head * hd, vb_qsa_part_m_ + o_p * n_head, vb_qsa_part_l_ + o_p * n_head,
+                                                               vb_attn_ + size_t(t) * n_head * hd,
+                                                               n_head, n_kv, hd, dpos + t, max_seq_, 1.0f / std::sqrt(float(hd)), ps);
+                } else {
+                    kernels::launch_qsa_k_norm_rope_append(vb_kraw_ + o_kv, vb_vraw_ + o_kv, static_cast<const float*>(lw.attn_k_norm.ptr),
+                                                           k_cache_[l], v_cache_[l], n_kv, hd, static_cast<int>(cfg.rope_dim),
+                                                           dpos + t, max_seq_, cfg.rope_freq_base, eps, ps);
+                    kernels::launch_qsa_q_norm_rope(vb_qfull_ + o_q, static_cast<const float*>(lw.attn_q_norm.ptr), vb_qfp16_ + size_t(t) * n_head * hd,
+                                                    n_head, hd, static_cast<int>(cfg.rope_dim), dpos + t, cfg.rope_freq_base, eps, ps);
+                    kernels::launch_qsa_decode_attn_gated(vb_qfp16_ + size_t(t) * n_head * hd, vb_qfull_ + o_q,
+                                                          k_cache_[l], v_cache_[l],
+                                                          vb_qsa_part_o_ + o_p * n_head * hd, vb_qsa_part_m_ + o_p * n_head, vb_qsa_part_l_ + o_p * n_head,
+                                                          vb_attn_ + size_t(t) * n_head * hd,
+                                                          n_head, n_kv, hd, dpos + t, max_seq_, 1.0f / std::sqrt(float(hd)), ps);
+                }
+            }
+            kernels::launch_f32_to_fp16_batch(vb_attn_, e_x, T * n_head * hd, ps);
+            if (!exl3_mm(lw.attn_output, e_x, vb_bout_, T)) return false;
+        } else {
+            if (!exl3_mm(lw.attn_qkv, e_x, vb_qkv_, T)) return false;
+            hipMemcpyAsync(v_gdn_qkv_[l], vb_qkv_, size_t(T) * 10240 * sizeof(float), hipMemcpyDeviceToDevice, ps);
+            if (!exl3_mm(lw.attn_gate, e_x, vb_z_, T)) return false;
+            kernels::launch_gdn_fused_ab_gate_batch(static_cast<const float*>(lw.ssm_alpha.ptr),
+                                                    static_cast<const float*>(lw.ssm_beta.ptr),
+                                                    static_cast<const float*>(lw.ssm_dt_bias.ptr),
+                                                    static_cast<const float*>(lw.ssm_a.ptr),
+                                                    vb_mixed_, vb_beta_, vb_ggate_, h_v, H, T, ps);
+            // Sequential per-token GDN conv + recurrence, exactly like decode.
+            for (int t = 0; t < T; ++t) {
+                const size_t o_c = size_t(t) * 10240;
+                kernels::launch_gdn_conv_silu_l2(gdn_conv_state_[l], vb_qkv_ + o_c, static_cast<const float*>(lw.ssm_conv1d.ptr),
+                                                 vb_h_ + o_c, 10240, h_k, Sd, eps, ps);
+            }
+            // Expanded [q|k|v] rows saved for exact state replay on rollback.
+            launch_exl3_expand_qk_batch(vb_h_, v_gdn_exp_[l], h_k, h_v, Sd, T, 10240, size_t(Cexp), ps);
+            hipMemcpy2DAsync(v_gdn_exp_[l] + 2 * V, size_t(Cexp) * sizeof(float), vb_h_ + 2 * qk,
+                             size_t(10240) * sizeof(float), size_t(V) * sizeof(float), T, hipMemcpyDeviceToDevice, ps);
+            for (int t = 0; t < T; ++t) {
+                const size_t o_c = size_t(t) * 10240;
+                kernels::launch_gdn_step_out_norm(gdn_state_[l],
+                                                  v_gdn_exp_[l] + size_t(t) * Cexp,
+                                                  v_gdn_exp_[l] + size_t(t) * Cexp + V,
+                                                  vb_h_ + o_c + 2 * qk,
+                                                  vb_ggate_ + size_t(t) * h_v,
+                                                  vb_beta_  + size_t(t) * h_v,
+                                                  vb_z_ + size_t(t) * V,
+                                                  static_cast<const float*>(lw.ssm_norm.ptr),
+                                                  vb_y_ + size_t(t) * V,
+                                                  h_v, h_v, Sd, eps, ps);
+            }
+            hipMemcpyAsync(v_gdn_gate_[l], vb_ggate_, size_t(T) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps);
+            hipMemcpyAsync(v_gdn_beta_[l], vb_beta_,  size_t(T) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps);
+            kernels::launch_f32_to_fp16_batch(vb_y_, e_x, T * V, ps);
+            if (!exl3_mm(lw.ssm_out, e_x, vb_bout_, T)) return false;
+        }
+        kernels::launch_gr_write_batch(vb_R_, vb_bout_, vb_inj_, T, H, hc, ps);
+
+        // Half 2: HC read -> Router -> grouped dual-GPU MoE -> HC write
+        kernels::launch_rms_norm_grouped(vb_R_, static_cast<const float*>(lw.hc_ffn_norm.ptr), vb_xn_, H, T * hc, hc, eps, ps);
+        dense_mm(lw.hc_ffn_down, vb_xn_, vb_lo_,      hc_lr,  hc_dim);
+        kernels::launch_gr_down_silu_batch(vb_lo_, T, hc_lr, hc, ps);
+        dense_mm(lw.hc_ffn_up,   vb_lo_, vb_gate_hc_, hc_dim, hc_lr);
+        kernels::launch_gr_pre_gated_batch(vb_xn_, vb_gate_hc_, vb_mixed_, T, H, hc, ps);
+
+        dense_mm(lw.ffn_gate_inp, vb_mixed_, vb_rlogits_, n_exp, H);
+        kernels::launch_router_top10_batch(vb_rlogits_, v_to_d0(vs_rids_), v_to_d0(vs_rw_),
+                                           T, n_exp, k_used, ps);
+        kernels::launch_f32_to_fp16_batch(vb_mixed_, vb_xfp16_, T * H, ps);
+        hipMemcpyAsync(sh_x_fp16, vb_xfp16_, size_t(T) * H * sizeof(__half), hipMemcpyDeviceToHost, ps);
+
+        // Inject + Shared Expert (EXL3) run while the host gathers expert rows below
+        dense_mm(lw.hc_ffn_inject, vb_xn_, vb_inj_, hc, hc_dim);
+        if (!exl3_mm(lw.ffn_gate_shexp, vb_xfp16_, vb_sh_g_, T) || !exl3_mm(lw.ffn_up_shexp, vb_xfp16_, vb_sh_u_, T)) return false;
+        kernels::launch_swiglu(vb_sh_g_, vb_sh_u_, vb_sh_g_, T * FFN, ps);
+        kernels::launch_f32_to_fp16_batch(vb_sh_g_, e_x, T * FFN, ps);
+        if (!exl3_mm(lw.ffn_down_shexp, e_x, vb_sh_out_, T)) return false;
+        kernels::launch_shared_gate_scale_batch(vb_mixed_, static_cast<const float*>(lw.ffn_gate_inp_shexp.ptr), vb_sh_out_, T, H, ps);
+        hipStreamSynchronize(ps);
+
+        // Partition each token's Top-10 into Hot (R9700 VRAM) / Cold (8060S UMA)
+        // in router order — identical to run_exl3_experts so the fused MoE
+        // kernels produce bit-identical expert outputs vs single-token decode.
+        int tok_khot[kMaxVerifyT], tok_kcold[kMaxVerifyT];
+        int n_hot_t = 0, n_cold_t = 0;
+        for (int t = 0; t < T; ++t) {
+            int kh = 0, kc = 0;
+            for (int j = 0; j < k_used; ++j) {
+                const int eid = vs_rids_[t * k_used + j];
+                const float w = vs_rw_[t * k_used + j];
+                if (eid < 0 || eid >= n_exp) continue;
+                ++expert_counts_[size_t(l) * n_exp + eid];
+                if (lw.hot_slot[eid] >= 0) {
+                    sh_hot_e[t * k_used + kh] = lw.exl3_experts[eid];
+                    sh_hot_w[t * k_used + kh] = w;
+                    ++kh;
+                } else {
+                    sh_cold_e[t * k_used + kc] = lw.exl3_experts[eid];
+                    sh_cold_w[t * k_used + kc] = w;
+                    ++kc;
+                }
+            }
+            tok_khot[t] = kh;
+            tok_kcold[t] = kc;
+            if (kh) ++n_hot_t;
+            if (kc) ++n_cold_t;
+        }
+        if (expert_trace_fp_) {
+            std::fprintf(expert_trace_fp_, "verify,%d,%d,%d,%d,%d,%d,%d,", cur_pos_, T, l, n_hot_t, n_cold_t, n_hot_t, n_cold_t);
+            for (int t = 0; t < T; ++t) {
+                for (int j = 0; j < k_used; ++j) {
+                    const int eid = vs_rids_[t * k_used + j];
+                    if (eid >= 0 && eid < n_exp)
+                        std::fprintf(expert_trace_fp_, "%s%d", (t == 0 && j == 0) ? "" : ";", eid);
+                }
+            }
+            std::fputc('\n', expert_trace_fp_);
+        }
+
+        // 8060S Cold Experts first (overlaps the R9700 shared-expert tail above)
+        if (n_cold_t > 0) {
+            if (!rt_.has_helper()) { err = "EXL3 cold experts require the 8060S helper"; return false; }
+            hipSetDevice(rt_.helper().id);
+            auto cscratch = reinterpret_cast<_Float16*>(h8060_inter_);
+            for (int t = 0; t < T; ++t) {
+                if (!tok_kcold[t]) continue;
+                hipError_t st = launch_exl3_moe_gate_up_swiglu(
+                    to_d1(sh_cold_e + t * k_used), tok_kcold[t], FFN,
+                    reinterpret_cast<const _Float16*>(to_d1(sh_x_fp16) + size_t(t) * H), cscratch, hs);
+                if (st == hipSuccess)
+                    st = launch_exl3_moe_down_weighted(
+                        to_d1(sh_cold_e + t * k_used), tok_kcold[t], H, cscratch,
+                        to_d1(sh_cold_w + t * k_used), to_d1(sh_cold_out) + size_t(t) * H, hs);
+                if (!exl3_status(st, err)) { hipSetDevice(rt_.primary().id); return false; }
+            }
+            hipSetDevice(rt_.primary().id);
+        }
+
+        // R9700 Hot Experts (per-token fused kernels, shared scratch — sequential on ps)
+        if (n_hot_t > 0) {
+            auto hscratch = reinterpret_cast<_Float16*>(d_hot_inter_);
+            for (int t = 0; t < T; ++t) {
+                if (!tok_khot[t]) continue;
+                hipError_t st = launch_exl3_moe_gate_up_swiglu(
+                    to_d0(sh_hot_e + t * k_used), tok_khot[t], FFN,
+                    reinterpret_cast<const _Float16*>(vb_xfp16_ + size_t(t) * H), hscratch, ps);
+                if (st == hipSuccess)
+                    st = launch_exl3_moe_down_weighted(
+                        to_d0(sh_hot_e + t * k_used), tok_khot[t], H, hscratch,
+                        to_d0(sh_hot_w + t * k_used), vb_hot_out_ + size_t(t) * H, ps);
+                if (!exl3_status(st, err)) return false;
+            }
+        }
+
+        if (n_cold_t > 0) hipStreamSynchronize(hs);
+
+        // fp16-convert both expert sums and fold them into the HC residual exactly
+        // like decode's launch_moe_combine_and_gr_write (per token row).
+        if (n_hot_t > 0)
+            kernels::launch_f32_to_fp16_batch(vb_hot_out_, hot16, T * H, ps);
+        if (n_cold_t > 0)
+            kernels::launch_f32_to_fp16_batch(to_d0(sh_cold_out), cold16, T * H, ps);
+        for (int t = 0; t < T; ++t)
+            sh_flags[t] = (tok_khot[t] > 0 ? 1 : 0) | (tok_kcold[t] > 0 ? 2 : 0);
+        kernels::launch_moe_combine_and_gr_write_batch(vb_sh_out_, hot16, cold16,
+                                                       to_d0(sh_flags), vb_inj_, vb_R_, T, H, hc, ps);
+        if (dflash2_.is_loaded()) {
+            const int dslot = DFlash2Drafter::tap_slot_for_layer(l);
+            if (dslot >= 0) {
+                kernels::launch_dflash2_stream_mean(vb_R_, v_dflash_cap_, T, H, dslot, 5, ps);
+            }
+        }
+    }
+
+    // Final HC collapse -> LM Head -> Argmax (batched, bit-identical kernels)
+    hipMemcpyAsync(v_R_out_, vb_R_, size_t(T) * hc_dim * sizeof(float), hipMemcpyDeviceToDevice, ps);
+    const int vocab = static_cast<int>(tok_.vocab_size());
+    kernels::launch_rms_norm_grouped(vb_R_, static_cast<const float*>(w_out_hc_norm_.ptr), vb_xn_, H, T * hc, hc, eps, ps);
+    dense_mm(w_out_hc_down_, vb_xn_, vb_lo_,     hc_lr,  hc_dim);
+    kernels::launch_gr_down_silu_batch(vb_lo_, T, hc_lr, hc, ps);
+    dense_mm(w_out_hc_up_,   vb_lo_, vb_gate_hc_, hc_dim, hc_lr);
+    kernels::launch_gr_pre_gated_batch(vb_xn_, vb_gate_hc_, vb_mixed_, T, H, hc, ps);
+    kernels::launch_f32_to_fp16_batch(vb_mixed_, e_x, T * H, ps);
+    for (int off = 0; off < T; off += 8) {
+        const int mm = std::min(8, T - off);
+        hipError_t st = launch_exl3_gemv_f16(w_output_.matrix,
+                                             reinterpret_cast<const _Float16*>(e_x + size_t(off) * H),
+                                             v_logits_ + size_t(off) * vocab,
+                                             reinterpret_cast<_Float16*>(e_xr), mm, ps);
+        if (!exl3_status(st, err)) return false;
+    }
+    kernels::launch_argmax_f32_batch(v_logits_, T, vocab, v_to_d0(vs_preds_), ps, d_ban_mask_, ban_penalty_);
+    spin_wait(ps, ev_primary_);
+
+    out_preds.resize(T);
+    for (int t = 0; t < T; ++t) out_preds[t] = vs_preds_[t];
+    cur_pos_ += T;
+    return true;
+}
+
 void UkaEngine::rollback_verified_state(int pos0, int n_keep, const int32_t ple_prev_snap[2], const std::vector<int32_t>& toks, hipStream_t ps) {
     const auto& cfg = model_.config();
     const int H        = static_cast<int>(cfg.embedding_length);
@@ -4237,12 +4657,30 @@ void UkaEngine::rollback_verified_state(int pos0, int n_keep, const int32_t ple_
         hipMemcpyAsync(gdn_state_[l], gdn_state_snap_[l],
                        size_t(S) * h_v * S * sizeof(float),
                        hipMemcpyDeviceToDevice, ps);
-        kernels::launch_gdn_chunk_conv_silu_l2(gdn_conv_state_[l], v_gdn_qkv_[l],
-                                               static_cast<const float*>(layers_[l].ssm_conv1d.ptr),
-                                               vb_h_, n_keep, 10240, h_k, S, eps, ps);
-        kernels::launch_gdn_chunk_step_out_norm(gdn_state_[l], v_gdn_h_[l], v_gdn_gate_[l], v_gdn_beta_[l],
-                                                vb_z_, static_cast<const float*>(layers_[l].ssm_norm.ptr), vb_y_,
-                                                n_keep, 10240, h_k, h_v, S, eps, ps);
+        if (exl3_) {
+            // Saved rows are already in the expanded [q(h_v) | k(h_v) | v(h_v)]
+            // layout; replay with the same single-token kernels decode uses.
+            for (int t = 0; t < n_keep; ++t) {
+                kernels::launch_gdn_conv_silu_l2(gdn_conv_state_[l], v_gdn_qkv_[l] + size_t(t) * 10240,
+                                                 static_cast<const float*>(layers_[l].ssm_conv1d.ptr),
+                                                 vb_h_, 10240, h_k, S, eps, ps);
+                kernels::launch_gdn_step_out_norm(gdn_state_[l],
+                                                  v_gdn_exp_[l] + size_t(t) * 3 * S * h_v,
+                                                  v_gdn_exp_[l] + size_t(t) * 3 * S * h_v + S * h_v,
+                                                  v_gdn_exp_[l] + size_t(t) * 3 * S * h_v + 2 * S * h_v,
+                                                  v_gdn_gate_[l] + size_t(t) * h_v,
+                                                  v_gdn_beta_[l] + size_t(t) * h_v,
+                                                  vb_z_, static_cast<const float*>(layers_[l].ssm_norm.ptr),
+                                                  vb_y_, h_v, h_v, S, eps, ps);
+            }
+        } else {
+            kernels::launch_gdn_chunk_conv_silu_l2(gdn_conv_state_[l], v_gdn_qkv_[l],
+                                                   static_cast<const float*>(layers_[l].ssm_conv1d.ptr),
+                                                   vb_h_, n_keep, 10240, h_k, S, eps, ps);
+            kernels::launch_gdn_chunk_step_out_norm(gdn_state_[l], v_gdn_h_[l], v_gdn_gate_[l], v_gdn_beta_[l],
+                                                    vb_z_, static_cast<const float*>(layers_[l].ssm_norm.ptr), vb_y_,
+                                                    n_keep, 10240, h_k, h_v, S, eps, ps);
+        }
     }
     cur_pos_ = pos0 + n_keep;
 }
@@ -4304,7 +4742,11 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
         const int K_draft = static_cast<int>(drafts.size());
         int K = K_draft;
         if (!confs.empty() && K_draft >= 3) {
-            auto verify_cost = [](int T) -> double {
+            auto verify_cost = [&](int T) -> double {
+                if (exl3_) {
+                    // EXL3 verify is weight-read bound: T adds little marginal cost.
+                    return 34.0 + 2.5 * double(T);
+                }
                 // Calibrated from real DFlash2 + verify timings (T=3 ~42ms, T=4 ~43ms, T=6 ~55ms)
                 static constexpr double kCosts[9] = {0.0, 22.0, 34.0, 42.0, 43.0, 49.0, 55.0, 60.0, 65.0};
                 return (T <= 8) ? kCosts[T] : (58.0 + 5.5 * double(T - 8));
@@ -4318,8 +4760,8 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
                 survival *= q;
                 exp_toks += survival;
                 const int T_cand = p + 2;
-                // Prefer pre-graphed T in {2, 3, 4, 6, 8} or K_draft + 1
-                if (v_graphs_[T_cand].ready || T_cand == K_draft + 1) {
+                // GGUF prefers pre-graphed T in {2, 3, 4, 6, 8} or K_draft + 1; EXL3 has no verify graphs.
+                if (exl3_ || v_graphs_[T_cand].ready || T_cand == K_draft + 1) {
                     const double eff = exp_toks / verify_cost(T_cand);
                     if (eff > best_eff) {
                         best_eff = eff;

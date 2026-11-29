@@ -508,9 +508,14 @@ bool DFlash2Drafter::draft_block(
     h_sel_->base_pos  = base_pos;
     h_sel_->anchor_id = static_cast<uint32_t>(anchor_id);
 
+    hipError_t lm_st = hipSuccess;
     auto record_draft = [&](hipStream_t s) {
         // 1. Embed anchor + (B-1) mask tokens -> initial RMSNorm
-        kernels::launch_embed_q8_0_batch(main_embd_q8_0_, d_sel_->blk_toks, d_hid_[0], B, kHiddenSize, s);
+        if (main_embd_bf16_) {
+            launch_exl3_embed_batch(main_embd_bf16_, d_sel_->blk_toks, d_hid_[0], B, kHiddenSize, s);
+        } else {
+            kernels::launch_embed_q8_0_batch(main_embd_q8_0_, d_sel_->blk_toks, d_hid_[0], B, kHiddenSize, s);
+        }
         kernels::launch_rms_norm_grouped(d_hid_[0], layers_[0].input_norm, d_norm_, kHiddenSize, B, 1, rms_eps_, s);
 
         // 2. 5-layer Non-causal Sliding-Window Draft Transformer with 2-tap Dynamic Conv
@@ -549,7 +554,15 @@ bool DFlash2Drafter::draft_block(
 
         // 3. Shared Main LM Head (or cjk64k Gathered Head!) + Rank-256 Pairwise Candidate Selector on rows [1 .. k]
         const float* final_k = d_final_ + kHiddenSize;
-        kernels::launch_gemm(main_out_type_, active_out_ptr_, final_k, d_logits_, k, active_vocab_, kHiddenSize, s);
+        if (main_out_exl3_.valid()) {
+            kernels::launch_f32_to_fp16_batch(final_k, d_lm_x_fp16_, k * kHiddenSize, s);
+            auto xf  = reinterpret_cast<const _Float16*>(d_lm_x_fp16_);
+            auto xr  = reinterpret_cast<_Float16*>(d_lm_xr_);
+            lm_st = (k < 8) ? launch_exl3_gemv_f16(main_out_exl3_, xf, d_logits_, xr, k, s)
+                            : launch_exl3_gemm_wmma(main_out_exl3_, xf, d_logits_, xr, k, s);
+        } else {
+            kernels::launch_gemm(main_out_type_, active_out_ptr_, final_k, d_logits_, k, active_vocab_, kHiddenSize, s);
+        }
         kernels::launch_gemm(TensorType::UKA_Q8, w_sel_proj_, final_k, d_sel_hid_, k, kSelectorRank, kHiddenSize, s);
         kernels::launch_dflash2_select(d_logits_, d_sel_hid_, w_pred_cb_, w_succ_cb_,
                                        d_part_ids_, d_part_vals_,
@@ -577,6 +590,10 @@ bool DFlash2Drafter::draft_block(
 
     hipEventRecord(ev_done_, ps);
     while (hipEventQuery(ev_done_) == hipErrorNotReady) _mm_pause();
+    if (lm_st != hipSuccess) {
+        err = std::string("DFlash2 EXL3 LM head failed: ") + hipGetErrorString(lm_st);
+        return false;
+    }
 
     // 4. Greedy Path Selection over Top-16 Candidate Lattice (10 us on CPU!)
     out_drafts.resize(k);
@@ -601,6 +618,22 @@ bool DFlash2Drafter::draft_block(
         out_drafts[pos] = static_cast<int32_t>(pos_cands[best_j]);
         out_confidences[pos] = (mass > 0.0) ? static_cast<float>(1.0 / mass) : 0.0f;
         pred_idx = best_j;
+    }
+    return true;
+}
+
+bool DFlash2Drafter::bind_exl3_main(const uint16_t* embd_bf16, const Exl3Matrix& lm_head, std::string& err) {
+    if (!loaded_) { err = "DFlash2 not loaded"; return false; }
+    if (!embd_bf16 || !lm_head.valid() || lm_head.cols != kHiddenSize || lm_head.rows != vocab_size_) {
+        err = "Invalid EXL3 main-model binding for DFlash2";
+        return false;
+    }
+    hipSetDevice(primary_dev_id_);
+    main_embd_bf16_ = embd_bf16;
+    main_out_exl3_  = lm_head;
+    if ((!d_lm_x_fp16_ && !alloc_dev(d_lm_x_fp16_, size_t(kMaxBlockRows) * kHiddenSize, vram_allocs_, err)) ||
+        (!d_lm_xr_     && !alloc_dev(d_lm_xr_,     size_t(kMaxBlockRows) * kHiddenSize, vram_allocs_, err))) {
+        return false;
     }
     return true;
 }

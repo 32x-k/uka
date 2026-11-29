@@ -80,8 +80,8 @@ int main(int argc, char** argv) {
 
     if (!exl3_dir.empty()) {
         if (!hot_explicit) hot_experts = 400;
-        if (!mtp_path.empty() || !dflash2_dir.empty() || suffix_draft || !mmproj_path.empty()) {
-            std::fprintf(stderr, "EXL3 supports text generation without speculative decoding\n");
+        if (!mtp_path.empty() || !mmproj_path.empty()) {
+            std::fprintf(stderr, "EXL3 does not support --mtp or --mmproj\n");
             return 1;
         }
     }

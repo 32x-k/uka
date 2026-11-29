@@ -1,5 +1,6 @@
 #pragma once
 #include "uka/quant.hpp"
+#include "uka/exl3.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -129,6 +130,11 @@ public:
     }
     bool configure_vocab_gather(const std::vector<uint32_t>& token_ids, hipStream_t ps, std::string& err);
 
+    // EXL3 main-model binding: swaps the GGUF Q8_0 embed table + UKA_Q8 LM head for the
+    // EXL3 BF16 embedding table + Trellis LM head. Call after load() when the main model
+    // runs in --exl3 mode.
+    bool bind_exl3_main(const uint16_t* embd_bf16, const Exl3Matrix& lm_head, std::string& err);
+
     bool is_loaded() const { return loaded_; }
     int context_len() const { return context_len_; }
     void truncate(int pos) { if (pos < context_len_) context_len_ = pos; }
@@ -183,6 +189,11 @@ private:
     const void* main_embd_q8_0_ = nullptr;
     TensorType  main_out_type_  = TensorType::UKA_Q8;
     const void* main_out_ptr_   = nullptr;
+    // EXL3 main-model bindings (set by bind_exl3_main; BF16 embed + Trellis LM head)
+    const uint16_t* main_embd_bf16_ = nullptr;
+    Exl3Matrix    main_out_exl3_{};
+    __half*       d_lm_x_fp16_ = nullptr; // [16, 2560] fp16 LM-head input scratch
+    __half*       d_lm_xr_     = nullptr; // [16, 2560] rotated-x scratch
     const void* active_out_ptr_ = nullptr;
     int         active_vocab_   = 248320;
     void*       gathered_out_   = nullptr; // optional UKA_Q8 [65536, 2560] (~165 MiB) for cjk64k

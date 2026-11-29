@@ -50,7 +50,11 @@ public:
 };
 
 void launch_exl3_embed(const uint16_t* row, float* residual, int hidden, int streams, hipStream_t stream);
+void launch_exl3_embed_batch(const uint16_t* table, const int32_t* tok_ids, float* out, int T, int hidden, hipStream_t stream);
+void launch_exl3_embed_batch_hc(const uint16_t* table, const int32_t* tok_ids, float* out, int T, int hidden, int hc, hipStream_t stream);
 void launch_exl3_expand_qk(const float* qk, float* expanded, int groups, int heads, int dim, hipStream_t stream);
+void launch_exl3_expand_qk_batch(const float* qk, float* expanded, int groups, int heads, int dim,
+                                 int T, size_t in_stride, size_t out_stride, hipStream_t stream);
 
 // Host reference returns row-major [N,K] weights, including both rotations and
 // scales.

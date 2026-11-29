@@ -344,6 +344,38 @@ __global__ void fused(Exl3Matrix w, const half *x, float *y, int kslice = 0) {
               y + size_t(blockIdx.y) * w.rows, 1.f);
 }
 
+// Deterministic split path: each (row-tile, token, split) block stores its
+// rotated+svh partial to part[(split*m + tok)*rows + col] and fused_reduce
+// sums the splits in a fixed order, so repeated launches are bitwise
+// identical (unlike atomicAdd accumulation).
+template <int BitsX2, Exl3Codebook CB>
+__global__ void fused_part(Exl3Matrix w, const half *x, float *part,
+                           int kslice, int m) {
+  int k0 = blockIdx.z * kslice;
+  int k1 = min(w.cols, k0 + kslice);
+  float4 v = project<BitsX2, CB, false, false>(
+      w, x + size_t(blockIdx.y) * w.cols, k0, k1);
+  if (threadIdx.x >= 32)
+    return;
+  v = rotate128(v, threadIdx.x);
+  int col = blockIdx.x * 128 + threadIdx.x * 4;
+  float *dst = part + (size_t(blockIdx.z) * m + blockIdx.y) * w.rows + col;
+  for (int i = 0; i < 4; ++i)
+    dst[i] = v[i] * float(static_cast<const half *>(w.svh)[col + i]);
+}
+
+__global__ void fused_reduce(const float *part, float *y, int splits, int m,
+                             int rows) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= m * rows)
+    return;
+  const float *base = part + size_t(idx / rows) * rows + idx % rows;
+  float acc = 0.f;
+  for (int s = 0; s < splits; ++s)
+    acc += base[size_t(s) * m * rows];
+  y[idx] = acc;
+}
+
 template <bool Rotated = false, bool Streaming = false>
 __device__ float4 expert_project(Exl3Matrix w, const half *x, int k0, int k1) {
   if (w.half_k)
@@ -435,6 +467,47 @@ __global__ void moe_down(const Exl3Expert *experts, int count,
                 router[blockIdx.y]);
 }
 
+// Deterministic moe_down: each (output tile, expert, split) block stores its
+// rotated+svh partial to part[(split*count + expert)*hidden + col], then
+// moe_down_reduce applies the router weights and sums in a fixed order —
+// bitwise reproducible unlike atomicAdd accumulation.
+__global__ void moe_down_part(const Exl3Expert *experts, int count,
+                              const half *scratch, float *part, int splits,
+                              int hidden) {
+  auto w = experts[blockIdx.y].down;
+  int kslice = ((w.cols + splits - 1) / splits + 127) / 128 * 128;
+  int k0 = blockIdx.z * kslice;
+  int col = blockIdx.x * 128 + threadIdx.x * 4;
+  float *dst = part + (size_t(blockIdx.z) * count + blockIdx.y) * hidden + col;
+  if (k0 >= w.cols) {
+    if (threadIdx.x < 32)
+      for (int i = 0; i < 4; ++i)
+        dst[i] = 0.f;
+    return;
+  }
+  float4 v = expert_project<true, false>(w, scratch + size_t(blockIdx.y) * w.cols,
+                                        k0, min(w.cols, k0 + kslice));
+  if (threadIdx.x >= 32)
+    return;
+  v = rotate128(v, threadIdx.x);
+  for (int i = 0; i < 4; ++i)
+    dst[i] = v[i] * float(static_cast<const half *>(w.svh)[col + i]);
+}
+
+__global__ void moe_down_reduce(const float *part, const float *router,
+                                float *y, int count, int splits, int hidden) {
+  int col = blockIdx.x * blockDim.x + threadIdx.x;
+  if (col >= hidden)
+    return;
+  float acc = 0.f;
+  for (int e = 0; e < count; ++e) {
+    const float w = router[e];
+    for (int s = 0; s < splits; ++s)
+      acc += w * part[(size_t(s) * count + e) * hidden + col];
+  }
+  y[col] = acc;
+}
+
 template <class F> void dispatch_rate(int bits_x2, F f) {
   switch (bits_x2) {
   case 3:
@@ -481,14 +554,28 @@ int pick_splits(int blocks, int cols, int target = 160) {
   return splits > 32 ? 32 : splits;
 }
 
+float *moe_buffer(size_t floats);
+
 template <Exl3Codebook CB>
 void launch_fused(Exl3Matrix w, const half *x, float *y, int m, hipStream_t s) {
-  int splits = pick_splits((w.rows / 128) * m, w.cols);
+  // Split count is fixed as if m==1 so a batched call produces bitwise the
+  // same per-token results as m=1 decode calls (verify relies on this).
+  int splits = pick_splits(w.rows / 128, w.cols);
   if (const char *e = getenv("UKA_SPLITS"))
     splits = atoi(e) < 1 ? 1 : atoi(e);
   int kslice = ((w.cols + splits - 1) / splits + 127) / 128 * 128;
   unsigned z = (w.cols + kslice - 1) / kslice;
   if (z > 1) {
+    if (float *part = moe_buffer(size_t(z) * m * w.rows)) {
+      dispatch_rate(w.bits_x2(), [&]<int Rate>() {
+        fused_part<Rate, CB><<<dim3(w.rows / 128, m, z), 1024, 0, s>>>(
+            w, x, part, kslice, m);
+      });
+      int n = m * w.rows;
+      fused_reduce<<<(unsigned(n) + 255) / 256, 256, 0, s>>>(part, y, z, m,
+                                                           w.rows);
+      return;
+    }
     size_t n = size_t(m) * w.rows;
     zero_f32<<<(unsigned(n) + 255) / 256, 256, 0, s>>>(y, n);
   }
@@ -728,6 +815,25 @@ static __global__ void embed_bf16(const uint16_t* row, float* residual, int hidd
 void launch_exl3_embed(const uint16_t* row, float* residual, int hidden, int streams, hipStream_t stream) {
   embed_bf16<<<dim3((hidden+255)/256, streams), 256, 0, stream>>>(row, residual, hidden);
 }
+// Batched BF16 row gather: out[t, :] = table[tok_ids[t], :] with token ids read on-device.
+static __global__ void embed_bf16_batch(const uint16_t* table, const int32_t* tok_ids, float* out, int hidden) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < hidden) out[size_t(blockIdx.y) * hidden + i] =
+      __builtin_bit_cast(float, uint32_t(table[size_t(tok_ids[blockIdx.y]) * hidden + i]) << 16);
+}
+void launch_exl3_embed_batch(const uint16_t* table, const int32_t* tok_ids, float* out, int T, int hidden, hipStream_t stream) {
+  embed_bf16_batch<<<dim3((hidden+255)/256, T), 256, 0, stream>>>(table, tok_ids, out, hidden);
+}
+// Variant replicating each row into hc channels: out[t*hc*hidden + c*hidden + i] (matches launch_exl3_embed).
+static __global__ void embed_bf16_batch_hc(const uint16_t* table, const int32_t* tok_ids, float* out, int hidden, int hc) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= hidden) return;
+  const float v = __builtin_bit_cast(float, uint32_t(table[size_t(tok_ids[blockIdx.y]) * hidden + i]) << 16);
+  for (int c = 0; c < hc; ++c) out[(size_t(blockIdx.y) * hc + c) * hidden + i] = v;
+}
+void launch_exl3_embed_batch_hc(const uint16_t* table, const int32_t* tok_ids, float* out, int T, int hidden, int hc, hipStream_t stream) {
+  embed_bf16_batch_hc<<<dim3((hidden+255)/256, T), 256, 0, stream>>>(table, tok_ids, out, hidden, hc);
+}
 // Native value heads are contiguous within each key group.
 static __global__ void expand_qk(const float* qk, float* expanded, int groups, int heads, int dim) {
   int head = blockIdx.x, d = threadIdx.x;
@@ -736,6 +842,19 @@ static __global__ void expand_qk(const float* qk, float* expanded, int groups, i
 }
 void launch_exl3_expand_qk(const float* qk, float* expanded, int groups, int heads, int dim, hipStream_t stream) {
   expand_qk<<<dim3(heads, 2), dim, 0, stream>>>(qk, expanded, groups, heads, dim);
+}
+// Batched for EXL3 verify: blockIdx.z selects the token row; out is at
+// expanded + t*out_stride, input at qk + t*in_stride.
+static __global__ void expand_qk_batch(const float* qk, float* expanded, int groups, int heads, int dim,
+                                       size_t in_stride, size_t out_stride) {
+  int head = blockIdx.x, d = threadIdx.x;
+  const size_t t = blockIdx.z;
+  expanded[t * out_stride + (blockIdx.y * heads + head) * dim + d] =
+      qk[t * in_stride + (blockIdx.y * groups + head / (heads / groups)) * dim + d];
+}
+void launch_exl3_expand_qk_batch(const float* qk, float* expanded, int groups, int heads, int dim,
+                                 int T, size_t in_stride, size_t out_stride, hipStream_t stream) {
+  expand_qk_batch<<<dim3(heads, 2, T), dim, 0, stream>>>(qk, expanded, groups, heads, dim, in_stride, out_stride);
 }
 hipError_t launch_exl3_gemv_f16(Exl3Matrix w, const half *x, float *y,
                                 half *scratch, int m, hipStream_t s) {
@@ -774,6 +893,13 @@ hipError_t launch_exl3_moe_down_weighted(const Exl3Expert *experts, int count,
   if (const char *e = getenv("UKA_DOWN_SPLITS"))
     splits = atoi(e) < 1 ? 1 : atoi(e);
   if (count * splits > 1) {
+    if (float *part = moe_buffer(size_t(splits) * count * hidden)) {
+      moe_down_part<<<dim3(hidden / 128, count, splits), 1024, 0, stream>>>(
+          experts, count, scratch, part, splits, hidden);
+      moe_down_reduce<<<(unsigned(hidden) + 255) / 256, 256, 0, stream>>>(
+          part, router, y, count, splits, hidden);
+      return hipGetLastError();
+    }
     size_t n = hidden;
     zero_f32<<<(unsigned(n) + 255) / 256, 256, 0, stream>>>(y, n);
     auto err = hipGetLastError();
