@@ -1,5 +1,6 @@
 #pragma once
 #include "uka/bandit_spec.hpp"
+#include "uka/checkpoint_cache.hpp"
 #include "uka/dflash2.hpp"
 #include "uka/gguf.hpp"
 #include "uka/exl3.hpp"
@@ -115,6 +116,17 @@ public:
     bool prefill_tokens_cached(const std::vector<int32_t>& full_prompt_ids, int32_t& next_token, int& out_cache_hit_tokens, std::string& err,
                                const std::vector<VisionInjection>* vis_injs = nullptr);
 
+    // Single-Sequence Checkpoint Cache: snapshot the full committed recurrent state
+    // (QSA KV + GDN state/conv + PLE history + token prefix + metadata) to RAM so a
+    // later prompt sharing the prefix can restore via H2D instead of re-prefilling.
+    // An empty `key` derives a content-addressed "auto:<hash>" key from the token
+    // prefix. `next_token_hint` preserves the post-prefill prediction so an exact
+    // prompt match can skip prefill entirely. RAM budget: UKA_CKPT_MAX_MB (default
+    // 8192) / UKA_CKPT_MAX_SLOTS (default 8); exceeding entries are LRU-evicted.
+    bool save_checkpoint(const std::string& key, std::string& err, int32_t next_token_hint = -1, bool had_vision = false);
+    bool restore_checkpoint(const std::string& key, std::string& err);
+    const CheckpointStore& checkpoint_store() const { return ckpt_store_; }
+
     // Optional Vision Encoder (Qwen3-VL / Qwen3.8-Flash-Next mmproj GGUF -> UKA_Q8 on R9700 VRAM!)
     bool load_vision(const std::string& mmproj_gguf_path, std::string& err);
     bool has_vision() const { return vision_.is_loaded(); }
@@ -212,6 +224,16 @@ private:
     float*    d_pen_logits_ = nullptr;// [vocab] penalized-logits scratch for GPU sampling
     int32_t*  d_hist_ops_ = nullptr;  // [2 * kHistOpCap] staged (token, delta) ops on R9700
     std::vector<int32_t> hist_ops_;   // pending host-side histogram delta ops
+
+    // Single-Sequence Checkpoint Cache: RAM-resident state snapshots. The store is
+    // pure host logic (uka/checkpoint_cache.hpp); D2H/H2D moves through ckpt_stage_.
+    CheckpointStore ckpt_store_;
+    uint8_t* ckpt_stage_ = nullptr;                   // pinned DMA staging (lazy)
+    static constexpr size_t kCkptStageBytes = 16u << 20;
+    bool ensure_ckpt_stage(std::string& err);
+    bool ckpt_d2h(uint8_t* dst_host, const void* src_dev, size_t bytes, hipStream_t ps, std::string& err);
+    bool ckpt_h2d(void* dst_dev, const uint8_t* src_host, size_t bytes, hipStream_t ps, std::string& err);
+    bool restore_checkpoint_state_(const SequenceCheckpoint& ck, std::string& err);
 
     // Global weights on R9700 VRAM
     DeviceTensor w_token_embd_;

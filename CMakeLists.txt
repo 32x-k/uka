@@ -102,3 +102,8 @@ target_compile_options(uka-bandit-test PRIVATE -O3 -Wall -Wextra)
 add_executable(uka-dforktree-test src/dforktree_test.cpp src/dforktree.cpp src/tree_spec.cpp)
 target_include_directories(uka-dforktree-test PRIVATE include)
 target_compile_options(uka-dforktree-test PRIVATE -O3 -Wall -Wextra -Werror)
+
+# Single-Sequence Checkpoint Cache store test (header-only, CPU-only)
+add_executable(uka-ckpt-test src/checkpoint_cache_test.cpp)
+target_include_directories(uka-ckpt-test PRIVATE include)
+target_compile_options(uka-ckpt-test PRIVATE -O3 -Wall -Wextra)
