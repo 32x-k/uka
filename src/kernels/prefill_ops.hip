@@ -591,22 +591,24 @@ __global__ void gdn_chunk_conv_silu_par_kernel(
 }
 
 __global__ void gdn_chunk_conv_save_state_kernel(
-    float* __restrict__ conv_state, // [C, 3]
-    const float* __restrict__ qkv,  // [T, C]
+    const float* __restrict__ conv_in,  // [C, 3]
+    float* __restrict__ conv_out,       // [C, 3]
+    const float* __restrict__ qkv,      // [T, C]
     int T, int C) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
-    float* hs = conv_state + static_cast<size_t>(c) * 3;
-    float s0 = hs[0], s1 = hs[1], s2 = hs[2];
+    const float* hin = conv_in + static_cast<size_t>(c) * 3;
+    float s0 = hin[0], s1 = hin[1], s2 = hin[2];
     auto get_last = [&](int idx) -> float {
         if (idx >= 0) return qkv[static_cast<size_t>(idx) * C + c];
         if (idx == -1) return s2;
         if (idx == -2) return s1;
         return s0;
     };
-    hs[0] = get_last(T - 3);
-    hs[1] = get_last(T - 2);
-    hs[2] = get_last(T - 1);
+    float* hout = conv_out + static_cast<size_t>(c) * 3;
+    hout[0] = get_last(T - 3);
+    hout[1] = get_last(T - 2);
+    hout[2] = get_last(T - 1);
 }
 
 __global__ void gdn_chunk_l2_norm_kernel(float* __restrict__ h_all, int T, int C, int n_k_heads, int S, float eps) {
@@ -648,11 +650,12 @@ __global__ void gdn_chunk_alpha_beta_gate_kernel(
 // Grouping columns lets small verify batches reuse each lane's Q and K loads.
 template<int columns_per_wave>
 __global__ void gdn_chunk_step_kernel(
-    float* __restrict__ state,
-    const float* __restrict__ h_all, // [T, C]
-    const float* __restrict__ gate,  // [T, h_v]
-    const float* __restrict__ beta,  // [T, h_v]
-    float* __restrict__ o_out,       // [T, h_v * S]
+    const float* __restrict__ state_in,  // [h_v, S, S]
+    float* __restrict__ state_out,       // [h_v, S, S]
+    const float* __restrict__ h_all,     // [T, C]
+    const float* __restrict__ gate,      // [T, h_v]
+    const float* __restrict__ beta,      // [T, h_v]
+    float* __restrict__ o_out,           // [T, h_v * S]
     int T, int C, int h_k, int h_v) {
     constexpr int S = 128;
     const int head = blockIdx.x;
@@ -662,12 +665,14 @@ __global__ void gdn_chunk_step_kernel(
     const int qh   = head % h_k;
     const int qk   = S * h_k;
 
-    float* base = state + (static_cast<size_t>(head) * S + first_col) * S + lane;
+    const size_t s_off = (static_cast<size_t>(head) * S + first_col) * S + lane;
+    const float* in_base  = state_in  + s_off;
+    float*       out_base = state_out + s_off;
     float values[columns_per_wave][4];
     #pragma unroll
     for (int c = 0; c < columns_per_wave; ++c) {
         #pragma unroll
-        for (int r = 0; r < 4; ++r) values[c][r] = base[c * S + r * 32];
+        for (int r = 0; r < 4; ++r) values[c][r] = in_base[c * S + r * 32];
     }
 
     const float inv_sqrt_s = rsqrtf(float(S));
@@ -713,7 +718,7 @@ __global__ void gdn_chunk_step_kernel(
     #pragma unroll
     for (int c = 0; c < columns_per_wave; ++c) {
         #pragma unroll
-        for (int r = 0; r < 4; ++r) base[c * S + r * 32] = values[c][r];
+        for (int r = 0; r < 4; ++r) out_base[c * S + r * 32] = values[c][r];
     }
 }
 
@@ -2696,11 +2701,11 @@ void launch_ple_postops_batch(
                        R_inout, gated, norm_out, hist, w_conv, T, hc_dim);
 }
 
-void launch_gdn_chunk_conv_silu_l2(float* conv_state, const float* qkv, const float* conv_w, float* h_out, int T, int C, int n_k_heads, int S, float eps, hipStream_t stream) {
+void launch_gdn_chunk_conv_silu_l2(const float* conv_in, float* conv_out, const float* qkv, const float* conv_w, float* h_out, int T, int C, int n_k_heads, int S, float eps, hipStream_t stream) {
     hipLaunchKernelGGL(gdn_chunk_conv_silu_par_kernel, dim3((C + 255) / 256, (T + 63) / 64), dim3(256), 0, stream,
-                       conv_state, qkv, conv_w, h_out, T, C);
+                       conv_in, qkv, conv_w, h_out, T, C);
     hipLaunchKernelGGL(gdn_chunk_conv_save_state_kernel, dim3((C + 255) / 256), dim3(256), 0, stream,
-                       conv_state, qkv, T, C);
+                       conv_in, conv_out, qkv, T, C);
     hipLaunchKernelGGL(gdn_chunk_l2_norm_kernel, dim3(2 * n_k_heads, T), dim3(32), 0, stream, h_out, T, C, n_k_heads, S, eps);
 }
 
@@ -2738,13 +2743,21 @@ struct GdnWyScratch {
 GdnWyScratch g_gdn_wy_scratch;
 } // namespace
 
-void launch_gdn_chunk_step_out_norm(float* state, const float* h_all, const float* gate, const float* beta, const float* z, const float* ssm_norm, float* y_out, int T, int C, int h_k, int h_v, int S, float eps, hipStream_t stream) {
+void launch_gdn_chunk_step_out_norm(const float* state_in, float* state_out, const float* h_all, const float* gate, const float* beta, const float* z, const float* ssm_norm, float* y_out, int T, int C, int h_k, int h_v, int S, float eps, hipStream_t stream) {
     static const bool use_wy = (std::getenv("UKA_NO_GDN_WY") == nullptr);
     int max_sub = 64; // 2048 tokens/sub-batch -> 54.4 MiB scratch, 1 single S load/store per 2K chunk!
     bool wy_ok = use_wy && S == 128 && T >= 32;
     if (wy_ok && !g_gdn_wy_scratch.ensure(h_v, max_sub)) {
         max_sub = 16;
         wy_ok = g_gdn_wy_scratch.ensure(h_v, max_sub);
+    }
+    // The WY sweep keeps the running state in-place across sub-chunks; for an
+    // out-of-place (parity pool) call, seed state_out once and run it in-place.
+    // The register-resident step kernels handle out-of-place natively instead.
+    const float* st_in = state_in;
+    if (wy_ok && state_in != state_out) {
+        hipMemcpyAsync(state_out, state_in, size_t(h_v) * S * S * sizeof(float), hipMemcpyDeviceToDevice, stream);
+        st_in = state_out;
     }
     if (wy_ok) {
         const int total_chunks = T / 32;
@@ -2762,16 +2775,17 @@ void launch_gdn_chunk_step_out_norm(float* state, const float* h_all, const floa
                                g_gdn_wy_scratch.d_W, g_gdn_wy_scratch.d_U, g_gdn_wy_scratch.d_M, g_gdn_wy_scratch.d_G,
                                n_ch, C, h_k, h_v);
             hipLaunchKernelGGL(gdn_wy_sweep_kernel, dim3(h_v, 4), dim3(128), 0, stream,
-                               state, h_sub,
+                               state_out, h_sub,
                                g_gdn_wy_scratch.d_W, g_gdn_wy_scratch.d_U, g_gdn_wy_scratch.d_M, g_gdn_wy_scratch.d_G,
                                y_sub, n_ch, C, h_k, h_v);
             ch_done += n_ch;
+            st_in = state_out; // subsequent sub-chunks continue in-place
         }
         const int T_main = total_chunks * 32;
         if (T > T_main) {
             const int T_rem = T - T_main;
             hipLaunchKernelGGL(gdn_chunk_step_kernel<1>, dim3(h_v, S / 4), dim3(4 * 32), 0, stream,
-                               state,
+                               st_in, state_out,
                                h_all + static_cast<size_t>(T_main) * C,
                                gate  + static_cast<size_t>(T_main) * h_v,
                                beta  + static_cast<size_t>(T_main) * h_v,
@@ -2781,11 +2795,11 @@ void launch_gdn_chunk_step_out_norm(float* state, const float* h_all, const floa
     } else if (S == 128 && T >= 2 && T <= 16) {
         constexpr int columns_per_wave = 4;
         hipLaunchKernelGGL(gdn_chunk_step_kernel<columns_per_wave>, dim3(h_v, S / (4 * columns_per_wave)),
-                           dim3(4 * 32), 0, stream, state, h_all, gate, beta, y_out, T, C, h_k, h_v);
+                           dim3(4 * 32), 0, stream, state_in, state_out, h_all, gate, beta, y_out, T, C, h_k, h_v);
     } else {
         dim3 grid(h_v, S / 4);
         dim3 block(4 * 32);
-        hipLaunchKernelGGL(gdn_chunk_step_kernel<1>, grid, block, 0, stream, state, h_all, gate, beta, y_out, T, C, h_k, h_v);
+        hipLaunchKernelGGL(gdn_chunk_step_kernel<1>, grid, block, 0, stream, state_in, state_out, h_all, gate, beta, y_out, T, C, h_k, h_v);
     }
     hipLaunchKernelGGL(gdn_chunk_out_norm_sigmoid_kernel, dim3(h_v, T), dim3(32), 0, stream, y_out, z, ssm_norm, T, h_v, S, eps);
 }
@@ -2809,7 +2823,8 @@ void launch_gdn_chunk_step_out_norm(float* state, const float* h_all, const floa
 //     zeroes done_ctr for launch_gdn_verify_step_norm.
 template <bool exl3_conv>
 __global__ void gdn_verify_prep_kernel(
-    float* __restrict__ conv_state,   // [C,3] in-out
+    const float* __restrict__ conv_in,  // [C,3] input window
+    float* __restrict__ conv_out,       // [C,3] receives the shifted window
     const float* __restrict__ qkv,    // [T,C]
     const float* __restrict__ conv_w, // [C,4]
     float* __restrict__ qkv_save,     // [T,C] or nullptr
@@ -2851,7 +2866,7 @@ __global__ void gdn_verify_prep_kernel(
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int c = c0 + i * 32 + lane;
-            const float* hs = conv_state + static_cast<size_t>(c) * 3;
+            const float* hs = conv_in + static_cast<size_t>(c) * 3;
             v0[i] = hs[0]; v1[i] = hs[1]; v2[i] = hs[2];
             const float* wc = conv_w + static_cast<size_t>(c) * 4;
             w0[i] = wc[0]; w1[i] = wc[1]; w2[i] = wc[2]; w3[i] = wc[3];
@@ -2891,7 +2906,7 @@ __global__ void gdn_verify_prep_kernel(
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int c = c0 + i * 32 + lane;
-            float* hs = conv_state + static_cast<size_t>(c) * 3;
+            float* hs = conv_out + static_cast<size_t>(c) * 3;
             hs[0] = v0[i]; hs[1] = v1[i]; hs[2] = v2[i];
         }
         return;
@@ -2945,7 +2960,7 @@ __global__ void gdn_verify_prep_kernel(
 }
 
 void launch_gdn_verify_prep(
-    float* conv_state, const float* qkv, const float* conv_w,
+    const float* conv_in, float* conv_out, const float* qkv, const float* conv_w,
     float* qkv_save, float* h_packed, float* h_expanded,
     const float* alpha_in, const float* beta_in,
     const float* W_alpha, const float* W_beta, const float* x_ab, int H,
@@ -2959,13 +2974,13 @@ void launch_gdn_verify_prep(
     const dim3 grid(row_blocks + ab_blocks), block(256);
     if (exl3_conv) {
         hipLaunchKernelGGL(gdn_verify_prep_kernel<true>, grid, block, 0, stream,
-                           conv_state, qkv, conv_w, qkv_save, h_packed, h_expanded,
+                           conv_in, conv_out, qkv, conv_w, qkv_save, h_packed, h_expanded,
                            alpha_in, beta_in, W_alpha, W_beta, x_ab,
                            dt_bias, ssm_a, gate_out, beta_out, done_ctr,
                            row_blocks, T, C, h_k, h_v, H, eps);
     } else {
         hipLaunchKernelGGL(gdn_verify_prep_kernel<false>, grid, block, 0, stream,
-                           conv_state, qkv, conv_w, qkv_save, h_packed, h_expanded,
+                           conv_in, conv_out, qkv, conv_w, qkv_save, h_packed, h_expanded,
                            alpha_in, beta_in, W_alpha, W_beta, x_ab,
                            dt_bias, ssm_a, gate_out, beta_out, done_ctr,
                            row_blocks, T, C, h_k, h_v, H, eps);
@@ -2980,7 +2995,8 @@ void launch_gdn_verify_prep(
 // done_ctr[head] must start at 0 (launch_gdn_verify_prep resets it).
 template <int columns_per_wave>
 __global__ void gdn_verify_step_norm_kernel(
-    float* __restrict__ state,       // [h_v,S,S]
+    const float* __restrict__ state_in,  // [h_v,S,S]
+    float* __restrict__ state_out,       // [h_v,S,S] (may alias state_in)
     const float* __restrict__ q,     // [T,stride] rows, head index = head % qk_heads
     const float* __restrict__ k,
     const float* __restrict__ v,
@@ -3000,7 +3016,9 @@ __global__ void gdn_verify_step_norm_kernel(
     const int first_col = (blockIdx.y * 4 + wave) * columns_per_wave;
     const int qh   = head % qk_heads;
 
-    float* base = state + (static_cast<size_t>(head) * S + first_col) * S + lane;
+    const size_t col_off = (static_cast<size_t>(head) * S + first_col) * S + lane;
+    const float* base = state_in + col_off;
+    float* out_base = state_out + col_off;
     float values[columns_per_wave][4];
     #pragma unroll
     for (int c = 0; c < columns_per_wave; ++c) {
@@ -3051,7 +3069,7 @@ __global__ void gdn_verify_step_norm_kernel(
     #pragma unroll
     for (int c = 0; c < columns_per_wave; ++c) {
         #pragma unroll
-        for (int r = 0; r < 4; ++r) base[c * S + r * 32] = values[c][r];
+        for (int r = 0; r < 4; ++r) out_base[c * S + r * 32] = values[c][r];
     }
 
     // Handoff: release this block's writes, then the last block of this head
@@ -3085,7 +3103,7 @@ __global__ void gdn_verify_step_norm_kernel(
 }
 
 void launch_gdn_verify_step_norm(
-    float* state, const float* q, const float* k, const float* v,
+    const float* state_in, float* state_out, const float* q, const float* k, const float* v,
     size_t stride, int qk_heads,
     const float* gate, const float* beta, const float* z,
     const float* ssm_norm, float* y_out, unsigned* done_ctr,
@@ -3093,7 +3111,7 @@ void launch_gdn_verify_step_norm(
     constexpr int columns_per_wave = 4;
     hipLaunchKernelGGL(gdn_verify_step_norm_kernel<columns_per_wave>,
                        dim3(h_v, S / (4 * columns_per_wave)), dim3(4 * 32), 0, stream,
-                       state, q, k, v, stride, qk_heads,
+                       state_in, state_out, q, k, v, stride, qk_heads,
                        gate, beta, z, ssm_norm, y_out, done_ctr, T, h_v, eps);
 }
 

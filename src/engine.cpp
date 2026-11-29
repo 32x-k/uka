@@ -18,6 +18,7 @@
 #include <fstream>
 #include <immintrin.h>
 #include <mutex>
+#include <new>
 #include <numeric>
 #include <thread>
 #include <unistd.h>
@@ -204,6 +205,13 @@ void UkaEngine::unload() {
     d_tok_hist_ = nullptr;
     d_pen_logits_ = nullptr;
     d_hist_ops_ = nullptr;
+    ple_table_ram_.reset();
+    ple_table_host_ = nullptr;
+    ckpt_store_.clear();
+    if (ckpt_stage_) {
+        hipHostFree(ckpt_stage_);
+        ckpt_stage_ = nullptr;
+    }
     model_.close();
     rt_.shutdown();
 }
@@ -788,9 +796,46 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     if (ple_t->type != TensorType::IQ4_NL && ple_t->type != TensorType::Q8_0) {
         err = "Unsupported per_layer_token_embd.weight type"; return false;
     }
-    ple_table_host_ = ple_t->ptr;
     ple_table_type_ = ple_t->type;
-    ::madvise(const_cast<uint8_t*>(ple_t->ptr), ple_t->nbytes, MADV_WILLNEED);
+    // PLE table is ~27 GiB and decode touches 16 random rows per token; under page-cache
+    // pressure the NTFS mmap degenerates into random page-fault stalls. Copy it once into
+    // anonymous host RAM at load so compute_ple_host never touches the mmap again.
+    // UKA_PLE_RAM_COPY=0 keeps the old mmap'd behavior.
+    const char* ple_ram_env = std::getenv("UKA_PLE_RAM_COPY");
+    const bool ple_ram_copy = !ple_ram_env || ple_ram_env[0] != '0';
+    if (ple_ram_copy) {
+        ple_table_ram_.reset(new (std::nothrow) uint8_t[ple_t->nbytes]);
+    }
+    if (ple_table_ram_) {
+        const auto ple_t0 = std::chrono::steady_clock::now();
+        const int nt = std::min<int>(8, std::max<int>(1, static_cast<int>(std::thread::hardware_concurrency())));
+        const size_t slice = (ple_t->nbytes + size_t(nt) - 1) / size_t(nt);
+        std::vector<std::thread> ple_workers;
+        ple_workers.reserve(nt);
+        for (int i = 0; i < nt; ++i) {
+            const size_t off = size_t(i) * slice;
+            const size_t len = std::min(slice, ple_t->nbytes - off);
+            if (len) ple_workers.emplace_back([this, ple_t, off, len] {
+                std::memcpy(ple_table_ram_.get() + off, ple_t->ptr + off, len);
+            });
+        }
+        for (auto& w : ple_workers) w.join();
+        ple_table_host_ = ple_table_ram_.get();
+        // Release the page-cache pages the copy just faulted in.
+        ::madvise(const_cast<uint8_t*>(ple_t->ptr), ple_t->nbytes, MADV_DONTNEED);
+        std::fprintf(stderr, "[uka] PLE table resident in host RAM (%.2f GiB, copied in %.1fs; UKA_PLE_RAM_COPY=0 to disable)\n",
+                     ple_t->nbytes / (1024.0 * 1024.0 * 1024.0),
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - ple_t0).count());
+        std::fflush(stderr);
+    } else {
+        ple_table_host_ = ple_t->ptr;
+        if (ple_ram_copy) {
+            std::fprintf(stderr, "[uka] WARNING: PLE RAM copy (%.2f GiB) allocation failed; falling back to mmap\n",
+                         ple_t->nbytes / (1024.0 * 1024.0 * 1024.0));
+            std::fflush(stderr);
+        }
+        ::madvise(const_cast<uint8_t*>(ple_t->ptr), ple_t->nbytes, MADV_WILLNEED);
+    }
 
     layers_.resize(n_layers);
     gdn_state_.assign(n_layers, nullptr);
@@ -946,7 +991,18 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
             if (hipHostMalloc(&stage_buf[b], max_stage_bytes, hipHostMallocDefault) != hipSuccess) {
                 stage_buf[b] = nullptr;
             }
-            hipEventCreateWithFlags(&ev_stage[b], hipEventDisableTiming);
+            if (stage_buf[b]) {
+                const hipError_t est = hipEventCreateWithFlags(&ev_stage[b], hipEventDisableTiming);
+                if (est != hipSuccess) {
+                    // No completion event -> staging buffer unusable; fall back to sync copies.
+                    std::fprintf(stderr, "[uka] WARNING: hipEventCreateWithFlags failed (%s); disabling staged upload\n",
+                                 hipGetErrorString(est));
+                    std::fflush(stderr);
+                    hipHostFree(stage_buf[b]);
+                    stage_buf[b] = nullptr;
+                    ev_stage[b] = nullptr;
+                }
+            }
         }
     }
     auto cleanup_load_tmp = [&]() {
@@ -1201,7 +1257,14 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
             if (stage_buf[0] && stage_buf[1] && total_hot_bytes <= max_stage_bytes) {
                 const int b = stage_idx;
                 if (stage_in_use[b]) {
-                    hipEventSynchronize(ev_stage[b]);
+                    const hipError_t sst = hipEventSynchronize(ev_stage[b]);
+                    if (sst != hipSuccess) {
+                        err = std::string("hipEventSynchronize(ev_stage) failed at layer ") + std::to_string(l) +
+                              ": " + hipGetErrorString(sst);
+                        for (auto& th : uma_threads) if (th.joinable()) th.join();
+                        cleanup_load_tmp();
+                        return false;
+                    }
                     stage_in_use[b] = false;
                 }
                 uint8_t* dst_g = stage_buf[b];
@@ -1226,19 +1289,44 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
                     });
                 }
                 for (auto& w : workers) w.join();
-                hipMemcpyAsync(hot_base, stage_buf[b], total_hot_bytes, hipMemcpyHostToDevice, rt_.primary_xfer_stream());
-                hipEventRecord(ev_stage[b], rt_.primary_xfer_stream());
+                const hipError_t cst = hipMemcpyAsync(hot_base, stage_buf[b], total_hot_bytes,
+                                                    hipMemcpyHostToDevice, rt_.primary_xfer_stream());
+                if (cst != hipSuccess) {
+                    err = std::string("hipMemcpyAsync(hot_experts, ") + std::to_string(total_hot_bytes) +
+                          " bytes) failed at layer " + std::to_string(l) + ": " + hipGetErrorString(cst);
+                    for (auto& th : uma_threads) if (th.joinable()) th.join();
+                    cleanup_load_tmp();
+                    return false;
+                }
+                const hipError_t est = hipEventRecord(ev_stage[b], rt_.primary_xfer_stream());
+                if (est != hipSuccess) {
+                    err = std::string("hipEventRecord(ev_stage) failed at layer ") + std::to_string(l) +
+                          ": " + hipGetErrorString(est);
+                    for (auto& th : uma_threads) if (th.joinable()) th.join();
+                    cleanup_load_tmp();
+                    return false;
+                }
                 stage_in_use[b] = true;
                 stage_idx = 1 - b;
             } else {
                 for (int slot = 0; slot < n_hot; ++slot) {
                     const int eid = order[slot];
-                    hipMemcpy(static_cast<uint8_t*>(lw.hot_gate_vram) + size_t(slot) * lw.exp_gate_stride,
+                    hipError_t cst = hipMemcpy(static_cast<uint8_t*>(lw.hot_gate_vram) + size_t(slot) * lw.exp_gate_stride,
                               tg->ptr + size_t(eid) * lw.exp_gate_stride, lw.exp_gate_stride, hipMemcpyHostToDevice);
-                    hipMemcpy(static_cast<uint8_t*>(lw.hot_up_vram)   + size_t(slot) * lw.exp_up_stride,
+                    if (cst == hipSuccess)
+                        cst = hipMemcpy(static_cast<uint8_t*>(lw.hot_up_vram)   + size_t(slot) * lw.exp_up_stride,
                               tu->ptr + size_t(eid) * lw.exp_up_stride,   lw.exp_up_stride,   hipMemcpyHostToDevice);
-                    hipMemcpy(static_cast<uint8_t*>(lw.hot_down_vram) + size_t(slot) * lw.exp_down_stride,
+                    if (cst == hipSuccess)
+                        cst = hipMemcpy(static_cast<uint8_t*>(lw.hot_down_vram) + size_t(slot) * lw.exp_down_stride,
                               td->ptr + size_t(eid) * lw.exp_down_stride, lw.exp_down_stride, hipMemcpyHostToDevice);
+                    if (cst != hipSuccess) {
+                        err = std::string("hipMemcpy(hot_experts) failed at layer ") + std::to_string(l) +
+                              " slot " + std::to_string(slot) + " (expert " + std::to_string(eid) +
+                              "): " + hipGetErrorString(cst);
+                        for (auto& th : uma_threads) if (th.joinable()) th.join();
+                        cleanup_load_tmp();
+                        return false;
+                    }
                 }
             }
         }
@@ -1252,8 +1340,18 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         }
     }
 
-    hipStreamSynchronize(rt_.primary_stream());
-    hipStreamSynchronize(rt_.primary_xfer_stream());
+    if (const hipError_t st = hipStreamSynchronize(rt_.primary_stream()); st != hipSuccess) {
+        err = std::string("hipStreamSynchronize(primary) failed after weight upload: ") + hipGetErrorString(st);
+        for (auto& th : uma_threads) if (th.joinable()) th.join();
+        cleanup_load_tmp();
+        return false;
+    }
+    if (const hipError_t st = hipStreamSynchronize(rt_.primary_xfer_stream()); st != hipSuccess) {
+        err = std::string("hipStreamSynchronize(primary_xfer) failed after weight upload: ") + hipGetErrorString(st);
+        for (auto& th : uma_threads) if (th.joinable()) th.join();
+        cleanup_load_tmp();
+        return false;
+    }
     cleanup_load_tmp();
     const double t_upload_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_upload_start).count();
 
@@ -1272,23 +1370,35 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
             }
             for (const auto& ch : shard_regs[s]) uma_registered_.push_back(ch.host);
         }
-        // Remap every layer's cold expert pointer to 8060S device virtual address
-        auto to_dev1 = [&](const GgufTensor* t) -> const void* {
+        // Remap every layer's cold expert pointer to 8060S device virtual address.
+        // FAIL-FAST: passing an unregistered host pointer to the non-XNACK 8060S hangs the GPU.
+        auto to_dev1 = [&](const GgufTensor* t, const std::string& name, const void*& out) -> bool {
+            if (!t || !t->ptr || t->shard_idx >= shard_regs.size()) {
+                err = "8060S UMA remap failed: cold expert tensor missing or unmapped: " + name;
+                return false;
+            }
             const uint32_t s = t->shard_idx;
             const uintptr_t p = reinterpret_cast<uintptr_t>(t->ptr);
             for (const auto& ch : shard_regs[s]) {
                 const uintptr_t b = reinterpret_cast<uintptr_t>(ch.host);
                 if (p >= b && p < b + ch.len) {
-                    return static_cast<const uint8_t*>(ch.dev) + (p - b);
+                    out = static_cast<const uint8_t*>(ch.dev) + (p - b);
+                    return true;
                 }
             }
-            return t->ptr;
+            err = "8060S UMA remap failed: " + name + " host pointer is outside all " +
+                  std::to_string(shard_regs[s].size()) + " registered chunk(s) of shard " +
+                  std::to_string(s) +
+                  " (refusing to pass an unregistered CPU pointer to the non-XNACK 8060S)";
+            return false;
         };
         for (int l = 0; l < n_layers; ++l) {
             std::string pfx = "blk." + std::to_string(l) + ".";
-            layers_[l].cold_gate_base = to_dev1(model_.find(pfx + "ffn_gate_exps.weight"));
-            layers_[l].cold_up_base   = to_dev1(model_.find(pfx + "ffn_up_exps.weight"));
-            layers_[l].cold_down_base = to_dev1(model_.find(pfx + "ffn_down_exps.weight"));
+            if (!to_dev1(model_.find(pfx + "ffn_gate_exps.weight"), pfx + "ffn_gate_exps.weight", layers_[l].cold_gate_base) ||
+                !to_dev1(model_.find(pfx + "ffn_up_exps.weight"),   pfx + "ffn_up_exps.weight",   layers_[l].cold_up_base) ||
+                !to_dev1(model_.find(pfx + "ffn_down_exps.weight"), pfx + "ffn_down_exps.weight", layers_[l].cold_down_base)) {
+                return false;
+            }
         }
         const double t_total_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_upload_start).count();
         std::fprintf(stderr, "[uka] 8060S UMA zero-copy expert registration succeeded (upload=%.2fs, total=%.2fs)\n",
@@ -1357,19 +1467,33 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
 
     // 4. Allocate 8060S scratch
     if (rt_.has_helper()) {
+        const size_t inter_bytes = size_t(cfg.expert_used_count) * FFN * sizeof(float);
         hipSetDevice(rt_.helper().id);
-        hipMalloc(&h8060_inter_, size_t(cfg.expert_used_count) * FFN * sizeof(float));
+        const hipError_t mst = hipMalloc(&h8060_inter_, inter_bytes);
         hipSetDevice(rt_.primary().id);
+        if (mst != hipSuccess) {
+            err = std::string("hipMalloc(8060S inter, ") + std::to_string(inter_bytes) +
+                  " bytes) failed: " + hipGetErrorString(mst);
+            return false;
+        }
     }
 
     // 5. Single coherent pinned SharedBuffer for zero-copy R9700 <-> 8060S <-> CPU exchange
     if (!shared_.alloc(64 * 1024, err)) return false;
     hipSetDevice(rt_.primary().id);
-    hipHostGetDevicePointer(&shared_dev0_, shared_.host_ptr, 0);
+    if (const hipError_t gst = hipHostGetDevicePointer(&shared_dev0_, shared_.host_ptr, 0);
+        gst != hipSuccess || !shared_dev0_) {
+        err = std::string("hipHostGetDevicePointer(shared_dev0) failed: ") + hipGetErrorString(gst);
+        return false;
+    }
     if (rt_.has_helper()) {
         hipSetDevice(rt_.helper().id);
-        hipHostGetDevicePointer(&shared_dev1_, shared_.host_ptr, 0);
+        const hipError_t gst = hipHostGetDevicePointer(&shared_dev1_, shared_.host_ptr, 0);
         hipSetDevice(rt_.primary().id);
+        if (gst != hipSuccess || !shared_dev1_) {
+            err = std::string("hipHostGetDevicePointer(shared_dev1) failed: ") + hipGetErrorString(gst);
+            return false;
+        }
     }
     uint8_t* sp = static_cast<uint8_t*>(shared_.host_ptr);
     auto take = [&](size_t bytes) -> void* {
@@ -1427,6 +1551,21 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     // into captured kernel args).
     lmhead_ws_ready_ = kernels::reserve_lmhead_argmax_ws(
         static_cast<int>(tok_.vocab_size()), kMaxVerifyT);
+    // Single-Sequence Checkpoint Cache RAM budgets (0 MiB disables checkpoint saves)
+    {
+        size_t ckpt_mb = CheckpointStore::kDefaultMaxBytes >> 20;
+        size_t ckpt_slots = CheckpointStore::kDefaultMaxSlots;
+        if (const char* e = std::getenv("UKA_CKPT_MAX_MB")) {
+            const long v = std::atol(e);
+            ckpt_mb = (v > 0) ? static_cast<size_t>(v) : 0;
+        }
+        if (const char* e = std::getenv("UKA_CKPT_MAX_SLOTS")) {
+            const long v = std::atol(e);
+            if (v > 0) ckpt_slots = static_cast<size_t>(v);
+        }
+        ckpt_store_.set_max_bytes(ckpt_mb << 20);
+        ckpt_store_.set_max_slots(ckpt_slots);
+    }
     reset_state();
     build_graphs();
     std::fprintf(stderr, "[uka] Model ready (HIP Graphs: %s).\n", graphs_ready_ ? "ON" : "OFF");
@@ -1551,7 +1690,7 @@ void UkaEngine::record_layer_pre(int l, hipStream_t ps, bool sparse) {
             project(lw.attn_qkv,  d_mixed_, d_qkv_, 10240, H, ps);
             project(lw.attn_gate, d_mixed_, d_z_,   V,     H, ps);
         }
-        kernels::launch_gdn_conv_silu_l2(gdn_conv_state_[l], d_qkv_, static_cast<const float*>(lw.ssm_conv1d.ptr),
+        kernels::launch_gdn_conv_silu_l2(gdn_conv_base(l), gdn_conv_base(l), d_qkv_, static_cast<const float*>(lw.ssm_conv1d.ptr),
                                          d_h_, 10240, h_k, S, eps, ps);
         kernels::launch_gdn_fused_ab_gate(static_cast<const float*>(lw.ssm_alpha.ptr),
                                           static_cast<const float*>(lw.ssm_beta.ptr),
@@ -1559,7 +1698,7 @@ void UkaEngine::record_layer_pre(int l, hipStream_t ps, bool sparse) {
                                           static_cast<const float*>(lw.ssm_a.ptr),
                                           d_mixed_, d_beta_, d_gdn_gate_, h_v, H, ps);
         if (exl3_) launch_exl3_expand_qk(d_h_, exl3_qk_, h_k, h_v, S, ps);
-        kernels::launch_gdn_step_out_norm(gdn_state_[l], exl3_ ? exl3_qk_ : d_h_,
+        kernels::launch_gdn_step_out_norm(gdn_state_base(l), gdn_state_base(l), exl3_ ? exl3_qk_ : d_h_,
                                           exl3_ ? exl3_qk_ + V : d_h_ + qk, d_h_ + 2 * qk,
                                           d_gdn_gate_, d_beta_, d_z_, static_cast<const float*>(lw.ssm_norm.ptr),
                                           d_y_, exl3_ ? h_v : h_k, h_v, S, eps, ps);
@@ -1696,6 +1835,9 @@ void UkaEngine::build_graphs() {
     const int n_layers = static_cast<int>(layers_.size());
     pre_graphs_.assign(n_layers, nullptr);
     shared_graphs_.assign(n_layers, nullptr);
+    // GDN layers bake the active parity pool slot pointers; forward_token only
+    // replays these graphs while gdn_parity_ matches this capture parity.
+    decode_graphs_parity_ = gdn_parity_;
 
     for (int l = 0; l < n_layers; ++l) {
         hipGraph_t g = nullptr;
@@ -1882,6 +2024,9 @@ void UkaEngine::reset_state() {
     hipSetDevice(rt_.primary().id);
     const auto& cfg = model_.config();
     const int n_layers = static_cast<int>(cfg.block_count);
+    // Drain any in-flight async GDN commit before zeroing pool slot 0.
+    if (gdn_commit_stream_) hipStreamSynchronize(gdn_commit_stream_);
+    gdn_parity_ = 0;
     for (int l = 0; l < n_layers; ++l) {
         if (gdn_state_[l]) {
             hipMemset(gdn_state_[l], 0, size_t(cfg.ssm_state_size) * cfg.ssm_time_step_rank * cfg.ssm_state_size * sizeof(float));
@@ -1919,6 +2064,299 @@ void UkaEngine::reset_state() {
     mtp_.reset();
     dflash2_.reset();
     if (suffix_drafter_) suffix_drafter_->reset();
+}
+
+bool UkaEngine::ensure_ckpt_stage(std::string& err) {
+    if (ckpt_stage_) return true;
+    hipError_t st = hipHostMalloc(&ckpt_stage_, kCkptStageBytes, hipHostMallocDefault);
+    if (st != hipSuccess) {
+        err = std::string("checkpoint stage hipHostMalloc failed: ") + hipGetErrorString(st);
+        return false;
+    }
+    return true;
+}
+
+// Chunked D2H into pageable host memory via the pinned staging buffer (~4-5 GB/s
+// effective on OCuLink vs ~2-3 GB/s for direct pageable copies).
+bool UkaEngine::ckpt_d2h(uint8_t* dst_host, const void* src_dev, size_t bytes, hipStream_t ps, std::string& err) {
+    const uint8_t* src = static_cast<const uint8_t*>(src_dev);
+    for (size_t off = 0; off < bytes; off += kCkptStageBytes) {
+        const size_t n = std::min(kCkptStageBytes, bytes - off);
+        hipError_t st = hipMemcpyAsync(ckpt_stage_, src + off, n, hipMemcpyDeviceToHost, ps);
+        if (st == hipSuccess) st = hipStreamSynchronize(ps);
+        if (st != hipSuccess) {
+            err = std::string("checkpoint D2H failed: ") + hipGetErrorString(st);
+            return false;
+        }
+        std::memcpy(dst_host + off, ckpt_stage_, n);
+    }
+    return true;
+}
+
+bool UkaEngine::ckpt_h2d(void* dst_dev, const uint8_t* src_host, size_t bytes, hipStream_t ps, std::string& err) {
+    uint8_t* dst = static_cast<uint8_t*>(dst_dev);
+    for (size_t off = 0; off < bytes; off += kCkptStageBytes) {
+        const size_t n = std::min(kCkptStageBytes, bytes - off);
+        std::memcpy(ckpt_stage_, src_host + off, n);
+        hipError_t st = hipMemcpyAsync(dst + off, ckpt_stage_, n, hipMemcpyHostToDevice, ps);
+        if (st == hipSuccess) st = hipStreamSynchronize(ps); // stage-reuse barrier
+        if (st != hipSuccess) {
+            err = std::string("checkpoint H2D failed: ") + hipGetErrorString(st);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int32_t next_token_hint, bool had_vision) {
+    if (layers_.empty()) {
+        err = "save_checkpoint requires a loaded model";
+        return false;
+    }
+    if (cached_tokens_.size() != static_cast<size_t>(cur_pos_)) {
+        err = "save_checkpoint: engine state inconsistent (cur_pos != cached tokens)";
+        return false;
+    }
+    if (!ensure_ckpt_stage(err)) return false;
+    hipSetDevice(rt_.primary().id);
+    hipStream_t ps = rt_.primary_stream();
+    const auto& cfg = model_.config();
+    const int n_layers = static_cast<int>(layers_.size());
+    const size_t n_kv = cfg.head_count_kv;
+    const size_t pos = static_cast<size_t>(cur_pos_);
+
+    SequenceCheckpoint ck;
+    char auto_key[32];
+    if (key_in.empty()) {
+        std::snprintf(auto_key, sizeof(auto_key), "auto:%016llx",
+                      static_cast<unsigned long long>(ckpt_hash_tokens(cached_tokens_)));
+        ck.key = auto_key;
+    } else {
+        ck.key = key_in;
+    }
+    ck.tokens = cached_tokens_;
+    ck.cur_pos = cur_pos_;
+    ck.ple_prev[0] = ple_prev_[0];
+    ck.ple_prev[1] = ple_prev_[1];
+    ck.decode_index_valid = decode_index_valid_;
+    ck.had_vision = had_vision;
+    ck.kv_int8 = kv_int8_;
+    ck.next_token_hint = next_token_hint;
+
+    char name[64];
+    // Contiguous single-tensor dump
+    auto snap = [&](const char* fmt, int l, const void* dev, size_t bytes) -> bool {
+        CheckpointBlob b;
+        std::snprintf(name, sizeof(name), fmt, l);
+        b.name = name;
+        b.bytes.resize(bytes);
+        if (!ckpt_d2h(b.bytes.data(), dev, bytes, ps, err)) return false;
+        ck.blobs.push_back(std::move(b));
+        return true;
+    };
+    // Compact multi-head KV dump: [n_kv heads, pos rows each] (drops the max_seq tail)
+    auto snap_kv = [&](const char* fmt, int l, const void* dev, size_t head_stride_elems,
+                       size_t head_bytes, size_t elem_size) -> bool {
+        CheckpointBlob b;
+        std::snprintf(name, sizeof(name), fmt, l);
+        b.name = name;
+        b.bytes.resize(n_kv * head_bytes);
+        for (size_t h = 0; h < n_kv; ++h) {
+            const uint8_t* src = static_cast<const uint8_t*>(dev) + h * head_stride_elems * elem_size;
+            if (!ckpt_d2h(b.bytes.data() + h * head_bytes, src, head_bytes, ps, err)) return false;
+        }
+        ck.blobs.push_back(std::move(b));
+        return true;
+    };
+
+    // Drain any in-flight async commit, then read the ACTIVE parity slot
+    // (the committed state may live in pool slot 1 after verify steps).
+    gdn_commit_wait(ps);
+    for (int l = 0; l < n_layers; ++l) {
+        if (gdn_state_[l]) {
+            if (!snap("gdn_state[%d]", l, gdn_state_base(l),
+                      size_t(cfg.ssm_state_size) * cfg.ssm_time_step_rank * cfg.ssm_state_size * sizeof(float)) ||
+                !snap("gdn_conv[%d]", l, gdn_conv_base(l),
+                      size_t(10240) * (cfg.ssm_conv_kernel - 1) * sizeof(float))) {
+                return false;
+            }
+        }
+        const size_t kv_stride = size_t(max_seq_) * cfg.key_length;
+        const size_t pos_rows = pos * cfg.key_length;
+        if (kv_int8_) {
+            if (k_cache_q8_[l] &&
+                (!snap_kv("k_q8[%d]", l, k_cache_q8_[l], kv_stride, pos_rows, 1) ||
+                 !snap_kv("v_q8[%d]", l, v_cache_q8_[l], kv_stride, pos_rows, 1) ||
+                 !snap_kv("ks_q8[%d]", l, k_scale_q8_[l], size_t(max_seq_) * (cfg.key_length / 32),
+                          pos * (cfg.key_length / 32) * sizeof(__half), sizeof(__half)) ||
+                 !snap_kv("vs_q8[%d]", l, v_scale_q8_[l], size_t(max_seq_) * (cfg.key_length / 32),
+                          pos * (cfg.key_length / 32) * sizeof(__half), sizeof(__half)))) {
+                return false;
+            }
+        } else if (k_cache_[l] &&
+                   (!snap_kv("k[%d]", l, k_cache_[l], kv_stride, pos_rows * sizeof(__half), sizeof(__half)) ||
+                    !snap_kv("v[%d]", l, v_cache_[l], kv_stride, pos_rows * sizeof(__half), sizeof(__half)))) {
+            return false;
+        }
+        if (idx_k_cache_[l]) {
+            const size_t idx_rows = (pos + 3) >> 2; // incl. partial-block running average row
+            if (!snap("idx_k[%d]", l, idx_k_cache_[l],
+                      idx_rows * cfg.indexer_key_length * sizeof(__half))) {
+                return false;
+            }
+        }
+    }
+    if (ple_hist_dev_ &&
+        !snap("ple_hist", -1, ple_hist_dev_,
+              size_t(cfg.embedding_length) * cfg.hc_count * 9 * sizeof(float))) {
+        return false;
+    }
+    hipStreamSynchronize(ps);
+
+    const size_t bytes = ck.tokens.size() * sizeof(int32_t) +
+        [&]() { size_t s = 0; for (const auto& b : ck.blobs) s += b.bytes.size(); return s; }();
+    const std::string key = ck.key;
+    if (!ckpt_store_.put(std::move(ck))) {
+        err = "save_checkpoint: snapshot (" + std::to_string(bytes >> 20) +
+              " MiB) exceeds the UKA_CKPT_MAX_MB budget";
+        return false;
+    }
+    std::fprintf(stderr, "[uka] Checkpoint '%s' saved: pos=%d, %.1f MiB RAM (%zu slots, %.1f MiB total)\n",
+                 key.c_str(), cur_pos_, double(bytes) / (1 << 20),
+                 ckpt_store_.size(), double(ckpt_store_.total_bytes()) / (1 << 20));
+    return true;
+}
+
+bool UkaEngine::restore_checkpoint(const std::string& key, std::string& err) {
+    const SequenceCheckpoint* ck = ckpt_store_.find(key);
+    if (!ck) {
+        err = "no checkpoint '" + key + "'";
+        return false;
+    }
+    return restore_checkpoint_state_(*ck, err);
+}
+
+// H2D-restore every committed tensor + rebuild all host-derived state so the
+// engine resumes exactly at ck.cur_pos with zero drift.
+bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::string& err) {
+    if (ck.kv_int8 != kv_int8_) {
+        err = "checkpoint KV layout differs from --kv-int8 mode";
+        return false;
+    }
+    if (ck.cur_pos < 0 || ck.cur_pos > max_seq_ ||
+        ck.tokens.size() != static_cast<size_t>(ck.cur_pos)) {
+        err = "checkpoint metadata inconsistent";
+        return false;
+    }
+    if (!ensure_ckpt_stage(err)) return false;
+    hipSetDevice(rt_.primary().id);
+    hipStream_t ps = rt_.primary_stream();
+    const auto& cfg = model_.config();
+    const int n_layers = static_cast<int>(layers_.size());
+    const size_t n_kv = cfg.head_count_kv;
+    const size_t pos = static_cast<size_t>(ck.cur_pos);
+    // The restore writes slot 0 below; drop any in-flight commit and make
+    // slot 0 the active parity base again.
+    if (gdn_commit_stream_) hipStreamSynchronize(gdn_commit_stream_);
+    gdn_parity_ = 0;
+
+    std::unordered_map<std::string, const CheckpointBlob*> blobs;
+    for (const auto& b : ck.blobs) blobs[b.name] = &b;
+
+    char name[64];
+    auto load = [&](const char* fmt, int l, void* dev, size_t bytes) -> bool {
+        std::snprintf(name, sizeof(name), fmt, l);
+        auto it = blobs.find(name);
+        if (it == blobs.end() || it->second->bytes.size() != bytes) {
+            err = std::string("checkpoint blob '") + name + "' missing or wrong size";
+            return false;
+        }
+        return ckpt_h2d(dev, it->second->bytes.data(), bytes, ps, err);
+    };
+    auto load_kv = [&](const char* fmt, int l, void* dev, size_t head_stride_elems,
+                       size_t head_bytes, size_t elem_size) -> bool {
+        std::snprintf(name, sizeof(name), fmt, l);
+        auto it = blobs.find(name);
+        if (it == blobs.end() || it->second->bytes.size() != n_kv * head_bytes) {
+            err = std::string("checkpoint blob '") + name + "' missing or wrong size";
+            return false;
+        }
+        const uint8_t* src = it->second->bytes.data();
+        for (size_t h = 0; h < n_kv; ++h) {
+            uint8_t* dst = static_cast<uint8_t*>(dev) + h * head_stride_elems * elem_size;
+            if (!ckpt_h2d(dst, src + h * head_bytes, head_bytes, ps, err)) return false;
+        }
+        return true;
+    };
+
+    for (int l = 0; l < n_layers; ++l) {
+        if (gdn_state_[l] &&
+            (!load("gdn_state[%d]", l, gdn_state_[l],
+                   size_t(cfg.ssm_state_size) * cfg.ssm_time_step_rank * cfg.ssm_state_size * sizeof(float)) ||
+             !load("gdn_conv[%d]", l, gdn_conv_state_[l],
+                   size_t(10240) * (cfg.ssm_conv_kernel - 1) * sizeof(float)))) {
+            return false;
+        }
+        const size_t kv_stride = size_t(max_seq_) * cfg.key_length;
+        const size_t pos_rows = pos * cfg.key_length;
+        if (kv_int8_) {
+            if (k_cache_q8_[l] &&
+                (!load_kv("k_q8[%d]", l, k_cache_q8_[l], kv_stride, pos_rows, 1) ||
+                 !load_kv("v_q8[%d]", l, v_cache_q8_[l], kv_stride, pos_rows, 1) ||
+                 !load_kv("ks_q8[%d]", l, k_scale_q8_[l], size_t(max_seq_) * (cfg.key_length / 32),
+                          pos * (cfg.key_length / 32) * sizeof(__half), sizeof(__half)) ||
+                 !load_kv("vs_q8[%d]", l, v_scale_q8_[l], size_t(max_seq_) * (cfg.key_length / 32),
+                          pos * (cfg.key_length / 32) * sizeof(__half), sizeof(__half)))) {
+                return false;
+            }
+        } else if (k_cache_[l] &&
+                   (!load_kv("k[%d]", l, k_cache_[l], kv_stride, pos_rows * sizeof(__half), sizeof(__half)) ||
+                    !load_kv("v[%d]", l, v_cache_[l], kv_stride, pos_rows * sizeof(__half), sizeof(__half)))) {
+            return false;
+        }
+        if (idx_k_cache_[l] &&
+            !load("idx_k[%d]", l, idx_k_cache_[l],
+                  ((pos + 3) >> 2) * cfg.indexer_key_length * sizeof(__half))) {
+            return false;
+        }
+    }
+    if (ple_hist_dev_ &&
+        !load("ple_hist", -1, ple_hist_dev_,
+              size_t(cfg.embedding_length) * cfg.hc_count * 9 * sizeof(float))) {
+        return false;
+    }
+
+    // Logical state + host-side derived state
+    cur_pos_ = ck.cur_pos;
+    ple_prev_[0] = ck.ple_prev[0];
+    ple_prev_[1] = ck.ple_prev[1];
+    decode_index_valid_ = ck.decode_index_valid;
+    cached_tokens_ = ck.tokens;
+    hist_ops_.clear();
+    if (d_tok_hist_) {
+        // Rebuild the repeat-penalty window: last kRepeatHistWindow tokens, +1 each.
+        hipMemsetAsync(d_tok_hist_, 0, size_t(tok_.vocab_size()) * sizeof(uint32_t), ps);
+        const int V = static_cast<int>(tok_.vocab_size());
+        const size_t n = cached_tokens_.size();
+        const size_t beg = (n > kRepeatHistWindow) ? (n - kRepeatHistWindow) : 0;
+        for (size_t i = beg; i < n; ++i) {
+            const int32_t t = cached_tokens_[i];
+            if (t >= 0 && t < V) {
+                hist_ops_.push_back(t);
+                hist_ops_.push_back(+1);
+            }
+        }
+    }
+    hipStreamSynchronize(ps);
+    mtp_.reset();
+    dflash2_.reset();
+    if (suffix_drafter_) {
+        suffix_drafter_->reset();
+        if (!cached_tokens_.empty()) {
+            suffix_drafter_->append_tokens(cached_tokens_.data(), cached_tokens_.size());
+        }
+    }
+    return true;
 }
 
 void UkaEngine::set_sampling(const SamplingParams& sp) {
@@ -2289,11 +2727,33 @@ bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& full_prompt_id
     }
     const bool has_vis = (vis_injs && !vis_injs->empty());
     const size_t cached_n = cached_tokens_.size();
+    size_t live_hit = 0;
     if (!has_vis && cached_n > 0 && cached_n == static_cast<size_t>(cur_pos_) &&
         cached_n < full_prompt_ids.size() &&
         std::equal(cached_tokens_.begin(), cached_tokens_.end(), full_prompt_ids.begin())) {
-        out_cache_hit_tokens = static_cast<int>(cached_n);
-        std::vector<int32_t> suffix(full_prompt_ids.begin() + cached_n, full_prompt_ids.end());
+        live_hit = cached_n;
+    }
+    // RAM checkpoint fallback: restore the stored snapshot with the longest prompt
+    // prefix when it beats the live KV state, then prefill only the suffix. An
+    // exact prompt match with a recorded next-token hint needs no prefill at all.
+    if (!has_vis) {
+        size_t ck_hit = 0;
+        const SequenceCheckpoint* ck = ckpt_store_.best_prefix_match(full_prompt_ids, ck_hit);
+        if (ck && ck_hit > live_hit) {
+            const int32_t hint = ck->next_token_hint;
+            if (!restore_checkpoint_state_(*ck, err)) return false;
+            out_cache_hit_tokens = static_cast<int>(ck_hit);
+            if (ck_hit == full_prompt_ids.size()) {
+                next_token = hint;
+                return true;
+            }
+            std::vector<int32_t> suffix(full_prompt_ids.begin() + ck_hit, full_prompt_ids.end());
+            return prefill_tokens(suffix, next_token, err, nullptr);
+        }
+    }
+    if (live_hit > 0) {
+        out_cache_hit_tokens = static_cast<int>(live_hit);
+        std::vector<int32_t> suffix(full_prompt_ids.begin() + live_hit, full_prompt_ids.end());
         return prefill_tokens(suffix, next_token, err, nullptr);
     }
     out_cache_hit_tokens = 0;
@@ -2368,6 +2828,7 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
     hipSetDevice(rt_.primary().id);
     hipStream_t ps = rt_.primary_stream();
     hipStream_t hs = rt_.helper_stream();
+    gdn_commit_wait(ps);
 
     *s_pos_ = cur_pos_;
 
@@ -2399,9 +2860,13 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
 
         const bool sparse = decode_index_enabled_ && decode_index_valid_ && lw.has_indexer &&
                             idx_k_cache_[l] && unsigned(cur_pos_ + 1) > cfg.indexer_top_k;
-        if (use_graphs && !sparse) {
+        // Captured pre graphs bake the GDN pool slot at decode_graphs_parity_;
+        // after a parity flip GDN layers fall back to direct launches (QSA
+        // layers hold no GDN pointers and stay graph-launched).
+        const bool gdn_g = lw.is_qsa || gdn_parity_ == decode_graphs_parity_;
+        if (use_graphs && !sparse && gdn_g) {
             hipGraphLaunch(pre_graphs_[l], ps);
-        } else if (use_graphs && sparse && pre_sparse_graphs_[l]) {
+        } else if (use_graphs && sparse && pre_sparse_graphs_[l] && gdn_g) {
             update_sparse_graph_nodes(l);
             hipGraphLaunch(pre_sparse_graphs_[l], ps);
         } else {
@@ -2583,6 +3048,27 @@ void UkaEngine::free_prefill_scratch() {
     S.c_inter = S.c_out_f32 = nullptr;
     S.exl3_x = S.exl3_xr = S.exl3_hh = nullptr;
     S.exl3_hu = S.exl3_qkexp = S.exl3_idx = nullptr;
+    S.exl3_perm_x = nullptr;
+    S.exl3_perm_out = nullptr;
+    S.moe_meta = nullptr;
+    S.moe_exp = nullptr;
+    if (pf_ev_router_) {
+        hipEventDestroy(pf_ev_router_);
+        hipEventDestroy(pf_ev_gather_);
+        pf_ev_router_ = pf_ev_gather_ = nullptr;
+    }
+    if (pf_ev_cold_) {
+        if (rt_.has_helper()) hipSetDevice(rt_.helper().id);
+        hipEventDestroy(pf_ev_cold_);
+        hipEventDestroy(pf_ev_cold2_);
+        for (int g = 0; g < 2; ++g) {
+            if (pf_ev_meta_[g][0]) hipEventDestroy(pf_ev_meta_[g][0]);
+            if (pf_ev_meta_[g][1]) hipEventDestroy(pf_ev_meta_[g][1]);
+            pf_ev_meta_[g][0] = pf_ev_meta_[g][1] = nullptr;
+        }
+        pf_ev_cold_ = pf_ev_cold2_ = nullptr;
+        if (rt_.primary().id >= 0) hipSetDevice(rt_.primary().id);
+    }
 }
 
 bool UkaEngine::ensure_prefill_scratch(int max_T, std::string& err) {
@@ -2659,7 +3145,18 @@ bool UkaEngine::ensure_prefill_scratch(int max_T, std::string& err) {
                    !alloc_tmp(S.exl3_hu, max_pairs * cfg.expert_ffn_length) ||
                    !alloc_tmp(S.exl3_hh, max_pairs * cfg.expert_ffn_length) ||
                    !alloc_tmp(S.exl3_qkexp, size_t(max_T) * 3 * cfg.ssm_inner_size) ||
-                   !alloc_tmp(S.exl3_idx, size_t(max_T) * (cfg.indexer_head_count + 1) * cfg.indexer_key_length)))) {
+                   !alloc_tmp(S.exl3_idx, size_t(max_T) * (cfg.indexer_head_count + 1) * cfg.indexer_key_length) ||
+                   !alloc_tmp(S.exl3_perm_x, max_pairs * cfg.embedding_length) ||
+                   !alloc_tmp(S.exl3_perm_out, max_pairs * cfg.embedding_length) ||
+                   !alloc_tmp(S.moe_meta, size_t(Exl3MoeMeta{
+                                  int(max_pairs), max_T,
+                                  int(max_pairs) / 16 + n_exp,
+                                  n_exp + int(max_pairs) / 64 + 8}.total())) ||
+                   !alloc_tmp(S.moe_exp, n_exp) ||
+                   !alloc_tmp(S.dev_hot, n_exp) ||
+                   !alloc_tmp(S.dev_exp, n_exp) ||
+                   !alloc_tmp(S.moe_scratch, n_exp + size_t(max_T) +
+                                           17 * n_exp + max_pairs)))) {
         free_prefill_scratch();
         return false;
     }
@@ -2729,6 +3226,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
     hipSetDevice(rt_.primary().id);
     hipStream_t ps = rt_.primary_stream();
     hipStream_t hs = rt_.helper_stream();
+    gdn_commit_wait(ps);
 
     // Persistent chunk scratch on R9700 VRAM + pinned shared buffer (~1.7 GiB at T=4096).
     // Allocated once (warm_prefill_scratch at load, else lazily here) and reused across calls;
@@ -2992,14 +3490,14 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                 const int h_v = static_cast<int>(cfg.ssm_time_step_rank);
                 const int V   = static_cast<int>(cfg.ssm_inner_size);
                 kernels::launch_gemm(lw.attn_qkv.type,  lw.attn_qkv.ptr,  b_mixed, b_qkv,   mT, 10240, H, ps);
-                kernels::launch_gdn_chunk_conv_silu_l2(gdn_conv_state_[l], b_qkv, static_cast<const float*>(lw.ssm_conv1d.ptr),
+                kernels::launch_gdn_chunk_conv_silu_l2(gdn_conv_base(l), gdn_conv_base(l), b_qkv, static_cast<const float*>(lw.ssm_conv1d.ptr),
                                                        b_h, mT, 10240, h_k, S, eps, ps);
                 kernels::launch_gemm(lw.ssm_alpha.type, lw.ssm_alpha.ptr, b_mixed, b_alpha, mT, h_v,   H, ps);
                 kernels::launch_gemm(lw.ssm_beta.type,  lw.ssm_beta.ptr,  b_mixed, b_beta,  mT, h_v,   H, ps);
                 kernels::launch_gdn_chunk_alpha_beta_gate(b_alpha, static_cast<const float*>(lw.ssm_dt_bias.ptr),
                                                           static_cast<const float*>(lw.ssm_a.ptr), b_beta, b_ggate, mT, h_v, ps);
                 kernels::launch_gemm(lw.attn_gate.type, lw.attn_gate.ptr, b_mixed, b_z,     mT, V,     H, ps);
-                kernels::launch_gdn_chunk_step_out_norm(gdn_state_[l], b_h, b_ggate, b_beta, b_z,
+                kernels::launch_gdn_chunk_step_out_norm(gdn_state_base(l), gdn_state_base(l), b_h, b_ggate, b_beta, b_z,
                                                         static_cast<const float*>(lw.ssm_norm.ptr), b_y,
                                                         mT, 10240, h_k, h_v, S, eps, ps);
                 kernels::launch_gemm(lw.ssm_out.type,   lw.ssm_out.ptr,   b_y, b_bout,      mT, H,     V, ps);
@@ -3288,6 +3786,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
     hipSetDevice(rt_.primary().id);
     hipStream_t ps = rt_.primary_stream();
     hipStream_t hs = rt_.helper_stream();
+    gdn_commit_wait(ps);
 
     if (!ensure_prefill_scratch(max_T, err)) return false;
     PfScratch& S = pf_scr_;
@@ -3336,8 +3835,47 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
     float*   sh_perm_u   = static_cast<float*>(ptake(max_pairs * FFN * sizeof(float)));
     __half*  sh_perm_h   = static_cast<__half*>(ptake(max_pairs * FFN * sizeof(__half)));
     __half*  sh_xr_c     = static_cast<__half*>(ptake(max_pairs * H * sizeof(__half)));
+    // Second cold-chunk stream gets its own prep scratch: xr rows are written
+    // at stage-dependent strides (H for gate/up, FFN for down), so the two
+    // streams cannot share one buffer without colliding.
+    __half*  sh_xr_c2    = static_cast<__half*>(ptake(max_pairs * H * sizeof(__half)));
     float*   sh_perm_out = static_cast<float*>(ptake(max_pairs * H * sizeof(float)));
     float*   sh_moe_out  = static_cast<float*>(ptake(size_t(max_T) * H * sizeof(float)));
+    // GPU-MoE metadata staging: [src P | w P | list P | off fT+1 | grp P | path P |
+    //   ata 3*capA | bta 3*capB | cpa P | fta 4*capB | cbta 3*capB | ccpa P |
+    //   cta 3*capA | cfta 4*capB] with capA = P/16 + n_exp,
+    //   capB = n_exp + P/64 + 8 (cold gemm slices emit one task per 64 rows).
+    // Two generations: dev1 kernels read the pinned task lists lazily at
+    // execution time, so the host may only rewrite generation p after the
+    // layer l-2 cold work that consumed it has completed.
+    int32_t* sh_meta     = static_cast<int32_t*>(ptake(
+        2 * (7 * max_pairs + size_t(max_T) + 1 + 6 * (max_pairs / 16 + n_exp) +
+         14 * (n_exp + max_pairs / 64 + 8)) * sizeof(int32_t)));
+    Exl3Expert* sh_exp   = static_cast<Exl3Expert*>(ptake(2 * size_t(n_exp) * sizeof(Exl3Expert)));
+
+    // UKA_NO_EXL3_PF_GPU_MOE=1 restores the host gather/scatter prefill path.
+    static const bool gpu_moe_enabled = []() {
+        const char* e = std::getenv("UKA_NO_EXL3_PF_GPU_MOE");
+        return !(e && e[0] == '1');
+    }();
+    if (gpu_moe_enabled && !pf_ev_router_) {
+        hipEventCreateWithFlags(&pf_ev_router_, hipEventDisableTiming);
+        hipEventCreateWithFlags(&pf_ev_gather_, hipEventDisableTiming);
+        if (rt_.has_helper()) {
+            hipSetDevice(rt_.helper().id);
+            hipEventCreateWithFlags(&pf_ev_cold_, hipEventDisableTiming);
+            hipEventCreateWithFlags(&pf_ev_cold2_, hipEventDisableTiming);
+            for (int g = 0; g < 2; ++g) {
+                hipEventCreateWithFlags(&pf_ev_meta_[g][0], hipEventDisableTiming);
+                hipEventCreateWithFlags(&pf_ev_meta_[g][1], hipEventDisableTiming);
+            }
+            // Peer access measured as a net loss: dev1's P2P stores into dev0
+            // run at ~6.8 GB/s vs UMA-local pinned writes, stalling the cold
+            // down-stage more than the scatter's pinned read saved.
+            pf_p2p_ok_ = false;
+            hipSetDevice(rt_.primary().id);
+        }
+    }
 
     std::vector<std::vector<std::pair<int32_t, float>>> buckets(n_exp);
     std::vector<std::vector<int32_t>> tok_pairs(max_T);
@@ -3347,6 +3885,8 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
     std::vector<Slice> hot_slices, cold_slices;
     hot_slices.reserve(n_exp);
     cold_slices.reserve(n_exp);
+    std::vector<Slice> cold_psl;  // cold slices kept on per-slice dispatch
+    cold_psl.reserve(n_exp);
 
     // Last-layer MoE pruning: only the final chunk's last row feeds lm_head, so with
     // no drafter the last layer's MoE/FFN half is run for that single row only.
@@ -3356,6 +3896,31 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
         return !(e && e[0] == '1');
     }();
     const bool ll_prune = ll_prune_enabled && !dflash2_.is_loaded() && !mtp_.is_loaded();
+
+    // UKA_PROF: GPU-rate per layer (router-event timestamps) + host-side costs.
+    const bool prof = std::getenv("UKA_PROF") != nullptr;
+    auto now_ms = []() {
+        return std::chrono::duration<double, std::milli>(
+                   std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    std::vector<double> pf_rt_ts;
+    double pf_host_bucket = 0, pf_host_meta = 0, pf_host_wait = 0;
+    long long pf_nA = 0, pf_nB = 0, pf_nC = 0, pf_nF = 0;
+    long long pf_nBc = 0, pf_nCc = 0, pf_nCt = 0, pf_nFc = 0;
+    double pf_t_bucket = 0, pf_t_meta = 0;
+    // Per-layer GPU segment events: half1 -> router -> MoE end.
+    std::vector<hipEvent_t> pf_ev_h1, pf_ev_rt, pf_ev_moe;
+    std::vector<hipEvent_t> pf_ev_sh, pf_ev_gat, pf_ev_hot;
+    std::vector<hipEvent_t> pf_ev_cs, pf_ev_ce;   // cold start/end on hs
+    std::vector<hipEvent_t> pf_ev_cgu, pf_ev_csw; // cold: gate+up done, swiglu done
+    std::vector<hipEvent_t> pf_ev_gu, pf_ev_sw; // hot: gate+up done, swiglu done
+    std::vector<hipEvent_t> pf_ev_cw;           // cold wait done, scatter starts
+    auto pf_mark = [&](std::vector<hipEvent_t>& v, hipStream_t st = nullptr) {
+        if (!prof) return;
+        v.push_back(nullptr);
+        hipEventCreateWithFlags(&v.back(), hipEventDefault);
+        hipEventRecord(v.back(), st ? st : ps);
+    };
 
     // EXL3 projection: fp32 activations -> fp16 -> Trellis GEMM (GEMV for tiny m).
     auto exl3_gemm = [](const Exl3Matrix& w, const __half* x, float* y, __half* xr, int m, hipStream_t s) {
@@ -3472,7 +4037,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                 if (!exl3_mm(lw.attn_output, e_x, b_bout, T)) return false;
             } else {
                 if (!exl3_mm(lw.attn_qkv, e_x, b_qkv, T)) return false;
-                kernels::launch_gdn_chunk_conv_silu_l2(gdn_conv_state_[l], b_qkv, static_cast<const float*>(lw.ssm_conv1d.ptr),
+                kernels::launch_gdn_chunk_conv_silu_l2(gdn_conv_base(l), gdn_conv_base(l), b_qkv, static_cast<const float*>(lw.ssm_conv1d.ptr),
                                                        b_h, T, 10240, h_k, Sd, eps, ps);
                 kernels::launch_gemm(lw.ssm_alpha.type, lw.ssm_alpha.ptr, b_mixed, b_alpha, T, h_v, H, ps);
                 kernels::launch_gemm(lw.ssm_beta.type,  lw.ssm_beta.ptr,  b_mixed, b_beta,  T, h_v, H, ps);
@@ -3481,25 +4046,28 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                 if (!exl3_mm(lw.attn_gate, e_x, b_z, T)) return false;
                 // The checkpoint stores q/k as h_k grouped heads; expand to the h_v
                 // value-head layout the chunked GDN kernel consumes, then append v.
-                for (int t = 0; t < T; ++t) {
-                    launch_exl3_expand_qk(b_h + size_t(t) * 10240, e_qkexp + size_t(t) * Cexp, h_k, h_v, Sd, ps);
-                }
+                launch_exl3_expand_qk_batch(b_h, e_qkexp, h_k, h_v, Sd, T, 10240, Cexp, ps);
                 hipMemcpy2DAsync(e_qkexp + 2 * V, size_t(Cexp) * 4, b_h + 2 * qk, size_t(10240) * 4,
                                  size_t(V) * 4, T, hipMemcpyDeviceToDevice, ps);
-                kernels::launch_gdn_chunk_step_out_norm(gdn_state_[l], e_qkexp, b_ggate, b_beta, b_z,
+                kernels::launch_gdn_chunk_step_out_norm(gdn_state_base(l), gdn_state_base(l), e_qkexp, b_ggate, b_beta, b_z,
                                                         static_cast<const float*>(lw.ssm_norm.ptr), b_y,
                                                         T, Cexp, h_v, h_v, Sd, eps, ps);
                 kernels::launch_f32_to_fp16_batch(b_y, e_x, T * V, ps);
                 if (!exl3_mm(lw.ssm_out, e_x, b_bout, T)) return false;
             }
             kernels::launch_gr_write_batch(b_R, b_bout, b_inj, T, H, hc, ps);
+            pf_mark(pf_ev_h1);
 
             // Last-layer MoE pruning: only the final chunk's last row feeds lm_head,
             // so Half 2 runs on that row alone (fT == 1). For earlier chunks the
             // last layer's MoE output is never consumed; skip it entirely (fT == 0).
             const int  fT    = !prune_l ? T : (last_chunk ? 1 : 0);
             const int  f_off = prune_l ? (T - 1) : 0;
-            if (fT == 0) continue;
+            if (fT == 0) { pf_mark(pf_ev_rt); pf_mark(pf_ev_sh); pf_mark(pf_ev_gat);
+                          pf_mark(pf_ev_cs); pf_mark(pf_ev_cgu); pf_mark(pf_ev_csw);
+                          pf_mark(pf_ev_ce); pf_mark(pf_ev_gu);
+                          pf_mark(pf_ev_sw); pf_mark(pf_ev_hot); pf_mark(pf_ev_cw);
+                          pf_mark(pf_ev_moe); continue; }
             float* f_R      = b_R      + size_t(f_off) * hc_dim;
             float* f_sh_out = b_sh_out + size_t(f_off) * H;
             float* f_inj    = b_inj    + size_t(f_off) * hc;
@@ -3514,7 +4082,14 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             kernels::launch_gemm(lw.ffn_gate_inp.type, lw.ffn_gate_inp.ptr, b_mixed, b_rlogits, fT, n_exp, H, ps);
             kernels::launch_router_top10_batch(b_rlogits, to_d0(sh_rids), to_d0(sh_rw), fT, n_exp, k_used, ps);
             kernels::launch_f32_to_fp16_batch(b_mixed, b_xfp16, fT * H, ps);
-            hipMemcpyAsync(sh_x_fp16, b_xfp16, size_t(fT) * H * sizeof(__half), hipMemcpyDeviceToHost, ps);
+            if (gpu_moe_enabled) {
+                // Router ids/weights land in pinned memory; this event lets the
+                // host bucket pairs while inject + shared expert still run on GPU.
+                hipEventRecord(pf_ev_router_, ps);
+                pf_mark(pf_ev_rt);
+            } else {
+                hipMemcpyAsync(sh_x_fp16, b_xfp16, size_t(fT) * H * sizeof(__half), hipMemcpyDeviceToHost, ps);
+            }
 
             // Inject + Shared Expert (EXL3) run while the host gathers expert rows below
             kernels::launch_gemm(lw.hc_ffn_inject.type, lw.hc_ffn_inject.ptr, b_xn, f_inj, fT, hc, hc_dim, ps);
@@ -3523,8 +4098,38 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             kernels::launch_f32_to_fp16_batch(b_sh_g, e_x, fT * FFN, ps);
             if (!exl3_mm(lw.ffn_down_shexp, e_x, f_sh_out, fT)) return false;
             kernels::launch_shared_gate_scale_batch(b_mixed, static_cast<const float*>(lw.ffn_gate_inp_shexp.ptr), f_sh_out, fT, H, ps);
-            hipStreamSynchronize(ps);
+            pf_mark(pf_ev_sh);
+            if (prof) pf_t_bucket = now_ms();
+            // Device-side routing-table build: when every cold expert is
+            // grouped-dispatchable (no path3 slices) and no debug feature
+            // needs host-side routing data, the pair slots / task lists /
+            // counts / split are produced on-stream — no router sync, no
+            // bucketing, no meta H2D on the host.
+            bool moe_psl_free = true;
+            for (const auto& e : lw.exl3_experts) {
+                const bool mul1 = e.gate.cb == Exl3Codebook::MUL1 &&
+                                  e.up.cb == Exl3Codebook::MUL1 &&
+                                  e.down.cb == Exl3Codebook::MUL1;
+                const bool r45 = (e.gate.bits_x2() == 4 || e.gate.bits_x2() == 5) &&
+                                 (e.up.bits_x2() == 4 || e.up.bits_x2() == 5) &&
+                                 (e.down.bits_x2() == 4 || e.down.bits_x2() == 5);
+                if (!(mul1 && r45)) { moe_psl_free = false; break; }
+            }
+            const bool gpu_meta = gpu_moe_enabled && moe_psl_free &&
+                rt_.has_helper() &&
+                (rt_.helper().arch.rfind("gfx1151", 0) == 0 ||
+                 rt_.helper().arch.rfind("gfx1201", 0) == 0) &&
+                rt_.primary().arch.rfind("gfx1201", 0) == 0 &&
+                !expert_trace_fp_ && !getenv("UKA_NO_GPU_META") &&
+                !getenv("UKA_COLD_PRUNE");
+            if (gpu_moe_enabled && !gpu_meta) hipEventSynchronize(pf_ev_router_);
+            else if (!gpu_moe_enabled)        hipStreamSynchronize(ps);
+            if (prof) { pf_rt_ts.push_back(now_ms()); pf_host_wait += pf_rt_ts.back() - pf_t_bucket; pf_t_bucket = pf_rt_ts.back(); }
 
+            int pc = 0, ph = 0, P = 0, cold_p0_2 = 0;
+            hot_slices.clear();
+            cold_slices.clear();
+            if (!gpu_moe_enabled || !gpu_meta) {
             // Group routed (token, weight) pairs by expert: cold (8060S UMA) slices
             // first, hot (R9700 VRAM) slices after — each expert gets one batched GEMM.
             for (auto& b : buckets) b.clear();
@@ -3541,15 +4146,12 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     }
                 }
             }
-            int pc = 0, ph = 0;
             for (int eid = 0; eid < n_exp; ++eid) {
                 if (buckets[eid].empty()) continue;
                 if (lw.hot_slot[eid] >= 0) ph += static_cast<int>(buckets[eid].size());
                 else                       pc += static_cast<int>(buckets[eid].size());
             }
-            const int P = pc + ph;
-            hot_slices.clear();
-            cold_slices.clear();
+            P = pc + ph;
             // Slots are ordered cold-slices-first ([0,pc) cold, [pc,P) hot), but
             // experts are visited in eid order — pair metadata must be indexed by
             // the assigned slot, not append order, or gather/scatter cross pairs.
@@ -3570,6 +4172,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     tok_pairs[tok].push_back(p++);
                 }
             }
+            if (prof) { pf_host_bucket += now_ms() - pf_t_bucket; pf_t_meta = now_ms(); }
             if (expert_trace_fp_) {
                 std::fprintf(expert_trace_fp_, "prefill,%d,%d,%d,%d,%d,%d,%d,", pos0, fT, l, ph, pc,
                              static_cast<int>(hot_slices.size()), static_cast<int>(cold_slices.size()));
@@ -3581,15 +4184,469 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                 }
                 std::fputc('\n', expert_trace_fp_);
             }
+            } // !gpu_moe_enabled || !gpu_meta
+            if (gpu_moe_enabled) {
+                // Peer access (enabled once at init) lets the 8060S gather
+                // cold rows straight out of dev0 b_xfp16 and write cold
+                // outputs straight into dev0 exl3_perm_out (cold slots [0,pc)
+                // are unused by hot experts), so the scatter reads VRAM
+                // instead of pinned over OCuLink.
+                const bool p2p_ok = pf_p2p_ok_ && !gpu_meta;
+                const Exl3MoeMeta lay{int(max_pairs), max_T,
+                                      int(max_pairs) / 16 + n_exp,
+                                      n_exp + int(max_pairs) / 64 + 8};
+                // Pack pair metadata: [src MP | w MP | list MP | off MT+1 |
+                //   grp MP | path MP | ata 3capA | bta 3capB | cpa MP |
+                //   fta 4capB | cbta 3capB | ccpa MP | cta 3capA | cfta 4capB |
+                //   hdr 32] at static Exl3MoeMeta offsets (same layout in dev0
+                //   VRAM and pinned, each device reads only its own sections).
+                const int mgen = gpu_meta ? 0 : (l & 1);
+                if (!gpu_meta && pf_ev_meta_[0][0]) {
+                    // dev1 grouped kernels dereference the pinned task lists at
+                    // kernel-run time, not launch time. Without a fence, the
+                    // host would rewrite them while last layers' cold work is
+                    // still queued. Alternate two generations and only
+                    // overwrite one after the cold dispatch from two layers
+                    // ago has drained. (The device build is stream-ordered
+                    // through ps and needs no parity fence.)
+                    hipEventSynchronize(pf_ev_meta_[mgen][0]);
+                    hipEventSynchronize(pf_ev_meta_[mgen][1]);
+                }
+                const size_t meta_ints = size_t(lay.total());
+                int32_t* sh_meta_g = sh_meta + mgen * meta_ints;
+                Exl3Expert* sh_exp_g = sh_exp + size_t(mgen) * n_exp;
+                int32_t* m_src  = sh_meta_g + lay.o_src();
+                float*   m_w    = reinterpret_cast<float*>(sh_meta_g + lay.o_w());
+                int32_t* m_list = sh_meta_g + lay.o_list();
+                int32_t* m_off  = sh_meta_g + lay.o_off();
+                int32_t* m_grp  = sh_meta_g + lay.o_grp();
+                int32_t* m_path = sh_meta_g + lay.o_path();
+                int32_t* m_ata  = sh_meta_g + lay.o_ata();
+                int32_t* m_bta  = sh_meta_g + lay.o_bta();
+                int32_t* m_cpa  = sh_meta_g + lay.o_cpa();
+                int32_t* m_fta  = sh_meta_g + lay.o_fta();
+                int32_t* m_cbta = sh_meta_g + lay.o_cbta();
+                int32_t* m_ccpa = sh_meta_g + lay.o_ccpa();
+                int32_t* m_cta  = sh_meta_g + lay.o_cta();
+                int32_t* m_cfta = sh_meta_g + lay.o_cfta();
+                int32_t* m_hdr  = sh_meta_g + lay.o_hdr();
+                if (gpu_meta) {
+                    // Stream-ordered table build on dev0 — writes dev0 meta
+                    // and the pinned cold sections dev1 reads.
+                    hipMemcpyAsync(S.dev_hot, lw.hot_slot.data(),
+                                   size_t(n_exp) * sizeof(int32_t),
+                                   hipMemcpyHostToDevice, ps);
+                    hipMemcpyAsync(S.dev_exp, lw.exl3_experts.data(),
+                                   size_t(n_exp) * sizeof(Exl3Expert),
+                                   hipMemcpyHostToDevice, ps);
+                    if (launch_exl3_moe_meta_build(
+                            to_d0(sh_rids), to_d0(sh_rw), fT, k_used, n_exp,
+                            S.dev_hot, S.dev_exp, S.moe_meta,
+                            to_d0(sh_meta_g), S.moe_exp, to_d0(sh_exp_g),
+                            S.moe_scratch, lay, ps) != hipSuccess) {
+                        err = "EXL3 MoE meta build launch failed";
+                        return false;
+                    }
+                    // Host does not learn pc/ph/P: consumers read the hdr.
+                }
+                if (!gpu_meta) {
+                int acc = 0;
+                for (int t = 0; t < fT; ++t) {
+                    m_off[t] = acc;
+                    for (int32_t p : tok_pairs[t]) m_list[acc++] = p;
+                }
+                m_off[fT] = acc;
+                std::memcpy(m_src, pair_src.data(), size_t(P) * sizeof(int32_t));
+                std::memcpy(m_w, pair_w.data(), size_t(P) * sizeof(float));
+                // Compact hot experts into a device table; emit one task list
+                // per kernel path so each stage takes a handful of launches.
+                int nG = 0, nA = 0, nB = 0, nC = 0, nF = 0;
+                for (const Slice& sl : hot_slices) {
+                    const int g = nG++;
+                    sh_exp_g[g] = lw.exl3_experts[sl.eid];
+                    const int mpath = sl.m >= 16 ? 0 : (sl.m >= 8 ? 1 : 2);
+                    for (int p = sl.p0; p < sl.p0 + sl.m; ++p) { m_grp[p] = g; m_path[p] = mpath; }
+                    if (mpath == 0) {
+                        // <=64-row tasks mirror tiled_gemm<4>: one decode per
+                        // k-step feeds up to 4 stacked 16-row tiles.
+                        for (int r = 0; r < sl.m; r += 64) {
+                            m_ata[nA * 3] = g; m_ata[nA * 3 + 1] = sl.p0 + r;
+                            m_ata[nA * 3 + 2] = std::min(64, sl.m - r); ++nA;
+                        }
+                    } else if (mpath == 1) {
+                        m_bta[nB * 3] = g; m_bta[nB * 3 + 1] = sl.p0; m_bta[nB * 3 + 2] = sl.m; ++nB;
+                    } else {
+                        m_fta[nF * 4] = g; m_fta[nF * 4 + 1] = sl.p0;
+                        m_fta[nF * 4 + 2] = sl.m; m_fta[nF * 4 + 3] = nC; ++nF;
+                        for (int p = sl.p0; p < sl.p0 + sl.m; ++p) m_cpa[nC++] = p;
+                    }
+                }
+                // Cold task lists (read by 8060S grouped kernels through pinned
+                // VA). gfx1151 launch() maps m<8->fused, m>=8->gemm in 16-row
+                // tiles, except m==16/64 -> fp16 tiled_gemm (cta 16-row tiles,
+                // m==64 splits as tiled_gemm<4> == 4 identical Group=1 tiles).
+                // The grouped fused/tiled kernels only cover MUL1 + bits 4/5;
+                // anything else stays per-slice (path 3 = untouched by the
+                // grouped kernels). Cold experts share sh_exp after the hot.
+                int nBc = 0, nCc = 0, nCt = 0, nFc = 0;
+                // Split point for running the cold slices as two chunks on two
+                // helper streams (their gu->sw->down chains overlap). Balance by
+                // rough decode cost, not pairs: a gemm/tiled task decodes the
+                // full weight matrix via weight() while a fused slice shares
+                // one decode over its <=8 rows — approx 2:1.
+                cold_psl.clear();
+                // First pass: total weighted cost to find the midpoint.
+                int ccost = 0;
+                for (const Slice& sl : cold_slices)
+                    ccost += sl.m >= 8 ? 2 : 1;
+                int cacc = 0;
+                for (const Slice& sl : cold_slices) {
+                    const int wgt = sl.m >= 8 ? 2 : 1;
+                    if (!cold_p0_2 && ccost > 0 && cacc >= ccost / 2 && cacc > 0)
+                        cold_p0_2 = sl.p0;
+                    cacc += wgt;
+                    const Exl3Expert& e = lw.exl3_experts[sl.eid];
+                    const bool mul1 = e.gate.cb == Exl3Codebook::MUL1 &&
+                                      e.up.cb == Exl3Codebook::MUL1 &&
+                                      e.down.cb == Exl3Codebook::MUL1;
+                    const bool r45 = (e.gate.bits_x2() == 4 || e.gate.bits_x2() == 5) &&
+                                     (e.up.bits_x2() == 4 || e.up.bits_x2() == 5) &&
+                                     (e.down.bits_x2() == 4 || e.down.bits_x2() == 5);
+                    int mpath;
+                    if (sl.m < 8)              mpath = (mul1 && r45) ? 2 : 3;
+                    else if (sl.m == 16 || sl.m == 64)
+                                               mpath = (mul1 && r45) ? 1 : 3;
+                    else                       mpath = 1;
+                    if (mpath == 3) {
+                        cold_psl.push_back(sl);
+                        for (int p = sl.p0; p < sl.p0 + sl.m; ++p) { m_grp[p] = -1; m_path[p] = 3; }
+                    } else {
+                        const int g = nG++;
+                        sh_exp_g[g] = e;
+                        for (int p = sl.p0; p < sl.p0 + sl.m; ++p) { m_grp[p] = g; m_path[p] = mpath; }
+                        if (mpath == 2) {
+                            m_cfta[nFc * 4] = g; m_cfta[nFc * 4 + 1] = sl.p0;
+                            m_cfta[nFc * 4 + 2] = sl.m; m_cfta[nFc * 4 + 3] = nCc; ++nFc;
+                            for (int p = sl.p0; p < sl.p0 + sl.m; ++p) m_ccpa[nCc++] = p;
+                        } else if (sl.m == 16 || sl.m == 64) {
+                            // m==64 is one 64-row task == tiled_gemm<4>.
+                            m_cta[nCt * 3] = g; m_cta[nCt * 3 + 1] = sl.p0;
+                            m_cta[nCt * 3 + 2] = sl.m; ++nCt;
+                        } else {
+                            // <=64-row tasks share one decoded weight tile
+                            // across up to 4 stacked wmma row tiles.
+                            for (int r = 0; r < sl.m; r += 64) {
+                                m_cbta[nBc * 3] = g; m_cbta[nBc * 3 + 1] = sl.p0 + r;
+                                m_cbta[nBc * 3 + 2] = std::min(64, sl.m - r); ++nBc;
+                            }
+                        }
+                    }
+                }
+                if (prof) { pf_host_meta += now_ms() - pf_t_meta; pf_nA += nA; pf_nB += nB; pf_nC += nC; pf_nBc += nBc; pf_nCc += nCc; pf_nCt += nCt; pf_nF += nF; pf_nFc += nFc; }
+                // hdr mirrors what the device build emits — the grouped
+                // kernels read all counts/split from it.
+                m_hdr[kMoePc] = pc; m_hdr[kMoePh] = ph;
+                m_hdr[kMoeNa] = nA; m_hdr[kMoeNb] = nB;
+                m_hdr[kMoeNc] = nC; m_hdr[kMoeNf] = nF;
+                m_hdr[kMoeNbc] = nBc; m_hdr[kMoeNcc] = nCc;
+                m_hdr[kMoeNct] = nCt; m_hdr[kMoeNfc] = nFc;
+                m_hdr[kMoeSp] = cold_p0_2; m_hdr[kMoeP] = P;
+                m_hdr[kMoeNg] = nG;
+                hipMemcpyAsync(S.moe_meta, sh_meta_g,
+                               size_t(lay.o_cbta()) * sizeof(int32_t),
+                               hipMemcpyHostToDevice, ps);
+                hipMemcpyAsync(S.moe_meta + lay.o_hdr(), m_hdr,
+                               32 * sizeof(int32_t), hipMemcpyHostToDevice, ps);
+                if (nG > 0)
+                    hipMemcpyAsync(S.moe_exp, sh_exp_g, size_t(nG) * sizeof(Exl3Expert),
+                                   hipMemcpyHostToDevice, ps);
+                } // !gpu_meta
+                const int32_t* d_src  = S.moe_meta + lay.o_src();
+                const float*   d_w    = reinterpret_cast<const float*>(S.moe_meta + lay.o_w());
+                const int32_t* d_list = S.moe_meta + lay.o_list();
+                const int32_t* d_off  = S.moe_meta + lay.o_off();
+                const int32_t* d_grp  = S.moe_meta + lay.o_grp();
+                const int32_t* d_path = S.moe_meta + lay.o_path();
+                const int32_t* d_ata  = S.moe_meta + lay.o_ata();
+                const int32_t* d_bta  = S.moe_meta + lay.o_bta();
+                const int32_t* d_cpa  = S.moe_meta + lay.o_cpa();
+                const int32_t* d_fta  = S.moe_meta + lay.o_fta();
+                const int32_t* d_hdr  = S.moe_meta + lay.o_hdr();
+                const int32_t* m_hdr_p = sh_meta_g + lay.o_hdr();
+                // GPU gather: hot slots -> VRAM. With peer access the 8060S
+                // gathers its own cold rows from b_xfp16; without it this one
+                // kernel covers cold -> pinned as well.
+                const int g0 = p2p_ok ? pc : 0;
+                if (gpu_meta || P - g0 > 0)
+                    launch_exl3_moe_gather(reinterpret_cast<const _Float16*>(b_xfp16), d_src,
+                                           reinterpret_cast<_Float16*>(to_d0(sh_perm_x)),
+                                           reinterpret_cast<_Float16*>(S.exl3_perm_x), d_hdr, g0,
+                                           gpu_meta ? int(max_pairs) : P - g0, H, ps);
+                if (!p2p_ok) hipEventRecord(pf_ev_gather_, ps);
+                pf_mark(pf_ev_gat);
+
+                // 8060S Cold Experts first (overlaps R9700 hot work); everything is UMA.
+                bool cold_two = false;
+                if (pc > 0 || gpu_meta) {
+                    if (!rt_.has_helper()) { err = "EXL3 cold experts require the 8060S helper"; return false; }
+                    hipSetDevice(rt_.helper().id);
+                    // Second helper stream: the two cold chunks' gu->sw->down
+                    // chains overlap on the 8060S (same math per element, just
+                    // disjoint slot ranges on disjoint buffer rows).
+                    static hipStream_t hs2 = nullptr;
+                    if (!hs2) hipStreamCreateWithFlags(&hs2, hipStreamNonBlocking);
+                    const __half* cx = to_d1(sh_perm_x);
+                    float* cg = to_d1(sh_perm_g);
+                    float* cu = to_d1(sh_perm_u);
+                    __half* ch = to_d1(sh_perm_h);
+                    __half* cxr = to_d1(sh_xr_c);
+                    __half* cxr2 = to_d1(sh_xr_c2);
+                    // With peer access, cold outputs land straight in dev0
+                    // exl3_perm_out slots [0,pc) — the scatter then reads VRAM.
+                    float* co = p2p_ok ? S.exl3_perm_out : to_d1(sh_perm_out);
+                    if (!p2p_ok) {
+                        hipStreamWaitEvent(hs, pf_ev_gather_, 0);
+                        hipStreamWaitEvent(hs2, pf_ev_gather_, 0);
+                    }
+                    // Grouped batched dispatch for cold slices, mirroring the
+                    // gfx1151 launch() split (m<8 fused / m>=8 gemm tiles /
+                    // m==16|64 per-slice tiled_gemm). Pinned metadata is read
+                    // through dev1 VAs; math per task is the per-slice kernel's.
+                    static const bool grouped_cold =
+                        rt_.helper().arch.rfind("gfx1151", 0) == 0 ||
+                        rt_.helper().arch.rfind("gfx1201", 0) == 0;
+                    const int32_t* cgrp  = to_d1(m_grp);
+                    const int32_t* cpath = to_d1(m_path);
+                    const int32_t* cbta  = to_d1(m_cbta);
+                    const int32_t* ccpa  = to_d1(m_ccpa);
+                    const int32_t* ccta  = to_d1(m_cta);
+                    const int32_t* cfta  = to_d1(m_cfta);
+                    const Exl3Expert* cexp = to_d1(sh_exp_g);
+                    const int32_t* chdr  = to_d1(m_hdr_p);
+                    if (grouped_cold) {
+                        pf_mark(pf_ev_cs, hs);
+                        cold_two = gpu_meta || cold_p0_2 > 0;
+                        if (p2p_ok) {
+                            // Each stream gathers its own chunk's rows over
+                            // P2P (m_src is host-written pinned, b_xfp16 dev0).
+                            const int gc1 = cold_two ? cold_p0_2 : pc;
+                            hipStreamWaitEvent(hs, pf_ev_router_, 0);
+                            launch_exl3_moe_gather(
+                                reinterpret_cast<const _Float16*>(b_xfp16),
+                                to_d1(m_src),
+                                reinterpret_cast<_Float16*>(to_d1(sh_perm_x)),
+                                nullptr, to_d1(m_hdr_p), 0, gc1, H, hs);
+                            if (cold_two) {
+                                hipStreamWaitEvent(hs2, pf_ev_router_, 0);
+                                launch_exl3_moe_gather(
+                                    reinterpret_cast<const _Float16*>(b_xfp16),
+                                    to_d1(m_src),
+                                    reinterpret_cast<_Float16*>(to_d1(sh_perm_x)),
+                                    nullptr, to_d1(m_hdr_p), gc1, pc - gc1, H, hs2);
+                            }
+                        }
+                        // Both chunks are always dispatched: kernels read the
+                        // split/counts from hdr and self-prune, so the host
+                        // needs no routing data (mode 0 = [0, sp or pc),
+                        // mode 1 = [sp, pc)).
+                        auto cold_chunk = [&](int mode, __half* cxr_, int pid,
+                                              hipStream_t s2, bool mark) -> hipError_t {
+                            hipError_t st = launch_exl3_pf_moe_stage(
+                                cexp, cgrp, cpath, chdr, mode, nullptr, cbta,
+                                ccpa, ccta, cfta, int(max_pairs), n_exp, 0,
+                                FFN, H,
+                                reinterpret_cast<const _Float16*>(cx),
+                                reinterpret_cast<_Float16*>(cxr_), cg, s2, pid, 64);
+                            if (st == hipSuccess)
+                                st = launch_exl3_pf_moe_stage(
+                                    cexp, cgrp, cpath, chdr, mode, nullptr,
+                                    cbta, ccpa, ccta, cfta, int(max_pairs),
+                                    n_exp, 1, FFN, H,
+                                    reinterpret_cast<const _Float16*>(cx),
+                                    reinterpret_cast<_Float16*>(cxr_), cu, s2, pid, 64);
+                            if (st != hipSuccess) return st;
+                            if (!gpu_meta) {
+                                const int p0c = mode == 0 ? 0 : cold_p0_2;
+                                const int pcc = mode == 0
+                                    ? (cold_p0_2 > 0 ? cold_p0_2 : pc)
+                                    : (cold_p0_2 > 0 ? pc - cold_p0_2 : 0);
+                                for (const Slice& sl : cold_psl) {
+                                    if (sl.p0 < p0c || sl.p0 >= p0c + pcc) continue;
+                                    const Exl3Expert& e = lw.exl3_experts[sl.eid];
+                                    const __half* x = cx + size_t(sl.p0) * H;
+                                    st = exl3_gemm(e.gate, x, cg + size_t(sl.p0) * FFN, cxr_, sl.m, s2);
+                                    if (st == hipSuccess)
+                                        st = exl3_gemm(e.up, x, cu + size_t(sl.p0) * FFN, cxr_, sl.m, s2);
+                                    if (st != hipSuccess) return st;
+                                }
+                            }
+                            if (mark) pf_mark(pf_ev_cgu, s2);
+                            launch_exl3_moe_swiglu_rng(cg, cu, chdr, mode, FFN,
+                                                       int(max_pairs), s2);
+                            launch_exl3_moe_f32_to_fp16_rng(
+                                cg, reinterpret_cast<_Float16*>(ch), chdr,
+                                mode, FFN, int(max_pairs), s2);
+                            if (mark) pf_mark(pf_ev_csw, s2);
+                            st = launch_exl3_pf_moe_stage(
+                                cexp, cgrp, cpath, chdr, mode, nullptr, cbta,
+                                ccpa, ccta, cfta, int(max_pairs), n_exp, 2,
+                                H, FFN,
+                                reinterpret_cast<const _Float16*>(ch),
+                                reinterpret_cast<_Float16*>(cxr_), co, s2, pid, 64);
+                            if (st != hipSuccess) return st;
+                            if (!gpu_meta) {
+                                const int p0c = mode == 0 ? 0 : cold_p0_2;
+                                const int pcc = mode == 0
+                                    ? (cold_p0_2 > 0 ? cold_p0_2 : pc)
+                                    : (cold_p0_2 > 0 ? pc - cold_p0_2 : 0);
+                                for (const Slice& sl : cold_psl) {
+                                    if (sl.p0 < p0c || sl.p0 >= p0c + pcc) continue;
+                                    const Exl3Expert& e = lw.exl3_experts[sl.eid];
+                                    st = exl3_gemm(e.down, ch + size_t(sl.p0) * FFN, co + size_t(sl.p0) * H, cxr_, sl.m, s2);
+                                    if (st != hipSuccess) return st;
+                                }
+                            }
+                            return hipSuccess;
+                        };
+                        hipError_t st = cold_chunk(0, cxr, 0, hs, true);
+                        if (cold_two) {
+                            const hipError_t st2 = cold_chunk(1, cxr2, 1, hs2, false);
+                            if (st == hipSuccess) st = st2;
+                        }
+                        hipEventRecord(pf_ev_cold2_, hs2);
+                        if (!exl3_status(st, err)) { hipSetDevice(rt_.primary().id); return false; }
+                    } else {
+                        if (p2p_ok) {
+                            hipStreamWaitEvent(hs, pf_ev_router_, 0);
+                            launch_exl3_moe_gather(
+                                reinterpret_cast<const _Float16*>(b_xfp16),
+                                to_d1(m_src),
+                                reinterpret_cast<_Float16*>(to_d1(sh_perm_x)),
+                                nullptr, to_d1(m_hdr_p), 0, pc, H, hs);
+                        }
+                        for (const Slice& sl : cold_slices) {
+                            const Exl3Expert& e = lw.exl3_experts[sl.eid];
+                            const __half* x = cx + size_t(sl.p0) * H;
+                            hipError_t st = exl3_gemm(e.gate, x, cg + size_t(sl.p0) * FFN, cxr, sl.m, hs);
+                            if (st == hipSuccess)
+                                st = exl3_gemm(e.up, x, cu + size_t(sl.p0) * FFN, cxr, sl.m, hs);
+                            if (!exl3_status(st, err)) { hipSetDevice(rt_.primary().id); return false; }
+                        }
+                        pf_mark(pf_ev_cgu, hs);
+                        kernels::launch_swiglu(cg, cu, cg, pc * FFN, hs);
+                        kernels::launch_f32_to_fp16_batch(cg, ch, pc * FFN, hs);
+                        pf_mark(pf_ev_csw, hs);
+                        for (const Slice& sl : cold_slices) {
+                            const Exl3Expert& e = lw.exl3_experts[sl.eid];
+                            hipError_t st = exl3_gemm(e.down, ch + size_t(sl.p0) * FFN, co + size_t(sl.p0) * H, cxr, sl.m, hs);
+                            if (!exl3_status(st, err)) { hipSetDevice(rt_.primary().id); return false; }
+                        }
+                    }
+                    hipEventRecord(pf_ev_cold_, hs);
+                    // Stamp this generation's consumers so the host's next
+                    // write to this pinned meta buffer waits for them.
+                    hipEventRecord(pf_ev_meta_[mgen][0], hs);
+                    hipEventRecord(pf_ev_meta_[mgen][1], hs2);
+                    pf_mark(pf_ev_ce, hs);
+                    hipSetDevice(rt_.primary().id);
+                } else {
+                    pf_mark(pf_ev_cs);
+                    pf_mark(pf_ev_cgu);
+                    pf_mark(pf_ev_csw);
+                    pf_mark(pf_ev_ce);
+                }
+
+                // R9700 Hot Experts: gathered rows + outputs stay in VRAM.
+                if (ph > 0 || gpu_meta) {
+                    const __half* hx = S.exl3_perm_x;
+                    float* hg = b_hot_inter;
+                    float* hu = e_hu;
+                    __half* hh = e_hh;
+                    float* ho = S.exl3_perm_out;
+                    // Grouped batched dispatch (gfx1201 fp8 tiled path required);
+                    // per-slice launch loop kept for other arches.
+                    static const bool grouped_moe =
+                        rt_.primary().arch.rfind("gfx1201", 0) == 0;
+                    if (grouped_moe) {
+                        // Hot stage mode -1: kernels read pc/P/counts from hdr
+                        // and self-prune, so the host needs no routing data.
+                        hipError_t st = launch_exl3_pf_moe_stage(
+                            S.moe_exp, d_grp, d_path, d_hdr, -1,
+                            d_ata, d_bta, d_cpa, nullptr, d_fta,
+                            int(max_pairs), n_exp, 0, FFN, H,
+                            reinterpret_cast<const _Float16*>(hx),
+                            reinterpret_cast<_Float16*>(e_xr), hg, ps);
+                        if (st == hipSuccess)
+                            st = launch_exl3_pf_moe_stage(
+                                S.moe_exp, d_grp, d_path, d_hdr, -1,
+                                d_ata, d_bta, d_cpa, nullptr, d_fta,
+                                int(max_pairs), n_exp, 1, FFN, H,
+                                reinterpret_cast<const _Float16*>(hx),
+                                reinterpret_cast<_Float16*>(e_xr), hu, ps);
+                        if (!exl3_status(st, err)) return false;
+                        pf_mark(pf_ev_gu);
+                        launch_exl3_moe_swiglu_rng(hg, hu, d_hdr, -1, FFN,
+                                                   int(max_pairs), ps);
+                        launch_exl3_moe_f32_to_fp16_rng(
+                            hg, reinterpret_cast<_Float16*>(hh), d_hdr, -1,
+                            FFN, int(max_pairs), ps);
+                        pf_mark(pf_ev_sw);
+                        st = launch_exl3_pf_moe_stage(
+                            S.moe_exp, d_grp, d_path, d_hdr, -1,
+                            d_ata, d_bta, d_cpa, nullptr, d_fta,
+                            int(max_pairs), n_exp, 2, H, FFN,
+                            reinterpret_cast<const _Float16*>(hh),
+                            reinterpret_cast<_Float16*>(e_xr), ho, ps);
+                        if (!exl3_status(st, err)) return false;
+                    } else {
+                        for (const Slice& sl : hot_slices) {
+                            const Exl3Expert& e = lw.exl3_experts[sl.eid];
+                            const __half* x = hx + size_t(sl.p0) * H;
+                            hipError_t st = exl3_gemm(e.gate, x, hg + size_t(sl.p0) * FFN, e_xr, sl.m, ps);
+                            if (st == hipSuccess)
+                                st = exl3_gemm(e.up, x, hu + size_t(sl.p0) * FFN, e_xr, sl.m, ps);
+                            if (!exl3_status(st, err)) return false;
+                        }
+                        pf_mark(pf_ev_gu);
+                        kernels::launch_swiglu(hg + size_t(pc) * FFN, hu + size_t(pc) * FFN, hg + size_t(pc) * FFN, ph * FFN, ps);
+                        kernels::launch_f32_to_fp16_batch(hg + size_t(pc) * FFN, hh + size_t(pc) * FFN, ph * FFN, ps);
+                        pf_mark(pf_ev_sw);
+                        for (const Slice& sl : hot_slices) {
+                            const Exl3Expert& e = lw.exl3_experts[sl.eid];
+                            hipError_t st = exl3_gemm(e.down, hh + size_t(sl.p0) * FFN, ho + size_t(sl.p0) * H, e_xr, sl.m, ps);
+                            if (!exl3_status(st, err)) return false;
+                        }
+                    }
+                } else {
+                    pf_mark(pf_ev_gu);
+                    pf_mark(pf_ev_sw);
+                }
+
+                pf_mark(pf_ev_hot);
+                // Weighted scatter on GPU — same per-token append order as the host loop.
+                if (pc > 0 || gpu_meta) {
+                    hipStreamWaitEvent(ps, pf_ev_cold_, 0);
+                    if (cold_two) hipStreamWaitEvent(ps, pf_ev_cold2_, 0);
+                }
+                pf_mark(pf_ev_cw);
+                launch_exl3_moe_scatter(p2p_ok ? S.exl3_perm_out
+                                              : to_d0(sh_perm_out),
+                                        S.exl3_perm_out, d_hdr,
+                                        d_off, d_list, d_w, fT, H, b_hot_out, ps);
+                kernels::launch_add_fp32_to_fp32(f_sh_out, b_hot_out, fT * H, ps);
+                kernels::launch_gr_write_batch(f_R, f_sh_out, f_inj, fT, H, hc, ps);
+            } else {
             // Gather token activation rows -> contiguous per-expert slices (pinned)
             parallel_elems(0, P, [&](size_t i) {
                 std::memcpy(sh_perm_x + i * H, sh_x_fp16 + size_t(pair_src[i]) * H, size_t(H) * sizeof(__half));
             });
+            pf_mark(pf_ev_gat);
 
             // 8060S Cold Experts first (overlaps R9700 hot work); everything is UMA.
             if (pc > 0) {
                 if (!rt_.has_helper()) { err = "EXL3 cold experts require the 8060S helper"; return false; }
                 hipSetDevice(rt_.helper().id);
+                pf_mark(pf_ev_cs);
                 const __half* cx = to_d1(sh_perm_x);
                 float* cg = to_d1(sh_perm_g);
                 float* cu = to_d1(sh_perm_u);
@@ -3604,14 +4661,22 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                         st = exl3_gemm(e.up, x, cu + size_t(sl.p0) * FFN, cxr, sl.m, hs);
                     if (!exl3_status(st, err)) { hipSetDevice(rt_.primary().id); return false; }
                 }
+                pf_mark(pf_ev_cgu, hs);
                 kernels::launch_swiglu(cg, cu, cg, pc * FFN, hs);
                 kernels::launch_f32_to_fp16_batch(cg, ch, pc * FFN, hs);
+                pf_mark(pf_ev_csw, hs);
                 for (const Slice& sl : cold_slices) {
                     const Exl3Expert& e = lw.exl3_experts[sl.eid];
                     hipError_t st = exl3_gemm(e.down, ch + size_t(sl.p0) * FFN, co + size_t(sl.p0) * H, cxr, sl.m, hs);
                     if (!exl3_status(st, err)) { hipSetDevice(rt_.primary().id); return false; }
                 }
+                pf_mark(pf_ev_ce, hs);
                 hipSetDevice(rt_.primary().id);
+            } else {
+                pf_mark(pf_ev_cs);
+                pf_mark(pf_ev_cgu);
+                pf_mark(pf_ev_csw);
+                pf_mark(pf_ev_ce);
             }
 
             // R9700 Hot Experts (VRAM intermediates, output into the pinned buffer)
@@ -3640,7 +4705,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
 
             hipStreamSynchronize(ps);
             if (pc > 0) hipStreamSynchronize(hs);
-
+            pf_mark(pf_ev_hot);
             // Weighted scatter-add expert outputs back to token rows (host, pinned)
             parallel_elems(0, fT, [&](size_t i) {
                 float* dst = sh_moe_out + i * H;
@@ -3657,6 +4722,8 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             hipMemcpyAsync(b_hot_out, sh_moe_out, size_t(fT) * H * sizeof(float), hipMemcpyHostToDevice, ps);
             kernels::launch_add_fp32_to_fp32(f_sh_out, b_hot_out, fT * H, ps);
             kernels::launch_gr_write_batch(f_R, f_sh_out, f_inj, fT, H, hc, ps);
+            }
+            pf_mark(pf_ev_moe);
             if (b_dflash_cap) {
                 const int dslot = DFlash2Drafter::tap_slot_for_layer(l);
                 if (dslot >= 0) {
@@ -3710,6 +4777,66 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
         }
     }
 
+    if (prof) {
+        std::vector<double> d;
+        for (size_t i = 1; i < pf_rt_ts.size(); ++i) d.push_back(pf_rt_ts[i] - pf_rt_ts[i - 1]);
+        std::sort(d.begin(), d.end());
+        double sum = 0;
+        for (double v : d) sum += v;
+        std::fprintf(stderr,
+                     "[pf-prof] layers=%zu gpu-rate ms/layer: avg=%.2f p50=%.2f "
+                     "min=%.2f max=%.2f | host: wait=%.0fms bucket=%.0fms meta=%.0fms "
+                     "| tasks/layer: A=%.0f B=%.0f C=%.0f/F=%.0f cB=%.0f cC=%.0f cT=%.0f/cF=%.0f\n",
+                     pf_rt_ts.size(), d.empty() ? 0.0 : sum / d.size(),
+                     d.empty() ? 0.0 : d[d.size() / 2], d.empty() ? 0.0 : d.front(),
+                     d.empty() ? 0.0 : d.back(), pf_host_wait, pf_host_bucket,
+                     pf_host_meta,
+                     pf_rt_ts.empty() ? 0.0 : double(pf_nA) / pf_rt_ts.size(),
+                     pf_rt_ts.empty() ? 0.0 : double(pf_nB) / pf_rt_ts.size(),
+                     pf_rt_ts.empty() ? 0.0 : double(pf_nC) / pf_rt_ts.size(),
+                     pf_rt_ts.empty() ? 0.0 : double(pf_nF) / pf_rt_ts.size(),
+                     pf_rt_ts.empty() ? 0.0 : double(pf_nBc) / pf_rt_ts.size(),
+                     pf_rt_ts.empty() ? 0.0 : double(pf_nCc) / pf_rt_ts.size(),
+                     pf_rt_ts.empty() ? 0.0 : double(pf_nCt) / pf_rt_ts.size(),
+                     pf_rt_ts.empty() ? 0.0 : double(pf_nFc) / pf_rt_ts.size());
+        // GPU segment breakdown: half1 (attn/gdn+hcw), hc2+router, moe end.
+        hipStreamSynchronize(ps);
+        auto seg = [](const std::vector<hipEvent_t>& a, const std::vector<hipEvent_t>& b,
+                      size_t off) {
+            std::vector<float> v;
+            for (size_t i = off; i < a.size() && i < b.size(); ++i) {
+                float ms = 0;
+                if (hipEventElapsedTime(&ms, a[i - off], b[i]) == hipSuccess)
+                    v.push_back(ms);
+            }
+            double s = 0;
+            for (float x : v) s += x;
+            return v.empty() ? 0.0 : s / v.size();
+        };
+        std::fprintf(stderr,
+                     "[pf-prof] gpu ms/layer: half1=%.2f hc2+rt=%.2f sh+inj=%.2f gat=%.2f gu=%.2f sw=%.2f down=%.2f cwait+scat=%.2f | cold(hs)=%.2f cgu=%.2f csw=%.2f cdn=%.2f\n",
+                     seg(pf_ev_moe, pf_ev_h1, 1), seg(pf_ev_h1, pf_ev_rt, 0),
+                     seg(pf_ev_rt, pf_ev_sh, 0), seg(pf_ev_sh, pf_ev_gat, 0),
+                     seg(pf_ev_gat, pf_ev_gu, 0), seg(pf_ev_gu, pf_ev_sw, 0),
+                     seg(pf_ev_sw, pf_ev_hot, 0), seg(pf_ev_hot, pf_ev_cw, 0),
+                     seg(pf_ev_cs, pf_ev_ce, 0), seg(pf_ev_cs, pf_ev_cgu, 0),
+                     seg(pf_ev_cgu, pf_ev_csw, 0), seg(pf_ev_csw, pf_ev_ce, 0));
+        std::fprintf(stderr, "[pf-prof] scat+tail=%.2f\n",
+                     seg(pf_ev_cw, pf_ev_moe, 0));
+        for (auto e : pf_ev_cw) hipEventDestroy(e);
+        for (auto e : pf_ev_h1) hipEventDestroy(e);
+        for (auto e : pf_ev_rt) hipEventDestroy(e);
+        for (auto e : pf_ev_moe) hipEventDestroy(e);
+        for (auto e : pf_ev_sh) hipEventDestroy(e);
+        for (auto e : pf_ev_gat) hipEventDestroy(e);
+        for (auto e : pf_ev_hot) hipEventDestroy(e);
+        for (auto e : pf_ev_cs) hipEventDestroy(e);
+        for (auto e : pf_ev_ce) hipEventDestroy(e);
+        for (auto e : pf_ev_cgu) hipEventDestroy(e);
+        for (auto e : pf_ev_csw) hipEventDestroy(e);
+        for (auto e : pf_ev_gu) hipEventDestroy(e);
+        for (auto e : pf_ev_sw) hipEventDestroy(e);
+    }
     return true;
 }
 
@@ -3720,10 +4847,12 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
 void UkaEngine::destroy_verify_graphs() {
     for (int t = 0; t <= kMaxVerifyT; ++t) {
         auto& gs = v_graphs_[t];
-        for (auto g : gs.pre) if (g) hipGraphExecDestroy(g);
-        gs.pre.clear();
-        for (auto g : gs.sh) if (g) hipGraphExecDestroy(g);
-        gs.sh.clear();
+        for (int p = 0; p < 2; ++p) {
+            for (auto g : gs.pre[p]) if (g) hipGraphExecDestroy(g);
+            gs.pre[p].clear();
+            for (auto g : gs.sh[p]) if (g) hipGraphExecDestroy(g);
+            gs.sh[p].clear();
+        }
         if (gs.lm) { hipGraphExecDestroy(gs.lm); gs.lm = nullptr; }
         gs.ready = false;
         gs.lm_fused = false;
@@ -3732,6 +4861,15 @@ void UkaEngine::destroy_verify_graphs() {
 
 void UkaEngine::free_verify_scratch() {
     destroy_verify_graphs();
+    if (gdn_commit_stream_) {
+        hipStreamSynchronize(gdn_commit_stream_);
+        hipStreamDestroy(gdn_commit_stream_);
+        gdn_commit_stream_ = nullptr;
+    }
+    if (ev_gdn_commit_) { hipEventDestroy(ev_gdn_commit_); ev_gdn_commit_ = nullptr; }
+    if (ev_gdn_pre_)    { hipEventDestroy(ev_gdn_pre_);    ev_gdn_pre_ = nullptr; }
+    gdn_parity_ = 0;
+    parity_pool_ = false;
     if (!verify_ready_ && verify_vram_allocs_.empty()) return;
     if (rt_.has_helper()) {
         hipSetDevice(rt_.helper().id);
@@ -3855,6 +4993,20 @@ bool UkaEngine::init_verify_scratch(int graph_T, std::string& err) {
 
     // Fused GDN verify path (UKA_NO_GDN_VERIFY_FUSE=1 -> unfused A/B fallback)
     gdn_vfuse_ = std::getenv("UKA_NO_GDN_VERIFY_FUSE") == nullptr;
+
+    // Parity State Pool (UKA_NO_PARITY_POOL=1 -> legacy snapshot/restore). The
+    // commit stream carries the async partial-accept replay, overlapped with
+    // the next draft on the primary stream.
+    parity_pool_ = std::getenv("UKA_NO_PARITY_POOL") == nullptr;
+    if (parity_pool_ && !gdn_commit_stream_) {
+        if (hipStreamCreate(&gdn_commit_stream_) != hipSuccess) {
+            gdn_commit_stream_ = nullptr;
+            parity_pool_ = false;
+        } else {
+            hipEventCreateWithFlags(&ev_gdn_commit_, hipEventDisableTiming);
+            hipEventCreateWithFlags(&ev_gdn_pre_,    hipEventDisableTiming);
+        }
+    }
 
     if (!v_shared_.alloc(4 * 1024 * 1024, err)) { free_verify_scratch(); return false; }
     hipSetDevice(rt_.primary().id);
@@ -4089,7 +5241,10 @@ bool UkaEngine::load_dflash2(const std::string& dflash2_dir, int n_draft, std::s
     return true;
 }
 
-void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps) {
+// parity < 0: legacy in-place GDN updates on slot 0 (UKA_NO_PARITY_POOL).
+// parity 0/1: Parity State Pool — reads the committed base pool[parity] and
+// writes pool[parity ^ 1] (captured pointers differ per parity variant).
+void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps, int parity) {
     const auto& cfg = model_.config();
     const auto& lw  = layers_[l];
     const int H      = static_cast<int>(cfg.embedding_length);
@@ -4173,6 +5328,13 @@ void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps) {
         const int h_k = static_cast<int>(cfg.ssm_group_count);
         const int h_v = static_cast<int>(cfg.ssm_time_step_rank);
         const int V   = static_cast<int>(cfg.ssm_inner_size);
+        // parity >= 0: verify reads the committed base slot and writes the other
+        // pool slot; parity < 0: legacy in-place updates on slot 0.
+        const bool pp = parity >= 0;
+        const float* st_in  = pp ? (parity ? gdn_state_snap_[l] : gdn_state_[l]) : gdn_state_[l];
+        float*       st_out = pp ? (parity ? gdn_state_[l] : gdn_state_snap_[l]) : gdn_state_[l];
+        const float* cv_in  = pp ? (parity ? gdn_conv_snap_[l] : gdn_conv_state_[l]) : gdn_conv_state_[l];
+        float*       cv_out = pp ? (parity ? gdn_conv_state_[l] : gdn_conv_snap_[l]) : gdn_conv_state_[l];
         if (fused_t && lw.attn_qkv.type == TensorType::UKA_Q8 && lw.attn_gate.type == TensorType::UKA_Q8) {
             kernels::launch_gemm_uka_q8_pair_tN(lw.attn_qkv.ptr, vb_qkv_, 10240,
                                                 lw.attn_gate.ptr, vb_z_, V, vb_mixed_, T, H, ps);
@@ -4186,14 +5348,14 @@ void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps) {
             // replace 6 kernels + 4 D2D snapshot copies with 3 launches.
             kernels::launch_gemm(lw.ssm_alpha.type, lw.ssm_alpha.ptr, vb_mixed_, vb_alpha_, T, h_v, H, ps);
             kernels::launch_gemm(lw.ssm_beta.type,  lw.ssm_beta.ptr,  vb_mixed_, vb_beta_,  T, h_v, H, ps);
-            kernels::launch_gdn_verify_prep(gdn_conv_state_[l], vb_qkv_, static_cast<const float*>(lw.ssm_conv1d.ptr),
+            kernels::launch_gdn_verify_prep(cv_in, cv_out, vb_qkv_, static_cast<const float*>(lw.ssm_conv1d.ptr),
                                             v_gdn_qkv_[l], v_gdn_h_[l], nullptr,
                                             vb_alpha_, vb_beta_, nullptr, nullptr, nullptr, 0,
                                             static_cast<const float*>(lw.ssm_dt_bias.ptr),
                                             static_cast<const float*>(lw.ssm_a.ptr),
                                             v_gdn_gate_[l], v_gdn_beta_[l], vb_gdn_ctr_,
                                             T, 10240, h_k, h_v, eps, false, ps);
-            kernels::launch_gdn_verify_step_norm(gdn_state_[l],
+            kernels::launch_gdn_verify_step_norm(st_in, st_out,
                                                  v_gdn_h_[l], v_gdn_h_[l] + qk, v_gdn_h_[l] + 2 * qk,
                                                  10240, h_k,
                                                  v_gdn_gate_[l], v_gdn_beta_[l], vb_z_,
@@ -4201,7 +5363,7 @@ void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps) {
                                                  vb_gdn_ctr_, T, h_v, S, eps, ps);
         } else {
             hipMemcpyAsync(v_gdn_qkv_[l], vb_qkv_, size_t(T) * 10240 * sizeof(float), hipMemcpyDeviceToDevice, ps);
-            kernels::launch_gdn_chunk_conv_silu_l2(gdn_conv_state_[l], vb_qkv_, static_cast<const float*>(lw.ssm_conv1d.ptr),
+            kernels::launch_gdn_chunk_conv_silu_l2(cv_in, cv_out, vb_qkv_, static_cast<const float*>(lw.ssm_conv1d.ptr),
                                                    vb_h_, T, 10240, h_k, S, eps, ps);
             hipMemcpyAsync(v_gdn_h_[l], vb_h_, size_t(T) * 10240 * sizeof(float), hipMemcpyDeviceToDevice, ps);
             kernels::launch_gemm(lw.ssm_alpha.type, lw.ssm_alpha.ptr, vb_mixed_, vb_alpha_, T, h_v,   H, ps);
@@ -4210,7 +5372,7 @@ void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps) {
                                                       static_cast<const float*>(lw.ssm_a.ptr), vb_beta_, vb_ggate_, T, h_v, ps);
             hipMemcpyAsync(v_gdn_gate_[l], vb_ggate_, size_t(T) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps);
             hipMemcpyAsync(v_gdn_beta_[l], vb_beta_,  size_t(T) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps);
-            kernels::launch_gdn_chunk_step_out_norm(gdn_state_[l], vb_h_, vb_ggate_, vb_beta_, vb_z_,
+            kernels::launch_gdn_chunk_step_out_norm(st_in, st_out, vb_h_, vb_ggate_, vb_beta_, vb_z_,
                                                     static_cast<const float*>(lw.ssm_norm.ptr), vb_y_,
                                                     T, 10240, h_k, h_v, S, eps, ps);
         }
@@ -4310,34 +5472,45 @@ void UkaEngine::build_verify_graphs(int T) {
     hipSetDevice(rt_.primary().id);
     hipStream_t ps = rt_.primary_stream();
     const int n_layers = static_cast<int>(layers_.size());
-    gs.pre.assign(n_layers, nullptr);
-    gs.sh.assign(n_layers, nullptr);
+    // With the Parity State Pool on, each step alternates the base/scratch pool
+    // slots, so capture both pointer variants; otherwise a single in-place
+    // variant indexed by parity 0.
+    const int n_par = parity_pool_ ? 2 : 1;
+    for (int p = 0; p < n_par; ++p) {
+        gs.pre[p].assign(n_layers, nullptr);
+        gs.sh[p].assign(n_layers, nullptr);
+    }
     auto fail_cleanup = [&]() {
-        for (auto g : gs.pre) if (g) hipGraphExecDestroy(g);
-        gs.pre.clear();
-        for (auto g : gs.sh) if (g) hipGraphExecDestroy(g);
-        gs.sh.clear();
+        for (int p = 0; p < 2; ++p) {
+            for (auto g : gs.pre[p]) if (g) hipGraphExecDestroy(g);
+            gs.pre[p].clear();
+            for (auto g : gs.sh[p]) if (g) hipGraphExecDestroy(g);
+            gs.sh[p].clear();
+        }
         if (gs.lm) { hipGraphExecDestroy(gs.lm); gs.lm = nullptr; }
         gs.ready = false;
     };
-    for (int l = 0; l < n_layers; ++l) {
-        hipGraph_t g = nullptr;
-        if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) != hipSuccess) { fail_cleanup(); return; }
-        record_verify_layer_pre(l, T, ps);
-        if (hipStreamEndCapture(ps, &g) != hipSuccess || !g) { fail_cleanup(); return; }
-        if (hipGraphInstantiate(&gs.pre[l], g, nullptr, nullptr, 0) != hipSuccess) {
-            hipGraphDestroy(g); fail_cleanup(); return;
-        }
-        hipGraphDestroy(g);
+    for (int p = 0; p < n_par; ++p) {
+        const int cap_par = parity_pool_ ? p : -1;
+        for (int l = 0; l < n_layers; ++l) {
+            hipGraph_t g = nullptr;
+            if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) != hipSuccess) { fail_cleanup(); return; }
+            record_verify_layer_pre(l, T, ps, cap_par);
+            if (hipStreamEndCapture(ps, &g) != hipSuccess || !g) { fail_cleanup(); return; }
+            if (hipGraphInstantiate(&gs.pre[p][l], g, nullptr, nullptr, 0) != hipSuccess) {
+                hipGraphDestroy(g); fail_cleanup(); return;
+            }
+            hipGraphDestroy(g);
 
-        hipGraph_t sg = nullptr;
-        if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) != hipSuccess) { fail_cleanup(); return; }
-        record_verify_layer_shared(l, T, ps);
-        if (hipStreamEndCapture(ps, &sg) != hipSuccess || !sg) { fail_cleanup(); return; }
-        if (hipGraphInstantiate(&gs.sh[l], sg, nullptr, nullptr, 0) != hipSuccess) {
-            hipGraphDestroy(sg); fail_cleanup(); return;
+            hipGraph_t sg = nullptr;
+            if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) != hipSuccess) { fail_cleanup(); return; }
+            record_verify_layer_shared(l, T, ps);
+            if (hipStreamEndCapture(ps, &sg) != hipSuccess || !sg) { fail_cleanup(); return; }
+            if (hipGraphInstantiate(&gs.sh[p][l], sg, nullptr, nullptr, 0) != hipSuccess) {
+                hipGraphDestroy(sg); fail_cleanup(); return;
+            }
+            hipGraphDestroy(sg);
         }
-        hipGraphDestroy(sg);
     }
     hipGraph_t lg = nullptr;
     if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) != hipSuccess) { fail_cleanup(); return; }
@@ -4368,24 +5541,32 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
     const int n_exp    = static_cast<int>(cfg.expert_count);
     const int n_layers = static_cast<int>(cfg.block_count);
     const bool use_vg  = v_graphs_[T].ready;
+    const int vpar     = parity_pool_ ? gdn_parity_ : 0;
 
     hipSetDevice(rt_.primary().id);
     hipStream_t ps = rt_.primary_stream();
     hipStream_t hs = rt_.helper_stream();
+    // Order behind any in-flight async partial-accept replay: it reads the slot
+    // this verify now writes (new scratch = old base) and produces the new base.
+    gdn_commit_wait(ps);
 
     // Batched verification writes KV without maintaining pooled index keys.
     decode_index_valid_ = false;
     *vs_pos0_ = cur_pos_;
 
     // Snapshot GDN + PLE recurrent states before mutating (D2D at 640 GB/s = ~0.18 ms!)
-    for (int l = 0; l < n_layers; ++l) {
-        if (!layers_[l].is_qsa) {
-            hipMemcpyAsync(gdn_state_snap_[l], gdn_state_[l],
-                           size_t(cfg.ssm_state_size) * cfg.ssm_time_step_rank * cfg.ssm_state_size * sizeof(float),
-                           hipMemcpyDeviceToDevice, ps);
-            hipMemcpyAsync(gdn_conv_snap_[l], gdn_conv_state_[l],
-                           size_t(10240) * (cfg.ssm_conv_kernel - 1) * sizeof(float),
-                           hipMemcpyDeviceToDevice, ps);
+    // With the Parity State Pool on, verify reads the immutable base slot and
+    // writes the other slot — no per-step GDN snapshots at all (108 MiB saved).
+    if (!parity_pool_) {
+        for (int l = 0; l < n_layers; ++l) {
+            if (!layers_[l].is_qsa) {
+                hipMemcpyAsync(gdn_state_snap_[l], gdn_state_[l],
+                               size_t(cfg.ssm_state_size) * cfg.ssm_time_step_rank * cfg.ssm_state_size * sizeof(float),
+                               hipMemcpyDeviceToDevice, ps);
+                hipMemcpyAsync(gdn_conv_snap_[l], gdn_conv_state_[l],
+                               size_t(10240) * (cfg.ssm_conv_kernel - 1) * sizeof(float),
+                               hipMemcpyDeviceToDevice, ps);
+            }
         }
     }
     hipMemcpyAsync(ple_hist_snap_, ple_hist_dev_, size_t(hc_dim) * 9 * sizeof(float), hipMemcpyDeviceToDevice, ps);
@@ -4420,9 +5601,9 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
     for (int l = 0; l < n_layers; ++l) {
         const auto& lw = layers_[l];
         if (use_vg) {
-            hipGraphLaunch(v_graphs_[T].pre[l], ps);
+            hipGraphLaunch(v_graphs_[T].pre[vpar][l], ps);
         } else {
-            record_verify_layer_pre(l, T, ps);
+            record_verify_layer_pre(l, T, ps, parity_pool_ ? gdn_parity_ : -1);
         }
         spin_wait(ps, ev_primary_);
 
@@ -4499,7 +5680,7 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
         }
 
         if (use_vg) {
-            hipGraphLaunch(v_graphs_[T].sh[l], ps);
+            hipGraphLaunch(v_graphs_[T].sh[vpar][l], ps);
         } else {
             record_verify_layer_shared(l, T, ps);
         }
@@ -4578,6 +5759,9 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
     hipSetDevice(rt_.primary().id);
     hipStream_t ps = rt_.primary_stream();
     hipStream_t hs = rt_.helper_stream();
+    // Order behind any in-flight async partial-accept replay (see
+    // verify_tokens_batch).
+    gdn_commit_wait(ps);
 
     // Reuse the prefill scratch (sized for T<=512 chunks) for fp16 GEMM inputs,
     // expanded GDN rows, and the pinned dual-GPU MoE exchange buffer.
@@ -4663,15 +5847,18 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
     *vs_pos0_ = cur_pos_;
     for (int t = 0; t < T; ++t) sh_pos[t] = cur_pos_ + t;
 
-    // Snapshot GDN + PLE recurrent states before mutating
-    for (int l = 0; l < n_layers; ++l) {
-        if (!layers_[l].is_qsa) {
-            hipMemcpyAsync(gdn_state_snap_[l], gdn_state_[l],
-                           size_t(cfg.ssm_state_size) * cfg.ssm_time_step_rank * cfg.ssm_state_size * sizeof(float),
-                           hipMemcpyDeviceToDevice, ps);
-            hipMemcpyAsync(gdn_conv_snap_[l], gdn_conv_state_[l],
-                           size_t(10240) * (cfg.ssm_conv_kernel - 1) * sizeof(float),
-                           hipMemcpyDeviceToDevice, ps);
+    // Snapshot GDN + PLE recurrent states before mutating. With the Parity
+    // State Pool on, the base slot stays immutable — no GDN snapshots needed.
+    if (!parity_pool_) {
+        for (int l = 0; l < n_layers; ++l) {
+            if (!layers_[l].is_qsa) {
+                hipMemcpyAsync(gdn_state_snap_[l], gdn_state_[l],
+                               size_t(cfg.ssm_state_size) * cfg.ssm_time_step_rank * cfg.ssm_state_size * sizeof(float),
+                               hipMemcpyDeviceToDevice, ps);
+                hipMemcpyAsync(gdn_conv_snap_[l], gdn_conv_state_[l],
+                               size_t(10240) * (cfg.ssm_conv_kernel - 1) * sizeof(float),
+                               hipMemcpyDeviceToDevice, ps);
+            }
         }
     }
     hipMemcpyAsync(ple_hist_snap_, ple_hist_dev_, size_t(hc_dim) * 9 * sizeof(float), hipMemcpyDeviceToDevice, ps);
@@ -4786,11 +5973,15 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
         } else {
             if (!exl3_mm(lw.attn_qkv, e_x, vb_qkv_, T)) return false;
             if (!exl3_mm(lw.attn_gate, e_x, vb_z_, T)) return false;
+            const float* st_in  = parity_pool_ ? gdn_state_base(l) : gdn_state_[l];
+            float*       st_out = parity_pool_ ? gdn_state_stag(l) : gdn_state_[l];
+            const float* cv_in  = parity_pool_ ? gdn_conv_base(l)  : gdn_conv_state_[l];
+            float*       cv_out = parity_pool_ ? gdn_conv_stag(l)  : gdn_conv_state_[l];
             if (gdn_vfuse_ && Sd == 128 && (h_v % h_k) == 0 && vb_gdn_ctr_) {
                 // Fused: prep (conv+silu+L2 + expanded-layout writes + qkv save +
                 // fused F32 alpha/beta GEMV) + step_norm replace the per-token
                 // conv/step loops, expand_qk + memcpy2d, and all snapshot copies.
-                kernels::launch_gdn_verify_prep(gdn_conv_state_[l], vb_qkv_, static_cast<const float*>(lw.ssm_conv1d.ptr),
+                kernels::launch_gdn_verify_prep(cv_in, cv_out, vb_qkv_, static_cast<const float*>(lw.ssm_conv1d.ptr),
                                                 v_gdn_qkv_[l], nullptr, v_gdn_exp_[l],
                                                 nullptr, nullptr,
                                                 static_cast<const float*>(lw.ssm_alpha.ptr),
@@ -4800,7 +5991,7 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
                                                 static_cast<const float*>(lw.ssm_a.ptr),
                                                 v_gdn_gate_[l], v_gdn_beta_[l], vb_gdn_ctr_,
                                                 T, 10240, h_k, h_v, eps, true, ps);
-                kernels::launch_gdn_verify_step_norm(gdn_state_[l],
+                kernels::launch_gdn_verify_step_norm(st_in, st_out,
                                                      v_gdn_exp_[l], v_gdn_exp_[l] + V, v_gdn_exp_[l] + 2 * V,
                                                      size_t(Cexp), h_v,
                                                      v_gdn_gate_[l], v_gdn_beta_[l], vb_z_,
@@ -4814,9 +6005,10 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
                                                         static_cast<const float*>(lw.ssm_a.ptr),
                                                         vb_mixed_, vb_beta_, vb_ggate_, h_v, H, T, ps);
                 // Sequential per-token GDN conv + recurrence, exactly like decode.
+                // First token goes base -> scratch; the rest chain in place on scratch.
                 for (int t = 0; t < T; ++t) {
                     const size_t o_c = size_t(t) * 10240;
-                    kernels::launch_gdn_conv_silu_l2(gdn_conv_state_[l], vb_qkv_ + o_c, static_cast<const float*>(lw.ssm_conv1d.ptr),
+                    kernels::launch_gdn_conv_silu_l2(t ? cv_out : cv_in, cv_out, vb_qkv_ + o_c, static_cast<const float*>(lw.ssm_conv1d.ptr),
                                                      vb_h_ + o_c, 10240, h_k, Sd, eps, ps);
                 }
                 // Expanded [q|k|v] rows saved for exact state replay on rollback.
@@ -4825,7 +6017,7 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
                                  size_t(10240) * sizeof(float), size_t(V) * sizeof(float), T, hipMemcpyDeviceToDevice, ps);
                 for (int t = 0; t < T; ++t) {
                     const size_t o_c = size_t(t) * 10240;
-                    kernels::launch_gdn_step_out_norm(gdn_state_[l],
+                    kernels::launch_gdn_step_out_norm(t ? st_out : st_in, st_out,
                                                       v_gdn_exp_[l] + size_t(t) * Cexp,
                                                       v_gdn_exp_[l] + size_t(t) * Cexp + V,
                                                       vb_h_ + o_c + 2 * qk,
@@ -5116,10 +6308,23 @@ void UkaEngine::rollback_verified_state(int pos0, int n_keep, const int32_t ple_
     const int h_k      = static_cast<int>(cfg.ssm_group_count);
     const int h_v      = static_cast<int>(cfg.ssm_time_step_rank);
 
+    // Parity State Pool: the base slot survived verify untouched, so there is
+    // nothing to copy back — replay the kept prefix base -> scratch on the
+    // dedicated commit stream (overlapped with the next draft on ps), record
+    // ev_gdn_commit_, then flip gdn_parity_ so scratch becomes the new base.
+    // Legacy mode restores the snapshots and replays in place on ps.
+    const bool pooled = parity_pool_ && gdn_commit_stream_;
+    hipStream_t cs = ps;
+    if (pooled) {
+        cs = gdn_commit_stream_;
+        hipEventRecord(ev_gdn_pre_, ps);
+        hipStreamWaitEvent(cs, ev_gdn_pre_, 0);
+    }
+
     // 1. Restore PLE history + replay n_keep steps
-    hipMemcpyAsync(ple_hist_dev_, ple_hist_snap_, size_t(hc_dim) * 9 * sizeof(float), hipMemcpyDeviceToDevice, ps);
+    hipMemcpyAsync(ple_hist_dev_, ple_hist_snap_, size_t(hc_dim) * 9 * sizeof(float), hipMemcpyDeviceToDevice, cs);
     for (int t = 0; t < n_keep; ++t) {
-        kernels::launch_ple_history_advance(ple_hist_dev_, v_ple_norm_ + size_t(t) * hc_dim, hc_dim, ps);
+        kernels::launch_ple_history_advance(ple_hist_dev_, v_ple_norm_ + size_t(t) * hc_dim, hc_dim, cs);
     }
     ple_prev_[0] = ple_prev_snap[0];
     ple_prev_[1] = ple_prev_snap[1];
@@ -5128,39 +6333,57 @@ void UkaEngine::rollback_verified_state(int pos0, int n_keep, const int32_t ple_
         ple_prev_[1] = toks[t];
     }
 
-    // 2. Restore GDN conv + recurrent state + replay exact n_keep steps (0 weight reads, ~0.35 ms!)
+    // 2. GDN conv + recurrent state replay of the exact n_keep accepted steps
+    //    (0 weight reads, ~0.35 ms on the commit stream when pooled).
     for (int l = 0; l < n_layers; ++l) {
         if (layers_[l].is_qsa) continue;
-        hipMemcpyAsync(gdn_conv_state_[l], gdn_conv_snap_[l],
-                       size_t(10240) * (cfg.ssm_conv_kernel - 1) * sizeof(float),
-                       hipMemcpyDeviceToDevice, ps);
-        hipMemcpyAsync(gdn_state_[l], gdn_state_snap_[l],
-                       size_t(S) * h_v * S * sizeof(float),
-                       hipMemcpyDeviceToDevice, ps);
+        const float* st_in = gdn_state_[l];
+        float*       st_out = gdn_state_[l];
+        const float* cv_in = gdn_conv_state_[l];
+        float*       cv_out = gdn_conv_state_[l];
+        if (pooled) {
+            st_in  = gdn_state_base(l); st_out = gdn_state_stag(l);
+            cv_in  = gdn_conv_base(l);  cv_out = gdn_conv_stag(l);
+        } else {
+            hipMemcpyAsync(gdn_conv_state_[l], gdn_conv_snap_[l],
+                           size_t(10240) * (cfg.ssm_conv_kernel - 1) * sizeof(float),
+                           hipMemcpyDeviceToDevice, cs);
+            hipMemcpyAsync(gdn_state_[l], gdn_state_snap_[l],
+                           size_t(S) * h_v * S * sizeof(float),
+                           hipMemcpyDeviceToDevice, cs);
+        }
         if (exl3_) {
             // Saved rows are already in the expanded [q(h_v) | k(h_v) | v(h_v)]
             // layout; replay with the same single-token kernels decode uses.
+            // First token goes base -> scratch; the rest chain in place.
             for (int t = 0; t < n_keep; ++t) {
-                kernels::launch_gdn_conv_silu_l2(gdn_conv_state_[l], v_gdn_qkv_[l] + size_t(t) * 10240,
+                kernels::launch_gdn_conv_silu_l2(t ? cv_out : cv_in, cv_out, v_gdn_qkv_[l] + size_t(t) * 10240,
                                                  static_cast<const float*>(layers_[l].ssm_conv1d.ptr),
-                                                 vb_h_, 10240, h_k, S, eps, ps);
-                kernels::launch_gdn_step_out_norm(gdn_state_[l],
+                                                 vb_h_, 10240, h_k, S, eps, cs);
+                kernels::launch_gdn_step_out_norm(t ? st_out : st_in, st_out,
                                                   v_gdn_exp_[l] + size_t(t) * 3 * S * h_v,
                                                   v_gdn_exp_[l] + size_t(t) * 3 * S * h_v + S * h_v,
                                                   v_gdn_exp_[l] + size_t(t) * 3 * S * h_v + 2 * S * h_v,
                                                   v_gdn_gate_[l] + size_t(t) * h_v,
                                                   v_gdn_beta_[l] + size_t(t) * h_v,
                                                   vb_z_, static_cast<const float*>(layers_[l].ssm_norm.ptr),
-                                                  vb_y_, h_v, h_v, S, eps, ps);
+                                                  vb_y_, h_v, h_v, S, eps, cs);
             }
         } else {
-            kernels::launch_gdn_chunk_conv_silu_l2(gdn_conv_state_[l], v_gdn_qkv_[l],
+            kernels::launch_gdn_chunk_conv_silu_l2(cv_in, cv_out, v_gdn_qkv_[l],
                                                    static_cast<const float*>(layers_[l].ssm_conv1d.ptr),
-                                                   vb_h_, n_keep, 10240, h_k, S, eps, ps);
-            kernels::launch_gdn_chunk_step_out_norm(gdn_state_[l], v_gdn_h_[l], v_gdn_gate_[l], v_gdn_beta_[l],
+                                                   vb_h_, n_keep, 10240, h_k, S, eps, cs);
+            kernels::launch_gdn_chunk_step_out_norm(st_in, st_out, v_gdn_h_[l], v_gdn_gate_[l], v_gdn_beta_[l],
                                                     vb_z_, static_cast<const float*>(layers_[l].ssm_norm.ptr), vb_y_,
-                                                    n_keep, 10240, h_k, h_v, S, eps, ps);
+                                                    n_keep, 10240, h_k, h_v, S, eps, cs);
         }
+    }
+    if (pooled) {
+        hipEventRecord(ev_gdn_commit_, cs);
+        // The scratch slot now holds the committed state: flip so the next
+        // verify/decode sees it as the new base. GDN work on other streams
+        // gates on ev_gdn_commit_ via gdn_commit_wait().
+        gdn_parity_ ^= 1;
     }
     cur_pos_ = pos0 + n_keep;
 }
@@ -5344,6 +6567,10 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
 
         if (n_keep < static_cast<int>(verify_toks.size())) {
             rollback_verified_state(pos0, n_keep, ple_prev_snap, verify_toks, ps);
+        } else if (parity_pool_) {
+            // Full accept: the scratch slot already holds the committed state —
+            // commit by an O(1) parity flip (0B copied).
+            gdn_parity_ ^= 1;
         }
         double t3 = 0.0;
         if (prof) { hipStreamSynchronize(ps); t3 = now_ms(); }
@@ -5366,6 +6593,7 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
             // The selected arm is reported (not the realized K): per-step
             // confidence trimming is part of the arm's policy.
             hipStreamSynchronize(ps);
+            if (gdn_commit_stream_) hipStreamSynchronize(gdn_commit_stream_);
             bandit_spec_.update(barm, n_acc + 1, now_ms() - bt0);
         }
         out_n_draft = K;
@@ -5441,9 +6669,12 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
     // 4. Copy the exact main-model hidden state of the last kept token into d_R_!
     hipMemcpyAsync(d_R_, v_R_out_ + size_t(n_acc) * hc_dim, size_t(hc_dim) * sizeof(float), hipMemcpyDeviceToDevice, ps);
 
-    // 5. Rollback GDN/PLE state if not all drafts were accepted
+    // 5. Rollback GDN/PLE state if not all drafts were accepted; on a full
+    // accept the parity-pool scratch already holds the committed state.
     if (n_keep < static_cast<int>(verify_toks.size())) {
         rollback_verified_state(pos0, n_keep, ple_prev_snap, verify_toks, ps);
+    } else if (parity_pool_) {
+        gdn_parity_ ^= 1;
     }
     double t3 = 0.0;
     if (prof) { hipStreamSynchronize(ps); t3 = now_ms(); }

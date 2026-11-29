@@ -1,5 +1,6 @@
 #pragma once
 #include "uka/bandit_spec.hpp"
+#include "uka/checkpoint_cache.hpp"
 #include "uka/dflash2.hpp"
 #include "uka/gguf.hpp"
 #include "uka/exl3.hpp"
@@ -115,6 +116,17 @@ public:
     bool prefill_tokens_cached(const std::vector<int32_t>& full_prompt_ids, int32_t& next_token, int& out_cache_hit_tokens, std::string& err,
                                const std::vector<VisionInjection>* vis_injs = nullptr);
 
+    // Single-Sequence Checkpoint Cache: snapshot the full committed recurrent state
+    // (QSA KV + GDN state/conv + PLE history + token prefix + metadata) to RAM so a
+    // later prompt sharing the prefix can restore via H2D instead of re-prefilling.
+    // An empty `key` derives a content-addressed "auto:<hash>" key from the token
+    // prefix. `next_token_hint` preserves the post-prefill prediction so an exact
+    // prompt match can skip prefill entirely. RAM budget: UKA_CKPT_MAX_MB (default
+    // 8192) / UKA_CKPT_MAX_SLOTS (default 8); exceeding entries are LRU-evicted.
+    bool save_checkpoint(const std::string& key, std::string& err, int32_t next_token_hint = -1, bool had_vision = false);
+    bool restore_checkpoint(const std::string& key, std::string& err);
+    const CheckpointStore& checkpoint_store() const { return ckpt_store_; }
+
     // Optional Vision Encoder (Qwen3-VL / Qwen3.8-Flash-Next mmproj GGUF -> UKA_Q8 on R9700 VRAM!)
     bool load_vision(const std::string& mmproj_gguf_path, std::string& err);
     bool has_vision() const { return vision_.is_loaded(); }
@@ -213,12 +225,23 @@ private:
     int32_t*  d_hist_ops_ = nullptr;  // [2 * kHistOpCap] staged (token, delta) ops on R9700
     std::vector<int32_t> hist_ops_;   // pending host-side histogram delta ops
 
+    // Single-Sequence Checkpoint Cache: RAM-resident state snapshots. The store is
+    // pure host logic (uka/checkpoint_cache.hpp); D2H/H2D moves through ckpt_stage_.
+    CheckpointStore ckpt_store_;
+    uint8_t* ckpt_stage_ = nullptr;                   // pinned DMA staging (lazy)
+    static constexpr size_t kCkptStageBytes = 16u << 20;
+    bool ensure_ckpt_stage(std::string& err);
+    bool ckpt_d2h(uint8_t* dst_host, const void* src_dev, size_t bytes, hipStream_t ps, std::string& err);
+    bool ckpt_h2d(void* dst_dev, const uint8_t* src_host, size_t bytes, hipStream_t ps, std::string& err);
+    bool restore_checkpoint_state_(const SequenceCheckpoint& ck, std::string& err);
+
     // Global weights on R9700 VRAM
     DeviceTensor w_token_embd_;
     DeviceTensor w_out_hc_norm_, w_out_hc_down_, w_out_hc_up_;
     DeviceTensor w_output_;
-    const uint8_t* ple_table_host_ = nullptr; // IQ4_NL or Q8_0 mmap'd on host
+    const uint8_t* ple_table_host_ = nullptr; // IQ4_NL or Q8_0 table (RAM-resident copy or mmap)
     TensorType   ple_table_type_   = TensorType::IQ4_NL;
+    std::unique_ptr<uint8_t[]> ple_table_ram_; // host-RAM copy of the PLE table (UKA_PLE_RAM_COPY != 0)
 
     std::vector<LayerWeights> layers_;
     std::vector<void*> vram_allocs_; // tracked for cleanup
@@ -361,6 +384,16 @@ private:
     std::vector<SparseGraphNodes> pre_sparse_nodes_;
     hipEvent_t ev_primary_ = nullptr;
     hipEvent_t ev_helper_  = nullptr;
+    // EXL3 prefill GPU-MoE sync: router-done (host readback), gather-done
+    // (primary->helper), cold-done (helper->primary).
+    hipEvent_t pf_ev_router_ = nullptr;
+    hipEvent_t pf_ev_gather_ = nullptr;
+    hipEvent_t pf_ev_cold_  = nullptr;
+    hipEvent_t pf_ev_cold2_ = nullptr;
+    // Per-parity "cold dispatch complete" events: gate the host's rewrite of
+    // the double-buffered pinned MoE metadata dev1 kernels read lazily.
+    hipEvent_t pf_ev_meta_[2][2] = {};
+    bool pf_p2p_ok_ = false;
     bool graphs_ready_ = false;
     void build_graphs();
     void destroy_graphs();
@@ -456,15 +489,42 @@ private:
     int32_t* vs_preds_     = nullptr;
     int32_t* vs_pos0_      = nullptr;
     // Multi-T HIP Graphs for zero-overhead verification (MTP T=4, DFlash2 adaptive T=2,3,4,6,8,16)!
+    // pre/sh exist in two parity variants: verify reads the committed base pool
+    // slot and writes the other, so the captured GDN state pointers alternate
+    // per step. [0] is the only variant captured when the pool is disabled.
     struct VerifyGraphSet {
         bool ready = false;
-        std::vector<hipGraphExec_t> pre;
-        std::vector<hipGraphExec_t> sh;
+        std::vector<hipGraphExec_t> pre[2];
+        std::vector<hipGraphExec_t> sh[2];
         hipGraphExec_t lm = nullptr;
         bool lm_fused = false; // lm graph captured with the fused argmax epilogue
     };
     VerifyGraphSet v_graphs_[kMaxVerifyT + 1];
     int dflash2_burst_streak_ = 0;
+
+    // Parity State Pool (UKA_NO_PARITY_POOL=1 restores legacy snapshots).
+    // gdn_state_[l]/gdn_state_snap_[l] and gdn_conv_state_[l]/gdn_conv_snap_[l]
+    // form a 2-slot pool per GDN layer at zero extra VRAM: pool[gdn_parity_] is
+    // the immutable committed base and verify writes pool[gdn_parity_ ^ 1].
+    // Full accept flips gdn_parity_ (O(1), 0B copied); partial accept replays
+    // the kept prefix base -> scratch on gdn_commit_stream_, overlapped with the
+    // next DFlash2 draft on the primary stream. ev_gdn_commit_ is recorded on
+    // the commit stream after the replay; GDN consumers on other streams call
+    // gdn_commit_wait() first. Decode HIP Graphs bake the slot pointers captured
+    // at decode_graphs_parity_.
+    bool        parity_pool_ = false;
+    int         gdn_parity_ = 0;
+    int         decode_graphs_parity_ = 0;
+    hipStream_t gdn_commit_stream_ = nullptr;
+    hipEvent_t  ev_gdn_commit_ = nullptr; // recorded on commit stream after replay
+    hipEvent_t  ev_gdn_pre_    = nullptr; // orders commit stream after the ps frontier
+    float* gdn_state_base(int l) const { return gdn_parity_ ? gdn_state_snap_[l] : gdn_state_[l]; }
+    float* gdn_state_stag(int l) const { return gdn_parity_ ? gdn_state_[l] : gdn_state_snap_[l]; }
+    float* gdn_conv_base(int l)  const { return gdn_parity_ ? gdn_conv_snap_[l]  : gdn_conv_state_[l]; }
+    float* gdn_conv_stag(int l)  const { return gdn_parity_ ? gdn_conv_state_[l]  : gdn_conv_snap_[l]; }
+    void gdn_commit_wait(hipStream_t ps) const {
+        if (ev_gdn_commit_) hipStreamWaitEvent(ps, ev_gdn_commit_, 0);
+    }
     // Persistent prefill chunk scratch: allocated at first use (sized for the chunk cap),
     // reused across calls. At T=4096 the pinned exchange buffer + VRAM temporaries take
     // ~10 s to re-alloc, dominating compute when charged per request.
@@ -500,6 +560,13 @@ private:
         float  *exl3_hu = nullptr;                  // [max_pairs*FFN] hot-expert up output
         float  *exl3_qkexp = nullptr;               // [max_T*3*V] expanded GDN q/k + v rows
         float  *exl3_idx = nullptr;                 // [max_T*(idx_nh+1)*idx_hd] combined indexer proj
+        __half *exl3_perm_x = nullptr;              // [max_pairs*H] GPU-gathered hot pair rows
+        float  *exl3_perm_out = nullptr;            // [max_pairs*H] hot expert outputs for GPU scatter
+        int32_t *moe_meta = nullptr;                // pair_src|pair_w|tok_list|tok_off|grp|path|tasks
+        Exl3Expert *moe_exp = nullptr;              // [n_exp] compacted hot-expert table for grouped MoE
+        int32_t *dev_hot = nullptr;                 // [n_exp] hot_slot mirror for device meta build
+        Exl3Expert *dev_exp = nullptr;              // [n_exp] per-layer expert table mirror
+        int32_t *moe_scratch = nullptr;             // ecnt|vc|srec|slot for device meta build
     };
     PfScratch pf_scr_;
     void free_prefill_scratch();
@@ -508,7 +575,7 @@ private:
     bool init_verify_scratch(int graph_T, std::string& err);
     void build_verify_graphs(int T);
     void destroy_verify_graphs();
-    void record_verify_layer_pre(int l, int T, hipStream_t ps);
+    void record_verify_layer_pre(int l, int T, hipStream_t ps, int parity);
     void record_verify_layer_shared(int l, int T, hipStream_t ps);
     void record_verify_lm(int T, hipStream_t ps);
     void free_verify_scratch();

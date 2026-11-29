@@ -56,8 +56,10 @@ void launch_ple_postops_batch(
 
 // Fused Chunk-GDN: keeps state[head, col, 128] in REGISTERS across all T tokens!
 // Eliminates T-1 full VRAM round-trips of the 108 MiB GDN state!
+// conv_in/conv_out may alias (in-place) or be distinct parity-pool slots.
 void launch_gdn_chunk_conv_silu_l2(
-    float* conv_state,   // [C, 3] updated in-place
+    const float* conv_in, // [C, 3] input window
+    float* conv_out,      // [C, 3] receives the shifted window
     const float* qkv,    // [T, C]
     const float* conv_w, // [C, 4]
     float* h_out,        // [T, C]
@@ -78,8 +80,12 @@ void launch_gdn_chunk_alpha_beta_gate(
     int h_v,
     hipStream_t stream);
 
+// state_in/state_out may alias (in-place) or be distinct parity-pool slots;
+// the running state is register-resident, so only the initial load / final
+// store differ (zero-copy base -> scratch commit and replay).
 void launch_gdn_chunk_step_out_norm(
-    float* state,         // [h_v, S, S] coalesced layout, kept in registers for all T tokens!
+    const float* state_in,// [h_v, S, S] coalesced layout input state
+    float* state_out,     // [h_v, S, S] receives the state after T tokens
     const float* h_all,   // [T, C] (q:0..2048, k:2048..4096, v:4096..10240)
     const float* gate,    // [T, h_v]
     const float* beta,    // [T, h_v]
@@ -107,7 +113,8 @@ void launch_gdn_chunk_step_out_norm(
 //   exl3_conv: conv-sum operand order matching gdn_conv_silu_kernel (single-
 //     token, EXL3 path); false matches gdn_chunk_conv_silu_par_kernel (GGUF).
 void launch_gdn_verify_prep(
-    float* conv_state,          // [C,3] in-out
+    const float* conv_in,       // [C,3] input window (parity base)
+    float* conv_out,            // [C,3] receives the shifted window (parity scratch)
     const float* qkv,           // [T,C]
     const float* conv_w,        // [C,4]
     float* qkv_save,            // [T,C] raw qkv copy for rollback (or nullptr)
@@ -139,7 +146,8 @@ void launch_gdn_verify_prep(
 // given t-stride; q/k head for v-head h is (h % qk_heads).
 // Requires S == 128 and done_ctr[h_v] zeroed beforehand (verify_prep does it).
 void launch_gdn_verify_step_norm(
-    float* state,               // [h_v,S,S]
+    const float* state_in,      // [h_v,S,S] input state (parity base)
+    float* state_out,           // [h_v,S,S] receives the state after T tokens
     const float* q,             // [T,stride]
     const float* k,             // [T,stride]
     const float* v,             // [T,stride]

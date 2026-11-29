@@ -154,23 +154,24 @@ void free_inputs(Inputs& in) {
 
 bool test_gguf(int T, const Inputs& in, hipStream_t st) {
     const size_t tc = size_t(T) * C, thv = size_t(T) * HV, tv = size_t(T) * V;
-    // Reference: existing multi-kernel sequence.
+    // Reference: existing multi-kernel sequence (in-place on slot 0).
     Dev<float> conv_r(in.conv0), h_r(tc), alpha_r(in.alpha), beta_r(in.beta), gate_r(thv);
     Dev<float> state_r(in.state0), y_r(tv);
-    kernels::launch_gdn_chunk_conv_silu_l2(conv_r.p, in.d_qkv->p, in.d_cw->p, h_r.p, T, C, HK, S, kEps, st);
+    kernels::launch_gdn_chunk_conv_silu_l2(conv_r.p, conv_r.p, in.d_qkv->p, in.d_cw->p, h_r.p, T, C, HK, S, kEps, st);
     kernels::launch_gdn_chunk_alpha_beta_gate(alpha_r.p, in.d_dt->p, in.d_sa->p, beta_r.p, gate_r.p, T, HV, st);
-    kernels::launch_gdn_chunk_step_out_norm(state_r.p, h_r.p, gate_r.p, beta_r.p, in.d_z->p,
+    kernels::launch_gdn_chunk_step_out_norm(state_r.p, state_r.p, h_r.p, gate_r.p, beta_r.p, in.d_z->p,
                                             in.d_norm->p, y_r.p, T, C, HK, HV, S, kEps, st);
-    // Fused: prep + step_norm.
-    Dev<float> conv_f(in.conv0), h_f(tc), gate_f(thv), beta_f(thv);
-    Dev<float> state_f(in.state0), y_f(tv), qkv_sav(tc);
+    // Fused + Parity-Pool out-of-place: prep/step_norm read the immutable base
+    // (conv_i/state_i) and write the scratch slot (conv_f/state_f).
+    Dev<float> conv_i(in.conv0), conv_f(size_t(C) * 3), conv0_ref(in.conv0), h_f(tc), gate_f(thv), beta_f(thv);
+    Dev<float> state_i(in.state0), state_f(size_t(HV) * S * S), state0_ref(in.state0), y_f(tv), qkv_sav(tc);
     Dev<unsigned> ctr(HV);
-    kernels::launch_gdn_verify_prep(conv_f.p, in.d_qkv->p, in.d_cw->p, qkv_sav.p, h_f.p, nullptr,
+    kernels::launch_gdn_verify_prep(conv_i.p, conv_f.p, in.d_qkv->p, in.d_cw->p, qkv_sav.p, h_f.p, nullptr,
                                     alpha_r.p /*same raw alpha (read-only)*/, in.d_beta->p,
                                     nullptr, nullptr, nullptr, 0,
                                     in.d_dt->p, in.d_sa->p, gate_f.p, beta_f.p, ctr.p,
                                     T, C, HK, HV, kEps, false, st);
-    kernels::launch_gdn_verify_step_norm(state_f.p, h_f.p, h_f.p + QK, h_f.p + 2 * QK, C, HK,
+    kernels::launch_gdn_verify_step_norm(state_i.p, state_f.p, h_f.p, h_f.p + QK, h_f.p + 2 * QK, C, HK,
                                          gate_f.p, beta_f.p, in.d_z->p, in.d_norm->p, y_f.p,
                                          ctr.p, T, HV, S, kEps, st);
     HIP_CHECK(hipStreamSynchronize(st));
@@ -182,6 +183,9 @@ bool test_gguf(int T, const Inputs& in, hipStream_t st) {
     ok &= cmp_dev("y", y_r, y_f, tv);
     ok &= cmp_dev("state", state_r, state_f, size_t(HV) * S * S);
     ok &= cmp_dev("qkv_sav", *in.d_qkv, qkv_sav, tc);
+    // The base slots must stay bit-identical (immutable for the replay).
+    ok &= cmp_dev("conv_base", conv_i, conv0_ref, size_t(C) * 3);
+    ok &= cmp_dev("state_base", state_i, state0_ref, size_t(HV) * S * S);
     return ok;
 }
 
@@ -193,7 +197,7 @@ bool test_exl3(int T, const Inputs& in, hipStream_t st) {
     kernels::launch_gdn_fused_ab_gate_batch(in.d_wa->p, in.d_wb->p, in.d_dt->p, in.d_sa->p,
                                             in.d_xab->p, beta_r.p, gate_r.p, HV, H, T, st);
     for (int t = 0; t < T; ++t) {
-        kernels::launch_gdn_conv_silu_l2(conv_r.p, in.d_qkv->p + size_t(t) * C, in.d_cw->p,
+        kernels::launch_gdn_conv_silu_l2(conv_r.p, conv_r.p, in.d_qkv->p + size_t(t) * C, in.d_cw->p,
                                          h_r.p + size_t(t) * C, C, HK, S, kEps, st);
     }
     launch_exl3_expand_qk_batch(h_r.p, exp_r.p, HK, HV, S, T, C, size_t(CEXP), st);
@@ -201,7 +205,7 @@ bool test_exl3(int T, const Inputs& in, hipStream_t st) {
                                size_t(C) * sizeof(float), size_t(V) * sizeof(float), T,
                                hipMemcpyDeviceToDevice, st));
     for (int t = 0; t < T; ++t) {
-        kernels::launch_gdn_step_out_norm(state_r.p,
+        kernels::launch_gdn_step_out_norm(state_r.p, state_r.p,
                                           exp_r.p + size_t(t) * CEXP,
                                           exp_r.p + size_t(t) * CEXP + V,
                                           h_r.p + size_t(t) * C + 2 * QK,
@@ -211,16 +215,17 @@ bool test_exl3(int T, const Inputs& in, hipStream_t st) {
                                           in.d_norm->p, y_r.p + size_t(t) * V,
                                           HV, HV, S, kEps, st);
     }
-    // Fused: prep (expanded layout + fused GEMV ab) + step_norm.
-    Dev<float> conv_f(in.conv0), gate_f(thv), beta_f(thv), exp_f(size_t(T) * CEXP);
-    Dev<float> state_f(in.state0), y_f(tv), qkv_sav(tc);
+    // Fused + Parity-Pool out-of-place: prep/step_norm read the immutable base
+    // (conv_i/state_i) and write the scratch slot (conv_f/state_f).
+    Dev<float> conv_i(in.conv0), conv_f(size_t(C) * 3), conv0_ref(in.conv0), gate_f(thv), beta_f(thv), exp_f(size_t(T) * CEXP);
+    Dev<float> state_i(in.state0), state_f(size_t(HV) * S * S), state0_ref(in.state0), y_f(tv), qkv_sav(tc);
     Dev<unsigned> ctr(HV);
-    kernels::launch_gdn_verify_prep(conv_f.p, in.d_qkv->p, in.d_cw->p, qkv_sav.p, nullptr, exp_f.p,
+    kernels::launch_gdn_verify_prep(conv_i.p, conv_f.p, in.d_qkv->p, in.d_cw->p, qkv_sav.p, nullptr, exp_f.p,
                                     nullptr, nullptr,
                                     in.d_wa->p, in.d_wb->p, in.d_xab->p, H,
                                     in.d_dt->p, in.d_sa->p, gate_f.p, beta_f.p, ctr.p,
                                     T, C, HK, HV, kEps, true, st);
-    kernels::launch_gdn_verify_step_norm(state_f.p, exp_f.p, exp_f.p + V, exp_f.p + 2 * V,
+    kernels::launch_gdn_verify_step_norm(state_i.p, state_f.p, exp_f.p, exp_f.p + V, exp_f.p + 2 * V,
                                          size_t(CEXP), HV,
                                          gate_f.p, beta_f.p, in.d_z->p, in.d_norm->p, y_f.p,
                                          ctr.p, T, HV, S, kEps, st);
@@ -237,6 +242,9 @@ bool test_exl3(int T, const Inputs& in, hipStream_t st) {
     ok &= cmp_dev("y", y_r, y_f, tv);
     ok &= cmp_dev("state", state_r, state_f, size_t(HV) * S * S);
     ok &= cmp_dev("qkv_sav", *in.d_qkv, qkv_sav, tc);
+    // The base slots must stay bit-identical (immutable for the replay).
+    ok &= cmp_dev("conv_base", conv_i, conv0_ref, size_t(C) * 3);
+    ok &= cmp_dev("state_base", state_i, state0_ref, size_t(HV) * S * S);
     return ok;
 }
 
