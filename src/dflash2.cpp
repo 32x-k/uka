@@ -266,12 +266,10 @@ void DFlash2Drafter::unload() {
     active_out_ptr_ = nullptr;
     active_vocab_ = vocab_size_;
     loaded_ = false;
-    context_len_ = 0;
 }
 
 void DFlash2Drafter::reset() {
     if (!loaded_) return;
-    context_len_ = 0;
 }
 
 bool DFlash2Drafter::load(
@@ -460,7 +458,6 @@ bool DFlash2Drafter::load(
     hipEventCreateWithFlags(&ev_done_, hipEventDisableTiming);
 
     loaded_ = true;
-    context_len_ = 0;
     std::fprintf(stderr, "[uka-dflash2] Loaded %s (%.1f MiB UKA_Q8+BF16+RingKV on R9700 VRAM, 5 layers, window=%d)\n",
                  st_path.c_str(), double(total_vram) / (1024.0 * 1024.0), kSlidingWindow);
     return true;
@@ -487,7 +484,6 @@ bool DFlash2Drafter::commit_context(const float* captured_dev, int rows, int sta
                 chunk, start_pos + off, kNumKVHeads, kHeadDim, kSlidingWindow, rope_theta_, rms_eps_, ps);
         }
     }
-    context_len_ = start_pos + rows;
     return true;
 }
 

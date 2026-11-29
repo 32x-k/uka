@@ -104,7 +104,6 @@ public:
     static constexpr int kHeadDim        = 128;
     static constexpr int kSlidingWindow  = 2048;
     static constexpr int kSelectorRank   = 256;
-    static constexpr int kSelectorTopK   = 16;
     static constexpr int kMaxBlockRows   = 16;
     static constexpr uint32_t kMaskTokenId = 248077;
     static constexpr std::array<int, 5> kTargetLayers = {5, 15, 25, 35, 45};
@@ -136,8 +135,6 @@ public:
     bool bind_exl3_main(const uint16_t* embd_bf16, const Exl3Matrix& lm_head, std::string& err);
 
     bool is_loaded() const { return loaded_; }
-    int context_len() const { return context_len_; }
-    void truncate(int pos) { if (pos < context_len_) context_len_ = pos; }
 
     // Commit `rows` captured target hidden states [rows, 5 * 2560] at positions [start_pos .. start_pos + rows - 1]
     bool commit_context(const float* captured_dev, int rows, int start_pos, hipStream_t ps, std::string& err);
@@ -182,7 +179,6 @@ private:
     bool loaded_ = false;
     int primary_dev_id_ = 0;
     int vocab_size_ = 248320;
-    int context_len_ = 0;
     float rms_eps_ = 1e-6f;
     float rope_theta_ = 10000.0f;
 

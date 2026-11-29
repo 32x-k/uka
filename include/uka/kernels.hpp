@@ -92,16 +92,4 @@ void launch_uma_splitk_flash_decode(
     float scale,
     hipStream_t stream);
 
-// R9700-side Online Softmax Merge of Hot (VRAM) + Cold (8060S UMA) attention results.
-void launch_online_softmax_merge(
-    __half* hot_out_fp16,          // [n_q_heads, head_dim] in-place merged result
-    const float* hot_lse,          // [n_q_heads]
-    const float* hot_max,          // [n_q_heads]
-    const __half* cold_out_fp16,   // [n_q_heads, head_dim] from shared pinned memory
-    const float* cold_lse,         // [n_q_heads]
-    const float* cold_max,         // [n_q_heads]
-    int n_q_heads,
-    int head_dim,
-    hipStream_t stream);
-
 } // namespace uka::kernels

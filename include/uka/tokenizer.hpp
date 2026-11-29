@@ -16,7 +16,6 @@ public:
 
     uint32_t vocab_size() const { return static_cast<uint32_t>(id_to_piece_.size()); }
     int32_t eos_id() const { return eos_id_; }
-    int32_t bos_id() const { return bos_id_; }
 
 private:
     std::vector<std::string> id_to_piece_;
@@ -24,9 +23,7 @@ private:
     std::unordered_map<std::string, int32_t> merge_ranks_;
     std::vector<std::string> special_tokens_;
     int32_t eos_id_ = 248046;
-    int32_t bos_id_ = 248044;
 
-    std::string bytes_to_gpt2_unicode(const std::string& bytes) const;
     std::string gpt2_unicode_to_bytes(const std::string& piece) const;
 };
 

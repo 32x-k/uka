@@ -172,35 +172,6 @@ __global__ void uma_splitk_flash_decode_stage2(
     }
 }
 
-// R9700-side Online Softmax Merge: combines Hot (VRAM) + Cold (8060S UMA) results in < 1 us.
-__global__ void online_softmax_merge_kernel(
-    __half* __restrict__ hot_out_fp16,
-    const float* __restrict__ hot_lse,
-    const float* __restrict__ hot_max,
-    const __half* __restrict__ cold_out_fp16,
-    const float* __restrict__ cold_lse,
-    const float* __restrict__ cold_max,
-    int head_dim) {
-    const int qh = blockIdx.x;
-    const int d  = threadIdx.x;
-    if (d >= head_dim) return;
-
-    const float mh = hot_max[qh];
-    const float lh = hot_lse[qh];
-    const float mc = cold_max[qh];
-    const float lc = cold_lse[qh];
-
-    const float m = fmaxf(mh, mc);
-    const float wh = (lh > -1e20f) ? __expf((mh - m) + lh) : 0.0f;
-    const float wc = (lc > -1e20f) ? __expf((mc - m) + lc) : 0.0f;
-    const float inv = (wh + wc > 0.0f) ? (1.0f / (wh + wc)) : 0.0f;
-
-    const size_t idx = static_cast<size_t>(qh) * head_dim + d;
-    const float oh = __half2float(hot_out_fp16[idx]);
-    const float oc = __half2float(cold_out_fp16[idx]);
-    hot_out_fp16[idx] = __float2half((wh * oh + wc * oc) * inv);
-}
-
 } // namespace
 
 void launch_uma_splitk_flash_decode(
@@ -234,23 +205,6 @@ void launch_uma_splitk_flash_decode(
                        split_out, split_lse, split_max,
                        final_out_fp16, final_lse, final_max,
                        head_dim, n_splits);
-}
-
-void launch_online_softmax_merge(
-    __half* hot_out_fp16,
-    const float* hot_lse,
-    const float* hot_max,
-    const __half* cold_out_fp16,
-    const float* cold_lse,
-    const float* cold_max,
-    int n_q_heads,
-    int head_dim,
-    hipStream_t stream) {
-    dim3 grid(n_q_heads);
-    dim3 block(head_dim);
-    hipLaunchKernelGGL(online_softmax_merge_kernel, grid, block, 0, stream,
-                       hot_out_fp16, hot_lse, hot_max,
-                       cold_out_fp16, cold_lse, cold_max, head_dim);
 }
 
 } // namespace uka::kernels

@@ -316,14 +316,16 @@ __global__ void gemv_bf16_kernel(const uint16_t* __restrict__ W, const float* __
 // Batched variants for EXL3 verify: one block computes its row's dot product
 // for ALL T inputs, reading W once. Per (row, t) accumulation order is
 // identical to the single-vector kernels, so results are bit-identical.
-__global__ void gemv_f32_batch_kernel(const float* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int N, int K, int T) {
+template <int Rows>
+__global__ void gemv_f32_batch_kernel(const float* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int N, int K, int count) {
+    const int T = Rows ? Rows : count;
     const int row = blockIdx.x * kWaves + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (row >= N) return;
     const int K4 = K >> 2;
     const float4* r4 = reinterpret_cast<const float4*>(W + static_cast<size_t>(row) * K);
     const float4* x4 = reinterpret_cast<const float4*>(x);
-    float acc[16];
+    float acc[Rows ? Rows : 16];
     for (int t = 0; t < T; ++t) acc[t] = 0.0f;
     for (int k = lane; k < K4; k += 32) {
         const float4 wv = r4[k];
@@ -341,7 +343,9 @@ __global__ void gemv_f32_batch_kernel(const float* __restrict__ W, const float* 
     }
 }
 
-__global__ void gemv_f32_small_n_batch_kernel(const float* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int N, int K, int T) {
+template <int Rows>
+__global__ void gemv_f32_small_n_batch_kernel(const float* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int N, int K, int count) {
+    const int T = Rows ? Rows : count;
     __shared__ float s_wave[8];
     const int row  = blockIdx.x;
     const int tid  = threadIdx.x;
@@ -353,7 +357,7 @@ __global__ void gemv_f32_small_n_batch_kernel(const float* __restrict__ W, const
     const float4* r4 = reinterpret_cast<const float4*>(W + static_cast<size_t>(row) * K);
     const float4* x4 = reinterpret_cast<const float4*>(x);
 
-    float acc[16];
+    float acc[Rows ? Rows : 16];
     for (int t = 0; t < T; ++t) acc[t] = 0.0f;
     for (int k = tid; k < K4; k += 256) {
         const float4 wv = r4[k];
@@ -378,12 +382,14 @@ __global__ void gemv_f32_small_n_batch_kernel(const float* __restrict__ W, const
     }
 }
 
-__global__ void gemv_bf16_batch_kernel(const uint16_t* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int N, int K, int T) {
+template <int Rows>
+__global__ void gemv_bf16_batch_kernel(const uint16_t* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int N, int K, int count) {
+    const int T = Rows ? Rows : count;
     const int row = blockIdx.x * kWaves + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (row >= N) return;
     const uint16_t* r = W + static_cast<size_t>(row) * K;
-    float acc[16];
+    float acc[Rows ? Rows : 16];
     for (int t = 0; t < T; ++t) acc[t] = 0.0f;
     for (int k = lane; k < K; k += 32) {
         const float w = bf16_bits_to_f32(r[k]);
@@ -695,21 +701,6 @@ __global__ void gdn_l2_norm_kernel(float* __restrict__ data, int S, float eps) {
     for (int i = 0; i < 4; ++i) {
         r[i * 32 + lane] = v[i] * inv;
     }
-}
-
-__global__ void gdn_alpha_beta_gate_kernel(
-    const float* __restrict__ alpha,
-    const float* __restrict__ dt,
-    const float* __restrict__ ssm_a,
-    float* __restrict__ beta,
-    float* __restrict__ gate,
-    int n_v_heads) {
-    const int i = threadIdx.x;
-    if (i >= n_v_heads) return;
-    beta[i] = sigmoid_f(beta[i]);
-    const float val = alpha[i] + dt[i];
-    const float sp = (val > 20.0f) ? val : log1pf(expf(val));
-    gate[i] = sp * ssm_a[i];
 }
 
 // Fused GDN step + output RMSNorm + sigmoid(z) gate
@@ -1128,22 +1119,6 @@ __global__ void f32_to_fp16_kernel(const float* __restrict__ src, __half* __rest
     if (i < n) dst[i] = __float2half(src[i]);
 }
 
-__global__ void moe_combine_all_kernel(
-    const float* __restrict__ sh,
-    const __half* __restrict__ hot,
-    const __half* __restrict__ cold,
-    int has_hot,
-    int has_cold,
-    float* __restrict__ out,
-    int H) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= H) return;
-    float v = sh[i];
-    if (has_hot)  v += __half2float(hot[i]);
-    if (has_cold) v += __half2float(cold[i]);
-    out[i] = v;
-}
-
 // Generic Fused Hot-MoE on R9700 (by-value HotExpertsArgs in kernarg/SGPRs, zero LDS for max wave occupancy!)
 constexpr int kMoEWaves = 4;
 
@@ -1301,24 +1276,6 @@ __global__ void gemv_q8_0_pair_kernel(
             if (lane == 0) y1[r1] = s;
         }
     }
-}
-
-// 2. Fused Shared Expert Gate + Up + SwiGLU (Q8_0) in 1 launch (replaces 3 launches!)
-__global__ void shared_gate_up_swiglu_q8_0_kernel(
-    const BlockQ8_0* __restrict__ W_gate,
-    const BlockQ8_0* __restrict__ W_up,
-    const float* __restrict__ x,
-    float* __restrict__ out,
-    int FFN,
-    int H) {
-    const int row = blockIdx.x * kWaves + (threadIdx.x >> 5);
-    const int lane = threadIdx.x & 31;
-    if (row >= FFN) return;
-    const int nb = H >> 5;
-    auto lx4 = [x](int i) { return load_x4_f32_op(x, i); };
-    float g = dot_q8_0_vec_w32(W_gate + static_cast<size_t>(row) * nb, lx4, nb, lane);
-    float u = dot_q8_0_vec_w32(W_up   + static_cast<size_t>(row) * nb, lx4, nb, lane);
-    if (lane == 0) out[row] = silu_f(g) * u;
 }
 
 // 3. Fused GDN alpha + beta + softplus*a + sigmoid (1 launch instead of 3!)
@@ -1996,21 +1953,33 @@ void launch_gemv_batch(TensorType type, const void* W, const float* x, float* y,
     dim3 block(kWaves * 32);
     dim3 grid((N + kWaves - 1) / kWaves);
     if (T <= 1) { launch_gemv(type, W, x, y, N, K, stream); return; }
-    switch (type) {
-        case TensorType::F32:
-            if (N <= 512 && (K & 3) == 0) {
-                hipLaunchKernelGGL(gemv_f32_small_n_batch_kernel, dim3(N), dim3(256), 0, stream, static_cast<const float*>(W), x, y, N, K, T);
-            } else {
-                hipLaunchKernelGGL(gemv_f32_batch_kernel, grid, block, 0, stream, static_cast<const float*>(W), x, y, N, K, T);
-            }
-            break;
-        case TensorType::BF16:
-            hipLaunchKernelGGL(gemv_bf16_batch_kernel, grid, block, 0, stream, static_cast<const uint16_t*>(W), x, y, N, K, T);
-            break;
-        default: // other types: per-row fallback keeps identical results
-            for (int t = 0; t < T; ++t)
-                launch_gemv(type, W, x + size_t(t) * K, y + size_t(t) * N, N, K, stream);
-            break;
+    auto launch = [&]<int Rows>() {
+        switch (type) {
+            case TensorType::F32:
+                if (N <= 512 && (K & 3) == 0) {
+                    hipLaunchKernelGGL(gemv_f32_small_n_batch_kernel<Rows>, dim3(N), dim3(256), 0, stream, static_cast<const float*>(W), x, y, N, K, T);
+                } else {
+                    hipLaunchKernelGGL(gemv_f32_batch_kernel<Rows>, grid, block, 0, stream, static_cast<const float*>(W), x, y, N, K, T);
+                }
+                break;
+            case TensorType::BF16:
+                hipLaunchKernelGGL(gemv_bf16_batch_kernel<Rows>, grid, block, 0, stream, static_cast<const uint16_t*>(W), x, y, N, K, T);
+                break;
+            default: // other types: per-row fallback keeps identical results
+                for (int t = 0; t < T; ++t)
+                    launch_gemv(type, W, x + size_t(t) * K, y + size_t(t) * N, N, K, stream);
+                break;
+        }
+    };
+    switch (T) {
+        case 2: return launch.template operator()<2>();
+        case 3: return launch.template operator()<3>();
+        case 4: return launch.template operator()<4>();
+        case 5: return launch.template operator()<5>();
+        case 6: return launch.template operator()<6>();
+        case 7: return launch.template operator()<7>();
+        case 8: return launch.template operator()<8>();
+        default: return launch.template operator()<0>();
     }
 }
 
@@ -2100,10 +2069,6 @@ void launch_gdn_conv_silu_l2(const float* conv_in, float* conv_out, const float*
     hipLaunchKernelGGL(gdn_l2_norm_kernel, dim3(2 * n_k_heads), dim3(32), 0, stream, h_out, head_dim, eps);
 }
 
-void launch_gdn_alpha_beta_gate(const float* alpha, const float* dt_bias, const float* ssm_a, float* beta_inout, float* gate_out, int n_v_heads, hipStream_t stream) {
-    hipLaunchKernelGGL(gdn_alpha_beta_gate_kernel, dim3(1), dim3(64), 0, stream, alpha, dt_bias, ssm_a, beta_inout, gate_out, n_v_heads);
-}
-
 void launch_gdn_step_out_norm(
     const float* state_in, float* state_out, const float* q, const float* k, const float* v,
     const float* gate, const float* beta, const float* z, const float* ssm_norm,
@@ -2152,11 +2117,6 @@ void launch_f32_to_fp16(const float* src, __half* dst, int n, hipStream_t stream
     hipLaunchKernelGGL(f32_to_fp16_kernel, dim3((n + 255) / 256), dim3(256), 0, stream, src, dst, n);
 }
 
-void launch_moe_combine_all(const float* shared_f32, const __half* hot_fp16, const __half* cold_fp16, bool has_hot, bool has_cold, float* out_f32, int H, hipStream_t stream) {
-    hipLaunchKernelGGL(moe_combine_all_kernel, dim3((H + 255) / 256), dim3(256), 0, stream,
-                       shared_f32, hot_fp16, cold_fp16, has_hot ? 1 : 0, has_cold ? 1 : 0, out_f32, H);
-}
-
 void launch_gemv_q8_0_pair(
     const void* W0, float* y0, int N0,
     const void* W1, float* y1, int N1,
@@ -2166,16 +2126,6 @@ void launch_gemv_q8_0_pair(
     hipLaunchKernelGGL(gemv_q8_0_pair_kernel, grid, block, 0, stream,
                        static_cast<const BlockQ8_0*>(W0), y0, N0,
                        static_cast<const BlockQ8_0*>(W1), y1, N1, x, K);
-}
-
-void launch_shared_gate_up_swiglu_q8_0(
-    const void* W_gate, const void* W_up,
-    const float* x, float* out, int FFN, int H, hipStream_t stream) {
-    dim3 block(kWaves * 32);
-    dim3 grid((FFN + kWaves - 1) / kWaves);
-    hipLaunchKernelGGL(shared_gate_up_swiglu_q8_0_kernel, grid, block, 0, stream,
-                       static_cast<const BlockQ8_0*>(W_gate), static_cast<const BlockQ8_0*>(W_up),
-                       x, out, FFN, H);
 }
 
 void launch_gdn_fused_ab_gate(
@@ -2514,62 +2464,6 @@ __device__ __forceinline__ float dot_q4_k_q8_1_w32(
     return wave32_sum(acc);
 }
 
-__global__ void gemv_q8_0_q8_1_kernel(
-    const BlockQ8_0* __restrict__ W,
-    const BlockQ8_1* __restrict__ x_q8,
-    float* __restrict__ y,
-    int N, int K) {
-    const int row  = blockIdx.x * kWaves + (threadIdx.x >> 5);
-    const int lane = threadIdx.x & 31;
-    if (row >= N) return;
-    const int nb = K >> 5;
-    float s = dot_q8_0_q8_1_w32(W + static_cast<size_t>(row) * nb, x_q8, nb, lane);
-    if (lane == 0) y[row] = s;
-}
-
-__global__ void gemv_q8_0_pair_q8_1_kernel(
-    const BlockQ8_0* __restrict__ W0, float* __restrict__ y0, int N0,
-    const BlockQ8_0* __restrict__ W1, float* __restrict__ y1, int N1,
-    const BlockQ8_1* __restrict__ x_q8, int K) {
-    const int row  = blockIdx.x * kWaves + (threadIdx.x >> 5);
-    const int lane = threadIdx.x & 31;
-    const int nb   = K >> 5;
-    if (row < N0) {
-        float s = dot_q8_0_q8_1_w32(W0 + static_cast<size_t>(row) * nb, x_q8, nb, lane);
-        if (lane == 0) y0[row] = s;
-    } else {
-        const int r1 = row - N0;
-        if (r1 < N1) {
-            float s = dot_q8_0_q8_1_w32(W1 + static_cast<size_t>(r1) * nb, x_q8, nb, lane);
-            if (lane == 0) y1[r1] = s;
-        }
-    }
-}
-
-__global__ void gemv_q8_0_triple_q8_1_kernel(
-    const BlockQ8_0* __restrict__ W0, float* __restrict__ y0, int N0,
-    const BlockQ8_0* __restrict__ W1, float* __restrict__ y1, int N1,
-    const BlockQ8_0* __restrict__ W2, float* __restrict__ y2, int N2,
-    const BlockQ8_1* __restrict__ x_q8, int K) {
-    const int row  = blockIdx.x * kWaves + (threadIdx.x >> 5);
-    const int lane = threadIdx.x & 31;
-    const int nb   = K >> 5;
-    if (row < N0) {
-        float s = dot_q8_0_q8_1_w32(W0 + static_cast<size_t>(row) * nb, x_q8, nb, lane);
-        if (lane == 0) y0[row] = s;
-    } else if (row < N0 + N1) {
-        const int r1 = row - N0;
-        float s = dot_q8_0_q8_1_w32(W1 + static_cast<size_t>(r1) * nb, x_q8, nb, lane);
-        if (lane == 0) y1[r1] = s;
-    } else {
-        const int r2 = row - N0 - N1;
-        if (r2 < N2) {
-            float s = dot_q8_0_q8_1_w32(W2 + static_cast<size_t>(r2) * nb, x_q8, nb, lane);
-            if (lane == 0) y2[r2] = s;
-        }
-    }
-}
-
 __global__ void hc_down_silu_inject_q8_0_kernel(
     const BlockQ8_0* __restrict__ W_down,
     const float* __restrict__ W_inj,
@@ -2688,33 +2582,6 @@ __global__ void cold_moe_stage1_q4k_q8_1_kernel(
 void launch_quantize_q8_1(const float* x, BlockQ8_1* x_q8, int K, hipStream_t stream) {
     const int nb = K >> 5;
     hipLaunchKernelGGL(quantize_q8_1_kernel, dim3((nb + 3) / 4), dim3(128), 0, stream, x, x_q8, nb);
-}
-
-void launch_gemv_q8_0_q8_1(const void* W_q8_0, const BlockQ8_1* x_q8, float* y, int N, int K, hipStream_t stream) {
-    hipLaunchKernelGGL(gemv_q8_0_q8_1_kernel, dim3((N + kWaves - 1) / kWaves), dim3(kWaves * 32), 0, stream,
-                       static_cast<const BlockQ8_0*>(W_q8_0), x_q8, y, N, K);
-}
-
-void launch_gemv_q8_0_pair_q8_1(
-    const void* W0, float* y0, int N0,
-    const void* W1, float* y1, int N1,
-    const BlockQ8_1* x_q8, int K, hipStream_t stream) {
-    const int total = N0 + N1;
-    hipLaunchKernelGGL(gemv_q8_0_pair_q8_1_kernel, dim3((total + kWaves - 1) / kWaves), dim3(kWaves * 32), 0, stream,
-                       static_cast<const BlockQ8_0*>(W0), y0, N0,
-                       static_cast<const BlockQ8_0*>(W1), y1, N1, x_q8, K);
-}
-
-void launch_gemv_q8_0_triple_q8_1(
-    const void* W0, float* y0, int N0,
-    const void* W1, float* y1, int N1,
-    const void* W2, float* y2, int N2,
-    const BlockQ8_1* x_q8, int K, hipStream_t stream) {
-    const int total = N0 + N1 + N2;
-    hipLaunchKernelGGL(gemv_q8_0_triple_q8_1_kernel, dim3((total + kWaves - 1) / kWaves), dim3(kWaves * 32), 0, stream,
-                       static_cast<const BlockQ8_0*>(W0), y0, N0,
-                       static_cast<const BlockQ8_0*>(W1), y1, N1,
-                       static_cast<const BlockQ8_0*>(W2), y2, N2, x_q8, K);
 }
 
 void launch_hc_down_silu_inject_q8_0(

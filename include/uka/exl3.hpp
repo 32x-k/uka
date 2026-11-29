@@ -105,11 +105,11 @@ hipError_t launch_exl3_moe_down_weighted(const Exl3Expert *experts, int count,
                                          hipStream_t stream = nullptr);
 // Expert-Union Grouped MoE for batched verify: pairs (token, expert) are
 // grouped so all rows in a group share one trellis fetch+decode per tile.
-// Groups must be bucketed by (expert, token's expert count) so every row in a
-// group has identical K-split params — this keeps results bitwise identical
+// Each group must have one expert and identical gate/up and down K splits.
+// max_rows bounds its largest group on the host. This keeps results bitwise identical
 // to the per-token launches above. All arrays are device pointers:
 // experts [groups], off [groups+1] pair offsets (pairs sorted by group,
-// <=8 rows per group), tok/grp [pairs], splits [groups] K-split count.
+// <=32 rows per group), tok/grp [pairs], splits [groups] K-split count.
 // x[pairs-row t] = x + tok*t*cols; scratch is pairs*ffn rotated halves.
 // Stage 2 scatters the router-weighted sum into y[t*hidden] via
 // tpair[t*k_used+j] = pair index (or -1 when that pick lives elsewhere) and
@@ -118,7 +118,7 @@ hipError_t launch_exl3_moe_grouped_gate_up_swiglu(
     const Exl3Expert *experts, const int32_t *off, const int32_t *tok,
     const int32_t *grp, const int32_t *splits, int groups, int pairs,
     int splits_max, int ffn, const _Float16 *x, _Float16 *scratch,
-    hipStream_t stream = nullptr);
+    hipStream_t stream = nullptr, int max_rows = 32);
 hipError_t launch_exl3_moe_grouped_down_weighted(
     const Exl3Expert *experts, const int32_t *off, const int32_t *grp,
     const int32_t *splits, int groups, int pairs, int splits_max, int hidden,
