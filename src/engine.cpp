@@ -3455,6 +3455,11 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             const int P = pc + ph;
             hot_slices.clear();
             cold_slices.clear();
+            // Slots are ordered cold-slices-first ([0,pc) cold, [pc,P) hot), but
+            // experts are visited in eid order — pair metadata must be indexed by
+            // the assigned slot, not append order, or gather/scatter cross pairs.
+            pair_src.resize(P);
+            pair_w.resize(P);
             int c_off = 0, h_off = pc;
             for (int eid = 0; eid < n_exp; ++eid) {
                 auto& b = buckets[eid];
@@ -3465,8 +3470,8 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                 else     { c_off += static_cast<int>(b.size()); cold_slices.push_back({eid, p0, static_cast<int>(b.size())}); }
                 int p = p0;
                 for (auto [tok, w] : b) {
-                    pair_src.push_back(tok);
-                    pair_w.push_back(w);
+                    pair_src[p] = tok;
+                    pair_w[p] = w;
                     tok_pairs[tok].push_back(p++);
                 }
             }
