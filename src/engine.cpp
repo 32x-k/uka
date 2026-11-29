@@ -2355,6 +2355,8 @@ void UkaEngine::free_prefill_scratch() {
     S.dflash_cap = nullptr;
     S.pfs_d0 = S.pfs_d1 = nullptr;
     S.c_inter = S.c_out_f32 = nullptr;
+    S.exl3_x = S.exl3_xr = S.exl3_hh = nullptr;
+    S.exl3_hu = S.exl3_qkexp = S.exl3_idx = nullptr;
 }
 
 bool UkaEngine::ensure_prefill_scratch(int max_T, std::string& err) {
@@ -2425,7 +2427,13 @@ bool UkaEngine::ensure_prefill_scratch(int max_T, std::string& err) {
         !alloc_tmp(S.htok, max_pairs) ||
         !alloc_tmp(S.hw, max_pairs) ||
         !alloc_tmp(S.htasks, max_tasks) ||
-        (want_dflash && !alloc_tmp(S.dflash_cap, size_t(max_T) * 5 * H))) {
+        (want_dflash && !alloc_tmp(S.dflash_cap, size_t(max_T) * 5 * H)) ||
+        (exl3_ && (!alloc_tmp(S.exl3_x, size_t(max_T) * cfg.ssm_inner_size) ||
+                   !alloc_tmp(S.exl3_xr, max_pairs * cfg.embedding_length) ||
+                   !alloc_tmp(S.exl3_hu, max_pairs * cfg.expert_ffn_length) ||
+                   !alloc_tmp(S.exl3_hh, max_pairs * cfg.expert_ffn_length) ||
+                   !alloc_tmp(S.exl3_qkexp, size_t(max_T) * 3 * cfg.ssm_inner_size) ||
+                   !alloc_tmp(S.exl3_idx, size_t(max_T) * (cfg.indexer_head_count + 1) * cfg.indexer_key_length)))) {
         free_prefill_scratch();
         return false;
     }
@@ -2451,7 +2459,7 @@ bool UkaEngine::ensure_prefill_scratch(int max_T, std::string& err) {
 }
 
 bool UkaEngine::warm_prefill_scratch(std::string& err) {
-    if (exl3_) return true;
+    if (exl3_) return ensure_prefill_scratch(512, err);
     const int kMaxChunk = (max_seq_ <= 65536) ? 4096 : 1024;
     return ensure_prefill_scratch(kMaxChunk, err);
 }
@@ -2465,8 +2473,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
     if (exl3_) {
         if (vis_injs && !vis_injs->empty()) { err = "EXL3 requires a text prompt"; return false; }
         if (token_ids.size() > size_t(max_seq_ - cur_pos_)) { err = "Prompt exceeds context"; return false; }
-        for (auto id : token_ids) if (!forward_token(id, next_token, err)) return false;
-        return true;
+        return prefill_tokens_exl3(token_ids, next_token, err);
     }
     if (token_ids.size() == 1 && (!vis_injs || vis_injs->empty())) {
         return forward_token(token_ids[0], next_token, err);
@@ -2979,6 +2986,412 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                 std::fprintf(stderr, "[uka-pf-prof2] packed_tasks=%lld\n", pf_ct_pack);
                 std::fflush(stderr);
             }
+            hipMemcpyAsync(d_R_, b_R + size_t(T - 1) * hc_dim, size_t(hc_dim) * sizeof(float), hipMemcpyDeviceToDevice, ps);
+            if (graphs_ready_) {
+                hipGraphLaunch(lm_graph_, ps);
+            } else {
+                record_lm_head(ps);
+            }
+            hipStreamSynchronize(ps);
+            if (use_host_sampling()) {
+                next_token = sample_from_logits(d_logits_, static_cast<int>(tok_.vocab_size()), ps);
+            } else {
+                next_token = *s_next_tok_;
+            }
+        }
+    }
+
+    return true;
+}
+
+// ============================================================================
+// EXL3 Batched Prefill (Trellis WMMA GEMMs + grouped dual-GPU MoE)
+// ============================================================================
+
+bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32_t& next_token, std::string& err) {
+    const auto& cfg = model_.config();
+    const int H        = static_cast<int>(cfg.embedding_length);
+    const int FFN      = static_cast<int>(cfg.expert_ffn_length);
+    const int hc       = static_cast<int>(cfg.hc_count);
+    const int hc_dim   = H * hc;
+    const int hc_lr    = static_cast<int>(cfg.hc_low_rank);
+    const int k_used   = static_cast<int>(cfg.expert_used_count);
+    const int n_exp    = static_cast<int>(cfg.expert_count);
+    const int n_layers = static_cast<int>(cfg.block_count);
+    const int Sd       = static_cast<int>(cfg.ssm_state_size);
+    const int h_k      = static_cast<int>(cfg.ssm_group_count);
+    const int h_v      = static_cast<int>(cfg.ssm_time_step_rank);
+    const int V        = static_cast<int>(cfg.ssm_inner_size);
+    const float eps    = cfg.rms_eps;
+    constexpr int kMaxChunk = 512;
+    const int n_tot    = static_cast<int>(token_ids.size());
+    const int max_T    = std::min(kMaxChunk, n_tot);
+    const int qk       = Sd * h_k;
+    const int Cexp     = 3 * V; // expanded per-token GDN layout [q(h_v) | k(h_v) | v(h_v)]
+
+    hipSetDevice(rt_.primary().id);
+    hipStream_t ps = rt_.primary_stream();
+    hipStream_t hs = rt_.helper_stream();
+
+    if (!ensure_prefill_scratch(max_T, err)) return false;
+    PfScratch& S = pf_scr_;
+    const size_t max_pairs = size_t(max_T) * k_used;
+
+    float *b_R = S.R, *b_xn = S.xn, *b_lo = S.lo, *b_gate_hc = S.gate_hc, *b_mixed = S.mixed;
+    float *b_bout = S.bout, *b_inj = S.inj;
+    float *b_qkv = S.qkv, *b_h = S.h, *b_z = S.z, *b_y = S.y;
+    float *b_alpha = S.alpha, *b_beta = S.beta, *b_ggate = S.ggate;
+    float *b_qfull = S.qfull, *b_kraw = S.kraw, *b_vraw = S.vraw, *b_attn = S.attn;
+    __half *b_qfp16 = S.qfp16, *b_xfp16 = S.xfp16;
+    float *b_ple_emb = S.ple_emb, *b_ple_key = S.ple_key, *b_ple_qry = S.ple_qry, *b_ple_val = S.ple_val;
+    float *b_ple_g = S.ple_g, *b_ple_gated = S.ple_gated, *b_ple_norm = S.ple_norm;
+    float *b_rlogits = S.rlogits, *b_sh_g = S.sh_g, *b_sh_u = S.sh_u, *b_sh_out = S.sh_out;
+    float *b_hot_inter = S.hot_inter, *b_hot_out = S.hot_out;
+    __half *e_x = S.exl3_x, *e_xr = S.exl3_xr, *e_hh = S.exl3_hh;
+    float *e_hu = S.exl3_hu, *e_qkexp = S.exl3_qkexp, *e_idx = S.exl3_idx;
+    SharedBuffer& pf_shared = S.shared;
+    void *pfs_d0 = S.pfs_d0, *pfs_d1 = S.pfs_d1;
+
+    uint8_t* psp = static_cast<uint8_t*>(pf_shared.host_ptr);
+    auto ptake = [&](size_t bytes) -> void* {
+        void* p = psp;
+        psp += (bytes + 63) & ~size_t(63);
+        return p;
+    };
+    auto to_d0 = [&](auto* hp) {
+        auto off = reinterpret_cast<uintptr_t>(hp) - reinterpret_cast<uintptr_t>(pf_shared.host_ptr);
+        return reinterpret_cast<decltype(hp)>(static_cast<uint8_t*>(pfs_d0) + off);
+    };
+    auto to_d1 = [&](auto* hp) {
+        auto off = reinterpret_cast<uintptr_t>(hp) - reinterpret_cast<uintptr_t>(pf_shared.host_ptr);
+        return reinterpret_cast<decltype(hp)>(static_cast<uint8_t*>(pfs_d1) + off);
+    };
+
+    // Pinned exchange layout: expert pairs are gathered into contiguous per-expert
+    // slices (cold experts first, hot after) so each routed expert runs one batched
+    // GEMM; weighted outputs are scattered back to token rows on the host.
+    float*   sh_ple_host = static_cast<float*>(ptake(size_t(max_T) * H * sizeof(float)));
+    __half*  sh_x_fp16   = static_cast<__half*>(ptake(size_t(max_T) * H * sizeof(__half)));
+    int32_t* sh_rids     = static_cast<int32_t*>(ptake(max_pairs * sizeof(int32_t)));
+    float*   sh_rw       = static_cast<float*>(ptake(max_pairs * sizeof(float)));
+    __half*  sh_perm_x   = static_cast<__half*>(ptake(max_pairs * H * sizeof(__half)));
+    float*   sh_perm_g   = static_cast<float*>(ptake(max_pairs * FFN * sizeof(float)));
+    float*   sh_perm_u   = static_cast<float*>(ptake(max_pairs * FFN * sizeof(float)));
+    __half*  sh_perm_h   = static_cast<__half*>(ptake(max_pairs * FFN * sizeof(__half)));
+    __half*  sh_xr_c     = static_cast<__half*>(ptake(max_pairs * H * sizeof(__half)));
+    float*   sh_perm_out = static_cast<float*>(ptake(max_pairs * H * sizeof(float)));
+    float*   sh_moe_out  = static_cast<float*>(ptake(size_t(max_T) * H * sizeof(float)));
+
+    std::vector<std::vector<std::pair<int32_t, float>>> buckets(n_exp);
+    std::vector<std::vector<int32_t>> tok_pairs(max_T);
+    std::vector<int32_t> pair_src; pair_src.reserve(max_pairs);
+    std::vector<float>   pair_w;   pair_w.reserve(max_pairs);
+    struct Slice { int eid, p0, m; };
+    std::vector<Slice> hot_slices, cold_slices;
+    hot_slices.reserve(n_exp);
+    cold_slices.reserve(n_exp);
+
+    // EXL3 projection: fp32 activations -> fp16 -> Trellis GEMM (GEMV for tiny m).
+    auto exl3_gemm = [](const Exl3Matrix& w, const __half* x, float* y, __half* xr, int m, hipStream_t s) {
+        auto xf = reinterpret_cast<const _Float16*>(x);
+        auto xrf = reinterpret_cast<_Float16*>(xr);
+        return (m < 8) ? launch_exl3_gemv_f16(w, xf, y, xrf, m, s)
+                       : launch_exl3_gemm_wmma(w, xf, y, xrf, m, s);
+    };
+    auto exl3_mm = [&](const DeviceTensor& w, const __half* x, float* y, int m) -> bool {
+        return exl3_status(exl3_gemm(w.matrix, x, y, e_xr, m, ps), err);
+    };
+
+    for (int offset = 0; offset < n_tot; offset += kMaxChunk) {
+        const int T = std::min(kMaxChunk, n_tot - offset);
+        const int pos0 = cur_pos_;
+
+        // Precompute PLE embeddings for all T tokens on CPU
+        for (int t = 0; t < T; ++t) {
+            compute_ple_host(token_ids[offset + t], sh_ple_host + size_t(t) * H);
+        }
+        hipMemcpyAsync(b_ple_emb, sh_ple_host, size_t(T) * H * sizeof(float), hipMemcpyHostToDevice, ps);
+
+        // Batched Embedding -> b_R[T, hc, H] (BF16 row -> FP32 replicated across hc streams)
+        for (int t = 0; t < T; ++t) {
+            launch_exl3_embed(static_cast<const uint16_t*>(w_token_embd_.ptr) + size_t(token_ids[offset + t]) * H,
+                              b_R + size_t(t) * hc_dim, H, hc, ps);
+        }
+
+        for (int l = 0; l < n_layers; ++l) {
+            const auto& lw = layers_[l];
+
+            if (lw.has_ple) {
+                kernels::launch_gemm(lw.ple_key.type,   lw.ple_key.ptr,   b_ple_emb, b_ple_key, T, hc_dim, H, ps);
+                kernels::launch_gemm(lw.ple_value.type, lw.ple_value.ptr, b_ple_emb, b_ple_val, T, H,      H, ps);
+                kernels::launch_ple_postops_batch(
+                    b_R, b_ple_key, b_ple_qry, b_ple_val, b_ple_g, b_ple_gated, b_ple_norm, ple_hist_dev_,
+                    static_cast<const float*>(lw.ple_norm_key.ptr),
+                    static_cast<const float*>(lw.ple_norm_query.ptr),
+                    static_cast<const float*>(lw.ple_norm_conv.ptr),
+                    static_cast<const float*>(lw.ple_conv1d.ptr),
+                    T, H, hc, eps, ps);
+            }
+
+            // Half 1: HC read -> GDN or QSA -> HC write
+            kernels::launch_rms_norm_grouped(b_R, static_cast<const float*>(lw.hc_attn_norm.ptr), b_xn, H, T * hc, hc, eps, ps);
+            kernels::launch_gemm(lw.hc_attn_down.type,   lw.hc_attn_down.ptr,   b_xn, b_lo,      T, hc_lr,  hc_dim, ps);
+            kernels::launch_gr_down_silu_batch(b_lo, T, hc_lr, hc, ps);
+            kernels::launch_gemm(lw.hc_attn_up.type,     lw.hc_attn_up.ptr,     b_lo, b_gate_hc, T, hc_dim, hc_lr,  ps);
+            kernels::launch_gr_pre_gated_batch(b_xn, b_gate_hc, b_mixed, T, H, hc, ps);
+            kernels::launch_gemm(lw.hc_attn_inject.type, lw.hc_attn_inject.ptr, b_xn, b_inj,     T, hc,     hc_dim, ps);
+            kernels::launch_f32_to_fp16_batch(b_mixed, e_x, T * H, ps);
+
+            if (lw.is_qsa) {
+                const int n_head = static_cast<int>(cfg.head_count);
+                const int n_kv   = static_cast<int>(cfg.head_count_kv);
+                const int hd     = static_cast<int>(cfg.key_length);
+                if (!exl3_mm(lw.attn_k, e_x, b_kraw, T) || !exl3_mm(lw.attn_v, e_x, b_vraw, T)) return false;
+                if (kv_int8_) {
+                    kernels::launch_qsa_k_norm_rope_append_batch_q8(b_kraw, b_vraw, static_cast<const float*>(lw.attn_k_norm.ptr),
+                                                                    k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
+                                                                    T, n_kv, hd, static_cast<int>(cfg.rope_dim),
+                                                                    pos0, max_seq_, cfg.rope_freq_base, eps, ps);
+                } else {
+                    kernels::launch_qsa_k_norm_rope_append_batch(b_kraw, b_vraw, static_cast<const float*>(lw.attn_k_norm.ptr),
+                                                                 k_cache_[l], v_cache_[l], T, n_kv, hd, static_cast<int>(cfg.rope_dim),
+                                                                 pos0, max_seq_, cfg.rope_freq_base, eps, ps);
+                }
+                if (!exl3_mm(lw.attn_q, e_x, b_qfull, T)) return false;
+                kernels::launch_qsa_q_norm_rope_batch(b_qfull, static_cast<const float*>(lw.attn_q_norm.ptr), b_qfp16,
+                                                      T, n_head, hd, static_cast<int>(cfg.rope_dim), pos0, cfg.rope_freq_base, eps, ps);
+                static const bool sparse_enabled = []() {
+                    const char* e = std::getenv("UKA_QSA_SPARSE");
+                    return !(e && e[0] == '0');
+                }();
+                const bool use_idx = sparse_enabled && lw.has_indexer && idx_k_cache_[l] != nullptr;
+                const int idx_hd = static_cast<int>(cfg.indexer_key_length);
+                const int idx_nh = static_cast<int>(cfg.indexer_head_count);
+                if (use_idx) {
+                    // EXL3 index_qk_proj emits [q(idx_nh*hd) | k(hd)] per token; split the slices.
+                    if (!exl3_mm(lw.idx_q_proj, e_x, e_idx, T)) return false;
+                    hipMemcpy2DAsync(S.idx_k_raw, size_t(idx_hd) * 4, e_idx + idx_nh * idx_hd,
+                                     size_t(idx_nh + 1) * idx_hd * 4, size_t(idx_hd) * 4, T, hipMemcpyDeviceToDevice, ps);
+                    kernels::launch_qsa_idx_k_norm_rope_pool_batch(
+                        S.idx_k_raw, static_cast<const float*>(lw.idx_k_norm.ptr), idx_k_cache_[l],
+                        T, idx_hd, static_cast<int>(cfg.rope_dim), pos0, cfg.rope_freq_base, eps, ps);
+                }
+                const int idx_budget = static_cast<int>(cfg.indexer_top_k);
+                if (kv_int8_ && use_idx && pos0 + T > idx_budget) {
+                    hipMemcpy2DAsync(S.idx_q_raw, size_t(idx_nh) * idx_hd * 4, e_idx,
+                                     size_t(idx_nh + 1) * idx_hd * 4, size_t(idx_nh) * idx_hd * 4, T, hipMemcpyDeviceToDevice, ps);
+                    kernels::launch_qsa_idx_q_norm_rope_batch(
+                        S.idx_q_raw, static_cast<const float*>(lw.idx_q_norm.ptr), S.idx_q_fp16,
+                        T, idx_nh, idx_hd, static_cast<int>(cfg.rope_dim), pos0, cfg.rope_freq_base, eps, ps);
+                    kernels::launch_qsa_idx_select_tiles(
+                        S.idx_q_fp16, idx_k_cache_[l], S.idx_tile_ids, S.idx_tile_cnt,
+                        T, pos0, idx_budget / 32, 8, 32, kernels::kMaxSparseTiles, ps);
+                    kernels::launch_qsa_prefill_attn_gated_q8_sparse(
+                        b_qfp16, b_qfull,
+                        k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
+                        S.idx_tile_ids, S.idx_tile_cnt, kernels::kMaxSparseTiles,
+                        b_attn, T, n_head, n_kv, hd, pos0, max_seq_, 1.0f / std::sqrt(float(hd)), ps);
+                } else if (kv_int8_) {
+                    kernels::launch_qsa_prefill_attn_gated_q8(b_qfp16, b_qfull,
+                                                              k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
+                                                              b_attn, T, n_head, n_kv, hd, pos0, max_seq_, 1.0f / std::sqrt(float(hd)), ps);
+                } else {
+                    kernels::launch_qsa_prefill_attn_gated(b_qfp16, b_qfull, k_cache_[l], v_cache_[l], b_attn,
+                                                           T, n_head, n_kv, hd, pos0, max_seq_, 1.0f / std::sqrt(float(hd)), ps);
+                }
+                kernels::launch_f32_to_fp16_batch(b_attn, e_x, T * n_head * hd, ps);
+                if (!exl3_mm(lw.attn_output, e_x, b_bout, T)) return false;
+            } else {
+                if (!exl3_mm(lw.attn_qkv, e_x, b_qkv, T)) return false;
+                kernels::launch_gdn_chunk_conv_silu_l2(gdn_conv_state_[l], b_qkv, static_cast<const float*>(lw.ssm_conv1d.ptr),
+                                                       b_h, T, 10240, h_k, Sd, eps, ps);
+                kernels::launch_gemm(lw.ssm_alpha.type, lw.ssm_alpha.ptr, b_mixed, b_alpha, T, h_v, H, ps);
+                kernels::launch_gemm(lw.ssm_beta.type,  lw.ssm_beta.ptr,  b_mixed, b_beta,  T, h_v, H, ps);
+                kernels::launch_gdn_chunk_alpha_beta_gate(b_alpha, static_cast<const float*>(lw.ssm_dt_bias.ptr),
+                                                          static_cast<const float*>(lw.ssm_a.ptr), b_beta, b_ggate, T, h_v, ps);
+                if (!exl3_mm(lw.attn_gate, e_x, b_z, T)) return false;
+                // The checkpoint stores q/k as h_k grouped heads; expand to the h_v
+                // value-head layout the chunked GDN kernel consumes, then append v.
+                for (int t = 0; t < T; ++t) {
+                    launch_exl3_expand_qk(b_h + size_t(t) * 10240, e_qkexp + size_t(t) * Cexp, h_k, h_v, Sd, ps);
+                }
+                hipMemcpy2DAsync(e_qkexp + 2 * V, size_t(Cexp) * 4, b_h + 2 * qk, size_t(10240) * 4,
+                                 size_t(V) * 4, T, hipMemcpyDeviceToDevice, ps);
+                kernels::launch_gdn_chunk_step_out_norm(gdn_state_[l], e_qkexp, b_ggate, b_beta, b_z,
+                                                        static_cast<const float*>(lw.ssm_norm.ptr), b_y,
+                                                        T, Cexp, h_v, h_v, Sd, eps, ps);
+                kernels::launch_f32_to_fp16_batch(b_y, e_x, T * V, ps);
+                if (!exl3_mm(lw.ssm_out, e_x, b_bout, T)) return false;
+            }
+            kernels::launch_gr_write_batch(b_R, b_bout, b_inj, T, H, hc, ps);
+
+            // Half 2: HC read -> Router -> grouped dual-GPU MoE -> HC write
+            kernels::launch_rms_norm_grouped(b_R, static_cast<const float*>(lw.hc_ffn_norm.ptr), b_xn, H, T * hc, hc, eps, ps);
+            kernels::launch_gemm(lw.hc_ffn_down.type,   lw.hc_ffn_down.ptr,   b_xn, b_lo,      T, hc_lr,  hc_dim, ps);
+            kernels::launch_gr_down_silu_batch(b_lo, T, hc_lr, hc, ps);
+            kernels::launch_gemm(lw.hc_ffn_up.type,     lw.hc_ffn_up.ptr,     b_lo, b_gate_hc, T, hc_dim, hc_lr,  ps);
+            kernels::launch_gr_pre_gated_batch(b_xn, b_gate_hc, b_mixed, T, H, hc, ps);
+
+            kernels::launch_gemm(lw.ffn_gate_inp.type, lw.ffn_gate_inp.ptr, b_mixed, b_rlogits, T, n_exp, H, ps);
+            kernels::launch_router_top10_batch(b_rlogits, to_d0(sh_rids), to_d0(sh_rw), T, n_exp, k_used, ps);
+            kernels::launch_f32_to_fp16_batch(b_mixed, b_xfp16, T * H, ps);
+            hipMemcpyAsync(sh_x_fp16, b_xfp16, size_t(T) * H * sizeof(__half), hipMemcpyDeviceToHost, ps);
+
+            // Inject + Shared Expert (EXL3) run while the host gathers expert rows below
+            kernels::launch_gemm(lw.hc_ffn_inject.type, lw.hc_ffn_inject.ptr, b_xn, b_inj, T, hc, hc_dim, ps);
+            if (!exl3_mm(lw.ffn_gate_shexp, e_x, b_sh_g, T) || !exl3_mm(lw.ffn_up_shexp, e_x, b_sh_u, T)) return false;
+            kernels::launch_swiglu(b_sh_g, b_sh_u, b_sh_g, T * FFN, ps);
+            kernels::launch_f32_to_fp16_batch(b_sh_g, e_x, T * FFN, ps);
+            if (!exl3_mm(lw.ffn_down_shexp, e_x, b_sh_out, T)) return false;
+            kernels::launch_shared_gate_scale_batch(b_mixed, static_cast<const float*>(lw.ffn_gate_inp_shexp.ptr), b_sh_out, T, H, ps);
+            hipStreamSynchronize(ps);
+
+            // Group routed (token, weight) pairs by expert: cold (8060S UMA) slices
+            // first, hot (R9700 VRAM) slices after — each expert gets one batched GEMM.
+            for (auto& b : buckets) b.clear();
+            for (int t = 0; t < T; ++t) tok_pairs[t].clear();
+            pair_src.clear();
+            pair_w.clear();
+            for (int t = 0; t < T; ++t) {
+                for (int j = 0; j < k_used; ++j) {
+                    const int eid = sh_rids[t * k_used + j];
+                    const float w = sh_rw[t * k_used + j];
+                    if (eid >= 0 && eid < n_exp) {
+                        ++expert_counts_[size_t(l) * n_exp + eid];
+                        buckets[eid].push_back({t, w});
+                    }
+                }
+            }
+            int pc = 0, ph = 0;
+            for (int eid = 0; eid < n_exp; ++eid) {
+                if (buckets[eid].empty()) continue;
+                if (lw.hot_slot[eid] >= 0) ph += static_cast<int>(buckets[eid].size());
+                else                       pc += static_cast<int>(buckets[eid].size());
+            }
+            const int P = pc + ph;
+            hot_slices.clear();
+            cold_slices.clear();
+            int c_off = 0, h_off = pc;
+            for (int eid = 0; eid < n_exp; ++eid) {
+                auto& b = buckets[eid];
+                if (b.empty()) continue;
+                const bool hot = lw.hot_slot[eid] >= 0;
+                const int p0 = hot ? h_off : c_off;
+                if (hot) { h_off += static_cast<int>(b.size()); hot_slices.push_back({eid, p0, static_cast<int>(b.size())}); }
+                else     { c_off += static_cast<int>(b.size()); cold_slices.push_back({eid, p0, static_cast<int>(b.size())}); }
+                int p = p0;
+                for (auto [tok, w] : b) {
+                    pair_src.push_back(tok);
+                    pair_w.push_back(w);
+                    tok_pairs[tok].push_back(p++);
+                }
+            }
+            if (expert_trace_fp_) {
+                std::fprintf(expert_trace_fp_, "prefill,%d,%d,%d,%d,%d,%d,%d,", pos0, T, l, ph, pc,
+                             static_cast<int>(hot_slices.size()), static_cast<int>(cold_slices.size()));
+                bool first = true;
+                for (int eid = 0; eid < n_exp; ++eid) {
+                    if (buckets[eid].empty()) continue;
+                    std::fprintf(expert_trace_fp_, "%s%d", (first ? "" : ";"), eid);
+                    first = false;
+                }
+                std::fputc('\n', expert_trace_fp_);
+            }
+            // Gather token activation rows -> contiguous per-expert slices (pinned)
+            parallel_elems(0, P, [&](size_t i) {
+                std::memcpy(sh_perm_x + i * H, sh_x_fp16 + size_t(pair_src[i]) * H, size_t(H) * sizeof(__half));
+            });
+
+            // 8060S Cold Experts first (overlaps R9700 hot work); everything is UMA.
+            if (pc > 0) {
+                if (!rt_.has_helper()) { err = "EXL3 cold experts require the 8060S helper"; return false; }
+                hipSetDevice(rt_.helper().id);
+                const __half* cx = to_d1(sh_perm_x);
+                float* cg = to_d1(sh_perm_g);
+                float* cu = to_d1(sh_perm_u);
+                __half* ch = to_d1(sh_perm_h);
+                __half* cxr = to_d1(sh_xr_c);
+                float* co = to_d1(sh_perm_out);
+                for (const Slice& sl : cold_slices) {
+                    const Exl3Expert& e = lw.exl3_experts[sl.eid];
+                    const __half* x = cx + size_t(sl.p0) * H;
+                    hipError_t st = exl3_gemm(e.gate, x, cg + size_t(sl.p0) * FFN, cxr, sl.m, hs);
+                    if (st == hipSuccess)
+                        st = exl3_gemm(e.up, x, cu + size_t(sl.p0) * FFN, cxr, sl.m, hs);
+                    if (!exl3_status(st, err)) { hipSetDevice(rt_.primary().id); return false; }
+                }
+                kernels::launch_swiglu(cg, cu, cg, pc * FFN, hs);
+                kernels::launch_f32_to_fp16_batch(cg, ch, pc * FFN, hs);
+                for (const Slice& sl : cold_slices) {
+                    const Exl3Expert& e = lw.exl3_experts[sl.eid];
+                    hipError_t st = exl3_gemm(e.down, ch + size_t(sl.p0) * FFN, co + size_t(sl.p0) * H, cxr, sl.m, hs);
+                    if (!exl3_status(st, err)) { hipSetDevice(rt_.primary().id); return false; }
+                }
+                hipSetDevice(rt_.primary().id);
+            }
+
+            // R9700 Hot Experts (VRAM intermediates, output into the pinned buffer)
+            if (ph > 0) {
+                const __half* hx = to_d0(sh_perm_x);
+                float* hg = b_hot_inter;
+                float* hu = e_hu;
+                __half* hh = e_hh;
+                float* ho = to_d0(sh_perm_out);
+                for (const Slice& sl : hot_slices) {
+                    const Exl3Expert& e = lw.exl3_experts[sl.eid];
+                    const __half* x = hx + size_t(sl.p0) * H;
+                    hipError_t st = exl3_gemm(e.gate, x, hg + size_t(sl.p0) * FFN, e_xr, sl.m, ps);
+                    if (st == hipSuccess)
+                        st = exl3_gemm(e.up, x, hu + size_t(sl.p0) * FFN, e_xr, sl.m, ps);
+                    if (!exl3_status(st, err)) return false;
+                }
+                kernels::launch_swiglu(hg + size_t(pc) * FFN, hu + size_t(pc) * FFN, hg + size_t(pc) * FFN, ph * FFN, ps);
+                kernels::launch_f32_to_fp16_batch(hg + size_t(pc) * FFN, hh + size_t(pc) * FFN, ph * FFN, ps);
+                for (const Slice& sl : hot_slices) {
+                    const Exl3Expert& e = lw.exl3_experts[sl.eid];
+                    hipError_t st = exl3_gemm(e.down, hh + size_t(sl.p0) * FFN, ho + size_t(sl.p0) * H, e_xr, sl.m, ps);
+                    if (!exl3_status(st, err)) return false;
+                }
+            }
+
+            hipStreamSynchronize(ps);
+            if (pc > 0) hipStreamSynchronize(hs);
+
+            // Weighted scatter-add expert outputs back to token rows (host, pinned)
+            parallel_elems(0, T, [&](size_t i) {
+                float* dst = sh_moe_out + i * H;
+                const auto& plist = tok_pairs[i];
+                if (plist.empty()) { std::memset(dst, 0, size_t(H) * sizeof(float)); return; }
+                for (size_t j = 0; j < plist.size(); ++j) {
+                    const int p = plist[j];
+                    const float w = pair_w[p];
+                    const float* src = sh_perm_out + size_t(p) * H;
+                    if (j == 0) for (int e2 = 0; e2 < H; ++e2) dst[e2] = w * src[e2];
+                    else        for (int e2 = 0; e2 < H; ++e2) dst[e2] += w * src[e2];
+                }
+            });
+            hipMemcpyAsync(b_hot_out, sh_moe_out, size_t(T) * H * sizeof(float), hipMemcpyHostToDevice, ps);
+            kernels::launch_add_fp32_to_fp32(b_sh_out, b_hot_out, T * H, ps);
+            kernels::launch_gr_write_batch(b_R, b_sh_out, b_inj, T, H, hc, ps);
+        }
+
+        // If MTP is loaded, sync MTP's KV cache on prompt tokens [offset .. offset + T - 1]
+        if (mtp_.is_loaded()) {
+            const int sync_end = (offset + T < n_tot) ? T : (T - 1);
+            if (sync_end > 0) {
+                if (!mtp_.prefill_kv_batch(token_ids.data() + offset + 1, b_R, pos0, sync_end, ps, err)) {
+                    return false;
+                }
+            }
+        }
+
+        cur_pos_ += T;
+        cached_tokens_.insert(cached_tokens_.end(), token_ids.begin() + offset, token_ids.begin() + offset + T);
+
+        if (suffix_drafter_) suffix_drafter_->append_tokens(token_ids.data() + offset, T);
+
+        // On the final chunk, copy the last token's R[4, H] into d_R_ and run LM Head -> Argmax/Sample!
+        if (offset + T >= n_tot) {
             hipMemcpyAsync(d_R_, b_R + size_t(T - 1) * hc_dim, size_t(hc_dim) * sizeof(float), hipMemcpyDeviceToDevice, ps);
             if (graphs_ready_) {
                 hipGraphLaunch(lm_graph_, ps);

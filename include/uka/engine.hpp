@@ -460,10 +460,17 @@ private:
         SharedBuffer shared;
         void *pfs_d0 = nullptr, *pfs_d1 = nullptr;
         float *c_inter = nullptr, *c_out_f32 = nullptr;
+        // EXL3-only extras (allocated when exl3_ is set):
+        __half *exl3_x = nullptr, *exl3_xr = nullptr; // fp16 GEMM input + rotated-x scratch
+        __half *exl3_hh = nullptr;                  // [max_pairs*FFN] hot-expert swiglu (down input)
+        float  *exl3_hu = nullptr;                  // [max_pairs*FFN] hot-expert up output
+        float  *exl3_qkexp = nullptr;               // [max_T*3*V] expanded GDN q/k + v rows
+        float  *exl3_idx = nullptr;                 // [max_T*(idx_nh+1)*idx_hd] combined indexer proj
     };
     PfScratch pf_scr_;
     void free_prefill_scratch();
     bool ensure_prefill_scratch(int max_T, std::string& err);
+    bool prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32_t& next_token, std::string& err);
     bool init_verify_scratch(int graph_T, std::string& err);
     void build_verify_graphs(int T);
     void destroy_verify_graphs();
