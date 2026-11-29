@@ -215,20 +215,129 @@ template <int Rate, bool Streaming = false> struct LaneCodes {
   }
 };
 
+// Per-lane register ring that keeps this lane's trellis window resident for
+// the next `depth` K-steps. The old LDS staging issued a global load and then
+// immediately stalled the whole wave on the dependent LDS store, exposing the
+// full DRAM latency every iteration; here each load's data is not consumed
+// for `depth` iterations, so all loads stay in flight without any LDS traffic
+// or wave syncs. Ring entry layout per tile (all word indices per-lane const):
+//   BitsX2<=8: {cur, prev} — the two words of the tail window (alignbit later)
+//   BitsX2>8 : {w0-1, w0, w0+1} — the three words spanning the lane's 8 states
+template <int BitsX2, bool Streaming = false> struct KPipe {
+  static constexpr int words = BitsX2 * 4;
+  static constexpr int nw = BitsX2 <= 8 ? 2 : 3;
+  static constexpr int depth = BitsX2 <= 8 ? 8 : 6;
+  uint32_t ring[depth][nw];
+  const uint32_t *tp;
+  size_t step;
+  int lane, ia, ib, ic, shift, e0, r0;
+
+  __device__ void init(Exl3Matrix w, int base, int n, int wave, int l,
+                       int limit, int k) {
+    lane = l;
+    if constexpr (BitsX2 <= 8) {
+      int end = (lane + 1) * BitsX2 * 4;
+      ia = (end - 1) / 32;
+      ib = ia ? ia - 1 : words - 1;
+      shift = (32 - end % 32) % 32;
+    } else {
+      int w0 = ((lane * 8 + 1) * BitsX2 - 2) / 64;
+      ia = w0 ? w0 - 1 : words - 1;
+      ib = w0;
+      ic = w0 + 1 == words ? 0 : w0 + 1;
+      e0 = lane * 4 * BitsX2;
+      r0 = ((lane * 8 + 1) * BitsX2 - 2) % 64;
+    }
+    step = size_t(w.rows) * BitsX2;
+    tp = static_cast<const uint32_t *>(w.trellis) +
+         (size_t((base + k) / 16) * (w.rows / 16) + n / 16 + wave % 8) * words;
+    const uint32_t *p = tp;
+#pragma unroll
+    for (int d = 0; d < depth; ++d, p += step)
+      if (k + d * 64 < limit)
+        fetch(p, ring[d]);
+  }
+
+  __device__ void fetch(const uint32_t *t, uint32_t *o) {
+    if constexpr (Streaming) {
+      o[0] = __builtin_nontemporal_load(t + ia);
+      o[1] = __builtin_nontemporal_load(t + ib);
+      if constexpr (nw > 2)
+        o[2] = __builtin_nontemporal_load(t + ic);
+    } else {
+      o[0] = t[ia];
+      o[1] = t[ib];
+      if constexpr (nw > 2)
+        o[2] = t[ic];
+    }
+  }
+
+  // Rotate the ring left one step, then load the tile `depth` steps out into
+  // the freed tail slot. All indices are compile-time constants so the ring
+  // stays in registers.
+  __device__ void advance(int k, int limit) {
+#pragma unroll
+    for (int d = 0; d + 1 < depth; ++d)
+#pragma unroll
+      for (int i = 0; i < nw; ++i)
+        ring[d][i] = ring[d + 1][i];
+    if (k + depth * 64 < limit)
+      fetch(tp + size_t(depth) * step, ring[depth - 1]);
+    tp += step;
+  }
+
+  __device__ uint32_t tail(const uint32_t *o) const {
+    return __builtin_amdgcn_alignbit(o[1], o[0], shift);
+  }
+
+  // BitsX2>8 state extraction: word_j - (w0-1) = 1 + (j*BitsX2 + r0)/64.
+  __device__ uint16_t state(const uint32_t *o, int j) const {
+    int e = e0 + (j + 1) * (BitsX2 / 2);
+    int jit = 1 + ((j * BitsX2 + r0) >> 6);
+    uint32_t cur = jit == 2 ? o[2] : o[1];
+    uint32_t prv = jit == 2 ? o[1] : o[0];
+    return __builtin_amdgcn_alignbit(prv, cur, (32 - e % 32) % 32);
+  }
+};
+
+// Register-ring twin of LaneCodes: state(j) is bitwise identical for both
+// rate families (BitsX2<=8 uses the shared-history head/tail pair).
+template <int BitsX2> struct WinCodes {
+  const uint32_t *o;
+  int lane, shift, e0, r0;
+  uint32_t head, tail;
+  const KPipe<BitsX2> *pipe;
+
+  __device__ void init() {
+    if constexpr (BitsX2 <= 8) {
+      tail = pipe->tail(o);
+      uint32_t prev = __shfl(tail, (lane + 31) % 32, 32);
+      head = (prev << (BitsX2 * 2)) |
+             ((tail >> (BitsX2 * 2)) & ((1u << (BitsX2 * 2)) - 1));
+    }
+  }
+  __device__ uint16_t state(int j) const {
+    if constexpr (BitsX2 <= 8)
+      return (j < 4 ? head : tail) >>
+             (2 * BitsX2 - (j % 4 + 1) * BitsX2 / 2);
+    return pipe->state(o, j);
+  }
+};
+
 // Reduces a [k0,k1) slice of the K dimension into raw dot products on wave 0
 // (four outputs per lane over the block's 128 rows). Callers apply the output
 // Hadamard and svh, both linear, so K-split partials sum correctly.
 template <int BitsX2, Exl3Codebook CB, bool Rotated = false,
           bool Streaming = false>
-__device__ float4 project(Exl3Matrix w, const half *x, int k0, int k1) {
+__device__ float4 project(Exl3Matrix w, const half *x, int k0, int k1,
+                          int bx = -1) {
   constexpr int waves = 32, chunk = waves * 128;
+  constexpr int depth = KPipe<BitsX2>::depth;
   __shared__ half input[chunk];
   __shared__ float partial[waves][16];
-  __shared__ uint4 staged[waves][2][BitsX2];
   int lane = threadIdx.x % 32, wave = threadIdx.x / 32;
-  int n = blockIdx.x * 128;
+  int n = (bx < 0 ? blockIdx.x : bx) * 128;
   float acc[2]{};
-  auto trellis = static_cast<const uint32_t *>(w.trellis);
   for (int base = k0; base < k1; base += chunk) {
     int col = base + wave * 128 + lane * 4;
     if (col < k1) {
@@ -248,28 +357,15 @@ __device__ float4 project(Exl3Matrix w, const half *x, int k0, int k1) {
     __syncthreads();
     int limit = min(chunk, k1 - base);
     // Eight waves cover 128 outputs. Each group of eight takes a K slice.
-    auto tile_at = [&](int k) {
-      return trellis + (size_t((base + k) / 16) * (w.rows / 16) + n / 16 +
-                        wave % 8) *
-                           (BitsX2 * 4);
-    };
     int k = (wave / 8) * 16;
-    // Each 16x16 tile holds BitsX2*4 words. Lane i copies its i-th uint4
-    // into a double-buffered LDS slot so the next step's wide loads issue
-    // before this step's decode instead of per-lane 4-byte trellis reads.
-    int buf = 0;
-    if (k < limit && lane < BitsX2)
-      staged[wave][0][lane] =
-          reinterpret_cast<const uint4 *>(tile_at(k))[lane];
-    __syncwarp();
+    KPipe<BitsX2> pipe;
+    pipe.init(w, base, n, wave, lane, limit, k);
     for (; k < limit; k += 64) {
-      if (k + 64 < limit && lane < BitsX2)
-        staged[wave][buf ^ 1][lane] =
-            reinterpret_cast<const uint4 *>(tile_at(k + 64))[lane];
-      // The MSB-first stream wraps within a tile. LaneCodes aligns its last
-      // 32 bits to the end of this lane's eight consecutive codes.
-      LaneCodes<BitsX2> codes(
-          reinterpret_cast<const uint32_t *>(staged[wave][buf]), lane);
+      WinCodes<BitsX2> codes{pipe.ring[0], lane, pipe.shift,
+                             pipe.e0,     pipe.r0,    {},
+                             {},
+                             &pipe};
+      codes.init();
 #pragma unroll
       for (int side = 0; side < 2; ++side) {
 #pragma unroll
@@ -284,9 +380,7 @@ __device__ float4 project(Exl3Matrix w, const half *x, int k0, int k1) {
               __builtin_amdgcn_fdot2(weights, values, acc[side], false);
         }
       }
-      buf ^= 1;
-      if (k + 64 < limit)
-        __syncwarp();
+      pipe.advance(k, limit);
     }
     __syncthreads();
   }
@@ -324,13 +418,12 @@ template <int BitsX2, Exl3Codebook CB, int MaxRows, bool Rotated = false,
 __device__ void project_rows(Exl3Matrix w, const half *const *x, int m, int k0,
                              int k1, Emit emit) {
   constexpr int waves = 32, chunk = waves * 128 / MaxRows;
+  constexpr int depth = KPipe<BitsX2>::depth;
   __shared__ half input[MaxRows][chunk];
   __shared__ float partial[waves][16];
-  __shared__ uint4 staged[waves][2][BitsX2];
   int lane = threadIdx.x % 32, wave = threadIdx.x / 32;
   int n = blockIdx.x * 128;
   float acc[MaxRows][2]{};
-  auto trellis = static_cast<const uint32_t *>(w.trellis);
   for (int base = k0; base < k1; base += chunk) {
     int limit = min(chunk, k1 - base);
     // All threads cooperatively stage every row's K slice via a linear index;
@@ -355,23 +448,15 @@ __device__ void project_rows(Exl3Matrix w, const half *const *x, int m, int k0,
     __syncthreads();
     // Same 16x16 tile decomposition as project(): each wave owns a disjoint
     // K residue class (wave/8) and a 16-output tile (wave%8).
-    auto tile_at = [&](int k) {
-      return trellis + (size_t((base + k) / 16) * (w.rows / 16) + n / 16 +
-                        wave % 8) *
-                           (BitsX2 * 4);
-    };
     int k = (wave / 8) * 16;
-    int buf = 0;
-    if (k < limit && lane < BitsX2)
-      staged[wave][0][lane] =
-          reinterpret_cast<const uint4 *>(tile_at(k))[lane];
-    __syncwarp();
+    KPipe<BitsX2> pipe;
+    pipe.init(w, base, n, wave, lane, limit, k);
     for (; k < limit; k += 64) {
-      if (k + 64 < limit && lane < BitsX2)
-        staged[wave][buf ^ 1][lane] =
-            reinterpret_cast<const uint4 *>(tile_at(k + 64))[lane];
-      LaneCodes<BitsX2> codes(
-          reinterpret_cast<const uint32_t *>(staged[wave][buf]), lane);
+      WinCodes<BitsX2> codes{pipe.ring[0], lane, pipe.shift,
+                             pipe.e0,     pipe.r0,    {},
+                             {},
+                             &pipe};
+      codes.init();
 #pragma unroll
       for (int side = 0; side < 2; ++side) {
 #pragma unroll
@@ -391,9 +476,7 @@ __device__ void project_rows(Exl3Matrix w, const half *const *x, int m, int k0,
           }
         }
       }
-      buf ^= 1;
-      if (k + 64 < limit)
-        __syncwarp();
+      pipe.advance(k, limit);
     }
     __syncthreads();
   }
@@ -485,6 +568,32 @@ __global__ void fused_part(Exl3Matrix w, const half *x, float *part,
     dst[i] = v[i] * float(static_cast<const half *>(w.svh)[col + i]);
 }
 
+// Two same-shape EXL3 projections over the same input in one launch:
+// blockIdx.x < w0.rows/128 selects w0/part0, the rest select w1/part1.
+// Each block runs the identical fused_part body, so results are bitwise
+// identical to two separate fused_part launches.
+template <int BitsX2, Exl3Codebook CB>
+__global__ void fused_part_pair(Exl3Matrix w0, Exl3Matrix w1, const half *x,
+                                float *part0, float *part1, int kslice,
+                                int m) {
+  int hx = w0.rows / 128;
+  bool second = blockIdx.x >= hx;
+  Exl3Matrix w = second ? w1 : w0;
+  float *part = second ? part1 : part0;
+  int bx = second ? blockIdx.x - hx : blockIdx.x;
+  int k0 = blockIdx.z * kslice;
+  int k1 = min(w.cols, k0 + kslice);
+  float4 v = project<BitsX2, CB, false, false>(
+      w, x + size_t(blockIdx.y) * w.cols, k0, k1, bx);
+  if (threadIdx.x >= 32)
+    return;
+  v = rotate128(v, threadIdx.x);
+  int col = bx * 128 + threadIdx.x * 4;
+  float *dst = part + (size_t(blockIdx.z) * m + blockIdx.y) * w.rows + col;
+  for (int i = 0; i < 4; ++i)
+    dst[i] = v[i] * float(static_cast<const half *>(w.svh)[col + i]);
+}
+
 __global__ void fused_reduce(const float *part, float *y, int splits, int m,
                              int rows) {
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -495,6 +604,27 @@ __global__ void fused_reduce(const float *part, float *y, int splits, int m,
   for (int s = 0; s < splits; ++s)
     acc += base[size_t(s) * m * rows];
   y[idx] = acc;
+}
+
+// Paired counterpart of fused_reduce: the flattened index covers y0's
+// m*rows0 elements then y1's; per-element summation order is unchanged.
+__global__ void fused_reduce_pair(const float *part0, const float *part1,
+                                  float *y0, float *y1, int splits, int m,
+                                  int rows0, int rows1) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  int n0 = m * rows0;
+  bool second = idx >= n0;
+  const float *part = second ? part1 : part0;
+  float *y = second ? y1 : y0;
+  int rows = second ? rows1 : rows0;
+  int i = second ? idx - n0 : idx;
+  if (i >= m * rows)
+    return;
+  const float *base = part + size_t(i / rows) * rows + i % rows;
+  float acc = 0.f;
+  for (int s = 0; s < splits; ++s)
+    acc += base[size_t(s) * m * rows];
+  y[i] = acc;
 }
 
 template <bool Rotated = false, bool Streaming = false>
@@ -812,6 +942,42 @@ int pick_splits(int blocks, int cols, int target = 160) {
 
 float *moe_buffer(size_t floats);
 
+// Shared-expert gate+up style fusion: one fused_part_pair + one
+// fused_reduce_pair replace two (fused_part + fused_reduce) pairs while
+// producing bitwise-identical outputs to the separate launches. Requires
+// equal bits_x2/cols and equal auto-computed split counts so the K slices
+// match what each matrix would get alone (env overrides apply equally to
+// both, so they keep equality too).
+template <Exl3Codebook CB>
+hipError_t launch_fused_pair(Exl3Matrix w0, Exl3Matrix w1, const half *x,
+                             float *y0, float *y1, int m, hipStream_t s) {
+  int s0 = pick_splits(w0.rows / 128, w0.cols);
+  int s1 = pick_splits(w1.rows / 128, w1.cols);
+  if (s0 != s1)
+    return hipErrorInvalidValue;
+  int splits = s0;
+  if (const char *e = getenv("UKA_SPLITS"))
+    splits = atoi(e) < 1 ? 1 : atoi(e);
+  int kslice = ((w0.cols + splits - 1) / splits + 127) / 128 * 128;
+  unsigned z = (w0.cols + kslice - 1) / kslice;
+  if (z < 2)
+    return hipErrorInvalidValue; // unsplittable: caller runs two fused<>
+  float *buf = moe_buffer(size_t(z) * m * (w0.rows + w1.rows));
+  if (!buf)
+    return hipErrorMemoryAllocation;
+  float *part0 = buf;
+  float *part1 = buf + size_t(z) * m * w0.rows;
+  dispatch_rate(w0.bits_x2(), [&]<int Rate>() {
+    fused_part_pair<Rate, CB>
+        <<<dim3(w0.rows / 128 + w1.rows / 128, m, z), 1024, 0, s>>>(
+            w0, w1, x, part0, part1, kslice, m);
+  });
+  int n = m * (w0.rows + w1.rows);
+  fused_reduce_pair<<<(unsigned(n) + 255) / 256, 256, 0, s>>>(
+      part0, part1, y0, y1, z, m, w0.rows, w1.rows);
+  return hipGetLastError();
+}
+
 template <Exl3Codebook CB>
 void launch_fused(Exl3Matrix w, const half *x, float *y, int m, hipStream_t s) {
   // Split count is fixed as if m==1 so a batched call produces bitwise the
@@ -849,12 +1015,17 @@ void launch_fused(Exl3Matrix w, const half *x, float *y, int m, hipStream_t s) {
 float *moe_buffer(size_t floats) {
   static float *buf[16];
   static size_t cap[16];
+  // Retired buffers must stay allocated: kernel args baked into captured HIP
+  // graphs still hold their addresses, and freeing would let the allocator
+  // hand those pages to a new buffer that graph replays then corrupt.
+  static float *retired[16][64];
+  static int nret[16];
   int dev;
   if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 16)
     return nullptr;
   if (cap[dev] < floats) {
-    if (buf[dev])
-      hipFree(buf[dev]);
+    if (buf[dev] && nret[dev] < 64)
+      retired[dev][nret[dev]++] = buf[dev];
     if (hipMalloc(&buf[dev], floats * sizeof(float)) != hipSuccess) {
       buf[dev] = nullptr;
       cap[dev] = 0;
@@ -1116,6 +1287,27 @@ hipError_t launch_exl3_gemv_f16(Exl3Matrix w, const half *x, float *y,
                                 half *scratch, int m, hipStream_t s) {
   return launch(false, w, x, y, scratch, m, s);
 }
+hipError_t launch_exl3_gemv_f16_pair(Exl3Matrix w0, Exl3Matrix w1,
+                                     const half *x, float *y0, float *y1,
+                                     half *scratch, int m, hipStream_t s) {
+  if (!w0.valid() || !w1.valid() || !x || !y0 || !y1 || !scratch || m < 1 ||
+      m > 8 || w0.bits_x2() != w1.bits_x2() || w0.cb != w1.cb ||
+      w0.cols != w1.cols || w0.rows % 128 || w1.rows % 128 || w0.cols % 128)
+    return hipErrorInvalidValue;
+  hipError_t st;
+  if (w0.cb == Exl3Codebook::MUL1)
+    st = launch_fused_pair<Exl3Codebook::MUL1>(w0, w1, x, y0, y1, m, s);
+  else if (w0.cb == Exl3Codebook::MCG)
+    st = launch_fused_pair<Exl3Codebook::MCG>(w0, w1, x, y0, y1, m, s);
+  else
+    st = launch_fused_pair<Exl3Codebook::ThreeInst>(w0, w1, x, y0, y1, m, s);
+  if (st != hipErrorInvalidValue)
+    return st;
+  st = launch(false, w0, x, y0, scratch, m, s);
+  if (st == hipSuccess)
+    st = launch(false, w1, x, y1, scratch, m, s);
+  return st;
+}
 hipError_t launch_exl3_gemm_wmma(Exl3Matrix w, const half *x, float *y,
                                  half *scratch, int m, hipStream_t s) {
   return launch(true, w, x, y, scratch, m, s);
@@ -1204,4 +1396,9 @@ hipError_t launch_exl3_moe_grouped_down_weighted(
       part, tpair, trw, grp, splits, T, k_used, pairs, hidden, y);
   return hipGetLastError();
 }
+
+// Pre-grow the per-device scratch before HIP graph capture: any realloc
+// inside capture (or after pointers were baked into captured kernels) would
+// leave graphs replaying into a stale/moved allocation.
+void exl3_moe_reserve(size_t floats) { (void)moe_buffer(floats); }
 } // namespace uka

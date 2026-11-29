@@ -1406,6 +1406,21 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
                      n_layers*n_exp_cfg, 100.0*slots/(n_layers*n_exp_cfg));
     }
     kernels::set_uka_q8_x_scratch(d_x_q8_, d_x_d_);
+    if (exl3_) {
+        // Grow the shared MoE/partial scratch to its worst case BEFORE graph
+        // capture: a realloc during/after capture would leave captured kernel
+        // args pointing at freed or graph-pool memory.
+        const size_t pairs_max = size_t(kMaxVerifyT) * cfg.expert_used_count;
+        const size_t reserve = std::max(
+            2 * size_t(32) * pairs_max * size_t(FFN),   // grouped gate/up
+            size_t(32) * pairs_max * size_t(H));         // grouped down
+        exl3_moe_reserve(reserve);
+        if (rt_.has_helper()) {
+            hipSetDevice(rt_.helper().id);
+            exl3_moe_reserve(reserve);
+            hipSetDevice(rt_.primary().id);
+        }
+    }
     reset_state();
     build_graphs();
     std::fprintf(stderr, "[uka] Model ready (HIP Graphs: %s).\n", graphs_ready_ ? "ON" : "OFF");
@@ -1599,8 +1614,17 @@ void UkaEngine::record_layer_shared(int l, hipStream_t ps) {
         kernels::launch_shared_gate_up_swiglu_q8_1(lw.ffn_gate_shexp.ptr, lw.ffn_up_shexp.ptr,
                                                    d_x_q8_1_, d_sh_gate_, FFN, H, ps);
     } else {
-        project(lw.ffn_gate_shexp, d_mixed_, d_sh_gate_, FFN, H, ps);
-        project(lw.ffn_up_shexp,   d_mixed_, d_sh_up_,   FFN, H, ps);
+        if (exl3_ && lw.ffn_gate_shexp.matrix.valid() && lw.ffn_up_shexp.matrix.valid()) {
+            // Single fp16 conversion + one fused pair launch instead of two
+            // conversions and two independent project() launches.
+            kernels::launch_f32_to_fp16(d_mixed_, exl3_input_, H, ps);
+            auto input = reinterpret_cast<_Float16*>(exl3_input_);
+            launch_exl3_gemv_f16_pair(lw.ffn_gate_shexp.matrix, lw.ffn_up_shexp.matrix,
+                                      input, d_sh_gate_, d_sh_up_, input, 1, ps);
+        } else {
+            project(lw.ffn_gate_shexp, d_mixed_, d_sh_gate_, FFN, H, ps);
+            project(lw.ffn_up_shexp,   d_mixed_, d_sh_up_,   FFN, H, ps);
+        }
         kernels::launch_swiglu(d_sh_gate_, d_sh_up_, d_sh_gate_, FFN, ps);
     }
     project(lw.ffn_down_shexp, d_sh_gate_, d_sh_out_, H, FFN, ps);

@@ -68,6 +68,14 @@ hipError_t launch_exl3_gemv_f16(Exl3Matrix w, const _Float16 *x, float *y,
 hipError_t launch_exl3_gemm_wmma(Exl3Matrix w, const _Float16 *x, float *y,
                                  _Float16 *scratch, int m,
                                  hipStream_t stream = nullptr);
+// Fused pair: two same-geometry EXL3 projections over the same input in a
+// single launch set. Outputs are bitwise identical to two gemv_f16 calls.
+// Falls back internally to separate launches when the pair cannot share a
+// K-split grid (mismatched splits or unsplittable shapes).
+hipError_t launch_exl3_gemv_f16_pair(Exl3Matrix w0, Exl3Matrix w1,
+                                     const _Float16 *x, float *y0, float *y1,
+                                     _Float16 *scratch, int m,
+                                     hipStream_t stream = nullptr);
 // Single-token, active experts in router order. All arrays reside on device.
 // Matrices must use 2.0 or 2.5 bpw MUL1, gate/up [ffn,hidden], down
 // [hidden,ffn], with dimensions divisible by 128. Scratch holds count*ffn
@@ -105,4 +113,8 @@ hipError_t launch_exl3_moe_grouped_down_weighted(
     const int32_t *splits, int groups, int pairs, int splits_max, int hidden,
     const _Float16 *scratch, const int32_t *tpair, const float *trw, int T,
     int k_used, float *y, hipStream_t stream = nullptr);
+// Pre-grows the lazily sized shared MoE/partial scratch on the current device.
+// Must be called before HIP graph capture so no allocation can ever move a
+// pointer baked into captured kernel arguments.
+void exl3_moe_reserve(size_t floats);
 } // namespace uka
