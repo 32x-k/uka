@@ -34,6 +34,7 @@ set(UKA_HIP_SOURCES
     src/kernels/gemv_q.hip
     src/kernels/splitk_attn.hip
     src/kernels/qwen4_ops.hip
+    src/kernels/treewy_gdn_ops.hip
     src/kernels/prefill_ops.hip
     src/kernels/mtp_ops.hip
     src/kernels/dflash2_ops.hip
@@ -97,3 +98,17 @@ target_compile_options(uka-suffix-test PRIVATE -O3 -Wall -Wextra)
 add_executable(uka-bandit-test src/bandit_spec_test.cpp)
 target_include_directories(uka-bandit-test PRIVATE include)
 target_compile_options(uka-bandit-test PRIVATE -O3 -Wall -Wextra)
+
+# DForkTree core (TreeSpec + fork-aware builder + suffix PMI) CPU oracle test
+add_executable(uka-dforktree-test src/dforktree_test.cpp src/dforktree.cpp src/tree_spec.cpp)
+target_include_directories(uka-dforktree-test PRIVATE include)
+target_compile_options(uka-dforktree-test PRIVATE -O3 -Wall -Wextra -Werror)
+
+# Single-Sequence Checkpoint Cache store test (header-only, CPU-only)
+add_executable(uka-ckpt-test src/checkpoint_cache_test.cpp)
+target_include_directories(uka-ckpt-test PRIVATE include)
+target_compile_options(uka-ckpt-test PRIVATE -O3 -Wall -Wextra)
+
+add_executable(uka-treewy-gdn-test src/treewy_gdn_test.cpp)
+target_compile_options(uka-treewy-gdn-test PRIVATE ${UKA_COMMON_FLAGS})
+target_link_libraries(uka-treewy-gdn-test PRIVATE uka_core)

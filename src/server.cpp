@@ -575,6 +575,15 @@ int run_http_server(UkaEngine& engine, const ServerConfig& cfg) {
             }
         }
 
+        // Optional checkpoint save key: after prefill the committed state is
+        // snapshotted to RAM under this key (UKA_CKPT_MAX_MB-bounded, LRU-evicted).
+        // Restore is automatic: prefill_tokens_cached picks the stored checkpoint
+        // with the longest prompt prefix when it beats the live KV state.
+        std::string ckpt_key;
+        if (const JsonVal* v = root.get("checkpoint_key"); v && v->type == JsonVal::String) {
+            ckpt_key = v->sval;
+        }
+
         engine.set_sampling(sp);
         const int prompt_tokens = static_cast<int>(prompt_ids.size());
         if (prompt_tokens >= engine.max_seq()) {
@@ -600,6 +609,19 @@ int run_http_server(UkaEngine& engine, const ServerConfig& cfg) {
         }
         auto t_pf1 = std::chrono::steady_clock::now();
         const double pf_ms = std::chrono::duration<double, std::milli>(t_pf1 - t_pf0).count();
+
+        // Explicit ("checkpoint_key") or env-gated (UKA_CKPT_AUTOSAVE=1) RAM snapshot
+        // of the post-prefill state. next_tok is stored as the exact-match hint.
+        static const bool ckpt_autosave = []() {
+            const char* e = std::getenv("UKA_CKPT_AUTOSAVE");
+            return e && e[0] == '1';
+        }();
+        if (!ckpt_key.empty() || ckpt_autosave) {
+            std::string ck_err;
+            if (!engine.save_checkpoint(ckpt_key, ck_err, next_tok, !vis_injs.empty())) {
+                std::fprintf(stderr, "[uka-server] checkpoint save failed: %s\n", ck_err.c_str());
+            }
+        }
 
         if (stream) {
             const char* sse_hdr =
@@ -720,6 +742,15 @@ int run_http_server(UkaEngine& engine, const ServerConfig& cfg) {
                 ",\"total_tokens\":" + std::to_string(prompt_tokens + generated) +
                 "},\"timings\":" + std::string(tbuf) + "}";
             send_http_json(cfd, 200, "OK", resp);
+        }
+
+        // UKA_CKPT_AUTOSAVE=1: also snapshot prompt+generated state so the next
+        // multi-turn request prefix-matches (committed tokens = prompt + reply).
+        if (ckpt_autosave && client_alive) {
+            std::string ck_err;
+            if (!engine.save_checkpoint("", ck_err, next_tok, !vis_injs.empty())) {
+                std::fprintf(stderr, "[uka-server] checkpoint save failed: %s\n", ck_err.c_str());
+            }
         }
 
         std::fprintf(stderr, "[uka-server] #%llu POST /v1/chat/completions | prompt=%d (cache_hit=%d) | gen=%d | pf=%.0fms | dec=%.2f tok/s | stream=%d\n",
