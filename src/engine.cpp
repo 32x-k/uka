@@ -1015,7 +1015,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
                 }
                 std::lock_guard<std::mutex> lk(shard_regs_mu[s]);
                 shard_regs[s].push_back({ptr, dev_p, len});
-                if (shard_regs[s].size() == shard_nchunks[s]) {
+                if (shard_regs[s].size() == size_t(shard_nchunks[s])) {
                     std::fprintf(stderr, "[uka] shard %zu pin done (%.1fs)\n", s,
                                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t_upload_start).count());
                     std::fflush(stderr);
@@ -5010,23 +5010,50 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
     double t0 = prof ? now_ms() : 0.0;
 
     if (dflash2_.is_loaded() || (suffix_drafter_ && !mtp_.is_loaded())) {
-        std::vector<int32_t> drafts;
+        // BanditSpec online (drafter, draft_len) controller (UKA_BANDIT_SPEC=0
+        // restores the fixed heuristic policy below).
+        const char* bandit_env = std::getenv("UKA_BANDIT_SPEC");
+        const bool bandit_on = !bandit_env || bandit_env[0] != '0';
+
+        DraftResult proposal;
         if (suffix_drafter_) {
             // cur_tok is the pending target prediction, just beyond the cached prefix.
             std::array<int32_t, 32> recent;
             const size_t n = std::min(cached_tokens_.size(), recent.size() - 1);
             std::copy_n(cached_tokens_.end() - n, n, recent.begin());
             recent[n] = cur_tok;
-            auto proposal = suffix_drafter_->speculate(recent.data(), n + 1, std::min(kSuffixDraftLimit, avail - 1));
-            if (!dflash2_.is_loaded() || (proposal.expected_accept >= 1.5f && proposal.match_len >= 4)) {
-                drafts = std::move(proposal.tokens);
+            proposal = suffix_drafter_->speculate(recent.data(), n + 1, std::min(kSuffixDraftLimit, avail - 1));
+        }
+
+        BanditSpecController::Arm barm{BanditSpecController::Drafter::None, 0};
+        const double bt0 = bandit_on ? now_ms() : 0.0;
+        if (bandit_on) {
+            barm = bandit_spec_.select(!proposal.tokens.empty(),
+                                       static_cast<int>(proposal.tokens.size()),
+                                       dflash2_.is_loaded());
+            if (barm.mode == BanditSpecController::Drafter::None) {
+                if (!decode_one()) return false;
+                bandit_spec_.update(barm, 1, now_ms() - bt0);
+                return true;
             }
         }
 
+        std::vector<int32_t> drafts;
         std::vector<float> confs;
+        if (bandit_on) {
+            if (barm.mode == BanditSpecController::Drafter::Suffix) {
+                // select() only offers Suffix arms that fit the observed match.
+                const int k = std::min<int>(barm.draft_len, proposal.tokens.size());
+                drafts.assign(proposal.tokens.begin(), proposal.tokens.begin() + k);
+            }
+        } else if (suffix_drafter_ &&
+                   (!dflash2_.is_loaded() || (proposal.expected_accept >= 1.5f && proposal.match_len >= 4))) {
+            drafts = std::move(proposal.tokens);
+        }
+
         if (drafts.empty()) {
-            if (!dflash2_.is_loaded()) return decode_one();
-            const int limit = std::min(dflash2_n_draft_, avail - 1);
+            if (!dflash2_.is_loaded()) return decode_one(); // under bandit, select() only yields feasible arms
+            const int limit = std::max(1, std::min(bandit_on ? barm.draft_len : dflash2_n_draft_, avail - 1));
             if (!dflash2_.draft_block(limit, pos0, cur_tok, drafts, confs, ps, err)) return false;
         }
         double t1 = prof ? now_ms() : 0.0;
@@ -5138,6 +5165,13 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
                              confs.empty() ? "suffix" : "dflash2", df_step_cnt, n_acc, K, t4 - t0, t1 - t0, t2 - t1, t3 - t2, t4 - t3);
                 std::fflush(stderr);
             }
+        }
+        if (bandit_on) {
+            // Sync so the async rollback/commit tail is priced into the reward.
+            // The selected arm is reported (not the realized K): per-step
+            // confidence trimming is part of the arm's policy.
+            hipStreamSynchronize(ps);
+            bandit_spec_.update(barm, n_acc + 1, now_ms() - bt0);
         }
         out_n_draft = K;
         out_n_acc = n_acc;

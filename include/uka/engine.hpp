@@ -1,4 +1,5 @@
 #pragma once
+#include "uka/bandit_spec.hpp"
 #include "uka/dflash2.hpp"
 #include "uka/gguf.hpp"
 #include "uka/exl3.hpp"
@@ -374,6 +375,12 @@ private:
     DFlash2Drafter dflash2_;
     std::unique_ptr<SuffixDrafter> suffix_drafter_;
     static constexpr int kSuffixDraftLimit = 7;
+    // BanditSpec online (drafter, draft_len) controller for the DFlash2/Suffix
+    // path (UKA_BANDIT_SPEC=0 restores the fixed heuristic policy). Learned arm
+    // stats intentionally persist across reset_state(): the discounted EMA
+    // re-adapts to a new content regime within ~20 steps, so re-measuring every
+    // arm on each prompt reset is wasted exploration.
+    BanditSpecController bandit_spec_;
     VisionEncoder vision_;
     int mtp_n_draft_ = 3;
     int dflash2_n_draft_ = 7;
