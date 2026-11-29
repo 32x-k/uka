@@ -2073,6 +2073,386 @@ hipError_t launch_exl3_pf_moe_stage(
 }
 
 // ============================================================================
+// Fused gate+up prefill MoE stage: same per-pair math as two
+// launch_exl3_pf_moe_stage calls (which=0 gate -> y_g, which=1 up -> y_u) but
+// the input row is read once in the prep pass and every gemm kernel carries
+// dual accumulators so gate and up tiles decode+mma in one launch. When an
+// expert's gate.suh == up.suh the rotated inputs are identical: prep skips
+// the xr_u row and the gemm kernels reuse the gate fragment.
+// ============================================================================
+
+// Per-row rotated-input write shared by gmoe_prep_x2: mode 0 packs fp8 with a
+// per-row peak scale (gfx1201), mode 1 writes fp16-rotated halves.
+__device__ inline void gmoe_prep_row(int mode, const Exl3Matrix &w, int p,
+                                     const half *x, half *xr, int k, int lane,
+                                     int wave, int waves) {
+  const half *suh = static_cast<const half *>(w.suh);
+#if defined(__gfx1201__)
+  if (mode == 0) {
+    __shared__ float maxima[8];
+    const size_t row = size_t(p) * k;
+    auto packed = reinterpret_cast<uint8_t *>(xr + row);
+    auto transform = [&](int col) {
+      float4 v;
+      for (int i = 0; i < 4; ++i)
+        v[i] = float(x[row + col + i]) * float(suh[col + i]);
+      return rotate128(v, lane);
+    };
+    float peak = 0;
+    for (int col = threadIdx.x * 4; col < k; col += 1024) {
+      auto v = transform(col);
+      for (int i = 0; i < 4; ++i)
+        peak = fmaxf(peak, fabsf(v[i]));
+    }
+    for (int step = 16; step; step /= 2)
+      peak = fmaxf(peak, __shfl_xor(peak, step, 32));
+    if (!lane)
+      maxima[wave] = peak;
+    __syncthreads();
+    peak = 0;
+    for (float v : maxima)
+      peak = fmaxf(peak, v);
+    float scale = peak ? peak / 448.f : 1.f;
+    if (!threadIdx.x)
+      *reinterpret_cast<float *>(packed + k) = scale / weight_scale;
+    for (int col = threadIdx.x * 4; col < k; col += 1024) {
+      auto v = transform(col) / scale;
+      int pair = __builtin_amdgcn_cvt_pk_fp8_f32(v[0], v[1], 0, false);
+      int quad = __builtin_amdgcn_cvt_pk_fp8_f32(v[2], v[3], pair, true);
+      __builtin_memcpy(packed + col, &quad, sizeof(quad));
+    }
+    __syncthreads();
+    return;
+  }
+#endif
+  for (int tile = wave; tile * 128 < k; tile += waves) {
+    const int col = tile * 128 + lane * 4;
+    float4 v;
+    for (int i = 0; i < 4; ++i)
+      v[i] = float(x[size_t(p) * k + col + i]) * float(suh[col + i]);
+    v = rotate128(v, lane);
+    for (int i = 0; i < 4; ++i)
+      xr[size_t(p) * k + col + i] = v[i];
+  }
+}
+
+// Fused prep: x read once, both rotations emitted. xr_u[p] is left unwritten
+// when gate.suh == up.suh — the fused gemm kernels check the same predicate
+// and source the up fragment from xr_g, so stale xr_u bytes are never read.
+__global__ void gmoe_prep_x2(const Exl3Expert *experts, const int32_t *grp,
+                             const int32_t *path, const int32_t *hdr,
+                             int chunk, const half *x, half *xr_g, half *xr_u,
+                             int k) {
+  int lo, hi;
+  moe_slot_range(hdr, chunk, lo, hi);
+  for (int p = lo + blockIdx.x; p < hi; p += gridDim.x) {
+  const int mode = path[p];
+  if (mode >= 2) // 2=fused (no prep), 3=handled per-slice (cold m==16/64)
+    continue;
+  const Exl3Expert &e = experts[grp[p]];
+  const int lane = threadIdx.x % 32, wave = threadIdx.x / 32;
+  const int waves = blockDim.x / 32;
+  gmoe_prep_row(mode, e.gate, p, x, xr_g, k, lane, wave, waves);
+  if (e.up.suh != e.gate.suh)
+    gmoe_prep_row(mode, e.up, p, x, xr_u, k, lane, wave, waves);
+  }
+}
+
+// Fused fp8 tiled_gemm (m>=16): dual accumulators — each decoded weight tile
+// feeds up to 4 stacked 16-row tiles of BOTH projections. Per-row acc order
+// matches gmoe_tiled_fp8 bitwise; tasks where only one matrix matches BitsX2
+// run that side alone, so rate-mismatched (gate,up) pairs stay covered.
+template <int BitsX2>
+__global__ void gmoe_tiled_fp8_gu(const Exl3Expert *experts,
+                                  const int32_t *tasks, const int32_t *hdr,
+                                  const half *xg, const half *xu, float *yg,
+                                  float *yu) {
+#if defined(__gfx1201__)
+  for (int ti = blockIdx.y; ti < hdr[kMoeNa]; ti += gridDim.y) {
+  const int32_t *t = tasks + ti * 3;
+  const Exl3Expert &e = experts[t[0]];
+  const Exl3Matrix w[2] = {e.gate, e.up};
+  const bool en[2] = {w[0].bits_x2() == BitsX2, w[1].bits_x2() == BitsX2};
+  if (!en[0] && !en[1])
+    continue;
+  const int first_row = t[1], m_end = t[1] + t[2];
+  constexpr int waves = 8;
+  __shared__ union {
+    uint8_t tile[2][waves][16][16];
+    float partial[2][waves][256];
+  } lds;
+  int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
+  int col = lane % 16, base = lane / 16 * (16 - fragment_size);
+  float8 acc[2][4]{};
+  const half *xs[2] = {xg, e.up.suh == e.gate.suh ? xg : xu};
+  for (int k = wave * 16; k < w[0].cols; k += waves * 16) {
+    for (int wq = 0; wq < 2; ++wq) {
+      if (!en[wq])
+        continue;
+      auto tile = static_cast<const uint32_t *>(w[wq].trellis) +
+                  (size_t(k / 16) * (w[wq].rows / 16) + blockIdx.x) *
+                      (BitsX2 * 4);
+      LaneCodes<BitsX2> codes(tile, lane);
+      for (int j = 0; j < 8; ++j) {
+        uint16_t state = codes.state(j);
+        lds.tile[wq][wave][lane / 4 + (j / 4) * 8]
+                [lane % 4 * 2 + j % 2 + (j % 4 / 2) * 8] =
+            mul1_lut.code[__builtin_amdgcn_sad_u8(state * 0x83dcd12du, 0, 0)];
+      }
+    }
+    __syncthreads();
+    for (int wq = 0; wq < 2; ++wq) {
+      if (!en[wq])
+        continue;
+      int2_frag b;
+      __builtin_memcpy(&b, &lds.tile[wq][wave][col][base], sizeof(b));
+      for (int g = 0; g < 4 && first_row + g * 16 < m_end; ++g) {
+        int row = first_row + g * 16 + col;
+        int2_frag a{};
+        if (row < m_end)
+          __builtin_memcpy(
+              &a,
+              reinterpret_cast<const uint8_t *>(xs[wq] + size_t(row) * w[wq].cols) +
+                  k + base,
+              sizeof(a));
+        acc[wq][g] =
+            __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, acc[wq][g]);
+      }
+    }
+    __syncthreads();
+  }
+  for (int wq = 0; wq < 2; ++wq) {
+    if (!en[wq])
+      continue;
+    float *y = wq ? yu : yg;
+    for (int g = 0; g < 4 && first_row + g * 16 < m_end; ++g) {
+      for (int i = 0; i < 8; ++i)
+        lds.partial[wq][wave][fragment_row(lane, i) * 16 + col] = acc[wq][g][i];
+      __syncthreads();
+      float sum = 0;
+      for (int j = 0; j < waves; ++j)
+        sum += lds.partial[wq][j][threadIdx.x];
+      int row = first_row + g * 16 + threadIdx.x / 16;
+      if (row < m_end) {
+        sum *= *reinterpret_cast<const float *>(xs[wq] +
+                                                size_t(row) * w[wq].cols +
+                                                w[wq].cols / 2);
+        y[size_t(row) * w[wq].rows + blockIdx.x * 16 + threadIdx.x % 16] = sum;
+      }
+      __syncthreads();
+    }
+  }
+  }
+#endif
+}
+
+// Fused gemm path (8..15-row slices): same dual-accumulator scheme as
+// gmoe_tiled_fp8_gu for the 32-thread gmoe_gemm shape.
+__global__ void gmoe_gemm_gu(const Exl3Expert *experts, const int32_t *tasks,
+                             const int32_t *hdr, int chunk, const half *xg,
+                             const half *xu, float *yg, float *yu) {
+#if defined(__gfx1201__) || defined(__gfx1151__)
+  for (int ti = blockIdx.y; ti < hdr[chunk < 0 ? kMoeNb : kMoeNbc];
+       ti += gridDim.y) {
+  const int32_t *t = tasks + ti * 3;
+  if (!moe_slot_active(hdr, chunk, t[1]))
+    continue;
+  const Exl3Expert &e = experts[t[0]];
+  const Exl3Matrix w[2] = {e.gate, e.up};
+  const int r0 = t[1], m_end = t[1] + t[2];
+  __shared__ half tile[2][16][16];
+  int lane = threadIdx.x, col = lane % 16,
+      halfbase = lane / 16 * (16 - fragment_size);
+  int n = blockIdx.x * 16 + col;
+#if defined(__gfx1201__)
+  const bool mul1[2] = {w[0].cb == Exl3Codebook::MUL1,
+                        w[1].cb == Exl3Codebook::MUL1};
+#endif
+  const half *xs[2] = {xg, e.up.suh == e.gate.suh ? xg : xu};
+  float8 acc[2][4];
+  for (int wq = 0; wq < 2; ++wq)
+    for (int rt = 0; rt < 4; ++rt)
+      for (int i = 0; i < 8; ++i) acc[wq][rt][i] = 0.f;
+  for (int k = 0; k < w[0].cols; k += 16) {
+    for (int wq = 0; wq < 2; ++wq) {
+#if defined(__gfx1201__)
+      if (mul1[wq]) {
+        switch (w[wq].bits_x2()) {
+          case 2: gmoe_stage_mul1<2>(w[wq], k, blockIdx.x, lane, tile[wq]); break;
+          case 3: gmoe_stage_mul1<3>(w[wq], k, blockIdx.x, lane, tile[wq]); break;
+          case 4: gmoe_stage_mul1<4>(w[wq], k, blockIdx.x, lane, tile[wq]); break;
+          case 5: gmoe_stage_mul1<5>(w[wq], k, blockIdx.x, lane, tile[wq]); break;
+          case 6: gmoe_stage_mul1<6>(w[wq], k, blockIdx.x, lane, tile[wq]); break;
+          case 7: gmoe_stage_mul1<7>(w[wq], k, blockIdx.x, lane, tile[wq]); break;
+          case 8: gmoe_stage_mul1<8>(w[wq], k, blockIdx.x, lane, tile[wq]); break;
+          default:
+            for (int i = lane; i < 256; i += 32)
+              tile[wq][i % 16][i / 16] =
+                  weight(w[wq], k + i / 16, blockIdx.x * 16 + i % 16);
+        }
+      } else {
+        for (int i = lane; i < 256; i += 32)
+          tile[wq][i % 16][i / 16] = weight(w[wq], k + i / 16, blockIdx.x * 16 + i % 16);
+      }
+#else
+      for (int i = lane; i < 256; i += 32)
+        tile[wq][i % 16][i / 16] = weight(w[wq], k + i / 16, blockIdx.x * 16 + i % 16);
+#endif
+    }
+    __syncthreads();
+    for (int wq = 0; wq < 2; ++wq) {
+      fragment b;
+      for (int i = 0; i < fragment_size; ++i)
+        b[i] = tile[wq][col][halfbase + i];
+      for (int rt = 0; rt < 4 && r0 + 16 * rt < m_end; ++rt) {
+        const int token = r0 + 16 * rt + col;
+        fragment a;
+        for (int i = 0; i < fragment_size; ++i)
+          a[i] = token < m_end ? xs[wq][size_t(token) * w[wq].cols + k + halfbase + i]
+                               : half(0);
+        acc[wq][rt] = wmma(a, b, acc[wq][rt]);
+      }
+    }
+    __syncthreads();
+  }
+  for (int wq = 0; wq < 2; ++wq) {
+    float *y = wq ? yu : yg;
+    for (int rt = 0; rt < 4; ++rt)
+      for (int i = 0; i < 8; ++i) {
+        int row = r0 + 16 * rt + fragment_row(lane, i);
+        if (row < m_end)
+          y[size_t(row) * w[wq].rows + n] = acc[wq][rt][i];
+      }
+  }
+  }
+#endif
+}
+
+// Fused small-slice path (m<8): both projections' split partials in one
+// launch; each part slab keeps gmoe_fused_rows' layout so the paired reduce
+// below is bitwise identical.
+template <int BitsX2>
+__global__ void gmoe_fused_rows_gu(const Exl3Expert *experts,
+                                   const int32_t *tasks, const int32_t *hdr,
+                                   int chunk, int npairs, int kslice,
+                                   const half *x, float *part_g,
+                                   float *part_u) {
+  for (int ti = blockIdx.y; ti < hdr[chunk < 0 ? kMoeNf : kMoeNfc];
+       ti += gridDim.y) {
+  const int32_t *t = tasks + ti * 4;
+  if (!moe_slot_active(hdr, chunk, t[1]))
+    continue;
+  const Exl3Expert &e = experts[t[0]];
+  const int p0 = t[1], m = t[2], c0 = t[3];
+  const int k0 = blockIdx.z * kslice;
+  for (int wq = 0; wq < 2; ++wq) {
+    const Exl3Matrix w = wq ? e.up : e.gate;
+    if (w.bits_x2() != BitsX2 || w.cb != Exl3Codebook::MUL1)
+      continue;
+    const int k1 = min(w.cols, k0 + kslice);
+    const half *xrows[8];
+    for (int p = 0; p < m; ++p)
+      xrows[p] = x + size_t(p0 + p) * w.cols;
+    const int col0 = blockIdx.x * 128;
+    float *part = wq ? part_u : part_g;
+    project_rows<BitsX2, Exl3Codebook::MUL1, 8, false, false>(
+        w, xrows, m, k0, k1, [&](int p, float4 v) {
+          v = rotate128(v, threadIdx.x);
+          const int col = col0 + threadIdx.x * 4;
+          float *dst = part + (size_t(blockIdx.z) * npairs + c0 + p) * w.rows + col;
+          for (int i = 0; i < 4; ++i)
+            dst[i] = v[i] * float(static_cast<const half *>(w.svh)[col + i]);
+        });
+  }
+  }
+}
+
+// Paired counterpart of gmoe_fused_reduce: sums both slabs in one pass.
+__global__ void gmoe_fused_reduce_gu(const float *part_g, const float *part_u,
+                                     const int32_t *cp, float *yg, float *yu,
+                                     int splits, int pstride, int rows,
+                                     const int32_t *hdr, int chunk) {
+  const int count = hdr[chunk < 0 ? kMoeNc : kMoeNcc];
+  for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < count * rows;
+       idx += gridDim.x * blockDim.x) {
+    const int i = idx / rows, col = idx % rows;
+    const int p = cp[i];
+    if (!moe_slot_active(hdr, chunk, p))
+      continue;
+    float acc_g = 0.f, acc_u = 0.f;
+    for (int s = 0; s < splits; ++s) {
+      acc_g += part_g[(size_t(s) * pstride + i) * rows + col];
+      acc_u += part_u[(size_t(s) * pstride + i) * rows + col];
+    }
+    yg[size_t(p) * rows + col] = acc_g;
+    yu[size_t(p) * rows + col] = acc_u;
+  }
+}
+
+hipError_t launch_exl3_pf_moe_stage_gu(
+    const Exl3Expert *experts, const int32_t *grp, const int32_t *path,
+    const int32_t *hdr, int mode,
+    const int32_t *ata, const int32_t *bta, const int32_t *cpa,
+    const int32_t *fta,
+    int npairs, int n_exp, int rows, int cols,
+    const _Float16 *x, _Float16 *xr_g, _Float16 *xr_u,
+    float *y_g, float *y_u, hipStream_t stream,
+    int part_id, unsigned gcap) {
+  if (!experts || !grp || !path || !hdr || !x || !xr_g || !xr_u || !y_g ||
+      !y_u || rows <= 0 || cols <= 0 || rows % 128 || cols % 128)
+    return hipErrorInvalidValue;
+  const half *xh = reinterpret_cast<const half *>(x);
+  half *xrg = reinterpret_cast<half *>(xr_g);
+  half *xru = reinterpret_cast<half *>(xr_u);
+  const unsigned capA = unsigned(npairs) / 16 + unsigned(n_exp);
+  const unsigned capB = unsigned(n_exp) + unsigned(npairs) / 64 + 8;
+  const unsigned gt = std::min(capB, gcap);
+  gmoe_prep_x2<<<std::min(unsigned(npairs), 1024u), 256, 0, stream>>>(
+      experts, grp, path, hdr, mode, xh, xrg, xru, cols);
+  if (ata) {
+    const unsigned ga = std::min(capA, gcap);
+    gmoe_tiled_fp8_gu<4><<<dim3(rows / 16, ga), 256, 0, stream>>>(
+        experts, ata, hdr, xrg, xru, y_g, y_u);
+    gmoe_tiled_fp8_gu<5><<<dim3(rows / 16, ga), 256, 0, stream>>>(
+        experts, ata, hdr, xrg, xru, y_g, y_u);
+  }
+  if (bta)
+    gmoe_gemm_gu<<<dim3(rows / 16, gt), 32, 0, stream>>>(
+        experts, bta, hdr, mode, xrg, xru, y_g, y_u);
+  auto err = hipGetLastError();
+  if (err != hipSuccess)
+    return err;
+  if (fta && cpa) {
+    int splits = pick_splits(rows / 128, cols);
+    if (const char *e = getenv("UKA_SPLITS"))
+      splits = atoi(e) < 1 ? 1 : atoi(e);
+    const int kslice = ((cols + splits - 1) / splits + 127) / 128 * 128;
+    const unsigned z = (cols + kslice - 1) / kslice;
+    const int pstride = std::min(npairs, 8 * n_exp);
+    float *part = part_id ? moe_buffer2(size_t(z) * 2 * pstride * rows)
+                          : moe_buffer(size_t(z) * 2 * pstride * rows);
+    if (!part)
+      return hipErrorMemoryAllocation;
+    float *part_u = part + size_t(z) * pstride * rows;
+    gmoe_fused_rows_gu<4><<<dim3(rows / 128, gt, z), 1024, 0, stream>>>(
+        experts, fta, hdr, mode, pstride, kslice, xh, part, part_u);
+    gmoe_fused_rows_gu<5><<<dim3(rows / 128, gt, z), 1024, 0, stream>>>(
+        experts, fta, hdr, mode, pstride, kslice, xh, part, part_u);
+    gmoe_fused_reduce_gu<<<std::min((unsigned(npairs) * rows + 255) / 256,
+                                    8192u), 256, 0, stream>>>(
+        part, part_u, cpa, y_g, y_u, z, pstride, rows, hdr, mode);
+  }
+  err = hipGetLastError();
+  if (err != hipSuccess)
+    return err;
+  gmoe_epilogue<<<dim3(rows / 128, std::min(unsigned(npairs), 256u)), 32, 0,
+                  stream>>>(experts, grp, path, hdr, mode, 0, y_g, rows);
+  gmoe_epilogue<<<dim3(rows / 128, std::min(unsigned(npairs), 256u)), 32, 0,
+                  stream>>>(experts, grp, path, hdr, mode, 1, y_u, rows);
+  return hipGetLastError();
+}
+
+// ============================================================================
 // Device-side routing-table build for prefill MoE. Replaces the host bucket
 // loop + task emission + hipEventSynchronize/H2D: kernels read the router
 // top-k rows and emit the same meta layout the host would write, so every

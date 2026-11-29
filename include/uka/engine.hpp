@@ -385,13 +385,18 @@ private:
     hipEvent_t ev_primary_ = nullptr;
     hipEvent_t ev_helper_  = nullptr;
     // EXL3 prefill GPU-MoE sync: router-done (host readback), gather-done
-    // (primary->helper), cold-done (helper->primary).
-    hipEvent_t pf_ev_router_ = nullptr;
-    hipEvent_t pf_ev_gather_ = nullptr;
-    hipEvent_t pf_ev_cold_  = nullptr;
-    hipEvent_t pf_ev_cold2_ = nullptr;
+    // (primary->helper), cold-done (helper->primary). With the ASAP dual
+    // micro-batch pipeline each micro-batch owns slot [mb] so a deferred
+    // cold wait can overlap the other micro-batch's R9700 work; scat-done
+    // (primary->helper) re-gates dev1's reuse of the pinned cold-out region.
+    hipEvent_t pf_ev_router_[2] = {};
+    hipEvent_t pf_ev_gather_[2] = {};
+    hipEvent_t pf_ev_cold_[2]  = {};
+    hipEvent_t pf_ev_cold2_[2] = {};
+    hipEvent_t pf_ev_scat_[2]  = {};
     // Per-parity "cold dispatch complete" events: gate the host's rewrite of
     // the double-buffered pinned MoE metadata dev1 kernels read lazily.
+    // Parity = micro-batch index under ASAP (one dispatch per mb per layer).
     hipEvent_t pf_ev_meta_[2][2] = {};
     bool pf_p2p_ok_ = false;
     bool graphs_ready_ = false;
@@ -556,6 +561,7 @@ private:
         float *c_inter = nullptr, *c_out_f32 = nullptr;
         // EXL3-only extras (allocated when exl3_ is set):
         __half *exl3_x = nullptr, *exl3_xr = nullptr; // fp16 GEMM input + rotated-x scratch
+        __half *exl3_xr2 = nullptr;                 // second rotated-x scratch (fused gate+up stage)
         __half *exl3_hh = nullptr;                  // [max_pairs*FFN] hot-expert swiglu (down input)
         float  *exl3_hu = nullptr;                  // [max_pairs*FFN] hot-expert up output
         float  *exl3_qkexp = nullptr;               // [max_T*3*V] expanded GDN q/k + v rows

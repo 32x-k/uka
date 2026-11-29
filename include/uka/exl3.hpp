@@ -192,6 +192,22 @@ hipError_t launch_exl3_pf_moe_stage(
     int npairs, int n_exp, int which, int rows, int cols,
     const _Float16 *x, _Float16 *xr, float *y, hipStream_t stream,
     int part_id = 0, unsigned gcap = 128);
+// Fused gate+up variant: runs both projections (which 0 -> y_g, 1 -> y_u) in
+// one stage — one rotated-input prep pass over x into xr_g/xr_u (xr_u rows
+// are skipped when an expert's gate.suh == up.suh since the fused gemm
+// kernels then reuse the gate fragment), and the per-task gemm kernels carry
+// dual accumulators so one decoded-tile pass produces both outputs. Per-row
+// accumulation order is identical to two launch_exl3_pf_moe_stage calls, so
+// results are bitwise identical. Hot path only: cta must be null.
+hipError_t launch_exl3_pf_moe_stage_gu(
+    const Exl3Expert *experts, const int32_t *grp, const int32_t *path,
+    const int32_t *hdr, int mode,
+    const int32_t *ata, const int32_t *bta, const int32_t *cpa,
+    const int32_t *fta,
+    int npairs, int n_exp, int rows, int cols,
+    const _Float16 *x, _Float16 *xr_g, _Float16 *xr_u,
+    float *y_g, float *y_u, hipStream_t stream,
+    int part_id = 0, unsigned gcap = 128);
 // Range-limited element ops for cold chunks: element i belongs to pair
 // i/ffn and is processed only when the pair falls in the chunk's slot
 // range (same filter as the grouped kernels).
