@@ -8,7 +8,6 @@
 
 | 優先度 | 技術 | 理由・メモ |
 | :---: | :--- | :--- |
-| **高** | **BanditSpec 接続** | `include/uka/bandit_spec.hpp` は実装・テスト済み。`speculative_step()` へ接続するだけ |
 | **高** | **GPU Token Histogram** | 970 KiB で `--repeat-penalty` も GPU 内サンプリング完結（実用チャット改善） |
 | **高** | **Fused GDN Decode** | 全 36 層（Conv1D + QKV + GDN 再帰融合）で Decode 全体に効果を期待 |
 | **高** | **EXL3 実モデル統合** | `2.18bpw_h6_ng8` DL 完了後。今後の最適化方針を左右する本命（目標 100+ tok/s） |
@@ -46,7 +45,7 @@
 - `Q5_K` MoE Stage1 WMMA ＋ `m<=32` Cold Tail パッキング ＋ `gfx1151` Few-Row `Q4_K` MoE WMMA
 - Training-Free Cold Expert Pruning ＋ ASET (`UKA_COLD_PRUNE`, 既定 OFF)
 - 共起・Cold-Wait 最適化 Hot Expert 配置ツール (`scripts/optimize_hot_profile.py`)
-- Arctic 方式 C++ `SuffixDrafter` (`--suffix-draft`) ＋ `BanditSpecController` (`bandit_spec.hpp`)
+- Arctic 方式 C++ `SuffixDrafter` (`--suffix-draft`) ＋ `BanditSpecController` (`bandit_spec.hpp` → `speculative_step()` 接続済み、`UKA_BANDIT_SPEC=0` で旧ヒューリスティックに復帰)
 - 248K 語彙 GPU Sorting-Free Top-K / Top-P サンプリング (`launch_gpu_sample_top_kp`)
 - EXL3 RDNA4 (`gfx1201`) + RDNA3.5 (`gfx1151`) カーネル基盤（1.5〜4.0 bpw、厳密 FP16 `mul1`、1KB FP8 LUT + FP8 WMMA、2 カーネル融合 MoE、Temporal Hint）
 

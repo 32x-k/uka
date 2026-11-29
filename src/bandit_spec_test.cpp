@@ -172,6 +172,50 @@ void adapts_to_regime_shift() {
           "shift: phase 3 tail dominated by Suffix(6|8)");
 }
 
+// Engine wiring contract: speculative_step() passes the observed suffix match
+// length as max_suffix_len, so a shallow match must never yield a Suffix arm
+// that drafts beyond it.
+void respects_match_feasibility() {
+    Bandit b;
+    std::mt19937 rng(7);
+    for (int i = 0; i < 20; ++i) {
+        const Arm a = b.select(true, 3, true); // 3-token match on offer
+        check(!(a.mode == Drafter::Suffix && a.draft_len > 3),
+              "feasibility: never drafts beyond the observed suffix match");
+        const auto [acc, ms] = simulate_step(a, true, rng);
+        b.update(a, acc, ms);
+    }
+    // With no match on offer, Suffix arms are infeasible entirely.
+    for (int i = 0; i < 10; ++i) {
+        const Arm a = b.select(false, 0, true);
+        check(a.mode != Drafter::Suffix,
+              "feasibility: no Suffix arm without a match");
+        b.update(a, 1, 5.0);
+    }
+}
+
+// Engine wiring contract: update() must tolerate draft lengths between
+// tabulated arms (e.g. an avail-clamped or confidence-trimmed draft) by
+// snapping to the nearest arm of the same drafter.
+void update_snaps_to_nearest_arm() {
+    Bandit b;
+    b.update({Drafter::DFlash2, 7}, 6, 6.0); // kArms has no len-7 arm
+    check(b.mean_reward({Drafter::DFlash2, 6}) > 0.0 &&
+          b.mean_reward({Drafter::DFlash2, 8}) == 0.0,
+          "update: len-7 play snaps to the nearest DFlash2 arm");
+    check(std::abs(b.mean_reward({Drafter::DFlash2, 6}) - 1.0) < 1e-9,
+          "update: reward is accepted_tokens / step_ms");
+    // A played arm is marked played, so once the cold-sweep of the remaining
+    // feasible arms finishes, UCB keeps it in the rotation.
+    bool replayed = false;
+    for (int i = 0; i < 10; ++i) {
+        const Arm a = b.select(false, 0, true);
+        if (a == Arm{Drafter::DFlash2, 6}) replayed = true;
+        b.update(a, 6, 6.0); // report the arm actually played, like speculative_step
+    }
+    check(replayed, "update: snapped arm participates in selection");
+}
+
 void falls_back_to_none() {
     Bandit b;
     for (int i = 0; i < 10; ++i) {
@@ -209,6 +253,8 @@ int main() {
     converges_on_code();
     converges_on_prose();
     adapts_to_regime_shift();
+    respects_match_feasibility();
+    update_snaps_to_nearest_arm();
     falls_back_to_none();
     latency();
     std::puts("All bandit spec tests passed.");
