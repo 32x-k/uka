@@ -2632,23 +2632,19 @@ __global__ void moe_rt_scan(const int32_t *__restrict__ ecnt,
     int32_t *r = srec + e * 16;
     r[0] = hoff;
     hoff += m;
-    const int mpath = m >= 16 ? 0 : (m >= 8 ? 1 : 2);
+    // mpath must not depend on m: the ASAP micro-batch split halves slice
+    // sizes and the paths carry different input precision (fp8 pack vs fp16
+    // vs fp32 fused) — any size-based choice breaks bitwise parity.
+    const int mpath = 0;
     r[2] = g++;
     r[3] = mpath;
     r[4] = 1;
-    if (mpath == 0) {
-      r[5] = nA;
-      nA += (m + 63) / 64;
-    } else if (mpath == 1) {
-      r[6] = nB++;
-    } else {
-      r[7] = nC;
-      r[8] = nF++;
-      nC += m;
-    }
+    r[5] = nA;
+    nA += (m + 63) / 64;
   }
-  // Cold slices: m<8 -> fused (mpath2), m==16/64 -> fp16 tiled (mpath1 cta),
-  // otherwise gemm 64-row tasks (mpath1 cbta); non-MUL1/non-{4,5} -> path3.
+  // Cold slices: all grouped -> gemm 64-row tasks (mpath1 cbta);
+  // non-MUL1/non-{4,5} -> path3. The m<8 fused and m==16/64 tiled classes
+  // are gone — the path must not depend on slice size (see hot above).
   int nBc = 0, nCc = 0, nCt = 0, nFc = 0, ccost = 0, cacc = 0, sp = 0;
   for (int e = 0; e < n_exp; ++e) {
     const int m = ecnt[e];
@@ -2672,13 +2668,7 @@ __global__ void moe_rt_scan(const int32_t *__restrict__ ecnt,
     if (!sp && ccost > 0 && cacc >= ccost / 2 && cacc > 0)
       sp = r[0];
     cacc += wgt;
-    int mpath;
-    if (m < 8)
-      mpath = (mul1 && r45) ? 2 : 3;
-    else if (m == 16 || m == 64)
-      mpath = (mul1 && r45) ? 1 : 3;
-    else
-      mpath = 1;
+    const int mpath = (mul1 && r45) ? 1 : 3;
     if (mpath == 3) {
       r[2] = -1;
       r[3] = 3;
@@ -2687,16 +2677,8 @@ __global__ void moe_rt_scan(const int32_t *__restrict__ ecnt,
     r[2] = g++;
     r[3] = mpath;
     r[4] = 0;
-    if (mpath == 2) {
-      r[10] = nCc;
-      r[12] = nFc++;
-      nCc += m;
-    } else if (m == 16 || m == 64) {
-      r[11] = nCt++;
-    } else {
-      r[9] = nBc;
-      nBc += (m + 63) / 64;
-    }
+    r[9] = nBc;
+    nBc += (m + 63) / 64;
   }
   const int hdr[13] = {pc, ph, nA, nB, nC, nF, nBc, nCc, nCt, nFc,
                        sp, pc + ph, g};
@@ -2776,20 +2758,10 @@ __global__ void moe_rt_fill(const int32_t *__restrict__ rids,
         for (int p = 0; p < m; ++p)
           md[lay.o_cpa() + b[7] + p] = p0 + p;
       }
-    } else if (mpath == 2) {
-      int32_t *t = md + lay.o_cfta() + b[12] * 4;
-      t[0] = g; t[1] = p0; t[2] = m; t[3] = b[10];
-      for (int p = 0; p < m; ++p)
-        md[lay.o_ccpa() + b[10] + p] = p0 + p;
     } else if (mpath == 1) {
-      if (m == 16 || m == 64) {
-        int32_t *t = md + lay.o_cta() + b[11] * 3;
-        t[0] = g; t[1] = p0; t[2] = m;
-      } else {
-        for (int r = 0, i = 0; r < m; r += 64, ++i) {
-          int32_t *t = md + lay.o_cbta() + (b[9] + i) * 3;
-          t[0] = g; t[1] = p0 + r; t[2] = min(64, m - r);
-        }
+      for (int r = 0, i = 0; r < m; r += 64, ++i) {
+        int32_t *t = md + lay.o_cbta() + (b[9] + i) * 3;
+        t[0] = g; t[1] = p0 + r; t[2] = min(64, m - r);
       }
     }
   }

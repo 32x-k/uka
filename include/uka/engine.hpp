@@ -394,7 +394,7 @@ private:
     // Per-parity "cold dispatch complete" events: gate the host's rewrite of
     // the double-buffered pinned MoE metadata dev1 kernels read lazily.
     // Parity = micro-batch index under ASAP (one dispatch per mb per layer).
-    hipEvent_t pf_ev_meta_[2][2] = {};
+    hipEvent_t pf_ev_meta_[4][2] = {};
     bool pf_p2p_ok_ = false;
     bool graphs_ready_ = false;
     void build_graphs();

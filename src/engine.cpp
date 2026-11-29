@@ -3056,10 +3056,12 @@ void UkaEngine::free_prefill_scratch() {
             hipEventDestroy(pf_ev_cold_[g]);
             hipEventDestroy(pf_ev_cold2_[g]);
             if (pf_ev_scat_[g]) hipEventDestroy(pf_ev_scat_[g]);
+            pf_ev_cold_[g] = pf_ev_cold2_[g] = pf_ev_scat_[g] = nullptr;
+        }
+        for (int g = 0; g < 4; ++g) {
             if (pf_ev_meta_[g][0]) hipEventDestroy(pf_ev_meta_[g][0]);
             if (pf_ev_meta_[g][1]) hipEventDestroy(pf_ev_meta_[g][1]);
             pf_ev_meta_[g][0] = pf_ev_meta_[g][1] = nullptr;
-            pf_ev_cold_[g] = pf_ev_cold2_[g] = pf_ev_scat_[g] = nullptr;
         }
         if (rt_.primary().id >= 0) hipSetDevice(rt_.primary().id);
     }
@@ -3143,11 +3145,12 @@ bool UkaEngine::ensure_prefill_scratch(int max_T, std::string& err) {
                    !alloc_tmp(S.exl3_qkexp, size_t(max_T) * 3 * cfg.ssm_inner_size) ||
                    !alloc_tmp(S.exl3_idx, size_t(max_T) * (cfg.indexer_head_count + 1) * cfg.indexer_key_length) ||
                    !alloc_tmp(S.exl3_perm_x, max_pairs * cfg.embedding_length) ||
-                   !alloc_tmp(S.exl3_perm_out, max_pairs * cfg.embedding_length) ||
-                   // Two metadata generations: the ASAP micro-batch pipeline
+                   !alloc_tmp(S.exl3_perm_out, (max_pairs + size_t(max_T - max_T / 2) * k_used) * cfg.embedding_length) ||
+                   // Four metadata generations: the ASAP micro-batch pipeline
                    // keeps mb A's routing tables alive while mb B builds its
-                   // own (and the deferred scatter reads them a layer later).
-                   !alloc_tmp(S.moe_meta, 2 * size_t(Exl3MoeMeta{
+                   // own, and the deferred scatter still reads them while the
+                   // same micro-batch builds next layer's tables (mb*2+parity).
+                   !alloc_tmp(S.moe_meta, 4 * size_t(Exl3MoeMeta{
                                   int(max_pairs), max_T,
                                   int(max_pairs) / 16 + n_exp,
                                   n_exp + int(max_pairs) / 64 + 8}.total())) ||
@@ -3852,9 +3855,9 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
     // execution time, so the host may only rewrite generation p after the
     // layer l-2 cold work that consumed it has completed.
     int32_t* sh_meta     = static_cast<int32_t*>(ptake(
-        2 * (7 * max_pairs + size_t(max_T) + 1 + 6 * (max_pairs / 16 + n_exp) +
-         14 * (n_exp + max_pairs / 64 + 8)) * sizeof(int32_t)));
-    Exl3Expert* sh_exp   = static_cast<Exl3Expert*>(ptake(2 * size_t(n_exp) * sizeof(Exl3Expert)));
+        4 * (7 * max_pairs + size_t(max_T) + 1 + 6 * (max_pairs / 16 + n_exp) +
+         14 * (n_exp + max_pairs / 64 + 8) + 32) * sizeof(int32_t)));
+    Exl3Expert* sh_exp   = static_cast<Exl3Expert*>(ptake(4 * size_t(n_exp) * sizeof(Exl3Expert)));
 
     // UKA_NO_EXL3_PF_GPU_MOE=1 restores the host gather/scatter prefill path.
     static const bool gpu_moe_enabled = []() {
@@ -3865,13 +3868,16 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
         for (int g = 0; g < 2; ++g) {
             hipEventCreateWithFlags(&pf_ev_router_[g], hipEventDisableTiming);
             hipEventCreateWithFlags(&pf_ev_gather_[g], hipEventDisableTiming);
+            // Recorded on ps (dev0); only waited on by dev1 streams.
+            hipEventCreateWithFlags(&pf_ev_scat_[g], hipEventDisableTiming);
         }
         if (rt_.has_helper()) {
             hipSetDevice(rt_.helper().id);
             for (int g = 0; g < 2; ++g) {
                 hipEventCreateWithFlags(&pf_ev_cold_[g], hipEventDisableTiming);
                 hipEventCreateWithFlags(&pf_ev_cold2_[g], hipEventDisableTiming);
-                hipEventCreateWithFlags(&pf_ev_scat_[g], hipEventDisableTiming);
+            }
+            for (int g = 0; g < 4; ++g) {
                 hipEventCreateWithFlags(&pf_ev_meta_[g][0], hipEventDisableTiming);
                 hipEventCreateWithFlags(&pf_ev_meta_[g][1], hipEventDisableTiming);
             }
@@ -3985,14 +3991,14 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
         // generation and exl3_perm_out are still intact there), before PLE
         // (PLE reads all b_R rows), and at chunk end.
         struct PfPending {
-            int mb = 0, layer = -1, off = 0, T = 0;
+            int mb = 0, mgen = 0, layer = -1, off = 0, T = 0;
             bool active = false, has_cold = false, cold_two = false, p2p = false;
         } pending{};
         auto finish_pending = [&]() {
             if (!pending.active) return;
             const int g = pending.mb;
             const size_t pb = g ? max_pairs : 0;
-            const int32_t* d_meta_p = S.moe_meta + g * meta_stride;
+            const int32_t* d_meta_p = S.moe_meta + pending.mgen * meta_stride;
             const int32_t* p_hdr  = d_meta_p + lay_meta.o_hdr();
             const int32_t* p_off  = d_meta_p + lay_meta.o_off();
             const int32_t* p_list = d_meta_p + lay_meta.o_list();
@@ -4005,7 +4011,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             }
             pf_mark(pf_ev_cw);
             float* f_sh_out = b_sh_out + size_t(pending.off) * H;
-            launch_exl3_moe_scatter(pending.p2p ? S.exl3_perm_out
+            launch_exl3_moe_scatter(pending.p2p ? S.exl3_perm_out + pb * H
                                                 : to_d0(sh_perm_out + pb * H),
                                     S.exl3_perm_out, p_hdr, p_off, p_list,
                                     p_w, pending.T, H, b_hot_out, ps);
@@ -4049,6 +4055,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
 
             for (int mb = 0; mb < n_mb; ++mb) {
             const int m0 = mb_base[mb], mT = mb_T[mb], m_pos0 = pos0 + m0;
+            if (mT == 0) continue;
             float* m_R   = b_R   + size_t(m0) * hc_dim;
             float* m_inj = b_inj + size_t(m0) * hc;
 
@@ -4169,6 +4176,12 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             kernels::launch_gemm(lw.ffn_gate_inp.type, lw.ffn_gate_inp.ptr, b_mixed, b_rlogits, fT, n_exp, H, ps);
             kernels::launch_router_top10_batch(b_rlogits, to_d0(sh_rids + mb * max_pairs),
                                                to_d0(sh_rw + mb * max_pairs), fT, n_exp, k_used, ps);
+            if (pf_p2p_ok_) {
+                // dev1's P2P gather reads this mb's b_xfp16 rows lazily; wait
+                // for last layer's cold dispatch before overwriting them.
+                hipStreamWaitEvent(ps, pf_ev_cold_[mb], 0);
+                hipStreamWaitEvent(ps, pf_ev_cold2_[mb], 0);
+            }
             kernels::launch_f32_to_fp16_batch(b_mixed, f_xfp16, fT * H, ps);
             if (gpu_moe_enabled) {
                 // Router ids/weights land in pinned memory; this event lets the
@@ -4288,9 +4301,14 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                 //   fta 4capB | cbta 3capB | ccpa MP | cta 3capA | cfta 4capB |
                 //   hdr 32] at static Exl3MoeMeta offsets (same layout in dev0
                 //   VRAM and pinned, each device reads only its own sections).
-                // Under ASAP each micro-batch owns generation mb every layer;
-                // otherwise pinned meta still alternates by layer parity.
-                const int mgen = use_asap ? mb : (gpu_meta ? 0 : (l & 1));
+                // Under ASAP each micro-batch owns two generations alternating
+                // by layer parity: this mb's deferred scatter still reads gen
+                // mb*2+(l&1) while the same mb builds layer l+1's tables into
+                // the other parity slot. Without ASAP meta keeps two parity
+                // generations (none for the device build — it is stream-
+                // ordered through ps).
+                const int mgen = use_asap ? mb * 2 + (l & 1)
+                                        : (gpu_meta ? 0 : (l & 1));
                 if (!gpu_meta && pf_ev_meta_[0][0]) {
                     // dev1 grouped kernels dereference the pinned task lists at
                     // kernel-run time, not launch time. Without a fence, the
@@ -4312,9 +4330,6 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                 int32_t* m_grp  = sh_meta_g + lay.o_grp();
                 int32_t* m_path = sh_meta_g + lay.o_path();
                 int32_t* m_ata  = sh_meta_g + lay.o_ata();
-                int32_t* m_bta  = sh_meta_g + lay.o_bta();
-                int32_t* m_cpa  = sh_meta_g + lay.o_cpa();
-                int32_t* m_fta  = sh_meta_g + lay.o_fta();
                 int32_t* m_cbta = sh_meta_g + lay.o_cbta();
                 int32_t* m_ccpa = sh_meta_g + lay.o_ccpa();
                 int32_t* m_cta  = sh_meta_g + lay.o_cta();
@@ -4329,6 +4344,11 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     hipMemcpyAsync(S.dev_exp, lw.exl3_experts.data(),
                                    size_t(n_exp) * sizeof(Exl3Expert),
                                    hipMemcpyHostToDevice, ps);
+                    // dev1 lazily reads the pinned sections of this generation;
+                    // the device build must wait for the cold dispatch that
+                    // consumed this same generation two layers ago.
+                    hipStreamWaitEvent(ps, pf_ev_meta_[mgen][0], 0);
+                    hipStreamWaitEvent(ps, pf_ev_meta_[mgen][1], 0);
                     if (launch_exl3_moe_meta_build(
                             to_d0(mb_rids), to_d0(mb_rw), fT, k_used, n_exp,
                             S.dev_hot, S.dev_exp, d_meta_g,
@@ -4354,21 +4374,15 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                 for (const Slice& sl : hot_slices) {
                     const int g = nG++;
                     sh_exp_g[g] = lw.exl3_experts[sl.eid];
-                    const int mpath = sl.m >= 16 ? 0 : (sl.m >= 8 ? 1 : 2);
+                    // Always fp8-tiled: mpath must not depend on sl.m — the
+                    // ASAP split changes slice sizes, and the paths quantize
+                    // x differently (fp8 pack vs fp16 vs fp32 fused), so any
+                    // size-based choice breaks bitwise parity with unsplit.
+                    const int mpath = 0;
                     for (int p = sl.p0; p < sl.p0 + sl.m; ++p) { m_grp[p] = g; m_path[p] = mpath; }
-                    if (mpath == 0) {
-                        // <=64-row tasks mirror tiled_gemm<4>: one decode per
-                        // k-step feeds up to 4 stacked 16-row tiles.
-                        for (int r = 0; r < sl.m; r += 64) {
-                            m_ata[nA * 3] = g; m_ata[nA * 3 + 1] = sl.p0 + r;
-                            m_ata[nA * 3 + 2] = std::min(64, sl.m - r); ++nA;
-                        }
-                    } else if (mpath == 1) {
-                        m_bta[nB * 3] = g; m_bta[nB * 3 + 1] = sl.p0; m_bta[nB * 3 + 2] = sl.m; ++nB;
-                    } else {
-                        m_fta[nF * 4] = g; m_fta[nF * 4 + 1] = sl.p0;
-                        m_fta[nF * 4 + 2] = sl.m; m_fta[nF * 4 + 3] = nC; ++nF;
-                        for (int p = sl.p0; p < sl.p0 + sl.m; ++p) m_cpa[nC++] = p;
+                    for (int r = 0; r < sl.m; r += 64) {
+                        m_ata[nA * 3] = g; m_ata[nA * 3 + 1] = sl.p0 + r;
+                        m_ata[nA * 3 + 2] = std::min(64, sl.m - r); ++nA;
                     }
                 }
                 // Cold task lists (read by 8060S grouped kernels through pinned
@@ -4402,11 +4416,11 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     const bool r45 = (e.gate.bits_x2() == 4 || e.gate.bits_x2() == 5) &&
                                      (e.up.bits_x2() == 4 || e.up.bits_x2() == 5) &&
                                      (e.down.bits_x2() == 4 || e.down.bits_x2() == 5);
-                    int mpath;
-                    if (sl.m < 8)              mpath = (mul1 && r45) ? 2 : 3;
-                    else if (sl.m == 16 || sl.m == 64)
-                                               mpath = (mul1 && r45) ? 1 : 3;
-                    else                       mpath = 1;
+                    // Split-invariant classification (same reason as hot):
+                    // every grouped cold slice runs the 64-row gemm tasks;
+                    // the fused/tiled size classes would pick different
+                    // kernels after the ASAP split halves slice sizes.
+                    const int mpath = (mul1 && r45) ? 1 : 3;
                     if (mpath == 3) {
                         cold_psl.push_back(sl);
                         for (int p = sl.p0; p < sl.p0 + sl.m; ++p) { m_grp[p] = -1; m_path[p] = 3; }
@@ -4414,21 +4428,11 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                         const int g = nG++;
                         sh_exp_g[g] = e;
                         for (int p = sl.p0; p < sl.p0 + sl.m; ++p) { m_grp[p] = g; m_path[p] = mpath; }
-                        if (mpath == 2) {
-                            m_cfta[nFc * 4] = g; m_cfta[nFc * 4 + 1] = sl.p0;
-                            m_cfta[nFc * 4 + 2] = sl.m; m_cfta[nFc * 4 + 3] = nCc; ++nFc;
-                            for (int p = sl.p0; p < sl.p0 + sl.m; ++p) m_ccpa[nCc++] = p;
-                        } else if (sl.m == 16 || sl.m == 64) {
-                            // m==64 is one 64-row task == tiled_gemm<4>.
-                            m_cta[nCt * 3] = g; m_cta[nCt * 3 + 1] = sl.p0;
-                            m_cta[nCt * 3 + 2] = sl.m; ++nCt;
-                        } else {
-                            // <=64-row tasks share one decoded weight tile
-                            // across up to 4 stacked wmma row tiles.
-                            for (int r = 0; r < sl.m; r += 64) {
-                                m_cbta[nBc * 3] = g; m_cbta[nBc * 3 + 1] = sl.p0 + r;
-                                m_cbta[nBc * 3 + 2] = std::min(64, sl.m - r); ++nBc;
-                            }
+                        // <=64-row tasks share one decoded weight tile
+                        // across up to 4 stacked wmma row tiles.
+                        for (int r = 0; r < sl.m; r += 64) {
+                            m_cbta[nBc * 3] = g; m_cbta[nBc * 3 + 1] = sl.p0 + r;
+                            m_cbta[nBc * 3 + 2] = std::min(64, sl.m - r); ++nBc;
                         }
                     }
                 }
@@ -4465,6 +4469,12 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                 // kernel covers cold -> pinned as well.
                 const int g0 = p2p_ok ? pc : 0;
                 const size_t pb = mb ? max_pairs : 0; // this mb's pinned generation base
+                if (!p2p_ok) {
+                    // dev1 may still be reading this generation's gathered
+                    // rows for the previous layer's cold dispatch.
+                    hipStreamWaitEvent(ps, pf_ev_cold_[mb], 0);
+                    hipStreamWaitEvent(ps, pf_ev_cold2_[mb], 0);
+                }
                 if (gpu_meta || P - g0 > 0)
                     launch_exl3_moe_gather(reinterpret_cast<const _Float16*>(f_xfp16), d_src,
                                            reinterpret_cast<_Float16*>(to_d0(sh_perm_x + pb * H)),
@@ -4492,7 +4502,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     __half* cxr2 = to_d1(sh_xr_c2 + pb * H);
                     // With peer access, cold outputs land straight in dev0
                     // exl3_perm_out slots [0,pc) — the scatter then reads VRAM.
-                    float* co = p2p_ok ? S.exl3_perm_out : to_d1(sh_perm_out + pb * H);
+                    float* co = p2p_ok ? S.exl3_perm_out + pb * H : to_d1(sh_perm_out + pb * H);
                     if (!p2p_ok) {
                         hipStreamWaitEvent(hs, pf_ev_gather_[mb], 0);
                         hipStreamWaitEvent(hs2, pf_ev_gather_[mb], 0);
@@ -4526,6 +4536,9 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                             // P2P (m_src is host-written pinned, b_xfp16 dev0).
                             const int gc1 = cold_two ? cold_p0_2 : pc;
                             hipStreamWaitEvent(hs, pf_ev_router_[mb], 0);
+                            // The other helper stream may still be reading
+                            // this generation's gathered rows from last layer.
+                            hipStreamWaitEvent(hs, pf_ev_cold2_[mb], 0);
                             launch_exl3_moe_gather(
                                 reinterpret_cast<const _Float16*>(f_xfp16),
                                 to_d1(m_src),
@@ -4533,6 +4546,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                                 nullptr, to_d1(m_hdr_p), 0, gc1, H, hs);
                             if (cold_two) {
                                 hipStreamWaitEvent(hs2, pf_ev_router_[mb], 0);
+                                hipStreamWaitEvent(hs2, pf_ev_cold_[mb], 0);
                                 launch_exl3_moe_gather(
                                     reinterpret_cast<const _Float16*>(f_xfp16),
                                     to_d1(m_src),
@@ -4613,6 +4627,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     } else {
                         if (p2p_ok) {
                             hipStreamWaitEvent(hs, pf_ev_router_[mb], 0);
+                            hipStreamWaitEvent(hs, pf_ev_cold2_[mb], 0);
                             launch_exl3_moe_gather(
                                 reinterpret_cast<const _Float16*>(f_xfp16),
                                 to_d1(m_src),
@@ -4746,7 +4761,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                 // pending record is flushed at the other mb's post-dispatch /
                 // pre-hot point, so dev1's cold chain overlaps that mb's work.
                 // Single-batch flushes immediately (same order as before).
-                pending.mb = mb; pending.layer = l;
+                pending.mb = mb; pending.mgen = mgen; pending.layer = l;
                 pending.off = f_off; pending.T = fT;
                 pending.has_cold = has_cold; pending.cold_two = cold_two;
                 pending.p2p = p2p_ok;
