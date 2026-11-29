@@ -362,6 +362,16 @@ private:
     std::vector<SparseGraphNodes> pre_sparse_nodes_;
     hipEvent_t ev_primary_ = nullptr;
     hipEvent_t ev_helper_  = nullptr;
+    // EXL3 prefill GPU-MoE sync: router-done (host readback), gather-done
+    // (primary->helper), cold-done (helper->primary).
+    hipEvent_t pf_ev_router_ = nullptr;
+    hipEvent_t pf_ev_gather_ = nullptr;
+    hipEvent_t pf_ev_cold_  = nullptr;
+    hipEvent_t pf_ev_cold2_ = nullptr;
+    // Per-parity "cold dispatch complete" events: gate the host's rewrite of
+    // the double-buffered pinned MoE metadata dev1 kernels read lazily.
+    hipEvent_t pf_ev_meta_[2][2] = {};
+    bool pf_p2p_ok_ = false;
     bool graphs_ready_ = false;
     void build_graphs();
     void destroy_graphs();
@@ -489,6 +499,13 @@ private:
         float  *exl3_hu = nullptr;                  // [max_pairs*FFN] hot-expert up output
         float  *exl3_qkexp = nullptr;               // [max_T*3*V] expanded GDN q/k + v rows
         float  *exl3_idx = nullptr;                 // [max_T*(idx_nh+1)*idx_hd] combined indexer proj
+        __half *exl3_perm_x = nullptr;              // [max_pairs*H] GPU-gathered hot pair rows
+        float  *exl3_perm_out = nullptr;            // [max_pairs*H] hot expert outputs for GPU scatter
+        int32_t *moe_meta = nullptr;                // pair_src|pair_w|tok_list|tok_off|grp|path|tasks
+        Exl3Expert *moe_exp = nullptr;              // [n_exp] compacted hot-expert table for grouped MoE
+        int32_t *dev_hot = nullptr;                 // [n_exp] hot_slot mirror for device meta build
+        Exl3Expert *dev_exp = nullptr;              // [n_exp] per-layer expert table mirror
+        int32_t *moe_scratch = nullptr;             // ecnt|vc|srec|slot for device meta build
     };
     PfScratch pf_scr_;
     void free_prefill_scratch();
