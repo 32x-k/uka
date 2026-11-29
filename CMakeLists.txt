@@ -84,6 +84,11 @@ add_executable(uka-sample-test src/gpu_hist_sample_test.cpp)
 target_compile_options(uka-sample-test PRIVATE ${UKA_COMMON_FLAGS})
 target_link_libraries(uka-sample-test PRIVATE uka_core)
 
+# Fused GDN batch-verify kernels bit-exactness test (vs existing multi-kernel sequences)
+add_executable(uka-gdn-verify-test src/gdn_verify_test.cpp)
+target_compile_options(uka-gdn-verify-test PRIVATE ${UKA_COMMON_FLAGS})
+target_link_libraries(uka-gdn-verify-test PRIVATE uka_core)
+
 add_executable(uka-suffix-test src/suffix_tree_test.cpp src/suffix_tree.cpp)
 target_include_directories(uka-suffix-test PRIVATE include)
 target_compile_options(uka-suffix-test PRIVATE -O3 -Wall -Wextra)

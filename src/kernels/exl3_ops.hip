@@ -332,7 +332,6 @@ template <int BitsX2, Exl3Codebook CB, bool Rotated = false,
 __device__ float4 project(Exl3Matrix w, const half *x, int k0, int k1,
                           int bx = -1) {
   constexpr int waves = 32, chunk = waves * 128;
-  constexpr int depth = KPipe<BitsX2>::depth;
   __shared__ half input[chunk];
   __shared__ float partial[waves][16];
   int lane = threadIdx.x % 32, wave = threadIdx.x / 32;
@@ -418,7 +417,6 @@ template <int BitsX2, Exl3Codebook CB, int MaxRows, bool Rotated = false,
 __device__ void project_rows(Exl3Matrix w, const half *const *x, int m, int k0,
                              int k1, Emit emit) {
   constexpr int waves = 32, chunk = waves * 128 / MaxRows;
-  constexpr int depth = KPipe<BitsX2>::depth;
   __shared__ half input[MaxRows][chunk];
   __shared__ float partial[waves][16];
   int lane = threadIdx.x % 32, wave = threadIdx.x / 32;
@@ -577,7 +575,7 @@ __global__ void fused_part_pair(Exl3Matrix w0, Exl3Matrix w1, const half *x,
                                 float *part0, float *part1, int kslice,
                                 int m) {
   int hx = w0.rows / 128;
-  bool second = blockIdx.x >= hx;
+  bool second = int(blockIdx.x) >= hx;
   Exl3Matrix w = second ? w1 : w0;
   float *part = second ? part1 : part0;
   int bx = second ? blockIdx.x - hx : blockIdx.x;

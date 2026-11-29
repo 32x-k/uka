@@ -3745,10 +3745,14 @@ bool UkaEngine::init_verify_scratch(int graph_T, std::string& err) {
         !alloc_v(vb_sh_out_,     size_t(max_T) * H) ||
         !alloc_v(vb_hot_inter_,  max_pairs * FFN) ||
         !alloc_v(vb_hot_out_,    size_t(max_T) * H) ||
-        !alloc_v(vb_hot_meta_,   1)) {
+        !alloc_v(vb_hot_meta_,   1) ||
+        !alloc_v(vb_gdn_ctr_,    size_t(cfg.ssm_time_step_rank))) {
         free_verify_scratch();
         return false;
     }
+
+    // Fused GDN verify path (UKA_NO_GDN_VERIFY_FUSE=1 -> unfused A/B fallback)
+    gdn_vfuse_ = std::getenv("UKA_NO_GDN_VERIFY_FUSE") == nullptr;
 
     if (!v_shared_.alloc(4 * 1024 * 1024, err)) { free_verify_scratch(); return false; }
     hipSetDevice(rt_.primary().id);
@@ -4093,19 +4097,40 @@ void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps) {
             kernels::launch_gemm(lw.attn_qkv.type,  lw.attn_qkv.ptr,  vb_mixed_, vb_qkv_,   T, 10240, H, ps);
             kernels::launch_gemm(lw.attn_gate.type, lw.attn_gate.ptr, vb_mixed_, vb_z_,     T, V,     H, ps);
         }
-        hipMemcpyAsync(v_gdn_qkv_[l], vb_qkv_, size_t(T) * 10240 * sizeof(float), hipMemcpyDeviceToDevice, ps);
-        kernels::launch_gdn_chunk_conv_silu_l2(gdn_conv_state_[l], vb_qkv_, static_cast<const float*>(lw.ssm_conv1d.ptr),
-                                               vb_h_, T, 10240, h_k, S, eps, ps);
-        hipMemcpyAsync(v_gdn_h_[l], vb_h_, size_t(T) * 10240 * sizeof(float), hipMemcpyDeviceToDevice, ps);
-        kernels::launch_gemm(lw.ssm_alpha.type, lw.ssm_alpha.ptr, vb_mixed_, vb_alpha_, T, h_v,   H, ps);
-        kernels::launch_gemm(lw.ssm_beta.type,  lw.ssm_beta.ptr,  vb_mixed_, vb_beta_,  T, h_v,   H, ps);
-        kernels::launch_gdn_chunk_alpha_beta_gate(vb_alpha_, static_cast<const float*>(lw.ssm_dt_bias.ptr),
-                                                  static_cast<const float*>(lw.ssm_a.ptr), vb_beta_, vb_ggate_, T, h_v, ps);
-        hipMemcpyAsync(v_gdn_gate_[l], vb_ggate_, size_t(T) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps);
-        hipMemcpyAsync(v_gdn_beta_[l], vb_beta_,  size_t(T) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps);
-        kernels::launch_gdn_chunk_step_out_norm(gdn_state_[l], vb_h_, vb_ggate_, vb_beta_, vb_z_,
-                                                static_cast<const float*>(lw.ssm_norm.ptr), vb_y_,
-                                                T, 10240, h_k, h_v, S, eps, ps);
+        const int qk = S * h_k;
+        if (gdn_vfuse_ && S == 128 && (h_v % h_k) == 0 && vb_gdn_ctr_) {
+            // Fused: 2 tiny GEMMs + prep (conv+silu+L2+ab+snapshots) + step_norm
+            // replace 6 kernels + 4 D2D snapshot copies with 3 launches.
+            kernels::launch_gemm(lw.ssm_alpha.type, lw.ssm_alpha.ptr, vb_mixed_, vb_alpha_, T, h_v, H, ps);
+            kernels::launch_gemm(lw.ssm_beta.type,  lw.ssm_beta.ptr,  vb_mixed_, vb_beta_,  T, h_v, H, ps);
+            kernels::launch_gdn_verify_prep(gdn_conv_state_[l], vb_qkv_, static_cast<const float*>(lw.ssm_conv1d.ptr),
+                                            v_gdn_qkv_[l], v_gdn_h_[l], nullptr,
+                                            vb_alpha_, vb_beta_, nullptr, nullptr, nullptr, 0,
+                                            static_cast<const float*>(lw.ssm_dt_bias.ptr),
+                                            static_cast<const float*>(lw.ssm_a.ptr),
+                                            v_gdn_gate_[l], v_gdn_beta_[l], vb_gdn_ctr_,
+                                            T, 10240, h_k, h_v, eps, ps);
+            kernels::launch_gdn_verify_step_norm(gdn_state_[l],
+                                                 v_gdn_h_[l], v_gdn_h_[l] + qk, v_gdn_h_[l] + 2 * qk,
+                                                 10240, h_k,
+                                                 v_gdn_gate_[l], v_gdn_beta_[l], vb_z_,
+                                                 static_cast<const float*>(lw.ssm_norm.ptr), vb_y_,
+                                                 vb_gdn_ctr_, T, h_v, S, eps, ps);
+        } else {
+            hipMemcpyAsync(v_gdn_qkv_[l], vb_qkv_, size_t(T) * 10240 * sizeof(float), hipMemcpyDeviceToDevice, ps);
+            kernels::launch_gdn_chunk_conv_silu_l2(gdn_conv_state_[l], vb_qkv_, static_cast<const float*>(lw.ssm_conv1d.ptr),
+                                                   vb_h_, T, 10240, h_k, S, eps, ps);
+            hipMemcpyAsync(v_gdn_h_[l], vb_h_, size_t(T) * 10240 * sizeof(float), hipMemcpyDeviceToDevice, ps);
+            kernels::launch_gemm(lw.ssm_alpha.type, lw.ssm_alpha.ptr, vb_mixed_, vb_alpha_, T, h_v,   H, ps);
+            kernels::launch_gemm(lw.ssm_beta.type,  lw.ssm_beta.ptr,  vb_mixed_, vb_beta_,  T, h_v,   H, ps);
+            kernels::launch_gdn_chunk_alpha_beta_gate(vb_alpha_, static_cast<const float*>(lw.ssm_dt_bias.ptr),
+                                                      static_cast<const float*>(lw.ssm_a.ptr), vb_beta_, vb_ggate_, T, h_v, ps);
+            hipMemcpyAsync(v_gdn_gate_[l], vb_ggate_, size_t(T) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps);
+            hipMemcpyAsync(v_gdn_beta_[l], vb_beta_,  size_t(T) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps);
+            kernels::launch_gdn_chunk_step_out_norm(gdn_state_[l], vb_h_, vb_ggate_, vb_beta_, vb_z_,
+                                                    static_cast<const float*>(lw.ssm_norm.ptr), vb_y_,
+                                                    T, 10240, h_k, h_v, S, eps, ps);
+        }
         kernels::launch_gemm(lw.ssm_out.type,   lw.ssm_out.ptr,   vb_y_, vb_bout_,      T, H,     V, ps);
     }
     kernels::launch_gr_write_batch(vb_R_, vb_bout_, vb_inj_, T, H, hc, ps);
@@ -4661,38 +4686,60 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
             if (!exl3_mm(lw.attn_output, e_x, vb_bout_, T)) return false;
         } else {
             if (!exl3_mm(lw.attn_qkv, e_x, vb_qkv_, T)) return false;
-            hipMemcpyAsync(v_gdn_qkv_[l], vb_qkv_, size_t(T) * 10240 * sizeof(float), hipMemcpyDeviceToDevice, ps);
             if (!exl3_mm(lw.attn_gate, e_x, vb_z_, T)) return false;
-            kernels::launch_gdn_fused_ab_gate_batch(static_cast<const float*>(lw.ssm_alpha.ptr),
-                                                    static_cast<const float*>(lw.ssm_beta.ptr),
-                                                    static_cast<const float*>(lw.ssm_dt_bias.ptr),
-                                                    static_cast<const float*>(lw.ssm_a.ptr),
-                                                    vb_mixed_, vb_beta_, vb_ggate_, h_v, H, T, ps);
-            // Sequential per-token GDN conv + recurrence, exactly like decode.
-            for (int t = 0; t < T; ++t) {
-                const size_t o_c = size_t(t) * 10240;
-                kernels::launch_gdn_conv_silu_l2(gdn_conv_state_[l], vb_qkv_ + o_c, static_cast<const float*>(lw.ssm_conv1d.ptr),
-                                                 vb_h_ + o_c, 10240, h_k, Sd, eps, ps);
+            if (gdn_vfuse_ && Sd == 128 && (h_v % h_k) == 0 && vb_gdn_ctr_) {
+                // Fused: prep (conv+silu+L2 + expanded-layout writes + qkv save +
+                // fused F32 alpha/beta GEMV) + step_norm replace the per-token
+                // conv/step loops, expand_qk + memcpy2d, and all snapshot copies.
+                kernels::launch_gdn_verify_prep(gdn_conv_state_[l], vb_qkv_, static_cast<const float*>(lw.ssm_conv1d.ptr),
+                                                v_gdn_qkv_[l], nullptr, v_gdn_exp_[l],
+                                                nullptr, nullptr,
+                                                static_cast<const float*>(lw.ssm_alpha.ptr),
+                                                static_cast<const float*>(lw.ssm_beta.ptr),
+                                                vb_mixed_, H,
+                                                static_cast<const float*>(lw.ssm_dt_bias.ptr),
+                                                static_cast<const float*>(lw.ssm_a.ptr),
+                                                v_gdn_gate_[l], v_gdn_beta_[l], vb_gdn_ctr_,
+                                                T, 10240, h_k, h_v, eps, ps);
+                kernels::launch_gdn_verify_step_norm(gdn_state_[l],
+                                                     v_gdn_exp_[l], v_gdn_exp_[l] + V, v_gdn_exp_[l] + 2 * V,
+                                                     size_t(Cexp), h_v,
+                                                     v_gdn_gate_[l], v_gdn_beta_[l], vb_z_,
+                                                     static_cast<const float*>(lw.ssm_norm.ptr), vb_y_,
+                                                     vb_gdn_ctr_, T, h_v, Sd, eps, ps);
+            } else {
+                hipMemcpyAsync(v_gdn_qkv_[l], vb_qkv_, size_t(T) * 10240 * sizeof(float), hipMemcpyDeviceToDevice, ps);
+                kernels::launch_gdn_fused_ab_gate_batch(static_cast<const float*>(lw.ssm_alpha.ptr),
+                                                        static_cast<const float*>(lw.ssm_beta.ptr),
+                                                        static_cast<const float*>(lw.ssm_dt_bias.ptr),
+                                                        static_cast<const float*>(lw.ssm_a.ptr),
+                                                        vb_mixed_, vb_beta_, vb_ggate_, h_v, H, T, ps);
+                // Sequential per-token GDN conv + recurrence, exactly like decode.
+                for (int t = 0; t < T; ++t) {
+                    const size_t o_c = size_t(t) * 10240;
+                    kernels::launch_gdn_conv_silu_l2(gdn_conv_state_[l], vb_qkv_ + o_c, static_cast<const float*>(lw.ssm_conv1d.ptr),
+                                                     vb_h_ + o_c, 10240, h_k, Sd, eps, ps);
+                }
+                // Expanded [q|k|v] rows saved for exact state replay on rollback.
+                launch_exl3_expand_qk_batch(vb_h_, v_gdn_exp_[l], h_k, h_v, Sd, T, 10240, size_t(Cexp), ps);
+                hipMemcpy2DAsync(v_gdn_exp_[l] + 2 * V, size_t(Cexp) * sizeof(float), vb_h_ + 2 * qk,
+                                 size_t(10240) * sizeof(float), size_t(V) * sizeof(float), T, hipMemcpyDeviceToDevice, ps);
+                for (int t = 0; t < T; ++t) {
+                    const size_t o_c = size_t(t) * 10240;
+                    kernels::launch_gdn_step_out_norm(gdn_state_[l],
+                                                      v_gdn_exp_[l] + size_t(t) * Cexp,
+                                                      v_gdn_exp_[l] + size_t(t) * Cexp + V,
+                                                      vb_h_ + o_c + 2 * qk,
+                                                      vb_ggate_ + size_t(t) * h_v,
+                                                      vb_beta_  + size_t(t) * h_v,
+                                                      vb_z_ + size_t(t) * V,
+                                                      static_cast<const float*>(lw.ssm_norm.ptr),
+                                                      vb_y_ + size_t(t) * V,
+                                                      h_v, h_v, Sd, eps, ps);
+                }
+                hipMemcpyAsync(v_gdn_gate_[l], vb_ggate_, size_t(T) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps);
+                hipMemcpyAsync(v_gdn_beta_[l], vb_beta_,  size_t(T) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps);
             }
-            // Expanded [q|k|v] rows saved for exact state replay on rollback.
-            launch_exl3_expand_qk_batch(vb_h_, v_gdn_exp_[l], h_k, h_v, Sd, T, 10240, size_t(Cexp), ps);
-            hipMemcpy2DAsync(v_gdn_exp_[l] + 2 * V, size_t(Cexp) * sizeof(float), vb_h_ + 2 * qk,
-                             size_t(10240) * sizeof(float), size_t(V) * sizeof(float), T, hipMemcpyDeviceToDevice, ps);
-            for (int t = 0; t < T; ++t) {
-                const size_t o_c = size_t(t) * 10240;
-                kernels::launch_gdn_step_out_norm(gdn_state_[l],
-                                                  v_gdn_exp_[l] + size_t(t) * Cexp,
-                                                  v_gdn_exp_[l] + size_t(t) * Cexp + V,
-                                                  vb_h_ + o_c + 2 * qk,
-                                                  vb_ggate_ + size_t(t) * h_v,
-                                                  vb_beta_  + size_t(t) * h_v,
-                                                  vb_z_ + size_t(t) * V,
-                                                  static_cast<const float*>(lw.ssm_norm.ptr),
-                                                  vb_y_ + size_t(t) * V,
-                                                  h_v, h_v, Sd, eps, ps);
-            }
-            hipMemcpyAsync(v_gdn_gate_[l], vb_ggate_, size_t(T) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps);
-            hipMemcpyAsync(v_gdn_beta_[l], vb_beta_,  size_t(T) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps);
             kernels::launch_f32_to_fp16_batch(vb_y_, e_x, T * V, ps);
             if (!exl3_mm(lw.ssm_out, e_x, vb_bout_, T)) return false;
         }

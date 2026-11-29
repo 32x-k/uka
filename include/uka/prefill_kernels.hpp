@@ -94,6 +94,66 @@ void launch_gdn_chunk_step_out_norm(
     float eps,
     hipStream_t stream);
 
+// ---- Fused GDN Verify (T <= kMaxVerifyT, S == 128) ----
+// One launch replacing gdn_chunk_conv_silu_par + gdn_chunk_conv_save_state +
+// gdn_chunk_l2_norm + gdn_chunk_alpha_beta_gate + the 4 rollback-snapshot D2D
+// copies (bit-identical outputs). h is emitted in packed [T,C] (GGUF) and/or
+// expanded [T,3*h_v*S] (EXL3) layout directly.
+//   alpha_in/beta_in: element-wise gate/beta preprocessing from precomputed
+//     [T,h_v] GEMM logits (GGUF path; may both be nullptr).
+//   W_alpha/W_beta/x_ab: fused F32 alpha+beta GEMV mode, one 256-thread block
+//     per (t, head) (EXL3 path; W_alpha != nullptr selects this mode).
+//   done_ctr[h_v] is zeroed for launch_gdn_verify_step_norm.
+void launch_gdn_verify_prep(
+    float* conv_state,          // [C,3] in-out
+    const float* qkv,           // [T,C]
+    const float* conv_w,        // [C,4]
+    float* qkv_save,            // [T,C] raw qkv copy for rollback (or nullptr)
+    float* h_packed,            // [T,C] packed h_out (or nullptr)
+    float* h_expanded,          // [T,3*h_v*S] expanded h_out (or nullptr)
+    const float* alpha_in,      // [T,h_v] (or nullptr)
+    const float* beta_in,       // [T,h_v] (or nullptr)
+    const float* W_alpha,       // [h_v,H] (or nullptr)
+    const float* W_beta,        // [h_v,H]
+    const float* x_ab,          // [T,H]
+    int H,
+    const float* dt_bias,       // [h_v]
+    const float* ssm_a,         // [h_v]
+    float* gate_out,            // [T,h_v]
+    float* beta_out,            // [T,h_v]
+    unsigned* done_ctr,         // [h_v]
+    int T,
+    int C,
+    int h_k,
+    int h_v,
+    float eps,
+    hipStream_t stream);
+
+// Register-resident GDN verify scan + fused output RMSNorm/sigmoid(z) gate in
+// ONE launch (replaces gdn_chunk_step_kernel + gdn_chunk_out_norm_sigmoid).
+// The last block per v-head normalizes the [T,S] rows in place after a
+// threadfence+ticket handoff (bit-identical). q/k/v are row bases with the
+// given t-stride; q/k head for v-head h is (h % qk_heads).
+// Requires S == 128 and done_ctr[h_v] zeroed beforehand (verify_prep does it).
+void launch_gdn_verify_step_norm(
+    float* state,               // [h_v,S,S]
+    const float* q,             // [T,stride]
+    const float* k,             // [T,stride]
+    const float* v,             // [T,stride]
+    size_t stride,
+    int qk_heads,
+    const float* gate,          // [T,h_v]
+    const float* beta,          // [T,h_v]
+    const float* z,             // [T,h_v*S]
+    const float* ssm_norm,      // [S]
+    float* y_out,               // [T,h_v*S]
+    unsigned* done_ctr,         // [h_v]
+    int T,
+    int h_v,
+    int S,
+    float eps,
+    hipStream_t stream);
+
 // Batched QSA (Causal FlashAttention + RoPE + Gate)
 void launch_qsa_k_norm_rope_append_batch(
     const float* k_raw,  // [T, n_kv*hd]

@@ -2790,6 +2790,296 @@ void launch_gdn_chunk_step_out_norm(float* state, const float* h_all, const floa
     hipLaunchKernelGGL(gdn_chunk_out_norm_sigmoid_kernel, dim3(h_v, T), dim3(32), 0, stream, y_out, z, ssm_norm, T, h_v, S, eps);
 }
 
+// ---- Fully-fused GDN Verify prep (T <= 16): Conv1D + SiLU + Q/K L2 norm +
+//      gate/beta preprocessing + all rollback snapshots in ONE launch ----
+//
+// Block ranges (grid.x = row_blocks + ab_blocks, block = 256 = 8 waves):
+//   [0, row_blocks): one wave per 128-channel row. Each wave owns its channels
+//     exclusively across the whole t-loop (serial per-channel 3-tap history in
+//     registers -> conv_state updated in place, no cross-wave races). Conv math
+//     is the same nested-fmaf chain as gdn_chunk_conv_silu_par_kernel; the q/k
+//     L2 norm reuses the gdn_chunk_l2_norm_kernel 4-elem/lane + wave32_sum order
+//     so outputs are bit-identical. Raw qkv is echoed to qkv_save (exact conv
+//     replay on rollback) and h is written to the packed [T,C] and/or expanded
+//     [T,3*h_v*S] layouts directly (replaces expand_qk + the v-row memcpy2d).
+//   [row_blocks, gridDim.x): gate/beta preprocessing. Element-wise mode
+//     (alpha_in != nullptr, bit-identical to gdn_chunk_alpha_beta_gate_kernel)
+//     or fused F32 GEMV mode (W_alpha != nullptr, one block per (t, head),
+//     bit-identical to gdn_fused_ab_gate_batch_kernel). Block row_blocks also
+//     zeroes done_ctr for launch_gdn_verify_step_norm.
+__global__ void gdn_verify_prep_kernel(
+    float* __restrict__ conv_state,   // [C,3] in-out
+    const float* __restrict__ qkv,    // [T,C]
+    const float* __restrict__ conv_w, // [C,4]
+    float* __restrict__ qkv_save,     // [T,C] or nullptr
+    float* __restrict__ h_packed,     // [T,C] or nullptr
+    float* __restrict__ h_expanded,   // [T,3*h_v*S] or nullptr
+    const float* __restrict__ alpha_in, // [T,h_v] or nullptr
+    const float* __restrict__ beta_in,  // [T,h_v] or nullptr
+    const float* __restrict__ W_alpha,  // [h_v,H] or nullptr
+    const float* __restrict__ W_beta,   // [h_v,H] or nullptr
+    const float* __restrict__ x_ab,     // [T,H] or nullptr
+    const float* __restrict__ dt_bias,  // [h_v]
+    const float* __restrict__ ssm_a,    // [h_v]
+    float* __restrict__ gate_out,       // [T,h_v]
+    float* __restrict__ beta_out,       // [T,h_v]
+    unsigned* __restrict__ done_ctr,    // [h_v]
+    int row_blocks,
+    int T, int C, int h_k, int h_v, int H, float eps) {
+    constexpr int S = 128;
+    const int tid  = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    if (static_cast<int>(blockIdx.x) < row_blocks) {
+        const int row = blockIdx.x * 8 + wave;
+        if (row * S >= C) return;
+        const int c0 = row * S;
+        const bool normed = row < 2 * h_k;
+        const int rep = (h_expanded != nullptr) ? (h_v / h_k) : 1;
+        // Expanded-layout destination row for this source row:
+        //   q row r        -> [rep*r .. rep*r+rep)
+        //   k row r (>=h_k)-> h_v + [rep*(r-h_k) .. )
+        //   v row r        -> 2*h_v + (r-2*h_k)
+        const int e_row = (row < h_k) ? row * rep
+                        : (row < 2 * h_k) ? h_v + (row - h_k) * rep
+                                          : 2 * h_v + (row - 2 * h_k);
+
+        float v0[4], v1[4], v2[4], w0[4], w1[4], w2[4], w3[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int c = c0 + i * 32 + lane;
+            const float* hs = conv_state + static_cast<size_t>(c) * 3;
+            v0[i] = hs[0]; v1[i] = hs[1]; v2[i] = hs[2];
+            const float* wc = conv_w + static_cast<size_t>(c) * 4;
+            w0[i] = wc[0]; w1[i] = wc[1]; w2[i] = wc[2]; w3[i] = wc[3];
+        }
+        const size_t exp_pitch = static_cast<size_t>(3) * h_v * S;
+        for (int t = 0; t < T; ++t) {
+            float hv[4];
+            float acc = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int c = c0 + i * 32 + lane;
+                const float x = qkv[static_cast<size_t>(t) * C + c];
+                if (qkv_save) qkv_save[static_cast<size_t>(t) * C + c] = x;
+                const float sum = fmaf(x, w3[i], fmaf(v2[i], w2[i], fmaf(v1[i], w1[i], v0[i] * w0[i])));
+                hv[i] = silu_f(sum);
+                v0[i] = v1[i]; v1[i] = v2[i]; v2[i] = x;
+                acc = fmaf(hv[i], hv[i], acc);
+            }
+            const float inv = normed ? rsqrtf(wave32_sum(acc) + eps) : 1.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int d = i * 32 + lane;
+                const float out = hv[i] * inv;
+                if (h_packed) h_packed[static_cast<size_t>(t) * C + c0 + d] = out;
+                if (h_expanded) {
+                    const size_t base = static_cast<size_t>(t) * exp_pitch + static_cast<size_t>(e_row) * S + d;
+                    #pragma unroll
+                    for (int j = 0; j < rep; ++j) h_expanded[base + static_cast<size_t>(j) * S] = out;
+                }
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int c = c0 + i * 32 + lane;
+            float* hs = conv_state + static_cast<size_t>(c) * 3;
+            hs[0] = v0[i]; hs[1] = v1[i]; hs[2] = v2[i];
+        }
+        return;
+    }
+
+    // ---- gate/beta preprocessing + step-kernel counter reset ----
+    const int ab = static_cast<int>(blockIdx.x) - row_blocks;
+    if (ab == 0 && tid < h_v) done_ctr[tid] = 0;
+    if (W_alpha != nullptr) {
+        // Fused F32 alpha/beta GEMV: one block per (t, head) pair.
+        const int t    = ab / h_v;
+        const int head = ab % h_v;
+        if (t >= T) return;
+        __shared__ float s_a[8], s_b[8];
+        const int H4 = H >> 2;
+        const float4* wa4 = reinterpret_cast<const float4*>(W_alpha + static_cast<size_t>(head) * H);
+        const float4* wb4 = reinterpret_cast<const float4*>(W_beta  + static_cast<size_t>(head) * H);
+        const float4* x4  = reinterpret_cast<const float4*>(x_ab + static_cast<size_t>(t) * H);
+
+        float aa = 0.0f, bb = 0.0f;
+        for (int k = tid; k < H4; k += 256) {
+            const float4 xv = x4[k];
+            const float4 av = wa4[k];
+            const float4 bv = wb4[k];
+            aa = fmaf(av.x, xv.x, fmaf(av.y, xv.y, fmaf(av.z, xv.z, fmaf(av.w, xv.w, aa))));
+            bb = fmaf(bv.x, xv.x, fmaf(bv.y, xv.y, fmaf(bv.z, xv.z, fmaf(bv.w, xv.w, bb))));
+        }
+        aa = wave32_sum(aa);
+        bb = wave32_sum(bb);
+        if (lane == 0) { s_a[wave] = aa; s_b[wave] = bb; }
+        __syncthreads();
+        if (wave == 0) {
+            float ta = wave32_sum((lane < 8) ? s_a[lane] : 0.0f);
+            float tb = wave32_sum((lane < 8) ? s_b[lane] : 0.0f);
+            if (lane == 0) {
+                beta_out[size_t(t) * h_v + head] = sigmoid_f(tb);
+                const float val = ta + dt_bias[head];
+                const float sp = (val > 20.0f) ? val : log1pf(expf(val));
+                gate_out[size_t(t) * h_v + head] = sp * ssm_a[head];
+            }
+        }
+    } else if (alpha_in != nullptr) {
+        const int g = ab * 256 + tid;
+        if (g >= T * h_v) return;
+        const int i = g % h_v;
+        beta_out[g] = sigmoid_f(beta_in[g]);
+        const float val = alpha_in[g] + dt_bias[i];
+        const float sp = (val > 20.0f) ? val : log1pf(expf(val));
+        gate_out[g] = sp * ssm_a[i];
+    }
+}
+
+void launch_gdn_verify_prep(
+    float* conv_state, const float* qkv, const float* conv_w,
+    float* qkv_save, float* h_packed, float* h_expanded,
+    const float* alpha_in, const float* beta_in,
+    const float* W_alpha, const float* W_beta, const float* x_ab, int H,
+    const float* dt_bias, const float* ssm_a,
+    float* gate_out, float* beta_out, unsigned* done_ctr,
+    int T, int C, int h_k, int h_v, float eps, hipStream_t stream) {
+    const int row_blocks = (C / 128 + 7) / 8;
+    int ab_blocks = 1; // always >= 1 so done_ctr gets zeroed
+    if (W_alpha != nullptr)      ab_blocks = T * h_v;
+    else if (alpha_in != nullptr) ab_blocks = (T * h_v + 255) / 256;
+    hipLaunchKernelGGL(gdn_verify_prep_kernel, dim3(row_blocks + ab_blocks), dim3(256), 0, stream,
+                       conv_state, qkv, conv_w, qkv_save, h_packed, h_expanded,
+                       alpha_in, beta_in, W_alpha, W_beta, x_ab,
+                       dt_bias, ssm_a, gate_out, beta_out, done_ctr,
+                       row_blocks, T, C, h_k, h_v, H, eps);
+}
+
+// Register-resident GDN verify scan + fused output RMSNorm/sigmoid(z) gate.
+// Same per-column register-resident scan as gdn_chunk_step_kernel (bit-identical
+// o = att*rsqrt(S) and state update), then a threadfence+ticket handoff: the
+// last block to finish for each v-head re-reads the [T,S] rows and applies the
+// gdn_chunk_out_norm_sigmoid_kernel math in place (bit-identical).
+// done_ctr[head] must start at 0 (launch_gdn_verify_prep resets it).
+template <int columns_per_wave>
+__global__ void gdn_verify_step_norm_kernel(
+    float* __restrict__ state,       // [h_v,S,S]
+    const float* __restrict__ q,     // [T,stride] rows, head index = head % qk_heads
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    size_t stride,
+    int qk_heads,
+    const float* __restrict__ gate,  // [T,h_v]
+    const float* __restrict__ beta,  // [T,h_v]
+    const float* __restrict__ z,     // [T,h_v*S]
+    const float* __restrict__ gamma, // [S]
+    float* __restrict__ y_out,       // [T,h_v*S]
+    unsigned* __restrict__ done_ctr, // [h_v]
+    int T, int h_v, float eps) {
+    constexpr int S = 128;
+    const int head = blockIdx.x;
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int first_col = (blockIdx.y * 4 + wave) * columns_per_wave;
+    const int qh   = head % qk_heads;
+
+    float* base = state + (static_cast<size_t>(head) * S + first_col) * S + lane;
+    float values[columns_per_wave][4];
+    #pragma unroll
+    for (int c = 0; c < columns_per_wave; ++c) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) values[c][r] = base[c * S + r * 32];
+    }
+
+    const float inv_sqrt_s = rsqrtf(float(S));
+    for (int t = 0; t < T; ++t) {
+        const size_t t_off = static_cast<size_t>(t) * stride;
+        const float* qr = q + t_off + static_cast<size_t>(qh) * S;
+        const float* kr = k + t_off + static_cast<size_t>(qh) * S;
+        const float* vr = v + t_off + static_cast<size_t>(head) * S;
+
+        float k_r[4], q_r[4];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int i = r * 32 + lane;
+            k_r[r] = kr[i];
+            q_r[r] = qr[i];
+        }
+
+        const float g_val = expf(gate[static_cast<size_t>(t) * h_v + head]);
+        const float b_val = beta[static_cast<size_t>(t) * h_v + head];
+
+        #pragma unroll
+        for (int c = 0; c < columns_per_wave; ++c) {
+            const int col = first_col + c;
+            float kv = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) kv = fmaf(values[c][r], k_r[r], kv);
+            kv = wave32_sum(kv);
+
+            const float delta = (vr[col] - g_val * kv) * b_val;
+            float att = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                values[c][r] = fmaf(k_r[r], delta, g_val * values[c][r]);
+                att = fmaf(values[c][r], q_r[r], att);
+            }
+            att = wave32_sum(att);
+            if (lane == 0) {
+                y_out[(static_cast<size_t>(t) * h_v + head) * S + col] = att * inv_sqrt_s;
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int c = 0; c < columns_per_wave; ++c) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) base[c * S + r * 32] = values[c][r];
+    }
+
+    // Handoff: release this block's writes, then the last block of this head
+    // normalizes all T rows in place (same math as
+    // gdn_chunk_out_norm_sigmoid_kernel: 4 elems/lane + wave32_sum).
+    __threadfence();
+    __syncthreads();
+    __shared__ unsigned s_last;
+    if (threadIdx.x == 0) s_last = (atomicAdd(done_ctr + head, 1u) == gridDim.y - 1) ? 1u : 0u;
+    __syncthreads();
+    if (!s_last) return;
+    __threadfence();
+    for (int t = wave; t < T; t += 4) {
+        const size_t off = (static_cast<size_t>(t) * h_v + head) * S;
+        float* oh = y_out + off;
+        const float* zh = z + off;
+        float vv[4];
+        float acc = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            vv[i] = oh[i * 32 + lane];
+            acc = fmaf(vv[i], vv[i], acc);
+        }
+        const float inv = rsqrtf(wave32_sum(acc) / float(S) + eps);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int idx = i * 32 + lane;
+            oh[idx] = (vv[i] * inv * gamma[idx]) * sigmoid_f(zh[idx]);
+        }
+    }
+}
+
+void launch_gdn_verify_step_norm(
+    float* state, const float* q, const float* k, const float* v,
+    size_t stride, int qk_heads,
+    const float* gate, const float* beta, const float* z,
+    const float* ssm_norm, float* y_out, unsigned* done_ctr,
+    int T, int h_v, int S, float eps, hipStream_t stream) {
+    constexpr int columns_per_wave = 4;
+    hipLaunchKernelGGL(gdn_verify_step_norm_kernel<columns_per_wave>,
+                       dim3(h_v, S / (4 * columns_per_wave)), dim3(4 * 32), 0, stream,
+                       state, q, k, v, stride, qk_heads,
+                       gate, beta, z, ssm_norm, y_out, done_ctr, T, h_v, eps);
+}
+
 void launch_qsa_k_norm_rope_append_batch(const float* k_raw, const float* v_raw, const float* k_norm, __half* k_cache, __half* v_cache, int T, int n_kv, int hd, int n_rot, int pos0, int max_seq, float freq_base, float eps, hipStream_t stream) {
     hipLaunchKernelGGL(qsa_k_norm_rope_append_batch_kernel, dim3(n_kv, T), dim3(32), 0, stream,
                        k_raw, v_raw, k_norm, k_cache, v_cache, T, n_kv, hd, n_rot, pos0, max_seq, freq_base, eps);

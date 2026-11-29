@@ -414,6 +414,8 @@ private:
     float *vb_ple_g_ = nullptr, *vb_ple_gated_ = nullptr, *vb_ple_norm_ = nullptr;
     float *vb_rlogits_ = nullptr, *vb_sh_g_ = nullptr, *vb_sh_u_ = nullptr, *vb_sh_out_ = nullptr;
     float *vb_hot_inter_ = nullptr, *vb_hot_out_ = nullptr;
+    unsigned* vb_gdn_ctr_ = nullptr;      // [h_v] done-counters for fused GDN verify step+norm
+    bool gdn_vfuse_ = true;               // UKA_NO_GDN_VERIFY_FUSE=1 -> unfused fallback path
     struct VerifyHotMeta {
         const void* hgate[160];
         const void* hup[160];
