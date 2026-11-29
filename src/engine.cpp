@@ -17,6 +17,7 @@
 #include <fstream>
 #include <immintrin.h>
 #include <mutex>
+#include <new>
 #include <numeric>
 #include <thread>
 #include <unistd.h>
@@ -203,6 +204,8 @@ void UkaEngine::unload() {
     d_tok_hist_ = nullptr;
     d_pen_logits_ = nullptr;
     d_hist_ops_ = nullptr;
+    ple_table_ram_.reset();
+    ple_table_host_ = nullptr;
     model_.close();
     rt_.shutdown();
 }
@@ -787,9 +790,46 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     if (ple_t->type != TensorType::IQ4_NL && ple_t->type != TensorType::Q8_0) {
         err = "Unsupported per_layer_token_embd.weight type"; return false;
     }
-    ple_table_host_ = ple_t->ptr;
     ple_table_type_ = ple_t->type;
-    ::madvise(const_cast<uint8_t*>(ple_t->ptr), ple_t->nbytes, MADV_WILLNEED);
+    // PLE table is ~27 GiB and decode touches 16 random rows per token; under page-cache
+    // pressure the NTFS mmap degenerates into random page-fault stalls. Copy it once into
+    // anonymous host RAM at load so compute_ple_host never touches the mmap again.
+    // UKA_PLE_RAM_COPY=0 keeps the old mmap'd behavior.
+    const char* ple_ram_env = std::getenv("UKA_PLE_RAM_COPY");
+    const bool ple_ram_copy = !ple_ram_env || ple_ram_env[0] != '0';
+    if (ple_ram_copy) {
+        ple_table_ram_.reset(new (std::nothrow) uint8_t[ple_t->nbytes]);
+    }
+    if (ple_table_ram_) {
+        const auto ple_t0 = std::chrono::steady_clock::now();
+        const int nt = std::min<int>(8, std::max<int>(1, static_cast<int>(std::thread::hardware_concurrency())));
+        const size_t slice = (ple_t->nbytes + size_t(nt) - 1) / size_t(nt);
+        std::vector<std::thread> ple_workers;
+        ple_workers.reserve(nt);
+        for (int i = 0; i < nt; ++i) {
+            const size_t off = size_t(i) * slice;
+            const size_t len = std::min(slice, ple_t->nbytes - off);
+            if (len) ple_workers.emplace_back([this, ple_t, off, len] {
+                std::memcpy(ple_table_ram_.get() + off, ple_t->ptr + off, len);
+            });
+        }
+        for (auto& w : ple_workers) w.join();
+        ple_table_host_ = ple_table_ram_.get();
+        // Release the page-cache pages the copy just faulted in.
+        ::madvise(const_cast<uint8_t*>(ple_t->ptr), ple_t->nbytes, MADV_DONTNEED);
+        std::fprintf(stderr, "[uka] PLE table resident in host RAM (%.2f GiB, copied in %.1fs; UKA_PLE_RAM_COPY=0 to disable)\n",
+                     ple_t->nbytes / (1024.0 * 1024.0 * 1024.0),
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - ple_t0).count());
+        std::fflush(stderr);
+    } else {
+        ple_table_host_ = ple_t->ptr;
+        if (ple_ram_copy) {
+            std::fprintf(stderr, "[uka] WARNING: PLE RAM copy (%.2f GiB) allocation failed; falling back to mmap\n",
+                         ple_t->nbytes / (1024.0 * 1024.0 * 1024.0));
+            std::fflush(stderr);
+        }
+        ::madvise(const_cast<uint8_t*>(ple_t->ptr), ple_t->nbytes, MADV_WILLNEED);
+    }
 
     layers_.resize(n_layers);
     gdn_state_.assign(n_layers, nullptr);
@@ -945,7 +985,18 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
             if (hipHostMalloc(&stage_buf[b], max_stage_bytes, hipHostMallocDefault) != hipSuccess) {
                 stage_buf[b] = nullptr;
             }
-            hipEventCreateWithFlags(&ev_stage[b], hipEventDisableTiming);
+            if (stage_buf[b]) {
+                const hipError_t est = hipEventCreateWithFlags(&ev_stage[b], hipEventDisableTiming);
+                if (est != hipSuccess) {
+                    // No completion event -> staging buffer unusable; fall back to sync copies.
+                    std::fprintf(stderr, "[uka] WARNING: hipEventCreateWithFlags failed (%s); disabling staged upload\n",
+                                 hipGetErrorString(est));
+                    std::fflush(stderr);
+                    hipHostFree(stage_buf[b]);
+                    stage_buf[b] = nullptr;
+                    ev_stage[b] = nullptr;
+                }
+            }
         }
     }
     auto cleanup_load_tmp = [&]() {
@@ -1200,7 +1251,14 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
             if (stage_buf[0] && stage_buf[1] && total_hot_bytes <= max_stage_bytes) {
                 const int b = stage_idx;
                 if (stage_in_use[b]) {
-                    hipEventSynchronize(ev_stage[b]);
+                    const hipError_t sst = hipEventSynchronize(ev_stage[b]);
+                    if (sst != hipSuccess) {
+                        err = std::string("hipEventSynchronize(ev_stage) failed at layer ") + std::to_string(l) +
+                              ": " + hipGetErrorString(sst);
+                        for (auto& th : uma_threads) if (th.joinable()) th.join();
+                        cleanup_load_tmp();
+                        return false;
+                    }
                     stage_in_use[b] = false;
                 }
                 uint8_t* dst_g = stage_buf[b];
@@ -1225,19 +1283,44 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
                     });
                 }
                 for (auto& w : workers) w.join();
-                hipMemcpyAsync(hot_base, stage_buf[b], total_hot_bytes, hipMemcpyHostToDevice, rt_.primary_xfer_stream());
-                hipEventRecord(ev_stage[b], rt_.primary_xfer_stream());
+                const hipError_t cst = hipMemcpyAsync(hot_base, stage_buf[b], total_hot_bytes,
+                                                    hipMemcpyHostToDevice, rt_.primary_xfer_stream());
+                if (cst != hipSuccess) {
+                    err = std::string("hipMemcpyAsync(hot_experts, ") + std::to_string(total_hot_bytes) +
+                          " bytes) failed at layer " + std::to_string(l) + ": " + hipGetErrorString(cst);
+                    for (auto& th : uma_threads) if (th.joinable()) th.join();
+                    cleanup_load_tmp();
+                    return false;
+                }
+                const hipError_t est = hipEventRecord(ev_stage[b], rt_.primary_xfer_stream());
+                if (est != hipSuccess) {
+                    err = std::string("hipEventRecord(ev_stage) failed at layer ") + std::to_string(l) +
+                          ": " + hipGetErrorString(est);
+                    for (auto& th : uma_threads) if (th.joinable()) th.join();
+                    cleanup_load_tmp();
+                    return false;
+                }
                 stage_in_use[b] = true;
                 stage_idx = 1 - b;
             } else {
                 for (int slot = 0; slot < n_hot; ++slot) {
                     const int eid = order[slot];
-                    hipMemcpy(static_cast<uint8_t*>(lw.hot_gate_vram) + size_t(slot) * lw.exp_gate_stride,
+                    hipError_t cst = hipMemcpy(static_cast<uint8_t*>(lw.hot_gate_vram) + size_t(slot) * lw.exp_gate_stride,
                               tg->ptr + size_t(eid) * lw.exp_gate_stride, lw.exp_gate_stride, hipMemcpyHostToDevice);
-                    hipMemcpy(static_cast<uint8_t*>(lw.hot_up_vram)   + size_t(slot) * lw.exp_up_stride,
+                    if (cst == hipSuccess)
+                        cst = hipMemcpy(static_cast<uint8_t*>(lw.hot_up_vram)   + size_t(slot) * lw.exp_up_stride,
                               tu->ptr + size_t(eid) * lw.exp_up_stride,   lw.exp_up_stride,   hipMemcpyHostToDevice);
-                    hipMemcpy(static_cast<uint8_t*>(lw.hot_down_vram) + size_t(slot) * lw.exp_down_stride,
+                    if (cst == hipSuccess)
+                        cst = hipMemcpy(static_cast<uint8_t*>(lw.hot_down_vram) + size_t(slot) * lw.exp_down_stride,
                               td->ptr + size_t(eid) * lw.exp_down_stride, lw.exp_down_stride, hipMemcpyHostToDevice);
+                    if (cst != hipSuccess) {
+                        err = std::string("hipMemcpy(hot_experts) failed at layer ") + std::to_string(l) +
+                              " slot " + std::to_string(slot) + " (expert " + std::to_string(eid) +
+                              "): " + hipGetErrorString(cst);
+                        for (auto& th : uma_threads) if (th.joinable()) th.join();
+                        cleanup_load_tmp();
+                        return false;
+                    }
                 }
             }
         }
@@ -1251,8 +1334,18 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         }
     }
 
-    hipStreamSynchronize(rt_.primary_stream());
-    hipStreamSynchronize(rt_.primary_xfer_stream());
+    if (const hipError_t st = hipStreamSynchronize(rt_.primary_stream()); st != hipSuccess) {
+        err = std::string("hipStreamSynchronize(primary) failed after weight upload: ") + hipGetErrorString(st);
+        for (auto& th : uma_threads) if (th.joinable()) th.join();
+        cleanup_load_tmp();
+        return false;
+    }
+    if (const hipError_t st = hipStreamSynchronize(rt_.primary_xfer_stream()); st != hipSuccess) {
+        err = std::string("hipStreamSynchronize(primary_xfer) failed after weight upload: ") + hipGetErrorString(st);
+        for (auto& th : uma_threads) if (th.joinable()) th.join();
+        cleanup_load_tmp();
+        return false;
+    }
     cleanup_load_tmp();
     const double t_upload_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_upload_start).count();
 
@@ -1271,23 +1364,35 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
             }
             for (const auto& ch : shard_regs[s]) uma_registered_.push_back(ch.host);
         }
-        // Remap every layer's cold expert pointer to 8060S device virtual address
-        auto to_dev1 = [&](const GgufTensor* t) -> const void* {
+        // Remap every layer's cold expert pointer to 8060S device virtual address.
+        // FAIL-FAST: passing an unregistered host pointer to the non-XNACK 8060S hangs the GPU.
+        auto to_dev1 = [&](const GgufTensor* t, const std::string& name, const void*& out) -> bool {
+            if (!t || !t->ptr || t->shard_idx >= shard_regs.size()) {
+                err = "8060S UMA remap failed: cold expert tensor missing or unmapped: " + name;
+                return false;
+            }
             const uint32_t s = t->shard_idx;
             const uintptr_t p = reinterpret_cast<uintptr_t>(t->ptr);
             for (const auto& ch : shard_regs[s]) {
                 const uintptr_t b = reinterpret_cast<uintptr_t>(ch.host);
                 if (p >= b && p < b + ch.len) {
-                    return static_cast<const uint8_t*>(ch.dev) + (p - b);
+                    out = static_cast<const uint8_t*>(ch.dev) + (p - b);
+                    return true;
                 }
             }
-            return t->ptr;
+            err = "8060S UMA remap failed: " + name + " host pointer is outside all " +
+                  std::to_string(shard_regs[s].size()) + " registered chunk(s) of shard " +
+                  std::to_string(s) +
+                  " (refusing to pass an unregistered CPU pointer to the non-XNACK 8060S)";
+            return false;
         };
         for (int l = 0; l < n_layers; ++l) {
             std::string pfx = "blk." + std::to_string(l) + ".";
-            layers_[l].cold_gate_base = to_dev1(model_.find(pfx + "ffn_gate_exps.weight"));
-            layers_[l].cold_up_base   = to_dev1(model_.find(pfx + "ffn_up_exps.weight"));
-            layers_[l].cold_down_base = to_dev1(model_.find(pfx + "ffn_down_exps.weight"));
+            if (!to_dev1(model_.find(pfx + "ffn_gate_exps.weight"), pfx + "ffn_gate_exps.weight", layers_[l].cold_gate_base) ||
+                !to_dev1(model_.find(pfx + "ffn_up_exps.weight"),   pfx + "ffn_up_exps.weight",   layers_[l].cold_up_base) ||
+                !to_dev1(model_.find(pfx + "ffn_down_exps.weight"), pfx + "ffn_down_exps.weight", layers_[l].cold_down_base)) {
+                return false;
+            }
         }
         const double t_total_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_upload_start).count();
         std::fprintf(stderr, "[uka] 8060S UMA zero-copy expert registration succeeded (upload=%.2fs, total=%.2fs)\n",
@@ -1356,19 +1461,33 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
 
     // 4. Allocate 8060S scratch
     if (rt_.has_helper()) {
+        const size_t inter_bytes = size_t(cfg.expert_used_count) * FFN * sizeof(float);
         hipSetDevice(rt_.helper().id);
-        hipMalloc(&h8060_inter_, size_t(cfg.expert_used_count) * FFN * sizeof(float));
+        const hipError_t mst = hipMalloc(&h8060_inter_, inter_bytes);
         hipSetDevice(rt_.primary().id);
+        if (mst != hipSuccess) {
+            err = std::string("hipMalloc(8060S inter, ") + std::to_string(inter_bytes) +
+                  " bytes) failed: " + hipGetErrorString(mst);
+            return false;
+        }
     }
 
     // 5. Single coherent pinned SharedBuffer for zero-copy R9700 <-> 8060S <-> CPU exchange
     if (!shared_.alloc(64 * 1024, err)) return false;
     hipSetDevice(rt_.primary().id);
-    hipHostGetDevicePointer(&shared_dev0_, shared_.host_ptr, 0);
+    if (const hipError_t gst = hipHostGetDevicePointer(&shared_dev0_, shared_.host_ptr, 0);
+        gst != hipSuccess || !shared_dev0_) {
+        err = std::string("hipHostGetDevicePointer(shared_dev0) failed: ") + hipGetErrorString(gst);
+        return false;
+    }
     if (rt_.has_helper()) {
         hipSetDevice(rt_.helper().id);
-        hipHostGetDevicePointer(&shared_dev1_, shared_.host_ptr, 0);
+        const hipError_t gst = hipHostGetDevicePointer(&shared_dev1_, shared_.host_ptr, 0);
         hipSetDevice(rt_.primary().id);
+        if (gst != hipSuccess || !shared_dev1_) {
+            err = std::string("hipHostGetDevicePointer(shared_dev1) failed: ") + hipGetErrorString(gst);
+            return false;
+        }
     }
     uint8_t* sp = static_cast<uint8_t*>(shared_.host_ptr);
     auto take = [&](size_t bytes) -> void* {

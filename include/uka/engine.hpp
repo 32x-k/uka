@@ -217,8 +217,9 @@ private:
     DeviceTensor w_token_embd_;
     DeviceTensor w_out_hc_norm_, w_out_hc_down_, w_out_hc_up_;
     DeviceTensor w_output_;
-    const uint8_t* ple_table_host_ = nullptr; // IQ4_NL or Q8_0 mmap'd on host
+    const uint8_t* ple_table_host_ = nullptr; // IQ4_NL or Q8_0 table (RAM-resident copy or mmap)
     TensorType   ple_table_type_   = TensorType::IQ4_NL;
+    std::unique_ptr<uint8_t[]> ple_table_ram_; // host-RAM copy of the PLE table (UKA_PLE_RAM_COPY != 0)
 
     std::vector<LayerWeights> layers_;
     std::vector<void*> vram_allocs_; // tracked for cleanup
