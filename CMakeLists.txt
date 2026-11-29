@@ -79,6 +79,11 @@ add_executable(uka-exl3-test src/exl3_test.cpp)
 target_compile_options(uka-exl3-test PRIVATE ${UKA_COMMON_FLAGS})
 target_link_libraries(uka-exl3-test PRIVATE uka_core)
 
+# GPU token-histogram repeat-penalty sampling test (vs CPU reference)
+add_executable(uka-sample-test src/gpu_hist_sample_test.cpp)
+target_compile_options(uka-sample-test PRIVATE ${UKA_COMMON_FLAGS})
+target_link_libraries(uka-sample-test PRIVATE uka_core)
+
 add_executable(uka-suffix-test src/suffix_tree_test.cpp src/suffix_tree.cpp)
 target_include_directories(uka-suffix-test PRIVATE include)
 target_compile_options(uka-suffix-test PRIVATE -O3 -Wall -Wextra)

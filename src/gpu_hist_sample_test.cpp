@@ -1,0 +1,306 @@
+// GPU-resident token-histogram repeat-penalty sampling verification:
+//  1. launch_hist_apply_ops reproduces the CPU sampler's last-128-token window counts
+//     exactly (incl. sliding-window eviction and per-occurrence counts).
+//  2. launch_apply_logit_bias produces bitwise-identical penalized logits to the CPU path.
+//  3. Penalized launch_argmax_f32 returns the exact same token as the CPU argmax.
+//  4. launch_gpu_sample_top_kp on penalized logits returns a token inside the exact
+//     top-K/top-P support of the penalized distribution.
+//  5. µs benchmark: GPU penalized pipeline vs the old 248K-logit D2H + CPU path.
+#include "uka/qwen4_kernels.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <utility>
+#include <vector>
+
+#include <hip/hip_runtime.h>
+
+namespace {
+
+constexpr size_t kWindow = 128; // must match UkaEngine::kRepeatHistWindow
+
+int g_fail = 0;
+#define CHECK(cond)                                                            \
+    do {                                                                       \
+        if (!(cond)) {                                                         \
+            std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond);       \
+            ++g_fail;                                                          \
+        }                                                                      \
+    } while (0)
+
+// Exact copy of the host-side window-op generation in UkaEngine::hist_note_appended.
+void host_note_appended(const std::vector<int32_t>& cached, size_t first, size_t count,
+                        int vocab, std::vector<int32_t>& ops) {
+    for (size_t j = first; j < first + count && j < cached.size(); ++j) {
+        const int32_t add = cached[j];
+        if (add >= 0 && add < vocab) { ops.push_back(add); ops.push_back(+1); }
+        if (j >= kWindow) {
+            const int32_t del = cached[j - kWindow];
+            if (del >= 0 && del < vocab) { ops.push_back(del); ops.push_back(-1); }
+        }
+    }
+}
+
+// Exact copy of the CPU repeat-penalty application in sample_from_logits.
+void cpu_penalty(std::vector<float>& logits, const std::vector<int32_t>& cached, int vocab,
+                 float rp) {
+    if (rp <= 1.0f || cached.empty()) return;
+    const size_t n = cached.size();
+    const size_t beg = (n > kWindow) ? (n - kWindow) : 0;
+    for (size_t i = beg; i < n; ++i) {
+        const int32_t tid = cached[i];
+        if (tid >= 0 && tid < vocab) {
+            logits[tid] = (logits[tid] > 0.0f) ? (logits[tid] / rp) : (logits[tid] * rp);
+        }
+    }
+}
+
+void cpu_ban(std::vector<float>& logits, const std::vector<uint8_t>& mask, float bp) {
+    if (bp == 0.0f) return;
+    const bool hard = std::isinf(bp);
+    for (size_t i = 0; i < logits.size() && i < mask.size(); ++i) {
+        if (mask[i]) logits[i] = hard ? -1e30f : (logits[i] + bp);
+    }
+}
+
+int cpu_argmax(const std::vector<float>& logits) {
+    int best = 0;
+    float best_v = logits[0];
+    for (size_t i = 1; i < logits.size(); ++i) {
+        if (logits[i] > best_v) { best_v = logits[i]; best = static_cast<int>(i); }
+    }
+    return best;
+}
+
+struct Gpu {
+    float*   logits = nullptr;
+    float*   pen    = nullptr;
+    uint32_t* hist  = nullptr;
+    int32_t* ops    = nullptr;
+    uint8_t* ban    = nullptr;
+    int32_t* out    = nullptr;
+    int vocab = 0;
+};
+
+bool gpu_alloc(Gpu& g, int vocab, int ops_cap) {
+    g.vocab = vocab;
+    return hipMalloc(&g.logits, size_t(vocab) * 4) == hipSuccess &&
+           hipMalloc(&g.pen, size_t(vocab) * 4) == hipSuccess &&
+           hipMalloc(&g.hist, size_t(vocab) * 4) == hipSuccess &&
+           hipMalloc(&g.ops, size_t(ops_cap) * 8) == hipSuccess &&
+           hipMalloc(&g.ban, size_t(vocab)) == hipSuccess &&
+           hipMalloc(&g.out, sizeof(int32_t)) == hipSuccess;
+}
+
+void gpu_free(Gpu& g) {
+    hipFree(g.logits); hipFree(g.pen); hipFree(g.hist);
+    hipFree(g.ops); hipFree(g.ban); hipFree(g.out);
+}
+
+// Drive the hist through the same op stream the engine produces, chunked like the engine.
+void flush_ops(Gpu& g, const int32_t* ops, size_t n_pairs, hipStream_t ps) {
+    constexpr int kCap = 8192;
+    for (size_t off = 0; off < n_pairs; off += kCap) {
+        const int n = static_cast<int>(std::min<size_t>(kCap, n_pairs - off));
+        hipMemcpyAsync(g.ops, ops + 2 * off, size_t(n) * 8, hipMemcpyHostToDevice, ps);
+        uka::kernels::launch_hist_apply_ops(g.hist, g.ops, n, ps);
+    }
+}
+
+std::vector<uint32_t> expect_hist(const std::vector<int32_t>& cached, int vocab) {
+    std::vector<uint32_t> h(vocab, 0);
+    const size_t n = cached.size();
+    const size_t beg = (n > kWindow) ? (n - kWindow) : 0;
+    for (size_t i = beg; i < n; ++i) {
+        const int32_t t = cached[i];
+        if (t >= 0 && t < vocab) ++h[t];
+    }
+    return h;
+}
+
+bool run_case(int vocab, int n_hist, float rp, bool use_ban, std::mt19937_64& rng) {
+    Gpu g;
+    if (!gpu_alloc(g, vocab, 16384)) { std::fprintf(stderr, "hipMalloc failed\n"); return false; }
+    hipStream_t ps;
+    hipStreamCreate(&ps);
+
+    // Token history: heavy duplicates so the window exercises counts > 1.
+    std::vector<int32_t> cached;
+    cached.reserve(n_hist);
+    std::uniform_int_distribution<int32_t> small(0, 63);          // hot tokens -> repeats
+    std::uniform_int_distribution<int32_t> any(0, vocab - 1);
+    for (int i = 0; i < n_hist; ++i)
+        cached.push_back((i % 3 == 0) ? small(rng) : any(rng));
+
+    std::vector<float> h_logits(vocab);
+    std::normal_distribution<float> nd(0.0f, 3.0f);
+    for (auto& v : h_logits) v = nd(rng);
+
+    std::vector<uint8_t> h_ban(vocab, 0);
+    float bp = 0.0f;
+    if (use_ban) {
+        bp = -8.0f;
+        std::uniform_real_distribution<float> u(0.0f, 1.0f);
+        for (int i = 0; i < vocab; ++i) h_ban[i] = (u(rng) < 0.02f) ? 1 : 0;
+    }
+
+    // Upload inputs; feed history through the op queue in app-style chunks.
+    hipMemcpyAsync(g.logits, h_logits.data(), size_t(vocab) * 4, hipMemcpyHostToDevice, ps);
+    if (use_ban) hipMemcpyAsync(g.ban, h_ban.data(), size_t(vocab), hipMemcpyHostToDevice, ps);
+    hipMemsetAsync(g.hist, 0, size_t(vocab) * 4, ps);
+    std::vector<int32_t> ops;
+    for (size_t off = 0; off < cached.size(); off += 37) { // odd chunk size on purpose
+        const size_t n = std::min<size_t>(37, cached.size() - off);
+        ops.clear();
+        host_note_appended(cached, off, n, vocab, ops);
+        flush_ops(g, ops.data(), ops.size() / 2, ps);
+    }
+    hipStreamSynchronize(ps);
+
+    // 1. Histogram contents == last-128 window counts.
+    std::vector<uint32_t> d_hist(vocab);
+    hipMemcpy(d_hist.data(), g.hist, size_t(vocab) * 4, hipMemcpyDeviceToHost);
+    const auto want_hist = expect_hist(cached, vocab);
+    CHECK(d_hist == want_hist);
+
+    // 2. Penalized logits bitwise equal to CPU.
+    std::vector<float> want = h_logits;
+    cpu_ban(want, h_ban, bp);
+    cpu_penalty(want, cached, vocab, rp);
+    uka::kernels::launch_apply_logit_bias(g.logits, g.pen, vocab,
+                                          use_ban ? g.ban : nullptr, bp, g.hist, rp, ps);
+    std::vector<float> got(vocab);
+    hipMemcpyAsync(got.data(), g.pen, size_t(vocab) * 4, hipMemcpyDeviceToHost, ps);
+    hipStreamSynchronize(ps);
+    int n_mismatch = 0;
+    for (int i = 0; i < vocab; ++i) {
+        if (std::memcmp(&got[i], &want[i], 4) != 0 && !(got[i] == want[i])) {
+            if (++n_mismatch <= 5)
+                std::fprintf(stderr, "  logits[%d]: gpu=%.9g cpu=%.9g (hist=%u)\n",
+                             i, got[i], want[i], d_hist[i]);
+        }
+    }
+    CHECK(n_mismatch == 0);
+
+    // 3. Penalized argmax exact match — both the hist-aware kernel and the fast
+    //    multi-block stats argmax over pre-penalized logits (the path the engine uses).
+    const int want_am = cpu_argmax(want);
+    uka::kernels::launch_argmax_f32(g.logits, vocab, g.out, ps,
+                                    use_ban ? g.ban : nullptr, bp, g.hist, rp);
+    int32_t gpu_am = -1;
+    hipMemcpyAsync(&gpu_am, g.out, 4, hipMemcpyDeviceToHost, ps);
+    uka::kernels::launch_gpu_argmax_fast(g.pen, g.out, vocab, ps);
+    int32_t gpu_am_fast = -1;
+    hipMemcpyAsync(&gpu_am_fast, g.out, 4, hipMemcpyDeviceToHost, ps);
+    hipStreamSynchronize(ps);
+    CHECK(gpu_am == want_am);
+    CHECK(gpu_am_fast == want_am);
+
+    // 4. Top-K/Top-P sample on penalized logits lands inside the exact kept set.
+    const int K = std::min(40, vocab);
+    const double top_p = 0.9, temp = 0.7;
+    std::vector<std::pair<float, int>> top;
+    top.reserve(vocab);
+    for (int i = 0; i < vocab; ++i) top.push_back({want[i], i});
+    std::partial_sort(top.begin(), top.begin() + K, top.end(),
+                      [](const auto& a, const auto& b) { return a.first > b.first; });
+    top.resize(K);
+    const double inv_t = 1.0 / temp;
+    const double max_l = top[0].first;
+    double sum = 0.0;
+    std::vector<double> probs(K);
+    for (int i = 0; i < K; ++i) { probs[i] = std::exp(double(top[i].first - max_l) * inv_t); sum += probs[i]; }
+    double cum = 0.0;
+    size_t keep = K;
+    for (int i = 0; i < K; ++i) {
+        cum += probs[i] / sum;
+        if (cum >= top_p) { keep = i + 1; break; }
+    }
+    uka::kernels::launch_gpu_sample_top_kp(g.pen, g.out, vocab, float(temp), K, float(top_p), 12345, ps);
+    int32_t smp = -1;
+    hipMemcpyAsync(&smp, g.out, 4, hipMemcpyDeviceToHost, ps);
+    hipStreamSynchronize(ps);
+    bool in_set = false;
+    for (size_t i = 0; i < keep; ++i) in_set |= (top[i].second == smp);
+    CHECK(smp >= 0 && smp < vocab && in_set);
+
+    hipStreamDestroy(ps);
+    gpu_free(g);
+    return g_fail == 0;
+}
+
+void bench(int vocab) {
+    Gpu g;
+    if (!gpu_alloc(g, vocab, 8192)) return;
+    hipStream_t ps;
+    hipStreamCreate(&ps);
+    std::vector<float> h(vocab, 0.5f);
+    hipMemcpyAsync(g.logits, h.data(), size_t(vocab) * 4, hipMemcpyHostToDevice, ps);
+    hipMemsetAsync(g.hist, 0, size_t(vocab) * 4, ps);
+    const int32_t ops[4] = {1, +1, 2, +1};
+    hipMemcpyAsync(g.ops, ops, sizeof(ops), hipMemcpyHostToDevice, ps);
+    hipStreamSynchronize(ps);
+
+    float* h_pin = nullptr;
+    hipHostMalloc(&h_pin, size_t(vocab) * 4, hipHostMallocDefault);
+
+    auto time_us = [&](auto fn, int iters) {
+        fn(); hipStreamSynchronize(ps);
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < iters; ++i) fn();
+        hipStreamSynchronize(ps);
+        const auto t1 = std::chrono::steady_clock::now();
+        return std::chrono::duration<double, std::micro>(t1 - t0).count() / iters;
+    };
+    const double us_bias   = time_us([&] {
+        uka::kernels::launch_hist_apply_ops(g.hist, g.ops, 2, ps);
+        uka::kernels::launch_apply_logit_bias(g.logits, g.pen, vocab, nullptr, 0.0f, g.hist, 1.1f, ps);
+    }, 200);
+    const double us_sample = time_us([&] {
+        uka::kernels::launch_gpu_sample_top_kp(g.pen, g.out, vocab, 0.7f, 40, 0.9f, 7, ps);
+    }, 100);
+    const double us_d2h    = time_us([&] {
+        hipMemcpyAsync(h_pin, g.logits, size_t(vocab) * 4, hipMemcpyDeviceToHost, ps);
+    }, 100);
+    const double us_amax   = time_us([&] {
+        uka::kernels::launch_argmax_f32(g.logits, vocab, g.out, ps, nullptr, 0.0f, g.hist, 1.1f);
+    }, 200);
+    const double us_amaxf  = time_us([&] {
+        uka::kernels::launch_gpu_argmax_fast(g.pen, g.out, vocab, ps);
+    }, 200);
+
+    std::fprintf(stderr,
+        "[bench V=%d] hist_ops+bias=%.1f us | top_kp=%.1f us | 1-blk argmax=%.1f us | fast argmax=%.1f us | old D2H=%.1f us\n",
+        vocab, us_bias, us_sample, us_amax, us_amaxf, us_d2h);
+    hipHostFree(h_pin);
+    hipStreamDestroy(ps);
+    gpu_free(g);
+}
+
+} // namespace
+
+int main() {
+    std::mt19937_64 rng(0x554B41);
+    struct { int vocab, hist; float rp; bool ban; } cases[] = {
+        {1024,   300, 1.1f, false},
+        {1024,   300, 1.3f, true },
+        {248320, 1000, 1.1f, false},
+        {248320, 5000, 1.1f, true },
+        {248320, 128,  2.0f, false}, // window exactly full
+        {248320, 60,   1.5f, false}, // window not yet full
+    };
+    for (const auto& c : cases) {
+        const int before = g_fail;
+        run_case(c.vocab, c.hist, c.rp, c.ban, rng);
+        std::fprintf(stderr, "case V=%d hist=%d rp=%.2f ban=%d: %s\n",
+                     c.vocab, c.hist, c.rp, int(c.ban), (g_fail == before) ? "OK" : "FAIL");
+    }
+    bench(248320);
+    std::fprintf(stderr, "%s\n", g_fail == 0 ? "ALL PASS" : "FAILURES");
+    return g_fail == 0 ? 0 : 1;
+}
