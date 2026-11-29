@@ -13,10 +13,13 @@
 #include <hip/hip_runtime.h>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <mutex>
 #include <memory>
 #include <random>
 #include <string>
+#include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace uka {
@@ -151,8 +154,25 @@ private:
     float* exl3_index_ = nullptr;
     Exl3Expert *exl3_hot_args_ = nullptr, *exl3_cold_args_ = nullptr;
     float* exl3_cold_out_ = nullptr;
+    // EXL3 parallel checkpoint loading state
+    std::string exl3_dir_;
+    int exl3_shards_total_ = 0;
+    std::unordered_set<uintptr_t> exl3_advised_vmas_;
+    std::thread exl3_prefetch_th_;
+    std::thread exl3_alloc_th_;               // background pre-alloc of next layer's 8060S pinned buffer
+    void* exl3_alloc_host_ = nullptr;
+    void* exl3_alloc_dev_ = nullptr;
+    size_t exl3_alloc_bytes_ = 0;
+    uint8_t* exl3_hstage_[2] = {nullptr, nullptr}; // ping-pong pinned DMA staging
+    hipEvent_t exl3_hstage_ev_[2] = {nullptr, nullptr};
+    bool exl3_hstage_used_[2] = {false, false};
+    void exl3_prefetch_files();
+    void exl3_advise_shards();
+    bool ensure_exl3_hstage(std::string& err);
+    bool exl3_stage_upload(uint8_t* dev, size_t total,
+                           const std::function<void(uint8_t*, size_t, size_t)>& fill, std::string& err);
     bool upload_exl3_tensor(const std::string& name, DeviceTensor& dst, std::string& err);
-    bool upload_exl3_experts(int layer, int hot, std::string& err);
+    bool upload_exl3_experts(int layer, int hot, int next_hot, std::string& err);
     bool run_exl3_experts(int layer, std::string& err);
     void project(const DeviceTensor& w, const float* x, float* y, int rows, int cols, hipStream_t stream);
     bool upload_tensor(const std::string& name, DeviceTensor& dst, std::string& err);

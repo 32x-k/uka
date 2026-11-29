@@ -12,12 +12,14 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
+#include <filesystem>
 #include <fstream>
 #include <immintrin.h>
 #include <mutex>
 #include <numeric>
-#include <sys/mman.h>
 #include <thread>
+#include <unistd.h>
 #include <unordered_set>
 
 namespace uka {
@@ -125,6 +127,25 @@ void UkaEngine::save_hot_profile() const {
 
 void UkaEngine::unload() {
     save_hot_profile();
+    if (exl3_prefetch_th_.joinable()) exl3_prefetch_th_.join();
+    if (exl3_alloc_th_.joinable()) exl3_alloc_th_.join();
+    if (exl3_alloc_host_) {
+        hipHostFree(exl3_alloc_host_);
+        exl3_alloc_host_ = nullptr;
+        exl3_alloc_dev_ = nullptr;
+        exl3_alloc_bytes_ = 0;
+    }
+    for (int b = 0; b < 2; ++b) {
+        if (exl3_hstage_ev_[b]) {
+            hipEventDestroy(exl3_hstage_ev_[b]);
+            exl3_hstage_ev_[b] = nullptr;
+        }
+        exl3_hstage_[b] = nullptr; // buffer itself freed via exl3_pinned_
+        exl3_hstage_used_[b] = false;
+    }
+    exl3_dir_.clear();
+    exl3_shards_total_ = 0;
+    exl3_advised_vmas_.clear();
     if (expert_trace_fp_) {
         std::fclose(expert_trace_fp_);
         expert_trace_fp_ = nullptr;
@@ -204,6 +225,104 @@ void pack_matrix(Exl3Matrix& m, uint8_t*& host, uint8_t*& device) {
     copy(m.suh, 2 * m.cols);
     copy(m.svh, 2 * m.rows);
 }
+
+// Split [i0, i1) elementwise work across a short-lived thread team.
+template <typename F>
+void parallel_elems(size_t i0, size_t i1, F&& fn) {
+    const int nt = std::min<int>(12, std::max<int>(1, static_cast<int>(std::thread::hardware_concurrency())));
+    if (i1 - i0 < 65536 || nt <= 1) {
+        for (size_t i = i0; i < i1; ++i) fn(i);
+        return;
+    }
+    std::vector<std::thread> ws;
+    ws.reserve(nt);
+    for (int t = 0; t < nt; ++t) {
+        const size_t a = i0 + (i1 - i0) * size_t(t) / nt;
+        const size_t b = i0 + (i1 - i0) * size_t(t + 1) / nt;
+        ws.emplace_back([&, a, b]() { for (size_t i = a; i < b; ++i) fn(i); });
+    }
+    for (auto& w : ws) w.join();
+}
+} // namespace
+
+// Kernel readahead of every *.safetensors shard in the checkpoint directory (page-cache warm-up
+// ahead of the lazy per-shard mmaps inside Exl3Checkpoint).
+void UkaEngine::exl3_prefetch_files() {
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator(exl3_dir_, ec)) {
+        if (e.path().extension() != ".safetensors") continue;
+        int fd = ::open(e.path().c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        posix_fadvise(fd, 0, 0, POSIX_FADV_WILLNEED);
+        ::close(fd);
+    }
+}
+
+// MADV_WILLNEED on each mmap'd safetensors shard VMA (found via /proc/self/maps). Called once per
+// layer; shards are mapped lazily on first tensor access, so this keeps discovering new VMAs until
+// all of them have been advised.
+void UkaEngine::exl3_advise_shards() {
+    if (exl3_shards_total_ <= 0 || int(exl3_advised_vmas_.size()) >= exl3_shards_total_) return;
+    std::ifstream maps("/proc/self/maps");
+    std::string line;
+    while (std::getline(maps, line)) {
+        if (line.find(".safetensors") == std::string::npos ||
+            line.find(exl3_dir_) == std::string::npos) continue;
+        unsigned long long beg = 0, end = 0;
+        if (std::sscanf(line.c_str(), "%llx-%llx", &beg, &end) != 2 || end <= beg) continue;
+        if (!exl3_advised_vmas_.insert(static_cast<uintptr_t>(beg)).second) continue;
+        madvise(reinterpret_cast<void*>(static_cast<uintptr_t>(beg)),
+                static_cast<size_t>(end - beg), MADV_WILLNEED);
+    }
+}
+
+bool UkaEngine::ensure_exl3_hstage(std::string& err) {
+    if (exl3_hstage_[0] && exl3_hstage_[1]) return true;
+    constexpr size_t kChunk = size_t(64) << 20;
+    for (int b = 0; b < 2; ++b) {
+        if (exl3_hstage_[b] && exl3_hstage_ev_[b]) continue;
+        hipError_t st = hipSuccess;
+        if (!exl3_hstage_[b]) {
+            void* p = nullptr;
+            st = hipHostMalloc(&p, kChunk, hipHostMallocDefault);
+            if (st == hipSuccess) {
+                exl3_hstage_[b] = static_cast<uint8_t*>(p);
+                exl3_pinned_.push_back(p);
+            }
+        }
+        if (st == hipSuccess && !exl3_hstage_ev_[b])
+            st = hipEventCreateWithFlags(&exl3_hstage_ev_[b], hipEventDisableTiming);
+        if (st != hipSuccess) {
+            err = "EXL3: pinned staging alloc failed";
+            return false;
+        }
+        exl3_hstage_used_[b] = false;
+    }
+    return true;
+}
+
+// Ping-pong pinned staging -> async DMA pipeline on the transfer stream. fill(buf, off, n) writes
+// the logical [off, off+n) byte range into buf (already drained of its previous DMA).
+bool UkaEngine::exl3_stage_upload(uint8_t* dev, size_t total,
+                                  const std::function<void(uint8_t*, size_t, size_t)>& fill,
+                                  std::string& err) {
+    if (!ensure_exl3_hstage(err)) return false;
+    hipStream_t xfer = rt_.primary_xfer_stream();
+    constexpr size_t kChunk = size_t(64) << 20;
+    int b = 0;
+    for (size_t off = 0; off < total; b ^= 1) {
+        const size_t n = std::min(kChunk, total - off);
+        if (exl3_hstage_used_[b]) {
+            hipEventSynchronize(exl3_hstage_ev_[b]);
+            exl3_hstage_used_[b] = false;
+        }
+        fill(exl3_hstage_[b], off, n);
+        if (!exl3_status(hipMemcpyAsync(dev + off, exl3_hstage_[b], n, hipMemcpyHostToDevice, xfer), err) ||
+            !exl3_status(hipEventRecord(exl3_hstage_ev_[b], xfer), err)) return false;
+        exl3_hstage_used_[b] = true;
+        off += n;
+    }
+    return true;
 }
 
 bool UkaEngine::upload_exl3_tensor(const std::string& name, DeviceTensor& dst, std::string& err) {
@@ -275,6 +394,7 @@ bool UkaEngine::upload_exl3_tensor(const std::string& name, DeviceTensor& dst, s
         dst.nbytes = bytes;
         return true;
     };
+    hipStream_t xfer = rt_.primary_xfer_stream();
     if (it->quantized) {
         auto& m = dst.matrix;
         if (!exl3_->matrix(path, m, err)) return false;
@@ -286,7 +406,7 @@ bool UkaEngine::upload_exl3_tensor(const std::string& name, DeviceTensor& dst, s
         uint8_t* device = static_cast<uint8_t*>(dst.ptr);
         for (auto field : {&m.trellis, &m.suh, &m.svh}) {
             size_t bytes = field == &m.trellis ? m.trellis_bytes : 2*(field == &m.suh ? m.cols : m.rows);
-            if (!exl3_status(hipMemcpy(device, *field, bytes, hipMemcpyHostToDevice), err)) return false;
+            if (!exl3_status(hipMemcpyAsync(device, *field, bytes, hipMemcpyHostToDevice, xfer), err)) return false;
             *field = device;
             device += bytes;
         }
@@ -299,31 +419,44 @@ bool UkaEngine::upload_exl3_tensor(const std::string& name, DeviceTensor& dst, s
     if (key == "token_embd.weight") {
         if (!bf16) { err = "Expected BF16 embeddings"; return false; }
         dst.type = TensorType::BF16;
-        return allocate(count*2) && exl3_status(hipMemcpy(dst.ptr, data, count*2, hipMemcpyHostToDevice), err);
+        return allocate(count*2) && exl3_status(hipMemcpyAsync(dst.ptr, data, count*2, hipMemcpyHostToDevice, xfer), err);
     }
     // Mixer and PLE projections originate from BF16 model parameters. Keep
     // these large matrices compact for the existing BF16 GEMV.
     bool compact = path.find("input_mix_weight") != std::string::npos ||
                    key == "ple_key.weight" || key == "ple_value.weight";
     bool add_one = key.find("norm") != std::string::npos && key != "ssm_norm.weight";
-    std::vector<float> floats(compact ? 0 : count);
-    std::vector<uint16_t> halves(compact ? count : 0);
-    for (size_t i = 0; i < count; ++i) {
-        uint16_t bits;
-        memcpy(&bits, static_cast<const uint8_t*>(data)+2*i, 2);
-        float v = bf16 ? std::bit_cast<float>(uint32_t(bits)<<16) : f16_to_f32_host(bits);
-        if (compact) {
-            auto b = std::bit_cast<uint32_t>(v);
-            halves[i] = (b + 0x7fff + ((b >> 16) & 1)) >> 16;
-        } else floats[i] = add_one ? 1.0f + v : key == "ssm_a" ? -std::exp(v) : v;
-    }
+    const size_t esz = compact ? 2 : 4;
+    const size_t out_bytes = count * esz;
+    if (!allocate(out_bytes)) return false;
     dst.type = compact ? TensorType::BF16 : TensorType::F32;
-    return allocate(count*(compact ? 2 : 4)) &&
-           exl3_status(hipMemcpy(dst.ptr, compact ? static_cast<void*>(halves.data()) : floats.data(),
-                                 dst.nbytes, hipMemcpyHostToDevice), err);
+    // Convert F16/BF16 -> F32 (or round-trip BF16 for compact tensors) in parallel,
+    // pipelined through the ping-pong pinned staging buffers.
+    auto fill = [&](uint8_t* buf, size_t off, size_t n) {
+        const size_t i0 = off / esz, i1 = i0 + n / esz;
+        if (compact) {
+            uint16_t* halves = reinterpret_cast<uint16_t*>(buf);
+            parallel_elems(i0, i1, [&](size_t i) {
+                uint16_t bits;
+                memcpy(&bits, static_cast<const uint8_t*>(data)+2*i, 2);
+                float v = bf16 ? std::bit_cast<float>(uint32_t(bits)<<16) : f16_to_f32_host(bits);
+                auto b = std::bit_cast<uint32_t>(v);
+                halves[i - i0] = (b + 0x7fff + ((b >> 16) & 1)) >> 16;
+            });
+        } else {
+            float* floats = reinterpret_cast<float*>(buf);
+            parallel_elems(i0, i1, [&](size_t i) {
+                uint16_t bits;
+                memcpy(&bits, static_cast<const uint8_t*>(data)+2*i, 2);
+                float v = bf16 ? std::bit_cast<float>(uint32_t(bits)<<16) : f16_to_f32_host(bits);
+                floats[i - i0] = add_one ? 1.0f + v : key == "ssm_a" ? -std::exp(v) : v;
+            });
+        }
+    };
+    return exl3_stage_upload(static_cast<uint8_t*>(dst.ptr), out_bytes, fill, err);
 }
 
-bool UkaEngine::upload_exl3_experts(int layer, int hot, std::string& err) {
+bool UkaEngine::upload_exl3_experts(int layer, int hot, int next_hot, std::string& err) {
     auto& lw = layers_[layer];
     const int count = model_.config().expert_count;
     std::vector<int> order(count);
@@ -331,52 +464,131 @@ bool UkaEngine::upload_exl3_experts(int layer, int hot, std::string& err) {
     auto counts = expert_counts_.data() + layer*count;
     std::stable_sort(order.begin(), order.end(), [&](int a, int b){return counts[a] > counts[b];});
     lw.hot_slot.assign(count, -1);
+    for (int j = 0; j < hot; ++j) lw.hot_slot[order[j]] = j;
     lw.exl3_experts.resize(count);
     const std::string base = "model.language_model.layers." + std::to_string(layer) + ".mlp.experts.";
-    for (int side = 0; side < 2; ++side) {
-        int first = side ? hot : 0, last = side ? count : hot;
-        if (first == last) continue;
-        size_t bytes = 0;
-        for (int j = first; j < last; ++j) {
-            int id = order[j];
-            if (!side) lw.hot_slot[id] = j;
-            auto& expert = lw.exl3_experts[id];
-            std::string prefix = base + std::to_string(id) + ".";
-            for (auto [proj, m] : {std::pair{"gate_proj", &expert.gate}, {"up_proj", &expert.up}, {"down_proj", &expert.down}}) {
-                if (!exl3_->matrix(prefix + proj, *m, err)) return false;
-                bool down = m == &expert.down;
-                if (m->rows != (down ? 2560 : 640) || m->cols != (down ? 640 : 2560) ||
-                    (m->bits_x2() != 4 && m->bits_x2() != 5) || m->cb != Exl3Codebook::MUL1) {
-                    err = "Unsupported expert " + prefix + proj;
-                    return false;
-                }
-                bytes += matrix_bytes(*m);
+    exl3_advise_shards();
+
+    // Gather every expert's matrix views + packed byte sizes (serial safetensors lookups).
+    std::vector<size_t> expert_bytes(count, 0), off(count + 1, 0);
+    for (int id = 0; id < count; ++id) {
+        auto& expert = lw.exl3_experts[id];
+        std::string prefix = base + std::to_string(id) + ".";
+        for (auto [proj, m] : {std::pair{"gate_proj", &expert.gate}, {"up_proj", &expert.up}, {"down_proj", &expert.down}}) {
+            if (!exl3_->matrix(prefix + proj, *m, err)) return false;
+            bool down = m == &expert.down;
+            if (m->rows != (down ? 2560 : 640) || m->cols != (down ? 640 : 2560) ||
+                (m->bits_x2() != 4 && m->bits_x2() != 5) || m->cb != Exl3Codebook::MUL1) {
+                err = "Unsupported expert " + prefix + proj;
+                return false;
             }
+            expert_bytes[id] += matrix_bytes(*m);
         }
-        uint8_t *host, *device;
-        std::vector<uint8_t> staging;
-        if (side) {
+    }
+    for (int j = 0; j < count; ++j) off[j + 1] = off[j] + expert_bytes[order[j]];
+    const size_t hot_bytes = off[hot];
+    const size_t cold_bytes = off[count] - off[hot];
+
+    // Pack experts j0..j1 (rank order) into a contiguous host buffer while repointing
+    // each matrix field at its final device address, split across a short-lived thread team.
+    const int nt = std::min<int>(12, std::max(1, int(std::thread::hardware_concurrency())));
+    auto pack_range = [&](int j0, int j1, uint8_t* host_base, uint8_t* dev_base) {
+        const int span = j1 - j0;
+        const int use = std::min(nt, span);
+        if (use <= 1) {
+            for (int j = j0; j < j1; ++j) {
+                uint8_t* hp = host_base + (off[j] - off[j0]);
+                uint8_t* dp = dev_base + (off[j] - off[j0]);
+                auto& e = lw.exl3_experts[order[j]];
+                for (auto m : {&e.gate, &e.up, &e.down}) pack_matrix(*m, hp, dp);
+            }
+            return;
+        }
+        std::vector<std::thread> ws;
+        ws.reserve(use);
+        for (int t = 0; t < use; ++t) {
+            const int a = j0 + span * t / use, b = j0 + span * (t + 1) / use;
+            ws.emplace_back([&, a, b]() {
+                for (int j = a; j < b; ++j) {
+                    uint8_t* hp = host_base + (off[j] - off[j0]);
+                    uint8_t* dp = dev_base + (off[j] - off[j0]);
+                    auto& e = lw.exl3_experts[order[j]];
+                    for (auto m : {&e.gate, &e.up, &e.down}) pack_matrix(*m, hp, dp);
+                }
+            });
+        }
+        for (auto& w : ws) w.join();
+    };
+
+    hipStream_t xfer = rt_.primary_xfer_stream();
+    constexpr size_t kChunk = size_t(64) << 20;
+    if (hot > 0) {
+        if (!ensure_exl3_hstage(err)) return false;
+        uint8_t* device = nullptr;
+        if (!alloc_vram(device, hot_bytes, vram_allocs_, err)) return false;
+        // Pack whole experts per <=64MB stage chunk, DMA'd on the xfer stream (ping-pong).
+        int b = 0;
+        for (int j = 0; j < hot; b ^= 1) {
+            int j2 = j + 1;
+            while (j2 < hot && off[j2 + 1] - off[j] <= kChunk) ++j2;
+            if (exl3_hstage_used_[b]) {
+                hipEventSynchronize(exl3_hstage_ev_[b]);
+                exl3_hstage_used_[b] = false;
+            }
+            pack_range(j, j2, exl3_hstage_[b], device + off[j]);
+            const size_t n = off[j2] - off[j];
+            if (!exl3_status(hipMemcpyAsync(device + off[j], exl3_hstage_[b], n, hipMemcpyHostToDevice, xfer), err) ||
+                !exl3_status(hipEventRecord(exl3_hstage_ev_[b], xfer), err)) return false;
+            exl3_hstage_used_[b] = true;
+            j = j2;
+        }
+    }
+    if (hot < count) {
+        // Adopt the next-layer mapped pinned buffer pre-allocated by the background thread
+        // (or allocate synchronously on first layer / after an estimate miss).
+        if (exl3_alloc_th_.joinable()) exl3_alloc_th_.join();
+        void* host = nullptr;
+        void* device = nullptr;
+        if (exl3_alloc_host_ && exl3_alloc_bytes_ >= cold_bytes) {
+            host = exl3_alloc_host_;
+            device = exl3_alloc_dev_;
+        } else if (exl3_alloc_host_) {
+            hipHostFree(exl3_alloc_host_);
+        }
+        exl3_alloc_host_ = nullptr;
+        exl3_alloc_dev_ = nullptr;
+        exl3_alloc_bytes_ = 0;
+        if (!host) {
             hipSetDevice(rt_.helper().id);
             void* pinned = nullptr;
-            auto st = hipHostMalloc(&pinned, bytes, hipHostMallocMapped);
-            if (st == hipSuccess) {
-                exl3_pinned_.push_back(pinned);
-                st = hipHostGetDevicePointer(reinterpret_cast<void**>(&device), pinned, 0);
-            }
+            auto st = hipHostMalloc(&pinned, cold_bytes, hipHostMallocMapped);
+            if (st == hipSuccess) st = hipHostGetDevicePointer(&device, pinned, 0);
             hipSetDevice(rt_.primary().id);
             if (!exl3_status(st, err)) return false;
-            host = static_cast<uint8_t*>(pinned);
-        } else {
-            if (!alloc_vram(device, bytes, vram_allocs_, err)) return false;
-            staging.resize(bytes);
-            host = staging.data();
+            host = pinned;
         }
-        auto start = device;
-        for (int j = first; j < last; ++j) {
-            auto& expert = lw.exl3_experts[order[j]];
-            for (auto m : {&expert.gate, &expert.up, &expert.down}) pack_matrix(*m, host, device);
+        exl3_pinned_.push_back(host);
+        pack_range(hot, count, static_cast<uint8_t*>(host), static_cast<uint8_t*>(device));
+        // Kick off next-layer pinned alloc in the background so it overlaps the upcoming
+        // dense/hot uploads (bytes estimated by scaling this layer's cold payload).
+        if (next_hot >= 0 && next_hot < count) {
+            const size_t est = size_t(cold_bytes * (double(count - next_hot + 4) /
+                                                    std::max(1, count - hot))) + (size_t(8) << 20);
+            const int helper_id = rt_.helper().id;
+            exl3_alloc_th_ = std::thread([this, est, helper_id]() {
+                hipSetDevice(helper_id);
+                void* p = nullptr;
+                void* d = nullptr;
+                if (hipHostMalloc(&p, est, hipHostMallocMapped) == hipSuccess &&
+                    hipHostGetDevicePointer(&d, p, 0) == hipSuccess) {
+                    exl3_alloc_host_ = p;
+                    exl3_alloc_dev_ = d;
+                    exl3_alloc_bytes_ = est;
+                } else if (p) {
+                    hipHostFree(p);
+                }
+            });
         }
-        if (!side && !exl3_status(hipMemcpy(start, staging.data(), bytes, hipMemcpyHostToDevice), err)) return false;
     }
     return true;
 }
@@ -420,7 +632,8 @@ bool UkaEngine::run_exl3_experts(int layer, std::string& err) {
         hipSetDevice(rt_.primary().id);
         if (!exl3_status(st, err)) return false;
     }
-    record_layer_shared(layer, ps);
+    if (graphs_ready_) hipGraphLaunch(shared_graphs_[layer], ps);
+    else record_layer_shared(layer, ps);
     if (hot) {
         auto scratch = reinterpret_cast<_Float16*>(d_hot_inter_);
         if (!exl3_status(launch_exl3_moe_gate_up_swiglu(dev0_ptr(exl3_hot_args_), hot, f,
@@ -542,6 +755,17 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
             err = "EXL3 requires the Qwen3.8 Flash Next GGUF and both GPUs";
             return false;
         }
+        // Kick off page-cache readahead for all shards + prepare per-VMA madvise bookkeeping
+        // (shards are mmap'd lazily inside Exl3Checkpoint on first tensor access).
+        std::error_code ec;
+        exl3_dir_ = std::filesystem::weakly_canonical(exl3_dir, ec).string();
+        if (exl3_dir_.empty()) exl3_dir_ = exl3_dir;
+        exl3_shards_total_ = 0;
+        for (const auto& e : std::filesystem::directory_iterator(exl3_dir_, ec)) {
+            if (e.path().extension() == ".safetensors") ++exl3_shards_total_;
+        }
+        exl3_advised_vmas_.clear();
+        exl3_prefetch_th_ = std::thread(&UkaEngine::exl3_prefetch_files, this);
     }
     // 1. Upload global & dense layer weights + Hot Experts to R9700 VRAM FIRST
     //    (before hipHostRegister for 8060S, so hipMemcpyHostToDevice sees pure host pointers).
@@ -909,7 +1133,8 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         }
 
         if (exl3_) {
-            if (!upload_exl3_experts(l, layer_n_hot[l], err)) return false;
+            const int next_hot = (l + 1 < n_layers) ? layer_n_hot[l + 1] : -1;
+            if (!upload_exl3_experts(l, layer_n_hot[l], next_hot, err)) return false;
             continue;
         }
         // Routed experts metadata + upload hot subset to R9700 VRAM (double-buffered pinned + multi-thread gather!)
@@ -1406,7 +1631,6 @@ void UkaEngine::build_graphs() {
         hipEventCreateWithFlags(&ev_helper_, hipEventDisableTiming);
         hipSetDevice(rt_.primary().id);
     }
-    if (exl3_) return;
     if (std::getenv("UKA_NO_GRAPH") != nullptr) return;
     hipStream_t ps = rt_.primary_stream();
     const int n_layers = static_cast<int>(layers_.size());
@@ -1522,7 +1746,7 @@ bool UkaEngine::find_sparse_graph_nodes(int l, hipGraph_t g) {
         const dim3 bd = p.blockDim;
         if (!nd.rope && bd.x == 32 && bd.y == 1 && bd.z == 1 &&
             gd.x == 4 && gd.y == 1 && gd.z == 1 &&
-            argp(p, 0) == static_cast<void*>(d_idx_raw_) &&
+            argp(p, 0) == (exl3_ ? static_cast<void*>(exl3_index_) : static_cast<void*>(d_idx_raw_)) &&
             argp(p, 2) == static_cast<void*>(d_idx_query_) &&
             argi(p, 7) == cap_pos) {
             nd.rope = n;
