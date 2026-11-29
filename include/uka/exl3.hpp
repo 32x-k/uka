@@ -43,9 +43,14 @@ class Exl3Checkpoint {
 
 public:
   bool open(const std::string &directory, std::string &error);
+  bool dense(const std::string &name, const std::vector<size_t>& shape,
+             const void*& data, bool& bf16, std::string& error);
   bool matrix(const std::string &prefix, Exl3Matrix &result,
               std::string &error);
 };
+
+void launch_exl3_embed(const uint16_t* row, float* residual, int hidden, int streams, hipStream_t stream);
+void launch_exl3_expand_qk(const float* qk, float* expanded, int groups, int heads, int dim, hipStream_t stream);
 
 // Host reference returns row-major [N,K] weights, including both rotations and
 // scales.

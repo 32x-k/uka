@@ -10,6 +10,8 @@
 
 int main(int argc, char** argv) {
     std::string model_dir = "/path/to/docs/Strata-data/models/UD-Q4_K_XL";
+    std::string exl3_dir;
+    bool hot_explicit = false;
     std::string prompt = "日本の神話における稲荷神について簡潔に説明してください。";
     int max_tokens = 64;
     int max_seq = 4096;
@@ -39,10 +41,14 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if ((a == "-m" || a == "--model") && i + 1 < argc) model_dir = argv[++i];
+        else if (a == "--exl3") {
+            if (++i >= argc || !*argv[i]) { std::fprintf(stderr, "--exl3 requires a checkpoint directory\n"); return 1; }
+            exl3_dir = argv[i];
+        }
         else if ((a == "-p" || a == "--prompt") && i + 1 < argc) prompt = argv[++i];
         else if ((a == "-n" || a == "--max-tokens") && i + 1 < argc) max_tokens = std::atoi(argv[++i]);
         else if (a == "--max-seq" && i + 1 < argc) max_seq = std::atoi(argv[++i]);
-        else if (a == "--hot-experts" && i + 1 < argc) hot_experts = std::atoi(argv[++i]);
+        else if (a == "--hot-experts" && i + 1 < argc) { hot_experts = std::atoi(argv[++i]); hot_explicit = true; }
         else if (a == "--hot-uniform") hot_uniform = true;
         else if (a == "--no-save-profile") no_save_profile = true;
         else if (a == "--save-profile") save_profile = true;
@@ -72,6 +78,13 @@ int main(int argc, char** argv) {
         else if (a == "--serve" && i + 1 < argc) serve_addr = argv[++i];
     }
 
+    if (!exl3_dir.empty()) {
+        if (!hot_explicit) hot_experts = 400;
+        if (!mtp_path.empty() || !dflash2_dir.empty() || suffix_draft || !mmproj_path.empty()) {
+            std::fprintf(stderr, "EXL3 supports text generation without speculative decoding\n");
+            return 1;
+        }
+    }
     if (reset_profile) {
         std::remove("/path/to/projects/uka/qwen38_hot.bin");
         std::fprintf(stderr, "[uka] Reset hot-expert frequency profile\n");
@@ -80,7 +93,7 @@ int main(int argc, char** argv) {
     uka::UkaEngine engine;
     std::string err;
     auto t_load0 = std::chrono::steady_clock::now();
-    if (!engine.load(model_dir, max_seq, hot_experts, err, kv_int8, hot_uniform)) {
+    if (!engine.load(model_dir, max_seq, hot_experts, err, kv_int8, hot_uniform, exl3_dir)) {
         std::fprintf(stderr, "[uka] Load failed: %s\n", err.c_str());
         return 1;
     }

@@ -140,6 +140,21 @@ bool Exl3Checkpoint::open(const std::string &directory, std::string &error) {
   return true;
 }
 
+bool Exl3Checkpoint::dense(const std::string& name, const std::vector<size_t>& shape,
+                           const void*& data, bool& bf16, std::string& error) {
+  Tensor t;
+  size_t bytes = 2;
+  for (auto dim : shape) bytes *= dim;
+  if (!impl || !impl->tensor(name, t) || t.shape != shape || t.bytes != bytes ||
+      (t.dtype != "F16" && t.dtype != "BF16")) {
+    error = "Invalid dense EXL3 tensor: " + name;
+    return false;
+  }
+  data = t.ptr;
+  bf16 = t.dtype == "BF16";
+  return true;
+}
+
 bool Exl3Checkpoint::matrix(const std::string &prefix, Exl3Matrix &result,
                             std::string &error) {
   Tensor t, u, v;

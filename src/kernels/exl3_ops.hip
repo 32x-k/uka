@@ -560,6 +560,22 @@ hipError_t launch(bool multi, Exl3Matrix w, const half *x, float *y,
   return hipGetLastError();
 }
 } // namespace
+static __global__ void embed_bf16(const uint16_t* row, float* residual, int hidden) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < hidden) residual[blockIdx.y * hidden + i] = __builtin_bit_cast(float, uint32_t(row[i]) << 16);
+}
+void launch_exl3_embed(const uint16_t* row, float* residual, int hidden, int streams, hipStream_t stream) {
+  embed_bf16<<<dim3((hidden+255)/256, streams), 256, 0, stream>>>(row, residual, hidden);
+}
+// Native value heads are contiguous within each key group.
+static __global__ void expand_qk(const float* qk, float* expanded, int groups, int heads, int dim) {
+  int head = blockIdx.x, d = threadIdx.x;
+  expanded[(blockIdx.y * heads + head) * dim + d] =
+      qk[(blockIdx.y * groups + head / (heads / groups)) * dim + d];
+}
+void launch_exl3_expand_qk(const float* qk, float* expanded, int groups, int heads, int dim, hipStream_t stream) {
+  expand_qk<<<dim3(heads, 2), dim, 0, stream>>>(qk, expanded, groups, heads, dim);
+}
 hipError_t launch_exl3_gemv_f16(Exl3Matrix w, const half *x, float *y,
                                 half *scratch, int m, hipStream_t s) {
   return launch(false, w, x, y, scratch, m, s);

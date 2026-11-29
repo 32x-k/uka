@@ -1,6 +1,7 @@
 #pragma once
 #include "uka/dflash2.hpp"
 #include "uka/gguf.hpp"
+#include "uka/exl3.hpp"
 #include "uka/hip_runtime.hpp"
 #include "uka/mtp.hpp"
 #include "uka/prefill_kernels.hpp"
@@ -29,12 +30,14 @@ struct SamplingParams {
 };
 
 struct DeviceTensor {
+    Exl3Matrix matrix{};
     void* ptr = nullptr;
     TensorType type = TensorType::F32;
     size_t nbytes = 0;
 };
 
 struct LayerWeights {
+    std::vector<Exl3Expert> exl3_experts;
     bool is_qsa = false;
 
     // Hyper-Connections
@@ -83,7 +86,7 @@ public:
     UkaEngine(const UkaEngine&) = delete;
     UkaEngine& operator=(const UkaEngine&) = delete;
 
-    bool load(const std::string& model_dir, int max_seq, int hot_experts_per_layer, std::string& err, bool kv_int8 = false, bool hot_uniform = false);
+    bool load(const std::string& model_dir, int max_seq, int hot_experts_per_layer, std::string& err, bool kv_int8 = false, bool hot_uniform = false, const std::string& exl3_dir = {});
     void unload();
 
     // Optional zero-overhead Expert Routing Profiler (--expert-trace <path>); no GPU syncs
@@ -141,6 +144,17 @@ public:
     const UkaRuntime& runtime() const { return rt_; }
 
 private:
+    std::unique_ptr<Exl3Checkpoint> exl3_;
+    std::vector<void*> exl3_pinned_;
+    __half* exl3_input_ = nullptr;
+    float* exl3_qk_ = nullptr;
+    float* exl3_index_ = nullptr;
+    Exl3Expert *exl3_hot_args_ = nullptr, *exl3_cold_args_ = nullptr;
+    float* exl3_cold_out_ = nullptr;
+    bool upload_exl3_tensor(const std::string& name, DeviceTensor& dst, std::string& err);
+    bool upload_exl3_experts(int layer, int hot, std::string& err);
+    bool run_exl3_experts(int layer, std::string& err);
+    void project(const DeviceTensor& w, const float* x, float* y, int rows, int cols, hipStream_t stream);
     bool upload_tensor(const std::string& name, DeviceTensor& dst, std::string& err);
     void compute_ple_host(int32_t token_id, float* out_2560);
     bool use_host_sampling() const { return sampling_.temperature > 0.0f || sampling_.repeat_penalty > 1.0f; }
