@@ -243,7 +243,7 @@ void run(int n, int shape, bool gpu, std::mt19937 &rng) {
   for (int i = 0; i < n; ++i) {
     rolling.put(a.hist);
     for (int j : path(t, i))
-      launch_gdn_conv_silu_l2(rolling.p, raw.p + j * C, w.p, single.p, C, HK, D,
+      launch_gdn_conv_silu_l2(rolling.p, rolling.p, raw.p + j * C, w.p, single.p, C, HK, D,
                               eps, nullptr);
     Vec ref = single.get();
     if (std::memcmp(ref.data(), got.data() + i * C, C * sizeof(float))) {

@@ -2144,11 +2144,14 @@ bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int
         return true;
     };
 
+    // Drain any in-flight async commit, then read the ACTIVE parity slot
+    // (the committed state may live in pool slot 1 after verify steps).
+    gdn_commit_wait(ps);
     for (int l = 0; l < n_layers; ++l) {
         if (gdn_state_[l]) {
-            if (!snap("gdn_state[%d]", l, gdn_state_[l],
+            if (!snap("gdn_state[%d]", l, gdn_state_base(l),
                       size_t(cfg.ssm_state_size) * cfg.ssm_time_step_rank * cfg.ssm_state_size * sizeof(float)) ||
-                !snap("gdn_conv[%d]", l, gdn_conv_state_[l],
+                !snap("gdn_conv[%d]", l, gdn_conv_base(l),
                       size_t(10240) * (cfg.ssm_conv_kernel - 1) * sizeof(float))) {
                 return false;
             }
@@ -2227,6 +2230,10 @@ bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::str
     const int n_layers = static_cast<int>(layers_.size());
     const size_t n_kv = cfg.head_count_kv;
     const size_t pos = static_cast<size_t>(ck.cur_pos);
+    // The restore writes slot 0 below; drop any in-flight commit and make
+    // slot 0 the active parity base again.
+    if (gdn_commit_stream_) hipStreamSynchronize(gdn_commit_stream_);
+    gdn_parity_ = 0;
 
     std::unordered_map<std::string, const CheckpointBlob*> blobs;
     for (const auto& b : ck.blobs) blobs[b.name] = &b;

@@ -2184,7 +2184,7 @@ __global__ void moe_rt_fill(const int32_t *__restrict__ rids,
     s_pre[threadIdx.x] = cnt;
     __syncthreads();
     for (int d = 1; d < 256; d <<= 1) {
-      const int v = threadIdx.x >= d ? s_pre[threadIdx.x - d] : 0;
+      const int v = threadIdx.x >= unsigned(d) ? s_pre[threadIdx.x - d] : 0;
       __syncthreads();
       s_pre[threadIdx.x] += v;
       __syncthreads();
