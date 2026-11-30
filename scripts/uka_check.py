@@ -33,10 +33,34 @@ Two tiers:
             * parity      rep-0 generated text per prompt sha256-compared
                           against a baseline JSON from --write-baseline, after
                           validating baseline metadata (bin, model, uka_args,
-                          n_tokens, temp, seed, forced + stripped UKA_* env).
+                          n_tokens, temp, seed, forced + stripped UKA_* env)
+                          AND provenance (recorded git_commit must be an
+                          ancestor of --base; branch must be main).
                           gen_sha256 uses the same "stdout before
                           '=== Uka Stats ==='" definition as
                           uka_strict_bench.py
+
+Policy checks (both tiers):
+
+  * tier      the required tier is derived — never guessed — from
+              `git diff --name-only <merge-base>...HEAD` plus worktree and
+              untracked changes: any change under src/, include/ or to
+              CMakeLists.txt requires --full; scripts/docs-only diffs are
+              fine under --cpu. --cpu on a full-required diff reports
+              REQUIRES-FULL and fails the verdict.
+  * gate-policy
+              a diff that touches this harness, the strict-bench module it
+              reuses, any *baseline*.json, or merge-rule docs (AGENTS.md,
+              .devin/) is never eligible for auto-merge: the check reports
+              HUMAN-REVIEW and fails the verdict until a human merges by hand.
+
+Baseline updates are human-only: --write-baseline is REFUSED unless both
+--i-am-human and --reason "why" are given; the reason, git commit and branch
+are recorded in baseline meta. On a legit fp-order change that makes parity
+FAIL, the escape path is: rerun with --quality-report, review
+<out>/quality_report.json (token agreement / first-diff stats per prompt),
+and — only after human approval — record a new baseline on main. Never
+silently re-baseline.
 
 Env: every inherited UKA_* variable is stripped from generation children so
 config can never leak in from the shell (UKA_PROF is always dropped). Pass
@@ -113,6 +137,80 @@ def _git(repo: Path, *args: str) -> tuple[int, str]:
 def git_head(repo: Path) -> str | None:
     rc, out = _git(repo, "rev-parse", "HEAD")
     return out.strip() if rc == 0 else None
+
+
+def git_branch(repo: Path) -> str | None:
+    rc, out = _git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+    name = out.strip() if rc == 0 else ""
+    return name if name and name != "HEAD" else None
+
+
+def merge_base(repo: Path, base: str) -> str | None:
+    """merge-base(base, HEAD), falling back to base itself."""
+    rc, mb = _git(repo, "merge-base", base, "HEAD")
+    mb = mb.strip() if rc == 0 else ""
+    if not mb:
+        rc, mb = _git(repo, "rev-parse", "--verify", f"{base}^{{commit}}")
+        mb = mb.strip() if rc == 0 else ""
+    return mb or None
+
+
+def changed_paths(repo: Path, base: str | None) -> list[str]:
+    """All paths that differ from <base>: committed (merge-base...HEAD) +
+    staged + unstaged + untracked (non-ignored). Empty when git fails."""
+    paths: set[str] = set()
+    if base:
+        mb = merge_base(repo, base)
+        if mb:
+            rc, out = _git(repo, "diff", "--name-only", f"{mb}...HEAD")
+            if rc == 0:
+                paths.update(l for l in out.splitlines() if l.strip())
+    for args in (("diff", "--name-only"), ("diff", "--name-only", "--cached")):
+        rc, out = _git(repo, *args)
+        if rc == 0:
+            paths.update(l for l in out.splitlines() if l.strip())
+    rc, out = _git(repo, "ls-files", "--others", "--exclude-standard")
+    if rc == 0:
+        paths.update(l for l in out.splitlines() if l.strip())
+    return sorted(paths)
+
+
+# paths that make the full (GPU) tier mandatory
+CODE_PATH_PREFIXES = ("src/", "include/")
+CODE_PATH_FILES = {"CMakeLists.txt"}
+
+# paths whose change is never eligible for auto-merge (human review)
+GATE_PATH_PATTERNS = (
+    "scripts/uka_check.py", "scripts/test_uka_check_cpu.py",
+    "scripts/uka_strict_bench.py", "scripts/test_strict_bench_cpu.py",
+    "*.baseline.json", "*baseline*.json",
+    "AGENTS.md", ".devin/*", "docs/MERGE_GATE*",
+)
+
+
+def check_tier(ran_tier: str, changed: list[str]) -> dict:
+    trig = [f for f in changed
+            if f in CODE_PATH_FILES
+            or any(f.startswith(p) for p in CODE_PATH_PREFIXES)]
+    required = "full" if trig else "cpu"
+    ok = required == "cpu" or ran_tier == "full"
+    detail = f"required={required} ran={ran_tier} changed={len(changed)}"
+    if trig:
+        detail += f" code-paths: {', '.join(trig[:8])}"
+    return {"status": "PASS" if ok else "REQUIRES-FULL",
+            "detail": detail, "required": required, "ran": ran_tier}
+
+
+def check_gate_policy(changed: list[str]) -> dict:
+    flagged = [f for f in changed
+               if any(fnmatch.fnmatchcase(f, pat)
+                      for pat in GATE_PATH_PATTERNS)]
+    if flagged:
+        return {"status": "HUMAN-REVIEW",
+                "detail": "gate-sensitive files changed — never eligible "
+                          "for auto-merge (human review mandatory): "
+                          + ", ".join(flagged)}
+    return {"status": "PASS", "detail": ""}
 
 
 def repo_files(repo: Path) -> list[Path]:
@@ -486,6 +584,9 @@ def baseline_meta(args: argparse.Namespace, prompts: list[tuple[str, str]],
         "forced_env": forced_env,
         "stripped_inherited_env": stripped,
         "git_commit": git_head(repo),
+        "git_branch": git_branch(repo),
+        "human_approved": bool(args.i_am_human),
+        "reason": args.reason or "",
         "created_utc": datetime.datetime.now(datetime.timezone.utc)
                         .strftime("%Y-%m-%dT%H:%M:%SZ"),
         "prompts": {p: t for p, t in prompts},
@@ -531,9 +632,44 @@ def load_baseline(path: Path) -> dict | None:
     return doc
 
 
+def token_agreement(a: bytes, b: bytes) -> float:
+    """Positional word-match ratio — a rough human-facing quality metric."""
+    wa, wb = a.split(), b.split()
+    if not wa and not wb:
+        return 1.0
+    m = sum(1 for x, y in zip(wa, wb) if x == y)
+    return m / max(len(wa), len(wb), 1)
+
+
+def quality_rows(rep0: dict[str, dict], prompts: list[tuple[str, str]],
+                 base_results: dict) -> list[dict]:
+    """Per-prompt stats a human reviews before approving a parity FAIL."""
+    rows = []
+    for pname, _ in prompts:
+        r = rep0.get(pname)
+        b = base_results.get(pname) or {}
+        cand = r["gen_text"] if r else b""
+        ref = b.get("gen_text", "").encode("utf-8")
+        d = sb.first_diff(ref, cand)
+        prefix = d if d is not None else min(len(ref), len(cand))
+        rows.append({
+            "prompt": pname,
+            "match": bool(r and r["gen_sha256"] == b.get("gen_sha256")),
+            "baseline_sha256": b.get("gen_sha256"),
+            "candidate_sha256": r["gen_sha256"] if r else None,
+            "first_diff_byte": d,
+            "common_prefix_frac": round(prefix / max(len(ref), len(cand), 1), 4),
+            "token_agreement": round(token_agreement(ref, cand), 4),
+            "baseline_gen_bytes": len(ref), "candidate_gen_bytes": len(cand),
+            "candidate_steps": r["steps"] if r else None,
+            "candidate_accepted": r["accepted"] if r else None,
+        })
+    return rows
+
+
 def check_parity(rep0: dict[str, dict], prompts: list[tuple[str, str]],
                  baseline_path: Path | None, wrote_baseline: Path | None,
-                 now_meta: dict) -> dict:
+                 now_meta: dict, repo: Path, base_ref: str) -> dict:
     if wrote_baseline is not None and baseline_path is None:
         return {"status": "SKIP",
                 "detail": f"baseline recorded -> {wrote_baseline}"}
@@ -546,10 +682,25 @@ def check_parity(rep0: dict[str, dict], prompts: list[tuple[str, str]],
                           f"(not {BASELINE_FORMAT})"}
     base_meta = doc.get("meta") or {}
     meta_diffs = check_baseline_meta(base_meta, now_meta)
+    # provenance: baseline must have been human-approved on the base line
+    bc = base_meta.get("git_commit")
+    if not bc:
+        meta_diffs.append("git_commit: missing (re-record on "
+                          f"{base_ref} with --i-am-human --reason)")
+    else:
+        rc, _ = _git(repo, "merge-base", "--is-ancestor", bc, base_ref)
+        if rc != 0:
+            meta_diffs.append(
+                f"git_commit {bc[:8]} is not an ancestor of {base_ref}")
+    br = base_meta.get("git_branch")
+    if br != "main":
+        meta_diffs.append(f"git_branch: baseline written on {br!r}, "
+                          "expected 'main'")
     if meta_diffs:
         return {"status": "FAIL",
-                "detail": "baseline meta mismatch: "
-                          + "; ".join(meta_diffs[:6])}
+                "detail": "baseline meta/provenance mismatch: "
+                          + "; ".join(meta_diffs[:6]),
+                "quality": quality_rows(rep0, prompts, doc["results"])}
     base = doc["results"]
     diffs = []
     for pname, ptext in prompts:
@@ -576,10 +727,12 @@ def check_parity(rep0: dict[str, dict], prompts: list[tuple[str, str]],
                     f" cand=...{sb.excerpt(cand, d)}...")
         diffs.append(msg)
     if diffs:
-        return {"status": "FAIL", "detail": " | ".join(diffs)}
+        return {"status": "FAIL", "detail": " | ".join(diffs),
+                "quality": quality_rows(rep0, prompts, base)}
     return {"status": "PASS",
             "detail": f"{len(prompts)} prompt(s) bit-identical to "
-                      f"{baseline_path}"}
+                      f"{baseline_path}",
+            "quality": quality_rows(rep0, prompts, base)}
 
 
 # --------------------------------------------------------------------------- #
@@ -656,7 +809,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--baseline", default=None, metavar="FILE",
                     help="baseline JSON to sha256-compare rep-0 outputs against")
     ap.add_argument("--write-baseline", default=None, metavar="FILE",
-                    help="record rep-0 outputs into a baseline JSON")
+                    help="record rep-0 outputs into a baseline JSON — "
+                         "REFUSED without --i-am-human and --reason")
+    ap.add_argument("--i-am-human", action="store_true",
+                    help="declare a human is approving this baseline write "
+                         "(required with --write-baseline; recorded in meta)")
+    ap.add_argument("--reason", default="",
+                    help="human-approval reason recorded in baseline meta")
+    ap.add_argument("--quality-report", action="store_true",
+                    help="write <out>/quality_report.json (per-prompt token "
+                         "agreement / first-diff stats) for human review of "
+                         "a parity FAIL — the approval escape path, never "
+                         "an automatic re-baseline")
     ap.add_argument("--run-timeout", type=int, default=0,
                     help="per-run timeout seconds (0 = none)")
     ap.add_argument("--out", default="uka_check_out",
@@ -685,6 +849,16 @@ def main(argv: list[str] | None = None) -> int:
           f"{checks['conflict-markers']['detail']}")
     print(f"[hygiene] diff-check: {checks['diff-check']['status']} "
           f"{checks['diff-check']['detail']}")
+
+    # ---- policy: required tier + gate-sensitive files -------------------- #
+    changed = changed_paths(repo, args.base)
+    checks["tier"] = check_tier("full" if args.full else "cpu", changed)
+    checks["gate-policy"] = check_gate_policy(changed)
+    print(f"[policy] tier: {checks['tier']['status']} "
+          f"{checks['tier']['detail']}")
+    print(f"[policy] gate-policy: {checks['gate-policy']['status']} "
+          f"{checks['gate-policy']['detail']}")
+    extra["changed_paths"] = changed
 
     child_env, _ = stripped_env({})
     checks["tests"], test_results = run_tests(
@@ -765,16 +939,41 @@ def main(argv: list[str] | None = None) -> int:
     rep0 = {r["prompt"]: r for r in runs
             if r["rep"] == 0 and r["config"] == "spec"}
     now_meta = baseline_meta(args, prompts, forced_env, stripped, repo)
+    # baselines are immutable artifacts: writes need human approval flags
+    write_refused = bool(args.write_baseline) and not (
+        args.i_am_human and args.reason)
     wrote = None
-    if args.write_baseline:
+    if args.write_baseline and not write_refused:
         wrote = Path(args.write_baseline)
         doc = baseline_doc(now_meta, rep0)
         wrote.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n",
                          encoding="utf-8")
-        print(f"[baseline] wrote {wrote} ({len(rep0)} prompt entries)")
-    checks["parity"] = check_parity(
-        rep0, prompts,
-        Path(args.baseline) if args.baseline else None, wrote, now_meta)
+        print(f"[baseline] wrote {wrote} ({len(rep0)} prompt entries; "
+              f"human-approved: {args.reason!r})")
+    if write_refused:
+        checks["parity"] = {
+            "status": "FAIL",
+            "detail": "baseline write refused: --write-baseline requires "
+                      "--i-am-human and --reason 'why' (human-approved "
+                      "updates on main only; agents may never re-baseline)"}
+    else:
+        checks["parity"] = check_parity(
+            rep0, prompts,
+            Path(args.baseline) if args.baseline else None, wrote,
+            now_meta, repo, args.base)
+
+    if args.quality_report and checks["parity"].get("quality"):
+        qr = {"baseline": args.baseline, "meta": now_meta,
+              "verdict": checks["parity"]["status"],
+              "prompts": checks["parity"]["quality"],
+              "note": "human review only — a parity FAIL must be approved "
+                      "by a person before a new baseline is recorded on "
+                      "main; never silently re-baseline"}
+        qpath = out_dir / "quality_report.json"
+        qpath.write_text(json.dumps(qr, ensure_ascii=False, indent=2) + "\n",
+                         encoding="utf-8")
+        checks["parity"]["detail"] += f" | quality report: {qpath}"
+        print(f"[quality] wrote {qpath}")
 
     summary = {"verdict": verdict(checks), "checks": checks, "extra": extra,
                "runs": [{k: (v.decode("utf-8", "replace")

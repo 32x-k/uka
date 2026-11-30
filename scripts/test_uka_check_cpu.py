@@ -20,6 +20,12 @@ Standard library only. Scenarios:
                  active via --uka-args --dflash2) -> NON-DETERMINISTIC, rc 1
   7. spec-parity plain vs drafter runs bit-identical -> PASS; a spec-only
                  mutation (UKA_MOCK_SPEC_MUT) -> FAIL; no --uka-args -> SKIP
+  8. tier        required tier is derived from the diff: src//include//
+                 CMakeLists.txt changes -> --cpu verdicts REQUIRES-FULL;
+                 docs/scripts-only -> cpu OK; --full always satisfies;
+                 uncommitted src edits also require full
+  9. gate-policy a diff touching the harness, *baseline*.json or rule docs
+                 -> HUMAN-REVIEW (verdict FAIL, never auto-mergeable)
 
 The mock uka binary is reused verbatim from test_strict_bench_cpu.py
 (UKA_MOCK_SPEC_MUT mutates output only when spec flags are in argv).
@@ -295,8 +301,21 @@ def test_baseline(tmp: Path) -> None:
     mock = make_mock(tmp)
     base = tmp / "baseline.json"
 
+    # baseline write without human-approval flags is REFUSED
+    p0 = run_full(tmp, repo, b, mock,
+                  "--write-baseline", str(base),
+                  "--prompts", "P1", "--n-tokens", "192", "--reps", "1")
+    v0 = verdict_json(p0.stdout)
+    check("unapproved write refused",
+          p0.returncode == 1
+          and "write refused" in v0["checks"]["parity"]["detail"],
+          f"rc={p0.returncode} {v0}")
+    check("refused write wrote no file", not base.exists())
+
+    (tmp / "out").rename(tmp / "out0")
     p = run_full(tmp, repo, b, mock,
                  "--write-baseline", str(base),
+                 "--i-am-human", "--reason", "fp32 reorder approved",
                  "--prompts", "P1", "P2", "--n-tokens", "192", "--reps", "2")
     v = verdict_json(p.stdout)
     check("write-baseline rc==0", p.returncode == 0,
@@ -310,6 +329,10 @@ def test_baseline(tmp: Path) -> None:
                           capture_output=True, text=True).stdout.strip()
     check("git_commit recorded",
           doc["meta"].get("git_commit") == head, str(doc["meta"]))
+    check("git_branch + reason recorded",
+          doc["meta"].get("git_branch") == "main"
+          and doc["meta"].get("reason") == "fp32 reorder approved"
+          and doc["meta"].get("human_approved") is True, str(doc["meta"]))
     check("meta has bin/model/env fields",
           all(k in doc["meta"] for k in
               ("bin", "model", "uka_args", "forced_env",
@@ -365,7 +388,7 @@ def test_baseline(tmp: Path) -> None:
     v5 = verdict_json(p5.stdout)
     check("forced_env mismatch -> meta FAIL",
           p5.returncode == 1
-          and "meta mismatch" in v5["checks"]["parity"]["detail"],
+          and "meta/provenance mismatch" in v5["checks"]["parity"]["detail"],
           f"rc={p5.returncode} {v5}")
 
     (tmp / "out").rename(tmp / "out6")
@@ -376,7 +399,7 @@ def test_baseline(tmp: Path) -> None:
     v6 = verdict_json(p6.stdout)
     check("uka_args mismatch -> meta FAIL",
           p6.returncode == 1
-          and "meta mismatch" in v6["checks"]["parity"]["detail"]
+          and "meta/provenance mismatch" in v6["checks"]["parity"]["detail"]
           and "uka_args" in v6["checks"]["parity"]["detail"],
           f"rc={p6.returncode} {v6}")
 
@@ -389,8 +412,57 @@ def test_baseline(tmp: Path) -> None:
     v7 = verdict_json(p7.stdout)
     check("bin path mismatch -> meta FAIL",
           p7.returncode == 1
-          and "meta mismatch" in v7["checks"]["parity"]["detail"],
+          and "meta/provenance mismatch" in v7["checks"]["parity"]["detail"],
           f"rc={p7.returncode} {v7}")
+
+    # provenance: baseline commit must be an ancestor of main, written on main
+    prov = tmp / "prov.json"
+    pdoc = json.loads(base.read_text(encoding="utf-8"))
+    pdoc["meta"]["git_commit"] = "f" * 40
+    prov.write_text(json.dumps(pdoc), encoding="utf-8")
+    (tmp / "out").rename(tmp / "out8")
+    p8 = run_full(tmp, repo, b, mock,
+                  "--baseline", str(prov),
+                  "--prompts", "P1", "--n-tokens", "192", "--reps", "1")
+    v8 = verdict_json(p8.stdout)
+    check("non-ancestor commit -> provenance FAIL",
+          p8.returncode == 1
+          and "not an ancestor" in v8["checks"]["parity"]["detail"],
+          f"rc={p8.returncode} {v8}")
+
+    pdoc2 = json.loads(base.read_text(encoding="utf-8"))
+    pdoc2["meta"]["git_branch"] = "feat-x"
+    prov2 = tmp / "prov2.json"
+    prov2.write_text(json.dumps(pdoc2), encoding="utf-8")
+    (tmp / "out").rename(tmp / "out9")
+    p9 = run_full(tmp, repo, b, mock,
+                  "--baseline", str(prov2),
+                  "--prompts", "P1", "--n-tokens", "192", "--reps", "1")
+    v9 = verdict_json(p9.stdout)
+    check("non-main branch -> provenance FAIL",
+          p9.returncode == 1
+          and "git_branch" in v9["checks"]["parity"]["detail"],
+          f"rc={p9.returncode} {v9}")
+
+    # quality report on parity FAIL (the human-approval escape path)
+    (tmp / "out").rename(tmp / "out10")
+    p10 = run_full(tmp, repo, b, mock,
+                   "--baseline", str(tampered), "--quality-report",
+                   "--prompts", "P1", "P2", "--n-tokens", "192", "--reps", "1")
+    v10 = verdict_json(p10.stdout)
+    qpath = tmp / "out" / "quality_report.json"
+    check("parity FAIL + quality report written",
+          p10.returncode == 1 and qpath.exists(), f"rc={p10.returncode}")
+    qr = json.loads(qpath.read_text(encoding="utf-8"))
+    rows = {r["prompt"]: r for r in qr["prompts"]}
+    check("quality rows: P1 mismatch, P2 match",
+          rows["P1"]["match"] is False and rows["P2"]["match"] is True,
+          str(rows))
+    check("quality row has first_diff + agreement",
+          rows["P1"]["first_diff_byte"] == 10
+          and 0.0 <= rows["P1"]["token_agreement"] <= 1.0, str(rows["P1"]))
+    check("parity detail points at report",
+          "quality report:" in v10["checks"]["parity"]["detail"])
 
 
 def test_determinism(tmp: Path) -> None:
@@ -482,6 +554,126 @@ def test_spec_parity(tmp: Path) -> None:
           v3["checks"]["spec-parity"]["status"] == "SKIP", str(v3))
 
 
+def commit_file(repo: Path, rel: str, content: str) -> None:
+    f = repo / rel
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(content, encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@t", "-c", "user.name=t",
+        "commit", "-qm", f"add {rel}")
+
+
+def test_tier_policy(tmp: Path) -> None:
+    print("== test 8: required-tier derivation from the diff ==")
+    tmp = tmp / "t8"
+    tmp.mkdir()
+    b = make_build(tmp)
+    repo = make_repo(tmp)
+    mock = make_mock(tmp)
+
+    # docs-only committed change -> cpu sufficient
+    git(repo, "checkout", "-qb", "docs")
+    commit_file(repo, "docs/notes.md", "# notes\n")
+    p = run_gate("--cpu", "--repo", str(repo), "--build-dir", str(b))
+    v = verdict_json(p.stdout)
+    check("docs-only -> tier PASS required=cpu",
+          v["checks"]["tier"]["status"] == "PASS"
+          and "required=cpu" in v["checks"]["tier"]["detail"],
+          f"rc={p.returncode} {v['checks']['tier']}")
+
+    # committed src change -> --cpu reports REQUIRES-FULL, verdict FAIL
+    git(repo, "checkout", "-q", "main")
+    git(repo, "checkout", "-qb", "code")
+    commit_file(repo, "src/new_kernel.cpp", "int x;\n")
+    p2 = run_gate("--cpu", "--repo", str(repo), "--build-dir", str(b))
+    v2 = verdict_json(p2.stdout)
+    check("src change -> REQUIRES-FULL",
+          p2.returncode == 1
+          and v2["checks"]["tier"]["status"] == "REQUIRES-FULL",
+          f"rc={p2.returncode} {v2['checks']['tier']}")
+    check("detail names the code path",
+          "src/new_kernel.cpp" in v2["checks"]["tier"]["detail"])
+
+    # --full satisfies a full-required diff
+    p3 = run_full(tmp, repo, b, mock,
+                  "--prompts", "P1", "--n-tokens", "192", "--reps", "1")
+    v3 = verdict_json(p3.stdout)
+    check("--full satisfies code diff",
+          v3["checks"]["tier"]["status"] == "PASS"
+          and "ran=full" in v3["checks"]["tier"]["detail"],
+          f"rc={p3.returncode} {v3['checks']['tier']}")
+
+    # uncommitted (worktree) src edit also requires full
+    git(repo, "checkout", "-q", "main")
+    git(repo, "checkout", "-qb", "wip")
+    (repo / "src").mkdir(exist_ok=True)
+    (repo / "src" / "wip.cpp").write_text("int y;\n", encoding="utf-8")
+    git(repo, "add", "-A")          # staged
+    p4 = run_gate("--cpu", "--repo", str(repo), "--build-dir", str(b))
+    v4 = verdict_json(p4.stdout)
+    check("staged src edit -> REQUIRES-FULL",
+          v4["checks"]["tier"]["status"] == "REQUIRES-FULL",
+          str(v4["checks"]["tier"]))
+    git(repo, "reset", "-q", "HEAD")
+    (repo / "src" / "wip.cpp").unlink()
+
+    # CMakeLists.txt change also requires full
+    commit_file(repo, "CMakeLists.txt", "cmake_minimum_required(VERSION 3.24)\n")
+    p5 = run_gate("--cpu", "--repo", str(repo), "--build-dir", str(b))
+    v5 = verdict_json(p5.stdout)
+    check("CMakeLists change -> REQUIRES-FULL",
+          v5["checks"]["tier"]["status"] == "REQUIRES-FULL",
+          str(v5["checks"]["tier"]))
+
+
+def test_gate_policy(tmp: Path) -> None:
+    print("== test 9: gate-policy (gate files never auto-mergeable) ==")
+    tmp = tmp / "t9"
+    tmp.mkdir()
+    b = make_build(tmp)
+    repo = make_repo(tmp)
+
+    # harness change -> HUMAN-REVIEW
+    git(repo, "checkout", "-qb", "gate")
+    commit_file(repo, "scripts/uka_check.py", "# touched\n")
+    p = run_gate("--cpu", "--repo", str(repo), "--build-dir", str(b))
+    v = verdict_json(p.stdout)
+    check("harness touch -> HUMAN-REVIEW",
+          p.returncode == 1
+          and v["checks"]["gate-policy"]["status"] == "HUMAN-REVIEW",
+          f"rc={p.returncode} {v['checks']['gate-policy']}")
+
+    # baseline file change -> HUMAN-REVIEW
+    git(repo, "checkout", "-q", "main")
+    git(repo, "checkout", "-qb", "gate2")
+    commit_file(repo, "scripts/uka_check.baseline.json", "{}\n")
+    p2 = run_gate("--cpu", "--repo", str(repo), "--build-dir", str(b))
+    v2 = verdict_json(p2.stdout)
+    check("baseline file -> HUMAN-REVIEW",
+          v2["checks"]["gate-policy"]["status"] == "HUMAN-REVIEW",
+          str(v2["checks"]["gate-policy"]))
+
+    # merge-rule docs (.devin/, AGENTS.md) -> HUMAN-REVIEW
+    git(repo, "checkout", "-q", "main")
+    git(repo, "checkout", "-qb", "gate3")
+    commit_file(repo, "AGENTS.md", "rules\n")
+    p3 = run_gate("--cpu", "--repo", str(repo), "--build-dir", str(b))
+    v3 = verdict_json(p3.stdout)
+    check("AGENTS.md -> HUMAN-REVIEW",
+          v3["checks"]["gate-policy"]["status"] == "HUMAN-REVIEW",
+          str(v3["checks"]["gate-policy"]))
+
+    # ordinary code/docs change -> PASS
+    git(repo, "checkout", "-q", "main")
+    git(repo, "checkout", "-qb", "gate4")
+    commit_file(repo, "tools/helper.py", "print(1)\n")
+    p4 = run_gate("--cpu", "--repo", str(repo), "--build-dir", str(b))
+    v4 = verdict_json(p4.stdout)
+    check("ordinary change -> gate-policy PASS",
+          v4["checks"]["gate-policy"]["status"] == "PASS",
+          str(v4["checks"]["gate-policy"]))
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="uka_check_test_") as td:
         tmp = Path(td)
@@ -492,6 +684,8 @@ def main() -> int:
         test_baseline(tmp)
         test_determinism(tmp)
         test_spec_parity(tmp)
+        test_tier_policy(tmp)
+        test_gate_policy(tmp)
     print(f"\n{PASS_COUNT} passed, {FAIL_COUNT} failed")
     return 1 if FAIL_COUNT else 0
 
