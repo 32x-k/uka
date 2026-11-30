@@ -15,6 +15,9 @@
 #include "uka/dfly2_loader.hpp"
 #include "uka/dfly2_qsa.hpp"
 #include "uka/dfly2_draft.hpp"
+#ifdef DFLY2_GPU_FIXTURE
+#include "uka/dfly2_gpu.hpp"
+#endif
 #include "uka/dfly2_export.hpp"   // dfly2_f32_to_f16 / dfly2_f16_to_f32
 
 #include <algorithm>
@@ -166,7 +169,12 @@ uka::Dfly2Config test_cfg() {
     c.inter_size = 48;
     c.n_q_heads = 4;
     c.n_kv_heads = 2;
-    c.head_dim = 8;                  // gated q_proj rows = 4*2*8 = 64
+#ifdef DFLY2_GPU_FIXTURE
+    c.head_dim = 32;
+#else
+    c.head_dim = 8;
+#endif
+    //                  // gated q_proj rows = 4*2*8 = 64
     c.gated_attention = true;
     c.rope_dim = 4;                  // pairs (0,2) (1,3)
     c.rope_theta = 10000.0f;
@@ -723,8 +731,9 @@ bool test_edges(const std::string& dir) {
 // twin of scripts/dfly2_student_proto.py in scripts/dfly2_parity_check.py
 // must reproduce logits.npy within tolerance — the done criterion for the
 // draft-forward work.
-bool dump_parity_fixture(const std::string& dir) {
+bool dump_parity_fixture(const std::string& dir, bool int8_fixture = false) {
     uka::Dfly2Config c = test_cfg();
+    if (int8_fixture) c.head_dim = 32;
     c.local_tiles = 2;                 // exercise the forced local window union
     if (!mkdirs(dir) || !write_ckpt(dir, c, 77, true)) return false;
     uka::Dfly2Checkpoint ck;
@@ -732,6 +741,18 @@ bool dump_parity_fixture(const std::string& dir) {
 
     const int len = 20, anchor_pos = 15;
     Ctx x = make_ctx(c, len, anchor_pos, 88);
+    // Exercise the export contract: int8 values times FP16 per-32 scales,
+    // rounded to FP16 before either reference or GPU consumes them.
+    if (int8_fixture) {
+        if (c.head_dim % 32) return false;
+        for (int p = 0; p < 2; ++p) for (auto* values : {&x.k[p], &x.v[p]}) {
+            for (size_t i = 0; i < values->size(); ++i) {
+                int8_t q = int8_t(int((i * 17 + p * 13) % 255) - 127);
+                uint16_t scale = uka::dfly2_f32_to_f16(float(1 + (i / 32) % 7) / 128.0f);
+                (*values)[i] = uka::dfly2_f32_to_f16(float(q) * uka::dfly2_f16_to_f32(scale));
+            }
+        }
+    }
     // Per-layer sparse selections that genuinely differ from the local
     // window: layer 0 picks tiles {0,3} (pos 0-3,12-15), layer 1 tile {1}
     // (pos 4-7). Local window adds pos 8..15 to both.
@@ -760,6 +781,47 @@ bool dump_parity_fixture(const std::string& dir) {
         return false;
     }
 
+#ifdef DFLY2_GPU_FIXTURE
+    uka::Dfly2GpuState gs{};
+    if (!uka::dfly2_gpu_stage(ck, gs, err)) { std::printf("GPU stage: %s\n", err.c_str()); return false; }
+    uka::Dfly2GpuPairCtx gc[2]{};
+    std::vector<void*> device;
+    auto upload = [&](const void* src, size_t bytes) -> void* {
+        void* dst = nullptr;
+        if (hipMalloc(&dst, bytes) != hipSuccess) return nullptr;
+        device.push_back(dst);
+        if (hipMemcpy(dst, src, bytes, hipMemcpyHostToDevice) != hipSuccess) return nullptr;
+        return dst;
+    };
+    bool gpu_ok = true;
+    if (int8_fixture) {
+        std::vector<uint16_t> packed;
+        for (int p = 0; p < 2; ++p) {
+            packed.insert(packed.end(), x.k[p].begin(), x.k[p].end());
+            packed.insert(packed.end(), x.v[p].begin(), x.v[p].end());
+        }
+        gpu_ok = uka::dfly2_gpu_stage_kv(gs, packed.data(), packed.size(), err);
+    }
+    for (int p = 0; p < 2; ++p) {
+        std::vector<int32_t> positions(size_t(len), 0);
+        int n = uka::dfly2_expand_sparse_positions(x.idx[p], len, positions.data(), len);
+        gc[p].k = int8_fixture ? gs.staged_kv + size_t(p * 2) * x.k[p].size() : static_cast<__half*>(upload(x.k[p].data(), x.k[p].size()*sizeof(uint16_t)));
+        gc[p].v = int8_fixture ? gs.staged_kv + size_t(p * 2 + 1) * x.v[p].size() : static_cast<__half*>(upload(x.v[p].data(), x.v[p].size()*sizeof(uint16_t)));
+        gc[p].pos = static_cast<int32_t*>(upload(positions.data(), size_t(n)*sizeof(int32_t)));
+        gc[p].n_pos = n; gc[p].len = len;
+        gc[p].head_stride = int64_t(len)*c.head_dim; gc[p].seq_stride = c.head_dim;
+        gpu_ok &= n > 0 && gc[p].k && gc[p].v && gc[p].pos;
+    }
+    auto* dah = static_cast<float*>(upload(ah.data(), ah.size()*sizeof(float)));
+    auto* dtaps = static_cast<float*>(upload(taps.data(), taps.size()*sizeof(float)));
+    std::vector<int32_t> toks; std::vector<float> probs, gpu_logits;
+    gpu_ok = gpu_ok && dah && dtaps && uka::dfly2_gpu_forward(gs, c, gc, 2, in.anchor_token,
+        in.anchor_pos, dah, dtaps, toks, probs, err, nullptr, &gpu_logits);
+    if (gpu_ok) gpu_ok = write_npy_f32(dir + "/gpu_logits.npy", gpu_logits, {c.block_size - 1, c.vocab_size});
+    for (void* ptr : device) hipFree(ptr);
+    uka::dfly2_gpu_release(gs);
+    if (!gpu_ok) { std::printf("GPU fixture failed: %s\n", err.c_str()); return false; }
+#endif
     // Expanded per-layer ctx visibility over the committed rows 0..len-1
     // (positions > anchor exist in the arrays, masked out like a real cache).
     std::vector<uint8_t> mask[2];
@@ -819,8 +881,8 @@ bool dump_parity_fixture(const std::string& dir) {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc == 3 && std::string(argv[1]) == "--dump") {
-        if (!dump_parity_fixture(argv[2])) {
+    if (argc == 3 && (std::string(argv[1]) == "--dump" || std::string(argv[1]) == "--dump-int8")) {
+        if (!dump_parity_fixture(argv[2], std::string(argv[1]) == "--dump-int8")) {
             std::printf("FAILED: parity fixture dump\n");
             return 1;
         }

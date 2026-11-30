@@ -56,6 +56,8 @@ def main(path):
         got = model.forward_batch(t(d['input_ids']).long()[None], t(d['positions'])[None],
             kv, masks, t(d['anchor_hidden'])[None], t(d['taps']).reshape(1, -1))[0][0].numpy()
     refs = {'host': np.load(p / 'logits.npy'), 'numpy': forward(w, m, d)}
+    if (p / 'gpu_logits.npy').exists():
+        refs['gpu'] = np.load(p / 'gpu_logits.npy')
     ok = True
     for name, ref in refs.items():
         if got.shape != ref.shape:

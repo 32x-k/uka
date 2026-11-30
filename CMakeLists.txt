@@ -163,6 +163,12 @@ add_executable(uka-dfly2-forward-test
 target_include_directories(uka-dfly2-forward-test PRIVATE include)
 target_compile_options(uka-dfly2-forward-test PRIVATE -O3 -Wall -Wextra -Werror)
 
+# GPU variant emits the same fixture plus actual student logits.
+add_executable(uka-dfly2-gpu-fixture src/dfly2_forward_test.cpp)
+target_compile_definitions(uka-dfly2-gpu-fixture PRIVATE DFLY2_GPU_FIXTURE)
+target_compile_options(uka-dfly2-gpu-fixture PRIVATE ${UKA_COMMON_FLAGS})
+target_link_libraries(uka-dfly2-gpu-fixture PRIVATE uka_core)
+
 # Vision on-demand lifecycle + DFlash2 Context-KV window planner test (CPU-only, no HIP calls)
 add_executable(uka-vision-dflash-opt-test src/vision_dflash_opt_test.cpp)
 target_compile_options(uka-vision-dflash-opt-test PRIVATE ${UKA_COMMON_FLAGS})

@@ -7,8 +7,7 @@
 // block. The paired-layer context K/V is shared zero-copy: ctx views point
 // directly into the engine's committed k_cache_/v_cache_ rows — the same
 // bytes the teacher export serializes, so GPU and host see identical context.
-// (--kv-int8 caches are dequantized host-side by dfly2_fetch_kv and stay on
-// the host path; the GPU path requires the fp16 caches.)
+// INT8 caches are dequantized with the export path and staged as FP16.
 //
 // GPU execution is compile-verified but not yet exercised on device; the CPU
 // reference in dfly2_draft.cpp remains the default forward.
@@ -34,6 +33,8 @@ struct Dfly2GpuState {
     int      pos_cap_ = 0;           // allocated ints per pair
     std::vector<float*> allocs;      // owned fp32 buffers (weights + scratch)
     std::vector<void*>  misc;        // owned non-fp32 buffers
+    __half* staged_kv = nullptr;
+    size_t staged_kv_capacity = 0;
     bool staged = false;
 };
 
@@ -63,6 +64,11 @@ bool dfly2_gpu_forward(Dfly2GpuState& st, const Dfly2Config& cfg,
                        const float* anchor_hidden_dev, const float* taps_dev,
                        std::vector<int32_t>& out_tokens,
                        std::vector<float>& out_probs,
-                       std::string& err, hipStream_t ps);
+                       std::string& err, hipStream_t ps,
+                       std::vector<float>* out_logits = nullptr);
+
+// Upload export-compatible dequantized FP16 KV, laid out [pair, K/V, head, row, dim].
+bool dfly2_gpu_stage_kv(Dfly2GpuState& st, const uint16_t* host, size_t elements,
+                        std::string& err);
 
 } // namespace uka

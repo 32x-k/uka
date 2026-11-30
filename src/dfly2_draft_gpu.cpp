@@ -162,6 +162,7 @@ bool dfly2_gpu_stage(const Dfly2Checkpoint& ck, Dfly2GpuState& st, std::string& 
 void dfly2_gpu_release(Dfly2GpuState& st) {
     for (float* p : st.allocs) if (p) hipFree(p);
     for (void* p : st.misc)    if (p) hipFree(p);
+    if (st.staged_kv) hipFree(st.staged_kv);
     st.allocs.clear();
     st.misc.clear();
     st = Dfly2GpuState{};
@@ -173,7 +174,7 @@ bool dfly2_gpu_forward(Dfly2GpuState& st, const Dfly2Config& cfg,
                        const float* anchor_hidden_dev, const float* taps_dev,
                        std::vector<int32_t>& out_tokens,
                        std::vector<float>& out_probs,
-                       std::string& err, hipStream_t ps) {
+                       std::string& err, hipStream_t ps, std::vector<float>* out_logits) {
     if (!st.staged) { err = "DFly2 GPU forward: not staged"; return false; }
     if (!ctx || n_pairs < cfg.n_paired_layers) { err = "DFly2 GPU forward: bad ctx"; return false; }
     kernels::Dfly2DevCtx dctx[8];
@@ -213,11 +214,35 @@ bool dfly2_gpu_forward(Dfly2GpuState& st, const Dfly2Config& cfg,
     const int ns = g.block_rows - 1;
     out_tokens.resize(size_t(ns));
     out_probs.resize(size_t(ns));
+    if (out_logits) {
+        out_logits->resize(size_t(ns) * g.vocab);
+        if (hipMemcpyAsync(out_logits->data(), st.s.logits, out_logits->size() * sizeof(float), hipMemcpyDeviceToHost, ps) != hipSuccess) {
+            err = "DFly2 GPU forward: logits D2H failed"; return false;
+        }
+    }
     if (hipMemcpyAsync(out_tokens.data(), st.s.out_tok, size_t(ns) * sizeof(int32_t), hipMemcpyDeviceToHost, ps) != hipSuccess ||
         hipMemcpyAsync(out_probs.data(), st.s.out_prob, size_t(ns) * sizeof(float), hipMemcpyDeviceToHost, ps) != hipSuccess ||
         hipStreamSynchronize(ps) != hipSuccess) {
         err = "DFly2 GPU forward: result D2H failed";
         return false;
+    }
+    return true;
+}
+
+bool dfly2_gpu_stage_kv(Dfly2GpuState& st, const uint16_t* host, size_t elements,
+                        std::string& err) {
+    if (!host || !elements) { err = "DFly2 GPU KV staging: empty input"; return false; }
+    if (elements > st.staged_kv_capacity) {
+        if (st.staged_kv) hipFree(st.staged_kv);
+        st.staged_kv = nullptr;
+        st.staged_kv_capacity = 0;
+        if (hipMalloc(&st.staged_kv, elements * sizeof(uint16_t)) != hipSuccess) {
+            err = "DFly2 GPU KV staging: allocation failed"; return false;
+        }
+        st.staged_kv_capacity = elements;
+    }
+    if (hipMemcpy(st.staged_kv, host, elements * sizeof(uint16_t), hipMemcpyHostToDevice) != hipSuccess) {
+        err = "DFly2 GPU KV staging: upload failed"; return false;
     }
     return true;
 }

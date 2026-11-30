@@ -8045,15 +8045,15 @@ bool UkaEngine::speculative_step_dfly2(int32_t cur_tok, std::vector<int32_t>& ou
     Dfly2SparseIndex idx[kDfly2Pairs];
     std::vector<int32_t> dense_tiles[kDfly2Pairs];
     // Host staging is only for the CPU reference path — the GPU path reads the
-    // caches zero-copy. (dfly2_gpu_ready_ implies !kv_int8_; the host path
-    // dequantizes through dfly2_fetch_kv either way.)
-    if (kv_len > 0 && !dfly2_gpu_ready_) {
+    // FP16 caches zero-copy; INT8 caches use the export dequantization path.
+    if (kv_len > 0 && (!dfly2_gpu_ready_ || kv_int8_)) {
         dfly2_h_kv_.resize(size_t(kDfly2Pairs) * 2 * n_kv * size_t(slab));
         if (kv_int8_) {
             dfly2_h_kv_q8_.resize(size_t(slab));
             dfly2_h_kv_sc_.resize(size_t(slab) / 32);
         }
         if (!dfly2_fetch_kv(0, kv_len, dfly2_h_kv_.data(), err)) return false;
+        if (dfly2_gpu_ready_ && !dfly2_gpu_stage_kv(dfly2_gpu_, dfly2_h_kv_.data(), dfly2_h_kv_.size(), err)) return false;
         for (int i = 0; i < kDfly2Pairs; ++i) {
             kv[i].k = dfly2_h_kv_.data() + (size_t(i) * 2 + 0) * n_kv * size_t(slab);
             kv[i].v = dfly2_h_kv_.data() + (size_t(i) * 2 + 1) * n_kv * size_t(slab);
@@ -8153,9 +8153,9 @@ bool UkaEngine::speculative_step_dfly2(int32_t cur_tok, std::vector<int32_t>& ou
                 err = "DFly2 ctx-pos H2D failed";
                 return false;
             }
-            gctx[i].k = k_cache_[l];
-            gctx[i].v = v_cache_[l];
-            gctx[i].head_stride = int64_t(max_seq_) * hd;
+            gctx[i].k = kv_int8_ ? (kv_len ? dfly2_gpu_.staged_kv + (size_t(i) * 2) * n_kv * slab : nullptr) : k_cache_[l];
+            gctx[i].v = kv_int8_ ? (kv_len ? dfly2_gpu_.staged_kv + (size_t(i) * 2 + 1) * n_kv * slab : nullptr) : v_cache_[l];
+            gctx[i].head_stride = int64_t(kv_int8_ ? kv_len : max_seq_) * hd;
             gctx[i].seq_stride  = hd;
             gctx[i].len = kv_len;
             gctx[i].pos = dfly2_gpu_.d_pos_[i];
@@ -8421,9 +8421,8 @@ bool UkaEngine::load_dfly2(const std::string& dir, std::string& err) {
         if (!d_dflash_cap_ &&
             !alloc_vram(d_dflash_cap_, size_t(5) * dc.hidden_size, vram_allocs_, err)) return false;
     }
-    // Optional zero-copy GPU student forward (UKA_DFLY2_GPU=1). Requires the
-    // fp16 KV caches — --kv-int8 keeps the dequantizing host path.
-    if (std::getenv("UKA_DFLY2_GPU") != nullptr && !kv_int8_) {
+    // Optional GPU student forward (UKA_DFLY2_GPU=1). INT8 KV is staged as FP16.
+    if (std::getenv("UKA_DFLY2_GPU") != nullptr) {
         if (!dfly2_gpu_stage(dfly2_ckpt_, dfly2_gpu_, err)) return false;
         dfly2_gpu_ready_ = true;
     }
