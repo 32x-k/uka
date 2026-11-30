@@ -635,26 +635,6 @@ void run(int n, int shape, bool q8, bool gpu, std::mt19937 &rng) {
         }
       }
     }
-  // Committed-cache oracle: accepted rows land at POS0 + r; all other bytes
-  // (sentinel region + committed prefix) must be untouched.
-  auto ck = a.kch, cv = a.vch;
-  auto ckq = a.kq8, cvq = a.vq8;
-  auto cks = a.ksc, cvs = a.vsc;
-  for (int kvh = 0; kvh < NKV; ++kvh)
-    for (int r = 0; r < n_keep; ++r) {
-      const size_t srow = size_t(kvh) * n_nodes + acc[r];
-      const size_t drow = size_t(kvh) * MAXSEQ + POS0 + r;
-      if (q8) {
-        std::memcpy(ckq.data() + drow * HD, tk_q.data() + srow * HD, HD);
-        std::memcpy(cvq.data() + drow * HD, tv_q.data() + srow * HD, HD);
-        std::memcpy(cks.data() + drow * 8, tk_s.data() + srow * 8, 16);
-        std::memcpy(cvs.data() + drow * 8, tv_s.data() + srow * 8, 16);
-      } else {
-        std::memcpy(ck.data() + drow * HD, tk_h.data() + srow * HD, HD * 2);
-        std::memcpy(cv.data() + drow * HD, tv_h.data() + srow * HD, HD * 2);
-      }
-    }
-
   if (!gpu) {
     // Batched-formulation commit replay must equal the serial oracle bitwise.
     Vec hist_batched = a.hist;
@@ -747,6 +727,7 @@ void run(int n, int shape, bool q8, bool gpu, std::mt19937 &rng) {
       std::fprintf(stderr, "FAIL q8 tent v maxdiff %d\n", md);
       ++fails;
     }
+    const auto kts_gpu_h = dkts.get(), vts_gpu_h = dvts.get();
     launch_tree_qsa_commit_kv_q8(ct, n_keep, dkt.p, dkts.p, dvt.p, dvts.p,
                                  dkc.p, dks.p, dvc.p, dvs.p, NKV, HD, POS0,
                                  MAXSEQ, nullptr);
@@ -758,10 +739,26 @@ void run(int n, int shape, bool q8, bool gpu, std::mt19937 &rng) {
       cks_gpu[i] = h_bits(cks_gpu_h[i]);
       cvs_gpu[i] = h_bits(cvs_gpu_h[i]);
     }
-    compare_bits8("GPU q8 commit k", ck_gpu, ckq);
-    compare_bits8("GPU q8 commit v", cv_gpu, cvq);
-    compare_bits("GPU q8 commit ks", cks_gpu, cks);
-    compare_bits("GPU q8 commit vs", cvs_gpu, cvs);
+    // Commit is a byte copy: the *device* tentative rows must land at POS0+r.
+    // (The host norm+rope oracle can differ by 1 ulp, which the maxdiff check
+    // above already covers.)
+    std::vector<int8_t> ckq_exp = a.kq8, cvq_exp = a.vq8;
+    std::vector<uint16_t> cks_exp = a.ksc, cvs_exp = a.vsc;
+    for (int kvh = 0; kvh < NKV; ++kvh)
+      for (int r = 0; r < n_keep; ++r) {
+        const size_t srow = size_t(kvh) * n_nodes + acc[r];
+        const size_t drow = size_t(kvh) * MAXSEQ + POS0 + r;
+        std::memcpy(ckq_exp.data() + drow * HD, kt_gpu.data() + srow * HD, HD);
+        std::memcpy(cvq_exp.data() + drow * HD, vt_gpu.data() + srow * HD, HD);
+        for (int b = 0; b < 8; ++b) {
+          cks_exp[drow * 8 + b] = h_bits(kts_gpu_h[srow * 8 + b]);
+          cvs_exp[drow * 8 + b] = h_bits(vts_gpu_h[srow * 8 + b]);
+        }
+      }
+    compare_bits8("GPU q8 commit k", ck_gpu, ckq_exp);
+    compare_bits8("GPU q8 commit v", cv_gpu, cvq_exp);
+    compare_bits("GPU q8 commit ks", cks_gpu, cks_exp);
+    compare_bits("GPU q8 commit vs", cvs_gpu, cvs_exp);
   } else {
     std::vector<__half> kh(a.kch.size()), vh(a.vch.size());
     for (size_t i = 0; i < kh.size(); ++i) {
@@ -799,8 +796,19 @@ void run(int n, int shape, bool q8, bool gpu, std::mt19937 &rng) {
       ck_gpu[i] = h_bits(ck_gpu_h[i]);
       cv_gpu[i] = h_bits(cv_gpu_h[i]);
     }
-    compare_bits("GPU fp16 commit k", ck_gpu, ck);
-    compare_bits("GPU fp16 commit v", cv_gpu, cv);
+    // Commit is a byte copy: the *device* tentative rows must land at POS0+r.
+    std::vector<uint16_t> ck_exp = a.kch, cv_exp = a.vch;
+    for (int kvh = 0; kvh < NKV; ++kvh)
+      for (int r = 0; r < n_keep; ++r) {
+        const size_t srow = size_t(kvh) * n_nodes + acc[r];
+        const size_t drow = size_t(kvh) * MAXSEQ + POS0 + r;
+        for (int d = 0; d < HD; ++d) {
+          ck_exp[drow * HD + d] = h_bits(kt_gpu_h[srow * HD + d]);
+          cv_exp[drow * HD + d] = h_bits(vt_gpu_h[srow * HD + d]);
+        }
+      }
+    compare_bits("GPU fp16 commit k", ck_gpu, ck_exp);
+    compare_bits("GPU fp16 commit v", cv_gpu, cv_exp);
   }
 }
 

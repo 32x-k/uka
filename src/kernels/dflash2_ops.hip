@@ -636,4 +636,80 @@ void launch_dflash2_select(
                        out_cands, out_unary, out_edges, k, full_vocab, anchor_id_ptr);
 }
 
+// Per-row logsumexp of (logit + ban_penalty * ban_mask) — the normalizer for
+// true top-M marginal probabilities (DForkTree speculative drafting).
+// One 256-thread block per row; online max+sum stream, wave+shared merge.
+__global__ void dflash2_lse_kernel(
+    const float* __restrict__ logits,     // [k, vocab]
+    float* __restrict__ out_lse,          // [k]
+    int k, int vocab,
+    const uint8_t* __restrict__ ban_mask,
+    float ban_penalty) {
+    const int row = blockIdx.x;
+    if (row >= k) return;
+    const float* lrow = logits + static_cast<size_t>(row) * vocab;
+    const int tid   = threadIdx.x;
+    const int wave  = tid >> 5;
+    const int lane  = tid & 31;
+
+    float m = -1e30f, s = 0.0f;
+    for (int i = tid; i < vocab; i += 256) {
+        float v = lrow[i];
+        if (ban_mask && ban_mask[i]) v += ban_penalty;
+        const float mn = fmaxf(m, v);
+        s = s * __expf(m - mn) + __expf(v - mn);
+        m = mn;
+    }
+    // Merge (max, sum) pairs within the wave.
+    for (int off = 16; off; off >>= 1) {
+        const float mo = __shfl_xor(m, off, 32);
+        const float so = __shfl_xor(s, off, 32);
+        const float mn = fmaxf(m, mo);
+        s = s * __expf(m - mn) + so * __expf(mo - mn);
+        m = mn;
+    }
+    __shared__ float s_m[8], s_s[8];
+    if (lane == 0) { s_m[wave] = m; s_s[wave] = s; }
+    __syncthreads();
+    if (tid < 32) {
+        float m2 = (lane < 8) ? s_m[lane] : -1e30f;
+        float s2 = (lane < 8) ? s_s[lane] : 0.0f;
+        for (int off = 4; off; off >>= 1) {
+            const float mo = __shfl_xor(m2, off, 32);
+            const float so = __shfl_xor(s2, off, 32);
+            const float mn = fmaxf(m2, mo);
+            s2 = s2 * __expf(m2 - mn) + so * __expf(mo - mn);
+            m2 = mn;
+        }
+        if (lane == 0) out_lse[row] = m2 + __logf(s2);
+    }
+}
+
+void launch_dflash2_lse(
+    const float* logits, float* out_lse, int k, int vocab,
+    const uint8_t* ban_mask, float ban_penalty, hipStream_t stream) {
+    hipLaunchKernelGGL(dflash2_lse_kernel, dim3(k), dim3(256), 0, stream,
+                       logits, out_lse, k, vocab, ban_mask, ban_penalty);
+}
+
+// Gather `n` rows of a row-major float table by index — used to compact the
+// accepted tree path's captured hidden states before commit_context.
+__global__ void dflash2_gather_kernel(
+    const float* __restrict__ src, const int32_t* __restrict__ idx,
+    int n, int row_elems, float* __restrict__ dst) {
+    const int r = blockIdx.x;
+    if (r >= n) return;
+    const float* in  = src + static_cast<size_t>(idx[r]) * row_elems;
+    float*       out = dst + static_cast<size_t>(r) * row_elems;
+    for (int i = threadIdx.x; i < row_elems; i += blockDim.x) out[i] = in[i];
+}
+
+void launch_dflash2_gather(
+    const float* src, const int32_t* idx, int n, int row_elems,
+    float* dst, hipStream_t stream) {
+    if (n > 0)
+        hipLaunchKernelGGL(dflash2_gather_kernel, dim3(n), dim3(256), 0, stream,
+                           src, idx, n, row_elems, dst);
+}
+
 } // namespace uka::kernels

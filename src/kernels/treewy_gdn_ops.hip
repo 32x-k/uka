@@ -39,11 +39,11 @@ __global__ void conv(TreeSpec t, const float *hist, const float *raw,
   for (int j = 0; j < 4; ++j)
     out[node * C + row * D + 32 * j + threadIdx.x] = v[j] * scale;
 }
-__global__ void commit_conv(TreeSpec t, int node, float *hist,
-                            const float *raw) {
+__global__ void commit_conv(TreeSpec t, int node, const float *hist_in,
+                            float *hist_out, const float *raw) {
   int c = blockIdx.x * blockDim.x + threadIdx.x;
   for (int j = 0; j < 3; ++j)
-    hist[c * 3 + j] = source(t.conv_src[node][j + 1], c, hist, raw);
+    hist_out[c * 3 + j] = source(t.conv_src[node][j + 1], c, hist_in, raw);
 }
 __global__ void prefix(TreeSpec t, const float *loga, float *ell) {
   int h = threadIdx.x;
@@ -61,8 +61,8 @@ __global__ void coefficients(TreeSpec t, const float *p, const float *ell,
       g[idx] = att[idx] = 0;
     return;
   }
-  const float *q = p + n * C + (h % HK) * D;
-  const float *ki = p + i * C + (HK + h % HK) * D;
+  const float *q = p + n * C + (h / (HV / HK)) * D;
+  const float *ki = p + i * C + (HK + h / (HV / HK)) * D;
   float decay = expf(ell[row] - ell[i * HV + h]);
   float a = decay * dot(q, ki), b = beta[row] * decay * dot(q + HK * D, ki);
   if (threadIdx.x % 32 == 0) {
@@ -74,7 +74,7 @@ __global__ void project(const float *p, const float *s, const float *ell,
                         const float *beta, float *u, float *y) {
   int h = blockIdx.x, n = blockIdx.z, col = blockIdx.y * 4 + threadIdx.x / 32;
   int row = n * HV + h, idx = row * D + col;
-  const float *q = p + n * C + (h % HK) * D;
+  const float *q = p + n * C + (h / (HV / HK)) * D;
   const float *state = s + (h * D + col) * D;
   float decay = expf(ell[row]);
   float r = beta[row] * (p[n * C + (2 * HK + h) * D + col] -
@@ -115,18 +115,19 @@ __global__ void norm(float *y, const float *z, const float *gamma, float eps) {
         (y[base + j] * inv * gamma[j]) * (1 / (1 + expf(-z[base + j])));
 }
 __global__ void commit(TreeSpec t, int n, const float *p, const float *ell,
-                       const float *u, float *state) {
+                       const float *u, const float *state_in,
+                       float *state_out) {
   int h = blockIdx.x, col = blockIdx.y, k = threadIdx.x,
       idx = (h * D + col) * D + k;
-  float e = ell[n * HV + h], x = expf(e) * state[idx];
+  float e = ell[n * HV + h], x = expf(e) * state_in[idx];
   unsigned mask = t.ancestor_mask[n];
   while (mask) {
     int i = __ffs(mask) - 1;
     mask &= mask - 1;
-    x = fmaf(p[i * C + (HK + h % HK) * D + k],
+    x = fmaf(p[i * C + (HK + h / (HV / HK)) * D + k],
              expf(e - ell[i * HV + h]) * u[(i * HV + h) * D + col], x);
   }
-  state[idx] = x;
+  state_out[idx] = x;
 }
 } // namespace
 void launch_treewy_conv(const TreeSpec &t, const float *history,
@@ -138,7 +139,13 @@ void launch_treewy_conv(const TreeSpec &t, const float *history,
 void launch_treewy_commit_conv(const TreeSpec &t, int n, float *hist,
                                const float *raw, hipStream_t st) {
   if (n >= 0)
-    commit_conv<<<C / 128, 128, 0, st>>>(t, n, hist, raw);
+    commit_conv<<<C / 128, 128, 0, st>>>(t, n, hist, hist, raw);
+}
+void launch_treewy_commit_conv_ooc(const TreeSpec &t, int n,
+                                   const float *hist_in, float *hist_out,
+                                   const float *raw, hipStream_t st) {
+  if (n >= 0)
+    commit_conv<<<C / 128, 128, 0, st>>>(t, n, hist_in, hist_out, raw);
 }
 void launch_treewy_gdn_verify(const TreeSpec &t, const float *p,
                               const float *loga, const float *beta,
@@ -160,6 +167,13 @@ void launch_treewy_gdn_commit_state(const TreeSpec &t, int n, const float *p,
                                     const float *scratch, const float *u,
                                     float *state, hipStream_t st) {
   if (n >= 0)
-    commit<<<dim3(HV, D), D, 0, st>>>(t, n, p, scratch, u, state);
+    commit<<<dim3(HV, D), D, 0, st>>>(t, n, p, scratch, u, state, state);
+}
+void launch_treewy_gdn_commit_state_ooc(const TreeSpec &t, int n,
+                                        const float *p, const float *scratch,
+                                        const float *u, const float *state_in,
+                                        float *state_out, hipStream_t st) {
+  if (n >= 0)
+    commit<<<dim3(HV, D), D, 0, st>>>(t, n, p, scratch, u, state_in, state_out);
 }
 } // namespace uka::kernels

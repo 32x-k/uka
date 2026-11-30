@@ -9,9 +9,14 @@ namespace uka::kernels {
 void launch_treewy_conv(const TreeSpec &, const float *history,
                         const float *raw, const float *weights, float *packed,
                         float eps, hipStream_t);
-// Terminal -1 means empty acceptance. History and state commits are in-place.
+// Terminal -1 means empty acceptance. History and state commits are in-place;
+// the _ooc variants write the new committed values to a separate output buffer
+// (parity-pool staging slot) while reading the immutable base.
 void launch_treewy_commit_conv(const TreeSpec &, int terminal, float *history,
                                const float *raw, hipStream_t);
+void launch_treewy_commit_conv_ooc(const TreeSpec &, int terminal,
+                                   const float *history_in, float *history_out,
+                                   const float *raw, hipStream_t);
 // log_alpha and post-sigmoid beta [N,48], state [48,Dv,Dk], gamma [128].
 // z, u and normalized gated output y are [N,48,128]. Arrays must be disjoint.
 // scratch contains ell[N,48] followed by two coefficient tables [N,48,N].
@@ -27,4 +32,8 @@ void launch_treewy_gdn_verify(const TreeSpec &, const float *packed,
 void launch_treewy_gdn_commit_state(const TreeSpec &, int terminal,
                                     const float *packed, const float *scratch,
                                     const float *u, float *state, hipStream_t);
+void launch_treewy_gdn_commit_state_ooc(const TreeSpec &, int terminal,
+                                        const float *packed, const float *scratch,
+                                        const float *u, const float *state_in,
+                                        float *state_out, hipStream_t);
 } // namespace uka::kernels

@@ -51,6 +51,8 @@ add_library(uka_core STATIC
     src/hip_runtime.cpp
     src/mtp.cpp
     src/dflash2.cpp
+    src/dforktree.cpp
+    src/tree_spec.cpp
     src/suffix_tree.cpp
     src/vision.cpp
     src/engine.cpp

@@ -97,6 +97,9 @@ public:
     SuffixPmi&       pmi()       { return pmi_; }
     const SuffixPmi& pmi() const { return pmi_; }
 
+    DForkTreeParams&       params_mut()       { return params_; }
+    const DForkTreeParams& params()     const { return params_; }
+
     // q'(c) = q(c) e^{lam T(a,b,c)} / (rho + sum_z q(z) e^{lam T(a,b,z)})
     double corrected_prob(const DForkCands& cl, int32_t idx,
                           int32_t a, int32_t b, double lambda) const;

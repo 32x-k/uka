@@ -24,6 +24,7 @@ int main(int argc, char** argv) {
     const char* suffix_env = std::getenv("UKA_SUFFIX_DRAFT");
     bool suffix_draft = suffix_env && std::string_view(suffix_env) == "1";
     bool dflash2_cjk64k = true;
+    int tree_nodes = 0; // >0: DForkTree speculative decoding with N total nodes
     std::string mmproj_path;
     std::string image_path;
     bool kv_int8 = false;
@@ -64,6 +65,12 @@ int main(int argc, char** argv) {
             std::string v = argv[++i];
             dflash2_cjk64k = (v != "full");
         }
+        else if (a == "--tree-spec") {
+            // Optional node count: --tree-spec 8|12|16 (default UKA_TREE_NODES or 16)
+            if (i + 1 < argc && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9') tree_nodes = std::atoi(argv[++i]);
+            else tree_nodes = -1;
+        }
+        else if (a == "--tree-nodes" && i + 1 < argc) tree_nodes = std::atoi(argv[++i]);
         else if (a == "--mmproj" && i + 1 < argc) mmproj_path = argv[++i];
         else if (a == "--image" && i + 1 < argc) image_path = argv[++i];
         else if (a == "--kv-int8") kv_int8 = true;
@@ -116,6 +123,16 @@ int main(int argc, char** argv) {
         if (!engine.load_dflash2(dflash2_dir, dflash2_drafts, err, dflash2_cjk64k)) {
             std::fprintf(stderr, "[uka] DFlash2 load failed: %s\n", err.c_str());
             return 1;
+        }
+        if (tree_nodes != 0) {
+            if (tree_nodes < 0) {
+                const char* tn = std::getenv("UKA_TREE_NODES");
+                tree_nodes = tn ? std::atoi(tn) : 16;
+            }
+            if (!engine.set_tree_spec(tree_nodes, err)) {
+                std::fprintf(stderr, "[uka] Tree spec failed: %s\n", err.c_str());
+                return 1;
+            }
         }
     } else if (!mtp_path.empty()) {
         if (!engine.load_mtp(mtp_path, mtp_drafts, err)) {
@@ -274,6 +291,7 @@ int main(int argc, char** argv) {
         const char* tag = engine.has_dflash2() ? "DFlash2" : "MTP    ";
         if (suffix_draft && engine.has_dflash2()) tag = "Suffix/DFlash2";
         else if (suffix_draft && mtp_path.empty()) tag = "Suffix";
+        if (engine.tree_spec_enabled()) tag = "DForkTree";
         std::printf("%s: %d steps, accepted %d/%d drafts (%.1f%%), avg %.2f tok/step\n",
                     tag, spec_steps, total_accepted, total_drafts,
                     100.0 * total_accepted / std::max(1, total_drafts),

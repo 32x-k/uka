@@ -487,17 +487,12 @@ bool DFlash2Drafter::commit_context(const float* captured_dev, int rows, int sta
     return true;
 }
 
-bool DFlash2Drafter::draft_block(
-    int k,
-    int base_pos,
-    int32_t anchor_id,
-    std::vector<int32_t>& out_drafts,
-    std::vector<float>& out_confidences,
-    hipStream_t ps,
-    std::string& err) {
-    if (!loaded_) { err = "DFlash2 not loaded"; return false; }
-    if (k < 1 || k > 15) { err = "Invalid DFlash2 draft count"; return false; }
-
+// Shared draft forward: fills h_sel_->{cands,unary,edges,lse} after a single
+// block-diffusion pass over k positions (anchor + mask rows). Both
+// draft_block (greedy lattice walk) and draft_marginals (true per-position
+// marginals for DForkTree) consume the same selector output.
+bool DFlash2Drafter::run_draft_forward_(int k, int base_pos, int32_t anchor_id,
+                                        hipStream_t ps, std::string& err) {
     const int B = (k <= 7) ? 8 : 16;
     h_sel_->blk_toks[0] = anchor_id;
     for (int i = 1; i < B; ++i) h_sel_->blk_toks[i] = static_cast<int32_t>(kMaskTokenId);
@@ -565,6 +560,12 @@ bool DFlash2Drafter::draft_block(
                                        d_sel_->cands, d_sel_->unary, d_sel_->edges,
                                        k, active_vocab_, vocab_size_, &d_sel_->anchor_id,
                                        d_row_to_tok_, ban_mask_dev_, ban_penalty_, s);
+        // Softmax normalizer for true per-position marginals (DForkTree only —
+        // skipped for the cjk64k gathered vocab where the logits cover a subset).
+        if (!d_row_to_tok_) {
+            kernels::launch_dflash2_lse(d_logits_, d_sel_->lse, k, active_vocab_,
+                                       ban_mask_dev_, ban_penalty_, s);
+        }
     };
 
     if (!draft_graphs_[k] && std::getenv("UKA_NO_GRAPH") == nullptr) {
@@ -590,6 +591,20 @@ bool DFlash2Drafter::draft_block(
         err = std::string("DFlash2 EXL3 LM head failed: ") + hipGetErrorString(lm_st);
         return false;
     }
+    return true;
+}
+
+bool DFlash2Drafter::draft_block(
+    int k,
+    int base_pos,
+    int32_t anchor_id,
+    std::vector<int32_t>& out_drafts,
+    std::vector<float>& out_confidences,
+    hipStream_t ps,
+    std::string& err) {
+    if (!loaded_) { err = "DFlash2 not loaded"; return false; }
+    if (k < 1 || k > 15) { err = "Invalid DFlash2 draft count"; return false; }
+    if (!run_draft_forward_(k, base_pos, anchor_id, ps, err)) return false;
 
     // 4. Greedy Path Selection over Top-16 Candidate Lattice (10 us on CPU!)
     out_drafts.resize(k);
@@ -614,6 +629,33 @@ bool DFlash2Drafter::draft_block(
         out_drafts[pos] = static_cast<int32_t>(pos_cands[best_j]);
         out_confidences[pos] = (mass > 0.0) ? static_cast<float>(1.0 / mass) : 0.0f;
         pred_idx = best_j;
+    }
+    return true;
+}
+
+bool DFlash2Drafter::draft_marginals(
+    int k,
+    int base_pos,
+    int32_t anchor_id,
+    int32_t* out_toks,
+    float* out_probs,
+    hipStream_t ps,
+    std::string& err) {
+    if (!loaded_) { err = "DFlash2 not loaded"; return false; }
+    if (k < 1 || k > 15) { err = "Invalid DFlash2 draft count"; return false; }
+    if (d_row_to_tok_) { err = "draft_marginals requires the full-vocab head"; return false; }
+    if (!run_draft_forward_(k, base_pos, anchor_id, ps, err)) return false;
+
+    // unary[j] is the ban-adjusted logit of candidate j; lse is the normalizer
+    // over the same adjusted logits, so probs[j] is the true marginal q(z).
+    for (int pos = 0; pos < k; ++pos) {
+        const uint32_t* pos_cands = h_sel_->cands + pos * 16;
+        const float*    pos_unary = h_sel_->unary + pos * 16;
+        const double    lse       = static_cast<double>(h_sel_->lse[pos]);
+        for (int j = 0; j < 16; ++j) {
+            out_toks[pos * 16 + j]  = static_cast<int32_t>(pos_cands[j]);
+            out_probs[pos * 16 + j] = static_cast<float>(std::exp(static_cast<double>(pos_unary[j]) - lse));
+        }
     }
     return true;
 }

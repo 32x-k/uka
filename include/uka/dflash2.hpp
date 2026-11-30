@@ -90,6 +90,21 @@ void launch_dflash2_select(
     int k, int active_vocab, int full_vocab, const uint32_t* anchor_id_ptr,
     const uint32_t* row_to_tok, const uint8_t* ban_mask, float ban_penalty, hipStream_t stream);
 
+// Per-row logsumexp over (logit + ban_penalty * ban_mask) — the exact softmax
+// normalizer so the top-16 unary logits become true marginal probabilities
+// (tail mass rho = 1 - sum(probs) is retained implicitly).
+void launch_dflash2_lse(
+    const float* logits,          // [k, vocab]
+    float* out_lse,               // [k]
+    int k, int vocab,
+    const uint8_t* ban_mask, float ban_penalty, hipStream_t stream);
+
+// dst[r][:] = src[idx[r]][:] for r < n — accepted-path row compaction of the
+// captured hidden states before commit_context (tree verify).
+void launch_dflash2_gather(
+    const float* src, const int32_t* idx, int n, int row_elems,
+    float* dst, hipStream_t stream);
+
 } // namespace kernels
 
 // Self-contained R9700-resident DFlash2 Parallel Block-Diffusion Speculative Drafter
@@ -147,6 +162,19 @@ public:
                      std::vector<float>& out_confidences,
                      hipStream_t ps,
                      std::string& err);
+
+    // Same single draft forward as draft_block, but returns the per-position
+    // top-16 candidate ids + TRUE marginal probabilities (softmax over the
+    // full vocab, ban-penalty aware; tail mass is implicit via probs sum < 1).
+    // out_toks/out_probs are host arrays [k][16]. Requires full-vocab logits
+    // (fails when a gathered cjk64k vocab is active).
+    bool draft_marginals(int k,
+                         int base_pos,
+                         int32_t anchor_id,
+                         int32_t* out_toks,   // [k][16]
+                         float* out_probs,    // [k][16]
+                         hipStream_t ps,
+                         std::string& err);
 
     static int tap_slot_for_layer(int layer_idx) {
         for (int s = 0; s < 5; ++s) {
@@ -240,6 +268,7 @@ private:
         uint32_t cands[15 * 16];
         float    unary[15 * 16];
         float    edges[15 * 16 * 16];
+        float    lse[16];               // per-position logsumexp (marginal normalizer)
         int32_t  blk_toks[16];
         int32_t  base_pos;
         uint32_t anchor_id;
@@ -250,6 +279,10 @@ private:
 
     void destroy_draft_graphs();
     hipGraphExec_t draft_graphs_[16] = {}; // cached HIP Graphs per draft length k (1..15)
+    // Shared draft forward (block embed -> 5-layer transformer -> LM head +
+    // selector + LSE); leaves cands/unary/edges/lse in h_sel_.
+    bool run_draft_forward_(int k, int base_pos, int32_t anchor_id,
+                            hipStream_t ps, std::string& err);
 
     std::vector<void*> vram_allocs_;
 };

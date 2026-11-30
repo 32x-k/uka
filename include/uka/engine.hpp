@@ -2,6 +2,8 @@
 #include "uka/bandit_spec.hpp"
 #include "uka/checkpoint_cache.hpp"
 #include "uka/dflash2.hpp"
+#include "uka/dforktree.hpp"
+#include "uka/tree_spec.hpp"
 #include "uka/gguf.hpp"
 #include "uka/exl3.hpp"
 #include "uka/hip_runtime.hpp"
@@ -145,6 +147,12 @@ public:
     bool has_dflash2() const { return dflash2_.is_loaded(); }
     bool has_speculator() const { return mtp_.is_loaded() || dflash2_.is_loaded() || suffix_drafter_; }
 
+    // Enable DForkTree tree-structured speculative decoding on top of the
+    // DFlash2 drafter (EXL3 model only, greedy decode). `nodes` is the total
+    // node budget including the root anchor (8/12/16, clamped to <=kMaxVerifyT).
+    bool set_tree_spec(int nodes, std::string& err);
+    bool tree_spec_enabled() const { return tree_spec_; }
+
     // Configure Chinese token filter (--ban-zh soft penalty -8.0, --ban-zh-hard -inf, --ban-zh-jis2013 JIS X 0213)
     bool configure_zh_filter(bool hard_ban, bool use_jis2013, std::string& err);
 
@@ -187,6 +195,9 @@ private:
     void project(const DeviceTensor& w, const float* x, float* y, int rows, int cols, hipStream_t stream);
     bool upload_tensor(const std::string& name, DeviceTensor& dst, std::string& err);
     void compute_ple_host(int32_t token_id, float* out_2560);
+    // PLE table lookup for an explicit 3-gram context (no ple_prev_ mutation) —
+    // shared by compute_ple_host and the tree verify's per-node contexts.
+    void compute_ple_ctx(const int32_t ctx[3], float* out_2560);
     bool use_host_sampling() const { return sampling_.temperature > 0.0f || sampling_.repeat_penalty > 1.0f; }
     int32_t sample_from_logits(const float* d_logits, int vocab_size, hipStream_t ps);
     void sample_verify_step(const float* d_logits, int vocab_size, int32_t draft_tok, bool& out_accepted, int32_t& out_tok, hipStream_t ps);
@@ -490,6 +501,7 @@ private:
     float*   vs_ple_host_  = nullptr;
     int32_t* vs_preds_     = nullptr;
     int32_t* vs_pos0_      = nullptr;
+    int32_t* vs_path_      = nullptr;   // accepted-path node indices (device view for gather)
     // Multi-T HIP Graphs for zero-overhead verification (MTP T=4, DFlash2 adaptive T=2,3,4,6,8,16)!
     // pre/sh exist in two parity variants: verify reads the committed base pool
     // slot and writes the other, so the captured GDN state pointers alternate
@@ -585,6 +597,30 @@ private:
     bool verify_tokens_batch(const std::vector<int32_t>& toks, std::vector<int32_t>& out_preds, std::string& err);
     bool verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::vector<int32_t>& out_preds, std::string& err);
     void rollback_verified_state(int pos0, int n_keep, const int32_t ple_prev_snap[2], const std::vector<int32_t>& toks, hipStream_t ps);
+
+    // ---- DForkTree speculative path (EXL3 + DFlash2, greedy only) ----
+    bool speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out_tokens, int& out_n_draft, int& out_n_acc, std::string& err);
+    bool ensure_tree_scratch(std::string& err);
+    // Forward all spec.n_nodes tree rows through the target model; out_preds[i]
+    // is the target argmax for the prefix ending at node i. No committed state
+    // is touched — tentative KV / GDN rows live in tree scratch until
+    // commit_tree_state replays the accepted path.
+    bool verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out_preds, std::string& err);
+    // Atomically commit nodes spec.path_indices[0..n_keep-1] (root first):
+    // GDN state+conv (parity-pool OOC), QSA tentative KV, PLE hist + ple_prev_.
+    void commit_tree_state(const TreeSpec& spec, int n_keep, int pos0, hipStream_t ps);
+    DForkTreeBuilder dfork_;
+    bool tree_spec_  = false;
+    int  tree_nodes_ = 16;
+    bool tree_ready_ = false;
+    std::vector<float*> v_tree_gdn_;    // [n_layers] per-GDN-layer [scratch | u | packed]
+    std::vector<__half*> v_qsa_kt_;     // [n_layers] fp16 tentative K/V [n_kv, N, hd]
+    std::vector<__half*> v_qsa_vt_;
+    std::vector<int8_t*> v_qsa_kt_q8_;  // q8 tentative KV + per-32 fp16 scales
+    std::vector<int8_t*> v_qsa_vt_q8_;
+    std::vector<__half*> v_qsa_kt_sc_;
+    std::vector<__half*> v_qsa_vt_sc_;
+    float* v_tree_gather_ = nullptr;    // [kMaxVerifyT, 5*H] accepted-path capture gather
 
     template <typename T>
     T* dev0_ptr(T* host_p) const {
