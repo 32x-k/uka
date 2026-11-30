@@ -45,18 +45,25 @@ inline uint16_t dfly2_f32_to_f16(float f) {
     uint32_t x;
     std::memcpy(&x, &f, 4);
     const uint32_t sign = (x >> 16) & 0x8000u;
-    int exp = int((x >> 23) & 0xFF) - 127 + 15;
+    const int source_exp = int((x >> 23) & 0xFF);
+    int exp = source_exp - 127 + 15;
     uint32_t mant = x & 0x7FFFFFu;
-    if (exp <= 0) {                                    // subnormal / zero
+    if (source_exp == 255) return uint16_t(sign | (mant ? 0x7E00u : 0x7C00u));
+    if (exp <= 0) {
         if (exp < -10) return uint16_t(sign);
         mant |= 0x800000u;
-        const uint32_t t = mant >> (13 - exp);         // keep one extra bit
-        return uint16_t(sign | ((t + 1) >> 1));        // round to even-ish
+        const int shift = 14 - exp;
+        uint32_t rounded = mant >> shift;
+        const uint32_t remainder = mant & ((1u << shift) - 1);
+        const uint32_t halfway = 1u << (shift - 1);
+        if (remainder > halfway || (remainder == halfway && (rounded & 1))) ++rounded;
+        return uint16_t(sign | rounded);
     }
-    if (exp >= 31) return uint16_t(sign | ((mant && exp < 63) ? 0x7DFFu : 0x7C00u));
-    // round to nearest even
-    const uint32_t rounded = (mant + 0x1000u) >> 13;
-    return uint16_t(sign | (uint32_t(exp) << 10) | rounded);
+    if (exp >= 31) return uint16_t(sign | 0x7C00u);
+    uint32_t bits = (uint32_t(exp) << 10) | (mant >> 13);
+    const uint32_t remainder = mant & 0x1FFFu;
+    if (remainder > 0x1000u || (remainder == 0x1000u && (bits & 1))) ++bits;
+    return uint16_t(sign | bits);
 }
 
 inline float dfly2_f16_to_f32(uint16_t h) {
