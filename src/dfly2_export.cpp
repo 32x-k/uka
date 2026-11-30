@@ -1,0 +1,573 @@
+// DFly2 Teacher Export — shard writer/reader (host-only; see header for format).
+#include "uka/dfly2_export.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <functional>
+
+namespace uka {
+
+// ---------------------------------------------------------------------------
+// CRC-32 (IEEE, table-driven)
+// ---------------------------------------------------------------------------
+
+uint32_t dfly2_crc32(const void* data, size_t bytes) {
+    static const std::array<uint32_t, 256> table = [] {
+        std::array<uint32_t, 256> t{};
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int j = 0; j < 8; ++j) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            t[i] = c;
+        }
+        return t;
+    }();
+    const auto* p = static_cast<const uint8_t*>(data);
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < bytes; ++i) crc = table[(crc ^ p[i]) & 0xFF] ^ (crc >> 8);
+    return crc ^ 0xFFFFFFFFu;
+}
+
+// ---------------------------------------------------------------------------
+// Top-K logits + residual mass
+// ---------------------------------------------------------------------------
+
+void dfly2_topk_residual(const float* logits, int n, int k,
+                         int32_t* ids_out, float* vals_out, float* residual_out) {
+    if (n <= 0 || k <= 0) {
+        if (residual_out) *residual_out = 1.0f;
+        return;
+    }
+    k = std::min(k, n);
+    std::vector<int32_t> idx((size_t(n)));
+    for (int i = 0; i < n; ++i) idx[size_t(i)] = i;
+    auto better = [&](int32_t a, int32_t b) {
+        return (logits[a] > logits[b]) || (logits[a] == logits[b] && a < b);
+    };
+    std::nth_element(idx.begin(), idx.begin() + k, idx.end(), better);
+    std::sort(idx.begin(), idx.begin() + k, better);
+
+    float max_logit = logits[idx[0]];
+    double sum_exp = 0.0;
+    for (int i = 0; i < n; ++i) sum_exp += std::exp(double(logits[i]) - double(max_logit));
+    double top_exp = 0.0;
+    for (int j = 0; j < k; ++j) {
+        ids_out[j] = idx[size_t(j)];
+        vals_out[j] = logits[idx[size_t(j)]];
+        top_exp += std::exp(double(vals_out[j]) - double(max_logit));
+    }
+    if (residual_out) {
+        *residual_out = (sum_exp > 0.0) ? float(1.0 - top_exp / sum_exp) : 0.0f;
+        if (*residual_out < 0.0f) *residual_out = 0.0f;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sparse variable-region codec: [cnt_0..cnt_{P-1}] then ids per list
+// ---------------------------------------------------------------------------
+
+int dfly2_encode_sparse(int32_t* out, int n_lists,
+                        const int32_t* const* lists, const int* cnts) {
+    if (!out || n_lists <= 0 || !lists || !cnts) return 0;
+    int total = 0;
+    for (int i = 0; i < n_lists; ++i) total += std::max(0, cnts[i]);
+    if (total == 0) return 0;
+    int32_t* w = out;
+    for (int i = 0; i < n_lists; ++i) *w++ = cnts[i];
+    for (int i = 0; i < n_lists; ++i) {
+        if (cnts[i] > 0 && lists[i]) {
+            std::memcpy(w, lists[i], size_t(cnts[i]) * sizeof(int32_t));
+        }
+        w += cnts[i];
+    }
+    return int(w - out);
+}
+
+// ---------------------------------------------------------------------------
+// Shard headers
+// ---------------------------------------------------------------------------
+
+namespace {
+
+void put_u16(uint8_t*& p, uint16_t v) { std::memcpy(p, &v, 2); p += 2; }
+void put_u32(uint8_t*& p, uint32_t v) { std::memcpy(p, &v, 4); p += 4; }
+void put_i32(uint8_t*& p, int32_t v)  { std::memcpy(p, &v, 4); p += 4; }
+void put_u64(uint8_t*& p, uint64_t v) { std::memcpy(p, &v, 8); p += 8; }
+
+std::vector<uint8_t> make_bin_header(const Dfly2ExportConfig& c, uint32_t shard_index,
+                                     uint64_t n_records, uint64_t var_bytes, uint64_t token_base) {
+    std::vector<uint8_t> h(kDfly2HeaderBytes, 0);
+    uint8_t* p = h.data();
+    std::memcpy(p, kDfly2BinMagic, 8);      p += 8;   // 0   magic
+    put_u32(p, kDfly2FormatVersion);                  // 8   version
+    put_u32(p, kDfly2HeaderBytes);                    // 12  header size
+    put_u32(p, uint32_t(c.hidden_size));              // 16
+    put_u32(p, uint32_t(c.n_paired_layers));          // 20
+    for (int i = 0; i < 8; ++i) put_i32(p, c.paired_layers[i]); // 24..55
+    put_u32(p, uint32_t(c.kv_heads));                 // 56
+    put_u32(p, uint32_t(c.head_dim));                 // 60
+    put_u32(p, uint32_t(c.topk));                     // 64
+    put_u32(p, uint32_t(c.tile_size));                // 68
+    put_u32(p, uint32_t(c.sink_tiles));               // 72
+    put_u32(p, uint32_t(c.topk_tiles));               // 76
+    put_u32(p, uint32_t(c.local_tiles));              // 80
+    put_u32(p, (c.write_taps ? 1u : 0u) | (c.kv_int8_source ? 2u : 0u)); // 84 flags
+    put_u32(p, shard_index);                          // 88
+    put_u32(p, c.fixed_record_bytes());               // 92
+    put_u64(p, n_records);                            // 96
+    put_u64(p, var_bytes);                            // 104
+    put_u64(p, token_base);                           // 112
+    put_u32(p, uint32_t(c.vocab_size));               // 120
+    const uint32_t crc = dfly2_crc32(h.data(), size_t(p - h.data())); // 124
+    put_u32(p, crc);
+    return h;
+}
+
+std::vector<uint8_t> make_idx_header(uint32_t shard_index, uint64_t n_records, uint64_t token_base) {
+    std::vector<uint8_t> h(kDfly2HeaderBytes, 0);
+    uint8_t* p = h.data();
+    std::memcpy(p, kDfly2IdxMagic, 8);      p += 8;   // 0   magic
+    put_u32(p, kDfly2FormatVersion);                  // 8   version
+    put_u32(p, kDfly2HeaderBytes);                    // 12  header size
+    put_u32(p, shard_index);                          // 16
+    put_u32(p, 16u);                                  // 20  entry bytes (off,len)
+    put_u64(p, n_records);                            // 24
+    put_u64(p, token_base);                           // 32
+    const uint32_t crc = dfly2_crc32(h.data(), size_t(p - h.data())); // 40
+    put_u32(p, crc);
+    return h;
+}
+
+bool write_at(FILE* f, uint64_t off, const void* data, size_t bytes) {
+    return std::fseek(f, long(off), SEEK_SET) == 0 &&
+           std::fwrite(data, 1, bytes, f) == bytes;
+}
+
+std::string shard_path(const std::string& dir, uint32_t index, const char* ext) {
+    char name[64];
+    std::snprintf(name, sizeof(name), "shard_%05u.%s", index, ext);
+    return dir + "/" + name;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Writer
+// ---------------------------------------------------------------------------
+
+Dfly2ShardWriter::~Dfly2ShardWriter() {
+    std::string err;
+    close(err);
+}
+
+bool Dfly2ShardWriter::open(const std::string& dir, const Dfly2ExportConfig& cfg, std::string& err) {
+    if (bin_) { err = "Dfly2ShardWriter already open"; return false; }
+    if (cfg.hidden_size <= 0 || cfg.n_paired_layers <= 0 || cfg.n_paired_layers > 8 ||
+        cfg.kv_heads <= 0 || cfg.head_dim <= 0 || cfg.topk <= 0 ||
+        cfg.vocab_size <= 0 || cfg.tokens_per_shard == 0) {
+        err = "Invalid Dfly2ExportConfig";
+        return false;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) { err = "Cannot create export dir: " + dir; return false; }
+
+    cfg_ = cfg;
+    dir_ = dir;
+    fixed_buf_.resize(cfg_.fixed_record_bytes());
+
+    // meta.json (matches docs/DFLY2_DISTILL_DESIGN.md §3.2 fields)
+    const std::string meta_path = dir_ + "/meta.json";
+    if (FILE* m = std::fopen(meta_path.c_str(), "w")) {
+        std::fprintf(m,
+            "{\n"
+            "  \"format\": \"dfly2_teacher_export\",\n"
+            "  \"version\": %u,\n"
+            "  \"hidden_size\": %d,\n"
+            "  \"paired_layers\": [%d",
+            kDfly2FormatVersion, cfg_.hidden_size, cfg_.paired_layers[0]);
+        for (int i = 1; i < cfg_.n_paired_layers; ++i)
+            std::fprintf(m, ", %d", cfg_.paired_layers[i]);
+        std::fprintf(m,
+            "],\n"
+            "  \"kv_heads\": %d,\n"
+            "  \"head_dim\": %d,\n"
+            "  \"topk\": %d,\n"
+            "  \"indexer\": {\"tile\": %d, \"sink\": %d, \"topk_tiles\": %d, \"local\": %d},\n"
+            "  \"vocab\": %d,\n"
+            "  \"tokens_per_shard\": %u,\n"
+            "  \"fixed_record_bytes\": %u,\n"
+            "  \"sparse_layout\": \"per_paired_layer_cnt_i32\",\n"
+            "  \"has_taps\": %s,\n"
+            "  \"kv_int8_source\": %s\n"
+            "}\n",
+            cfg_.kv_heads, cfg_.head_dim, cfg_.topk,
+            cfg_.tile_size, cfg_.sink_tiles, cfg_.topk_tiles, cfg_.local_tiles,
+            cfg_.vocab_size, cfg_.tokens_per_shard, cfg_.fixed_record_bytes(),
+            cfg_.write_taps ? "true" : "false",
+            cfg_.kv_int8_source ? "true" : "false");
+        std::fclose(m);
+    } else {
+        err = "Cannot write meta.json in " + dir_;
+        return false;
+    }
+
+    shard_index_ = 0;
+    shards_finalized_ = 0;
+    records_total_ = 0;
+    return open_shard(0, err);
+}
+
+bool Dfly2ShardWriter::open_shard(uint32_t index, std::string& err) {
+    shard_index_ = index;
+    shard_records_ = 0;
+    shard_var_bytes_ = 0;
+    cur_offset_ = kDfly2HeaderBytes;
+
+    const std::string bin_path = shard_path(dir_, index, "bin");
+    const std::string idx_path = shard_path(dir_, index, "idx");
+    bin_ = std::fopen(bin_path.c_str(), "wb+");
+    idx_ = std::fopen(idx_path.c_str(), "wb+");
+    if (!bin_ || !idx_) {
+        err = "Cannot open shard files in " + dir_;
+        if (bin_) { std::fclose(bin_); bin_ = nullptr; }
+        if (idx_) { std::fclose(idx_); idx_ = nullptr; }
+        return false;
+    }
+    const auto bh = make_bin_header(cfg_, index, 0, 0, records_total_);
+    const auto ih = make_idx_header(index, 0, records_total_);
+    if (!write_at(bin_, 0, bh.data(), bh.size()) ||
+        !write_at(idx_, 0, ih.data(), ih.size())) {
+        err = "Shard header write failed: " + bin_path;
+        std::fclose(bin_); std::fclose(idx_);
+        bin_ = idx_ = nullptr;
+        return false;
+    }
+    return true;
+}
+
+bool Dfly2ShardWriter::append_record(const Dfly2Record& rec, std::string& err) {
+    if (!bin_) { err = "Dfly2ShardWriter not open"; return false; }
+    if (shard_records_ >= cfg_.tokens_per_shard) {
+        if (!finalize_shard(err)) return false;
+        ++shards_finalized_;
+        if (!open_shard(shard_index_ + 1, err)) return false;
+    }
+
+    uint8_t flags = 0;
+    if (rec.sparse_i32 && rec.sparse_n > 0) flags |= kDfly2FlagSparse;
+    if (rec.kv_pairs)                          flags |= kDfly2FlagKV;
+    if (rec.topk_ids && rec.topk_logits)       flags |= kDfly2FlagLogits;
+    if (cfg_.write_taps && rec.taps)           flags |= kDfly2FlagTaps;
+    if (cfg_.kv_int8_source)                   flags |= kDfly2FlagKVInt8;
+
+    const int32_t sparse_n = (flags & kDfly2FlagSparse) ? rec.sparse_n : 0;
+    const uint64_t rec_off = cur_offset_;
+    const uint64_t rec_len = cfg_.fixed_record_bytes() + uint64_t(sparse_n) * 4;
+
+    // Serialize the fixed part into fixed_buf_.
+    uint8_t* p = fixed_buf_.data();
+    std::memset(p, 0, fixed_buf_.size());
+    put_i32(p, rec.token_id);
+    put_i32(p, rec.position_id);
+    *p++ = rec.anchor_flag;
+    *p++ = flags;
+    put_u16(p, 0);                                     // reserved
+    const size_t h_bytes = size_t(cfg_.hidden_size) * 2;
+    if (rec.final_hidden) std::memcpy(p, rec.final_hidden, h_bytes);
+    p += h_bytes;
+    const size_t kv_bytes = size_t(cfg_.kv_elems()) * 2;
+    if (rec.kv_pairs) std::memcpy(p, rec.kv_pairs, kv_bytes);
+    p += kv_bytes;
+    put_i32(p, sparse_n ? int32_t(rec_off + cfg_.fixed_record_bytes()) : 0);
+    put_i32(p, sparse_n);
+    if (rec.topk_ids)    std::memcpy(p, rec.topk_ids,    size_t(cfg_.topk) * 4);
+    p += size_t(cfg_.topk) * 4;
+    if (rec.topk_logits) std::memcpy(p, rec.topk_logits, size_t(cfg_.topk) * 2);
+    p += size_t(cfg_.topk) * 2;
+    std::memcpy(p, &rec.residual_mass, 4); p += 4;
+    if (cfg_.write_taps) {
+        const size_t tp = size_t(cfg_.tap_elems()) * 2;
+        if (rec.taps) std::memcpy(p, rec.taps, tp);
+        p += tp;
+    }
+
+    if (!write_at(bin_, rec_off, fixed_buf_.data(), fixed_buf_.size()) ||
+        (sparse_n && !write_at(bin_, rec_off + fixed_buf_.size(),
+                               rec.sparse_i32, size_t(sparse_n) * 4))) {
+        err = "Shard record write failed";
+        return false;
+    }
+    const uint64_t idx_entry[2] = {rec_off, rec_len};
+    if (!write_at(idx_, kDfly2HeaderBytes + shard_records_ * 16,
+                  idx_entry, sizeof(idx_entry))) {
+        err = "Shard index write failed";
+        return false;
+    }
+
+    cur_offset_ += rec_len;
+    shard_var_bytes_ += uint64_t(sparse_n) * 4;
+    ++shard_records_;
+    ++records_total_;
+    return true;
+}
+
+bool Dfly2ShardWriter::finalize_shard(std::string& err) {
+    if (!bin_) return true;
+    const auto bh = make_bin_header(cfg_, shard_index_, shard_records_,
+                                    shard_var_bytes_, records_total_ - shard_records_);
+    const auto ih = make_idx_header(shard_index_, shard_records_,
+                                    records_total_ - shard_records_);
+    const bool ok = write_at(bin_, 0, bh.data(), bh.size()) &&
+                    write_at(idx_, 0, ih.data(), ih.size()) &&
+                    std::fflush(bin_) == 0 && std::fflush(idx_) == 0;
+    std::fclose(bin_);
+    std::fclose(idx_);
+    bin_ = idx_ = nullptr;
+    if (!ok) { err = "Shard header patch failed"; return false; }
+    return true;
+}
+
+bool Dfly2ShardWriter::close(std::string& err) {
+    if (!bin_ && !idx_) return true;
+    if (!finalize_shard(err)) return false;
+    ++shards_finalized_;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Reader
+// ---------------------------------------------------------------------------
+
+Dfly2ShardReader::~Dfly2ShardReader() { close(); }
+
+void Dfly2ShardReader::close() {
+    if (f_) { std::fclose(f_); f_ = nullptr; }
+    rec_off_.clear();
+    rec_len_.clear();
+    hdr_ = Dfly2ShardHeader{};
+}
+
+namespace {
+
+bool read_exact(FILE* f, uint64_t off, void* dst, size_t bytes) {
+    return std::fseek(f, long(off), SEEK_SET) == 0 &&
+           std::fread(dst, 1, bytes, f) == bytes;
+}
+
+template <typename T>
+T get_le(const uint8_t*& p) {
+    T v;
+    std::memcpy(&v, p, sizeof(T));
+    p += sizeof(T);
+    return v;
+}
+
+} // namespace
+
+bool Dfly2ShardReader::open(const std::string& bin_path, std::string& err) {
+    close();
+    f_ = std::fopen(bin_path.c_str(), "rb");
+    if (!f_) { err = "Cannot open " + bin_path; return false; }
+
+    uint8_t hb[kDfly2HeaderBytes];
+    if (std::fread(hb, 1, sizeof(hb), f_) != sizeof(hb)) {
+        err = "Short shard header: " + bin_path;
+        close();
+        return false;
+    }
+    if (std::memcmp(hb, kDfly2BinMagic, 8) != 0) {
+        err = "Bad shard magic: " + bin_path;
+        close();
+        return false;
+    }
+    const uint8_t* p = hb + 8;
+    const uint32_t version = get_le<uint32_t>(p);
+    const uint32_t hsize   = get_le<uint32_t>(p);
+    if (version != kDfly2FormatVersion || hsize != kDfly2HeaderBytes) {
+        err = "Unsupported shard version/size: " + bin_path;
+        close();
+        return false;
+    }
+    auto& h = hdr_;
+    h.hidden_size = get_le<uint32_t>(p);
+    h.n_paired    = get_le<uint32_t>(p);
+    for (int i = 0; i < 8; ++i) h.paired_layers[i] = get_le<int32_t>(p);
+    h.kv_heads    = get_le<uint32_t>(p);
+    h.head_dim    = get_le<uint32_t>(p);
+    h.topk        = get_le<uint32_t>(p);
+    h.tile_size   = get_le<uint32_t>(p);
+    h.sink_tiles  = get_le<uint32_t>(p);
+    h.topk_tiles  = get_le<uint32_t>(p);
+    h.local_tiles = get_le<uint32_t>(p);
+    h.flags       = get_le<uint32_t>(p);
+    h.shard_index = get_le<uint32_t>(p);
+    h.fixed_record_bytes = get_le<uint32_t>(p);
+    h.n_records   = get_le<uint64_t>(p);
+    h.var_bytes   = get_le<uint64_t>(p);
+    h.token_base  = get_le<uint64_t>(p);
+    h.vocab_size  = get_le<uint32_t>(p);
+    const uint32_t crc = get_le<uint32_t>(p);
+    if (crc != dfly2_crc32(hb, size_t(p - hb) - 4)) {
+        err = "Shard header CRC mismatch: " + bin_path;
+        close();
+        return false;
+    }
+    if (h.n_paired == 0 || h.n_paired > 8 || h.hidden_size == 0 ||
+        h.kv_heads == 0 || h.head_dim == 0 || h.topk == 0) {
+        err = "Inconsistent shard header dims: " + bin_path;
+        close();
+        return false;
+    }
+
+    // Sibling .idx: same stem, different extension.
+    std::string idx_path = bin_path;
+    const auto dot = idx_path.rfind(".bin");
+    if (dot == std::string::npos) {
+        err = "Shard path must end in .bin: " + bin_path;
+        close();
+        return false;
+    }
+    idx_path.replace(dot, 4, ".idx");
+    FILE* ix = std::fopen(idx_path.c_str(), "rb");
+    if (!ix) { err = "Cannot open " + idx_path; close(); return false; }
+
+    uint8_t ib[kDfly2HeaderBytes];
+    if (std::fread(ib, 1, sizeof(ib), ix) != sizeof(ib) ||
+        std::memcmp(ib, kDfly2IdxMagic, 8) != 0) {
+        err = "Bad index magic: " + idx_path;
+        std::fclose(ix); close(); return false;
+    }
+    const uint8_t* q = ib + 8;
+    if (get_le<uint32_t>(q) != kDfly2FormatVersion ||
+        get_le<uint32_t>(q) != kDfly2HeaderBytes ||
+        get_le<uint32_t>(q) != h.shard_index ||
+        get_le<uint32_t>(q) != 16u) {
+        err = "Index header mismatch: " + idx_path;
+        std::fclose(ix); close(); return false;
+    }
+    const uint64_t n_idx = get_le<uint64_t>(q);
+    const uint64_t base  = get_le<uint64_t>(q);
+    const uint32_t icrc  = get_le<uint32_t>(q);
+    if (icrc != dfly2_crc32(ib, size_t(q - ib) - 4)) {
+        err = "Index header CRC mismatch: " + idx_path;
+        std::fclose(ix); close(); return false;
+    }
+    if (n_idx != h.n_records || base != h.token_base) {
+        err = "Index/bin record-count mismatch: " + idx_path;
+        std::fclose(ix); close(); return false;
+    }
+
+    rec_off_.resize(size_t(n_idx));
+    rec_len_.resize(size_t(n_idx));
+    if (n_idx) {
+        std::vector<uint64_t> ent(size_t(n_idx) * 2);
+        if (std::fread(ent.data(), 8, ent.size(), ix) != ent.size()) {
+            err = "Short index table: " + idx_path;
+            std::fclose(ix); close(); return false;
+        }
+        for (uint64_t i = 0; i < n_idx; ++i) {
+            rec_off_[size_t(i)] = ent[size_t(i) * 2];
+            rec_len_[size_t(i)] = ent[size_t(i) * 2 + 1];
+            if (rec_off_[size_t(i)] < kDfly2HeaderBytes ||
+                rec_len_[size_t(i)] < h.fixed_record_bytes) {
+                err = "Corrupt index entry: " + idx_path;
+                std::fclose(ix); close(); return false;
+            }
+        }
+    }
+    std::fclose(ix);
+
+    // File-size sanity: last record must end inside the file.
+    std::fseek(f_, 0, SEEK_END);
+    const uint64_t fsz = uint64_t(std::ftell(f_));
+    if (n_idx && rec_off_.back() + rec_len_.back() > fsz) {
+        err = "Shard truncated: " + bin_path;
+        close();
+        return false;
+    }
+    return true;
+}
+
+bool Dfly2ShardReader::read_record(uint64_t i, Dfly2RecordData& out, std::string& err) {
+    if (!f_) { err = "Dfly2ShardReader not open"; return false; }
+    if (i >= hdr_.n_records) { err = "Record index out of range"; return false; }
+
+    std::vector<uint8_t> buf((size_t(rec_len_[size_t(i)])));
+    if (!read_exact(f_, rec_off_[size_t(i)], buf.data(), buf.size())) {
+        err = "Record read failed";
+        return false;
+    }
+    const uint8_t* p = buf.data();
+    out.token_id    = get_le<int32_t>(p);
+    out.position_id = get_le<int32_t>(p);
+    out.anchor_flag = *p++;
+    out.flags       = *p++;
+    p += 2;  // reserved
+    out.final_hidden.assign(reinterpret_cast<const uint16_t*>(p),
+                            reinterpret_cast<const uint16_t*>(p) + hdr_.hidden_size);
+    p += size_t(hdr_.hidden_size) * 2;
+    const size_t kv_elems = size_t(hdr_.n_paired) * 2 * hdr_.kv_heads * hdr_.head_dim;
+    out.kv_pairs.assign(reinterpret_cast<const uint16_t*>(p),
+                        reinterpret_cast<const uint16_t*>(p) + kv_elems);
+    p += kv_elems * 2;
+    const int32_t sparse_off = get_le<int32_t>(p);
+    const int32_t sparse_len = get_le<int32_t>(p);
+    out.topk_ids.assign(reinterpret_cast<const int32_t*>(p),
+                        reinterpret_cast<const int32_t*>(p) + hdr_.topk);
+    p += size_t(hdr_.topk) * 4;
+    out.topk_logits.assign(reinterpret_cast<const uint16_t*>(p),
+                           reinterpret_cast<const uint16_t*>(p) + hdr_.topk);
+    p += size_t(hdr_.topk) * 2;
+    out.residual_mass = get_le<float>(p);
+    out.taps.clear();
+    if (hdr_.flags & 1u) {  // has_taps layout column in the header
+        const size_t tp = size_t(hdr_.hidden_size) * 5;
+        out.taps.assign(reinterpret_cast<const uint16_t*>(p),
+                        reinterpret_cast<const uint16_t*>(p) + tp);
+        p += tp * 2;
+    }
+    if (size_t(p - buf.data()) != hdr_.fixed_record_bytes) {
+        err = "Record fixed-size mismatch";
+        return false;
+    }
+    out.sparse.clear();
+    if (sparse_len > 0) {
+        const uint8_t* sp = buf.data() + hdr_.fixed_record_bytes;
+        if (sparse_off != int32_t(rec_off_[size_t(i)] + hdr_.fixed_record_bytes) ||
+            size_t(sparse_len) * 4 + hdr_.fixed_record_bytes != buf.size()) {
+            err = "Record sparse region mismatch";
+            return false;
+        }
+        out.sparse.assign(reinterpret_cast<const int32_t*>(sp),
+                          reinterpret_cast<const int32_t*>(sp) + sparse_len);
+    }
+    return true;
+}
+
+bool Dfly2ShardReader::decode_sparse(const Dfly2RecordData& rec, int n_paired,
+                                     std::vector<std::vector<int32_t>>& out_lists) {
+    out_lists.assign(size_t(n_paired), {});
+    if (rec.sparse.empty()) return true;
+    if (n_paired <= 0 || rec.sparse.size() < size_t(n_paired)) return false;
+    size_t at = 0;
+    std::vector<int> cnts((size_t(n_paired)));
+    int64_t total = 0;
+    for (int i = 0; i < n_paired; ++i) {
+        cnts[size_t(i)] = rec.sparse[at++];
+        if (cnts[size_t(i)] < 0) return false;
+        total += cnts[size_t(i)];
+    }
+    if (at + size_t(total) != rec.sparse.size()) return false;
+    for (int i = 0; i < n_paired; ++i) {
+        const int c = cnts[size_t(i)];
+        out_lists[size_t(i)].assign(rec.sparse.begin() + long(at),
+                                    rec.sparse.begin() + long(at + c));
+        at += size_t(c);
+    }
+    return true;
+}
+
+} // namespace uka
