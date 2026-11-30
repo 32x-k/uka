@@ -908,6 +908,170 @@ def test_teacher_meta(root: Path) -> None:
           "gen0+unpinned abort / val export checked")
 
 
+def _q8_0_encode(w: np.ndarray) -> bytes:
+    """llama.cpp Q8_0: per-32 blocks {f16 d = amax/127; i8 q = round(w/d)}."""
+    flat = w.astype(np.float32).reshape(-1)
+    assert flat.size % 32 == 0
+    blocks = flat.reshape(-1, 32)
+    amax = np.abs(blocks).max(axis=1)
+    d = np.where(amax > 0, amax / 127.0, 1.0).astype(np.float32)
+    q = np.round(blocks / d[:, None]).clip(-128, 127).astype(np.int8)
+    out = bytearray()
+    for i in range(blocks.shape[0]):
+        out += np.float16(d[i]).tobytes() + q[i].tobytes()
+    return bytes(out)
+
+
+def _write_gguf(path: Path, tensors: dict) -> None:
+    """Minimal GGUF writer: {name: (ggml_type, dims_innermost, data_bytes)}."""
+    names = list(tensors)
+    hdr = b"GGUF" + struct.pack("<IQQ", 3, len(names), 1)
+    hdr += struct.pack("<Q", len("general.alignment")) + \
+        b"general.alignment" + struct.pack("<II", 4, 32)
+    infos, data, off = b"", b"", 0
+    for name in names:
+        typ, dims, blob = tensors[name]
+        nb = name.encode()
+        infos += struct.pack("<Q", len(nb)) + nb
+        infos += struct.pack("<I", len(dims))
+        infos += struct.pack(f"<{len(dims)}Q", *dims)
+        infos += struct.pack("<IQ", typ, off)
+        data += blob
+        off += len(blob)
+        if off % 32:
+            pad = 32 - off % 32
+            data += b"\0" * pad
+            off += pad
+    head = hdr + infos
+    if len(head) % 32:
+        head += b"\0" * (32 - len(head) % 32)
+    path.write_bytes(head + data)
+
+
+def test_hybrid_init(root: Path) -> None:
+    g = np.random.RandomState(7)
+    TQ, TK, TO, TN = (256, 128), (64, 128), (128, 128), (32,)
+    q8 = {}
+    for L in PAIRED:
+        q8[f"blk.{L}.attn_q.weight"] = g.randn(*TQ).astype(np.float32) * 0.02
+        q8[f"blk.{L}.attn_k.weight"] = g.randn(*TK).astype(np.float32) * 0.02
+        q8[f"blk.{L}.attn_v.weight"] = g.randn(*TK).astype(np.float32) * 0.02
+        q8[f"blk.{L}.attn_output.weight"] = \
+            g.randn(*TO).astype(np.float32) * 0.02
+        q8[f"blk.{L}.attn_q_norm.weight"] = \
+            (1 + g.randn(*TN) * 0.1).astype(np.float32)
+        q8[f"blk.{L}.attn_k_norm.weight"] = \
+            (1 + g.randn(*TN) * 0.1).astype(np.float32)
+    tensors = {}
+    for name, w in q8.items():
+        if "norm" in name:
+            tensors[name] = (0, list(w.shape)[::-1], w.astype("<f4").tobytes())
+        else:
+            tensors[name] = (8, list(w.shape)[::-1], _q8_0_encode(w))
+    _write_gguf(root / "qsa.gguf", tensors)
+
+    # Q8_0 round-trip: dequantized reproduces source within quant error
+    back = dt._gguf_read(root / "qsa.gguf", "blk.15.attn_q.weight")
+    err = np.abs(back - q8["blk.15.attn_q.weight"]).max()
+    assert err <= q8["blk.15.attn_q.weight"].std() * 0.2, \
+        f"q8_0 dequant error too large: {err}"
+    nrm = dt._gguf_read(root / "qsa.gguf", "blk.47.attn_q_norm.weight")
+    assert np.allclose(nrm, q8["blk.47.attn_q_norm.weight"]), "F32 norm read"
+
+    # fake DFlash2 drafter: 5 layers, config pins the tap mapping
+    dtns = {}
+    ref = {}
+    for j in range(5):
+        for n, sh in (("mlp.gate_proj", (256, 128)),
+                      ("mlp.up_proj", (256, 128)),
+                      ("mlp.down_proj", (128, 256)),
+                      ("input_layernorm", (128,)),
+                      ("post_attention_layernorm", (128,))):
+            w = g.randn(*sh).astype(np.float32) * 0.05
+            ref[f"layers.{j}.{n}.weight"] = w
+            dtns[f"layers.{j}.{n}.weight"] = torch.from_numpy(w)
+    dtns["fc.weight"] = torch.from_numpy(g.randn(128, 640).astype(np.float32))
+    dtns["hidden_norm.weight"] = torch.from_numpy(
+        np.ones(128, dtype=np.float32) * 0.7)
+    ddir = root / "dflash2"
+    ddir.mkdir()
+    dt.save_safetensors(dtns, ddir / "model.safetensors")
+    (ddir / "config.json").write_text(json.dumps(
+        {"dflash_config": {"target_layer_ids": [5, 15, 25, 35, 45]}}))
+
+    exp = write_export(root / "hyb")
+    reader, cfg, model, _ds = build(exp)
+    rep = dt.hybrid_init(model, cfg, root / "qsa.gguf", ddir, quiet=True)
+
+    # every mapped student tensor equals its source
+    for i, L in enumerate(PAIRED):
+        attn = model.layers[i].attn
+        deq = lambda n: dt._gguf_read(root / "qsa.gguf", f"blk.{L}.{n}")
+        assert torch.allclose(attn.q_proj.weight,
+                              torch.from_numpy(deq("attn_q.weight")))
+        assert torch.allclose(attn.k_proj.weight,
+                              torch.from_numpy(deq("attn_k.weight")))
+        assert torch.allclose(attn.v_proj.weight,
+                              torch.from_numpy(deq("attn_v.weight")))
+        assert torch.allclose(attn.o_proj.weight,
+                              torch.from_numpy(deq("attn_output.weight")))
+        assert torch.allclose(attn.q_norm.weight,
+                              torch.from_numpy(deq("attn_q_norm.weight")))
+        assert torch.allclose(attn.k_norm.weight,
+                              torch.from_numpy(deq("attn_k_norm.weight")))
+    # depth-nearest drafter layer: paired {15,31,47} -> j {1,3,4}
+    for i, j in ((0, 1), (1, 3), (2, 4)):
+        lay = model.layers[i]
+        for sn, dn in (("mlp.gate_proj", "mlp.gate_proj"),
+                       ("mlp.up_proj", "mlp.up_proj"),
+                       ("mlp.down_proj", "mlp.down_proj"),
+                       ("input_norm", "input_layernorm"),
+                       ("post_norm", "post_attention_layernorm")):
+            src = ref[f"layers.{j}.{dn}.weight"]
+            dst = getattr(lay.mlp, sn.split(".")[-1]).weight if \
+                sn.startswith("mlp.") else getattr(lay, sn).weight
+            assert torch.allclose(dst, torch.from_numpy(src)), (i, j, sn)
+    assert torch.allclose(model.fc.weight, dtns["fc.weight"])
+    assert torch.allclose(model.hidden_norm.weight,
+                          dtns["hidden_norm.weight"])
+    # untouched parts: correction.down stays 0, mtp gate stays 0
+    assert float(model.correction.down_proj.weight.abs().max()) == 0.0
+    assert float(model.mtp_fusion.gate.abs().max()) == 0.0
+    # report is complete: 6 attn * 3 + 5 mlp/norm * 3 + fc + hidden_norm
+    assert len(rep) == 6 * len(PAIRED) + 5 * len(PAIRED) + 2
+
+    # --init hybrid end-to-end through train() (teacher meta supplies GGUF)
+    teacher = {"model": str(root / "qsa.gguf"), "kv_int8": True,
+               "gen_tokens": 256}
+    exp2 = write_export(root / "hyb2", teacher=teacher,
+                        prompt_lens=[100, 80])
+    out = dt.train(make_args(exp2, root / "ck_hyb",
+                             ["--init", "hybrid",
+                              "--init-dflash2", str(ddir),
+                              "--max-steps", "2"]), quiet=True)
+    assert out["history"], "hybrid init run produced no history"
+
+    # missing --init-dflash2 -> abort; absent teacher model + no --init-gguf
+    try:
+        dt.train(make_args(write_export(root / "hyb3"),
+                           root / "ck_hyb3",
+                           ["--init", "hybrid",
+                            "--init-dflash2", str(ddir),
+                            "--max-steps", "1"]), quiet=True)
+        raise AssertionError("hybrid without gguf source must abort")
+    except RuntimeError as e:
+        assert "init-gguf" in str(e) or "model" in str(e)
+    try:
+        dt.train(make_args(exp2, root / "ck_hyb4",
+                           ["--init", "hybrid", "--max-steps", "1"]),
+                 quiet=True)
+        raise AssertionError("hybrid without dflash2 must abort")
+    except RuntimeError as e:
+        assert "init-dflash2" in str(e)
+    print(f"[PASS] hybrid_init: q8_0+GGUF round-trip, 35-tensor mapping, "
+          f"depth-nearest drafter j={{1,3,4}}, e2e train")
+
+
 def test_export_session(root: Path) -> None:
     """Multi-doc serve export against a fake uka --serve (stdlib HTTP)."""
     import http.server
@@ -1115,10 +1279,10 @@ def main() -> int:
                    test_portable_rng, test_batch_dtype_microbatch,
                    test_shared_head, test_val_split, test_anchor_region,
                    test_val_export_dir, test_teacher_meta,
-                   test_export_session,
+                   test_hybrid_init, test_export_session,
                    test_pipeline_units, test_e2e_cli):
             fn(root)
-    print("\nALL PASS (19 test groups)")
+    print("\nALL PASS (20 test groups)")
     return 0
 
 

@@ -849,6 +849,195 @@ def verify_head(model: DFly2StudentProto, reader: Dfly2ShardReader,
 
 
 # --------------------------------------------------------------------------- #
+# Hybrid warm-start (DFLY2_DISTILL_DESIGN §2.3): attention from the target's
+# paired QSA layers, MLP + norms (+ fc) from the public DFlash2 drafter.
+#
+# Exact tensor-name mapping:
+#   student  layers.{i}.attn.{q,k,v}_proj.weight  <- GGUF blk.{L_i}.attn_{q,k,v}.weight   (Q8_0)
+#   student  layers.{i}.attn.o_proj.weight        <- GGUF blk.{L_i}.attn_output.weight    (Q8_0)
+#   student  layers.{i}.attn.{q,k}_norm.weight    <- GGUF blk.{L_i}.attn_{q,k}_norm.weight (F32)
+#   student  layers.{i}.mlp.{gate,up,down}_proj.weight
+#                                               <- DFlash2 layers.{j}.mlp.{gate,up,down}_proj.weight (BF16)
+#   student  layers.{i}.{input,post}_norm.weight  <- DFlash2 layers.{j}.{input,post_attention}_layernorm.weight
+#   student  fc.weight / hidden_norm.weight       <- DFlash2 fc.weight / hidden_norm.weight
+#   mtp_fusion / correction: random / zero-init (unchanged — design §2.3 col C)
+# where L_i = paired_qsa_layers[i] and j = argmin_j |dflash2_target_layer[j]
+# - L_i|  (depth-nearest drafter layer: {15,31,47} -> j {1,3,4}).
+# --------------------------------------------------------------------------- #
+
+_GGML_TYPE_SIZES = {0: ("<f4", 1, 1), 1: ("<f2", 1, 1), 30: ("<u2", 1, 1),
+                    8: (None, 34, 32)}          # Q8_0: {f16 d; i8 qs[32]}
+
+
+def _gguf_skip_value(f, t: int) -> None:
+    if t == 8:
+        f.read(struct.unpack("<Q", f.read(8))[0])
+    elif t == 9:
+        et = struct.unpack("<I", f.read(4))[0]
+        n = struct.unpack("<Q", f.read(8))[0]
+        for _ in range(n):
+            _gguf_skip_value(f, et)
+    else:
+        f.read({0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1,
+                10: 8, 11: 8, 12: 8}[t])
+
+
+def _gguf_scan(path: Path) -> dict[str, tuple[int, tuple, int]]:
+    """Index one GGUF shard -> {name: (ggml_type, dims, abs_data_offset)}."""
+    out = {}
+    with open(path, "rb") as f:
+        if f.read(4) != b"GGUF":
+            raise ValueError(f"{path}: not a GGUF file")
+        _ver, nt, nkv = struct.unpack("<IQQ", f.read(20))
+        align = 32
+        for _ in range(nkv):
+            klen = struct.unpack("<Q", f.read(8))[0]
+            key = f.read(klen).decode("utf-8", "replace")
+            t = struct.unpack("<I", f.read(4))[0]
+            if key == "general.alignment" and t == 4:
+                align = struct.unpack("<I", f.read(4))[0]
+            else:
+                _gguf_skip_value(f, t)
+        infos = []
+        for _ in range(nt):
+            name = f.read(struct.unpack("<Q", f.read(8))[0]).decode("utf-8")
+            nd = struct.unpack("<I", f.read(4))[0]
+            dims = struct.unpack(f"<{nd}Q", f.read(8 * nd))
+            typ, off = struct.unpack("<IQ", f.read(12))
+            infos.append((name, typ, dims, off))
+        data_start = (f.tell() + align - 1) // align * align
+        for name, typ, dims, off in infos:
+            out[name] = (typ, dims, data_start + off)
+    return out
+
+
+def _gguf_read(path: Path, name: str,
+               index: dict | None = None) -> np.ndarray:
+    """Read + dequantize a GGUF tensor (Q8_0/F32/F16/BF16).  Returns float32
+    ndarray shaped (dims[1], dims[0]) — GGUF dims are innermost-first, so this
+    lands directly in torch Linear [out, in] layout."""
+    index = index or _gguf_scan(Path(path))
+    typ, dims, off = index[name]
+    n_elem = 1
+    for d in dims:
+        n_elem *= d
+    with open(path, "rb") as f:
+        f.seek(off)
+        if typ == 8:                                    # Q8_0
+            nb = n_elem // 32
+            raw = np.frombuffer(f.read(nb * 34), dtype=np.uint8)
+            d = raw.reshape(nb, 34)[:, :2].copy().view(
+                np.float16).reshape(nb).astype(np.float32)
+            q = raw.reshape(nb, 34)[:, 2:].view(np.int8)
+            w = q.astype(np.float32) * d[:, None]
+        elif typ in (0, 1, 30):                         # F32/F16/BF16
+            fmt, _e, _b = _GGML_TYPE_SIZES[typ]
+            raw = np.frombuffer(f.read(n_elem * np.dtype(fmt).itemsize),
+                                dtype=fmt)
+            w = raw.astype(np.float32)
+            if typ == 30:                               # bf16 -> f32
+                w = (raw.astype(np.uint32) << 16).view(np.float32)
+        else:
+            raise ValueError(f"{name}: unsupported ggml type {typ}")
+    return w.reshape(dims[::-1])
+
+
+def _find_gguf_shards(gguf: str | Path) -> list[Path]:
+    """Accept a .gguf file or a directory of shards."""
+    p = Path(gguf)
+    if p.is_dir():
+        shards = sorted(p.glob("*.gguf"))
+        if not shards:
+            raise FileNotFoundError(f"no .gguf files in {p}")
+        return shards
+    return [p]
+
+
+def hybrid_init(model: DFly2StudentProto, cfg: DFly2ProtoConfig,
+                gguf: str | Path, dflash2: str | Path,
+                quiet: bool = False) -> list[str]:
+    """Warm-start trainable tensors from the target QSA weights (attention)
+    and the DFlash2 drafter (MLP + layer norms + tap fc).  Returns the list
+    of 'student_name <- source' lines actually applied."""
+    report = []
+
+    # ---- source 1: target QSA attention weights from GGUF shards
+    shards = _find_gguf_shards(gguf)
+    index = {}
+    for sh in shards:
+        index.update({n: (t, d, o, sh)
+                      for n, (t, d, o) in _gguf_scan(sh).items()})
+
+    def gget(name):
+        typ, dims, off, sh = index[name]
+        return _gguf_read(sh, name, {name: (typ, dims, off)})
+
+    def copy_(dst: torch.Tensor, src: np.ndarray, dst_name: str,
+              src_name: str):
+        if tuple(src.shape) != tuple(dst.shape):
+            raise RuntimeError(
+                f"hybrid-init shape mismatch: {dst_name} {list(dst.shape)} "
+                f"!= {src_name} {list(src.shape)}")
+        with torch.no_grad():
+            dst.copy_(torch.from_numpy(np.ascontiguousarray(src)))
+        report.append(f"{dst_name} <- {src_name} {list(src.shape)}")
+
+    for i, L in enumerate(cfg.paired_qsa_layers):
+        attn = model.layers[i].attn
+        copy_(attn.q_proj.weight, gget(f"blk.{L}.attn_q.weight"),
+              f"layers.{i}.attn.q_proj.weight", f"blk.{L}.attn_q.weight")
+        copy_(attn.k_proj.weight, gget(f"blk.{L}.attn_k.weight"),
+              f"layers.{i}.attn.k_proj.weight", f"blk.{L}.attn_k.weight")
+        copy_(attn.v_proj.weight, gget(f"blk.{L}.attn_v.weight"),
+              f"layers.{i}.attn.v_proj.weight", f"blk.{L}.attn_v.weight")
+        copy_(attn.o_proj.weight, gget(f"blk.{L}.attn_output.weight"),
+              f"layers.{i}.attn.o_proj.weight", f"blk.{L}.attn_output.weight")
+        copy_(attn.q_norm.weight, gget(f"blk.{L}.attn_q_norm.weight"),
+              f"layers.{i}.attn.q_norm.weight", f"blk.{L}.attn_q_norm.weight")
+        copy_(attn.k_norm.weight, gget(f"blk.{L}.attn_k_norm.weight"),
+              f"layers.{i}.attn.k_norm.weight", f"blk.{L}.attn_k_norm.weight")
+
+    # ---- source 2: DFlash2 drafter (MLP + layer norms + tap fc)
+    dpath = Path(dflash2)
+    if dpath.is_dir():
+        dpath = dpath / "model.safetensors"
+    tensors, _meta = load_safetensors(dpath)
+    # depth-nearest drafter layer: drafter taps target {5,15,25,35,45}
+    taps_cfg = [5, 15, 25, 35, 45]
+    cfgj = Path(dflash2) / "config.json" if Path(dflash2).is_dir() else None
+    if cfgj and cfgj.exists():
+        tids = (json.loads(cfgj.read_text()).get("dflash_config", {})
+                .get("target_layer_ids"))
+        if tids:
+            taps_cfg = list(tids)
+    for i, L in enumerate(cfg.paired_qsa_layers):
+        j = min(range(len(taps_cfg)), key=lambda k: abs(taps_cfg[k] - L))
+        lay = model.layers[i]
+        for sname, dname in (("mlp.gate_proj", "mlp.gate_proj"),
+                             ("mlp.up_proj", "mlp.up_proj"),
+                             ("mlp.down_proj", "mlp.down_proj"),
+                             ("input_norm", "input_layernorm"),
+                             ("post_norm", "post_attention_layernorm")):
+            src = tensors[f"layers.{j}.{dname}.weight"].float().numpy()
+            if sname.startswith("mlp."):
+                dst = getattr(lay.mlp, sname.split(".")[-1]).weight
+            else:
+                dst = getattr(lay, sname).weight
+            copy_(dst, src, f"layers.{i}.{sname}.weight",
+                  f"layers.{j}.{dname}.weight")
+    if cfg.use_tap_fc:
+        copy_(model.fc.weight,
+              tensors["fc.weight"].float().numpy(), "fc.weight", "fc.weight")
+        copy_(model.hidden_norm.weight,
+              tensors["hidden_norm.weight"].float().numpy(),
+              "hidden_norm.weight", "hidden_norm.weight")
+    if not quiet:
+        print(f"hybrid-init: {len(report)} tensors "
+              f"(attn<-QSA{list(cfg.paired_qsa_layers)}, mlp+norms<-dflash2)")
+    return report
+
+
+# --------------------------------------------------------------------------- #
 # JSON-safe RNG state (CPU / numpy / python only -- GPU RNG is re-derived)
 # --------------------------------------------------------------------------- #
 
@@ -1200,6 +1389,20 @@ def train(args, quiet: bool = False) -> dict:
     cfg = build_config(reader, args)
     model = DFly2StudentProto(cfg).to(device)
     n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
+
+    # ---- warm-start (design §2.3): opt-in hybrid init; a later --resume
+    # state_dict load simply overwrites it
+    if args.init == "hybrid":
+        gguf_src = args.init_gguf or (teacher or {}).get("model")
+        if not gguf_src:
+            raise RuntimeError(
+                "--init hybrid needs --init-gguf or a pinned teacher "
+                "'model' GGUF path in meta.json")
+        if not args.init_dflash2:
+            raise RuntimeError(
+                "--init hybrid needs --init-dflash2 (DFlash2 drafter dir "
+                "or model.safetensors)")
+        hybrid_init(model, cfg, gguf_src, args.init_dflash2, quiet)
 
     # ---- anchor region: generated-only uses per-doc prompt boundaries
     # logged by the export session (corpus_export_log.jsonl).  Built before
@@ -1589,6 +1792,17 @@ def parse_args(argv=None):
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--tiny", action="store_true",
                    help="shrink q-heads/MLP for CPU smoke tests")
+    p.add_argument("--init", choices=["random", "hybrid"], default="random",
+                   help="random = Xavier; hybrid = warm-start (design §2.3): "
+                   "attn q/k/v/o + q/k norms from the paired target QSA "
+                   "layers (GGUF), MLP + layer norms + tap fc from the "
+                   "DFlash2 drafter.  Opt-in until proven.")
+    p.add_argument("--init-gguf", default=None,
+                   help="GGUF file or shard dir for QSA attention weights; "
+                   "defaults to meta.json teacher.model when pinned")
+    p.add_argument("--init-dflash2", default=None,
+                   help="DFlash2 drafter dir (with model.safetensors + "
+                   "config.json) or the .safetensors file")
     p.add_argument("--loss", choices=["ce", "kl", "lk"], default="ce")
     p.add_argument("--pos-weighting", choices=["none", "pos_decay", "dpace"],
                    default="none",
