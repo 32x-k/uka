@@ -4513,10 +4513,10 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                         hipStreamWaitEvent(hs, pf_ev_scat_[mb], 0);
                         hipStreamWaitEvent(hs2, pf_ev_scat_[mb], 0);
                     }
-                    // Grouped batched dispatch for cold slices, mirroring the
-                    // gfx1151 launch() split (m<8 fused / m>=8 gemm tiles /
-                    // m==16|64 per-slice tiled_gemm). Pinned metadata is read
-                    // through dev1 VAs; math per task is the per-slice kernel's.
+                    // Grouped batched dispatch for cold slices: every grouped
+                    // slice runs the 64-row cbta gemm tasks (mpath is format-
+                    // only now — see the classification above). Pinned metadata
+                    // is read through dev1 VAs.
                     static const bool grouped_cold =
                         rt_.helper().arch.rfind("gfx1151", 0) == 0 ||
                         rt_.helper().arch.rfind("gfx1201", 0) == 0;
