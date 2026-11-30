@@ -3,6 +3,7 @@
 #include "uka/checkpoint_cache.hpp"
 #include "uka/dflash2.hpp"
 #include "uka/dfly2_export.hpp"
+#include "uka/dfly2_loader.hpp"
 #include "uka/dforktree.hpp"
 #include "uka/tree_spec.hpp"
 #include "uka/gguf.hpp"
@@ -175,6 +176,16 @@ public:
     // Inactive by default — every hook is a single `if (dfly2_exporter_)` branch.
     bool enable_dfly2_export(const std::string& dir, std::string& err);
     bool dfly2_export_active() const { return dfly2_exporter_ != nullptr; }
+
+    // Optional DFly2 native drafter checkpoint (--dfly2 <dir>): loads +
+    // validates the trained student safetensors (shared-head tie/untied,
+    // paired-QSA12 {15,31,47} sparse KV/index config) into a host-resident
+    // weight map. Inference-path wiring (GPU KV Share into speculative_step)
+    // lands with the dfly2_qsa_ops.hip kernels; has_dfly2() only marks a
+    // validated checkpoint being resident.
+    bool load_dfly2(const std::string& dfly2_dir, std::string& err);
+    bool has_dfly2() const { return dfly2_ckpt_.loaded; }
+    const Dfly2Checkpoint& dfly2() const { return dfly2_ckpt_; }
 
     // Run 1 speculative decode round (MTP or DFlash2): drafts K tokens, verifies K+1 tokens in parallel on main model,
     // rolls back GDN/PLE state on partial rejection (100% lossless!), and returns 1..(K+1) accepted tokens.
@@ -622,6 +633,9 @@ private:
     bool verify_tokens_batch(const std::vector<int32_t>& toks, std::vector<int32_t>& out_preds, std::string& err);
     bool verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::vector<int32_t>& out_preds, std::string& err);
     void rollback_verified_state(int pos0, int n_keep, const int32_t ple_prev_snap[2], const std::vector<int32_t>& toks, hipStream_t ps);
+
+    // ---- DFly2 native drafter checkpoint (--dfly2, host-side weight map) ----
+    Dfly2Checkpoint dfly2_ckpt_;
 
     // ---- DFly2 teacher export (--export-dfly2) ----
     std::unique_ptr<Dfly2ShardWriter> dfly2_exporter_;

@@ -39,6 +39,7 @@ int main(int argc, char** argv) {
     uka::SamplingParams sampling{};
     std::string serve_addr;
     std::string dfly2_dir;
+    std::string dfly2_load_dir;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -86,6 +87,7 @@ int main(int argc, char** argv) {
         else if (a == "--seed" && i + 1 < argc) sampling.seed = static_cast<uint64_t>(std::strtoull(argv[++i], nullptr, 10));
         else if (a == "--serve" && i + 1 < argc) serve_addr = argv[++i];
         else if (a == "--export-dfly2" && i + 1 < argc) dfly2_dir = argv[++i];
+        else if (a == "--dfly2" && i + 1 < argc) dfly2_load_dir = argv[++i];
     }
 
     if (!exl3_dir.empty()) {
@@ -145,6 +147,10 @@ int main(int argc, char** argv) {
     }
     if (!dfly2_dir.empty() && !engine.enable_dfly2_export(dfly2_dir, err)) {
         std::fprintf(stderr, "[uka] DFly2 export setup failed: %s\n", err.c_str());
+        return 1;
+    }
+    if (!dfly2_load_dir.empty() && !engine.load_dfly2(dfly2_load_dir, err)) {
+        std::fprintf(stderr, "[uka] DFly2 drafter load failed: %s\n", err.c_str());
         return 1;
     }
     if (suffix_draft && !engine.enable_suffix_draft(err)) {

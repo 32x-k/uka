@@ -143,6 +143,7 @@ void UkaEngine::save_hot_profile() const {
 
 void UkaEngine::unload() {
     save_hot_profile();
+    dfly2_ckpt_.reset();
     dfly2_exporter_.reset();
     dfly2_logit_slab_ = nullptr;  // device slab freed via vram_allocs_
     dfly2_f16_a_ = dfly2_f16_b_ = nullptr;
@@ -7984,6 +7985,45 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
 // ============================================================================
 // DFly2 Teacher Export (--export-dfly2)
 // ============================================================================
+
+bool UkaEngine::load_dfly2(const std::string& dir, std::string& err) {
+    if (dfly2_ckpt_.loaded) { err = "DFly2 drafter already loaded"; return false; }
+    const auto& cfg = model_.config();
+    Dfly2Config want{};
+    want.n_layers       = 3;                           // 3-layer student
+    want.hidden_size    = int(cfg.embedding_length);
+    want.n_q_heads      = int(cfg.head_count);
+    want.n_kv_heads     = int(cfg.head_count_kv);
+    want.head_dim       = int(cfg.key_length);
+    want.rope_dim       = int(cfg.rope_dim);
+    want.rope_theta     = cfg.rope_freq_base;
+    want.rms_eps        = cfg.rms_eps;
+    want.vocab_size     = int(tok_.vocab_size());
+    want.n_paired_layers = kDfly2Pairs;
+    for (int i = 0; i < kDfly2Pairs; ++i) want.paired_layers[i] = kDfly2PairedLayers[i];
+    want.topk_tiles     = int(cfg.indexer_top_k) / 32;
+    if (!Dfly2Loader::load(dir, dfly2_ckpt_, err, want)) return false;
+    // The pairing contract: every paired layer must be a QSA layer of this
+    // target (the student's context KV + sparse index live in their caches).
+    const int n_layers = int(layers_.size());
+    for (int i = 0; i < kDfly2Pairs; ++i) {
+        const int l = kDfly2PairedLayers[i];
+        if (l >= n_layers || !layers_[l].is_qsa) {
+            dfly2_ckpt_.reset();
+            err = "DFly2: paired layer " + std::to_string(l) + " is not a QSA layer";
+            return false;
+        }
+    }
+    const Dfly2Config& dc = dfly2_ckpt_.cfg;
+    std::fprintf(stderr,
+                 "[uka] DFly2 drafter: %d layers H=%d Q=%d/KV=%d hd=%d %s head"
+                 " (paired QSA {%d,%d,%d}, sparse %d+%d+%d tiles)\n",
+                 dc.n_layers, dc.hidden_size, dc.n_q_heads, dc.n_kv_heads,
+                 dc.head_dim, dc.tie_embeddings ? "tied" : "untied",
+                 kDfly2PairedLayers[0], kDfly2PairedLayers[1], kDfly2PairedLayers[2],
+                 dc.sink_tiles, dc.topk_tiles, dc.local_tiles);
+    return true;
+}
 
 bool UkaEngine::enable_dfly2_export(const std::string& dir, std::string& err) {
     if (dfly2_exporter_) { err = "DFly2 export already enabled"; return false; }
