@@ -54,6 +54,12 @@ if os.environ.get("UKA_MOCK_MUTATE"):
     b = bytearray(text.encode())
     b[10] = ord("X")
     text = bytes(b).decode()
+if os.environ.get("UKA_MOCK_SPEC_MUT") and any(
+        f in sys.argv for f in
+        ("--dflash2", "--mtp", "--suffix-draft", "--exl3", "--tree-spec")):
+    b = bytearray(text.encode())
+    b[12] = ord("S")
+    text = bytes(b).decode()
 
 state_file = os.environ.get("UKA_MOCK_STATE_FILE")
 rep = 0

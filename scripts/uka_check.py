@@ -4,31 +4,52 @@
 Two tiers:
 
   --cpu   Runs anywhere (no GPU):
+            * build       `ninja -C <build>` must succeed so tests never run
+                          against a stale binary (mtime fallback when ninja
+                          is absent; --no-build to skip)
             * hygiene     no conflict markers in tracked/untracked files,
-                          `git diff --check` + `git diff --cached --check` clean
+                          `git diff --check`, `--cached --check`, and
+                          `git diff --check <merge-base>...HEAD` (--base,
+                          default main) all clean
             * tests       every CPU-safe build/uka-*-test binary must exit 0
                           (HIP-dependent binaries are reported SKIP; --only
                           selects a subset by name/glob)
   --full  Everything in --cpu PLUS all test binaries (GPU ones included) and
-          the model gates — designed to be invoked as:
+          the model gates. Invoke through gpu-run, e.g.:
               gpu-run r9700 -- python3 scripts/uka_check.py --full \
                   --model /path/to/model --uka-args "--dflash2 /path ..."
-            * parity      rep-0 generated text per prompt sha256-compared
-                          against a baseline JSON recorded with
-                          --write-baseline (gen-sha256 uses the exact same
-                          "stdout before '=== Uka Stats ==='" definition as
-                          uka_strict_bench.py's gen_sha256/run records)
-            * determinism all --reps runs of a prompt must share
+          Models that need the 8060S (e.g. EXL3 cold experts on UMA) must be
+          gated with `gpu-run all -- ...`, NOT `gpu-run r9700 --`.
+            * runs        every run must exit 0, emit the stats footer and
+                          produce exactly --n-tokens tokens
+            * determinism all --reps runs of one (config, prompt) must share
                           (gen sha256, spec steps, accepted drafts) bit-exact;
                           steps/accepted are reported per rep when the stats
                           footer shows speculative decoding
+            * spec-parity with --uka-args (drafter flags) present, the same
+                          prompts are also run WITHOUT them; at --temp 0 the
+                          generated text must be bit-identical (lossless
+                          speculation guarantee). SKIP when --uka-args is empty
+            * parity      rep-0 generated text per prompt sha256-compared
+                          against a baseline JSON from --write-baseline, after
+                          validating baseline metadata (bin, model, uka_args,
+                          n_tokens, temp, seed, forced + stripped UKA_* env).
+                          gen_sha256 uses the same "stdout before
+                          '=== Uka Stats ==='" definition as
+                          uka_strict_bench.py
+
+Env: every inherited UKA_* variable is stripped from generation children so
+config can never leak in from the shell (UKA_PROF is always dropped). Pass
+configuration the child actually needs explicitly with repeated
+  --env KEY=VAL        e.g. --env UKA_PIN_CHUNKS=4
 
 Verdict: a single `UKA-CHECK:` line plus a `UKA-CHECK-JSON:` one-line JSON
 block. Exit 0 iff every executed check is PASS (SKIP never fails the gate).
 
 Baseline file (JSON, "format": "uka-check-baseline/v1"):
     {"format": "...", "meta": {bin, model, n_tokens, temp, seed, uka_args,
-                               forced_env, created_utc, prompts: {P: text}},
+                               forced_env, stripped_inherited_env, git_commit,
+                               created_utc, prompts: {P: text}},
      "results": {prompt_label: {gen_sha256, gen_bytes, decode_tok,
                                 spec_tag, steps, accepted, gen_text}}}
 """
@@ -43,6 +64,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -67,13 +89,15 @@ GPU_TESTS = {
 
 CONFLICT_MARKER_RE = re.compile(rb"^(?:<{7}|>{7}|\|{7}|={7}(?=\s*$))")
 
+SOURCE_SUFFIXES = {".cpp", ".c", ".cc", ".h", ".hpp", ".hip"}
+
 
 def sha256_hex(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
 
 
 # --------------------------------------------------------------------------- #
-# Repo hygiene
+# Repo helpers / hygiene
 # --------------------------------------------------------------------------- #
 
 
@@ -84,6 +108,11 @@ def _git(repo: Path, *args: str) -> tuple[int, str]:
         return p.returncode, p.stdout + p.stderr
     except (OSError, subprocess.TimeoutExpired) as e:
         return 127, str(e)
+
+
+def git_head(repo: Path) -> str | None:
+    rc, out = _git(repo, "rev-parse", "HEAD")
+    return out.strip() if rc == 0 else None
 
 
 def repo_files(repo: Path) -> list[Path]:
@@ -129,19 +158,92 @@ def check_conflict_markers(repo: Path) -> dict:
     return {"status": "PASS", "detail": ""}
 
 
-def check_diff_check(repo: Path) -> dict:
+def check_diff_check(repo: Path, base: str | None) -> dict:
+    """Worktree + staged + committed-vs-base whitespace/conflict hygiene."""
     rc1, out1 = _git(repo, "diff", "--check")
     rc2, out2 = _git(repo, "diff", "--cached", "--check")
     if rc1 == 127:
         return {"status": "SKIP", "detail": "git unavailable"}
     bad = []
     if rc1 != 0 or out1.strip():
-        bad.append("git diff --check: " + out1.strip()[:400])
+        bad.append("git diff --check: " + out1.strip()[:300])
     if rc2 != 0 or out2.strip():
-        bad.append("git diff --cached --check: " + out2.strip()[:400])
+        bad.append("git diff --cached --check: " + out2.strip()[:300])
+    base_info = "no --base"
+    if base:
+        # merge-base fallback order: merge-base(base, HEAD) -> base itself.
+        # `git diff --check <mb>...HEAD` then covers committed dirty lines
+        # on the branch even if <base> moved ahead.
+        rc, mb = _git(repo, "merge-base", base, "HEAD")
+        mb = mb.strip() if rc == 0 else ""
+        if not mb:
+            rc, mb = _git(repo, "rev-parse", "--verify", f"{base}^{{commit}}")
+            mb = mb.strip() if rc == 0 else ""
+        if not mb:
+            bad.append(f"base ref {base!r} not found "
+                       "(pass --base correctly or --base '' to disable)")
+            base_info = "base missing"
+        else:
+            rc3, out3 = _git(repo, "diff", "--check", f"{mb}...HEAD")
+            if rc3 != 0 or out3.strip():
+                bad.append(f"git diff --check {base}...HEAD: "
+                           + out3.strip()[:300])
+            base_info = f"vs {base} (merge-base {mb[:8]})"
     if bad:
         return {"status": "FAIL", "detail": " | ".join(bad)}
-    return {"status": "PASS", "detail": ""}
+    return {"status": "PASS", "detail": base_info}
+
+
+# --------------------------------------------------------------------------- #
+# Build freshness
+# --------------------------------------------------------------------------- #
+
+
+def check_build(build_dir: Path, repo: Path, *, no_build: bool,
+                timeout: int, jobs: int,
+                ninja: str | None = "auto") -> dict:
+    """Ensure the build is current before tests/model runs use it."""
+    if no_build:
+        return {"status": "SKIP", "detail": "--no-build"}
+    if ninja == "auto":
+        ninja = shutil.which("ninja")
+    if ninja:
+        try:
+            p = subprocess.run([ninja, "-C", str(build_dir), f"-j{jobs}"],
+                               capture_output=True, text=True,
+                               timeout=timeout or None)
+        except subprocess.TimeoutExpired:
+            return {"status": "FAIL",
+                    "detail": f"ninja timed out after {timeout}s"}
+        tail = (p.stdout + p.stderr).strip()[-300:]
+        if p.returncode == 0:
+            return {"status": "PASS",
+                    "detail": f"ninja -j{jobs} clean ({tail.splitlines()[-1] if tail else 'no work'})"}
+        return {"status": "FAIL",
+                "detail": f"ninja rc={p.returncode}: {tail}"}
+    # fallback: fail if any build/uka* binary is older than the HEAD sources
+    bins = [p for p in build_dir.glob("uka*")
+            if p.is_file() and os.access(p, os.X_OK)]
+    if not bins:
+        return {"status": "FAIL",
+                "detail": f"no uka* binaries in {build_dir} "
+                          "(and ninja unavailable)"}
+    srcs = [f for f in repo_files(repo)
+            if build_dir not in f.parents
+            and (f.suffix in SOURCE_SUFFIXES or f.name == "CMakeLists.txt")]
+    try:
+        newest_src = max(f.stat().st_mtime for f in srcs)
+    except (ValueError, OSError):
+        newest_src = 0
+    stale = sorted(b.name for b in bins
+                   if b.stat().st_mtime < newest_src)
+    if stale:
+        return {"status": "FAIL",
+                "detail": "stale build (ninja unavailable): "
+                          + ", ".join(stale[:8]) + " older than sources"}
+    return {"status": "PASS",
+            "detail": f"{len(bins)} binaries fresh "
+                      "(mtime check, ninja unavailable)"}
 
 
 # --------------------------------------------------------------------------- #
@@ -228,7 +330,7 @@ def run_tests(build_dir: Path, only: list[str] | None, timeout: int,
 
 
 # --------------------------------------------------------------------------- #
-# Full tier: generation runs (parity + determinism)
+# Full tier: generation runs (determinism / spec-parity / parity)
 # --------------------------------------------------------------------------- #
 
 
@@ -241,62 +343,65 @@ def stripped_env(forced: dict) -> tuple[dict, list[str]]:
     return env, stripped
 
 
-def gen_cmd(args: argparse.Namespace, prompt: str) -> list[str]:
+def gen_cmd(args: argparse.Namespace, cfg_args: list[str],
+            prompt: str) -> list[str]:
     return [args.bin, "--model", args.model,
             "--max-tokens", str(args.n_tokens),
             "--temp", str(args.temp), "--seed", str(args.seed)] \
-        + shlex.split(args.uka_args) + ["--prompt", prompt]
+        + cfg_args + ["--prompt", prompt]
 
 
 def run_generation(args: argparse.Namespace, prompts: list[tuple[str, str]],
-                   env: dict, runs_dir: Path) -> list[dict]:
-    """--reps runs per prompt; records carry strict_bench-compatible fields."""
+                   configs: dict[str, list[str]], env: dict,
+                   runs_dir: Path) -> list[dict]:
+    """--reps runs per (prompt, config); strict_bench-compatible records."""
     runs: list[dict] = []
     for pname, ptext in prompts:
-        for rep in range(args.reps):
-            cmd = gen_cmd(args, ptext)
-            t0 = time.monotonic()
-            try:
-                p = subprocess.run(cmd, env=env, capture_output=True,
-                                   timeout=args.run_timeout or None)
-                rc, out_b, err_b = p.returncode, p.stdout, p.stderr
-                timed_out = False
-            except subprocess.TimeoutExpired as e:
-                rc, out_b, err_b = -1, e.stdout or b"", e.stderr or b""
-                timed_out = True
-            wall = time.monotonic() - t0
-            st = sb.parse_stats(out_b)
-            ok = (rc == 0 and not timed_out and st["stats_found"]
-                  and "decode_tok" in st)
-            stem = f"{sb.sanitize(pname)}__rep{rep}"
-            (runs_dir / f"{stem}.stdout.txt").write_bytes(out_b)
-            (runs_dir / f"{stem}.stderr.txt").write_bytes(err_b)
-            rec = {
-                "prompt": pname, "rep": rep, "rc": rc,
-                "timed_out": timed_out, "wall_s": round(wall, 3), "ok": ok,
-                "gen_sha256": sha256_hex(st["gen_text"]),
-                "gen_bytes": len(st["gen_text"]),
-                "gen_text": st["gen_text"],
-                "decode_tok": st.get("decode_tok"),
-                "early_eos": (st.get("decode_tok") is not None
-                              and st["decode_tok"] < args.n_tokens),
-                "spec_tag": st["spec_tag"], "steps": st["steps"],
-                "accepted": st["accepted"], "drafts": st["drafts"],
-                "stdout_path": str(runs_dir / f"{stem}.stdout.txt"),
-                "stderr_path": str(runs_dir / f"{stem}.stderr.txt"),
-                "cmd": cmd,
-            }
-            runs.append(rec)
-            tag = f"{pname} rep{rep + 1}/{args.reps}"
-            if ok:
-                spec = (f" spec={st['spec_tag']} steps={st['steps']}"
-                        f" acc={st['accepted']}/{st['drafts']}"
-                        if st["spec_tag"] else "")
-                print(f"[run] {tag}: {st['decode_tok']} tok sha={rec['gen_sha256'][:12]}{spec}",
-                      flush=True)
-            else:
-                print(f"[run] {tag}: FAILED rc={rc} timeout={timed_out} "
-                      f"stats={st['stats_found']}", flush=True)
+        for cname, cargs in configs.items():
+            for rep in range(args.reps):
+                cmd = gen_cmd(args, cargs, ptext)
+                t0 = time.monotonic()
+                try:
+                    p = subprocess.run(cmd, env=env, capture_output=True,
+                                       timeout=args.run_timeout or None)
+                    rc, out_b, err_b = p.returncode, p.stdout, p.stderr
+                    timed_out = False
+                except subprocess.TimeoutExpired as e:
+                    rc, out_b, err_b = -1, e.stdout or b"", e.stderr or b""
+                    timed_out = True
+                wall = time.monotonic() - t0
+                st = sb.parse_stats(out_b)
+                ok = (rc == 0 and not timed_out and st["stats_found"]
+                      and "decode_tok" in st)
+                stem = f"{sb.sanitize(cname)}__{sb.sanitize(pname)}__rep{rep}"
+                (runs_dir / f"{stem}.stdout.txt").write_bytes(out_b)
+                (runs_dir / f"{stem}.stderr.txt").write_bytes(err_b)
+                rec = {
+                    "config": cname, "prompt": pname, "rep": rep, "rc": rc,
+                    "timed_out": timed_out, "wall_s": round(wall, 3), "ok": ok,
+                    "gen_sha256": sha256_hex(st["gen_text"]),
+                    "gen_bytes": len(st["gen_text"]),
+                    "gen_text": st["gen_text"],
+                    "decode_tok": st.get("decode_tok"),
+                    "early_eos": (st.get("decode_tok") is not None
+                                  and st["decode_tok"] < args.n_tokens),
+                    "spec_tag": st["spec_tag"], "steps": st["steps"],
+                    "accepted": st["accepted"], "drafts": st["drafts"],
+                    "stdout_path": str(runs_dir / f"{stem}.stdout.txt"),
+                    "stderr_path": str(runs_dir / f"{stem}.stderr.txt"),
+                    "cmd": cmd,
+                }
+                runs.append(rec)
+                tag = f"{cname} x {pname} rep{rep + 1}/{args.reps}"
+                if ok:
+                    spec = (f" spec={st['spec_tag']} steps={st['steps']}"
+                            f" acc={st['accepted']}/{st['drafts']}"
+                            if st["spec_tag"] else "")
+                    print(f"[run] {tag}: {st['decode_tok']} tok "
+                          f"sha={rec['gen_sha256'][:12]}{spec}", flush=True)
+                else:
+                    print(f"[run] {tag}: FAILED rc={rc} timeout={timed_out} "
+                          f"stats={st['stats_found']}", flush=True)
     return runs
 
 
@@ -307,8 +412,8 @@ def check_validity(runs: list[dict], n_tokens: int) -> dict:
         return {"status": "FAIL",
                 "detail": f"{len(bad)} run(s) failed (rc!=0/timeout/no stats)"}
     if short:
-        s = ",".join(f"{r['prompt']}/rep{r['rep']}:{r['decode_tok']}tok"
-                     for r in short)
+        s = ",".join(f"{r['config']}x{r['prompt']}/rep{r['rep']}:"
+                     f"{r['decode_tok']}tok" for r in short)
         return {"status": "FAIL", "detail": f"early EOS: {s} < {n_tokens}"}
     return {"status": "PASS", "detail": ""}
 
@@ -316,40 +421,96 @@ def check_validity(runs: list[dict], n_tokens: int) -> dict:
 def check_determinism(runs: list[dict], reps: int) -> dict:
     if reps < 2:
         return {"status": "SKIP", "detail": "reps<2"}
-    per_prompt: dict[str, list[dict]] = {}
+    cells: dict[tuple[str, str], list[dict]] = {}
     for r in runs:
-        per_prompt.setdefault(r["prompt"], []).append(r)
+        cells.setdefault((r["config"], r["prompt"]), []).append(r)
     wobbles = []
     detail = []
-    for pname, rs in per_prompt.items():
+    for (cname, pname), rs in sorted(cells.items()):
         sigs = {(r["gen_sha256"], r["steps"], r["accepted"]) for r in rs}
         rep_s = " ".join(
             f"rep{r['rep']}[sha={r['gen_sha256'][:12]}"
             + (f" steps={r['steps']} acc={r['accepted']}"
                if r["spec_tag"] else "") + "]"
             for r in sorted(rs, key=lambda r: r["rep"]))
-        detail.append(f"{pname}: {rep_s}")
+        detail.append(f"{cname}x{pname}: {rep_s}")
         if len(sigs) != 1:
-            wobbles.append(pname)
+            wobbles.append(f"{cname}x{pname}")
     if wobbles:
         return {"status": "NON-DETERMINISTIC",
                 "detail": " | ".join(detail)}
     return {"status": "PASS", "detail": " | ".join(detail)}
 
 
-def baseline_doc(args: argparse.Namespace, prompts: list[tuple[str, str]],
-                 rep0: dict[str, dict], forced_env: dict) -> dict:
+def check_spec_parity(runs: list[dict], prompts: list[tuple[str, str]],
+                      has_drafter_args: bool) -> dict:
+    """rep-0 spec output must be bit-identical to rep-0 plain output."""
+    if not has_drafter_args:
+        return {"status": "SKIP",
+                "detail": "no drafter args in --uka-args"}
+    rep0 = {(r["config"], r["prompt"]): r for r in runs if r["rep"] == 0}
+    diffs = []
+    for pname, _ in prompts:
+        spec = rep0.get(("spec", pname))
+        plain = rep0.get(("plain", pname))
+        if spec is None or plain is None or not spec["ok"] or not plain["ok"]:
+            diffs.append(f"{pname}: missing/failed rep-0 run")
+            continue
+        if spec["gen_sha256"] == plain["gen_sha256"]:
+            continue
+        d = sb.first_diff(plain["gen_text"], spec["gen_text"])
+        msg = (f"{pname}: spec sha {spec['gen_sha256'][:12]} != "
+               f"plain {plain['gen_sha256'][:12]}")
+        if d is not None:
+            msg += (f" first diff byte {d} "
+                    f"(len {len(plain['gen_text'])} vs "
+                    f"{len(spec['gen_text'])})"
+                    f" plain=...{sb.excerpt(plain['gen_text'], d)}..."
+                    f" spec=...{sb.excerpt(spec['gen_text'], d)}...")
+        diffs.append(msg)
+    if diffs:
+        return {"status": "FAIL", "detail": " | ".join(diffs)}
+    return {"status": "PASS",
+            "detail": f"{len(prompts)} prompt(s) bit-identical "
+                      "with/without drafter"}
+
+
+def baseline_meta(args: argparse.Namespace, prompts: list[tuple[str, str]],
+                  forced_env: dict, stripped: list[str],
+                  repo: Path) -> dict:
+    return {
+        "bin": str(Path(args.bin).resolve()),
+        "model": str(Path(args.model).resolve()),
+        "n_tokens": args.n_tokens, "temp": str(args.temp),
+        "seed": args.seed, "uka_args": shlex.split(args.uka_args),
+        "forced_env": forced_env,
+        "stripped_inherited_env": stripped,
+        "git_commit": git_head(repo),
+        "created_utc": datetime.datetime.now(datetime.timezone.utc)
+                        .strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "prompts": {p: t for p, t in prompts},
+    }
+
+
+META_COMPARE_FIELDS = ("bin", "model", "uka_args", "n_tokens", "temp",
+                       "seed", "forced_env", "stripped_inherited_env")
+
+
+def check_baseline_meta(base_meta: dict, now_meta: dict) -> list[str]:
+    """Human-readable mismatch list; empty means metadata agrees."""
+    diffs = []
+    for f in META_COMPARE_FIELDS:
+        bv, nv = base_meta.get(f), now_meta.get(f)
+        if bv != nv:
+            bs, ns = str(bv), str(nv)
+            diffs.append(f"{f}: baseline={bs[:80]!r} != now={ns[:80]!r}")
+    return diffs
+
+
+def baseline_doc(meta: dict, rep0: dict[str, dict]) -> dict:
     return {
         "format": BASELINE_FORMAT,
-        "meta": {
-            "bin": args.bin, "model": args.model,
-            "n_tokens": args.n_tokens, "temp": str(args.temp),
-            "seed": args.seed, "uka_args": shlex.split(args.uka_args),
-            "forced_env": forced_env,
-            "created_utc": datetime.datetime.now(datetime.timezone.utc)
-                            .strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "prompts": {p: t for p, t in prompts},
-        },
+        "meta": meta,
         "results": {
             p: {"gen_sha256": r["gen_sha256"], "gen_bytes": r["gen_bytes"],
                 "decode_tok": r["decode_tok"], "spec_tag": r["spec_tag"],
@@ -371,7 +532,8 @@ def load_baseline(path: Path) -> dict | None:
 
 
 def check_parity(rep0: dict[str, dict], prompts: list[tuple[str, str]],
-                 baseline_path: Path | None, wrote_baseline: Path | None) -> dict:
+                 baseline_path: Path | None, wrote_baseline: Path | None,
+                 now_meta: dict) -> dict:
     if wrote_baseline is not None and baseline_path is None:
         return {"status": "SKIP",
                 "detail": f"baseline recorded -> {wrote_baseline}"}
@@ -382,6 +544,12 @@ def check_parity(rep0: dict[str, dict], prompts: list[tuple[str, str]],
         return {"status": "FAIL",
                 "detail": f"cannot read baseline {baseline_path} "
                           f"(not {BASELINE_FORMAT})"}
+    base_meta = doc.get("meta") or {}
+    meta_diffs = check_baseline_meta(base_meta, now_meta)
+    if meta_diffs:
+        return {"status": "FAIL",
+                "detail": "baseline meta mismatch: "
+                          + "; ".join(meta_diffs[:6])}
     base = doc["results"]
     diffs = []
     for pname, ptext in prompts:
@@ -393,7 +561,7 @@ def check_parity(rep0: dict[str, dict], prompts: list[tuple[str, str]],
         if r is None or not r["ok"]:
             diffs.append(f"{pname}: no valid rep-0 run")
             continue
-        meta_p = doc.get("meta", {}).get("prompts", {}).get(pname)
+        meta_p = base_meta.get("prompts", {}).get(pname)
         if meta_p is not None and meta_p != ptext:
             diffs.append(f"{pname}: prompt text differs from baseline")
         if r["gen_sha256"] == b["gen_sha256"]:
@@ -448,12 +616,21 @@ def main(argv: list[str] | None = None) -> int:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     tier = ap.add_mutually_exclusive_group(required=True)
     tier.add_argument("--cpu", action="store_true",
-                      help="CPU-only gate: hygiene + CPU test binaries")
+                      help="CPU-only gate: build + hygiene + CPU test binaries")
     tier.add_argument("--full", action="store_true",
-                      help="full gate: --cpu + GPU tests + parity + determinism")
+                      help="full gate: --cpu + GPU tests + model gates")
     ap.add_argument("--repo", default=".", help="repo/worktree root")
     ap.add_argument("--build-dir", default=None,
                     help="default <repo>/build")
+    ap.add_argument("--no-build", action="store_true",
+                    help="skip the ninja freshness check entirely")
+    ap.add_argument("--jobs", type=int, default=2,
+                    help="ninja parallelism for the freshness build (default 2)")
+    ap.add_argument("--build-timeout", type=int, default=1800,
+                    help="ninja timeout seconds (0 = none)")
+    ap.add_argument("--base", default="main",
+                    help="base ref for committed-diff hygiene (default main; "
+                         "compared via merge-base)")
     ap.add_argument("--only", nargs="+", default=None, metavar="PAT",
                     help="test-binary names/globs to run (e.g. uka-bandit-test)")
     ap.add_argument("--test-timeout", type=int, default=300,
@@ -470,9 +647,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--temp", default="0")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--uka-args", default="",
-                    help="extra argv for every uka run (drafter/spec flags)")
+                    help="drafter/spec argv: runs ALSO gate a plain (no-args) "
+                         "pass for spec-parity (lossless-spec check)")
     ap.add_argument("--env", action="append", default=[], metavar="K=V",
-                    help="env forced onto every uka run (repeatable)")
+                    help="env forced onto every uka run (repeatable) — "
+                         "inherited UKA_* is stripped; needed config must be "
+                         "passed here, e.g. --env UKA_PIN_CHUNKS=4")
     ap.add_argument("--baseline", default=None, metavar="FILE",
                     help="baseline JSON to sha256-compare rep-0 outputs against")
     ap.add_argument("--write-baseline", default=None, metavar="FILE",
@@ -486,20 +666,27 @@ def main(argv: list[str] | None = None) -> int:
     repo = Path(args.repo).resolve()
     build_dir = Path(args.build_dir).resolve() if args.build_dir \
         else repo / "build"
-    args.bin = args.bin or str(build_dir / "uka")
+    args.bin = str(Path(args.bin).resolve()) if args.bin \
+        else str(build_dir / "uka")
 
     checks: dict[str, dict] = {}
     extra: dict = {"build_dir": str(build_dir), "repo": str(repo)}
 
-    # ---- tier-1 checks -------------------------------------------------- #
+    # ---- build freshness -------------------------------------------------- #
+    checks["build"] = check_build(build_dir, repo, no_build=args.no_build,
+                                  timeout=args.build_timeout, jobs=args.jobs)
+    print(f"[build] {checks['build']['status']} "
+          f"{checks['build']['detail']}")
+
+    # ---- hygiene ---------------------------------------------------------- #
     checks["conflict-markers"] = check_conflict_markers(repo)
-    checks["diff-check"] = check_diff_check(repo)
+    checks["diff-check"] = check_diff_check(repo, args.base)
     print(f"[hygiene] conflict-markers: {checks['conflict-markers']['status']} "
           f"{checks['conflict-markers']['detail']}")
     print(f"[hygiene] diff-check: {checks['diff-check']['status']} "
           f"{checks['diff-check']['detail']}")
 
-    child_env, stripped = stripped_env({})
+    child_env, _ = stripped_env({})
     checks["tests"], test_results = run_tests(
         build_dir, args.only, args.test_timeout, run_gpu=args.full, env=child_env)
     for r in test_results:
@@ -551,33 +738,43 @@ def main(argv: list[str] | None = None) -> int:
     extra["stripped_inherited_env"] = stripped
     extra["forced_env"] = forced_env
 
+    # "spec" = the config under test (--uka-args drafter flags);
+    # "plain" = same prompts without them (lossless-spec reference).
+    spec_args = shlex.split(args.uka_args)
+    configs: dict[str, list[str]] = {"spec": spec_args}
+    if spec_args:
+        configs["plain"] = []
+
     out_dir = Path(args.out)
     runs_dir = out_dir / "runs"
     runs_dir.mkdir(parents=True, exist_ok=True)
 
-    runs = run_generation(args, prompts, gen_env, runs_dir)
-    jsonl = (r for r in runs)
+    runs = run_generation(args, prompts, configs, gen_env, runs_dir)
     with open(out_dir / "runs.jsonl", "w", encoding="utf-8") as f:
-        for r in jsonl:
+        for r in runs:
             f.write(json.dumps({k: v for k, v in r.items()
                                 if k != "gen_text"},
                                ensure_ascii=False) + "\n")
 
     checks["runs"] = check_validity(runs, args.n_tokens)
-    checks["determinism"] = check_determinism(
-        [r for r in runs if r["ok"]], args.reps)
+    ok_runs = [r for r in runs if r["ok"]]
+    checks["determinism"] = check_determinism(ok_runs, args.reps)
+    checks["spec-parity"] = check_spec_parity(
+        ok_runs, prompts, has_drafter_args=bool(spec_args))
 
-    rep0 = {r["prompt"]: r for r in runs if r["rep"] == 0}
+    rep0 = {r["prompt"]: r for r in runs
+            if r["rep"] == 0 and r["config"] == "spec"}
+    now_meta = baseline_meta(args, prompts, forced_env, stripped, repo)
     wrote = None
     if args.write_baseline:
         wrote = Path(args.write_baseline)
-        doc = baseline_doc(args, prompts, rep0, forced_env)
+        doc = baseline_doc(now_meta, rep0)
         wrote.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n",
                          encoding="utf-8")
         print(f"[baseline] wrote {wrote} ({len(rep0)} prompt entries)")
     checks["parity"] = check_parity(
         rep0, prompts,
-        Path(args.baseline) if args.baseline else None, wrote)
+        Path(args.baseline) if args.baseline else None, wrote, now_meta)
 
     summary = {"verdict": verdict(checks), "checks": checks, "extra": extra,
                "runs": [{k: (v.decode("utf-8", "replace")
