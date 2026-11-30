@@ -844,6 +844,10 @@ __global__ void gdn_conv_silu_tree_kernel(
     if (c >= C) return;
     const float* wc = w + static_cast<size_t>(c) * 4;
     for (int n = 0; n < N; ++n) {
+        // Loop-carried dependency through hist_stag: parent must be visible to
+        // children in the SAME thread — force compiler ordering (same-thread
+        // store->load ordering is only guaranteed in program order).
+        asm volatile("" ::: "memory");
         const int par = parent[n];
         const float* hin = (par < 0 ? hist_base
                                     : hist_stag + static_cast<size_t>(par) * C * 3)
@@ -853,6 +857,7 @@ __global__ void gdn_conv_silu_tree_kernel(
         h_out[static_cast<size_t>(n) * C + c] = silu_f(sum);
         float* hout = hist_stag + (static_cast<size_t>(n) * C + c) * 3;
         hout[0] = v1; hout[1] = v2; hout[2] = v3;
+        asm volatile("" ::: "memory");
     }
 }
 
@@ -860,7 +865,7 @@ __global__ void gdn_l2_norm_tree_kernel(float* __restrict__ data, int C, int S, 
     const int row  = blockIdx.x;
     const int node = blockIdx.y;
     const int lane = threadIdx.x;
-    float* r = data + (static_cast<size_t>(node) * C + row) * S;
+    float* r = data + static_cast<size_t>(node) * C + row * S;
     float v[4];
     float acc = 0.0f;
     #pragma unroll
@@ -900,6 +905,7 @@ __global__ void gdn_step_tree_kernel(
     const size_t st_elems = static_cast<size_t>(S) * h_v * S;
     const size_t sl_off   = (static_cast<size_t>(head) * S + col) * S;
     for (int n = 0; n < N; ++n) {
+        asm volatile("" ::: "memory");
         const int par = parent[n];
         const float* s_in  = (par < 0 ? state_base : state_stag + static_cast<size_t>(par) * st_elems) + sl_off;
         float*       s_out = state_stag + static_cast<size_t>(n) * st_elems + sl_off;
@@ -937,6 +943,7 @@ __global__ void gdn_step_tree_kernel(
             const int i = r * 32 + lane;
             s_out[i] = s_sh[r];
         }
+        asm volatile("" ::: "memory");
     }
 }
 

@@ -7022,6 +7022,24 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
     for (int l = 0; l < n_layers; ++l) {
         const auto& lw = layers_[l];
 
+        if (std::getenv("UKA_TREE_ADUMP") && l < 12) {
+            hipStreamSynchronize(ps);
+            auto h64 = [](const float* row, int cnt) {
+                uint64_t h = 1469598103934665603ULL;
+                for (int i = 0; i < cnt; ++i) {
+                    uint32_t u; std::memcpy(&u, &row[i], 4);
+                    h = (h ^ u) * 1099511628211ULL;
+                }
+                return h;
+            };
+            std::vector<float> rb_(size_t(N) * H);
+            hipMemcpy(rb_.data(), vb_R_, rb_.size() * 4, hipMemcpyDeviceToHost);
+            std::fprintf(stderr, "[HID] l=%d ple=%d ", l, int(lw.has_ple));
+            for (int n = 0; n < N; ++n)
+                std::fprintf(stderr, "%016llx,", (unsigned long long)h64(rb_.data() + size_t(n) * H, H));
+            std::fprintf(stderr, "\n");
+        }
+
         // Per-node staged PLE history: node n's conv window is the committed
         // history replayed with its ancestors' norms — same math as the linear
         // verify's sequential ple_token_step chain. Committed hist stays
@@ -7135,6 +7153,54 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                                                 1.0f / std::sqrt(float(hd)), N, ps);
             }
             kernels::launch_f32_to_fp16_batch(vb_attn_, e_x, N * n_head * hd, ps);
+            if (std::getenv("UKA_TREE_ADUMP")) {
+                hipStreamSynchronize(ps);
+                auto hash_f32 = [](const float* row, int cnt) {
+                    uint64_t h64 = 1469598103934665603ULL;
+                    for (int i = 0; i < cnt; ++i) {
+                        uint32_t u; std::memcpy(&u, &row[i], 4);
+                        h64 = (h64 ^ u) * 1099511628211ULL;
+                    }
+                    return h64;
+                };
+                auto hash_bytes = [](const void* p, size_t cnt) {
+                    uint64_t h64 = 1469598103934665603ULL;
+                    const uint8_t* b = static_cast<const uint8_t*>(p);
+                    for (size_t i = 0; i < cnt; ++i) h64 = (h64 ^ b[i]) * 1099511628211ULL;
+                    return h64;
+                };
+                std::vector<float> hb(size_t(N) * n_head * hd);
+                hipMemcpy(hb.data(), vb_attn_, hb.size() * 4, hipMemcpyDeviceToHost);
+                std::fprintf(stderr, "[ATTN] l=%d ", l);
+                for (int n = 0; n < N; ++n)
+                    std::fprintf(stderr, "%016llx,", (unsigned long long)hash_f32(hb.data() + size_t(n) * n_head * hd, n_head * hd));
+                std::vector<float> kr(size_t(N) * n_kv * hd);
+                hipMemcpy(kr.data(), v_qsa_rk_[l], kr.size() * 4, hipMemcpyDeviceToHost);
+                std::fprintf(stderr, " rk=[");
+                for (int n = 0; n < N; ++n)
+                    std::fprintf(stderr, "%016llx,", (unsigned long long)hash_f32(kr.data() + size_t(n) * n_kv * hd, n_kv * hd));
+                std::vector<float> vr(size_t(N) * n_kv * hd);
+                hipMemcpy(vr.data(), v_qsa_rv_[l], vr.size() * 4, hipMemcpyDeviceToHost);
+                std::fprintf(stderr, "] rv=[");
+                for (int n = 0; n < N; ++n)
+                    std::fprintf(stderr, "%016llx,", (unsigned long long)hash_f32(vr.data() + size_t(n) * n_kv * hd, n_kv * hd));
+                std::vector<float> qf(size_t(N) * n_head * 2 * hd);
+                hipMemcpy(qf.data(), vb_qfull_, qf.size() * 4, hipMemcpyDeviceToHost);
+                std::fprintf(stderr, "] qf=[");
+                for (int n = 0; n < N; ++n)
+                    std::fprintf(stderr, "%016llx,", (unsigned long long)hash_f32(qf.data() + size_t(n) * n_head * 2 * hd, n_head * 2 * hd));
+                std::fprintf(stderr, "]");
+                if (kv_int8_) {
+                    // Committed-ring fingerprint: bytes feeding the verify at
+                    // positions [0, base_pos) for this layer's kv head 0.
+                    const size_t ring_bytes = size_t(spec.base_pos) * hd;
+                    std::vector<int8_t> rb(ring_bytes * 2);
+                    hipMemcpy(rb.data(), k_cache_q8_[l], ring_bytes, hipMemcpyDeviceToHost);
+                    hipMemcpy(rb.data() + ring_bytes, v_cache_q8_[l], ring_bytes, hipMemcpyDeviceToHost);
+                    std::fprintf(stderr, " ring=%016llx", (unsigned long long)hash_bytes(rb.data(), rb.size()));
+                }
+                std::fprintf(stderr, "\n");
+            }
             if (!exl3_mm(lw.attn_output, e_x, vb_bout_, N)) return false;
         } else {
             kernels::launch_gdn_fused_ab_gate_batch(static_cast<const float*>(lw.ssm_alpha.ptr),
@@ -7158,24 +7224,102 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
             // Identical per-node op order to the linear path → bit-identical.
             const int Sd_l = static_cast<int>(cfg.ssm_state_size);
             const size_t st_elems = size_t(Sd_l) * h_v * Sd_l;
+            const size_t cv_elems = size_t(10240) * (cfg.ssm_conv_kernel - 1);
             float* st_stag = v_tree_gdn_;
             float* cv_stag = st_stag + size_t(kMaxVerifyT) * st_elems;
-            kernels::launch_gdn_conv_silu_l2_tree(
-                parity_pool_ ? gdn_conv_base(l) : gdn_conv_state_[l],
-                cv_stag, v_gdn_qkv_[l],
-                static_cast<const float*>(lw.ssm_conv1d.ptr),
-                vb_h_, d_parent, 10240, h_k, Sd_l, eps, N, ps);
+            static const bool tree_gdn_seq = std::getenv("UKA_TREE_GDN_SEQ") != nullptr;
+            if (tree_gdn_seq) {
+                for (int n = 0; n < N; ++n) {
+                    const int par = spec.parent[n];
+                    const float* cv_in  = par < 0 ? (parity_pool_ ? gdn_conv_base(l) : gdn_conv_state_[l])
+                                                  : cv_stag + size_t(par) * cv_elems;
+                    float*       cv_out = cv_stag + size_t(n) * cv_elems;
+                    kernels::launch_gdn_conv_silu_l2(cv_in, cv_out, v_gdn_qkv_[l] + size_t(n) * 10240,
+                                                     static_cast<const float*>(lw.ssm_conv1d.ptr),
+                                                     vb_h_ + size_t(n) * 10240, 10240, h_k, Sd_l, eps, ps);
+                }
+            } else {
+                kernels::launch_gdn_conv_silu_l2_tree(
+                    parity_pool_ ? gdn_conv_base(l) : gdn_conv_state_[l],
+                    cv_stag, v_gdn_qkv_[l],
+                    static_cast<const float*>(lw.ssm_conv1d.ptr),
+                    vb_h_, d_parent, 10240, h_k, Sd_l, eps, N, ps);
+            }
             launch_exl3_expand_qk_batch(vb_h_, v_gdn_exp_[l], h_k, h_v, Sd_l, N, 10240, size_t(Cexp), ps);
             hipMemcpy2DAsync(v_gdn_exp_[l] + 2 * V, size_t(Cexp) * sizeof(float), vb_h_ + 2 * qk,
                              size_t(10240) * sizeof(float), size_t(V) * sizeof(float), N, hipMemcpyDeviceToDevice, ps);
-            kernels::launch_gdn_step_out_norm_tree(
-                parity_pool_ ? gdn_state_base(l) : gdn_state_[l],
-                st_stag,
-                v_gdn_exp_[l], v_gdn_exp_[l] + V, vb_h_ + 2 * qk,
-                size_t(Cexp), size_t(Cexp), size_t(10240),
-                vb_ggate_, vb_beta_, vb_z_,
-                static_cast<const float*>(lw.ssm_norm.ptr),
-                vb_y_, d_parent, h_v, h_v, Sd_l, eps, N, ps);
+            if (tree_gdn_seq) {
+                for (int n = 0; n < N; ++n) {
+                    const int par = spec.parent[n];
+                    const float* st_in  = par < 0 ? (parity_pool_ ? gdn_state_base(l) : gdn_state_[l])
+                                                  : st_stag + size_t(par) * st_elems;
+                    float*       st_out = st_stag + size_t(n) * st_elems;
+                    kernels::launch_gdn_step_out_norm(st_in, st_out,
+                                                      v_gdn_exp_[l] + size_t(n) * Cexp,
+                                                      v_gdn_exp_[l] + size_t(n) * Cexp + V,
+                                                      vb_h_ + size_t(n) * 10240 + 2 * qk,
+                                                      vb_ggate_ + size_t(n) * h_v,
+                                                      vb_beta_  + size_t(n) * h_v,
+                                                      vb_z_ + size_t(n) * V,
+                                                      static_cast<const float*>(lw.ssm_norm.ptr),
+                                                      vb_y_ + size_t(n) * V,
+                                                      h_v, h_v, Sd_l, eps, ps);
+                }
+            } else {
+                kernels::launch_gdn_step_out_norm_tree(
+                    parity_pool_ ? gdn_state_base(l) : gdn_state_[l],
+                    st_stag,
+                    v_gdn_exp_[l], v_gdn_exp_[l] + V, vb_h_ + 2 * qk,
+                    size_t(Cexp), size_t(Cexp), size_t(10240),
+                    vb_ggate_, vb_beta_, vb_z_,
+                    static_cast<const float*>(lw.ssm_norm.ptr),
+                    vb_y_, d_parent, h_v, h_v, Sd_l, eps, N, ps);
+            }
+            if (std::getenv("UKA_TREE_ADUMP") && l == 0) {
+                hipStreamSynchronize(ps);
+                auto h64 = [](const float* row, int cnt) {
+                    uint64_t h = 1469598103934665603ULL;
+                    for (int i = 0; i < cnt; ++i) {
+                        uint32_t u; std::memcpy(&u, &row[i], 4);
+                        h = (h ^ u) * 1099511628211ULL;
+                    }
+                    return h;
+                };
+                std::vector<float> qb(size_t(N) * 10240);
+                hipMemcpy(qb.data(), v_gdn_qkv_[l], qb.size() * 4, hipMemcpyDeviceToHost);
+                std::fprintf(stderr, "[GDN-QKV] l=%d ", l);
+                for (int n = 0; n < N; ++n)
+                    std::fprintf(stderr, "%016llx,", (unsigned long long)h64(qb.data() + size_t(n) * 10240, 10240));
+                const size_t cve = size_t(10240) * 3;
+                std::vector<float> cb(cve * N);
+                hipMemcpy(cb.data(), cv_stag, cb.size() * 4, hipMemcpyDeviceToHost);
+                std::fprintf(stderr, " cvstag=[");
+                for (int n = 0; n < N; ++n)
+                    std::fprintf(stderr, "%016llx,", (unsigned long long)h64(cb.data() + size_t(n) * cve, cve));
+                std::fprintf(stderr, "]\n");
+                std::vector<float> hb(size_t(N) * 10240);
+                hipMemcpy(hb.data(), vb_h_, hb.size() * 4, hipMemcpyDeviceToHost);
+                std::fprintf(stderr, "[GDN-CV] l=%d ", l);
+                for (int n = 0; n < N; ++n)
+                    std::fprintf(stderr, "%016llx,", (unsigned long long)h64(hb.data() + size_t(n) * 10240, 10240));
+                // Per-1024-channel-block hashes of node 1 — locates WHERE the
+                // row differs (conv region vs expand region vs v region).
+                std::fprintf(stderr, " n1blk=[");
+                for (int b = 0; b < 10; ++b)
+                    std::fprintf(stderr, "%016llx,", (unsigned long long)h64(hb.data() + 10240 + b * 1024, 1024));
+                std::fprintf(stderr, "]");
+                std::vector<float> yb(size_t(N) * V);
+                hipMemcpy(yb.data(), vb_y_, yb.size() * 4, hipMemcpyDeviceToHost);
+                std::fprintf(stderr, " y=[");
+                for (int n = 0; n < N; ++n)
+                    std::fprintf(stderr, "%016llx,", (unsigned long long)h64(yb.data() + size_t(n) * V, V));
+                std::vector<float> sb(st_elems * N);
+                hipMemcpy(sb.data(), st_stag, sb.size() * 4, hipMemcpyDeviceToHost);
+                std::fprintf(stderr, "] st=[");
+                for (int n = 0; n < N; ++n)
+                    std::fprintf(stderr, "%016llx,", (unsigned long long)h64(sb.data() + size_t(n) * st_elems, st_elems));
+                std::fprintf(stderr, "]\n");
+            }
             kernels::launch_f32_to_fp16_batch(vb_y_, e_x, N * V, ps);
             if (!exl3_mm(lw.ssm_out, e_x, vb_bout_, N)) return false;
         }

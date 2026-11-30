@@ -53,18 +53,31 @@ void cmp(const char* name, const void* a, const void* b, size_t bytes) {
 
 // Branched tree: root(0) -> {1, 2}; 1 -> {3, 4}; 2 -> {5}; 3 -> {6}; 5 -> {7}
 // depths: 0,1,1,2,2,2,3,3 — exercises sibling paths + depth > 2.
-TreeSpec make_spec() {
+// Case 1-4: real geometries captured from q8 N=8 production dumps.
+TreeSpec make_spec(int which) {
     TreeSpec t{};
     t.n_nodes = N;
-    t.base_pos = BASE;
-    const int par[N]  = {-1, 0, 0, 1, 1, 2, 3, 5};
-    const int dep[N]  = { 0, 1, 1, 2, 2, 2, 3, 3};
-    const int toks[N] = {101, 202, 303, 404, 505, 606, 707, 808};
+    static const int pars[5][N] = {
+        {-1, 0, 0, 1, 1, 2, 3, 5},   // synthetic branching
+        {-1, 0, 1, 2, 3, 3, 4, 5},   // dump pos=24: depth-5 + siblings
+        {-1, 0, 0, 0, 0, 0, 1, 2},   // dump pos=22: shallow wide
+        {-1, 0, 1, 2, 3, 4, 5, 6},   // dump pos=36/44: depth-7 chain
+        {-1, 0, 0, 1, 3, 3, 3, 4},   // dump pos=51: mixed depth-4
+    };
+    static const int deps[5][N] = {
+        { 0, 1, 1, 2, 2, 2, 3, 3},
+        { 0, 1, 2, 3, 4, 4, 5, 5},
+        { 0, 1, 1, 1, 1, 1, 2, 2},
+        { 0, 1, 2, 3, 4, 5, 6, 7},
+        { 0, 1, 1, 2, 3, 3, 3, 4},
+    };
+    static const int bases[5] = {40, 24, 22, 36, 51};
+    t.base_pos = bases[which];
     for (int i = 0; i < N; ++i) {
-        t.tokens[i] = toks[i];
-        t.parent[i] = par[i];
-        t.depth[i] = dep[i];
-        t.position_ids[i] = BASE + dep[i];
+        t.tokens[i] = 101 + i;
+        t.parent[i] = pars[which][i];
+        t.depth[i] = deps[which][i];
+        t.position_ids[i] = t.base_pos + deps[which][i];
         t.path_indices[i] = i;
     }
     return t;
@@ -72,11 +85,12 @@ TreeSpec make_spec() {
 
 } // namespace
 
-int main() {
-    std::mt19937 rng(1234);
+int run_case(int which) {
+    std::mt19937 rng(1234 + which);
     auto rnd = [&]() { return std::uniform_real_distribution<float>(-1.f, 1.f)(rng); };
 
-    TreeSpec spec = make_spec();
+    TreeSpec spec = make_spec(which);
+    const int BASE = spec.base_pos;
 
     // anc_map: node -> ancestor node index at each path depth
     std::vector<int32_t> anc(N * 32, 0), parent(N), pos(N);
@@ -191,12 +205,12 @@ int main() {
     ring1_k.get(h_r1k.data(), ring_q); ring1_ks.get(h_r1ks.data(), ring_s);
     for (int kvh = 0; kvh < NKV; ++kvh) {
         cmp("anc_k row3", h_anc_k.data() + (size_t(tnode) * NKV + kvh) * HD,
-            h_r1k.data() + (size_t(kvh) * MAXSEQ + BASE + 2) * HD, HD);
+            h_r1k.data() + (size_t(kvh) * MAXSEQ + BASE + spec.depth[tnode]) * HD, HD);
     }
     std::vector<__half> h_anc_ks(N * NKV * 8);
     anc_ks.get(h_anc_ks.data(), h_anc_ks.size());
     cmp("anc_ks row3", h_anc_ks.data() + (size_t(tnode) * NKV + 0) * 8,
-        h_r1ks.data() + (size_t(0) * MAXSEQ + BASE + 2) * 8, 8 * sizeof(__half));
+        h_r1ks.data() + (size_t(0) * MAXSEQ + BASE + spec.depth[tnode]) * 8, 8 * sizeof(__half));
 
     std::vector<float> ho_r(N * NHEAD * HD), ho_n(N * NHEAD * HD);
     out_ref.get(ho_r.data(), ho_r.size()); out_new.get(ho_n.data(), ho_n.size());
@@ -229,6 +243,16 @@ int main() {
         }
     if (!pod) std::printf("  part_o identical\n");
 
-    std::printf("%s\n", fails ? "FAILED" : "ALL PASS");
-    return fails ? 1 : 0;
+    std::printf("case %d: %s\n", which, fails ? "FAILED" : "ALL PASS");
+    return fails;
+}
+
+int main() {
+    int total = 0;
+    for (int c = 0; c < 5; ++c) {
+        fails = 0;
+        total += run_case(c);
+    }
+    std::printf("%s\n", total ? "FAILED" : "ALL PASS");
+    return total ? 1 : 0;
 }
