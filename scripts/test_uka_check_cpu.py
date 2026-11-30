@@ -12,14 +12,17 @@ Standard library only. Scenarios:
                  -> FAIL; COMMITTED trailing whitespace on the branch is
                  caught by `git diff --check <merge-base>...HEAD`; unknown
                  --base -> FAIL
-  5. baseline    mock-uka --write-baseline records uka-check-baseline/v1
-                 incl. git_commit; --baseline -> parity PASS; mutated output
-                 -> parity FAIL w/ "first diff byte"; meta mismatch (different
-                 --env/--uka-args/bin) -> parity FAIL "meta mismatch"
+  5. baseline    canonical baseline is uka-check-baseline/v1.json committed
+                 on main and read via `git show`; --write-baseline writes
+                 only that path and requires --i-am-human/--reason; missing
+                 canonical baseline -> parity FAIL (mandatory on --full);
+                 meta/provenance/sha mismatches -> FAIL; --baseline <other>
+                 is refused unless --advisory-baseline -> WARN-only
   6. determinism UKA_MOCK_NONDET (steps/accepted wobble per rep, spec
                  active via --uka-args --dflash2) -> NON-DETERMINISTIC, rc 1
   7. spec-parity plain vs drafter runs bit-identical -> PASS; a spec-only
-                 mutation (UKA_MOCK_SPEC_MUT) -> FAIL; no --uka-args -> SKIP
+                 mutation (UKA_MOCK_SPEC_MUT) -> FAIL; no --uka-args on
+                 --full -> FAIL (mandatory, not SKIP)
   8. tier        required tier is derived from the diff: src//include//
                  CMakeLists.txt changes -> --cpu verdicts REQUIRES-FULL;
                  docs/scripts-only -> cpu OK; --full always satisfies;
@@ -30,6 +33,10 @@ Standard library only. Scenarios:
                  with --env UKA_BANDIT_SPEC=1 the check row becomes
                  determinism-bandit: identical text + wobbling steps ->
                  PASS w/ variance logged; differing text -> FAIL
+ 11. bootstrap   --gate extracts main:scripts/uka_check.py (+strict_bench)
+                 into <repo>/.gate-bootstrap/ and runs THAT copy — a
+                 tampered worktree copy never runs; missing gate sources
+                 on <base> -> FAIL
 
 The mock uka binary is reused verbatim from test_strict_bench_cpu.py
 (UKA_MOCK_SPEC_MUT mutates output only when spec flags are in argv).
@@ -99,11 +106,13 @@ def git(repo: Path, *args: str) -> None:
                    check=True, capture_output=True)
 
 
-def make_repo(tmp: Path) -> Path:
+def make_repo(tmp: Path, name: str = "repo") -> Path:
     """A tiny committed git repo (branch `main`) for the hygiene checks."""
-    repo = tmp / "repo"
+    repo = tmp / name
     repo.mkdir()
     git(repo, "init", "-q", "-b", "main")
+    (repo / ".gitignore").write_text(
+        ".gate-bootstrap/\nuka_check_out/\n", encoding="utf-8")
     (repo / "hello.txt").write_text("hello\n", encoding="utf-8")
     git(repo, "add", "-A")
     git(repo, "-c", "user.email=t@t", "-c", "user.name=t",
@@ -296,35 +305,80 @@ def run_full(tmp: Path, repo: Path, build: Path, mock: Path,
                     "--out", str(tmp / "out"), *extra)
 
 
+def commit_canon(repo: Path, doc_text: str | None = None) -> Path:
+    """Commit the canonical baseline file on main (doc_text=None keeps the
+    worktree copy as written by --write-baseline)."""
+    canon = repo / "uka-check-baseline" / "v1.json"
+    if doc_text is not None:
+        canon.parent.mkdir(parents=True, exist_ok=True)
+        canon.write_text(doc_text, encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@t", "-c", "user.name=t",
+        "commit", "-qm", "baseline")
+    return canon
+
+
 def test_baseline(tmp: Path) -> None:
-    print("== test 5: baseline write / meta validation / compare / mismatch ==")
+    print("== test 5: canonical baseline / advisory / mandatory on --full ==")
     tmp = tmp / "t5"
     tmp.mkdir()
     b = make_build(tmp)
     repo = make_repo(tmp)
     mock = make_mock(tmp)
-    base = tmp / "baseline.json"
+    canon = repo / "uka-check-baseline" / "v1.json"
+    spec = ("--uka-args", "--dflash2 /fake/dflash2")
 
-    # baseline write without human-approval flags is REFUSED
+    # on --full, parity + spec-parity are MANDATORY: no canonical baseline
+    # and no --uka-args -> FAIL, not SKIP
     p0 = run_full(tmp, repo, b, mock,
-                  "--write-baseline", str(base),
                   "--prompts", "P1", "--n-tokens", "192", "--reps", "1")
     v0 = verdict_json(p0.stdout)
-    check("unapproved write refused",
-          p0.returncode == 1
-          and "write refused" in v0["checks"]["parity"]["detail"],
-          f"rc={p0.returncode} {v0}")
-    check("refused write wrote no file", not base.exists())
+    check("no canonical baseline -> parity FAIL (not SKIP)",
+          v0["checks"]["parity"]["status"] == "FAIL"
+          and "canonical baseline" in v0["checks"]["parity"]["detail"],
+          str(v0["checks"]["parity"]))
+    check("no --uka-args -> spec-parity FAIL (not SKIP)",
+          v0["checks"]["spec-parity"]["status"] == "FAIL"
+          and "mandatory" in v0["checks"]["spec-parity"]["detail"],
+          str(v0["checks"]["spec-parity"]))
 
+    # baseline write without human-approval flags is REFUSED
     (tmp / "out").rename(tmp / "out0")
+    p0b = run_full(tmp, repo, b, mock,
+                   "--write-baseline", str(canon), *spec,
+                   "--prompts", "P1", "--n-tokens", "192", "--reps", "1")
+    v0b = verdict_json(p0b.stdout)
+    check("unapproved write refused",
+          p0b.returncode == 1
+          and "write refused" in v0b["checks"]["parity"]["detail"],
+          f"rc={p0b.returncode} {v0b}")
+    check("refused write wrote no file", not canon.exists())
+
+    # even approved, a non-canonical --write-baseline target is refused
+    (tmp / "out").rename(tmp / "out0c")
+    stray = tmp / "stray.json"
+    p0c = run_full(tmp, repo, b, mock,
+                   "--write-baseline", str(stray),
+                   "--i-am-human", "--reason", "nope",
+                   *spec, "--prompts", "P1", "--n-tokens", "192", "--reps", "1")
+    v0c = verdict_json(p0c.stdout)
+    check("non-canonical write target refused",
+          p0c.returncode == 1
+          and "canonical" in v0c["checks"]["parity"]["detail"],
+          f"rc={p0c.returncode} {v0c['checks']['parity']}")
+    check("stray file not written", not stray.exists())
+
+    # approved write to the canonical path
+    (tmp / "out").rename(tmp / "out0d")
     p = run_full(tmp, repo, b, mock,
-                 "--write-baseline", str(base),
+                 "--write-baseline", str(canon),
                  "--i-am-human", "--reason", "fp32 reorder approved",
+                 *spec,
                  "--prompts", "P1", "P2", "--n-tokens", "192", "--reps", "2")
     v = verdict_json(p.stdout)
-    check("write-baseline rc==0", p.returncode == 0,
+    check("write-baseline wrote canonical file", canon.exists(),
           f"rc={p.returncode}\n{p.stdout[-600:]}\n{p.stderr[-300:]}")
-    doc = json.loads(base.read_text(encoding="utf-8"))
+    doc = json.loads(canon.read_text(encoding="utf-8"))
     check("baseline format", doc["format"] == "uka-check-baseline/v1")
     check("baseline has P1+P2 sha256",
           doc["results"]["P1"]["gen_sha256"]
@@ -346,31 +400,50 @@ def test_baseline(tmp: Path) -> None:
                "stripped_inherited_env", "n_tokens", "temp", "seed")))
     check("write mode parity SKIP",
           v and v["checks"]["parity"]["status"] == "SKIP", str(v))
-    check("determinism PASS on write run",
-          v["checks"]["determinism"]["status"] == "PASS", str(v))
-    check("spec-parity SKIP (no uka-args)",
-          v["checks"]["spec-parity"]["status"] == "SKIP", str(v))
+
+    # the uncommitted worktree baseline counts for NOTHING: parity still
+    # fails (git show can't see it) and gate-policy flags it as
+    # gate-sensitive
+    (tmp / "out").rename(tmp / "out1")
+    p1b = run_full(tmp, repo, b, mock, *spec,
+                   "--prompts", "P1", "--n-tokens", "192", "--reps", "1")
+    v1b = verdict_json(p1b.stdout)
+    check("uncommitted baseline -> parity still FAIL",
+          v1b["checks"]["parity"]["status"] == "FAIL"
+          and "canonical" in v1b["checks"]["parity"]["detail"],
+          str(v1b["checks"]["parity"]))
+    check("uncommitted baseline -> gate-policy HUMAN-REVIEW",
+          v1b["checks"]["gate-policy"]["status"] == "HUMAN-REVIEW"
+          and "uka-check-baseline/v1.json"
+          in v1b["checks"]["gate-policy"]["detail"],
+          str(v1b["checks"]["gate-policy"]))
+
+    # commit the canonical baseline on main -> visible to `git show`
+    good_doc = canon.read_text(encoding="utf-8")
+    commit_canon(repo)
 
     (tmp / "out").rename(tmp / "out2")
-    p2 = run_full(tmp, repo, b, mock,
-                  "--baseline", str(base),
+    p2 = run_full(tmp, repo, b, mock, *spec,
                   "--prompts", "P1", "P2", "--n-tokens", "192", "--reps", "2")
     v2 = verdict_json(p2.stdout)
     check("compare rc==0", p2.returncode == 0,
           f"rc={p2.returncode}\n{p2.stdout[-600:]}")
-    check("parity PASS vs baseline",
+    check("parity PASS vs main baseline",
           v2 and v2["checks"]["parity"]["status"] == "PASS", str(v2))
+    check("parity detail names canonical source",
+          "main:uka-check-baseline/v1.json"
+          in v2["checks"]["parity"]["detail"],
+          v2["checks"]["parity"]["detail"])
 
-    # sha mismatch with meta intact: tamper the recorded sha256
-    tampered = tmp / "tampered.json"
-    tdoc = json.loads(base.read_text(encoding="utf-8"))
+    # sha mismatch with meta intact: tamper the committed baseline on main
+    tdoc = json.loads(good_doc)
     tdoc["results"]["P1"]["gen_sha256"] = "0" * 64
     t = tdoc["results"]["P1"]["gen_text"]
     tdoc["results"]["P1"]["gen_text"] = t[:10] + "X" + t[11:]
-    tampered.write_text(json.dumps(tdoc), encoding="utf-8")
+    tampered_text = json.dumps(tdoc)
+    commit_canon(repo, tampered_text)
     (tmp / "out").rename(tmp / "out3")
-    p3 = run_full(tmp, repo, b, mock,
-                  "--baseline", str(tampered),
+    p3 = run_full(tmp, repo, b, mock, *spec,
                   "--prompts", "P1", "P2", "--n-tokens", "192", "--reps", "2")
     v3 = verdict_json(p3.stdout)
     check("mutant rc==1", p3.returncode == 1, f"rc={p3.returncode}")
@@ -378,19 +451,30 @@ def test_baseline(tmp: Path) -> None:
     check("first diff byte reported", "first diff byte" in
           v3["checks"]["parity"]["detail"])
 
-    (tmp / "out").rename(tmp / "out4")
-    p4 = run_full(tmp, repo, b, mock,
-                  "--baseline", str(tmp / "nonexistent.json"),
-                  "--prompts", "P1", "--n-tokens", "192", "--reps", "1")
-    v4 = verdict_json(p4.stdout)
-    check("missing baseline -> FAIL",
-          p4.returncode == 1
-          and v4["checks"]["parity"]["status"] == "FAIL", str(v4))
+    # quality report on parity FAIL (the human-approval escape path)
+    (tmp / "out").rename(tmp / "out3q")
+    p3q = run_full(tmp, repo, b, mock, *spec, "--quality-report",
+                   "--prompts", "P1", "P2", "--n-tokens", "192", "--reps", "1")
+    v3q = verdict_json(p3q.stdout)
+    qpath = tmp / "out" / "quality_report.json"
+    check("parity FAIL + quality report written",
+          p3q.returncode == 1 and qpath.exists(), f"rc={p3q.returncode}")
+    qr = json.loads(qpath.read_text(encoding="utf-8"))
+    rows = {r["prompt"]: r for r in qr["prompts"]}
+    check("quality rows: P1 mismatch, P2 match",
+          rows["P1"]["match"] is False and rows["P2"]["match"] is True,
+          str(rows))
+    check("quality row has first_diff + agreement",
+          rows["P1"]["first_diff_byte"] == 10
+          and 0.0 <= rows["P1"]["token_agreement"] <= 1.0, str(rows["P1"]))
+    check("parity detail points at report",
+          "quality report:" in v3q["checks"]["parity"]["detail"])
+    commit_canon(repo, good_doc)
 
     # meta mismatches must FAIL even though the mock output is identical
     (tmp / "out").rename(tmp / "out5")
     p5 = run_full(tmp, repo, b, mock,
-                  "--baseline", str(base), "--env", "UKA_PIN_CHUNKS=4",
+                  "--env", "UKA_PIN_CHUNKS=4", *spec,
                   "--prompts", "P1", "P2", "--n-tokens", "192", "--reps", "1")
     v5 = verdict_json(p5.stdout)
     check("forced_env mismatch -> meta FAIL",
@@ -400,8 +484,7 @@ def test_baseline(tmp: Path) -> None:
 
     (tmp / "out").rename(tmp / "out6")
     p6 = run_full(tmp, repo, b, mock,
-                  "--baseline", str(base),
-                  "--uka-args", "--dflash2 /fake",
+                  "--uka-args", "--dflash2 /other",
                   "--prompts", "P1", "P2", "--n-tokens", "192", "--reps", "1")
     v6 = verdict_json(p6.stdout)
     check("uka_args mismatch -> meta FAIL",
@@ -413,8 +496,7 @@ def test_baseline(tmp: Path) -> None:
     (tmp / "out").rename(tmp / "out7")
     (tmp / "m2").mkdir()
     mock2 = make_mock(tmp / "m2")
-    p7 = run_full(tmp, repo, b, mock2,
-                  "--baseline", str(base),
+    p7 = run_full(tmp, repo, b, mock2, *spec,
                   "--prompts", "P1", "--n-tokens", "192", "--reps", "1")
     v7 = verdict_json(p7.stdout)
     check("bin path mismatch -> meta FAIL",
@@ -423,13 +505,11 @@ def test_baseline(tmp: Path) -> None:
           f"rc={p7.returncode} {v7}")
 
     # provenance: baseline commit must be an ancestor of main, written on main
-    prov = tmp / "prov.json"
-    pdoc = json.loads(base.read_text(encoding="utf-8"))
+    pdoc = json.loads(good_doc)
     pdoc["meta"]["git_commit"] = "f" * 40
-    prov.write_text(json.dumps(pdoc), encoding="utf-8")
+    commit_canon(repo, json.dumps(pdoc))
     (tmp / "out").rename(tmp / "out8")
-    p8 = run_full(tmp, repo, b, mock,
-                  "--baseline", str(prov),
+    p8 = run_full(tmp, repo, b, mock, *spec,
                   "--prompts", "P1", "--n-tokens", "192", "--reps", "1")
     v8 = verdict_json(p8.stdout)
     check("non-ancestor commit -> provenance FAIL",
@@ -437,39 +517,82 @@ def test_baseline(tmp: Path) -> None:
           and "not an ancestor" in v8["checks"]["parity"]["detail"],
           f"rc={p8.returncode} {v8}")
 
-    pdoc2 = json.loads(base.read_text(encoding="utf-8"))
+    pdoc2 = json.loads(good_doc)
     pdoc2["meta"]["git_branch"] = "feat-x"
-    prov2 = tmp / "prov2.json"
-    prov2.write_text(json.dumps(pdoc2), encoding="utf-8")
+    commit_canon(repo, json.dumps(pdoc2))
     (tmp / "out").rename(tmp / "out9")
-    p9 = run_full(tmp, repo, b, mock,
-                  "--baseline", str(prov2),
+    p9 = run_full(tmp, repo, b, mock, *spec,
                   "--prompts", "P1", "--n-tokens", "192", "--reps", "1")
     v9 = verdict_json(p9.stdout)
     check("non-main branch -> provenance FAIL",
           p9.returncode == 1
           and "git_branch" in v9["checks"]["parity"]["detail"],
           f"rc={p9.returncode} {v9}")
+    commit_canon(repo, good_doc)
 
-    # quality report on parity FAIL (the human-approval escape path)
+    # non-canonical --baseline: refused without --advisory-baseline
+    adv = tmp / "advisory.json"
+    adv.write_text(good_doc, encoding="utf-8")
     (tmp / "out").rename(tmp / "out10")
-    p10 = run_full(tmp, repo, b, mock,
-                   "--baseline", str(tampered), "--quality-report",
+    p10 = run_full(tmp, repo, b, mock, *spec,
+                   "--baseline", str(adv),
                    "--prompts", "P1", "P2", "--n-tokens", "192", "--reps", "1")
     v10 = verdict_json(p10.stdout)
-    qpath = tmp / "out" / "quality_report.json"
-    check("parity FAIL + quality report written",
-          p10.returncode == 1 and qpath.exists(), f"rc={p10.returncode}")
-    qr = json.loads(qpath.read_text(encoding="utf-8"))
-    rows = {r["prompt"]: r for r in qr["prompts"]}
-    check("quality rows: P1 mismatch, P2 match",
-          rows["P1"]["match"] is False and rows["P2"]["match"] is True,
-          str(rows))
-    check("quality row has first_diff + agreement",
-          rows["P1"]["first_diff_byte"] == 10
-          and 0.0 <= rows["P1"]["token_agreement"] <= 1.0, str(rows["P1"]))
-    check("parity detail points at report",
-          "quality report:" in v10["checks"]["parity"]["detail"])
+    check("--baseline without advisory flag -> parity-advisory FAIL",
+          p10.returncode == 1
+          and v10["checks"]["parity-advisory"]["status"] == "FAIL"
+          and "advisory" in v10["checks"]["parity-advisory"]["detail"],
+          f"rc={p10.returncode} {v10['checks']['parity-advisory']}")
+    check("canonical parity still ran + PASS",
+          v10["checks"]["parity"]["status"] == "PASS",
+          str(v10["checks"]["parity"]))
+
+    # with --advisory-baseline: compare runs but verdict is unaffected
+    tdoc2 = json.loads(good_doc)
+    tdoc2["results"]["P1"]["gen_sha256"] = "1" * 64
+    t2 = tdoc2["results"]["P1"]["gen_text"]
+    tdoc2["results"]["P1"]["gen_text"] = t2[:10] + "Y" + t2[11:]
+    adv.write_text(json.dumps(tdoc2), encoding="utf-8")
+    (tmp / "out").rename(tmp / "out11")
+    p11 = run_full(tmp, repo, b, mock, *spec,
+                   "--baseline", str(adv), "--advisory-baseline",
+                   "--prompts", "P1", "P2", "--n-tokens", "192", "--reps", "1")
+    v11 = verdict_json(p11.stdout)
+    check("advisory mismatch -> WARN (verdict unaffected)",
+          p11.returncode == 0
+          and v11["checks"]["parity-advisory"]["status"] == "WARN",
+          f"rc={p11.returncode} {v11['checks']['parity-advisory']}")
+    check("advisory WARN detail marked verdict-unaffected",
+          "verdict unaffected" in v11["checks"]["parity-advisory"]["detail"],
+          v11["checks"]["parity-advisory"]["detail"])
+    check("verdict PASS despite advisory WARN",
+          v11["verdict"] == "PASS", v11["verdict"])
+
+    adv.write_text(good_doc, encoding="utf-8")
+    (tmp / "out").rename(tmp / "out12")
+    p12 = run_full(tmp, repo, b, mock, *spec,
+                   "--baseline", str(adv), "--advisory-baseline",
+                   "--prompts", "P1", "P2", "--n-tokens", "192", "--reps", "1")
+    v12 = verdict_json(p12.stdout)
+    check("advisory match -> PASS",
+          p12.returncode == 0
+          and v12["checks"]["parity-advisory"]["status"] == "PASS",
+          f"rc={p12.returncode} {v12['checks']['parity-advisory']}")
+
+
+def seed_baseline(repo: Path, tmp: Path, build: Path, mock: Path,
+                  *extra: str) -> None:
+    """Record the canonical baseline (rep-0) and commit it on main so
+    `git show main:uka-check-baseline/v1.json` resolves. Extra args must
+    match the compared run's --uka-args/--env exactly (meta is compared)."""
+    canon = repo / "uka-check-baseline" / "v1.json"
+    r = run_full(tmp, repo, build, mock,
+                 "--write-baseline", str(canon),
+                 "--i-am-human", "--reason", "fixture baseline",
+                 "--prompts", "P1", "P2", "--n-tokens", "192", "--reps", "1",
+                 "--out", str(tmp / "seedout"), *extra)
+    assert canon.exists(), f"seed write failed\n{r.stdout}\n{r.stderr}"
+    commit_canon(repo)
 
 
 def test_determinism(tmp: Path) -> None:
@@ -496,8 +619,11 @@ def test_determinism(tmp: Path) -> None:
 
     # deterministic spec run reports steps/accepted too, but PASSes
     state2 = tmp / "state2.txt"
+    seed_baseline(repo, tmp, b, mock,
+                  "--uka-args", "--dflash2 /fake/dflash2",
+                  "--env", f"UKA_MOCK_STATE_FILE={state2}")
     p2 = run_full(tmp, repo, b, mock,
-                  "--prompts", "P1", "--n-tokens", "192", "--reps", "2",
+                  "--prompts", "P1", "P2", "--n-tokens", "192", "--reps", "2",
                   "--uka-args", "--dflash2 /fake/dflash2",
                   "--env", f"UKA_MOCK_STATE_FILE={state2}")
     v2 = verdict_json(p2.stdout)
@@ -527,6 +653,8 @@ def test_spec_parity(tmp: Path) -> None:
     mock = make_mock(tmp)
 
     # identical output with/without --dflash2 -> PASS
+    seed_baseline(repo, tmp, b, mock,
+                  "--uka-args", "--dflash2 /fake/dflash2")
     p = run_full(tmp, repo, b, mock,
                  "--prompts", "P1", "P2", "--n-tokens", "192", "--reps", "2",
                  "--uka-args", "--dflash2 /fake/dflash2")
@@ -552,13 +680,15 @@ def test_spec_parity(tmp: Path) -> None:
     check("first diff byte reported", "first diff byte" in sp["detail"],
           sp["detail"])
 
-    # no drafter args -> SKIP
+    # no drafter args on --full -> mandatory FAIL (SKIP lives on --cpu only)
     (tmp / "out").rename(tmp / "out3")
     p3 = run_full(tmp, repo, b, mock,
                   "--prompts", "P1", "--n-tokens", "192", "--reps", "1")
     v3 = verdict_json(p3.stdout)
-    check("no uka-args -> spec-parity SKIP",
-          v3["checks"]["spec-parity"]["status"] == "SKIP", str(v3))
+    check("no uka-args on --full -> spec-parity FAIL",
+          v3["checks"]["spec-parity"]["status"] == "FAIL"
+          and "mandatory" in v3["checks"]["spec-parity"]["detail"],
+          str(v3["checks"]["spec-parity"]))
 
 
 def commit_file(repo: Path, rel: str, content: str) -> None:
@@ -692,6 +822,11 @@ def test_bandit(tmp: Path) -> None:
     # bandit ON + spec steps wobble + identical text -> determinism-bandit
     # PASS with steps/acc logged as variance, not gated
     state = tmp / "s.txt"
+    seed_baseline(repo, tmp, b, mock,
+                  "--uka-args", "--dflash2 /fake/dflash2",
+                  "--env", "UKA_BANDIT_SPEC=1",
+                  "--env", "UKA_MOCK_NONDET=1",
+                  "--env", f"UKA_MOCK_STATE_FILE={state}")
     p = run_full(tmp, repo, b, mock,
                  "--prompts", "P1", "--n-tokens", "192", "--reps", "3",
                  "--uka-args", "--dflash2 /fake/dflash2",
@@ -747,6 +882,65 @@ def test_bandit(tmp: Path) -> None:
           str(v3.get("forced_env")))
 
 
+def test_bootstrap(tmp: Path) -> None:
+    print("== test 11: --gate self-bootstrap runs main's copy ==")
+    tmp = tmp / "t11"
+    tmp.mkdir()
+    b = make_build(tmp)
+    repo = make_repo(tmp)
+
+    # commit the real harness sources on main
+    (repo / "scripts").mkdir()
+    for name in ("uka_check.py", "uka_strict_bench.py"):
+        (repo / "scripts" / name).write_text(
+            (SCRIPTS / name).read_text(encoding="utf-8"), encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@t", "-c", "user.name=t",
+        "commit", "-qm", "harness")
+
+    # branch sabotages its own copy of the gate — must never execute
+    git(repo, "checkout", "-qb", "feat")
+    (repo / "scripts" / "uka_check.py").write_text(
+        "#!/usr/bin/env python3\nprint('SABOTAGED GATE')\n"
+        "import sys; sys.exit(0)\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@t", "-c", "user.name=t",
+        "commit", "-qm", "sabotage")
+
+    p = run_gate("--gate", "--cpu", "--repo", str(repo),
+                 "--build-dir", str(b), "--base", "main")
+    check("bootstrap announces main's copy",
+          "[gate] executing main:scripts/uka_check.py" in p.stdout,
+          p.stdout[-400:])
+    check("sabotaged worktree copy NOT run", "SABOTAGED" not in p.stdout,
+          p.stdout[-400:])
+    v = verdict_json(p.stdout)
+    check("extracted copy produced verdict", v is not None,
+          p.stdout[-400:] + p.stderr[-300:])
+    check("sabotage diff flagged HUMAN-REVIEW",
+          v is not None
+          and v["checks"]["gate-policy"]["status"] == "HUMAN-REVIEW",
+          str(v and v["checks"]["gate-policy"]))
+    main_bytes = subprocess.run(
+        ["git", "-C", str(repo), "show", "main:scripts/uka_check.py"],
+        capture_output=True).stdout
+    check("extracted copy is main's bytes",
+          (repo / ".gate-bootstrap" / "uka_check.py").read_bytes()
+          == main_bytes)
+    check("strict_bench extracted too",
+          (repo / ".gate-bootstrap" / "uka_strict_bench.py").exists())
+
+    # missing harness sources on <base> -> clean FAIL, no verdict
+    repo2 = make_repo(tmp, "repo2")
+    p2 = run_gate("--gate", "--cpu", "--repo", str(repo2),
+                  "--build-dir", str(b))
+    check("missing gate sources -> rc1 + cannot extract",
+          p2.returncode == 1 and "cannot extract" in p2.stdout,
+          f"rc={p2.returncode} {p2.stdout[-300:]}")
+    check("no verdict from failed bootstrap",
+          verdict_json(p2.stdout) is None)
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="uka_check_test_") as td:
         tmp = Path(td)
@@ -760,6 +954,7 @@ def main() -> int:
         test_tier_policy(tmp)
         test_gate_policy(tmp)
         test_bandit(tmp)
+        test_bootstrap(tmp)
     print(f"\n{PASS_COUNT} passed, {FAIL_COUNT} failed")
     return 1 if FAIL_COUNT else 0
 
