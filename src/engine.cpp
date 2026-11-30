@@ -6759,7 +6759,6 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         hipEventRecord(ev, st);
         while (hipEventQuery(ev) == hipErrorNotReady) _mm_pause();
     };
-
     // Tree verify never writes the committed KV ring directly.
     decode_index_valid_ = false;
 
@@ -6829,33 +6828,33 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         dense_mm(lw.hc_attn_down,   vb_xn_, vb_lo_,      hc_lr,  hc_dim);
         kernels::launch_gr_down_silu_batch(vb_lo_, N, hc_lr, hc, ps);
         dense_mm(lw.hc_attn_up,     vb_lo_, vb_gate_hc_, hc_dim, hc_lr);
-        kernels::launch_gr_pre_gated_batch(vb_xn_, vb_gate_hc_, vb_mixed_, N, H, hc, ps);
-        dense_mm(lw.hc_attn_inject, vb_xn_, vb_inj_,     hc,     hc_dim);
-        kernels::launch_f32_to_fp16_batch(vb_mixed_, e_x, N * H, ps);
+        kernels::launch_gr_pre_gated_batch_fp16(vb_xn_, vb_gate_hc_, vb_mixed_, e_x, N, H, hc, ps);
+        dense_mm(lw.hc_attn_inject, vb_xn_, vb_inj_, hc, hc_dim);
         if (lw.is_qsa) {
             const int n_head = static_cast<int>(cfg.head_count);
             const int n_kv   = static_cast<int>(cfg.head_count_kv);
             const int hd     = static_cast<int>(cfg.key_length);
             const int pos0   = spec.base_pos;
             if (!exl3_mm(lw.attn_k, e_x, vb_kraw_, N) || !exl3_mm(lw.attn_v, e_x, vb_vraw_, N)) return false;
-            if (!exl3_mm(lw.attn_q, e_x, vb_qfull_, N)) return false;
             if (kv_int8_) {
                 kernels::launch_tree_qsa_k_norm_rope_append_q8(spec, vb_kraw_, vb_vraw_, static_cast<const float*>(lw.attn_k_norm.ptr),
                                                                v_qsa_kt_q8_[l], v_qsa_kt_sc_[l], v_qsa_vt_q8_[l], v_qsa_vt_sc_[l],
                                                                n_kv, hd, static_cast<int>(cfg.rope_dim), cfg.rope_freq_base, eps, ps);
-                kernels::launch_tree_qsa_q_norm_rope(spec, vb_qfull_, static_cast<const float*>(lw.attn_q_norm.ptr), vb_qfp16_,
-                                                     n_head, hd, static_cast<int>(cfg.rope_dim), cfg.rope_freq_base, eps, ps);
+            } else {
+                kernels::launch_tree_qsa_k_norm_rope_append(spec, vb_kraw_, vb_vraw_, static_cast<const float*>(lw.attn_k_norm.ptr),
+                                                            v_qsa_kt_[l], v_qsa_vt_[l],
+                                                            n_kv, hd, static_cast<int>(cfg.rope_dim), cfg.rope_freq_base, eps, ps);
+            }
+            if (!exl3_mm(lw.attn_q, e_x, vb_qfull_, N)) return false;
+            kernels::launch_tree_qsa_q_norm_rope(spec, vb_qfull_, static_cast<const float*>(lw.attn_q_norm.ptr), vb_qfp16_,
+                                                 n_head, hd, static_cast<int>(cfg.rope_dim), cfg.rope_freq_base, eps, ps);
+            if (kv_int8_) {
                 kernels::launch_tree_qsa_attn_gated_q8(spec, vb_qfp16_, vb_qfull_,
                                                        k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
                                                        v_qsa_kt_q8_[l], v_qsa_kt_sc_[l], v_qsa_vt_q8_[l], v_qsa_vt_sc_[l],
                                                        vb_attn_, n_head, n_kv, hd, pos0, max_seq_,
                                                        1.0f / std::sqrt(float(hd)), ps);
             } else {
-                kernels::launch_tree_qsa_k_norm_rope_append(spec, vb_kraw_, vb_vraw_, static_cast<const float*>(lw.attn_k_norm.ptr),
-                                                            v_qsa_kt_[l], v_qsa_vt_[l],
-                                                            n_kv, hd, static_cast<int>(cfg.rope_dim), cfg.rope_freq_base, eps, ps);
-                kernels::launch_tree_qsa_q_norm_rope(spec, vb_qfull_, static_cast<const float*>(lw.attn_q_norm.ptr), vb_qfp16_,
-                                                     n_head, hd, static_cast<int>(cfg.rope_dim), cfg.rope_freq_base, eps, ps);
                 kernels::launch_tree_qsa_attn_gated(spec, vb_qfp16_, vb_qfull_,
                                                     k_cache_[l], v_cache_[l], v_qsa_kt_[l], v_qsa_vt_[l],
                                                     vb_attn_, n_head, n_kv, hd, pos0, max_seq_,
@@ -6864,16 +6863,16 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
             kernels::launch_f32_to_fp16_batch(vb_attn_, e_x, N * n_head * hd, ps);
             if (!exl3_mm(lw.attn_output, e_x, vb_bout_, N)) return false;
         } else {
-            if (!exl3_mm(lw.attn_qkv, e_x, vb_qkv_, N)) return false;
-            if (!exl3_mm(lw.attn_gate, e_x, vb_z_, N)) return false;
-            // Save the raw conv inputs per layer: launch_treewy_commit_conv
-            // replays the accepted path's windows from these rows.
-            hipMemcpyAsync(v_gdn_qkv_[l], vb_qkv_, size_t(N) * 10240 * sizeof(float), hipMemcpyDeviceToDevice, ps);
             kernels::launch_gdn_fused_ab_gate_batch(static_cast<const float*>(lw.ssm_alpha.ptr),
                                                     static_cast<const float*>(lw.ssm_beta.ptr),
                                                     static_cast<const float*>(lw.ssm_dt_bias.ptr),
                                                     static_cast<const float*>(lw.ssm_a.ptr),
                                                     vb_mixed_, vb_beta_, vb_ggate_, h_v, H, N, ps);
+            if (!exl3_mm(lw.attn_gate, e_x, vb_z_, N)) return false;
+            // The QKV GEMV writes the conv-input rows directly: the old
+            // vb_qkv_ -> v_gdn_qkv_ copy is unnecessary since nothing else
+            // consumes vb_qkv_.
+            if (!exl3_mm(lw.attn_qkv, e_x, v_gdn_qkv_[l], N)) return false;
             float* ts = v_tree_gdn_[l];
             float* tu = ts + size_t(N) * h_v * (1 + 2 * N);
             float* tp = tu + size_t(N) * V;
@@ -6895,19 +6894,18 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         dense_mm(lw.hc_ffn_down, vb_xn_, vb_lo_,      hc_lr,  hc_dim);
         kernels::launch_gr_down_silu_batch(vb_lo_, N, hc_lr, hc, ps);
         dense_mm(lw.hc_ffn_up,   vb_lo_, vb_gate_hc_, hc_dim, hc_lr);
-        kernels::launch_gr_pre_gated_batch(vb_xn_, vb_gate_hc_, vb_mixed_, N, H, hc, ps);
+        kernels::launch_gr_pre_gated_batch_fp16(vb_xn_, vb_gate_hc_, vb_mixed_, vb_xfp16_, N, H, hc, ps);
 
         dense_mm(lw.ffn_gate_inp, vb_mixed_, vb_rlogits_, n_exp, H);
         kernels::launch_router_top10_batch(vb_rlogits_, v_to_d0(vs_rids_), v_to_d0(vs_rw_),
                                            N, n_exp, k_used, ps);
-        kernels::launch_f32_to_fp16_batch(vb_mixed_, vb_xfp16_, N * H, ps);
-        hipMemcpyAsync(sh_x_fp16, vb_xfp16_, size_t(N) * H * sizeof(__half), hipMemcpyDeviceToHost, ps);
 
+        // ev_primary_ covers rids/rw *and* the vb_xfp16_ rows, so after the
+        // host sync below a cold-side D2H on hs may pull x directly.
         hipEventRecord(ev_primary_, ps);
         dense_mm(lw.hc_ffn_inject, vb_xn_, vb_inj_, hc, hc_dim);
         if (!exl3_mm(lw.ffn_gate_shexp, vb_xfp16_, vb_sh_g_, N) || !exl3_mm(lw.ffn_up_shexp, vb_xfp16_, vb_sh_u_, N)) return false;
-        kernels::launch_swiglu(vb_sh_g_, vb_sh_u_, vb_sh_g_, N * FFN, ps);
-        kernels::launch_f32_to_fp16_batch(vb_sh_g_, e_x, N * FFN, ps);
+        kernels::launch_swiglu_fp16(vb_sh_g_, vb_sh_u_, vb_sh_g_, e_x, N * FFN, ps);
         if (!exl3_mm(lw.ffn_down_shexp, e_x, vb_sh_out_, N)) return false;
         kernels::launch_shared_gate_scale_batch(vb_mixed_, static_cast<const float*>(lw.ffn_gate_inp_shexp.ptr), vb_sh_out_, N, H, ps);
         hipEventSynchronize(ev_primary_);
@@ -7013,10 +7011,13 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                 }
             }
         }
-
         if (n_cold_t > 0) {
             if (!rt_.has_helper()) { err = "EXL3 cold experts require the 8060S helper"; return false; }
             hipSetDevice(rt_.helper().id);
+            // x rows are consumed only by the dev1 cold stages; the copy runs
+            // here (rarely) instead of unconditionally on the primary stream.
+            // ev_primary_ already fired, so vb_xfp16_ is settled and visible.
+            hipMemcpy(sh_x_fp16, vb_xfp16_, size_t(N) * H * sizeof(__half), hipMemcpyDeviceToHost);
             if (moe_grouped) {
                 auto cscratch = reinterpret_cast<_Float16*>(vc_inter_);
                 hipError_t st = launch_exl3_moe_grouped_gate_up_swiglu(
@@ -7081,6 +7082,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
 
         if (n_cold_t > 0) hipStreamSynchronize(hs);
 
+        // Shared-expert + inject results must land before the combine.
         if (n_hot_t > 0)
             kernels::launch_f32_to_fp16_batch(vb_hot_out_, hot16, N * H, ps);
         if (n_cold_t > 0)
@@ -7105,8 +7107,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
     dense_mm(w_out_hc_down_, vb_xn_, vb_lo_,     hc_lr,  hc_dim);
     kernels::launch_gr_down_silu_batch(vb_lo_, N, hc_lr, hc, ps);
     dense_mm(w_out_hc_up_,   vb_lo_, vb_gate_hc_, hc_dim, hc_lr);
-    kernels::launch_gr_pre_gated_batch(vb_xn_, vb_gate_hc_, vb_mixed_, N, H, hc, ps);
-    kernels::launch_f32_to_fp16_batch(vb_mixed_, e_x, N * H, ps);
+    kernels::launch_gr_pre_gated_batch_fp16(vb_xn_, vb_gate_hc_, vb_mixed_, e_x, N, H, hc, ps);
     bool fused_ok = false;
     if (lmhead_verify_fused()) {
         hist_flush(ps);

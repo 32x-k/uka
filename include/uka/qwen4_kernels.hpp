@@ -190,6 +190,7 @@ void launch_router_top10(
     hipStream_t stream);
 
 void launch_swiglu(const float* gate, const float* up, float* out, int n, hipStream_t stream);
+void launch_swiglu_fp16(const float* gate, const float* up, float* out, __half* out16, int n, hipStream_t stream);
 void launch_shared_gate_scale(const float* x, const float* w_ginp_f32, float* shared_inout, int H, hipStream_t stream);
 void launch_f32_to_fp16(const float* src, __half* dst, int n, hipStream_t stream);
 

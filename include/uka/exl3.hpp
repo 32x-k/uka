@@ -65,6 +65,11 @@ std::vector<float> exl3_dequantize(const Exl3Matrix &matrix);
 hipError_t launch_exl3_gemv_f16(Exl3Matrix w, const _Float16 *x, float *y,
                                 _Float16 *scratch, int m,
                                 hipStream_t stream = nullptr);
+// Explicit K-split count override (re-associates the dot products; only for
+// callers whose outputs do not need m=1-equivalent bitwise order).
+hipError_t launch_exl3_gemv_f16_sp(Exl3Matrix w, const _Float16 *x, float *y,
+                                   _Float16 *scratch, int m, int splits,
+                                   hipStream_t stream = nullptr);
 hipError_t launch_exl3_gemm_wmma(Exl3Matrix w, const _Float16 *x, float *y,
                                  _Float16 *scratch, int m,
                                  hipStream_t stream = nullptr);

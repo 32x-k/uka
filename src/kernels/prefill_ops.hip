@@ -473,6 +473,31 @@ __global__ void gr_pre_gated_batch_kernel(
     mixed[static_cast<size_t>(t) * H + d] = sum / float(hc);
 }
 
+// Same math as gr_pre_gated_batch_kernel plus a fp16 copy of `mixed` — lets
+// the caller skip a separate f32_to_fp16 launch; bitwise identical outputs.
+__global__ void gr_pre_gated_batch_fp16_kernel(
+    const float* __restrict__ xn,
+    float* __restrict__ gate,
+    float* __restrict__ mixed,
+    __half* __restrict__ mixed16,
+    int T, int H, int hc) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (d >= H || t >= T) return;
+    const float* xnt = xn + static_cast<size_t>(t) * hc * H;
+    float* gt = gate + static_cast<size_t>(t) * hc * H;
+    float sum = 0.0f;
+    for (int c = 0; c < hc; ++c) {
+        const size_t i = static_cast<size_t>(c) * H + d;
+        const float p = xnt[i] * sigmoid_f(gt[i]);
+        gt[i] = p;
+        sum += p;
+    }
+    const float v = sum / float(hc);
+    mixed[static_cast<size_t>(t) * H + d]  = v;
+    mixed16[static_cast<size_t>(t) * H + d] = __float2half(v);
+}
+
 __global__ void gr_write_batch_kernel(
     float* __restrict__ R,
     const float* __restrict__ bo,
@@ -2663,6 +2688,10 @@ void launch_gr_down_silu_batch(float* lo, int T, int hc_lr, int hc, hipStream_t 
 
 void launch_gr_pre_gated_batch(const float* xn, float* gate, float* mixed, int T, int H, int hc, hipStream_t stream) {
     hipLaunchKernelGGL(gr_pre_gated_batch_kernel, dim3((H + 255) / 256, T), dim3(256), 0, stream, xn, gate, mixed, T, H, hc);
+}
+
+void launch_gr_pre_gated_batch_fp16(const float* xn, float* gate, float* mixed, __half* mixed16, int T, int H, int hc, hipStream_t stream) {
+    hipLaunchKernelGGL(gr_pre_gated_batch_fp16_kernel, dim3((H + 255) / 256, T), dim3(256), 0, stream, xn, gate, mixed, mixed16, T, H, hc);
 }
 
 void launch_gr_write_batch(float* R, const float* block_out, const float* inject, int T, int H, int hc, hipStream_t stream) {

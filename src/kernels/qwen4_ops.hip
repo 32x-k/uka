@@ -1100,6 +1100,18 @@ __global__ void swiglu_kernel(const float* __restrict__ g, const float* __restri
     if (i < n) out[i] = silu_f(g[i]) * u[i];
 }
 
+// Same math as swiglu_kernel plus a fp16 copy — lets the caller skip a
+// separate f32_to_fp16 launch; bitwise identical outputs.
+__global__ void swiglu_fp16_kernel(const float* __restrict__ g, const float* __restrict__ u,
+                                   float* __restrict__ out, __half* __restrict__ out16, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float v = silu_f(g[i]) * u[i];
+        out[i] = v;
+        out16[i] = __float2half(v);
+    }
+}
+
 __global__ void shared_gate_scale_kernel(const float* __restrict__ x, const float* __restrict__ wg, float* __restrict__ sh, int H) {
     __shared__ float s_part[8];
     const int tid = threadIdx.x;
@@ -2109,6 +2121,9 @@ void launch_router_top10(const float* logits, int32_t* ids_out, float* weights_o
 
 void launch_swiglu(const float* gate, const float* up, float* out, int n, hipStream_t stream) {
     hipLaunchKernelGGL(swiglu_kernel, dim3((n + 255) / 256), dim3(256), 0, stream, gate, up, out, n);
+}
+void launch_swiglu_fp16(const float* gate, const float* up, float* out, __half* out16, int n, hipStream_t stream) {
+    hipLaunchKernelGGL(swiglu_fp16_kernel, dim3((n + 255) / 256), dim3(256), 0, stream, gate, up, out, out16, n);
 }
 
 void launch_shared_gate_scale(const float* x, const float* w_ginp_f32, float* shared_inout, int H, hipStream_t stream) {

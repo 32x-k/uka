@@ -549,7 +549,11 @@ bool DFlash2Drafter::run_draft_forward_(int k, int base_pos, int32_t anchor_id,
             kernels::launch_f32_to_fp16_batch(final_k, d_lm_x_fp16_, k * kHiddenSize, s);
             auto xf  = reinterpret_cast<const _Float16*>(d_lm_x_fp16_);
             auto xr  = reinterpret_cast<_Float16*>(d_lm_xr_);
-            lm_st = (k < 8) ? launch_exl3_gemv_f16(main_out_exl3_, xf, d_logits_, xr, k, s)
+            // K-split=4 quadruples the block count on the giant vocab GEMV —
+            // ~2x faster at these tiny m. Re-associates the draft logits, but
+            // draft outputs only steer candidate proposals (verify argmax is
+            // unchanged), so the accepted token stream is unaffected.
+            lm_st = (k < 8) ? launch_exl3_gemv_f16_sp(main_out_exl3_, xf, d_logits_, xr, k, 4, s)
                             : launch_exl3_gemm_wmma(main_out_exl3_, xf, d_logits_, xr, k, s);
         } else {
             kernels::launch_gemm(main_out_type_, active_out_ptr_, final_k, d_logits_, k, active_vocab_, kHiddenSize, s);
@@ -673,6 +677,10 @@ bool DFlash2Drafter::bind_exl3_main(const uint16_t* embd_bf16, const Exl3Matrix&
         (!d_lm_xr_     && !alloc_dev(d_lm_xr_,     size_t(kMaxBlockRows) * kHiddenSize, vram_allocs_, err))) {
         return false;
     }
+    // Pre-grow the fused-GEMV K-split partials buffer: the draft forward is
+    // HIP-graph captured, so the lazy hipMalloc inside moe_buffer() must be
+    // settled before capture.
+    exl3_moe_reserve(size_t(4) * 8 * lm_head.rows);
     return true;
 }
 

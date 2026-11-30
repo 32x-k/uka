@@ -241,7 +241,7 @@ template <int Rate, bool Streaming = false> struct LaneCodes {
 // or wave syncs. Ring entry layout per tile (all word indices per-lane const):
 //   BitsX2<=8: {cur, prev} — the two words of the tail window (alignbit later)
 //   BitsX2>8 : {w0-1, w0, w0+1} — the three words spanning the lane's 8 states
-template <int BitsX2, bool Streaming = false, int Depth = (BitsX2 <= 8 ? 8 : 6)>
+template <int BitsX2, bool Streaming = false, int Depth = (BitsX2 <= 8 ? 4 : 6)>
 struct KPipe {
   static constexpr int words = BitsX2 * 4;
   static constexpr int nw = BitsX2 <= 8 ? 2 : 3;
@@ -1131,10 +1131,11 @@ hipError_t launch_fused_pair(Exl3Matrix w0, Exl3Matrix w1, const half *x,
 }
 
 template <Exl3Codebook CB>
-void launch_fused(Exl3Matrix w, const half *x, float *y, int m, hipStream_t s) {
+void launch_fused(Exl3Matrix w, const half *x, float *y, int m, hipStream_t s,
+                  int force_splits = 0) {
   // Split count is fixed as if m==1 so a batched call produces bitwise the
   // same per-token results as m=1 decode calls (verify relies on this).
-  int splits = pick_splits(w.rows / 128, w.cols);
+  int splits = force_splits > 0 ? force_splits : pick_splits(w.rows / 128, w.cols);
   if (const char *e = getenv("UKA_SPLITS"))
     splits = atoi(e) < 1 ? 1 : atoi(e);
   int kslice = ((w.cols + splits - 1) / splits + 127) / 128 * 128;
@@ -1143,6 +1144,13 @@ void launch_fused(Exl3Matrix w, const half *x, float *y, int m, hipStream_t s) {
     if (float *part = moe_buffer(size_t(z) * m * w.rows)) {
       dispatch_rate(w.bits_x2(), [&]<int Rate>() {
         if constexpr (CB == Exl3Codebook::MUL1) {
+          // Rows=8 shares each decoded trellis tile across all eight token
+          // rows (bitwise identical per row; halves weight traffic at m=8).
+          if (m > 4) {
+            fused_part_rows<Rate, 8><<<dim3(w.rows / 128, (m + 7) / 8, z), 1024, 0, s>>>(
+                w, x, part, kslice, m);
+            return;
+          }
           if (m >= 2) {
             fused_part_rows<Rate, 4><<<dim3(w.rows / 128, (m + 3) / 4, z), 1024, 0, s>>>(
                 w, x, part, kslice, m);
@@ -1345,7 +1353,7 @@ __global__ void gemm(Exl3Matrix w, const half *x, float *y, int m) {
 }
 
 hipError_t launch(bool multi, Exl3Matrix w, const half *x, float *y,
-                  half *scratch, int m, hipStream_t s) {
+                  half *scratch, int m, hipStream_t s, int force_splits = 0) {
   if (!w.valid() || !x || !y || !scratch || w.rows <= 0 || w.cols <= 0 ||
       w.rows % 128 || w.cols % 128 || w.bits_x2() < 3 ||
       (w.bits_x2() > 8 && w.bits_x2() != 12) ||
@@ -1354,11 +1362,11 @@ hipError_t launch(bool multi, Exl3Matrix w, const half *x, float *y,
     return hipErrorInvalidValue;
   if (!multi) {
     if (w.cb == Exl3Codebook::MUL1)
-      launch_fused<Exl3Codebook::MUL1>(w, x, y, m, s);
+      launch_fused<Exl3Codebook::MUL1>(w, x, y, m, s, force_splits);
     else if (w.cb == Exl3Codebook::MCG)
-      launch_fused<Exl3Codebook::MCG>(w, x, y, m, s);
+      launch_fused<Exl3Codebook::MCG>(w, x, y, m, s, force_splits);
     else
-      launch_fused<Exl3Codebook::ThreeInst>(w, x, y, m, s);
+      launch_fused<Exl3Codebook::ThreeInst>(w, x, y, m, s, force_splits);
     return hipGetLastError();
   }
   bool fp8 = false;
@@ -1468,6 +1476,14 @@ void launch_exl3_expand_qk_batch(const float* qk, float* expanded, int groups, i
 hipError_t launch_exl3_gemv_f16(Exl3Matrix w, const half *x, float *y,
                                 half *scratch, int m, hipStream_t s) {
   return launch(false, w, x, y, scratch, m, s);
+}
+// Explicit K-split override for callers that do not need m=1-equivalent
+// accumulation order (e.g. the DFlash2 draft head, whose logits only steer
+// candidate proposals).
+hipError_t launch_exl3_gemv_f16_sp(Exl3Matrix w, const half *x, float *y,
+                                   half *scratch, int m, int splits,
+                                   hipStream_t s) {
+  return launch(false, w, x, y, scratch, m, s, splits);
 }
 hipError_t launch_exl3_gemv_f16_pair(Exl3Matrix w0, Exl3Matrix w1,
                                      const half *x, float *y0, float *y1,
