@@ -13,6 +13,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -3392,6 +3393,13 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
         const int pos0 = cur_pos_;
         if (dfly2_exporter_) for (auto& v : dfly2_tile_segs_) v.clear();
 
+        // DFlash2 Context-KV optimization: only positions >= this floor can
+        // survive in the 2048-token ring, so captures/commits below it are dead
+        // work (UKA_NO_DFLASH_OPT=1 -> INT32_MIN restores the legacy path).
+        const int dflash_win_floor = (b_dflash_cap && dflash2_.opt_enabled())
+            ? pos0 + (n_tot - offset) - DFlash2Drafter::kSlidingWindow
+            : INT32_MIN;
+
         // Precompute PLE embeddings for all T tokens on CPU
         for (int t = 0; t < T; ++t) {
             compute_ple_host(token_ids[offset + t], sh_ple_host + size_t(t) * H);
@@ -3456,7 +3464,12 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
             if (b_dflash_cap) {
                 const int dslot = DFlash2Drafter::tap_slot_for_layer(pl);
                 if (dslot >= 0) {
-                    kernels::launch_dflash2_stream_mean(p_R, b_dflash_cap + size_t(poff) * 5 * H, pT, H, dslot, 5, ps);
+                    const int rskip = DFlash2Drafter::window_tail_skip(pT, pos0 + poff, dflash_win_floor);
+                    if (rskip < pT) {
+                        kernels::launch_dflash2_stream_mean(p_R + size_t(rskip) * hc_dim,
+                                                            b_dflash_cap + size_t(poff + rskip) * 5 * H,
+                                                            pT - rskip, H, dslot, 5, ps);
+                    }
                 }
             }
             pending_cold.active = false;
@@ -3795,7 +3808,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
         if (dflash2_.is_loaded() && b_dflash_cap) {
             const int remaining_after = n_tot - (offset + T);
             if (remaining_after < DFlash2Drafter::kSlidingWindow) {
-                if (!dflash2_.commit_context(b_dflash_cap, T, pos0, ps, err)) {
+                if (!dflash2_.commit_window(b_dflash_cap, T, pos0, dflash_win_floor, ps, err)) {
                     return false;
                 }
             }
@@ -4040,6 +4053,13 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
         const int pos0 = cur_pos_;
         if (dfly2_exporter_) for (auto& v : dfly2_tile_segs_) v.clear();
 
+        // DFlash2 Context-KV optimization: only positions >= this floor can
+        // survive in the 2048-token ring, so captures/commits below it are dead
+        // work (UKA_NO_DFLASH_OPT=1 -> INT32_MIN restores the legacy path).
+        const int dflash_win_floor = (b_dflash_cap && dflash2_.opt_enabled())
+            ? pos0 + (n_tot - offset) - DFlash2Drafter::kSlidingWindow
+            : INT32_MIN;
+
         // Precompute PLE embeddings for all T tokens on CPU
         for (int t = 0; t < T; ++t) {
             compute_ple_host(token_ids[offset + t], sh_ple_host + size_t(t) * H);
@@ -4118,10 +4138,14 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             if (b_dflash_cap) {
                 const int dslot = DFlash2Drafter::tap_slot_for_layer(pending.layer);
                 if (dslot >= 0) {
-                    kernels::launch_dflash2_stream_mean(
-                        b_R + size_t(pending.off) * hc_dim,
-                        b_dflash_cap + size_t(pending.off) * 5 * H,
-                        pending.T, H, dslot, 5, ps);
+                    const int rskip = DFlash2Drafter::window_tail_skip(pending.T, pos0 + pending.off,
+                                                                     dflash_win_floor);
+                    if (rskip < pending.T) {
+                        kernels::launch_dflash2_stream_mean(
+                            b_R + size_t(pending.off + rskip) * hc_dim,
+                            b_dflash_cap + size_t(pending.off + rskip) * 5 * H,
+                            pending.T - rskip, H, dslot, 5, ps);
+                    }
                 }
             }
             pending.active = false;
@@ -4959,8 +4983,12 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             if (b_dflash_cap) {
                 const int dslot = DFlash2Drafter::tap_slot_for_layer(l);
                 if (dslot >= 0) {
-                    kernels::launch_dflash2_stream_mean(m_R, b_dflash_cap + size_t(m0) * 5 * H,
-                                                        mT, H, dslot, 5, ps);
+                    const int rskip = DFlash2Drafter::window_tail_skip(mT, m_pos0, dflash_win_floor);
+                    if (rskip < mT) {
+                        kernels::launch_dflash2_stream_mean(m_R + size_t(rskip) * hc_dim,
+                                                            b_dflash_cap + size_t(m0 + rskip) * 5 * H,
+                                                            mT - rskip, H, dslot, 5, ps);
+                    }
                 }
             }
             }
@@ -4980,7 +5008,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
         if (dflash2_.is_loaded() && b_dflash_cap) {
             const int remaining_after = n_tot - (offset + T);
             if (remaining_after < DFlash2Drafter::kSlidingWindow) {
-                if (!dflash2_.commit_context(b_dflash_cap, T, pos0, ps, err)) {
+                if (!dflash2_.commit_window(b_dflash_cap, T, pos0, dflash_win_floor, ps, err)) {
                     return false;
                 }
             }

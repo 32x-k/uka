@@ -269,7 +269,20 @@ void DFlash2Drafter::unload() {
 }
 
 void DFlash2Drafter::reset() {
-    if (!loaded_) return;
+    ctx_next_ = 0;
+}
+
+int DFlash2Drafter::window_tail_skip(int rows, int start_pos, int win_floor) {
+    if (start_pos >= win_floor) return 0;
+    return std::min(rows, win_floor - start_pos);
+}
+
+int DFlash2Drafter::commit_skip_rows(int rows, int start_pos, int win_floor, int committed_hi) {
+    int floor = win_floor;
+    const int horizon = start_pos + rows - kSlidingWindow;
+    if (horizon > floor) floor = horizon;
+    if (committed_hi > floor) floor = committed_hi;
+    return window_tail_skip(rows, start_pos, floor);
 }
 
 bool DFlash2Drafter::load(
@@ -283,6 +296,11 @@ bool DFlash2Drafter::load(
     unload();
     primary_dev_id_  = primary_dev_id;
     vocab_size_      = vocab_size;
+    ctx_next_        = 0;
+    {
+        const char* e = std::getenv("UKA_NO_DFLASH_OPT");
+        opt_enabled_ = !(e && e[0] == '1');
+    }
     main_embd_q8_0_  = main_token_embd_q8_0;
     main_out_type_   = main_output_type;
     main_out_ptr_    = main_output_ptr;
@@ -464,11 +482,18 @@ bool DFlash2Drafter::load(
 }
 
 bool DFlash2Drafter::commit_context(const float* captured_dev, int rows, int start_pos, hipStream_t ps, std::string& err) {
+    return commit_window(captured_dev, rows, start_pos, INT32_MIN, ps, err);
+}
+
+bool DFlash2Drafter::commit_window(const float* captured_dev, int rows, int start_pos, int win_floor,
+                                   hipStream_t ps, std::string& err) {
     if (!loaded_) { err = "DFlash2 not loaded"; return false; }
     if (rows <= 0) return true;
 
-    // Only commit rows within the last sliding window (older rows would be overwritten in the ring buffer anyway!)
-    const int skip = std::max(0, rows - kSlidingWindow);
+    // Skip dead work: rows outside the final sliding window and rows already
+    // committed (identical bytes would be re-written anyway).
+    const int hi   = opt_enabled_ ? ctx_next_ : INT32_MIN;
+    const int skip = commit_skip_rows(rows, start_pos, win_floor, hi);
     const int kInDim = 5 * kHiddenSize;
 
     for (int off = skip; off < rows; off += kCommitChunk) {
@@ -483,6 +508,11 @@ bool DFlash2Drafter::commit_context(const float* captured_dev, int rows, int sta
                 d_c_k_, d_c_v_, layers_[l].k_norm, layers_[l].ring_k, layers_[l].ring_v,
                 chunk, start_pos + off, kNumKVHeads, kHeadDim, kSlidingWindow, rope_theta_, rms_eps_, ps);
         }
+    }
+    // High-water mark only advances on a contiguous frontier extension, so
+    // positions >= ctx_next_ are never wrongly skipped by later commits.
+    if (opt_enabled_ && start_pos <= ctx_next_ && start_pos + rows > ctx_next_) {
+        ctx_next_ = start_pos + rows;
     }
     return true;
 }
