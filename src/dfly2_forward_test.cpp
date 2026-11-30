@@ -815,7 +815,7 @@ bool dump_parity_fixture(const std::string& dir, bool int8_fixture = false) {
     auto* dah = static_cast<float*>(upload(ah.data(), ah.size()*sizeof(float)));
     auto* dtaps = static_cast<float*>(upload(taps.data(), taps.size()*sizeof(float)));
     std::vector<int32_t> toks; std::vector<float> probs, gpu_logits;
-    gpu_ok = gpu_ok && dah && dtaps && uka::dfly2_gpu_forward(gs, c, gc, 2, in.anchor_token,
+    gpu_ok = gpu_ok && dah && dtaps && uka::dfly2_gpu_forward(gs, ck.cfg, gc, 2, in.anchor_token,
         in.anchor_pos, dah, dtaps, toks, probs, err, nullptr, &gpu_logits);
     if (gpu_ok) gpu_ok = write_npy_f32(dir + "/gpu_logits.npy", gpu_logits, {c.block_size - 1, c.vocab_size});
     for (void* ptr : device) hipFree(ptr);

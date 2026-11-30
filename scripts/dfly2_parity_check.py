@@ -81,7 +81,10 @@ def silu(x):
     return x * sigmoid(x)
 
 
-def forward(W: dict, m: dict, d: dict) -> np.ndarray:
+def forward(W: dict, m: dict, d: dict, block_kv_fp16: bool = False) -> np.ndarray:
+    # block_kv_fp16 models the GPU forward's storage contract: block Q (post
+    # norm+rope), the raw gate half, and block K/V are staged as fp16 (the
+    # same format the committed KV cache uses) before attention reads them.
     H, hd = m["hidden_size"], m["head_dim"]
     nq, nkv, grp = m["num_q_heads"], m["num_kv_heads"], m["num_q_heads"] // m["num_kv_heads"]
     B, eps = m["block_rows"], float(m["rms_eps"])
@@ -109,6 +112,11 @@ def forward(W: dict, m: dict, d: dict) -> np.ndarray:
         vb = (W[p + "self_attn.v_proj.weight"] @ xn.T).T.reshape(B, nkv, hd)
         q = rope(q, pos, m["rope_dim"], float(m["rope_theta"]))
         kb = rope(kb, pos, m["rope_dim"], float(m["rope_theta"]))
+        if block_kv_fp16:
+            q = q.astype(np.float16).astype(np.float32)
+            kb = kb.astype(np.float16).astype(np.float32)
+            vb = vb.astype(np.float16).astype(np.float32)
+            gate = gate.astype(np.float16).astype(np.float32)
 
         # Context = committed KV rows where ctx_mask is set (sel U local,
         # all <= anchor). Rows beyond the mask contribute zero weight.

@@ -55,19 +55,22 @@ def main(path):
     with torch.no_grad():
         got = model.forward_batch(t(d['input_ids']).long()[None], t(d['positions'])[None],
             kv, masks, t(d['anchor_hidden'])[None], t(d['taps']).reshape(1, -1))[0][0].numpy()
-    refs = {'host': np.load(p / 'logits.npy'), 'numpy': forward(w, m, d)}
-    if (p / 'gpu_logits.npy').exists():
-        refs['gpu'] = np.load(p / 'gpu_logits.npy')
-    ok = True
-    for name, ref in refs.items():
-        if got.shape != ref.shape:
-            print(f'proto vs {name}: shape mismatch {got.shape} != {ref.shape}')
-            ok = False
-            continue
-        err = np.abs(got - ref)
+    def compare(got_name, a, ref_name, ref):
+        if a.shape != ref.shape:
+            print(f'{got_name} vs {ref_name}: shape mismatch {a.shape} != {ref.shape}')
+            return False
+        err = np.abs(a - ref)
         bad = int((err > RTOL * np.maximum(1, np.abs(ref))).sum())
-        print(f'proto vs {name}: shape={got.shape} max_err={err.max():.6g} violations={bad}/{err.size}')
-        ok &= got.shape == ref.shape and bad == 0
+        print(f'{got_name} vs {ref_name}: shape={a.shape} max_err={err.max():.6g} violations={bad}/{err.size}')
+        return bad == 0
+    ok = compare('proto', got, 'host', np.load(p / 'logits.npy'))
+    ok &= compare('proto', got, 'numpy', forward(w, m, d))
+    if (p / 'gpu_logits.npy').exists():
+        # The GPU forward stages block Q/K/V (+gate) as fp16 (the committed
+        # cache format), so its contract reference is the storage-aware
+        # oracle — not the fp32 host/twin references.
+        gpu = np.load(p / 'gpu_logits.npy')
+        ok &= compare('gpu', gpu, 'numpy-fp16kv', forward(w, m, d, block_kv_fp16=True))
     print('PARITY:', 'PASS' if ok else 'FAIL')
     return 0 if ok else 1
 
