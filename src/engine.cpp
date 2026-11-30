@@ -141,6 +141,9 @@ void UkaEngine::save_hot_profile() const {
 
 void UkaEngine::unload() {
     save_hot_profile();
+    dfly2_exporter_.reset();
+    dfly2_logit_slab_ = nullptr;  // device slab freed via vram_allocs_
+    dfly2_f16_a_ = dfly2_f16_b_ = nullptr;
     if (exl3_prefetch_th_.joinable()) exl3_prefetch_th_.join();
     if (exl3_alloc_th_.joinable()) exl3_alloc_th_.join();
     if (exl3_alloc_host_) {
@@ -2392,6 +2395,9 @@ void UkaEngine::set_sampling(const SamplingParams& sp) {
 bool UkaEngine::lmhead_decode_fused() const {
     static const bool disabled = std::getenv("UKA_NO_FUSED_LMHEAD") != nullptr;
     if (disabled || !lmhead_ws_ready_ || !s_next_tok_) return false;
+    // Teacher export needs the full d_logits_ row per token, which the fused
+    // argmax epilogue deliberately never materializes.
+    if (dfly2_exporter_) return false;
     if (sampling_.temperature > 0.0f) return false;
     if (sampling_.repeat_penalty > 1.0f && !d_tok_hist_) return false;
     if (exl3_) {
@@ -2848,6 +2854,10 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
 
     *s_pos_ = cur_pos_;
 
+    if (dfly2_exporter_) {
+        dfly2_dec_tile_cnt_[0] = dfly2_dec_tile_cnt_[1] = dfly2_dec_tile_cnt_[2] = 0;
+    }
+
     // Precompute PLE embedding on CPU (takes ~5 us) and upload async
     compute_ple_host(token_id, s_ple_emb_host_);
     hipMemcpyAsync(d_ple_emb_, s_ple_emb_host_, H * sizeof(float), hipMemcpyHostToDevice, ps);
@@ -2889,6 +2899,22 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
             record_layer_pre(l, ps, sparse);
         }
         spin_wait(ps, ev_primary_);
+        // DFly2 export: d_idx_tiles_ holds THIS layer's fresh selection only until
+        // the next sparse QSA layer overwrites it — grab paired layers now.
+        if (dfly2_exporter_ && sparse) {
+            const int slot = dfly2_pair_slot(l);
+            if (slot >= 0) {
+                const int tiles = cur_pos_ / 32 + 1;
+                const int top_k = std::min(64, int(cfg.indexer_top_k / 32));
+                const int cnt = std::min(tiles, 40 + top_k);
+                dfly2_dec_tile_cnt_[slot] = cnt;
+                if (hipMemcpy(dfly2_dec_tiles_[slot], d_idx_tiles_,
+                              size_t(cnt) * sizeof(int32_t), hipMemcpyDeviceToHost) != hipSuccess) {
+                    err = "DFly2 sparse-tile D2H failed";
+                    return false;
+                }
+            }
+        }
         double tp1 = prof ? now_ms() : 0.0;
         if (prof) t_pre += tp1 - tp0;
 
@@ -2996,7 +3022,7 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
         hist_note_appended(cached_tokens_.size() - 1, 1);
         hist_flush(ps);
     }
-    if (use_graphs) {
+    if (use_graphs && !dfly2_exporter_) {
         hipGraphLaunch(lm_graph_, ps);
     } else {
         record_lm_head(ps);
@@ -3023,6 +3049,13 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
         next_token = sample_from_logits(d_logits_, static_cast<int>(tok_.vocab_size()), ps);
     } else {
         next_token = *s_next_tok_;
+    }
+    // DFly2 export: d_mixed_/d_logits_ hold this token's final hidden + logits,
+    // paired-layer KV row `cur_pos_` is committed, and sparse tiles were staged
+    // during the layer loop.
+    if (dfly2_exporter_ &&
+        !dfly2_export_decoded_token(token_id, cur_pos_, ps, err)) {
+        return false;
     }
     ++cur_pos_;
     return true;
@@ -3337,11 +3370,14 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
         const char* e = std::getenv("UKA_NO_LAST_LAYER_PRUNE");
         return !(e && e[0] == '1');
     }();
-    const bool ll_prune = ll_prune_enabled && !dflash2_.is_loaded() && !mtp_.is_loaded();
+    // DFly2 export needs the true final hidden of every token: last-layer MoE
+    // pruning must stay off while exporting.
+    const bool ll_prune = ll_prune_enabled && !dflash2_.is_loaded() && !mtp_.is_loaded() && !dfly2_exporter_;
 
     for (int offset = 0; offset < n_tot; offset += kMaxChunk) {
         const int T = std::min(kMaxChunk, n_tot - offset);
         const int pos0 = cur_pos_;
+        if (dfly2_exporter_) for (auto& v : dfly2_tile_segs_) v.clear();
 
         // Precompute PLE embeddings for all T tokens on CPU
         for (int t = 0; t < T; ++t) {
@@ -3490,6 +3526,14 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                         kernels::launch_qsa_idx_select_tiles(
                             S.idx_q_fp16, idx_k_cache_[l], S.idx_tile_ids, S.idx_tile_cnt,
                             mT, m_pos0, top_k_tiles, 8, 32, kernels::kMaxSparseTiles, ps);
+                        if (dfly2_exporter_) {
+                            const int slot = dfly2_pair_slot(l);
+                            if (slot >= 0 &&
+                                !dfly2_stage_prefill_tiles(slot, m_off, S.idx_tile_ids, S.idx_tile_cnt,
+                                                           (mT + 15) / 16, ps, err)) {
+                                return false;
+                            }
+                        }
                         kernels::launch_qsa_prefill_attn_gated_q8_sparse(
                             b_qfp16, b_qfull,
                             k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
@@ -3727,6 +3771,13 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
         }
         finish_pending_cold();
 
+        // DFly2 export: b_R now holds every token's final-layer streams for
+        // this chunk — write records before the next chunk overwrites scratch.
+        if (dfly2_exporter_ &&
+            !dfly2_export_range(pos0, token_ids.data() + offset, T, b_R, ps, err)) {
+            return false;
+        }
+
         // If DFlash2 is loaded, commit captured 5-layer hidden states within the 2048 sliding window!
         if (dflash2_.is_loaded() && b_dflash_cap) {
             const int remaining_after = n_tot - (offset + T);
@@ -3768,7 +3819,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
             }
             hipMemcpyAsync(d_R_, b_R + size_t(T - 1) * hc_dim, size_t(hc_dim) * sizeof(float), hipMemcpyDeviceToDevice, ps);
             if (lmhead_decode_fused()) hist_flush(ps); // fused argmax reads d_tok_hist_ inside the lm head
-            if (graphs_ready_) {
+            if (graphs_ready_ && !dfly2_exporter_) {
                 hipGraphLaunch(lm_graph_, ps);
             } else {
                 record_lm_head(ps);
@@ -3932,7 +3983,8 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
         const char* e = std::getenv("UKA_NO_LAST_LAYER_PRUNE");
         return !(e && e[0] == '1');
     }();
-    const bool ll_prune = ll_prune_enabled && !dflash2_.is_loaded() && !mtp_.is_loaded();
+    // See the GGUF path: teacher export needs the true final hidden per token.
+    const bool ll_prune = ll_prune_enabled && !dflash2_.is_loaded() && !mtp_.is_loaded() && !dfly2_exporter_;
 
     // UKA_PROF: GPU-rate per layer (router-event timestamps) + host-side costs.
     const bool prof = std::getenv("UKA_PROF") != nullptr;
@@ -3973,6 +4025,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
     for (int offset = 0; offset < n_tot; offset += kMaxChunk) {
         const int T = std::min(kMaxChunk, n_tot - offset);
         const int pos0 = cur_pos_;
+        if (dfly2_exporter_) for (auto& v : dfly2_tile_segs_) v.clear();
 
         // Precompute PLE embeddings for all T tokens on CPU
         for (int t = 0; t < T; ++t) {
@@ -4137,6 +4190,14 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     kernels::launch_qsa_idx_select_tiles(
                         S.idx_q_fp16, idx_k_cache_[l], S.idx_tile_ids, S.idx_tile_cnt,
                         mT, m_pos0, idx_budget / 32, 8, 32, kernels::kMaxSparseTiles, ps);
+                    if (dfly2_exporter_) {
+                        const int slot = dfly2_pair_slot(l);
+                        if (slot >= 0 &&
+                            !dfly2_stage_prefill_tiles(slot, m0, S.idx_tile_ids, S.idx_tile_cnt,
+                                                       (mT + 15) / 16, ps, err)) {
+                            return false;
+                        }
+                    }
                     kernels::launch_qsa_prefill_attn_gated_q8_sparse(
                         b_qfp16, b_qfull,
                         k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
@@ -4895,6 +4956,13 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
         }
         finish_pending(); // drain the last micro-batch's deferred scatter
 
+        // DFly2 export: b_R now holds every token's final-layer streams for
+        // this chunk — write records before the next chunk overwrites scratch.
+        if (dfly2_exporter_ &&
+            !dfly2_export_range(pos0, token_ids.data() + offset, T, b_R, ps, err)) {
+            return false;
+        }
+
         // If DFlash2 is loaded, commit captured 5-layer hidden states within the 2048 sliding window!
         if (dflash2_.is_loaded() && b_dflash_cap) {
             const int remaining_after = n_tot - (offset + T);
@@ -4926,7 +4994,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
         if (offset + T >= n_tot) {
             hipMemcpyAsync(d_R_, b_R + size_t(T - 1) * hc_dim, size_t(hc_dim) * sizeof(float), hipMemcpyDeviceToDevice, ps);
             if (lmhead_decode_fused()) hist_flush(ps); // fused argmax reads d_tok_hist_ inside the lm head
-            if (graphs_ready_) {
+            if (graphs_ready_ && !dfly2_exporter_) {
                 hipGraphLaunch(lm_graph_, ps);
             } else {
                 record_lm_head(ps);
@@ -7686,6 +7754,275 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
     out_n_draft = K;
     out_n_acc = n_acc;
     return true;
+}
+
+// ============================================================================
+// DFly2 Teacher Export (--export-dfly2)
+// ============================================================================
+
+bool UkaEngine::enable_dfly2_export(const std::string& dir, std::string& err) {
+    if (dfly2_exporter_) { err = "DFly2 export already enabled"; return false; }
+    const auto& cfg = model_.config();
+    const int n_layers = int(layers_.size());
+    for (int i = 0; i < kDfly2Pairs; ++i) {
+        const int l = kDfly2PairedLayers[i];
+        if (l >= n_layers || !layers_[l].is_qsa) {
+            err = "DFly2 export requires paired QSA layer " + std::to_string(l);
+            return false;
+        }
+    }
+    Dfly2ExportConfig wc{};
+    wc.hidden_size = int(cfg.embedding_length);
+    wc.n_paired_layers = kDfly2Pairs;
+    for (int i = 0; i < 8; ++i) wc.paired_layers[i] = (i < kDfly2Pairs) ? kDfly2PairedLayers[i] : -1;
+    wc.kv_heads = int(cfg.head_count_kv);
+    wc.head_dim = int(cfg.key_length);
+    wc.topk = 64;
+    wc.tile_size = 32;
+    wc.sink_tiles = 8;
+    wc.topk_tiles = int(cfg.indexer_top_k) / 32;
+    wc.local_tiles = 32;
+    wc.vocab_size = int(tok_.vocab_size());
+    wc.kv_int8_source = kv_int8_;
+    auto w = std::make_unique<Dfly2ShardWriter>();
+    if (!w->open(dir, wc, err)) return false;
+    dfly2_exporter_ = std::move(w);
+    std::fprintf(stderr, "[uka] DFly2 teacher export -> %s (paired QSA {15,31,47})\n", dir.c_str());
+    return true;
+}
+
+bool UkaEngine::dfly2_stage_prefill_tiles(int slot, int row0, const int32_t* dev_ids,
+                                          const int32_t* dev_cnt, int ngroups,
+                                          hipStream_t ps, std::string& err) {
+    Dfly2TileSeg seg;
+    seg.row0 = row0;
+    seg.cnt.resize(size_t(ngroups));
+    seg.ids.resize(size_t(ngroups) * kernels::kMaxSparseTiles);
+    hipMemcpyAsync(seg.cnt.data(), dev_cnt, seg.cnt.size() * sizeof(int32_t), hipMemcpyDeviceToHost, ps);
+    hipMemcpyAsync(seg.ids.data(), dev_ids, seg.ids.size() * sizeof(int32_t), hipMemcpyDeviceToHost, ps);
+    // The device buffers are reused by the next QSA layer / micro-batch, so
+    // the D2H must complete before those launches run.
+    if (hipStreamSynchronize(ps) != hipSuccess) {
+        err = "DFly2 tile staging sync failed";
+        return false;
+    }
+    dfly2_tile_segs_[slot].push_back(std::move(seg));
+    return true;
+}
+
+bool UkaEngine::dfly2_fetch_kv(int p0, int rows, uint16_t* dst, std::string& err) {
+    const auto& cfg = model_.config();
+    const int n_kv = int(cfg.head_count_kv);
+    const int hd   = int(cfg.key_length);
+    const int nsc  = hd / 32;
+    const size_t slab = size_t(rows) * hd;
+    for (int i = 0; i < kDfly2Pairs; ++i) {
+        const int l = kDfly2PairedLayers[i];
+        for (int kv = 0; kv < 2; ++kv) {
+            for (int h = 0; h < n_kv; ++h) {
+                uint16_t* out = dst + ((size_t(i) * 2 + kv) * n_kv + h) * slab;
+                if (!kv_int8_) {
+                    const auto& cache = kv ? v_cache_ : k_cache_;
+                    const __half* src = cache[size_t(l)] + (size_t(h) * max_seq_ + p0) * hd;
+                    if (hipMemcpy(out, src, slab * sizeof(__half), hipMemcpyDeviceToHost) != hipSuccess) {
+                        err = "DFly2 KV D2H failed";
+                        return false;
+                    }
+                } else {
+                    const int8_t* q8 = (kv ? v_cache_q8_ : k_cache_q8_)[size_t(l)] + (size_t(h) * max_seq_ + p0) * hd;
+                    const __half* sc = (kv ? v_scale_q8_ : k_scale_q8_)[size_t(l)] + (size_t(h) * max_seq_ + p0) * nsc;
+                    if (hipMemcpy(dfly2_h_kv_q8_.data(), q8, slab, hipMemcpyDeviceToHost) != hipSuccess ||
+                        hipMemcpy(dfly2_h_kv_sc_.data(), sc, slab / 32 * sizeof(__half), hipMemcpyDeviceToHost) != hipSuccess) {
+                        err = "DFly2 KV-int8 D2H failed";
+                        return false;
+                    }
+                    for (size_t e = 0; e < slab; ++e) {
+                        out[e] = dfly2_f32_to_f16(float(dfly2_h_kv_q8_[e]) *
+                                                  dfly2_f16_to_f32(uint16_t(dfly2_h_kv_sc_[e / 32])));
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool UkaEngine::dfly2_export_range(int pos0, const int32_t* toks, int T, float* b_R,
+                                   hipStream_t ps, std::string& err) {
+    const auto& cfg = model_.config();
+    const int H      = int(cfg.embedding_length);
+    const int hc     = int(cfg.hc_count);
+    const int hc_dim = H * hc;
+    const int hc_lr  = int(cfg.hc_low_rank);
+    const int n_kv   = int(cfg.head_count_kv);
+    const int hd     = int(cfg.key_length);
+    const int V      = int(tok_.vocab_size());
+    const float eps  = cfg.rms_eps;
+    const int topk   = dfly2_exporter_->config().topk;
+    PfScratch& S = pf_scr_;
+
+    if (!dfly2_logit_slab_ &&
+        !alloc_vram(dfly2_logit_slab_, size_t(kDfly2SlabT) * V, vram_allocs_, err)) {
+        return false;
+    }
+    dfly2_h_mixed_.resize(size_t(kDfly2SlabT) * H);
+    dfly2_h_logits_.resize(size_t(kDfly2SlabT) * V);
+    dfly2_h_kv_.resize(size_t(kDfly2Pairs) * 2 * n_kv * kDfly2SlabT * hd);
+    if (kv_int8_) {
+        dfly2_h_kv_q8_.resize(size_t(kDfly2SlabT) * hd);
+        dfly2_h_kv_sc_.resize(size_t(kDfly2SlabT) * hd / 32);
+    }
+    dfly2_rec_hidden_.resize(size_t(H));
+    dfly2_rec_kv_.resize(size_t(kDfly2Pairs) * 2 * n_kv * hd);
+    dfly2_rec_sparse_.resize(size_t(kDfly2Pairs) * (kernels::kMaxSparseTiles + 1));
+    dfly2_rec_topk_.resize(size_t(topk));
+    dfly2_rec_tlg_.resize(size_t(topk));
+    std::vector<float> topk_vals((size_t(topk)));
+
+    // Batched projection: EXL3 matrices go per-row through the fp16 GEMV
+    // (K is bounded by the hc_dim scratch slab); everything else uses the
+    // tile8 WMMA GEMM which internally degrades to per-row GEMV for other
+    // weight types.
+    auto mm = [&](const DeviceTensor& w, const float* X, float* Y, int Tm, int N, int K) -> bool {
+        if (exl3_ && w.matrix.valid()) {
+            if (!dfly2_f16_a_) {
+                if (!alloc_vram(dfly2_f16_a_, size_t(hc_dim), vram_allocs_, err) ||
+                    !alloc_vram(dfly2_f16_b_, size_t(hc_dim), vram_allocs_, err)) return false;
+            }
+            if (K > hc_dim) { err = "DFly2 EXL3 export: K exceeds scratch"; return false; }
+            for (int r = 0; r < Tm; ++r) {
+                kernels::launch_f32_to_fp16(X + size_t(r) * K, dfly2_f16_a_, K, ps);
+                if (launch_exl3_gemv_f16(w.matrix, reinterpret_cast<const _Float16*>(dfly2_f16_a_),
+                                         Y + size_t(r) * N,
+                                         reinterpret_cast<_Float16*>(dfly2_f16_b_), 1, ps) != hipSuccess) {
+                    err = "DFly2 EXL3 GEMV failed";
+                    return false;
+                }
+            }
+        } else {
+            kernels::launch_gemm(w.type, w.ptr, X, Y, Tm, N, K, ps);
+        }
+        return true;
+    };
+
+    for (int t0 = 0; t0 < T; t0 += kDfly2SlabT) {
+        const int ts = std::min(kDfly2SlabT, T - t0);
+        float* x_R = b_R + size_t(t0) * hc_dim;
+        // Output HC collapse over the final-layer streams -> mixed [ts, H].
+        kernels::launch_rms_norm_grouped(x_R, static_cast<const float*>(w_out_hc_norm_.ptr), S.xn, H, ts * hc, hc, eps, ps);
+        if (!mm(w_out_hc_down_, S.xn, S.lo, ts, hc_lr, hc_dim)) return false;
+        kernels::launch_gr_down_silu_batch(S.lo, ts, hc_lr, hc, ps);
+        if (!mm(w_out_hc_up_, S.lo, S.gate_hc, ts, hc_dim, hc_lr)) return false;
+        kernels::launch_gr_pre_gated_batch(S.xn, S.gate_hc, S.mixed, ts, H, hc, ps);
+        // Teacher logits [ts, V] on the lazy slab.
+        if (!mm(w_output_, S.mixed, dfly2_logit_slab_, ts, V, H)) return false;
+        if (hipMemcpy(dfly2_h_mixed_.data(), S.mixed, size_t(ts) * H * 4, hipMemcpyDeviceToHost) != hipSuccess ||
+            hipMemcpy(dfly2_h_logits_.data(), dfly2_logit_slab_, size_t(ts) * V * 4, hipMemcpyDeviceToHost) != hipSuccess) {
+            err = "DFly2 D2H failed"; return false;
+        }
+        if (!dfly2_fetch_kv(pos0 + t0, ts, dfly2_h_kv_.data(), err)) return false;
+
+        for (int r = 0; r < ts; ++r) {
+            const int t = t0 + r;
+            const float* hid = dfly2_h_mixed_.data() + size_t(r) * H;
+            for (int j = 0; j < H; ++j) dfly2_rec_hidden_[j] = dfly2_f32_to_f16(hid[j]);
+            const float* lg = dfly2_h_logits_.data() + size_t(r) * V;
+            float residual = 0.0f;
+            dfly2_topk_residual(lg, V, topk, dfly2_rec_topk_.data(), topk_vals.data(), &residual);
+            for (int j = 0; j < topk; ++j) dfly2_rec_tlg_[j] = dfly2_f32_to_f16(topk_vals[j]);
+            // KV gather: staging is [pair][kv][head][row][hd] -> record [pair][kv][head][hd]
+            for (int i = 0; i < kDfly2Pairs; ++i)
+                for (int kv = 0; kv < 2; ++kv)
+                    for (int h = 0; h < n_kv; ++h)
+                        std::memcpy(dfly2_rec_kv_.data() + ((size_t(i) * 2 + kv) * n_kv + h) * hd,
+                                    dfly2_h_kv_.data() + (((size_t(i) * 2 + kv) * n_kv + h) * ts + r) * hd,
+                                    size_t(hd) * 2);
+            // Sparse tiles: locate the query group covering row t in each paired layer.
+            const int32_t* lists[kDfly2Pairs] = {};
+            int cnts[kDfly2Pairs] = {};
+            for (int i = 0; i < kDfly2Pairs; ++i) {
+                for (const auto& seg : dfly2_tile_segs_[i]) {
+                    const int ng = int(seg.cnt.size());
+                    if (t < seg.row0 || t >= seg.row0 + ng * 16) continue;
+                    const int gi = (t - seg.row0) / 16;
+                    cnts[i] = seg.cnt[size_t(gi)];
+                    lists[i] = seg.ids.data() + size_t(gi) * kernels::kMaxSparseTiles;
+                    break;
+                }
+            }
+            const int sp_n = dfly2_encode_sparse(dfly2_rec_sparse_.data(), kDfly2Pairs, lists, cnts);
+
+            Dfly2Record rec{};
+            rec.token_id = toks[t];
+            rec.position_id = pos0 + t;
+            rec.anchor_flag = 1;
+            rec.final_hidden = dfly2_rec_hidden_.data();
+            rec.kv_pairs = dfly2_rec_kv_.data();
+            rec.sparse_i32 = dfly2_rec_sparse_.data();
+            rec.sparse_n = sp_n;
+            rec.topk_ids = dfly2_rec_topk_.data();
+            rec.topk_logits = dfly2_rec_tlg_.data();
+            rec.residual_mass = residual;
+            if (!dfly2_exporter_->append_record(rec, err)) return false;
+        }
+    }
+    return true;
+}
+
+bool UkaEngine::dfly2_export_decoded_token(int32_t token_id, int pos, hipStream_t ps, std::string& err) {
+    const auto& cfg = model_.config();
+    const int H    = int(cfg.embedding_length);
+    const int n_kv = int(cfg.head_count_kv);
+    const int hd   = int(cfg.key_length);
+    const int V    = int(tok_.vocab_size());
+    const int topk = dfly2_exporter_->config().topk;
+
+    dfly2_h_mixed_.resize(size_t(H));
+    dfly2_h_logits_.resize(size_t(V));
+    dfly2_h_kv_.resize(size_t(kDfly2Pairs) * 2 * n_kv * hd);
+    if (kv_int8_) {
+        dfly2_h_kv_q8_.resize(size_t(hd));
+        dfly2_h_kv_sc_.resize(size_t(hd) / 32);
+    }
+    dfly2_rec_hidden_.resize(size_t(H));
+    dfly2_rec_kv_.resize(size_t(kDfly2Pairs) * 2 * n_kv * hd);
+    dfly2_rec_sparse_.resize(size_t(kDfly2Pairs) * (kernels::kMaxSparseTiles + 1));
+    dfly2_rec_topk_.resize(size_t(topk));
+    dfly2_rec_tlg_.resize(size_t(topk));
+
+    if (hipMemcpy(dfly2_h_mixed_.data(), d_mixed_, size_t(H) * 4, hipMemcpyDeviceToHost) != hipSuccess ||
+        hipMemcpy(dfly2_h_logits_.data(), d_logits_, size_t(V) * 4, hipMemcpyDeviceToHost) != hipSuccess) {
+        err = "DFly2 decode D2H failed";
+        return false;
+    }
+    if (!dfly2_fetch_kv(pos, 1, dfly2_h_kv_.data(), err)) return false;
+    for (int j = 0; j < H; ++j) dfly2_rec_hidden_[j] = dfly2_f32_to_f16(dfly2_h_mixed_[j]);
+    std::vector<float> topk_vals((size_t(topk)));
+    float residual = 0.0f;
+    dfly2_topk_residual(dfly2_h_logits_.data(), V, topk, dfly2_rec_topk_.data(), topk_vals.data(), &residual);
+    for (int j = 0; j < topk; ++j) dfly2_rec_tlg_[j] = dfly2_f32_to_f16(topk_vals[j]);
+    // rows == 1: staging layout [pair][kv][head][hd] already matches the record.
+    std::memcpy(dfly2_rec_kv_.data(), dfly2_h_kv_.data(), dfly2_rec_kv_.size() * sizeof(uint16_t));
+    const int32_t* lists[kDfly2Pairs] = {};
+    int cnts[kDfly2Pairs] = {};
+    for (int i = 0; i < kDfly2Pairs; ++i) {
+        cnts[i] = dfly2_dec_tile_cnt_[i];
+        lists[i] = dfly2_dec_tiles_[i];
+    }
+    const int sp_n = dfly2_encode_sparse(dfly2_rec_sparse_.data(), kDfly2Pairs, lists, cnts);
+
+    Dfly2Record rec{};
+    rec.token_id = token_id;
+    rec.position_id = pos;
+    rec.anchor_flag = 1;
+    rec.final_hidden = dfly2_rec_hidden_.data();
+    rec.kv_pairs = dfly2_rec_kv_.data();
+    rec.sparse_i32 = dfly2_rec_sparse_.data();
+    rec.sparse_n = sp_n;
+    rec.topk_ids = dfly2_rec_topk_.data();
+    rec.topk_logits = dfly2_rec_tlg_.data();
+    rec.residual_mass = residual;
+    return dfly2_exporter_->append_record(rec, err);
 }
 
 } // namespace uka

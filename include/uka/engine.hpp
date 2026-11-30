@@ -2,6 +2,7 @@
 #include "uka/bandit_spec.hpp"
 #include "uka/checkpoint_cache.hpp"
 #include "uka/dflash2.hpp"
+#include "uka/dfly2_export.hpp"
 #include "uka/dforktree.hpp"
 #include "uka/tree_spec.hpp"
 #include "uka/gguf.hpp"
@@ -155,6 +156,13 @@ public:
 
     // Configure Chinese token filter (--ban-zh soft penalty -8.0, --ban-zh-hard -inf, --ban-zh-jis2013 JIS X 0213)
     bool configure_zh_filter(bool hard_ban, bool use_jis2013, std::string& err);
+
+    // Optional DFly2 teacher export (--export-dfly2 <dir>): appends per-token
+    // teacher records (final hidden, paired-QSA {15,31,47} KV, sparse-indexer
+    // tile sets, top-64 logits + residual mass) to append-only NVMe shards.
+    // Inactive by default — every hook is a single `if (dfly2_exporter_)` branch.
+    bool enable_dfly2_export(const std::string& dir, std::string& err);
+    bool dfly2_export_active() const { return dfly2_exporter_ != nullptr; }
 
     // Run 1 speculative decode round (MTP or DFlash2): drafts K tokens, verifies K+1 tokens in parallel on main model,
     // rolls back GDN/PLE state on partial rejection (100% lossless!), and returns 1..(K+1) accepted tokens.
@@ -597,6 +605,57 @@ private:
     bool verify_tokens_batch(const std::vector<int32_t>& toks, std::vector<int32_t>& out_preds, std::string& err);
     bool verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::vector<int32_t>& out_preds, std::string& err);
     void rollback_verified_state(int pos0, int n_keep, const int32_t ple_prev_snap[2], const std::vector<int32_t>& toks, hipStream_t ps);
+
+    // ---- DFly2 teacher export (--export-dfly2) ----
+    std::unique_ptr<Dfly2ShardWriter> dfly2_exporter_;
+    static constexpr int kDfly2Pairs = 3;
+    static constexpr int kDfly2PairedLayers[kDfly2Pairs] = {15, 31, 47};
+    static int dfly2_pair_slot(int layer) {
+        for (int i = 0; i < kDfly2Pairs; ++i)
+            if (kDfly2PairedLayers[i] == layer) return i;
+        return -1;
+    }
+    // Per-paired-layer sparse tile staging. Prefill produces one tile set per
+    // 16-token query group per micro-batch segment; decode produces one set per
+    // step (d_idx_tiles_ is overwritten by every QSA layer, so paired-layer
+    // captures are D2H'd between layers).
+    struct Dfly2TileSeg {
+        int row0 = 0;                    // chunk-local row the first group covers
+        std::vector<int32_t> cnt;        // [ngroups]
+        std::vector<int32_t> ids;        // [ngroups * kMaxSparseTiles]
+    };
+    std::vector<Dfly2TileSeg> dfly2_tile_segs_[kDfly2Pairs];
+    int32_t dfly2_dec_tiles_[kDfly2Pairs][kernels::kMaxSparseTiles] = {};
+    int     dfly2_dec_tile_cnt_[kDfly2Pairs] = {};
+    float*  dfly2_logit_slab_ = nullptr;       // [kDfly2SlabT, vocab] device slab (lazy)
+    static constexpr int kDfly2SlabT = 128;
+    __half* dfly2_f16_a_ = nullptr;            // EXL3 GEMV input/scratch (lazy)
+    __half* dfly2_f16_b_ = nullptr;
+    std::vector<float>   dfly2_h_mixed_;       // host [slabT, H] final hidden
+    std::vector<float>   dfly2_h_logits_;      // host [slabT, vocab]
+    std::vector<uint16_t> dfly2_h_kv_;         // host [pairs,2,n_kv,rows,hd] fp16
+    std::vector<int8_t>  dfly2_h_kv_q8_;       // int8 KV staging (--kv-int8)
+    std::vector<__half>  dfly2_h_kv_sc_;       // per-32 fp16 scales (--kv-int8)
+    std::vector<uint16_t> dfly2_rec_kv_;       // per-record kv assembly
+    std::vector<uint16_t> dfly2_rec_hidden_;   // per-record fp16 hidden
+    std::vector<int32_t>  dfly2_rec_sparse_;   // per-record var region
+    std::vector<int32_t>  dfly2_rec_topk_;     // per-record top-64 ids
+    std::vector<uint16_t> dfly2_rec_tlg_;      // per-record top-64 logits (fp16)
+    bool dfly2_stage_prefill_tiles(int slot, int row0, const int32_t* dev_ids,
+                                   const int32_t* dev_cnt, int ngroups,
+                                   hipStream_t ps, std::string& err);
+    // Writes records for tokens [pos0, pos0+T): runs the output HC over the
+    // final b_R rows, a batched LM-head slab GEMM for top-64 + residual mass,
+    // D2H of paired-layer KV rows, then appends via the writer.
+    bool dfly2_export_range(int pos0, const int32_t* toks, int T, float* b_R,
+                            hipStream_t ps, std::string& err);
+    // Decode-path variant: records the token just processed at position `pos`
+    // (d_mixed_ / d_logits_ must hold its final hidden + logits).
+    bool dfly2_export_decoded_token(int32_t token_id, int pos, hipStream_t ps,
+                                    std::string& err);
+    // D2H paired-layer KV rows [p0, p0+rows) into `dst` laid out
+    // [pair][kv][head][rows][hd] fp16 (INT8 cache is dequantized on host).
+    bool dfly2_fetch_kv(int p0, int rows, uint16_t* dst, std::string& err);
 
     // ---- DForkTree speculative path (EXL3 + DFlash2, greedy only) ----
     bool speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out_tokens, int& out_n_draft, int& out_n_acc, std::string& err);

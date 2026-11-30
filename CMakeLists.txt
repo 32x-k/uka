@@ -54,6 +54,7 @@ add_library(uka_core STATIC
     src/dforktree.cpp
     src/tree_spec.cpp
     src/suffix_tree.cpp
+    src/dfly2_export.cpp
     src/vision.cpp
     src/engine.cpp
     src/server.cpp
@@ -118,6 +119,11 @@ target_compile_options(uka-dforktree-test PRIVATE -O3 -Wall -Wextra -Werror)
 add_executable(uka-ckpt-test src/checkpoint_cache_test.cpp)
 target_include_directories(uka-ckpt-test PRIVATE include)
 target_compile_options(uka-ckpt-test PRIVATE -O3 -Wall -Wextra)
+
+# DFly2 teacher-export shard writer/reader round-trip test (host-only)
+add_executable(uka-dfly2-export-test src/dfly2_export_test.cpp src/dfly2_export.cpp)
+target_include_directories(uka-dfly2-export-test PRIVATE include)
+target_compile_options(uka-dfly2-export-test PRIVATE -O3 -Wall -Wextra)
 
 add_executable(uka-treewy-gdn-test src/treewy_gdn_test.cpp)
 target_compile_options(uka-treewy-gdn-test PRIVATE ${UKA_COMMON_FLAGS})
