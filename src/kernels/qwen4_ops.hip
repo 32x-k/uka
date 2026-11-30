@@ -1,10 +1,12 @@
 #include "uka/qwen4_kernels.hpp"
 #include "uka/kernels.hpp"
+#include "uka/prefill_kernels.hpp"
 #include "uka/quant.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include <cmath>
+#include <cstdlib>
 
 namespace uka::kernels {
 
@@ -3027,7 +3029,29 @@ __global__ void decode_tile_scores(const __half* query, const __half* cache, flo
     }
 }
 
-__global__ void decode_select_tiles(float* scores, int32_t* ids, int n_tiles, int top_k) {
+// Ascending bitonic sort of s[0..n) in LDS (n <= 128). The caller must have all
+// s[0..n) writes visible before entering; s[n..npad) is padded internally.
+__device__ __forceinline__ void bitonic_sort_i32_asc(int32_t* s, int n, int tid) {
+    int npad = 1;
+    while (npad < n) npad <<= 1;
+    for (int i = n + tid; i < npad; i += blockDim.x) s[i] = 0x7fffffff;
+    __syncthreads();
+    for (int size = 2; size <= npad; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int i = tid; i < npad; i += blockDim.x) {
+                const int j = i ^ stride;
+                if (j > i) {
+                    const bool up = ((i & size) == 0);
+                    const int32_t a = s[i], b = s[j];
+                    if ((a > b) == up) { s[i] = b; s[j] = a; }
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+__global__ void decode_select_tiles(float* scores, int32_t* ids, int n_tiles, int top_k, int sort_asc) {
     const int tid = threadIdx.x;
     if (n_tiles <= 40 + top_k) {
         if (tid < n_tiles) ids[tid] = tid;
@@ -3036,6 +3060,10 @@ __global__ void decode_select_tiles(float* scores, int32_t* ids, int n_tiles, in
     if (tid < 8) ids[tid] = tid;
     if (tid < 32) ids[8 + top_k + tid] = n_tiles - 32 + tid;
     __shared__ int winners[8];
+    // Selected tile ids land in disjoint index ranges (sinks < middle < local
+    // window), so sorting just the top-K middle segment makes the emitted list
+    // fully ascending -> monotonic KV cache reads in the sparse split-K kernel.
+    __shared__ int32_t s_sel[kMaxSparseTiles];
     for (int k = 0; k < top_k; ++k) {
         int best = -1;
         float value = -1;
@@ -3054,11 +3082,13 @@ __global__ void decode_select_tiles(float* scores, int32_t* ids, int n_tiles, in
                 const int t = winners[w];
                 if (t >= 0 && scores[t] > value) { best = t; value = scores[t]; }
             }
-            ids[8 + k] = best;
-            scores[best] = -1;
+            s_sel[k] = (best >= 0) ? best : 0;
+            if (best >= 0) scores[best] = -1;
         }
         __syncthreads();
     }
+    if (sort_asc) bitonic_sort_i32_asc(s_sel, top_k, tid);
+    for (int i = tid; i < top_k; i += 256) ids[8 + i] = s_sel[i];
 }
 
 template<bool Sparse>
@@ -3209,9 +3239,11 @@ void launch_qsa_decode_pool_key(const float* raw, const float* norm, __half* cac
 
 void launch_qsa_decode_select(const __half* query, const __half* cache, float* scores,
                               int32_t* ids, int n_tiles, int top_k, hipStream_t stream) {
+    // UKA_NO_SPARSE_REORDER=1 disables the ascending tile-id reorder for A/B.
+    static const int sort_asc = (std::getenv("UKA_NO_SPARSE_REORDER") == nullptr);
     if (n_tiles > 40 + top_k)
         decode_tile_scores<<<n_tiles - 40, 256, 0, stream>>>(query, cache, scores);
-    decode_select_tiles<<<1, 256, 0, stream>>>(scores, ids, n_tiles, top_k);
+    decode_select_tiles<<<1, 256, 0, stream>>>(scores, ids, n_tiles, top_k, sort_asc);
 }
 
 void launch_qsa_decode_attn_gated_q8(
