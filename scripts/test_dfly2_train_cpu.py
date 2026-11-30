@@ -31,6 +31,7 @@ Self-contained: uses only numpy + torch on CPU.
 from __future__ import annotations
 
 import json
+import hashlib
 import signal
 import struct
 import subprocess
@@ -971,6 +972,16 @@ def test_hybrid_init(root: Path) -> None:
             tensors[name] = (8, list(w.shape)[::-1], _q8_0_encode(w))
     _write_gguf(root / "qsa.gguf", tensors)
 
+    target_tensors = {name: torch.from_numpy(dt._gguf_read(root / "qsa.gguf", name).copy()).half()
+                      for name in q8}
+    target_meta = {"format": "dfly2_target_init_v1"}
+    for name, tensor in target_tensors.items():
+        target_meta[name] = json.dumps({"source_tensor": name, "source_file": "fixture.gguf",
+            "source_layer": int(name.split(".")[1]), "source_quant_type": "fixture",
+            "sha256": hashlib.sha256(dt._tensor_le_bytes(tensor)).hexdigest()})
+    target_path = root / "target_init.safetensors"
+    dt.save_safetensors(target_tensors, target_path, target_meta)
+
     # Q8_0 round-trip: dequantized reproduces source within quant error
     back = dt._gguf_read(root / "qsa.gguf", "blk.15.attn_q.weight")
     err = np.abs(back - q8["blk.15.attn_q.weight"]).max()
@@ -1010,12 +1021,21 @@ def test_hybrid_init(root: Path) -> None:
     except ValueError as e:
         assert "tap_layer_ids" in str(e)
     reader.meta["tap_layer_ids"] = [5, 15, 25, 35, 45]
-    rep = dt.hybrid_init(model, cfg, root / "qsa.gguf", ddir, quiet=True)
+    rep = dt.hybrid_init(model, cfg, target_path, ddir, quiet=True)
+    broken_meta = dict(target_meta)
+    broken_meta["blk.15.attn_q.weight"] = json.dumps({"source_tensor": "blk.15.attn_q.weight", "sha256": "bad"})
+    broken_path = root / "bad_target_init.safetensors"
+    dt.save_safetensors(target_tensors, broken_path, broken_meta)
+    try:
+        dt.hybrid_init(model, cfg, broken_path, ddir, quiet=True)
+        raise AssertionError("corrupt target provenance accepted")
+    except ValueError as e:
+        assert "provenance/hash mismatch" in str(e)
 
     # every mapped student tensor equals its source
     for i, L in enumerate(PAIRED):
         attn = model.layers[i].attn
-        deq = lambda n: dt._gguf_read(root / "qsa.gguf", f"blk.{L}.{n}")
+        deq = lambda n: target_tensors[f"blk.{L}.{n}"].float().numpy()
         assert torch.allclose(attn.q_proj.weight,
                               torch.from_numpy(deq("attn_q.weight")))
         assert torch.allclose(attn.k_proj.weight,
@@ -1057,6 +1077,7 @@ def test_hybrid_init(root: Path) -> None:
                         prompt_lens=[100, 80])
     out = dt.train(make_args(exp2, root / "ck_hyb",
                              ["--init", "hybrid",
+                              "--init-target", str(target_path),
                               "--init-dflash2", str(ddir),
                               "--max-steps", "2"]), quiet=True)
     assert out["history"], "hybrid init run produced no history"
@@ -1070,10 +1091,10 @@ def test_hybrid_init(root: Path) -> None:
                             "--max-steps", "1"]), quiet=True)
         raise AssertionError("hybrid without gguf source must abort")
     except RuntimeError as e:
-        assert "init-gguf" in str(e) or "model" in str(e)
+        assert "init-target" in str(e)
     try:
         dt.train(make_args(exp2, root / "ck_hyb4",
-                           ["--init", "hybrid", "--max-steps", "1"]),
+                           ["--init", "hybrid", "--init-target", str(target_path), "--max-steps", "1"]),
                  quiet=True)
         raise AssertionError("hybrid without dflash2 must abort")
     except RuntimeError as e:

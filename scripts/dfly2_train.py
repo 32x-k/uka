@@ -963,16 +963,20 @@ def hybrid_init(model: DFly2StudentProto, cfg: DFly2ProtoConfig,
     of 'student_name <- source' lines actually applied."""
     report = []
 
-    # ---- source 1: target QSA attention weights from GGUF shards
-    shards = _find_gguf_shards(gguf)
-    index = {}
-    for sh in shards:
-        index.update({n: (t, d, o, sh)
-                      for n, (t, d, o) in _gguf_scan(sh).items()})
+    # Target tensors are produced by uka's host dequantizer.
+    target, provenance = load_safetensors(Path(gguf))
+    if provenance.get("format") != "dfly2_target_init_v1":
+        raise ValueError("target init file lacks host-export provenance")
 
     def gget(name):
-        typ, dims, off, sh = index[name]
-        return _gguf_read(sh, name, {name: (typ, dims, off)})
+        tensor = target[name]
+        meta = json.loads(provenance[name])
+        layer = int(name.split(".")[1])
+        if (meta.get("source_tensor") != name or meta.get("source_layer") != layer or
+                not meta.get("source_file") or not meta.get("source_quant_type") or
+                meta.get("sha256") != hashlib.sha256(_tensor_le_bytes(tensor)).hexdigest()):
+            raise ValueError(f"target init provenance/hash mismatch: {name}")
+        return tensor.float().numpy()
 
     def copy_(dst: torch.Tensor, src: np.ndarray, dst_name: str,
               src_name: str):
@@ -1390,11 +1394,10 @@ def train(args, quiet: bool = False) -> dict:
     # ---- warm-start (design §2.3): opt-in hybrid init; a later --resume
     # state_dict load simply overwrites it
     if args.init == "hybrid":
-        gguf_src = args.init_gguf or (teacher or {}).get("model")
-        if not gguf_src:
+        gguf_src = args.init_target or str(Path(args.export_dir) / "target_init.safetensors")
+        if not Path(gguf_src).is_file():
             raise RuntimeError(
-                "--init hybrid needs --init-gguf or a pinned teacher "
-                "'model' GGUF path in meta.json")
+                "--init hybrid needs --init-target or export-dir/target_init.safetensors")
         if not args.init_dflash2:
             raise RuntimeError(
                 "--init hybrid needs --init-dflash2 (DFlash2 drafter dir "
@@ -1796,11 +1799,10 @@ def parse_args(argv=None):
     p.add_argument("--init", choices=["random", "hybrid"], default="random",
                    help="random = Xavier; hybrid = warm-start (design §2.3): "
                    "attn q/k/v/o + q/k norms from the paired target QSA "
-                   "layers (GGUF), MLP + layer norms + tap fc from the "
+                   "layers (host-exported target_init), MLP + layer norms + tap fc from the "
                    "DFlash2 drafter.  Opt-in until proven.")
-    p.add_argument("--init-gguf", default=None,
-                   help="GGUF file or shard dir for QSA attention weights; "
-                   "defaults to meta.json teacher.model when pinned")
+    p.add_argument("--init-target", default=None,
+                   help="target_init.safetensors produced by uka-dfly2-target-init")
     p.add_argument("--init-dflash2", default=None,
                    help="DFlash2 drafter dir (with model.safetensors + "
                    "config.json) or the .safetensors file")
