@@ -425,14 +425,89 @@ def test_pos_weighting(root: Path) -> None:
     # closed-form check of Eq. (8): w_j = sum_{m>=j} prod_{i<=m} q~_i
     logits = torch.tensor([[4.0, -1.0, 0.0], [0.5, 3.0, -2.0]])
     labels = torch.tensor([0, 1])
-    wman = dt.dpace_weights(logits, labels, alpha=0.5)
     q = torch.softmax(logits, -1).gather(-1, labels[:, None]).squeeze(-1)
+    wman = dt.dpace_weights(q, alpha=0.5)
     qt = 0.5 * q + 0.5
     p1, p2 = qt[0], qt[0] * qt[1]
     exp_w = torch.tensor([p1 + p2, p2])
     assert torch.allclose(wman, exp_w), (wman, exp_w)
     print("[PASS] pos_weighting: pos_decay fixed vs D-PACE adaptive "
           "(Eq.8 closed-form verified), weights logged")
+
+
+def test_dpace_dpakl(root: Path) -> None:
+    exp = _export(root)
+    reader, cfg, model, ds = build(exp)
+    s = ds.sample_batch([0, 1], torch.device("cpu"))
+    logits, _ = model.forward_batch(
+        s["input_ids"], s["positions"], s["ctx_kv"], s["ctx_masks"],
+        anchor_hidden=s["anchor_hidden"], taps=s["taps"])
+
+    # --dpace-normalize none (paper Eq. 9): unnormalized sum; block
+    # re-normalizes per block -> rows_none = rows_block * w.sum(-1)
+    a_none = make_args(exp, Path("/x"), ["--pos-weighting", "dpace"])
+    a_block = make_args(exp, Path("/x"),
+                        ["--pos-weighting", "dpace",
+                         "--dpace-normalize", "block"])
+    _, w, rows_none = dt.batch_loss_terms(logits, s, a_none,
+                                          torch.device("cpu"), cfg.lk_eta)
+    _, _, rows_block = dt.batch_loss_terms(logits, s, a_block,
+                                           torch.device("cpu"), cfg.lk_eta)
+    wsum = w.sum(-1)
+    assert torch.allclose(rows_none, rows_block * wsum, atol=1e-5), \
+        (rows_none, rows_block * wsum)
+    # documented consequence: confident block outweighs uncertain one —
+    # confident (label = top logit) vs random block
+    conf_hi = torch.tensor([[0.9, 0.9, 0.9, 0.9, 0.9]])
+    conf_lo = torch.tensor([[0.1, 0.1, 0.1, 0.1, 0.1]])
+    w_hi = dt.dpace_weights(conf_hi, 0.5)
+    w_lo = dt.dpace_weights(conf_lo, 0.5)
+    per = torch.ones_like(w_hi)                      # equal per-slot loss
+    tot_hi, tot_lo = (per * w_hi).sum(), (per * w_lo).sum()
+    assert tot_hi > 3 * tot_lo, (tot_hi.item(), tot_lo.item())
+    # normalized form would collapse them to the same value
+    assert torch.allclose((per * w_hi).sum() / w_hi.sum(),
+                          (per * w_lo).sum() / w_lo.sum())
+
+    # D-PAKL (App. E): kl + dpace -> per-slot loss is teacher CE C_j and
+    # the weight derives from a_j = exp(-C_j), NOT the label-token prob
+    a_pakl = make_args(exp, Path("/x"),
+                       ["--loss", "kl", "--pos-weighting", "dpace"])
+    ce = dt.teacher_cross_entropy(logits, s["t_logits"], s["t_ids"],
+                                  s["t_res"])
+    per_k, w_k, rows_k = dt.batch_loss_terms(logits, s, a_pakl,
+                                             torch.device("cpu"), cfg.lk_eta)
+    assert torch.allclose(per_k, ce), "D-PAKL per-slot loss must be C_j"
+    a_exp = torch.exp(-ce.detach())
+    assert (a_exp > 0).all() and (a_exp <= 1.0 + 1e-6).all()
+    w_exp = dt.dpace_weights(a_exp, 0.5)
+    assert torch.allclose(w_k, w_exp, atol=1e-6), (w_k, w_exp)
+    # C_j == KL + teacher entropy under the same top-K approximation:
+    # gradient-identical to KL, absolute value >= KL
+    kl = dt.per_slot_loss("kl", logits, s["labels"], s["t_logits"],
+                          s["t_ids"], s["t_res"], cfg.lk_eta)
+    assert (ce >= kl - 1e-5).all()
+
+    # D-PAKL end-to-end: trains and logs pos_weighting=dpace
+    out = dt.train(make_args(exp, root / "ck_dpakl",
+                             ["--max-steps", "3", "--loss", "kl",
+                              "--pos-weighting", "dpace"]), quiet=True)
+    assert out["history"][-1]["pos_weighting"] == "dpace"
+    assert out["history"][-1]["loss"] > 0
+
+    # lk + dpace has no paper-defined weighting -> abort
+    try:
+        dt.train(make_args(exp, root / "ck_lk_dpace",
+                           ["--max-steps", "2", "--loss", "lk",
+                            "--pos-weighting", "dpace"]), quiet=True)
+        raise AssertionError("lk + dpace must abort")
+    except RuntimeError as e:
+        assert "lk" in str(e) and "App. E" in str(e)
+
+    print(f"[PASS] dpace_dpakl: none-vs-block sum factor "
+          f"{float(wsum.mean()):.2f}x, confident/uncertain "
+          f"{float(tot_hi / tot_lo):.1f}x, D-PAKL C_j+a_j fixture, "
+          "lk+dpace aborts")
 
 
 def test_overfit(root: Path) -> None:
@@ -1034,7 +1109,8 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="dfly2_train_test_") as td:
         root = Path(td)
         for fn in (test_shard_io, test_dataset, test_forward_backward,
-                   test_leakage, test_pos_weighting, test_overfit,
+                   test_leakage, test_pos_weighting, test_dpace_dpakl,
+                   test_overfit,
                    test_preemption, test_generations_and_resume,
                    test_portable_rng, test_batch_dtype_microbatch,
                    test_shared_head, test_val_split, test_anchor_region,
@@ -1042,7 +1118,7 @@ def main() -> int:
                    test_export_session,
                    test_pipeline_units, test_e2e_cli):
             fn(root)
-    print("\nALL PASS (18 test groups)")
+    print("\nALL PASS (19 test groups)")
     return 0
 
 
