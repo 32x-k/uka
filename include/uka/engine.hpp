@@ -538,6 +538,7 @@ private:
     int32_t* vs_preds_     = nullptr;
     int32_t* vs_pos0_      = nullptr;
     int32_t* vs_path_      = nullptr;   // accepted-path node indices (device view for gather)
+    int32_t* vs_posids_    = nullptr;   // tree: per-node / commit absolute positions
     // Multi-T HIP Graphs for zero-overhead verification (MTP T=4, DFlash2 adaptive T=2,3,4,6,8,16)!
     // pre/sh exist in two parity variants: verify reads the committed base pool
     // slot and writes the other, so the captured GDN state pointers alternate
@@ -763,13 +764,21 @@ private:
     int  tree_offspine_acc_ = 0;
     int  tree_nodes_ = 16;
     bool tree_ready_ = false;
-    std::vector<float*> v_tree_gdn_;    // [n_layers] per-GDN-layer [scratch | u | packed]
-    std::vector<__half*> v_qsa_kt_;     // [n_layers] fp16 tentative K/V [n_kv, N, hd]
-    std::vector<__half*> v_qsa_vt_;
-    std::vector<int8_t*> v_qsa_kt_q8_;  // q8 tentative KV + per-32 fp16 scales
-    std::vector<int8_t*> v_qsa_vt_q8_;
-    std::vector<__half*> v_qsa_kt_sc_;
-    std::vector<__half*> v_qsa_vt_sc_;
+    // Tree verify runs the same per-token kernels as decode, applied per node
+    // along its ancestor path, so tree preds are bit-identical to linear verify:
+    // per-node staged GDN state + conv window, per-node staged PLE history, and
+    // one shared KV scratch ring replicating [committed ring | path tail].
+    float* v_tree_gdn_ = nullptr;       // [N*st | N*cv] staged, shared across GDN layers
+    float* v_ple_hist_ = nullptr;       // [kMaxVerifyT, hc_dim*9] staged per-node PLE hist
+    __half* v_qsa_scr_k_  = nullptr;    // fp16 scratch KV ring [n_kv, max_seq, hd]
+    __half* v_qsa_scr_v_  = nullptr;
+    int8_t* v_qsa_scr_k8_ = nullptr;    // q8 scratch KV ring + per-32 fp16 scales
+    int8_t* v_qsa_scr_v8_ = nullptr;
+    __half* v_qsa_scr_ks_ = nullptr;
+    __half* v_qsa_scr_vs_ = nullptr;
+    std::vector<float*> v_qsa_rk_;        // [n_layers] QSA only: raw K rows [N, n_kv*hd] for commit re-append
+    std::vector<float*> v_qsa_rv_;        // [n_layers] QSA only: raw V rows [N, n_kv*hd]
+    int32_t* vs_commit_pos_ = nullptr;    // commit-only pinned positions (vs_posids_ is rewritten by verify)
     float* v_tree_gather_ = nullptr;    // [kMaxVerifyT, 5*H] accepted-path capture gather
 
     template <typename T>
