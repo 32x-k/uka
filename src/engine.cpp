@@ -2084,6 +2084,8 @@ void UkaEngine::reset_state() {
     mtp_.reset();
     dflash2_.reset();
     dfork_.pmi().new_context();
+    target_rows_.reset();
+    unispec_.reset();
     if (expert_aware_) {
         expert_tracker_.reset();   // routing locality is per-sequence
         expert_pending_.clear();
@@ -2367,6 +2369,12 @@ bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::str
     hipStreamSynchronize(ps);
     mtp_.reset();
     dflash2_.reset();
+    target_rows_.reset();
+    unispec_.reset();
+    if (!cached_tokens_.empty()) {
+        unispec_.note_committed(cached_tokens_.data(),
+                                static_cast<int32_t>(cached_tokens_.size()));
+    }
     if (suffix_drafter_) {
         suffix_drafter_->reset();
         if (!cached_tokens_.empty()) {
@@ -7419,6 +7427,17 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
             cands[k].experts = ea_sets[k];
         }
     }
+    // UKA_TARGETROWS=1: rerank the depth-1 (first-branch) candidates with the
+    // retained target row for this exact root address (committed context +
+    // anchor). No exact-address row -> candidates untouched (bit-identical).
+    const bool tr_on = (std::getenv("UKA_TARGETROWS") != nullptr);
+    const bool uni_on = (std::getenv("UKA_UNISPEC") != nullptr);
+    if (tr_on) {
+        const int32_t tn = static_cast<int32_t>(
+            std::min<size_t>(cached_tokens_.size(), kTargetCtxTail));
+        target_rows_.rerank_depth1(cached_tokens_.data() + cached_tokens_.size() - tn,
+                                   tn, cur_tok, cands[0].toks, cands[0].probs, cands[0].n);
+    }
     TreeSpec spec;
     dfork_.build(cur_tok, pos0, cands, limit, spec);
 
@@ -7519,6 +7538,22 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
     hist_note_appended(hist_base, n_keep);
     if (suffix_drafter_) suffix_drafter_->append_tokens(path_toks, n_keep);
     dfork_.pmi().add_tokens(path_toks, n_keep);
+    if (uni_on) {
+        unispec_.note_committed(path_toks, n_keep);
+        unispec_.note_round(n_keep - 1, spec.n_nodes - 1);
+    }
+    // UKA_TARGETROWS: retain the target top-K row captured at the next root
+    // address (committed context + bonus). tr_pending_row_ is filled by the
+    // top-K capture path; until one produces a row this stays a no-op and the
+    // depth-1 rerank above never fires.
+    if (tr_on && tr_pending_row_.n > 0) {
+        const int32_t tn = static_cast<int32_t>(
+            std::min<size_t>(cached_tokens_.size(), kTargetCtxTail));
+        target_rows_.record(cached_tokens_.data() + cached_tokens_.size() - tn, tn,
+                            out_tokens.back(), tr_pending_row_.toks,
+                            tr_pending_row_.probs, tr_pending_row_.n);
+    }
+    tr_pending_row_.n = 0; // consumed or stale: never carried across rounds
     // Feed the accepted nodes' observed footprints (rows = tree node indices)
     // back into the routing tracker + token predictor.
     if (expert_aware_) expert_note_accepted_idx(path, path_toks, n_keep);
@@ -7596,6 +7631,7 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
         // restores the fixed heuristic policy below).
         const char* bandit_env = std::getenv("UKA_BANDIT_SPEC");
         const bool bandit_on = !bandit_env || bandit_env[0] != '0';
+        const bool uni_on = (std::getenv("UKA_UNISPEC") != nullptr);
 
         DraftResult proposal;
         if (suffix_drafter_) {
@@ -7637,6 +7673,19 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
             if (!dflash2_.is_loaded()) return decode_one(); // under bandit, select() only yields feasible arms
             const int limit = std::max(1, std::min(bandit_on ? barm.draft_len : dflash2_n_draft_, avail - 1));
             if (!dflash2_.draft_block(limit, pos0, cur_tok, drafts, confs, ps, err)) return false;
+        }
+        // UKA_UNISPEC=1: estimate per-draft acceptance confidence from the
+        // confidence-weighted n-gram scorer. This feeds the verify-length
+        // optimizer below — suffix drafts otherwise carry no confidences.
+        if (uni_on && !drafts.empty() && confs.empty()) {
+            int32_t uctx[33];
+            const size_t un = std::min(cached_tokens_.size(), size_t(32));
+            std::copy_n(cached_tokens_.end() - un, un, uctx);
+            uctx[un] = cur_tok;
+            confs.resize(drafts.size());
+            unispec_.confidences(uctx, static_cast<int32_t>(un + 1),
+                                 drafts.data(), static_cast<int32_t>(drafts.size()),
+                                 confs.data());
         }
         double t1 = prof ? now_ms() : 0.0;
         const int K_draft = static_cast<int>(drafts.size());
@@ -7731,6 +7780,10 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
             hist_note_appended(hist_base, n_keep);
         }
         if (suffix_drafter_) suffix_drafter_->append_tokens(verify_toks.data(), n_keep);
+        if (uni_on) {
+            unispec_.note_committed(verify_toks.data(), n_keep);
+            unispec_.note_round(n_acc, K);
+        }
 
         if (n_keep < static_cast<int>(verify_toks.size())) {
             rollback_verified_state(pos0, n_keep, ple_prev_snap, verify_toks, ps);
