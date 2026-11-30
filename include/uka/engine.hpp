@@ -16,6 +16,7 @@
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include "uka/hybridspec.hpp"
 #include <cstdint>
 #include <cstdio>
 #include <functional>
@@ -692,6 +693,20 @@ private:
     void expert_note_accepted_idx(const int32_t* rows, const int32_t* toks, int n);
     // Fold every row of ea_node_sets_ into expert_step_union_.
     void expert_refresh_step_union(int n_rows);
+    // Expert ids priced as R9700-resident (hot in at least half of the MoE layers).
+    ExpertSet hot_resident_mask() const;
+
+    // ---- HybridSpec router-boundary adaptive verify (UKA_HYBRID_SPEC=1) ----
+    // EXL3 linear verify only: after the layer-0 MoE router emits per-row
+    // top-k ids, a device-side decide kernel picks the kept prefix length
+    // (valid_rows <= T, always the contiguous prefix 0..valid_rows-1, >= 1
+    // keeping the anchor). Pruned tail rows behave like never-drafted tokens —
+    // prefix closure, tentative-state rollback and the bonus token are
+    // unchanged; OFF leaves the verify path bit-identical.
+    bool hybridspec_ = false;
+    HybridSpecController hybridspec_ctl_;
+    ExpertSet hs_row_sets_[kMaxVerifyT];   // per-row observed all-layer footprint
+    int32_t* vs_hs_out_ = nullptr;         // pinned [valid_rows, l0_marginal_ms bits]
 
     DForkTreeBuilder dfork_;
     bool tree_spec_  = false;
