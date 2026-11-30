@@ -673,6 +673,11 @@ private:
     // D2H paired-layer KV rows [p0, p0+rows) into `dst` laid out
     // [pair][kv][head][rows][hd] fp16 (INT8 cache is dequantized on host).
     bool dfly2_fetch_kv(int p0, int rows, uint16_t* dst, std::string& err);
+    // Writes <dir>/shared_head.safetensors from the SAME token_embd/lm_head
+    // weight source inference uses (GGUF mmap'd tensors / EXL3 checkpoint
+    // views) and fills wc.shared_head so meta.json records the provenance.
+    bool dfly2_export_shared_head(const std::string& dir, Dfly2ExportConfig& wc,
+                                  std::string& err);
 
     // ---- DForkTree speculative path (EXL3 + DFlash2, greedy only) ----
     bool speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out_tokens, int& out_n_draft, int& out_n_acc, std::string& err);

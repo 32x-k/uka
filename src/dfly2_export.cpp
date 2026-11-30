@@ -65,6 +65,354 @@ void dfly2_topk_residual(const float* logits, int n, int k,
 }
 
 // ---------------------------------------------------------------------------
+// Shared-head host dequantization (mirrors the device GEMV/GEMM semantics)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+inline float bf16_bits_to_f32(uint16_t b) {
+    const uint32_t x = uint32_t(b) << 16;
+    float f;
+    std::memcpy(&f, &x, 4);
+    return f;
+}
+
+inline uint16_t f32_to_bf16(float f) {
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    return uint16_t((x + 0x7FFFu + ((x >> 16) & 1u)) >> 16);
+}
+
+inline uint16_t f32_to_head_u16(float f, bool bf16) {
+    return bf16 ? f32_to_bf16(f) : dfly2_f32_to_f16(f);
+}
+
+// 6-bit packed scale/min decode shared by Q4_K and Q5_K super-blocks.
+inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
+    if (j < 4) {
+        d = q[j] & 63;
+        m = q[j + 4] & 63;
+    } else {
+        d = (q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4);
+        m = (q[j + 4] >> 4)   | ((q[j]     >> 6) << 4);
+    }
+}
+
+} // namespace
+
+bool dfly2_dequantize_to_u16(TensorType type, const void* src,
+                             int64_t rows, int64_t cols,
+                             bool bf16_out, uint16_t* dst, std::string& err) {
+    if (!src || !dst || rows <= 0 || cols <= 0) {
+        err = "dfly2_dequantize_to_u16: bad arguments";
+        return false;
+    }
+    const size_t n = size_t(rows) * size_t(cols);
+    switch (type) {
+    case TensorType::F32: {
+        const float* p = static_cast<const float*>(src);
+        for (size_t i = 0; i < n; ++i) dst[i] = f32_to_head_u16(p[i], bf16_out);
+        return true;
+    }
+    case TensorType::F16: {
+        const uint16_t* p = static_cast<const uint16_t*>(src);
+        if (!bf16_out) { std::memcpy(dst, p, n * 2); return true; }
+        for (size_t i = 0; i < n; ++i) dst[i] = f32_to_bf16(dfly2_f16_to_f32(p[i]));
+        return true;
+    }
+    case TensorType::BF16: {
+        const uint16_t* p = static_cast<const uint16_t*>(src);
+        if (bf16_out) { std::memcpy(dst, p, n * 2); return true; }
+        for (size_t i = 0; i < n; ++i) dst[i] = dfly2_f32_to_f16(bf16_bits_to_f32(p[i]));
+        return true;
+    }
+    case TensorType::Q8_0: {
+        if (cols % 32) { err = "Q8_0 head export: cols not a multiple of 32"; return false; }
+        const int nb = int(cols / 32);
+        const BlockQ8_0* row = static_cast<const BlockQ8_0*>(src);
+        for (int64_t r = 0; r < rows; ++r, row += nb)
+            for (int b = 0; b < nb; ++b) {
+                const float d = dfly2_f16_to_f32(row[b].d);
+                for (int j = 0; j < 32; ++j)
+                    dst[size_t(r) * cols + b * 32 + j] =
+                        f32_to_head_u16(d * float(row[b].qs[j]), bf16_out);
+            }
+        return true;
+    }
+    case TensorType::UKA_Q8: {
+        if (cols % 32) { err = "UKA_Q8 head export: cols not a multiple of 32"; return false; }
+        const int nb = int(cols / 32);
+        const int8_t* qs = static_cast<const int8_t*>(src);
+        const uint16_t* sc = reinterpret_cast<const uint16_t*>(qs + size_t(rows) * cols);
+        for (int64_t r = 0; r < rows; ++r)
+            for (int b = 0; b < nb; ++b) {
+                const float d = dfly2_f16_to_f32(sc[size_t(r) * nb + b]);
+                const int8_t* q = qs + size_t(r) * cols + b * 32;
+                for (int j = 0; j < 32; ++j)
+                    dst[size_t(r) * cols + b * 32 + j] =
+                        f32_to_head_u16(d * float(q[j]), bf16_out);
+            }
+        return true;
+    }
+    case TensorType::Q5_1: {
+        if (cols % 32) { err = "Q5_1 head export: cols not a multiple of 32"; return false; }
+        const int nb = int(cols / 32);
+        const BlockQ5_1* row = static_cast<const BlockQ5_1*>(src);
+        for (int64_t r = 0; r < rows; ++r, row += nb)
+            for (int b = 0; b < nb; ++b) {
+                const BlockQ5_1& blk = row[b];
+                const float d = dfly2_f16_to_f32(blk.d);
+                const float m = dfly2_f16_to_f32(blk.m);
+                const uint32_t qh = uint32_t(blk.qh[0]) | (uint32_t(blk.qh[1]) << 8) |
+                                    (uint32_t(blk.qh[2]) << 16) | (uint32_t(blk.qh[3]) << 24);
+                for (int j = 0; j < 32; ++j) {
+                    const uint8_t qb = blk.qs[j & 15];
+                    const uint32_t code = (j < 16 ? (qb & 0x0Fu) : (qb >> 4)) |
+                                          (((qh >> j) & 1u) << 4);
+                    dst[size_t(r) * cols + b * 32 + j] =
+                        f32_to_head_u16(d * float(code) + m, bf16_out);
+                }
+            }
+        return true;
+    }
+    case TensorType::Q4_K: {
+        if (cols % 256) { err = "Q4_K head export: cols not a multiple of 256"; return false; }
+        const int nb = int(cols / 256);
+        const BlockQ4_K* row = static_cast<const BlockQ4_K*>(src);
+        for (int64_t r = 0; r < rows; ++r, row += nb)
+            for (int b = 0; b < nb; ++b) {
+                const BlockQ4_K& blk = row[b];
+                const float d = dfly2_f16_to_f32(blk.d);
+                const float dmin = dfly2_f16_to_f32(blk.dmin);
+                for (int j = 0; j < 256; ++j) {
+                    const int p = j / 64, rem = j % 64, half = rem / 32, off = rem % 32;
+                    const int sub = 2 * p + half;
+                    uint8_t sc, mn;
+                    get_scale_min_k4(sub, blk.scales, sc, mn);
+                    const uint8_t qb = blk.qs[p * 32 + off];
+                    const uint32_t code = half ? (qb >> 4) : (qb & 0x0Fu);
+                    dst[size_t(r) * cols + b * 256 + j] =
+                        f32_to_head_u16(d * float(sc) * float(code) - dmin * float(mn), bf16_out);
+                }
+            }
+        return true;
+    }
+    case TensorType::Q5_K: {
+        if (cols % 256) { err = "Q5_K head export: cols not a multiple of 256"; return false; }
+        const int nb = int(cols / 256);
+        const BlockQ5_K* row = static_cast<const BlockQ5_K*>(src);
+        for (int64_t r = 0; r < rows; ++r, row += nb)
+            for (int b = 0; b < nb; ++b) {
+                const BlockQ5_K& blk = row[b];
+                const float d = dfly2_f16_to_f32(blk.d);
+                const float dmin = dfly2_f16_to_f32(blk.dmin);
+                for (int j = 0; j < 256; ++j) {
+                    const int p = j / 64, rem = j % 64, half = rem / 32, lane = rem % 32;
+                    const int sub = 2 * p + half;
+                    uint8_t sc, mn;
+                    get_scale_min_k4(sub, blk.scales, sc, mn);
+                    const uint8_t qb = blk.qs[p * 32 + lane];
+                    const uint32_t code = (half ? (qb >> 4) : (qb & 0x0Fu)) |
+                                          (((blk.qh[lane] >> sub) & 1u) << 4);
+                    dst[size_t(r) * cols + b * 256 + j] =
+                        f32_to_head_u16(d * float(sc) * float(code) - dmin * float(mn), bf16_out);
+                }
+            }
+        return true;
+    }
+    default:
+        err = std::string("dfly2_dequantize_to_u16: unsupported type ") + quant_spec(type).name;
+        return false;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SHA-256 (FIPS 180-4), host-only
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct Sha256 {
+    uint32_t h[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+                     0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+    uint8_t  buf[64];
+    size_t   buf_len = 0;
+    uint64_t total   = 0;
+
+    static uint32_t ror(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+
+    void block(const uint8_t* p) {
+        static const uint32_t k[64] = {
+            0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+            0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+            0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+            0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+            0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+            0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+            0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+            0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i)
+            w[i] = (uint32_t(p[i * 4]) << 24) | (uint32_t(p[i * 4 + 1]) << 16) |
+                   (uint32_t(p[i * 4 + 2]) << 8) | uint32_t(p[i * 4 + 3]);
+        for (int i = 16; i < 64; ++i) {
+            const uint32_t s0 = ror(w[i - 15], 7) ^ ror(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const uint32_t s1 = ror(w[i - 2], 17) ^ ror(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3],
+                 e = h[4], f = h[5], g = h[6], hh = h[7];
+        for (int i = 0; i < 64; ++i) {
+            const uint32_t s1 = ror(e, 6) ^ ror(e, 11) ^ ror(e, 25);
+            const uint32_t ch = (e & f) ^ (~e & g);
+            const uint32_t t1 = hh + s1 + ch + k[i] + w[i];
+            const uint32_t s0 = ror(a, 2) ^ ror(a, 13) ^ ror(a, 22);
+            const uint32_t mj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t t2 = s0 + mj;
+            hh = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+        h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    }
+
+    void update(const uint8_t* p, size_t n) {
+        total += n;
+        while (n) {
+            const size_t take = std::min(n, 64 - buf_len);
+            std::memcpy(buf + buf_len, p, take);
+            buf_len += take;
+            p += take;
+            n -= take;
+            if (buf_len == 64) {
+                block(buf);
+                buf_len = 0;
+            }
+        }
+    }
+
+    void finish(uint8_t out[32]) {
+        const uint64_t bits = total * 8;
+        uint8_t pad = 0x80;
+        update(&pad, 1);
+        uint8_t zero = 0;
+        while (buf_len != 56) update(&zero, 1);
+        uint8_t len8[8];
+        for (int i = 0; i < 8; ++i) len8[i] = uint8_t(bits >> (56 - i * 8));
+        update(len8, 8);
+        for (int i = 0; i < 8; ++i) {
+            out[i * 4]     = uint8_t(h[i] >> 24);
+            out[i * 4 + 1] = uint8_t(h[i] >> 16);
+            out[i * 4 + 2] = uint8_t(h[i] >> 8);
+            out[i * 4 + 3] = uint8_t(h[i]);
+        }
+    }
+};
+
+} // namespace
+
+bool dfly2_sha256_hex(const void* data, size_t bytes, char out_hex[65]) {
+    if (!out_hex || (bytes && !data)) return false;
+    Sha256 s;
+    s.update(static_cast<const uint8_t*>(data), bytes);
+    uint8_t d[32];
+    s.finish(d);
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 32; ++i) {
+        out_hex[i * 2]     = hex[d[i] >> 4];
+        out_hex[i * 2 + 1] = hex[d[i] & 15];
+    }
+    out_hex[64] = '\0';
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// shared_head.safetensors writer
+// ---------------------------------------------------------------------------
+
+bool dfly2_write_shared_head(const std::string& dir,
+                             const Dfly2HeadTensor* tensors, int n_tensors,
+                             Dfly2SharedHeadInfo& info,
+                             std::string& err) {
+    if (n_tensors <= 0 || !tensors || info.vocab_size <= 0 || info.hidden_size <= 0) {
+        err = "dfly2_write_shared_head: bad arguments";
+        return false;
+    }
+    const uint64_t elems = uint64_t(info.vocab_size) * uint64_t(info.hidden_size);
+    std::vector<uint64_t> offs((size_t(n_tensors) + 1));
+    char digests[8][65];
+    for (int i = 0; i < n_tensors; ++i) {
+        const Dfly2HeadTensor& t = tensors[i];
+        if (!t.name || !t.data || !t.dtype ||
+            (std::strcmp(t.dtype, "F16") != 0 && std::strcmp(t.dtype, "BF16") != 0)) {
+            err = "dfly2_write_shared_head: invalid tensor entry";
+            return false;
+        }
+        offs[size_t(i) + 1] = offs[size_t(i)] + elems * 2;
+        if (i >= 8 || !dfly2_sha256_hex(t.data, size_t(elems) * 2, digests[i])) {
+            err = "dfly2_write_shared_head: too many tensors or hash failed";
+            return false;
+        }
+    }
+    if (n_tensors >= 1) info.embed_sha256 = digests[0];
+    if (n_tensors >= 2) info.lm_head_sha256 = digests[1];
+
+    // JSON header: __metadata__ first, then tensor entries in array order.
+    std::string header = "{\"__metadata__\":{";
+    auto meta_kv = [&header](const char* k, const std::string& v) {
+        if (header.back() != '{') header += ',';
+        header += '\"';
+        header += k;
+        header += "\":\"";
+        header += v;
+        header += '\"';
+    };
+    meta_kv("format", "dfly2_shared_head");
+    meta_kv("version", "1");
+    meta_kv("head_dtype", info.head_dtype);
+    meta_kv("embed_dtype", info.embed_dtype);
+    meta_kv("head_source", info.head_source);
+    meta_kv("embed_source", info.embed_source);
+    meta_kv("vocab_size", std::to_string(info.vocab_size));
+    meta_kv("hidden_size", std::to_string(info.hidden_size));
+    meta_kv("lm_head", info.lm_head_tied ? "tied" : "untied");
+    meta_kv("embed_sha256", info.embed_sha256);
+    meta_kv("lm_head_sha256", info.lm_head_sha256);
+    header += "}";
+    for (int i = 0; i < n_tensors; ++i) {
+        header += ",\"";
+        header += tensors[i].name;
+        header += "\":{\"dtype\":\"";
+        header += tensors[i].dtype;
+        header += "\",\"shape\":[";
+        header += std::to_string(info.vocab_size);
+        header += ',';
+        header += std::to_string(info.hidden_size);
+        header += "],\"data_offsets\":[";
+        header += std::to_string(offs[size_t(i)]);
+        header += ',';
+        header += std::to_string(offs[size_t(i) + 1]);
+        header += "]}";
+    }
+    header += '}';
+
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) { err = "Cannot create export dir: " + dir; return false; }
+    const std::string path = dir + "/shared_head.safetensors";
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) { err = "Cannot write " + path; return false; }
+    const uint64_t hlen = header.size();
+    bool ok = std::fwrite(&hlen, 1, 8, f) == 8 &&
+              std::fwrite(header.data(), 1, header.size(), f) == header.size();
+    for (int i = 0; ok && i < n_tensors; ++i)
+        ok = std::fwrite(tensors[i].data, 1, size_t(elems) * 2, f) == size_t(elems) * 2;
+    if (std::fclose(f) != 0) ok = false;
+    if (!ok) { err = "shared_head.safetensors write failed"; return false; }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // Sparse variable-region codec: [cnt_0..cnt_{P-1}] then ids per list
 // ---------------------------------------------------------------------------
 
@@ -201,13 +549,35 @@ bool Dfly2ShardWriter::open(const std::string& dir, const Dfly2ExportConfig& cfg
             "  \"fixed_record_bytes\": %u,\n"
             "  \"sparse_layout\": \"per_paired_layer_cnt_i32\",\n"
             "  \"has_taps\": %s,\n"
-            "  \"kv_int8_source\": %s\n"
-            "}\n",
+            "  \"kv_int8_source\": %s",
             cfg_.kv_heads, cfg_.head_dim, cfg_.topk,
             cfg_.tile_size, cfg_.sink_tiles, cfg_.topk_tiles, cfg_.local_tiles,
             cfg_.vocab_size, cfg_.tokens_per_shard, cfg_.fixed_record_bytes(),
             cfg_.write_taps ? "true" : "false",
             cfg_.kv_int8_source ? "true" : "false");
+        if (!cfg_.shared_head.head_source.empty()) {
+            const auto& sh = cfg_.shared_head;
+            std::fprintf(m,
+                ",\n"
+                "  \"shared_head\": {\n"
+                "    \"file\": \"shared_head.safetensors\",\n"
+                "    \"head_dtype\": \"%s\",\n"
+                "    \"embed_dtype\": \"%s\",\n"
+                "    \"head_source\": \"%s\",\n"
+                "    \"embed_source\": \"%s\",\n"
+                "    \"vocab_size\": %d,\n"
+                "    \"hidden_size\": %d,\n"
+                "    \"lm_head\": \"%s\",\n"
+                "    \"embed_sha256\": \"%s\",\n"
+                "    \"lm_head_sha256\": \"%s\"\n"
+                "  }",
+                sh.head_dtype.c_str(), sh.embed_dtype.c_str(),
+                sh.head_source.c_str(), sh.embed_source.c_str(),
+                sh.vocab_size, sh.hidden_size,
+                sh.lm_head_tied ? "tied" : "untied",
+                sh.embed_sha256.c_str(), sh.lm_head_sha256.c_str());
+        }
+        std::fprintf(m, "\n}\n");
         std::fclose(m);
     } else {
         err = "Cannot write meta.json in " + dir_;

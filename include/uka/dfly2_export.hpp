@@ -30,6 +30,8 @@
 // deliberately free of HIP types so the writer/reader and the round-trip test
 // compile as plain host C++.
 
+#include "uka/quant.hpp"
+
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -107,6 +109,60 @@ constexpr uint8_t kDfly2FlagLogits  = 1u << 2;
 constexpr uint8_t kDfly2FlagTaps    = 1u << 3;
 constexpr uint8_t kDfly2FlagKVInt8  = 1u << 4;  // source cache was INT8 (dequantized to fp16)
 
+// ---- Shared embed/LM-head export (shared_head.safetensors) ----
+//
+// The distillation student shares the target's frozen token embedding and LM
+// head; teacher_topk_logits are only meaningful when the student's head weights
+// are numerically identical to the ones that produced them. `head_source`
+// records which weight source inference used ("exl3" for the EXL3 checkpoint,
+// "gguf_q8"/"gguf_f16"/... for the GGUF tensor types); `lm_head_tied` marks
+// models where output.weight is absent and token_embd serves as the LM head.
+struct Dfly2SharedHeadInfo {
+    int32_t vocab_size  = 0;
+    int32_t hidden_size = 0;
+    bool    lm_head_tied = false;
+    std::string head_dtype;      // safetensors dtype of lm_head.weight ("F16"|"BF16")
+    std::string embed_dtype;     // safetensors dtype of embed_tokens.weight
+    std::string head_source;     // "exl3" | "gguf_q8" | "gguf_f16" | ...
+    std::string embed_source;
+    std::string embed_sha256;    // hex sha256 of the serialized payload bytes
+    std::string lm_head_sha256;
+};
+
+// Host dequantize of a row-major [rows, cols] weight tensor into the target
+// safetensors element type, mirroring the device GEMV/GEMM dequantization
+// semantics (Q8_0/UKA_Q8: q * fp16(d) per 32-block; Q5_1: d*code + m;
+// Q4_K/Q5_K: d*sc*code - dmin*m per 32-elem sub-block). For F16/BF16/F32
+// sources the values pass through (with dtype conversion when needed), so
+// serialized fp16/bf16 elements equal the inference-time weights.
+// `src` uses the TensorType layout; UKA_Q8 is the repacked [rows,cols] int8
+// qs plane followed by a [rows, cols/32] fp16 scale plane. `dst` receives
+// rows*cols uint16 elements (fp16 bits when bf16_out=false, bf16 otherwise).
+bool dfly2_dequantize_to_u16(TensorType type, const void* src,
+                             int64_t rows, int64_t cols,
+                             bool bf16_out, uint16_t* dst, std::string& err);
+
+// SHA-256 hex digest (64 chars + NUL) of a byte span.
+bool dfly2_sha256_hex(const void* data, size_t bytes, char out_hex[65]);
+
+// One tensor entry inside shared_head.safetensors. `data` must already be in
+// the serialized `dtype` ("F16" or "BF16", 2 bytes/element), laid out
+// row-major [vocab, hidden].
+struct Dfly2HeadTensor {
+    const char*     name;
+    const uint16_t* data;
+    const char*     dtype;
+};
+
+// Writes <dir>/shared_head.safetensors: u64 LE header length + JSON header
+// (one entry per tensor plus a __metadata__ block carrying the provenance
+// fields of `info`) + the raw payloads in array order. Fills
+// info.{embed,lm_head}_sha256 with the payload digests on success.
+bool dfly2_write_shared_head(const std::string& dir,
+                             const Dfly2HeadTensor* tensors, int n_tensors,
+                             Dfly2SharedHeadInfo& info,
+                             std::string& err);
+
 struct Dfly2ExportConfig {
     int      hidden_size     = 2560;
     int      n_paired_layers = 3;
@@ -122,6 +178,10 @@ struct Dfly2ExportConfig {
     uint32_t tokens_per_shard = 65536;
     bool     write_taps      = false;  // optional fp16[5*H] DFlash2-style taps
     bool     kv_int8_source  = false;  // records still store dequantized fp16
+
+    // Companion shared_head.safetensors provenance, recorded as a
+    // "shared_head" object in meta.json when head_source is non-empty.
+    Dfly2SharedHeadInfo shared_head;
 
     int kv_elems() const { return n_paired_layers * 2 * kv_heads * head_dim; }
     int tap_elems() const { return 5 * hidden_size; }

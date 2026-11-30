@@ -12,6 +12,7 @@
 #include <sys/mman.h>
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -7985,6 +7986,110 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
 // DFly2 Teacher Export (--export-dfly2)
 // ============================================================================
 
+// shared_head.safetensors provenance tag for a GGUF weight type (values are
+// identical between a Q8_0 source and its UKA_Q8 device repack, so both map
+// to "gguf_q8").
+static std::string dfly2_gguf_head_source(TensorType t) {
+    switch (t) {
+        case TensorType::Q8_0:
+        case TensorType::UKA_Q8: return "gguf_q8";
+        case TensorType::F32:    return "gguf_f32";
+        case TensorType::F16:    return "gguf_f16";
+        case TensorType::BF16:   return "gguf_bf16";
+        case TensorType::Q4_K:   return "gguf_q4_k";
+        case TensorType::Q5_1:   return "gguf_q5_1";
+        case TensorType::Q5_K:   return "gguf_q5_k";
+        default: {
+            std::string s = "gguf_";
+            for (const char* p = quant_spec(t).name; *p; ++p)
+                s += char(std::tolower(*p));
+            return s;
+        }
+    }
+}
+
+bool UkaEngine::dfly2_export_shared_head(const std::string& dir, Dfly2ExportConfig& wc,
+                                         std::string& err) {
+    auto& sh = wc.shared_head;
+    sh.vocab_size = wc.vocab_size;
+    sh.hidden_size = wc.hidden_size;
+    const size_t elems = size_t(sh.vocab_size) * size_t(sh.hidden_size);
+    std::vector<uint16_t> embed(elems), head;
+    if (exl3_) {
+        // EXL3: embed_tokens is a dense BF16 checkpoint tensor (uploaded
+        // bit-exact); lm_head is the quantized "lm_head" matrix whose host
+        // dequantize is the engine's own exl3_dequantize reference.
+        sh.embed_source = sh.head_source = "exl3";
+        const void* data = nullptr;
+        bool bf16 = false;
+        if (!exl3_->dense("model.language_model.embed_tokens.weight",
+                          {size_t(sh.vocab_size), size_t(sh.hidden_size)}, data, bf16, err)) {
+            return false;
+        }
+        std::memcpy(embed.data(), data, elems * 2);
+        sh.embed_dtype = bf16 ? "BF16" : "F16";
+        Exl3Matrix m{};
+        std::string head_err;
+        if (exl3_->matrix("lm_head", m, head_err)) {
+            const auto dense = exl3_dequantize(m);
+            if (dense.size() != elems) {
+                err = "DFly2 head export: EXL3 lm_head dequantize size mismatch";
+                return false;
+            }
+            head.resize(elems);
+            for (size_t i = 0; i < elems; ++i) head[i] = dfly2_f32_to_f16(dense[i]);
+            sh.head_dtype = "F16";
+        } else {
+            sh.lm_head_tied = true;
+            sh.head_dtype = sh.embed_dtype;
+        }
+    } else {
+        // GGUF: the mmap'd tensors are the exact payload uploaded to the GPU
+        // (output.weight's UKA_Q8 repack preserves the Q8_0 int8/scale values).
+        const GgufTensor* emb = model_.find("token_embd.weight");
+        if (!emb || emb->ndims != 2 || int64_t(emb->dims[0]) != sh.hidden_size ||
+            int64_t(emb->dims[1]) != sh.vocab_size) {
+            err = "DFly2 head export: token_embd.weight missing or misshaped";
+            return false;
+        }
+        sh.embed_source = dfly2_gguf_head_source(emb->type);
+        const bool emb_bf16 = emb->type == TensorType::BF16;
+        if (!dfly2_dequantize_to_u16(emb->type, emb->ptr, emb->dims[1], emb->dims[0],
+                                     emb_bf16, embed.data(), err)) {
+            return false;
+        }
+        sh.embed_dtype = emb_bf16 ? "BF16" : "F16";
+        const GgufTensor* out = model_.find("output.weight");
+        if (out) {
+            if (out->ndims != 2 || int64_t(out->dims[0]) != sh.hidden_size ||
+                int64_t(out->dims[1]) != sh.vocab_size) {
+                err = "DFly2 head export: output.weight misshaped";
+                return false;
+            }
+            sh.head_source = dfly2_gguf_head_source(out->type);
+            const bool head_bf16 = out->type == TensorType::BF16;
+            head.resize(elems);
+            if (!dfly2_dequantize_to_u16(out->type, out->ptr, out->dims[1], out->dims[0],
+                                         head_bf16, head.data(), err)) {
+                return false;
+            }
+            sh.head_dtype = head_bf16 ? "BF16" : "F16";
+        } else {
+            sh.lm_head_tied = true;
+            sh.head_dtype = sh.embed_dtype;
+            sh.head_source = sh.embed_source;
+        }
+    }
+    const Dfly2HeadTensor tensors[2] = {
+        {"embed_tokens.weight", embed.data(), sh.embed_dtype.c_str()},
+        {"lm_head.weight", sh.lm_head_tied ? embed.data() : head.data(), sh.head_dtype.c_str()},
+    };
+    if (!dfly2_write_shared_head(dir, tensors, 2, sh, err)) return false;
+    std::fprintf(stderr, "[uka] DFly2 shared head -> %s/shared_head.safetensors (%s, lm_head %s)\n",
+                 dir.c_str(), sh.head_source.c_str(), sh.lm_head_tied ? "tied" : "untied");
+    return true;
+}
+
 bool UkaEngine::enable_dfly2_export(const std::string& dir, std::string& err) {
     if (dfly2_exporter_) { err = "DFly2 export already enabled"; return false; }
     const auto& cfg = model_.config();
@@ -8009,6 +8114,7 @@ bool UkaEngine::enable_dfly2_export(const std::string& dir, std::string& err) {
     wc.local_tiles = 32;
     wc.vocab_size = int(tok_.vocab_size());
     wc.kv_int8_source = kv_int8_;
+    if (!dfly2_export_shared_head(dir, wc, err)) return false;
     auto w = std::make_unique<Dfly2ShardWriter>();
     if (!w->open(dir, wc, err)) return false;
     dfly2_exporter_ = std::move(w);

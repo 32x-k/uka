@@ -138,6 +138,14 @@ add_executable(uka-dfly2-export-test src/dfly2_export_test.cpp src/dfly2_export.
 target_include_directories(uka-dfly2-export-test PRIVATE include)
 target_compile_options(uka-dfly2-export-test PRIVATE -O3 -Wall -Wextra)
 
+# DFly2 shared_head.safetensors export test (host-only; exl3.cpp supplies the
+# engine's own host dequantize reference for the EXL3 lm_head case)
+add_executable(uka-shared-head-export-test
+    src/dfly2_head_export_test.cpp src/dfly2_export.cpp src/exl3.cpp)
+target_include_directories(uka-shared-head-export-test PRIVATE include)
+target_compile_options(uka-shared-head-export-test PRIVATE -O3 -Wall -Wextra)
+target_link_libraries(uka-shared-head-export-test PRIVATE json-c)
+
 # Vision on-demand lifecycle + DFlash2 Context-KV window planner test (CPU-only, no HIP calls)
 add_executable(uka-vision-dflash-opt-test src/vision_dflash_opt_test.cpp)
 target_compile_options(uka-vision-dflash-opt-test PRIVATE ${UKA_COMMON_FLAGS})
