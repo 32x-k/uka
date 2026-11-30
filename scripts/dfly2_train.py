@@ -588,6 +588,14 @@ def slot_agreement(logits: torch.Tensor,
     return top1, top5
 
 
+def accepted_prefix_sum(logits: torch.Tensor, t_ids: torch.Tensor) -> float:
+    """Sum matching greedy prefixes; teacher top-1 agreement proxy, not rollout acceptance."""
+    c = logits.shape[-2]
+    matches = logits.detach().argmax(-1).reshape(-1, c).eq(
+        t_ids.reshape(-1, c, t_ids.shape[-1])[:, :, 0])
+    return float(matches.to(torch.int64).cumprod(dim=1).sum())
+
+
 # --------------------------------------------------------------------------- #
 # Per-position loss weighting
 # --------------------------------------------------------------------------- #
@@ -955,12 +963,53 @@ def _find_gguf_shards(gguf: str | Path) -> list[Path]:
     return [p]
 
 
+def _load_native_mtp(path: str | Path) -> dict[str, dict]:
+    """Load the native target MTP block -> {name: {w, source_file, sha256, ...}}.
+
+    The UD-Q4_K_XL GGUF used for target_init contains no mtp.* tensors; the
+    native MTP block lives in the BF16 checkpoint.  Accepted layouts:
+
+      * a directory with mtp-manifest.json + raw little-endian .bin files
+        (the XeStrata-data extract layout; sha256 of every blob verified), or
+      * a .safetensors file containing mtp.* tensors.
+    """
+    p = Path(path)
+    if p.is_file():
+        tensors, _meta = load_safetensors(p)
+        return {name: {"w": t.float().numpy(), "source_file": str(p),
+                       "source_tensor": name, "source_dtype": str(t.dtype),
+                       "sha256": hashlib.sha256(_tensor_le_bytes(t)).hexdigest()}
+                for name, t in tensors.items() if name.startswith("mtp.")}
+    manifest_path = p / "mtp-manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(
+            f"{p}: expected a .safetensors file or a dir with mtp-manifest.json")
+    out = {}
+    for e in json.loads(manifest_path.read_text()):
+        name = e["name"]
+        blob_path = p / e["file"]
+        blob = blob_path.read_bytes()
+        digest = hashlib.sha256(blob).hexdigest()
+        if digest != e["sha256"]:
+            raise ValueError(f"{name}: sha256 mismatch in {blob_path}")
+        dt = {"BF16": np.uint16, "F16": np.float16, "F32": np.float32}[e["dtype"]]
+        arr = np.frombuffer(blob, dtype=np.dtype("<u2" if dt is np.uint16 else dt))
+        w = ((arr.astype(np.uint32) << 16).view(np.float32) if e["dtype"] == "BF16"
+             else arr.astype(np.float32)).reshape(e["shape"])
+        out[name] = {"w": w, "source_file": str(blob_path),
+                     "source_tensor": name, "source_shard": e.get("shard"),
+                     "source_dtype": e["dtype"], "sha256": digest}
+    return out
+
+
 def hybrid_init(model: DFly2StudentProto, cfg: DFly2ProtoConfig,
                 gguf: str | Path, dflash2: str | Path,
-                quiet: bool = False, dflash2_layers=(0, 2, 4)) -> list[str]:
-    """Warm-start trainable tensors from the target QSA weights (attention)
-    and the DFlash2 drafter (MLP + layer norms + tap fc).  Returns the list
-    of 'student_name <- source' lines actually applied."""
+                quiet: bool = False, dflash2_layers=(0, 2, 4),
+                mtp: str | Path | None = None) -> list[dict]:
+    """Warm-start trainable tensors from the target QSA weights (attention),
+    the DFlash2 drafter (MLP + layer norms + tap fc) and — optionally — the
+    native target MTP block (mtp_fusion).  Returns the init-report entries
+    for every tensor touched or deliberately skipped."""
     report = []
 
     # Target tensors are produced by uka's host dequantizer.
@@ -986,7 +1035,19 @@ def hybrid_init(model: DFly2StudentProto, cfg: DFly2ProtoConfig,
                 f"!= {src_name} {list(src.shape)}")
         with torch.no_grad():
             dst.copy_(torch.from_numpy(np.ascontiguousarray(src)))
-        report.append(f"{dst_name} <- {src_name} {list(src.shape)}")
+        source_tensor = target.get(src_name)
+        if source_tensor is not None:
+            source_file = str(gguf)
+            source_provenance = json.loads(provenance[src_name])
+        else:
+            source_tensor = tensors[src_name]
+            source_file = str(dpath)
+            source_provenance = {}
+        report.append({"destination": dst_name, "source_file": source_file,
+                       "source_tensor": src_name, "shape": list(src.shape),
+                       "dtype": str(source_tensor.dtype),
+                       "sha256": hashlib.sha256(_tensor_le_bytes(source_tensor)).hexdigest(),
+                       "provenance": source_provenance})
 
     for i, L in enumerate(cfg.paired_qsa_layers):
         attn = model.layers[i].attn
@@ -1032,10 +1093,83 @@ def hybrid_init(model: DFly2StudentProto, cfg: DFly2ProtoConfig,
         copy_(model.hidden_norm.weight,
               tensors["hidden_norm.weight"].float().numpy(),
               "hidden_norm.weight", "hidden_norm.weight")
+
+    # ---- source 3 (optional): native target MTP block -> mtp_fusion
+    # Native MTP (src/mtp.cpp): R[s] = fc_hidden(norm4H(R_in)[s]) +
+    # fc_embedding(normH(emb)), so enorm (H-dim norm) and
+    # eh_proj = [fc_embedding | fc_hidden] transfer exactly; hnorm does not —
+    # the native norm spans the 4*H hyper-connection state, not one hidden.
+    if mtp is not None:
+        mt = _load_native_mtp(mtp)
+        fusion = model.mtp_fusion
+
+        def mcopy(dst: torch.Tensor, w: np.ndarray, dst_name: str,
+                  srcs: list[dict], note: str | None = None):
+            if tuple(w.shape) != tuple(dst.shape):
+                raise RuntimeError(
+                    f"hybrid-init shape mismatch: {dst_name} {list(dst.shape)} "
+                    f"!= {w.shape} from {mtp}")
+            with torch.no_grad():
+                dst.copy_(torch.from_numpy(np.ascontiguousarray(w)))
+            entry = {"destination": dst_name,
+                     "source_file": srcs[0]["source_file"],
+                     "source_tensor": "+".join(s["source_tensor"] for s in srcs),
+                     "shape": list(w.shape),
+                     "dtype": srcs[0].get("source_dtype", str(srcs[0]["w"].dtype)),
+                     "sha256": hashlib.sha256(
+                         np.ascontiguousarray(w).astype("<f4").tobytes()).hexdigest(),
+                     "provenance": {"sources": [
+                         {k: s[k] for k in ("source_file", "source_tensor",
+                                            "source_shard", "sha256") if k in s}
+                         for s in srcs]}}
+            if note:
+                entry["note"] = note
+            report.append(entry)
+
+        en = mt.get("mtp.pre_fc_norm_embedding.weight")
+        if en is None:
+            raise ValueError(f"{mtp}: missing mtp.pre_fc_norm_embedding.weight")
+        mcopy(fusion.enorm.weight, en["w"], "mtp_fusion.enorm.weight", [en])
+        fe, fh = (mt.get("mtp.fc_embedding.weight"), mt.get("mtp.fc_hidden.weight"))
+        if fe is None or fh is None:
+            raise ValueError(f"{mtp}: missing mtp.fc_embedding/fc_hidden.weight")
+        mcopy(fusion.eh_proj.weight,
+              np.concatenate([fe["w"], fh["w"]], axis=1),
+              "mtp_fusion.eh_proj.weight", [fe, fh],
+              "concat [fc_embedding | fc_hidden]: eh_proj([enorm(e)|hnorm(h)]) "
+              "= fc_emb(enorm(e)) + fc_hid(hnorm(h))")
+        hn = mt.get("mtp.pre_fc_norm_hidden.weight")
+        if hn is not None and tuple(hn["w"].shape) == tuple(fusion.hnorm.weight.shape):
+            mcopy(fusion.hnorm.weight, hn["w"], "mtp_fusion.hnorm.weight", [hn])
+        else:
+            report.append({
+                "destination": "mtp_fusion.hnorm.weight",
+                "source": "default_initialization",
+                "shape": list(fusion.hnorm.weight.shape),
+                "dtype": str(fusion.hnorm.weight.dtype),
+                "trainable": True,
+                "note": "native mtp.pre_fc_norm_hidden.weight "
+                        f"{None if hn is None else list(hn['w'].shape)} norms the "
+                        "4*H hyper-connection state; student hnorm is H-dim — "
+                        "not copied"})
     if not quiet:
         print(f"hybrid-init: {len(report)} tensors "
               f"(attn<-QSA{list(cfg.paired_qsa_layers)}, mlp+norms<-dflash2)")
     return report
+
+
+def _native_mtp_summary(init_report: list[dict], args) -> str:
+    copied = [e["destination"] for e in init_report
+              if e["destination"].startswith("mtp_fusion.") and "source_file" in e]
+    if copied:
+        hnorm = ("hnorm imported" if "mtp_fusion.hnorm.weight" in copied
+                 else "hnorm kept default (native norm spans the 4*H "
+                      "hyper-connection state)")
+        return ("imported " + ", ".join(sorted(copied)) +
+                f"; {hnorm}; gate zero-init")
+    if getattr(args, "init_mtp", None):
+        return "no mtp_fusion tensors imported (shape mismatch)"
+    return "not imported: target GGUF has no mtp.* tensors; pass --init-mtp"
 
 
 # --------------------------------------------------------------------------- #
@@ -1146,7 +1280,10 @@ def save_generation(save_dir: Path, model, opt, sched, state: dict, cfg,
     gdir.mkdir(parents=True, exist_ok=False)
 
     save_safetensors(dict(model.state_dict()), gdir / "model.safetensors")
-    opt_tensors, opt_meta = _optimizer_state(opt)
+    if getattr(args, "no_optim_save", False):
+        opt_tensors, opt_meta = {}, {"optim_saved": False}
+    else:
+        opt_tensors, opt_meta = _optimizer_state(opt)
     save_safetensors(opt_tensors, gdir / "optim.safetensors")
 
     sjson = {
@@ -1165,7 +1302,8 @@ def save_generation(save_dir: Path, model, opt, sched, state: dict, cfg,
     (gdir / "state.json").write_text(json.dumps(sjson) + "\n")
 
     manifest = {"format": "dfly2-gen", "version": 1, "seq": seq,
-                "step": state["step"], "files": {}}
+                "step": state["step"],
+                "optim_saved": bool(opt_tensors), "files": {}}
     for name in GEN_FILES:
         p = gdir / name
         manifest["files"][name] = {"size": p.stat().st_size,
@@ -1198,6 +1336,10 @@ def verify_generation(gdir: Path) -> bool:
 def load_generation(gdir: Path) -> dict:
     tensors, _ = load_safetensors(gdir / "model.safetensors")
     opt_tensors, _ = load_safetensors(gdir / "optim.safetensors")
+    if not opt_tensors:
+        raise RuntimeError(
+            f"{gdir}: no optimizer state (saved with --no-optim-save); "
+            "this generation cannot resume")
     sjson = json.loads((gdir / "state.json").read_text())
     return {"model": tensors, "opt_tensors": opt_tensors,
             "state": sjson}
@@ -1335,6 +1477,7 @@ def evaluate(model, ds, anchor_ids: list[int], args, device,
     loss_sum = 0.0
     t1_sum = np.zeros(C)
     t5_sum = np.zeros(C)
+    accepted_sum = 0.0
     n = 0
     with torch.no_grad():
         for off in range(0, len(anchor_ids), batch):
@@ -1346,13 +1489,15 @@ def evaluate(model, ds, anchor_ids: list[int], args, device,
                                           model.cfg.lk_eta)
             loss_sum += float(rows.sum())
             t1, t5 = slot_agreement(logits, s["t_ids"])
+            accepted_sum += accepted_prefix_sum(logits, s["t_ids"])
             t1_sum += t1.cpu().numpy()
             t5_sum += t5.cpu().numpy()
             n += len(ids)
     model.train()
     return {"loss": loss_sum / max(1, n),
             "top1": (t1_sum / max(1, n)).tolist(),
-            "top5": (t5_sum / max(1, n)).tolist(), "n": n}
+            "top5": (t5_sum / max(1, n)).tolist(), "n": n,
+            "accepted_length_proxy": 1.0 + accepted_sum / max(1, n)}
 
 
 def train(args, quiet: bool = False) -> dict:
@@ -1393,6 +1538,7 @@ def train(args, quiet: bool = False) -> dict:
 
     # ---- warm-start (design §2.3): opt-in hybrid init; a later --resume
     # state_dict load simply overwrites it
+    init_report = []
     if args.init == "hybrid":
         gguf_src = args.init_target or str(Path(args.export_dir) / "target_init.safetensors")
         if not Path(gguf_src).is_file():
@@ -1406,7 +1552,10 @@ def train(args, quiet: bool = False) -> dict:
             layers = tuple(int(x) for x in args.init_dflash2_layers.split(","))
         except ValueError as e:
             raise ValueError("--init-dflash2-layers must be comma-separated integers") from e
-        hybrid_init(model, cfg, gguf_src, args.init_dflash2, quiet, layers)
+        init_report = hybrid_init(model, cfg, gguf_src, args.init_dflash2,
+                                  quiet, layers, args.init_mtp)
+    elif args.init_mtp:
+        raise ValueError("--init-mtp requires --init hybrid")
 
     # ---- anchor region: generated-only uses per-doc prompt boundaries
     # logged by the export session (corpus_export_log.jsonl).  Built before
@@ -1539,6 +1688,31 @@ def train(args, quiet: bool = False) -> dict:
 
     save_dir = Path(args.save_dir)
     save_dir.mkdir(parents=True, exist_ok=True)
+
+    if not args.resume:
+        mapped = {entry["destination"] for entry in init_report}
+        for name, param in model.named_parameters():
+            if name in mapped:
+                continue
+            if head_path and name in ("embed.weight", "lm_head.weight"):
+                source = "embed_tokens.weight" if name == "embed.weight" else "lm_head.weight"
+                init_report.append({"destination": name, "source_file": str(head_path),
+                                    "source_tensor": source, "shape": list(param.shape),
+                                    "dtype": str(param.dtype),
+                                    "destination_sha256": hashlib.sha256(_tensor_le_bytes(param)).hexdigest(),
+                                    "frozen": True})
+            else:
+                kind = "zero" if name in ("mtp_fusion.gate", "correction.down_proj.weight") else "default_initialization"
+                init_report.append({"destination": name, "source": kind,
+                                    "shape": list(param.shape), "dtype": str(param.dtype),
+                                    "trainable": param.requires_grad})
+        report_path = save_dir / "init_report.json"
+        if report_path.exists():
+            raise RuntimeError(f"initialization report already exists: {report_path}")
+        report_path.write_text(json.dumps({"init": args.init, "tensors": init_report,
+            "dropped_dflash2": (["attention", "attention_conv", "mlp_conv"] if args.init == "hybrid" else []),
+            "tap_fusion": "enabled" if cfg.use_tap_fc else "disabled: export has no taps",
+            "native_mtp": _native_mtp_summary(init_report, args)}, indent=2) + "\n")
 
     # ---- AMP: fp16 (and bf16) autocast; GradScaler only on CUDA+fp16
     scaler = None
@@ -1713,8 +1887,10 @@ def train(args, quiet: bool = False) -> dict:
                 rec["val_loss"] = round(v["loss"], 6)
                 rec["val_top1"] = [round(x, 4) for x in v["top1"]]
                 rec["val_top5"] = [round(x, 4) for x in v["top5"]]
+                rec["val_accepted_length_proxy"] = round(v["accepted_length_proxy"], 6)
             else:
                 rec["val_loss"] = rec["val_top1"] = rec["val_top5"] = None
+                rec["val_accepted_length_proxy"] = None
             mlog.write(json.dumps(rec) + "\n")
             mlog.flush()
             if not quiet:
@@ -1751,6 +1927,9 @@ def parse_args(argv=None):
                    help="resume newest valid generation under --save-dir")
     p.add_argument("--resume-path", default=None,
                    help="explicit gen_* directory to resume from")
+    p.add_argument("--no-optim-save", action="store_true",
+                   help="write an empty optim.safetensors in generations "
+                   "(smoke runs; such gens cannot --resume)")
     p.add_argument("--ckpt-every", type=int, default=100,
                    help="write a new generation dir every N steps")
     p.add_argument("--log-every", type=int, default=10)
@@ -1808,6 +1987,12 @@ def parse_args(argv=None):
                    "config.json) or the .safetensors file")
     p.add_argument("--init-dflash2-layers", default="0,2,4",
                    help="comma-separated DFlash2 source layer for each student layer")
+    p.add_argument("--init-mtp", default=None,
+                   help="native target MTP block: dir with mtp-manifest.json + "
+                   "raw .bin tensors, or a .safetensors with mtp.* tensors "
+                   "(target GGUF shards contain no mtp.* tensors). Copies "
+                   "enorm + eh_proj=[fc_embedding|fc_hidden]; hnorm stays "
+                   "default (native norm spans 4*H HC state), gate stays 0")
     p.add_argument("--loss", choices=["ce", "kl", "lk"], default="ce")
     p.add_argument("--pos-weighting", choices=["none", "pos_decay", "dpace"],
                    default="none",

@@ -47,7 +47,7 @@ import torch
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 from dfly2_shard_reader import Dfly2ShardReader          # noqa: E402
-from dfly2_student_proto import DFly2StudentProto        # noqa: E402
+from dfly2_student_proto import DFly2StudentProto, partial_neox_rope  # noqa: E402
 import dfly2_train as dt                                 # noqa: E402
 import dfly2_export_session as es                        # noqa: E402
 import dfly2_pipeline as dp                              # noqa: E402
@@ -611,8 +611,24 @@ def test_generations_and_resume(root: Path) -> None:
     for a, b in zip(ref[6:], hb):
         assert a["step"] == b["step"] and a["tokens"] == b["tokens"]
         assert abs(a["loss"] - b["loss"]) < 1e-6, (a["loss"], b["loss"])
+
+    # --no-optim-save: gen stays manifest-valid but cannot resume
+    dt.train(make_args(exp, root / "ck_noopt",
+                       ["--max-steps", "2", "--no-optim-save"]), quiet=True)
+    ng = next((root / "ck_noopt").glob("gen_*/"))
+    assert dt.verify_generation(ng)
+    man = json.loads((ng / "manifest.json").read_text())
+    assert man["optim_saved"] is False
+    assert man["files"]["optim.safetensors"]["size"] < 4096
+    try:
+        dt.train(make_args(exp, root / "ck_noopt",
+                           ["--max-steps", "4", "--resume"]), quiet=True)
+        raise AssertionError("resumed a --no-optim-save generation")
+    except RuntimeError as e:
+        assert "no optimizer state" in str(e)
     print("[PASS] generations: immutable gens + manifest SHA-256, "
-          "corrupt-newest -> previous valid gen, bit-identical resume")
+          "corrupt-newest -> previous valid gen, bit-identical resume, "
+          "no-optim-save gen valid+non-resumable")
 
 
 def test_portable_rng(root: Path) -> None:
@@ -950,7 +966,97 @@ def _write_gguf(path: Path, tensors: dict) -> None:
     path.write_bytes(head + data)
 
 
+def _ref_gated_attention(q_gated: np.ndarray, blk_k: np.ndarray,
+                         blk_v: np.ndarray, ctx_k: np.ndarray,
+                         ctx_v: np.ndarray, sel_pos: np.ndarray,
+                         n_q: int, n_kv: int, hd: int,
+                         causal: bool = True) -> np.ndarray:
+    """Python port of uka::dfly2_qsa_attention_ref (src/dfly2_loader.cpp):
+    q_gated [B,nq,2hd] packs [Q | gate] per head; out = softmax(QK/sqrt(hd))V
+    over [ctx @ sel_pos] then block rows 0..blk_hi, scaled by sigmoid(gate)."""
+    B = q_gated.shape[0]
+    group = n_q // n_kv
+    out = np.zeros((B, n_q, hd), dtype=np.float64)
+    for r in range(B):
+        blk_hi = r if causal else B - 1
+        for h in range(n_q):
+            kvh = h // group
+            q = q_gated[r, h, :hd].astype(np.float64)
+            g = q_gated[r, h, hd:].astype(np.float64)
+            keys = [ctx_k[kvh, p].astype(np.float64) for p in sel_pos] + \
+                   [blk_k[j, kvh].astype(np.float64) for j in range(blk_hi + 1)]
+            vals = [ctx_v[kvh, p].astype(np.float64) for p in sel_pos] + \
+                   [blk_v[j, kvh].astype(np.float64) for j in range(blk_hi + 1)]
+            s = np.array([q @ k for k in keys]) / np.sqrt(hd)
+            w = np.exp(s - s.max())
+            w /= w.sum()
+            acc = sum(wi * v for wi, v in zip(w, vals))
+            out[r, h] = acc / (1.0 + np.exp(-g))
+    return out
+
+
+def test_gated_q_parity(root: Path) -> None:
+    """Student gated attention == uka host reference (dfly2_qsa_attention_ref)
+    on identical inputs; q_proj rows are packed [Q | sigmoid-gate] per head —
+    matching the target attn_q layout (q_full + h*2*hd, gate at +hd)."""
+    _r, cfg, model, _ds = build(write_export(root / "gqp"))
+    nq, nkv, hd = cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim
+    B = cfg.block_rows
+    g = np.random.RandomState(11)
+
+    # -- packing: only head0's per-head gate rows are driven negative; with
+    # per-head [Q|gate] packing head0 output dies while others stay ~0.5-scaled.
+    attn = model.layers[0].attn
+    with torch.no_grad():
+        attn.q_proj.weight.zero_()
+        attn.k_proj.weight.zero_()
+        attn.v_proj.weight.zero_()
+        attn.q_proj.weight[hd:2 * hd, 0] = -40.0      # head0 gate = -40
+        attn.o_proj.weight.copy_(torch.eye(nq * hd))  # nq*hd == H: expose heads
+    x = torch.ones(B, cfg.hidden_size)
+    pos = torch.arange(10, 10 + B)
+    S = 8
+    ctx_k = torch.from_numpy(g.randn(nkv, S, hd).astype(np.float32))
+    ctx_v = torch.from_numpy(g.randn(nkv, S, hd).astype(np.float32))
+    ctx_pos = torch.arange(S)
+    sel_idx = torch.tensor([0, 1, 3, 5, 7])
+    out = attn(x, pos, ctx_k, ctx_v, ctx_pos, sel_idx, 10).view(B, nq, hd)
+    # a global [all-Q | all-gate] split would read rows 32:64 as head1's
+    # *queries* and leave every gate at 0 -> head0 would NOT die.
+    assert float(out[:, 0].abs().max()) < 1e-5, \
+        "head0 gate did not kill output (packing is not per-head [Q|gate])"
+    assert float(out[:, 2].abs().max()) > 1e-3, "unaffected head should live"
+
+    # -- numeric parity vs the uka host reference on identical q_gated/blk/ctx
+    attn = model.layers[1].attn
+    with torch.no_grad():
+        attn.o_proj.weight.copy_(torch.eye(nq * hd))
+    x = torch.from_numpy(g.randn(B, cfg.hidden_size).astype(np.float32))
+    qf = attn.q_proj(x).view(B, nq, 2 * hd)
+    q = partial_neox_rope(attn.q_norm(qf[..., :hd]), pos,
+                          cfg.rope_dim, cfg.rope_theta)
+    gate = qf[..., hd:]
+    k_blk = partial_neox_rope(
+        attn.k_norm(attn.k_proj(x).view(B, nkv, hd)), pos,
+        cfg.rope_dim, cfg.rope_theta)
+    v_blk = attn.v_proj(x).view(B, nkv, hd)
+    qg = torch.cat([q, gate], dim=-1).detach().numpy()
+    ref = _ref_gated_attention(qg, k_blk.detach().numpy(), v_blk.detach().numpy(),
+                               ctx_k.numpy(), ctx_v.numpy(), sel_idx.numpy(),
+                               nq, nkv, hd)
+    stu = attn(x, pos, ctx_k, ctx_v, ctx_pos, sel_idx, 10).view(B, nq, hd)
+    err = float(np.abs(stu.detach().numpy() - ref).max())
+    assert err < 2e-4, f"student attention diverges from uka host ref: {err}"
+    print(f"[PASS] gated_q_parity: per-head [Q|gate] packing + host-ref "
+          f"match (max abs err {err:.2e})")
+
+
 def test_hybrid_init(root: Path) -> None:
+    # Matching slots after the first mismatch cannot extend acceptance.
+    logits = torch.tensor([[[2., 0.], [0., 2.], [2., 0.]],
+                           [[2., 0.], [2., 0.], [2., 0.]]])
+    ids = torch.zeros((2, 3, 1), dtype=torch.long)
+    assert dt.accepted_prefix_sum(logits, ids) == 4
     g = np.random.RandomState(7)
     TQ, TK, TO, TN = (256, 128), (64, 128), (128, 128), (32,)
     q8 = {}
@@ -1012,6 +1118,29 @@ def test_hybrid_init(root: Path) -> None:
     (ddir / "config.json").write_text(json.dumps(
         {"dflash_config": {"target_layer_ids": [5, 15, 25, 35, 45]}}))
 
+    # fake native MTP extract: mtp-manifest.json + raw bf16 bins (the
+    # XeStrata-data layout).  Native hnorm spans 4*H (HC state) -> skipped;
+    # enorm (H) and eh_proj=[fc_emb|fc_hid] (H x 2H) copy exactly.
+    mdir = root / "mtp"
+    (mdir / "tensors").mkdir(parents=True)
+    mtp_src = {
+        "mtp.pre_fc_norm_embedding.weight": (1 + g.randn(H) * 0.1).astype("<f4"),
+        "mtp.pre_fc_norm_hidden.weight": (1 + g.randn(4 * H) * 0.1).astype("<f4"),
+        "mtp.fc_embedding.weight": g.randn(H, H).astype("<f4") * 0.05,
+        "mtp.fc_hidden.weight": g.randn(H, H).astype("<f4") * 0.05,
+    }
+    manifest, mtp_w = [], {}
+    for name, w in mtp_src.items():
+        blob = (w.reshape(-1).view(np.uint32) >> 16).astype("<u2").tobytes()
+        rel = f"tensors/{name}.bin"
+        (mdir / rel).write_bytes(blob)
+        manifest.append({"name": name, "shard": "fixture.safetensors",
+                         "dtype": "BF16", "shape": list(w.shape),
+                         "file": rel,
+                         "sha256": hashlib.sha256(blob).hexdigest()})
+        mtp_w[name] = w
+    (mdir / "mtp-manifest.json").write_text(json.dumps(manifest))
+
     exp = write_export(root / "hyb")
     reader, cfg, model, _ds = build(exp)
     reader.meta["tap_layer_ids"] = [15, 5, 25, 35, 45]
@@ -1021,7 +1150,7 @@ def test_hybrid_init(root: Path) -> None:
     except ValueError as e:
         assert "tap_layer_ids" in str(e)
     reader.meta["tap_layer_ids"] = [5, 15, 25, 35, 45]
-    rep = dt.hybrid_init(model, cfg, target_path, ddir, quiet=True)
+    rep = dt.hybrid_init(model, cfg, target_path, ddir, quiet=True, mtp=mdir)
     broken_meta = dict(target_meta)
     broken_meta["blk.15.attn_q.weight"] = json.dumps({"source_tensor": "blk.15.attn_q.weight", "sha256": "bad"})
     broken_path = root / "bad_target_init.safetensors"
@@ -1064,11 +1193,31 @@ def test_hybrid_init(root: Path) -> None:
     assert torch.allclose(model.hidden_norm.weight,
                           dtns["hidden_norm.weight"])
     assert torch.allclose(model.final_norm.weight, dtns["norm.weight"])
+    # native MTP: enorm + eh_proj=[fc_emb|fc_hid] copied (bf16-exact), hnorm
+    # skipped (native [4H] vs student [H]), gate stays 0
+    b16 = lambda w: torch.from_numpy(
+        ((w.reshape(-1).view(np.uint32) >> 16).astype(np.uint32)
+         << 16).view(np.float32).reshape(w.shape).copy())
+    fus = model.mtp_fusion
+    assert torch.allclose(fus.enorm.weight,
+                          b16(mtp_w["mtp.pre_fc_norm_embedding.weight"]))
+    eh = np.concatenate([mtp_w["mtp.fc_embedding.weight"],
+                         mtp_w["mtp.fc_hidden.weight"]], axis=1)
+    assert torch.allclose(fus.eh_proj.weight, b16(eh))
+    rep_by_dst = {e["destination"]: e for e in rep}
+    hn = rep_by_dst["mtp_fusion.hnorm.weight"]
+    assert hn["source"] == "default_initialization" and "4*H" in hn["note"]
+    assert rep_by_dst["mtp_fusion.eh_proj.weight"]["source_tensor"] == \
+        "mtp.fc_embedding.weight+mtp.fc_hidden.weight"
+    src0 = rep_by_dst["mtp_fusion.enorm.weight"]["provenance"]["sources"][0]
+    assert src0["source_tensor"] == "mtp.pre_fc_norm_embedding.weight"
+    assert src0["sha256"] == manifest[0]["sha256"]
     # untouched parts: correction.down stays 0, mtp gate stays 0
     assert float(model.correction.down_proj.weight.abs().max()) == 0.0
     assert float(model.mtp_fusion.gate.abs().max()) == 0.0
     # report is complete: 6 attn * 3 + 5 mlp/norm * 3 + fc + hidden_norm
-    assert len(rep) == 6 * len(PAIRED) + 5 * len(PAIRED) + 3
+    # + enorm + eh_proj + hnorm-skip entry
+    assert len(rep) == 6 * len(PAIRED) + 5 * len(PAIRED) + 3 + 3
 
     # --init hybrid end-to-end through train() (teacher meta supplies GGUF)
     teacher = {"model": str(root / "qsa.gguf"), "kv_int8": True,
@@ -1079,8 +1228,21 @@ def test_hybrid_init(root: Path) -> None:
                              ["--init", "hybrid",
                               "--init-target", str(target_path),
                               "--init-dflash2", str(ddir),
+                              "--init-mtp", str(mdir),
                               "--max-steps", "2"]), quiet=True)
     assert out["history"], "hybrid init run produced no history"
+    report = json.loads((root / "ck_hyb" / "init_report.json").read_text())
+    by_name = {row["destination"]: row for row in report["tensors"]}
+    assert by_name["layers.0.attn.q_proj.weight"]["source_tensor"] == "blk.15.attn_q.weight"
+    assert by_name["layers.0.mlp.gate_proj.weight"]["source_tensor"] == "layers.0.mlp.gate_proj.weight"
+    assert by_name["mtp_fusion.gate"]["source"] == "zero"
+    assert by_name["mtp_fusion.enorm.weight"]["source_tensor"] == \
+        "mtp.pre_fc_norm_embedding.weight"
+    assert by_name["mtp_fusion.hnorm.weight"]["source"] == \
+        "default_initialization"
+    assert by_name["embed.weight"]["frozen"]
+    assert report["tap_fusion"] == "enabled"
+    assert report["native_mtp"].startswith("imported")
 
     # missing --init-dflash2 -> abort; absent teacher model + no --init-gguf
     try:
@@ -1310,10 +1472,11 @@ def main() -> int:
                    test_portable_rng, test_batch_dtype_microbatch,
                    test_shared_head, test_val_split, test_anchor_region,
                    test_val_export_dir, test_teacher_meta,
-                   test_hybrid_init, test_export_session,
+                   test_hybrid_init, test_gated_q_parity,
+                   test_export_session,
                    test_pipeline_units, test_e2e_cli):
             fn(root)
-    print("\nALL PASS (20 test groups)")
+    print("\nALL PASS (21 test groups)")
     return 0
 
 
