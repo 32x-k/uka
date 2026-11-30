@@ -23,11 +23,27 @@ SGPR file and (per block) the LDS size. Defaults model gfx1200
 (wave32, 512-reg VGPR file per lane-slot, 16 waves/SIMD cap, 64 KiB LDS).
 Everything tunable via --arch / --vgpr-warn / --lds-warn.
 
+Register spills (sgpr/vgpr_spill_count > 0, flag SPILL) are reported
+separately from per-lane scratch arrays with no spill counts
+(SCRATCH-PRIVATE: dynamically-indexed local arrays — fix with static
+indexing/unrolling/LDS, not VGPR pressure). AGPR is only reported on
+CDNA archs (gfx9x); it does not exist on gfx12.
+
+With --prof <file> each kernel row is annotated with measured time and
+share of total kernel time; the report sorts by time-weighted severity.
+Accepted inputs: rocprofv3-style CSV/JSON kernel traces (kernel name +
+duration or start/end timestamps) and plain 'name <float><ns|us|ms|s>'
+lines. With --diff <previous spill_report.json> per-kernel regressions
+(scratch/spill/VGPR/SGPR/LDS up, occupancy down, new spills) are printed
+and embedded in the report; --diff-fail exits 1 on any regression for CI.
+
 Usage:
     python3 scripts/rdna4_spill_audit.py                 # audit ./build
     python3 scripts/rdna4_spill_audit.py --build-dir out
     python3 scripts/rdna4_spill_audit.py --compile-audit \
         --src-glob 'src/kernels/*.hip' --arch gfx1200
+    python3 scripts/rdna4_spill_audit.py --prof kernel_trace.csv \
+        --diff prev_spill_report.json --diff-fail
     python3 scripts/rdna4_spill_audit.py --dry-run
 """
 
@@ -448,12 +464,47 @@ class KernelStat:
     dynamic_stack: bool = False
     occupancy_simd: int = -1  # measured (remarks) or -1
     scratch_insns: int = 0    # disassembled scratch ld/st count
+    time_ms: float = -1.0     # measured execution time (prof join)
+    time_share: float = -1.0  # fraction of total profiled kernel time
+    calls: int = 0            # measured launch count (prof join)
+    impact: float = 0.0       # severity * time_share (report sort key)
     warnings: list = field(default_factory=list)
 
     @property
+    def register_spill(self):
+        """True register spill: compiler ran out of VGPRs/SGPRs."""
+        return self.sgpr_spill > 0 or self.vgpr_spill > 0
+
+    @property
+    def scratch_private(self):
+        """Per-lane scratch usage without register spills — local arrays
+        with dynamic indexing (or spill insns seen without metadata)."""
+        if self.register_spill:
+            return self.scratch_b_lane > 0
+        return self.scratch_b_lane > 0 or self.scratch_insns > 0
+
+    @property
     def has_spill(self):
-        return (self.scratch_b_lane > 0 or self.sgpr_spill > 0
-                or self.vgpr_spill > 0 or self.scratch_insns > 0)
+        return self.register_spill or self.scratch_private
+
+    def severity(self, vgpr_warn: int, vgpr_crit: int,
+                 lds_warn: int, occ: int) -> float:
+        s = 1.0
+        if self.register_spill:
+            s += 3.0
+        if self.scratch_private:
+            s += 1.5
+        if self.vgprs >= vgpr_crit:
+            s += 1.0
+        elif self.vgprs >= vgpr_warn:
+            s += 0.5
+        if self.lds >= lds_warn:
+            s += 0.5
+        if self.dynamic_stack:
+            s += 1.0
+        if 0 < occ <= 2:
+            s += 0.5
+        return s
 
 
 def stat_from_meta(k: dict, source: str) -> KernelStat:
@@ -491,10 +542,14 @@ def occupancy_estimate(s: KernelStat, lim: dict) -> int:
 
 def apply_warnings(s: KernelStat, vgpr_warn: int, vgpr_crit: int,
                    lds_warn: int, lim: dict, occ: int):
-    if s.has_spill:
+    if s.register_spill:
         s.warnings.append(
-            f"SPILL scratch={s.scratch_b_lane}B/lane "
-            f"vgpr_spill={s.vgpr_spill} sgpr_spill={s.sgpr_spill} "
+            f"SPILL vgpr_spill={s.vgpr_spill} sgpr_spill={s.sgpr_spill}"
+            + (f" scratch={s.scratch_b_lane}B/lane"
+               if s.scratch_b_lane > 0 else ""))
+    if s.scratch_private:
+        s.warnings.append(
+            f"SCRATCH-PRIVATE scratch={fmt(s.scratch_b_lane)}B/lane "
             f"scratch_insns={s.scratch_insns}")
     if s.dynamic_stack:
         s.warnings.append("DYNAMIC-STACK")
@@ -597,6 +652,167 @@ def compile_audit(srcs: list, hipcc: str, arch: str, extra: list,
 
 
 # --------------------------------------------------------------------------- #
+# per-kernel time join (UKA_PROF-style dumps / rocprofv3 csv+json)
+# --------------------------------------------------------------------------- #
+
+_PROF_NAME_COLS = ("kernel_name", "name", "kernel", "symbol", "demangledname",
+                   "kernelname", "function")
+_PROF_DUR_COLS = ("duration", "duration_ns", "duration (ns)", "dur", "time_ns",
+                  "total_ns", "elapsed_ns")
+_PROF_START_COLS = ("start_timestamp", "start", "begin", "start_ns")
+_PROF_END_COLS = ("end_timestamp", "end", "finish", "end_ns")
+_TIME_UNITS = {"ns": 1.0, "us": 1e3, "µs": 1e3, "ms": 1e6, "s": 1e9}
+
+
+def _pick_col(cols, cands):
+    low = {c.strip().lower(): c for c in cols}
+    for cand in cands:
+        if cand in low:
+            return low[cand]
+    for k, orig in low.items():  # substring fallback
+        if any(c in k for c in cands):
+            return orig
+    return None
+
+
+def _add_prof(acc, name, ns, calls=1):
+    if not name:
+        return
+    e = acc.setdefault(name, {"time_ns": 0.0, "calls": 0})
+    e["time_ns"] += ns
+    e["calls"] += calls
+
+
+def parse_prof_json(text: str) -> dict:
+    data = json.loads(text)
+    acc = {}
+    def walk(node):
+        if isinstance(node, dict):
+            keys = {k.lower(): k for k in node}
+            name_k = next((keys[c] for c in keys if any(
+                n in c for n in _PROF_NAME_COLS)), None)
+            dur_k = next((keys[c] for c in keys if any(
+                n in c for n in _PROF_DUR_COLS)), None)
+            st_k = next((keys[c] for c in keys if any(
+                n in c for n in _PROF_START_COLS)), None)
+            en_k = next((keys[c] for c in keys if any(
+                n in c for n in _PROF_END_COLS)), None)
+            if name_k:
+                dur = None
+                try:
+                    if dur_k is not None:
+                        dur = float(node[dur_k])
+                    elif st_k and en_k:
+                        dur = float(node[en_k]) - float(node[st_k])
+                except (TypeError, ValueError):
+                    dur = None
+                if dur and dur > 0:
+                    _add_prof(acc, str(node[name_k]), dur)
+            for v in node.values():
+                if isinstance(v, (dict, list)):
+                    walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+    walk(data)
+    return acc
+
+
+def parse_prof_csv(text: str) -> dict:
+    import csv
+    acc = {}
+    rd = csv.DictReader(text.splitlines())
+    if not rd.fieldnames:
+        return acc
+    nk = _pick_col(rd.fieldnames, _PROF_NAME_COLS)
+    dk = _pick_col(rd.fieldnames, _PROF_DUR_COLS)
+    sk = _pick_col(rd.fieldnames, _PROF_START_COLS)
+    ek = _pick_col(rd.fieldnames, _PROF_END_COLS)
+    if not nk:
+        return acc
+    for row in rd:
+        try:
+            if dk:
+                dur = float(row[dk])
+            elif sk and ek:
+                dur = float(row[ek]) - float(row[sk])
+            else:
+                continue
+        except (TypeError, ValueError):
+            continue
+        if dur > 0:
+            _add_prof(acc, row[nk], dur)
+    return acc
+
+
+_PROF_LINE = re.compile(r"^\s*(\S+)\s+([0-9.]+)\s*(ns|us|µs|ms|s)?\s*$")
+
+
+def parse_prof_text(text: str) -> dict:
+    """name <time><unit> per line (UKA_PROF-style free-form dumps)."""
+    acc = {}
+    for line in text.splitlines():
+        m = _PROF_LINE.match(line)
+        if m:
+            _add_prof(acc, m.group(1),
+                      float(m.group(2)) * _TIME_UNITS[m.group(3) or "ns"])
+    return acc
+
+
+def load_prof(path: Path, errors: list) -> dict:
+    """-> {prof_kernel_name: {"time_ns": float, "calls": int}}."""
+    try:
+        text = path.read_text(errors="replace")
+    except OSError as e:
+        errors.append(f"prof {path}: {e}")
+        return {}
+    stripped = text.lstrip()
+    acc = {}
+    if stripped[:1] in "{[":
+        try:
+            acc = parse_prof_json(text)
+        except (json.JSONDecodeError, ValueError) as e:
+            errors.append(f"prof {path}: bad JSON ({e})")
+    if not acc and "\t" not in text.split("\n", 1)[0]:
+        acc = parse_prof_csv(text)
+    if not acc:
+        acc = parse_prof_text(text)
+    if not acc:
+        errors.append(f"prof {path}: no recognisable per-kernel rows")
+    return acc
+
+
+def join_prof(stats: dict, prof: dict, dem: dict) -> int:
+    """Attach measured times to stats; returns #matched kernels."""
+    if not prof:
+        return 0
+    total_ns = sum(e["time_ns"] for e in prof.values()) or 1.0
+    dem_to_name = {dem.get(n, n): n for n in stats}
+    matched = 0
+    for pname, e in prof.items():
+        target = None
+        if pname in stats:
+            target = pname
+        elif pname in dem_to_name:
+            target = dem_to_name[pname]
+        else:  # unique substring containment either way
+            cand = [n for n in stats
+                    if pname in n or n in pname
+                    or pname in dem.get(n, n) or dem.get(n, n) in pname]
+            if len(cand) == 1:
+                target = cand[0]
+        if target:
+            s = stats[target]
+            s.time_ms = (s.time_ms if s.time_ms > 0 else 0.0) + e["time_ns"] / 1e6
+            s.calls += e["calls"]
+            matched += 1
+    for s in stats.values():
+        if s.time_ms >= 0:
+            s.time_share = s.time_ms * 1e6 / total_ns
+    return matched
+
+
+# --------------------------------------------------------------------------- #
 # demangle + reporting
 # --------------------------------------------------------------------------- #
 
@@ -619,8 +835,14 @@ def fmt(v, suffix=""):
     return "-" if v is None or v < 0 else f"{v}{suffix}"
 
 
+def is_cdna(arch: str) -> bool:
+    """AGPRs only exist on CDNA (gfx9x); RDNA (gfx10/11/12) has none."""
+    return arch.startswith("gfx9")
+
+
 def build_report(stats: dict, args) -> dict:
     lim = ARCH_LIMITS.get(args.arch, ARCH_LIMITS["gfx1200"])
+    have_time = any(s.time_ms >= 0 for s in stats.values())
     rows = []
     for s in stats.values():
         s.warnings = []
@@ -629,20 +851,27 @@ def build_report(stats: dict, args) -> dict:
             occ = occupancy_estimate(s, lim)
         apply_warnings(s, args.vgpr_warn, args.vgpr_crit, args.lds_warn,
                        lim, occ)
+        s.impact = (s.severity(args.vgpr_warn, args.vgpr_crit,
+                               args.lds_warn, occ)
+                    * (s.time_share if s.time_share > 0 else 0.0))
         rows.append((s, occ))
-    rows.sort(key=lambda t: (
-        0 if t[0].has_spill else 1,
-        -(t[0].vgprs if t[0].vgprs > 0 else 0),
-        -(t[0].lds if t[0].lds > 0 else 0),
-        t[0].name))
-    return {"rows": rows, "limits": lim}
+    if have_time:  # rank by time-weighted severity
+        rows.sort(key=lambda t: (-t[0].impact, 0 if t[0].has_spill else 1,
+                                 -max(t[0].vgprs, 0), t[0].name))
+    else:
+        rows.sort(key=lambda t: (
+            0 if t[0].register_spill else (1 if t[0].scratch_private else 2),
+            -max(t[0].vgprs, 0), -max(t[0].lds, 0), t[0].name))
+    return {"rows": rows, "limits": lim, "have_time": have_time}
 
 
-def print_table(rows, dem, key_only, title):
+def print_table(rows, dem, key_only, title, cdna, have_time):
     print(f"\n== {title} ==")
-    hdr = (f"{'KERNEL':44} {'VGPR':>5} {'SGPR':>5} {'AGPR':>5} "
+    agpr = f" {'AGPR':>5}" if cdna else ""
+    time_cols = f" {'TIME-ms':>9} {'SHARE%':>6}" if have_time else ""
+    hdr = (f"{'KERNEL':44} {'VGPR':>5} {'SGPR':>5}{agpr} "
            f"{'SCR/lane':>9} {'SPILLs':>6} {'LDS':>7} {'OCC':>4} "
-           f"{'SCR-INSN':>8}  FLAGS")
+           f"{'SCR-INSN':>8}{time_cols}  FLAGS")
     print(hdr)
     print("-" * len(hdr))
     shown = 0
@@ -655,22 +884,25 @@ def print_table(rows, dem, key_only, title):
         if key_only and not is_key:
             continue
         spills = fmt(max(s.sgpr_spill, 0) + max(s.vgpr_spill, 0))
-        print(f"{short:44} {fmt(s.vgprs):>5} {fmt(s.sgprs):>5} "
-              f"{fmt(s.agprs):>5} {fmt(s.scratch_b_lane):>9} {spills:>6} "
-              f"{fmt(s.lds):>7} {fmt(occ):>4} {s.scratch_insns:>8}  "
+        agpr_v = f" {fmt(s.agprs):>5}" if cdna else ""
+        time_v = (f" {s.time_ms:>9.3f} {s.time_share * 100:>6.2f}"
+                  if have_time and s.time_ms >= 0
+                  else (f" {'-':>9} {'-':>6}" if have_time else ""))
+        print(f"{short:44} {fmt(s.vgprs):>5} {fmt(s.sgprs):>5}{agpr_v} "
+              f"{fmt(s.scratch_b_lane):>9} {spills:>6} "
+              f"{fmt(s.lds):>7} {fmt(occ):>4} {s.scratch_insns:>8}{time_v}  "
               f"{'; '.join(s.warnings)}")
         shown += 1
     if not shown:
         print("  (no kernels matched)")
 
 
-def report_to_json(rows, dem, lim, args):
-    return {
-        "arch": args.arch, "limits": lim, "build_dir": args.build_dir,
-        "kernels": [{
+def report_to_json(rows, dem, lim, args, cdna, diff=None):
+    def kern(s, occ):
+        d = {
             "name": s.name, "demangled": dem.get(s.name, s.name),
             "source": s.source,
-            "vgprs": s.vgprs, "sgprs": s.sgprs, "agprs": s.agprs,
+            "vgprs": s.vgprs, "sgprs": s.sgprs,
             "scratch_bytes_per_lane": s.scratch_b_lane,
             "sgpr_spill_count": s.sgpr_spill,
             "vgpr_spill_count": s.vgpr_spill,
@@ -679,8 +911,66 @@ def report_to_json(rows, dem, lim, args):
             "max_flat_workgroup": s.max_wg,
             "dynamic_stack": s.dynamic_stack,
             "occupancy_waves_per_simd": occ,
+            "register_spill": s.register_spill,
+            "scratch_private": s.scratch_private,
             "spill": s.has_spill, "warnings": s.warnings,
-        } for s, occ in rows],
+        }
+        if cdna:
+            d["agprs"] = s.agprs
+        if s.time_ms >= 0:
+            d["time_ms"] = round(s.time_ms, 6)
+            d["time_share"] = round(s.time_share, 6)
+            d["calls"] = s.calls
+            d["impact"] = round(s.impact, 6)
+        return d
+    out = {
+        "arch": args.arch, "limits": lim, "build_dir": args.build_dir,
+        "kernels": [kern(s, occ) for s, occ in rows],
+    }
+    if diff is not None:
+        out["diff"] = diff
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# regression diff vs a previous spill_report.json
+# --------------------------------------------------------------------------- #
+
+def diff_report(rows, prev_payload: dict) -> dict:
+    prev = {k["name"]: k for k in prev_payload.get("kernels", [])}
+    regressions, new = [], []
+    for s, occ in rows:
+        p = prev.get(s.name)
+        if p is None:
+            new.append(s.name)
+            continue
+        ch = []
+        if s.register_spill and not p.get("register_spill",
+                                        p.get("spill", False)):
+            ch.append("register-spill NEW")
+        if s.scratch_private and not p.get(
+                "scratch_private", p.get("spill", False)):
+            ch.append("scratch-private NEW")
+        for cur, oldv, label in (
+                (s.scratch_b_lane, p.get("scratch_bytes_per_lane"), "scratch"),
+                (s.vgprs, p.get("vgprs"), "vgprs"),
+                (s.sgprs, p.get("sgprs"), "sgprs"),
+                (s.lds, p.get("lds_bytes"), "lds"),
+                (max(s.sgpr_spill, 0) + max(s.vgpr_spill, 0),
+                 max(p.get("sgpr_spill_count") or 0, 0)
+                 + max(p.get("vgpr_spill_count") or 0, 0), "spills")):
+            if (cur is not None and cur >= 0 and isinstance(oldv, int)
+                    and oldv >= 0 and cur > oldv):
+                ch.append(f"{label} {oldv}->{cur}")
+        pocc = p.get("occupancy_waves_per_simd", -1)
+        if 0 <= occ < pocc:
+            ch.append(f"occupancy {pocc}->{occ}")
+        if ch:
+            regressions.append({"name": s.name, "changes": ch})
+    return {
+        "regressions": regressions,
+        "new_kernels": sorted(new),
+        "removed_kernels": sorted(set(prev) - {s.name for s, _ in rows}),
     }
 
 
@@ -717,6 +1007,13 @@ def main(argv=None):
     ap.add_argument("--vgpr-warn", type=int, default=128)
     ap.add_argument("--vgpr-crit", type=int, default=192)
     ap.add_argument("--lds-warn", type=int, default=48 * 1024)
+    ap.add_argument("--prof", default=None,
+                    help="per-kernel timing file to join (rocprofv3 CSV/JSON "
+                         "kernel trace, UKA_PROF-style 'name <time>' lines)")
+    ap.add_argument("--diff", metavar="PREV_JSON", default=None,
+                    help="previous spill_report.json; warn on regressions")
+    ap.add_argument("--diff-fail", action="store_true",
+                    help="exit 1 when --diff finds regressions (CI use)")
     ap.add_argument("--dry-run", action="store_true",
                     help="show what would be scanned/compiled, do nothing")
     ap.add_argument("-v", "--verbose", action="store_true")
@@ -737,6 +1034,8 @@ def main(argv=None):
               f"({len(srcs)} source(s) via {args.hipcc} "
               f"--offload-arch={args.arch})")
         print(f"extra objs: {args.obj or 'none'}")
+        print(f"prof      : {args.prof or 'none'}")
+        print(f"diff      : {args.diff or 'none'}")
         print(f"out       : {args.out}")
         return 0
 
@@ -765,13 +1064,20 @@ def main(argv=None):
           f"{n_cmp} compile-remark kernel record(s); "
           f"{len(stats)} unique kernel(s)")
 
+    dem = demangle_all(list(stats), errors)
+    if args.prof:
+        prof = load_prof(Path(args.prof), errors)
+        m = join_prof(stats, prof, dem)
+        print(f"prof: matched {m}/{len(prof)} timed kernel name(s)")
+
     rep = build_report(stats, args)
-    rows, lim = rep["rows"], rep["limits"]
-    dem = demangle_all([s.name for s, _ in rows], errors)
+    rows, lim, have_time = rep["rows"], rep["limits"], rep["have_time"]
+    cdna = is_cdna(args.arch)
 
     print_table(rows, dem, key_only=not args.all,
                 title=f"KEY KERNELS ({args.arch})" if not args.all
-                else f"ALL KERNELS ({args.arch})")
+                else f"ALL KERNELS ({args.arch})",
+                cdna=cdna, have_time=have_time)
     if not args.all:
         n_other = sum(1 for s, _ in rows
                       if not (KEY_KERNEL_RE.search(dem.get(s.name, s.name))
@@ -785,12 +1091,34 @@ def main(argv=None):
         for s, occ in warn_rows:
             print(f"  {dem.get(s.name, s.name)}: {'; '.join(s.warnings)}")
 
-    payload = report_to_json(rows, dem, lim, args)
+    diff = None
+    if args.diff:
+        try:
+            prev = json.loads(Path(args.diff).read_text())
+            diff = diff_report(rows, prev)
+        except (OSError, json.JSONDecodeError) as e:
+            errors.append(f"diff baseline {args.diff}: {e}")
+        if diff:
+            print(f"\n== DIFF vs {args.diff} ==")
+            for r in diff["regressions"]:
+                print(f"  REGRESSED {dem.get(r['name'], r['name'])}: "
+                      f"{', '.join(r['changes'])}")
+            if diff["new_kernels"]:
+                print(f"  {len(diff['new_kernels'])} new kernel(s)")
+            if diff["removed_kernels"]:
+                print(f"  {len(diff['removed_kernels'])} removed kernel(s)")
+            if not (diff["regressions"] or diff["new_kernels"]
+                    or diff["removed_kernels"]):
+                print("  no changes")
+
+    payload = report_to_json(rows, dem, lim, args, cdna, diff)
     Path(args.out).write_text(json.dumps(payload, indent=2))
     print(f"\nwrote {args.out} ({len(rows)} kernels)")
 
     for e in errors:
         print(f"warning: {e}", file=sys.stderr)
+    if args.diff_fail and diff and diff["regressions"]:
+        return 1
     return 0
 
 

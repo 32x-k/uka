@@ -241,7 +241,35 @@ def test_msgpack_and_elf(tmp: Path) -> None:
     check("vgpr_spill", s.vgpr_spill == 2)
     check("lds", s.lds == 4096, str(s.lds))
     check("has_spill", s.has_spill)
+    check("register_spill", s.register_spill)
+    check("scratch+spill both", s.scratch_private)
     check("target", meta["amdhsa.target"].endswith("gfx1200"))
+    # scratch-only kernel: local array, NOT register pressure
+    sa = audit.stat_from_meta(
+        {".name": "_Z8arr_onlyf", ".vgpr_count": 30, ".sgpr_count": 20,
+         ".private_segment_fixed_size": 272, ".vgpr_spill_count": 0,
+         ".sgpr_spill_count": 0, ".group_segment_fixed_size": 0,
+         ".wavefront_size": 32}, "t.o")
+    check("arr not register_spill", not sa.register_spill)
+    check("arr is scratch_private", sa.scratch_private)
+    audit.apply_warnings(sa, 128, 192, 48 * 1024,
+                         audit.ARCH_LIMITS["gfx1200"], 8)
+    check("arr warns SCRATCH-PRIVATE",
+          any("SCRATCH-PRIVATE" in w for w in sa.warnings), str(sa.warnings))
+    check("arr no SPILL warn",
+          not any(w.startswith("SPILL") for w in sa.warnings))
+    # register-spill-only kernel: no scratch at all
+    sr = audit.stat_from_meta(
+        {".name": "_Z10spill_onlyf", ".vgpr_count": 250, ".sgpr_count": 90,
+         ".private_segment_fixed_size": 0, ".vgpr_spill_count": 0,
+         ".sgpr_spill_count": 17, ".group_segment_fixed_size": 0,
+         ".wavefront_size": 32}, "t.o")
+    check("spill_only register_spill", sr.register_spill)
+    check("spill_only not scratch", not sr.scratch_private)
+    audit.apply_warnings(sr, 128, 192, 48 * 1024,
+                         audit.ARCH_LIMITS["gfx1200"], 1)
+    check("spill_only warns SPILL",
+          any(w.startswith("SPILL") for w in sr.warnings), str(sr.warnings))
 
 
 def test_containers(tmp: Path) -> None:
@@ -333,8 +361,12 @@ def test_end_to_end(tmp: Path) -> None:
     rep = json.loads(out_json.read_text())
     by_name = {k["name"]: k for k in rep["kernels"]}
     check("json 3 kernels", len(by_name) == 3)
+    check("no AGPR col on gfx1200", "AGPR" not in p.stdout)
+    check("json drops agprs", "agprs" not in by_name["_Z12tiny_kernelf"])
     sp = by_name["_Z16moe_spill_kernelPfPKfi"]
     check("json spill flag", sp["spill"] is True)
+    check("json register_spill", sp["register_spill"] is True)
+    check("json scratch_private", sp["scratch_private"] is True)
     check("json scratch", sp["scratch_bytes_per_lane"] == 528)
     check("json vgpr_spill", sp["vgpr_spill_count"] == 2)
     hot = by_name["_Z13gdn_hot_kernelv"]
@@ -383,8 +415,134 @@ def test_compile_audit_mock(tmp: Path) -> None:
     check("meta kernels merged too", len(by_name) == 4, str(by_name))
 
 
+PROF_CSV = """\
+Kernel_Name,Start_Timestamp,End_Timestamp,Queue_Id
+_Z16moe_spill_kernelPfPKfi,1000,501000,0
+_Z16moe_spill_kernelPfPKfi,600000,1100000,0
+_Z13gdn_hot_kernelv,2000000,2150000,0
+_other_unmatched,0,100,0
+"""
+
+PROF_TXT = """\
+_Z16moe_spill_kernelPfPKfi 2.5ms
+_Z12tiny_kernelf 400us
+"""
+
+
+def test_prof_parsers(tmp: Path) -> None:
+    print("== test 8: prof parsers (csv/json/text) ==")
+    csv_acc = audit.parse_prof_csv(PROF_CSV)
+    check("csv entries", len(csv_acc) == 3, str(csv_acc))
+    check("csv aggregation",
+          csv_acc["_Z16moe_spill_kernelPfPKfi"]["time_ns"] == 1_000_000,
+          str(csv_acc))
+    check("csv calls",
+          csv_acc["_Z16moe_spill_kernelPfPKfi"]["calls"] == 2)
+    j = json.dumps({"kernel_dispatches": [
+        {"name": "_Z9fused_tinyv", "start": 10, "end": 110},
+        {"name": "_Z9fused_tinyv", "start": 210, "end": 260}]})
+    jacc = audit.parse_prof_json(j)
+    check("json nested", jacc.get("_Z9fused_tinyv", {}).get("time_ns") == 150,
+          str(jacc))
+    tacc = audit.parse_prof_text(PROF_TXT)
+    check("txt ms", tacc["_Z16moe_spill_kernelPfPKfi"]["time_ns"] == 2.5e6,
+          str(tacc))
+    check("txt us", tacc["_Z12tiny_kernelf"]["time_ns"] == 4e5)
+
+
+def test_prof_join(tmp: Path) -> None:
+    print("== test 9: --prof end-to-end time join ==")
+    build = tmp / "build9"
+    build.mkdir()
+    elf = make_amdgpu_elf(KERNELS_META[:2])
+    (build / "exl3_ops.o").write_bytes(make_bundle(
+        "hip-amdgcn-amd-amdhsa--gfx1200", elf))
+    prof = tmp / "trace.csv"
+    prof.write_text(PROF_CSV)
+    out_json = tmp / "p.json"
+    p = run_audit("--build-dir", str(build), "--out", str(out_json),
+                  "--prof", str(prof), "--no-llvm")
+    check("rc==0", p.returncode == 0, p.stderr[-400:])
+    check("match count", "matched 2/3" in p.stdout, p.stdout[-400:])
+    check("TIME col", "TIME-ms" in p.stdout)
+    rep = json.loads(out_json.read_text())
+    k0 = rep["kernels"][0]
+    check("impact sort first", k0["name"] == "_Z16moe_spill_kernelPfPKfi",
+          k0["name"])
+    check("time_ms", abs(k0["time_ms"] - 1.0) < 1e-6, str(k0))
+    check("calls", k0["calls"] == 2)
+    check("share", abs(k0["time_share"] - 1.0 / 1.15) < 1e-3, str(k0))
+    check("impact > gdn",
+          k0["impact"] > rep["kernels"][1].get("impact", -1), str(rep))
+
+
+def test_diff(tmp: Path) -> None:
+    print("== test 10: --diff regression mode ==")
+    build = tmp / "build10"
+    build.mkdir()
+    (build / "exl3_ops.o").write_bytes(make_amdgpu_elf(KERNELS_META[:2]))
+    (build / "misc.o").write_bytes(make_amdgpu_elf(KERNELS_META[2:]))
+    baseline = {
+        "arch": "gfx1200",
+        "kernels": [
+            {"name": "_Z16moe_spill_kernelPfPKfi",
+             "vgprs": 90, "sgprs": 40,
+             "scratch_bytes_per_lane": 256,
+             "sgpr_spill_count": 0, "vgpr_spill_count": 2,
+             "lds_bytes": 4096, "register_spill": True,
+             "scratch_private": True,
+             "occupancy_waves_per_simd": 8},
+            {"name": "_Z13gdn_hot_kernelv",
+             "vgprs": 248, "sgprs": 60,
+             "scratch_bytes_per_lane": 0,
+             "sgpr_spill_count": 0, "vgpr_spill_count": 0,
+             "lds_bytes": 8192, "register_spill": False,
+             "scratch_private": False,
+             "occupancy_waves_per_simd": 2},
+            {"name": "_Z7gone_oldv", "vgprs": 10},
+        ]}
+    prev = tmp / "prev.json"
+    prev.write_text(json.dumps(baseline))
+    out_json = tmp / "d.json"
+    # moe scratch 256->528 regressed; gdn unchanged; gone_old removed;
+    # moe occupancy 8->5 regressed; tiny_kernel is new
+    p = run_audit("--build-dir", str(build), "--out", str(out_json),
+                  "--diff", str(prev), "--no-llvm", "--all")
+    check("rc==0", p.returncode == 0, p.stderr[-400:])
+    check("REGRESSED line", "REGRESSED" in p.stdout, p.stdout[-800:])
+    check("scratch delta", "scratch 256->528" in p.stdout, p.stdout[-800:])
+    check("occ delta", "occupancy 8->5" in p.stdout, p.stdout[-800:])
+    check("vgprs delta", "vgprs 90->96" in p.stdout, p.stdout[-800:])
+    check("new kernel", "1 new kernel(s)" in p.stdout, p.stdout[-800:])
+    check("removed kernel", "1 removed kernel(s)" in p.stdout)
+    rep = json.loads(out_json.read_text())
+    check("diff in json", "diff" in rep and rep["diff"]["regressions"])
+    # --diff-fail exits 1 on regression
+    p2 = run_audit("--build-dir", str(build), "--out", str(tmp / "d2.json"),
+                   "--diff", str(prev), "--diff-fail", "--no-llvm")
+    check("diff-fail rc=1", p2.returncode == 1, str(p2.returncode))
+    # identical baseline -> no regressions -> rc 0 even with --diff-fail
+    p3 = run_audit("--build-dir", str(build), "--out", str(tmp / "d3.json"),
+                   "--diff", str(out_json), "--diff-fail", "--no-llvm")
+    check("clean diff rc=0", p3.returncode == 0, p3.stdout[-600:])
+    check("no changes", "no changes" in p3.stdout, p3.stdout[-600:])
+
+
+def test_cdna_agpr(tmp: Path) -> None:
+    print("== test 11: AGPR shown on CDNA archs ==")
+    build = tmp / "build11"
+    build.mkdir()
+    (build / "k.o").write_bytes(make_amdgpu_elf(KERNELS_META[2:]))
+    p = run_audit("--build-dir", str(build), "--out", str(tmp / "a.json"),
+                  "--arch", "gfx950", "--no-llvm", "--all")
+    check("rc==0", p.returncode == 0, p.stderr[-300:])
+    check("AGPR col on gfx950", "AGPR" in p.stdout)
+    rep = json.loads((tmp / "a.json").read_text())
+    check("json agprs on cdna", "agprs" in rep["kernels"][0])
+
+
 def test_dry_run_and_help(tmp: Path) -> None:
-    print("== test 7: --help / --dry-run ==")
+    print("== test 12: --help / --dry-run ==")
     p = run_audit("--help")
     check("help rc0", p.returncode == 0, p.stderr[-200:])
     check("help text", "--compile-audit" in p.stdout)
@@ -405,6 +563,10 @@ def main() -> int:
         test_disasm(tmp)
         test_end_to_end(tmp)
         test_compile_audit_mock(tmp)
+        test_prof_parsers(tmp)
+        test_prof_join(tmp)
+        test_diff(tmp)
+        test_cdna_agpr(tmp)
         test_dry_run_and_help(tmp)
     print(f"\n{PASS_COUNT} passed, {FAIL_COUNT} failed")
     if FAIL_COUNT == 0:
