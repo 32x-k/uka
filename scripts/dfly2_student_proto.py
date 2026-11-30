@@ -313,7 +313,7 @@ class DFly2StudentProto(nn.Module):
         self.lm_head.weight.requires_grad_(False)               # shared w/ target, frozen
 
     def forward(self, input_ids, positions, ctx_kv, ctx_pos, sel_idx,
-                anchor_hidden=None, taps=None):
+                anchor_hidden=None, taps=None, checkpoint=False):
         cfg = self.cfg
         B = input_ids.shape[0]
         assert B == cfg.block_rows
@@ -326,7 +326,14 @@ class DFly2StudentProto(nn.Module):
         anchor_pos = int(positions[0].item())
         for i, layer in enumerate(self.layers):
             k_ctx, v_ctx = ctx_kv[i]
-            h = layer(h, positions, k_ctx, v_ctx, ctx_pos, sel_idx[i], anchor_pos)
+            # Layer 0 stays eager: its block input carries no grad when the
+            # optional fusions are off, which would break checkpointing.
+            if checkpoint and i > 0:
+                h = torch.utils.checkpoint.checkpoint(
+                    layer, h, positions, k_ctx, v_ctx, ctx_pos, sel_idx[i],
+                    anchor_pos, use_reentrant=False)
+            else:
+                h = layer(h, positions, k_ctx, v_ctx, ctx_pos, sel_idx[i], anchor_pos)
         h = self.final_norm(h)
         if cfg.use_hidden_correction:
             # e_prev = previous slot's *input* embedding (mask embeds for r>=2):
