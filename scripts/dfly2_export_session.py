@@ -101,7 +101,9 @@ def done_doc_ids(log_path: Path) -> set[str]:
 
 def count_export_records(export_dir: Path) -> int:
     """Total records committed to the export shards, read from the .idx
-    headers only (n_records u64 at byte offset 24) -- cheap between docs."""
+    headers only (n_records u64 at byte offset 24) -- cheap between docs.
+    NOTE: the writer only flushes .idx on shard rotate/close, so this is 0
+    while a one-shard session is still running."""
     total = 0
     for idx in sorted(export_dir.glob("shard_*.idx")):
         with open(idx, "rb") as f:
@@ -109,6 +111,34 @@ def count_export_records(export_dir: Path) -> int:
         if len(hdr) >= 32 and hdr[:8] == b"DFLY2IDX":
             total += int.from_bytes(hdr[24:32], "little")
     return total
+
+
+def doc_record_count(usage: dict, finish: str | None) -> int:
+    """Records a completed doc appends: prompt+completion tokens, minus the
+    final generated token's record when generation hit the token cap
+    (finish_reason 'length'): that last token's export happens on the next
+    decode iteration which never runs.  Verified exact on all docs of the
+    first real export (24 length-docs -1, 8 stop-docs exact)."""
+    n = int(usage.get("prompt_tokens") or 0) + int(
+        usage.get("completion_tokens") or 0)
+    if finish == "length":
+        n -= 1
+    return n
+
+
+def cumulative_record_start(log_path: Path) -> int:
+    """Cumulative record offset from the existing log's record ranges."""
+    cum = 0
+    if log_path.exists():
+        for ln in log_path.read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            try:
+                e = json.loads(ln)
+                cum = max(cum, int(e.get("record_end") or 0))
+            except (json.JSONDecodeError, ValueError):
+                continue
+    return cum
 
 
 def uka_argv(args, port: int) -> list[str]:
@@ -207,6 +237,7 @@ def run_session(args) -> int:
         proc = subprocess.Popen(cmd, env=env)
     try:
         wait_health(base, proc, args.load_timeout)
+        cum = cumulative_record_start(log_path)
         log = open(log_path, "a", encoding="utf-8")
         try:
             for i, e in enumerate(todo):
@@ -218,7 +249,6 @@ def run_session(args) -> int:
                 doc_id = e.get("doc_id", f"idx{i}")
                 pfile = export_dir / e["prompt_file"]
                 text = pfile.read_text(encoding="utf-8")
-                rec0 = count_export_records(export_dir)
                 payload = {
                     "messages": [{"role": "user", "content": text}],
                     "max_tokens": args.gen_tokens,
@@ -236,19 +266,21 @@ def run_session(args) -> int:
                               timeout=args.req_timeout)
                 usage = r.get("usage") or {}
                 choice = (r.get("choices") or [{}])[0]
+                # shard record range this doc appended; dfly2_train maps
+                # docs to prompt boundaries by record_start.  Derived from
+                # the token counts (idx headers only flush at writer close).
+                n_rec = doc_record_count(usage, choice.get("finish_reason"))
                 log.write(json.dumps({
                     "doc_id": doc_id, "domain": e.get("domain"),
                     "mode": "serve",
                     "prompt_tokens": usage.get("prompt_tokens"),
                     "completion_tokens": usage.get("completion_tokens"),
                     "finish_reason": choice.get("finish_reason"),
-                    # shard record range this doc appended; dfly2_train maps
-                    # docs to prompt boundaries by record_start (robust to a
-                    # torn partial doc left in the shard by a killed run)
-                    "record_start": rec0,
-                    "record_end": count_export_records(export_dir),
+                    "record_start": cum,
+                    "record_end": cum + n_rec,
                 }) + "\n")
                 log.flush()
+                cum += n_rec
                 done.add(doc_id)
                 print(f"[export-session {i + 1}/{len(todo)}] doc={doc_id} "
                       f"prompt_tok={usage.get('prompt_tokens')} "
@@ -263,6 +295,15 @@ def run_session(args) -> int:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
+    # reconcile: with uka gone the idx headers are flushed; a mismatch means
+    # a torn partial doc is inside the shard and cumulative ranges may be
+    # shifted for docs after it.
+    total = count_export_records(export_dir)
+    if total and total != cum:
+        print(f"[export-session] WARNING: shard holds {total} records but "
+              f"the log accounts for {cum} -- a torn doc left stray records; "
+              "record_start/end may be shifted after it", file=sys.stderr,
+              flush=True)
     pin_teacher_meta(export_dir, teacher_meta(args))
     print(f"[export-session] done: {len(done)}/{len(manifest)} docs; "
           f"teacher config pinned into meta.json", flush=True)

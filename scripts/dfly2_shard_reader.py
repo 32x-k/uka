@@ -319,7 +319,8 @@ def main() -> int:
               f"kv={r.kv_heads}x{r.head_dim}, topk={r.topk}, vocab={r.vocab}")
         for i in range(min(n, len(r))):
             rec = r.record(i)
-            sp = [int(s.size) for s in rec["sparse_tiles"]]
+            sp = [int(s.numel() if hasattr(s, "numel") else s.size)
+                  for s in rec["sparse_tiles"]]
             print(f"  #{i} tok={rec['token_id']} pos={rec['position_id']} "
                   f"anchor={rec['anchor_flag']} sparse_cnt={sp} res={rec['residual_mass']:.4f} "
                   f"top1={int(rec['topk_ids'][0])}")

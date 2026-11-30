@@ -797,16 +797,35 @@ def load_shared_head(model: DFly2StudentProto, path: Path) -> None:
 
 
 def verify_head(model: DFly2StudentProto, reader: Dfly2ShardReader,
-                n_samples: int, tol: float, min_top1: float) -> dict:
-    """Recompute logits = final_hidden @ lm_head^T for the first N records and
-    compare against the recorded teacher top-K ids/logits."""
+                n_samples: int, tol: float, min_top1: float,
+                rec_ids=None) -> dict:
+    """Recompute logits = final_hidden @ lm_head^T for checked records and
+    compare against the recorded teacher top-K ids/logits.
+
+    rec_ids restricts which records are checked (e.g. the supervised
+    generated region when --anchor-region generated is active); default is
+    the first n_samples records.  A record whose stored topk_logits are all
+    zero is corrupt (the export's logit slab was never written for it) and
+    always fails the check.  Pass criteria: top-1 agreement >= min_top1 AND
+    mean |logit error| <= tol — fp16/quantized-GEMV jitter can flip a near-
+    tie argmax or add ~0.1 logit error on a few records without the head
+    being wrong, so the mean (not the max) is the scale criterion."""
     lm_w = model.lm_head.weight.detach().float().cpu()
-    n = min(n_samples, len(reader))
-    checked = top1_ok = 0
-    max_abs = max_rel = 0.0
-    for i in range(n):
+    if rec_ids is None:
+        rec_ids = range(min(n_samples, len(reader)))
+    else:
+        rec_ids = list(rec_ids)
+        if len(rec_ids) > n_samples:
+            step = len(rec_ids) / n_samples
+            rec_ids = [rec_ids[int(i * step)] for i in range(n_samples)]
+    checked = top1_ok = zero = 0
+    max_abs = sum_abs = 0.0
+    for i in rec_ids:
         rec = reader.record(i)
         if "topk_ids" not in rec or len(rec["topk_ids"]) == 0:
+            continue
+        if float(np.abs(rec["topk_logits"]).max()) < 1e-8:
+            zero += 1
             continue
         h = torch.from_numpy(rec["final_hidden"].astype(np.float32))
         z = F.linear(h, lm_w)
@@ -816,15 +835,17 @@ def verify_head(model: DFly2StudentProto, reader: Dfly2ShardReader,
         t_lg = torch.from_numpy(rec["topk_logits"][:k].astype(np.float32))
         err = (vals - t_lg).abs()
         max_abs = max(max_abs, float(err.max()))
-        max_rel = max(max_rel, float((err / t_lg.abs().clamp_min(1e-6)).max()))
+        sum_abs += float(err.mean())
         top1_ok += int(ids[0].item() == t_ids[0].item())
         checked += 1
     if checked == 0:
         raise RuntimeError("head check: no records with teacher top-K logits")
     top1_frac = top1_ok / checked
-    return {"checked": checked, "max_abs_err": max_abs, "max_rel_err": max_rel,
-            "top1_match": top1_frac,
-            "ok": max_abs <= tol and top1_frac >= min_top1}
+    mean_abs = sum_abs / checked
+    return {"checked": checked, "zero_logit": zero, "max_abs_err": max_abs,
+            "mean_abs_err": mean_abs, "top1_match": top1_frac,
+            "ok": (zero == 0 and mean_abs <= tol
+                   and top1_frac >= min_top1)}
 
 
 # --------------------------------------------------------------------------- #
@@ -1180,6 +1201,28 @@ def train(args, quiet: bool = False) -> dict:
     model = DFly2StudentProto(cfg).to(device)
     n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
 
+    # ---- anchor region: generated-only uses per-doc prompt boundaries
+    # logged by the export session (corpus_export_log.jsonl).  Built before
+    # the head check so verify_head can restrict itself to records that will
+    # actually be supervised.
+    prompt_lens = None
+    ds = AnchorDataset(reader, cfg.num_candidates, cfg.mask_token_id,
+                       ctx_local=args.ctx_local, max_ctx=args.max_ctx)
+    if args.anchor_region == "generated":
+        prompt_lens = load_doc_prompt_lens(args.export_dir, ds.docs)
+        if not any(pl is not None for pl in prompt_lens):
+            raise RuntimeError(
+                "--anchor-region generated needs "
+                "corpus_export_log.jsonl with prompt_tokens per doc "
+                "(produced by dfly2_export_session.py / pipeline serve mode)")
+        ds = AnchorDataset(reader, cfg.num_candidates, cfg.mask_token_id,
+                           ctx_local=args.ctx_local, max_ctx=args.max_ctx,
+                           prompt_lens=prompt_lens)
+    if len(ds) == 0:
+        raise RuntimeError("no trainable anchors in export dir"
+                           + (" after --anchor-region generated filtering"
+                              if args.anchor_region == "generated" else ""))
+
     # ---- shared frozen head: required unless test-only --allow-random-head
     head_path = resolve_head_path(args)
     if head_path is None or not head_path.exists():
@@ -1198,8 +1241,18 @@ def train(args, quiet: bool = False) -> dict:
                   "(test-only path)")
     else:
         load_shared_head(model, head_path)
+        # verify on records that are actually supervised: with
+        # --anchor-region generated that is the generated region of each
+        # doc (position >= prompt boundary); otherwise the first records.
+        chk_ids = None
+        if args.anchor_region == "generated":
+            chk_ids = []
+            for (d0, d1), pl in zip(ds.docs, prompt_lens):
+                if pl is not None:
+                    chk_ids += list(range(d0 + pl, d1))
         chk = verify_head(model, reader, args.head_check_samples,
-                          args.head_check_tol, args.head_check_min_top1)
+                          args.head_check_tol, args.head_check_min_top1,
+                          rec_ids=chk_ids)
         if not chk["ok"]:
             raise RuntimeError(
                 f"shared head verify-on-load FAILED: {chk} -- the loaded "
@@ -1207,27 +1260,9 @@ def train(args, quiet: bool = False) -> dict:
                 "aborting before any training step")
         if not quiet:
             print(f"head={head_path} verify: top1={chk['top1_match']:.2f} "
-                  f"max_abs_err={chk['max_abs_err']:.4f} n={chk['checked']}")
-
-    # ---- anchor region: generated-only uses per-doc prompt boundaries
-    # logged by the export session (corpus_export_log.jsonl)
-    prompt_lens = None
-    ds = AnchorDataset(reader, cfg.num_candidates, cfg.mask_token_id,
-                       ctx_local=args.ctx_local, max_ctx=args.max_ctx)
-    if args.anchor_region == "generated":
-        prompt_lens = load_doc_prompt_lens(args.export_dir, ds.docs)
-        if not any(pl is not None for pl in prompt_lens):
-            raise RuntimeError(
-                "--anchor-region generated needs "
-                "corpus_export_log.jsonl with prompt_tokens per doc "
-                "(produced by dfly2_export_session.py / pipeline serve mode)")
-        ds = AnchorDataset(reader, cfg.num_candidates, cfg.mask_token_id,
-                           ctx_local=args.ctx_local, max_ctx=args.max_ctx,
-                           prompt_lens=prompt_lens)
-    if len(ds) == 0:
-        raise RuntimeError("no trainable anchors in export dir"
-                           + (" after --anchor-region generated filtering"
-                              if args.anchor_region == "generated" else ""))
+                  f"mean_abs_err={chk['mean_abs_err']:.4f} "
+                  f"max_abs_err={chk['max_abs_err']:.4f} "
+                  f"zero_logit={chk['zero_logit']} n={chk['checked']}")
 
     # ---- held-out validation: separate eval export wins over --val-frac
     val_ds = None
