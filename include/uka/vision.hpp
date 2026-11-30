@@ -48,11 +48,36 @@ public:
     static constexpr int32_t kVisionEndId   = 248054;
     static constexpr int32_t kImagePadId    = 248056;
 
+    // GPU-weight residency states for the on-demand lifecycle:
+    //   Unloaded   -> no mmproj configured (is_loaded() == false)
+    //   Configured -> mmproj path set, 0 B of VRAM held (text-only requests stay here)
+    //   Resident   -> ViT weights expanded on GPU, ready to encode
+    enum class Residency { Unloaded, Configured, Resident };
+
     ~VisionEncoder();
 
+    // UKA_VISION_ONDEMAND=1 (or set_ondemand(true) before load) defers all GPU
+    // work: load() only validates + remembers the mmproj path (Configured, 0 B
+    // VRAM). The first encode_* call expands the weights via ensure_gpu_loaded()
+    // and releases them again right after encoding. Default keeps the legacy
+    // eager behaviour (weights resident for the process lifetime).
     bool load(const std::string& mmproj_gguf_path, int primary_dev_id, std::string& err);
     void unload();
-    bool is_loaded() const { return loaded_; }
+    bool is_loaded() const { return configured_; }
+    bool gpu_resident() const { return resident_; }
+    bool ondemand() const { return ondemand_; }
+    void set_ondemand(bool v) { ondemand_request_ = v; }
+    Residency residency() const {
+        return !configured_ ? Residency::Unloaded
+                            : (resident_ ? Residency::Resident : Residency::Configured);
+    }
+
+    // Expand the ViT weights onto the GPU (idempotent; no-op while resident).
+    bool ensure_gpu_loaded(std::string& err);
+    // Drop every GPU allocation + cached host weights (idempotent; safe with
+    // nothing allocated). Keeps the mmproj configuration so the next encode
+    // transparently reloads.
+    void release_gpu();
 
     // Encode image from file path (PPM natively, or PNG/JPEG/WebP/BMP via ffmpeg) -> [out_n_tokens, 2560] FP32
     bool encode_image_file(const std::string& path, std::vector<float>& out_embeds, int& out_n_tokens, hipStream_t ps, std::string& err);
@@ -61,6 +86,10 @@ public:
     bool encode_image_bytes(const uint8_t* data, size_t len, std::vector<float>& out_embeds, int& out_n_tokens, hipStream_t ps, std::string& err);
 
 private:
+    friend struct VisionEncoderTestAccess;
+
+    // GGUF re-parse + quantize + upload of all ViT weights (mmproj_path_ must be set).
+    bool load_weights_(std::string& err);
     bool encode_rgb(const uint8_t* rgb, int img_w, int img_h, std::vector<float>& out_embeds, int& out_n_tokens, hipStream_t ps, std::string& err);
 
     struct BlockWeights {
@@ -78,7 +107,11 @@ private:
         float* ffn_down_b = nullptr; // F32 [1152]
     };
 
-    bool loaded_ = false;
+    bool configured_ = false;      // mmproj path known (vision requests accepted)
+    bool resident_   = false;      // ViT weights expanded on GPU
+    bool ondemand_   = false;      // active mode (request flag || UKA_VISION_ONDEMAND)
+    bool ondemand_request_ = false;
+    std::string mmproj_path_;
     int primary_dev_id_ = 0;
     float ln_eps_ = 1e-6f;
     float rope_theta_ = 10000.0f;

@@ -152,23 +152,71 @@ VisionEncoder::~VisionEncoder() {
     unload();
 }
 
-void VisionEncoder::unload() {
-    if (!loaded_ && vram_allocs_.empty()) return;
-    hipSetDevice(primary_dev_id_);
-    for (void* p : vram_allocs_) hipFree(p);
-    vram_allocs_.clear();
+void VisionEncoder::release_gpu() {
+    if (!vram_allocs_.empty()) {
+        hipSetDevice(primary_dev_id_);
+        for (void* p : vram_allocs_) hipFree(p);
+        vram_allocs_.clear();
+    }
+    for (auto& bw : blocks_) bw = BlockWeights{};
+    post_ln_w_ = post_ln_b_ = nullptr;
+    mm0_w_ = mm2_w_ = nullptr;
+    mm0_b_ = mm2_b_ = nullptr;
     patch_w_.clear();
     patch_b_.clear();
     pos_emb_.clear();
-    loaded_ = false;
+    resident_ = false;
+}
+
+void VisionEncoder::unload() {
+    release_gpu();
+    configured_ = false;
+    ondemand_ = false;
+    mmproj_path_.clear();
 }
 
 bool VisionEncoder::load(const std::string& mmproj_gguf_path, int primary_dev_id, std::string& err) {
     unload();
     primary_dev_id_ = primary_dev_id;
+    mmproj_path_    = mmproj_gguf_path;
 
+    const char* od = std::getenv("UKA_VISION_ONDEMAND");
+    ondemand_ = ondemand_request_ || (od && od[0] != '\0' && !(od[0] == '0' && od[1] == '\0'));
+
+    if (ondemand_) {
+        // Defer all GPU work: just make sure the file exists and looks like a
+        // GGUF so a bad --mmproj fails fast at startup instead of per request.
+        std::ifstream f(mmproj_gguf_path, std::ios::binary);
+        char magic[4] = {};
+        if (!f || !f.read(magic, 4) || std::memcmp(magic, "GGUF", 4) != 0) {
+            err = "Cannot open mmproj GGUF: " + mmproj_gguf_path;
+            unload();
+            return false;
+        }
+        configured_ = true;
+        std::fprintf(stderr, "[uka-vision] On-demand mode: %s deferred (0 B VRAM until first image)\n",
+                     mmproj_gguf_path.c_str());
+        return true;
+    }
+
+    configured_ = true;
+    if (!ensure_gpu_loaded(err)) {
+        unload();
+        return false;
+    }
+    return true;
+}
+
+bool VisionEncoder::ensure_gpu_loaded(std::string& err) {
+    if (!configured_) { err = "Vision encoder not loaded"; return false; }
+    if (resident_) return true;
+    if (mmproj_path_.empty()) { err = "Vision mmproj path not set"; return false; }
+    return load_weights_(err);
+}
+
+bool VisionEncoder::load_weights_(std::string& err) {
     GgufModel gm;
-    if (!gm.open(mmproj_gguf_path, err)) return false;
+    if (!gm.open(mmproj_path_, err)) return false;
 
     const auto t0 = std::chrono::steady_clock::now();
     hipSetDevice(primary_dev_id_);
@@ -256,7 +304,7 @@ bool VisionEncoder::load(const std::string& mmproj_gguf_path, int primary_dev_id
             !upload_f32(pfx + "ffn_up.bias",     bw.ffn_up_b, kFfnDim) ||
             !upload_bf16_q8(pfx + "ffn_down.weight", bw.ffn_down_w, kEmbedDim, kFfnDim, kFfnDimPad) ||
             !upload_f32(pfx + "ffn_down.bias",   bw.ffn_down_b, kEmbedDim)) {
-            unload();
+            release_gpu();
             return false;
         }
     }
@@ -268,48 +316,64 @@ bool VisionEncoder::load(const std::string& mmproj_gguf_path, int primary_dev_id
         !upload_f32("mm.0.bias",        mm0_b_, kMergeDim) ||
         !upload_bf16_q8("mm.2.weight",  mm2_w_, kProjDim, kMergeDim, kMergeDim) ||
         !upload_f32("mm.2.bias",        mm2_b_, kProjDim)) {
-        unload();
+        release_gpu();
         return false;
     }
 
-    loaded_ = true;
+    resident_ = true;
     const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr, "[uka-vision] Loaded %s (%.1f MiB UKA_Q8 on R9700 VRAM, 27 ViT layers, %.2fs)\n",
-                 mmproj_gguf_path.c_str(), double(total_vram) / (1024.0 * 1024.0), dt);
+                 mmproj_path_.c_str(), double(total_vram) / (1024.0 * 1024.0), dt);
     return true;
 }
 
 bool VisionEncoder::encode_image_file(const std::string& path, std::vector<float>& out_embeds, int& out_n_tokens, hipStream_t ps, std::string& err) {
-    if (!loaded_) { err = "Vision encoder not loaded"; return false; }
+    if (!ensure_gpu_loaded(err)) return false;
+    bool ok = false;
     std::ifstream f(path, std::ios::binary);
-    if (!f) { err = "Cannot open image file: " + path; return false; }
-    std::vector<uint8_t> raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    std::vector<uint8_t> rgb;
-    int w = 0, h = 0;
-    if (!parse_ppm_p6(raw.data(), raw.size(), rgb, w, h)) {
-        if (!decode_image_via_ffmpeg(path, rgb, w, h, err)) return false;
+    if (!f) {
+        err = "Cannot open image file: " + path;
+    } else {
+        std::vector<uint8_t> raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        std::vector<uint8_t> rgb;
+        int w = 0, h = 0;
+        if (parse_ppm_p6(raw.data(), raw.size(), rgb, w, h) ||
+            decode_image_via_ffmpeg(path, rgb, w, h, err)) {
+            ok = encode_rgb(rgb.data(), w, h, out_embeds, out_n_tokens, ps, err);
+        }
     }
-    return encode_rgb(rgb.data(), w, h, out_embeds, out_n_tokens, ps, err);
+    if (ondemand_) release_gpu();
+    return ok;
 }
 
 bool VisionEncoder::encode_image_bytes(const uint8_t* data, size_t len, std::vector<float>& out_embeds, int& out_n_tokens, hipStream_t ps, std::string& err) {
-    if (!loaded_) { err = "Vision encoder not loaded"; return false; }
+    if (!ensure_gpu_loaded(err)) return false;
     std::vector<uint8_t> rgb;
     int w = 0, h = 0;
+    bool ok = false;
     if (parse_ppm_p6(data, len, rgb, w, h)) {
-        return encode_rgb(rgb.data(), w, h, out_embeds, out_n_tokens, ps, err);
+        ok = encode_rgb(rgb.data(), w, h, out_embeds, out_n_tokens, ps, err);
+    } else {
+        // Write to temporary file and decode via ffmpeg
+        std::string tmp_path = "/tmp/uka_img_" + std::to_string(::getpid()) + ".bin";
+        bool wrote = false;
+        {
+            std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+            if (out) {
+                out.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(len));
+                wrote = true;
+            } else {
+                err = "Failed to create temp image file";
+            }
+        }
+        if (wrote) {
+            ok = decode_image_via_ffmpeg(tmp_path, rgb, w, h, err) &&
+                 encode_rgb(rgb.data(), w, h, out_embeds, out_n_tokens, ps, err);
+        }
+        std::remove(tmp_path.c_str());
     }
-    // Write to temporary file and decode via ffmpeg
-    std::string tmp_path = "/tmp/uka_img_" + std::to_string(::getpid()) + ".bin";
-    {
-        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
-        if (!out) { err = "Failed to create temp image file"; return false; }
-        out.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(len));
-    }
-    bool ok = decode_image_via_ffmpeg(tmp_path, rgb, w, h, err);
-    std::remove(tmp_path.c_str());
-    if (!ok) return false;
-    return encode_rgb(rgb.data(), w, h, out_embeds, out_n_tokens, ps, err);
+    if (ondemand_) release_gpu();
+    return ok;
 }
 
 bool VisionEncoder::encode_rgb(const uint8_t* rgb, int img_w, int img_h, std::vector<float>& out_embeds, int& out_n_tokens, hipStream_t ps, std::string& err) {

@@ -137,6 +137,11 @@ add_executable(uka-dfly2-export-test src/dfly2_export_test.cpp src/dfly2_export.
 target_include_directories(uka-dfly2-export-test PRIVATE include)
 target_compile_options(uka-dfly2-export-test PRIVATE -O3 -Wall -Wextra)
 
+# Vision on-demand lifecycle + DFlash2 Context-KV window planner test (CPU-only, no HIP calls)
+add_executable(uka-vision-dflash-opt-test src/vision_dflash_opt_test.cpp)
+target_compile_options(uka-vision-dflash-opt-test PRIVATE ${UKA_COMMON_FLAGS})
+target_link_libraries(uka-vision-dflash-opt-test PRIVATE uka_core)
+
 add_executable(uka-treewy-gdn-test src/treewy_gdn_test.cpp)
 target_compile_options(uka-treewy-gdn-test PRIVATE ${UKA_COMMON_FLAGS})
 target_link_libraries(uka-treewy-gdn-test PRIVATE uka_core)

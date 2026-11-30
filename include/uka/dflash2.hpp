@@ -154,6 +154,28 @@ public:
     // Commit `rows` captured target hidden states [rows, 5 * 2560] at positions [start_pos .. start_pos + rows - 1]
     bool commit_context(const float* captured_dev, int rows, int start_pos, hipStream_t ps, std::string& err);
 
+    // Context-KV optimization (default ON; UKA_NO_DFLASH_OPT=1 at load()
+    // restores the legacy commit path bit-for-bit).
+    // Only positions >= `win_floor` (typically prompt_end - kSlidingWindow) can
+    // survive in the 2048-slot ring, so captures/commits below it are dead work
+    // and are skipped. Positions already committed (ctx_next_ high-water mark,
+    // cleared by reset()) are skipped too — re-writing them would produce the
+    // identical bytes. Ring contents are numerically identical either way.
+    bool opt_enabled() const { return opt_enabled_; }
+    void set_opt_enabled(bool v) { opt_enabled_ = v; }
+    int  committed_hi() const { return ctx_next_; }
+
+    // Leading-row skip for a capture/commit range: rows[0..rows) at absolute
+    // positions [start_pos, start_pos+rows); rows below win_floor are dead work.
+    static int window_tail_skip(int rows, int start_pos, int win_floor);
+    // Full commit planner: window floor + ring horizon (last 2048 of the range)
+    // + committed high-water mark -> number of leading rows to skip.
+    static int commit_skip_rows(int rows, int start_pos, int win_floor, int committed_hi);
+
+    // commit_context with an explicit window floor (dead writes below it are skipped).
+    bool commit_window(const float* captured_dev, int rows, int start_pos, int win_floor,
+                       hipStream_t ps, std::string& err);
+
     // Parallel block-diffusion draft: produces `k` (1..15) draft tokens given `anchor_id` at `base_pos`!
     bool draft_block(int k,
                      int base_pos,
@@ -205,6 +227,8 @@ private:
     };
 
     bool loaded_ = false;
+    bool opt_enabled_ = true;   // context-KV window/incremental optimization
+    int  ctx_next_ = 0;         // high-water mark: positions < ctx_next_ committed
     int primary_dev_id_ = 0;
     int vocab_size_ = 248320;
     float rms_eps_ = 1e-6f;
