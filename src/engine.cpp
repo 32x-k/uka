@@ -639,6 +639,7 @@ bool UkaEngine::run_exl3_experts(int layer, std::string& err) {
             return false;
         }
         ++expert_counts_[layer*lw.exl3_experts.size()+id];
+        if (expert_aware_) expert_pending_.set(id);
         if (lw.hot_slot[id] >= 0) {
             exl3_hot_args_[hot] = lw.exl3_experts[id];
             s_hot_w_[hot++] = s_router_w_[i];
@@ -2083,6 +2084,11 @@ void UkaEngine::reset_state() {
     mtp_.reset();
     dflash2_.reset();
     dfork_.pmi().new_context();
+    if (expert_aware_) {
+        expert_tracker_.reset();   // routing locality is per-sequence
+        expert_pending_.clear();
+        expert_step_union_.clear();
+    }
     if (suffix_drafter_) suffix_drafter_->reset();
 }
 
@@ -2852,6 +2858,8 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
     hipStream_t hs = rt_.helper_stream();
     gdn_commit_wait(ps);
 
+    if (expert_aware_) expert_pending_.clear(); // run_exl3_experts refills per layer
+
     *s_pos_ = cur_pos_;
 
     if (dfly2_exporter_) {
@@ -3056,6 +3064,11 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
     if (dfly2_exporter_ &&
         !dfly2_export_decoded_token(token_id, cur_pos_, ps, err)) {
         return false;
+    }
+    if (expert_aware_ && expert_pending_.any()) {
+        expert_tracker_.commit(expert_pending_);
+        tok_experts_[token_id] = expert_pending_;
+        expert_global_.or_inplace(expert_pending_);
     }
     ++cur_pos_;
     return true;
@@ -6009,6 +6022,8 @@ static void dbg_dump_r(const char* tag, int l, const char* phase, const float* R
 
 bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::vector<int32_t>& out_preds, std::string& err) {
     const int T = static_cast<int>(toks.size());
+    if (expert_aware_)
+        for (int t = 0; t < T && t < kMaxVerifyT; ++t) ea_node_sets_[t].clear();
     const auto& cfg = model_.config();
     const int H        = static_cast<int>(cfg.embedding_length);
     const int FFN      = static_cast<int>(cfg.expert_ffn_length);
@@ -6351,6 +6366,7 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
                 const float w = vs_rw_[t * k_used + j];
                 if (eid < 0 || eid >= n_exp) continue;
                 ++expert_counts_[size_t(l) * n_exp + eid];
+                if (expert_aware_ && t < kMaxVerifyT) ea_node_sets_[t].set(eid);
                 if (lw.hot_slot[eid] >= 0) {
                     sh_hot_e[t * k_used + kh] = lw.exl3_experts[eid];
                     sh_hot_w[t * k_used + kh] = w;
@@ -6575,6 +6591,7 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
 
     out_preds.resize(T);
     for (int t = 0; t < T; ++t) out_preds[t] = vs_preds_[t];
+    if (expert_aware_) expert_refresh_step_union(T);
     cur_pos_ += T;
     return true;
 }
@@ -6670,6 +6687,28 @@ void UkaEngine::rollback_verified_state(int pos0, int n_keep, const int32_t ple_
     cur_pos_ = pos0 + n_keep;
 }
 
+void UkaEngine::expert_refresh_step_union(int n_rows) {
+    expert_step_union_.clear();
+    for (int t = 0; t < n_rows && t < kMaxVerifyT; ++t)
+        expert_step_union_.or_inplace(ea_node_sets_[t]);
+}
+
+void UkaEngine::expert_note_accepted(const int32_t* toks, int n_keep) {
+    expert_note_accepted_idx(nullptr, toks, n_keep);
+}
+
+void UkaEngine::expert_note_accepted_idx(const int32_t* rows, const int32_t* toks, int n) {
+    for (int i = 0; i < n; ++i) {
+        const int r = rows ? rows[i] : i;
+        if (r < 0 || r >= kMaxVerifyT) continue;
+        const ExpertSet& obs = ea_node_sets_[r];
+        if (!obs.any()) continue;
+        expert_tracker_.commit(obs);
+        tok_experts_[toks[i]] = obs;
+        expert_global_.or_inplace(obs);
+    }
+}
+
 bool UkaEngine::set_tree_spec(int nodes, std::string& err) {
     if (!exl3_)                { err = "--tree-spec requires an EXL3 model"; return false; }
     if (!dflash2_.is_loaded()) { err = "--tree-spec requires --dflash2";     return false; }
@@ -6679,6 +6718,42 @@ bool UkaEngine::set_tree_spec(int nodes, std::string& err) {
     dp.beam_width = kMaxTreeNodes - 1; // W >= B keeps the top-B selection exact
     dp.max_forks  = kMaxTreeNodes - 1;
     tree_spec_ = true;
+
+    // Expert-aware DForkTree scoring (UKA_EXPERT_AWARE=1; off by default and
+    // bit-identical to the legacy path when off): predicted expert footprints
+    // penalize draft nodes that would fetch non-resident experts during
+    // verify. UKA_EXPERT_LAMBDA sets the penalty weight (default 0.05),
+    // UKA_EXPERT_W_HOT / UKA_EXPERT_W_COLD the residency weights (1.0 / 4.0).
+    expert_aware_ = std::getenv("UKA_EXPERT_AWARE") != nullptr;
+    if (expert_aware_) {
+        if (const char* e = std::getenv("UKA_EXPERT_LAMBDA")) dp.lambda_expert = std::atof(e);
+        else dp.lambda_expert = 0.05f;
+        if (const char* e = std::getenv("UKA_EXPERT_W_HOT"))  dfork_.expert_cost().w_hot  = float(std::atof(e));
+        if (const char* e = std::getenv("UKA_EXPERT_W_COLD")) dfork_.expert_cost().w_cold = float(std::atof(e));
+        // Hot residency is per layer; price an expert id as hot when it is
+        // R9700-resident in at least half of the MoE layers.
+        const int n_layers = static_cast<int>(model_.config().block_count);
+        const int n_exp    = static_cast<int>(model_.config().expert_count);
+        ExpertSet hot_mask;
+        for (int eid = 0; eid < n_exp && eid < kExpertBits; ++eid) {
+            int cnt = 0;
+            for (int l = 0; l < n_layers; ++l)
+                if (eid < static_cast<int>(layers_[l].hot_slot.size()) &&
+                    layers_[l].hot_slot[eid] >= 0) ++cnt;
+            if (cnt * 2 >= n_layers) hot_mask.set(eid);
+        }
+        dfork_.expert_cost().hot = hot_mask;
+        expert_tracker_.set_hot_mask(hot_mask);
+        expert_tracker_.reset();
+        tok_experts_.clear();
+        expert_global_.clear();
+        expert_pending_.clear();
+        expert_step_union_.clear();
+        for (auto& s : ea_node_sets_) s.clear();
+        std::fprintf(stderr, "[uka] expert-aware speculation ON (lambda=%.3f, w_hot=%.2f, w_cold=%.2f, hot_ids=%d)\n",
+                     dp.lambda_expert, dfork_.expert_cost().w_hot, dfork_.expert_cost().w_cold,
+                     hot_mask.popcount());
+    }
     return true;
 }
 
@@ -6738,6 +6813,8 @@ bool UkaEngine::ensure_tree_scratch(std::string& err) {
 bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out_preds, std::string& err) {
     const int N = spec.n_nodes;
     if (N < 1 || N > kMaxVerifyT) { err = "tree verify: bad node count"; return false; }
+    if (expert_aware_)
+        for (int t = 0; t < N; ++t) ea_node_sets_[t].clear();
     const auto& cfg = model_.config();
     const int H        = static_cast<int>(cfg.embedding_length);
     const int FFN      = static_cast<int>(cfg.expert_ffn_length);
@@ -6987,6 +7064,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                 const float w = vs_rw_[t * k_used + j];
                 if (eid < 0 || eid >= n_exp) continue;
                 ++expert_counts_[size_t(l) * n_exp + eid];
+                if (expert_aware_) ea_node_sets_[t].set(eid);
                 if (lw.hot_slot[eid] >= 0) {
                     sh_hot_e[t * k_used + kh] = lw.exl3_experts[eid];
                     sh_hot_w[t * k_used + kh] = w;
@@ -7208,6 +7286,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
 
     out_preds.resize(N);
     for (int i = 0; i < N; ++i) out_preds[i] = vs_preds_[i];
+    if (expert_aware_) expert_refresh_step_union(N);
     return true;
 }
 
@@ -7324,6 +7403,22 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
         std::memcpy(cands[k].toks,  cand_toks[k],  kMaxBranch * sizeof(int32_t));
         std::memcpy(cands[k].probs, cand_probs[k], kMaxBranch * sizeof(float));
     }
+    // Expert-aware: predict each candidate's expert footprint (token -> last
+    // observed set; unseen tokens get the conservative global union) and seed
+    // the root union with experts already touched recently.
+    ExpertSet ea_sets[kMaxVerifyT - 1][kMaxBranch];
+    if (expert_aware_) {
+        ExpertSet& base = dfork_.expert_base_union();
+        base = expert_tracker_.recent_union();
+        base.or_inplace(expert_step_union_);
+        for (int k = 0; k < limit; ++k) {
+            for (int j = 0; j < kMaxBranch; ++j) {
+                const auto it = tok_experts_.find(cands[k].toks[j]);
+                ea_sets[k][j] = it != tok_experts_.end() ? it->second : expert_global_;
+            }
+            cands[k].experts = ea_sets[k];
+        }
+    }
     TreeSpec spec;
     dfork_.build(cur_tok, pos0, cands, limit, spec);
 
@@ -7424,6 +7519,9 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
     hist_note_appended(hist_base, n_keep);
     if (suffix_drafter_) suffix_drafter_->append_tokens(path_toks, n_keep);
     dfork_.pmi().add_tokens(path_toks, n_keep);
+    // Feed the accepted nodes' observed footprints (rows = tree node indices)
+    // back into the routing tracker + token predictor.
+    if (expert_aware_) expert_note_accepted_idx(path, path_toks, n_keep);
 
     // 6. Gather the accepted path's captured hidden states (path order) and
     //    feed the DFlash2 context ring.
@@ -7626,6 +7724,7 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
             out_tokens.push_back(preds[n_acc]);
         }
         const int n_keep = n_acc + 1;
+        if (expert_aware_) expert_note_accepted(verify_toks.data(), n_keep);
         if (!update_sampling_history) {
             const size_t hist_base = cached_tokens_.size();
             cached_tokens_.insert(cached_tokens_.end(), verify_toks.begin(), verify_toks.begin() + n_keep);

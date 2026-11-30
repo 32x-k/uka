@@ -8,6 +8,10 @@
 
 namespace uka {
 
+namespace {
+const ExpertSet kEmptyExpertSet{};
+}
+
 // ------------------------------ SuffixPmi ----------------------------------
 
 SuffixPmi::SuffixPmi(uint32_t vocab_hint) : vocab_(vocab_hint ? vocab_hint : 1) {}
@@ -223,12 +227,16 @@ int32_t DForkTreeBuilder::build(int32_t anchor_id, int32_t base_pos,
 
     nodes_.clear();
     nodes_.push_back({anchor_id, -1, 0, 0, 0.0f, true});
+    const bool ea = params_.lambda_expert > 0.0f;
+    ea_union_.clear();
+    if (ea) ea_union_.push_back(expert_base_);
     if (!cands || n_positions <= 0 || params_.max_nodes <= 0) return 1;
 
     const int32_t W = params_.beam_width;
     const int32_t B = params_.max_nodes;
     const int32_t lmax = params_.max_forks;
     nodes_.reserve(1 + size_t(n_positions) * size_t(W));
+    if (ea) ea_union_.reserve(1 + size_t(n_positions) * size_t(W));
 
     std::vector<int32_t> beam{0}, next_beam;
     for (int32_t d = 0; d < n_positions; ++d) {
@@ -264,6 +272,9 @@ int32_t DForkTreeBuilder::build(int32_t anchor_id, int32_t base_pos,
             const int32_t a = p_parent >= 0 ? nodes_[p_parent].token : -1;
             const int32_t b = nodes_[p].token;
             const double lam = p_spine ? params_.lambda_spine : params_.lambda_fork;
+            // Copy the path union: ea_union_ may reallocate as children append.
+            ExpertSet p_union;
+            if (ea) p_union = ea_union_[p];
 
             double lq[kMaxBranch];
             int32_t jtop = -1;
@@ -294,9 +305,18 @@ int32_t DForkTreeBuilder::build(int32_t anchor_id, int32_t base_pos,
                 const int32_t j = ord[jj];
                 const int32_t forks = p_forks + (j == jtop ? 0 : 1);
                 if (forks > lmax) continue;
+                float ea_cost = 0.0f;
+                if (ea) {
+                    const ExpertSet& es = cl.experts ? cl.experts[j] : kEmptyExpertSet;
+                    ea_cost = float(expert_cost_.marginal_cost(es, p_union));
+                    ExpertSet u = p_union;
+                    u.or_inplace(es);
+                    ea_union_.push_back(u);
+                }
                 const int32_t idx = int32_t(nodes_.size());
                 nodes_.push_back({cl.toks[j], p, d + 1, forks,
-                                  p_score + float(lq[j]), p_spine && jj == 0});
+                                  p_score + float(lq[j]) - params_.lambda_expert * ea_cost,
+                                  p_spine && jj == 0, ea_cost});
                 next_beam.push_back(idx);
             }
         }

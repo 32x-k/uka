@@ -1,5 +1,6 @@
 #pragma once
 
+#include "uka/expert_aware_spec.hpp"
 #include "uka/tree_spec.hpp"
 
 #include <cstddef>
@@ -80,6 +81,11 @@ struct DForkCands {
     int32_t n = 0;
     int32_t toks[kMaxBranch] = {};
     float   probs[kMaxBranch] = {}; // marginal q(z) in (0,1]; sum <= 1
+    // Optional predicted expert footprint per candidate (experts[j] belongs
+    // to toks[j]); only read when DForkTreeParams::lambda_expert > 0.
+    // nullptr => this position carries no expert information (treated as an
+    // empty footprint: zero marginal cost, union unchanged).
+    const ExpertSet* experts = nullptr;
 };
 
 struct DForkTreeParams {
@@ -88,6 +94,14 @@ struct DForkTreeParams {
     int32_t max_forks    = kMaxTreeNodes - 1; // max off-argmax hops per path
     float   lambda_spine = 0.3f; // PMI weight while the prefix is all top-1
     float   lambda_fork  = 0.6f; // PMI weight once the path has left the spine
+    // Expert-aware score penalty weight (EcoSpec-style): path score gains
+    //   -lambda_expert * marginal_expert_cost(cand_set, ancestor_union)
+    // per node, where the union is seeded by expert_base_union() and extended
+    // along each path. The penalty is a *separate additive term* on the path
+    // score — it never enters the PMI q' normalizer (no double counting).
+    // 0 disables the feature entirely: identical behavior and bit-identical
+    // trees vs a builder that never heard of experts.
+    float   lambda_expert = 0.0f;
 };
 
 class DForkTreeBuilder {
@@ -99,6 +113,16 @@ public:
 
     DForkTreeParams&       params_mut()       { return params_; }
     const DForkTreeParams& params()     const { return params_; }
+
+    // Hot/cold marginal-cost model used when params_.lambda_expert > 0.
+    ExpertCostModel&       expert_cost()       { return expert_cost_; }
+    const ExpertCostModel& expert_cost() const { return expert_cost_; }
+
+    // Union seeded into the root node before each build(): experts already
+    // fetched/resident (e.g. TemporalRoutingTracker::recent_union() plus the
+    // union of the previous verify step's footprints). Re-using them is free.
+    ExpertSet&       expert_base_union()       { return expert_base_; }
+    const ExpertSet& expert_base_union() const { return expert_base_; }
 
     // q'(c) = q(c) e^{lam T(a,b,c)} / (rho + sum_z q(z) e^{lam T(a,b,z)})
     double corrected_prob(const DForkCands& cl, int32_t idx,
@@ -118,15 +142,21 @@ public:
         int32_t parent; // index into nodes()
         int32_t depth;
         int32_t forks;  // off-argmax hops along this path
-        float   score;  // path score = sum of log q'
+        float   score;  // path score = sum of log q' - lambda_expert * ea_cost
         bool    spine;  // every token on the path is a rank-0 marginal
+        // Weighted marginal expert cost charged to this node (0 when
+        // expert-aware scoring is off); already included in `score`.
+        float   ea_cost = 0.0f;
     };
     const std::vector<NodeInfo>& nodes() const { return nodes_; }
 
 private:
     DForkTreeParams params_;
     SuffixPmi pmi_;
-    mutable std::vector<NodeInfo> nodes_; // scratch kept for inspection
+    ExpertCostModel expert_cost_;
+    ExpertSet       expert_base_;
+    mutable std::vector<NodeInfo>  nodes_;    // scratch kept for inspection
+    mutable std::vector<ExpertSet> ea_union_; // per-node ancestor+base union (expert-aware only)
 };
 
 } // namespace uka
