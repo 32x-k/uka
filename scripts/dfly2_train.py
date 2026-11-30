@@ -23,7 +23,11 @@ Per-position weighting (--pos-weighting):
               --pos-decay^r (a fixed schedule, NOT D-PACE)
   dpace     = D-PACE (arXiv:2605.18810): per-position weights derived from
               the accepted-length surrogate's log-probability gradient
-              contribution, recomputed per sample
+              contribution, recomputed per sample.  With --loss kl this is
+              D-PAKL (paper App. E): weight source a_i = exp(-C_i) and the
+              weighted term is C_j itself.  Not defined for --loss lk.
+              --dpace-normalize none (default) = paper Eq. (9) unnormalized
+              sum; 'block' re-normalizes per block (comparison only)
 
 Shared head: the frozen embed/lm_head are loaded from shared_head.safetensors
 (--shared-head, or auto-discovered inside --export-dir) and verified at
@@ -597,51 +601,94 @@ def pos_decay_weights(C: int, decay: float, device) -> torch.Tensor:
     return decay ** torch.arange(C, device=device, dtype=torch.float32)
 
 
-def dpace_weights(logits: torch.Tensor, labels: torch.Tensor,
-                  alpha: float) -> torch.Tensor:
-    """D-PACE per-position weights (arXiv:2605.18810, Sec. 3).
+def dpace_weights(conf: torch.Tensor, alpha: float) -> torch.Tensor:
+    """D-PACE per-position weights (arXiv:2605.18810, Sec. 3) from a
+    detached per-slot confidence tensor ``conf`` in [0,1] ([..., C]).
 
-    Derivation implemented here, with the paper's numbering:
+    Confidence source depends on the loss variant:
 
-      q_i   : draft confidence on the token z_i* selected by the target
-              decoding policy at position i.  In this distillation setting
-              z_i* is the recorded teacher-emitted token, i.e. labels[i]
-              (under greedy verification this equals the teacher argmax,
-              t_ids[i, 0]).
-      Sec. 3.1, Eq. (4): accepted-length surrogate
-              S~(psi) = sum_{k=1..B} prod_{i<=k} q_i
-      Sec. 3.2, Eq. (6): differentiating S~ w.r.t. each q_j gives the
-              coefficient of grad log q_j:
-              w_j = (prod_{i<=j} q_i) * f_j,   f_j = continuation value
-      Sec. 3.3, Eq. (7): asymmetric smoothing applied INSIDE the weight only,
-              q~_i = (1 - alpha) * q_i + alpha   (paper default alpha = 0.5)
-      Sec. 3.3, Eq. (8): closed-form coefficient
-              w_bar_j = (prod_{i<=j} q~_i) * f~_j
-                      = sum_{m=j..B} prod_{i<=m} q~_i
-              i.e. suffix sums of the prefix products of q~.
-      Sec. 3.3, Eq. (9): L_D-PACE = sum_j w_bar_j (-log q_j), w_bar detached.
+      --loss ce : q_i = draft softmax probability of the token z_i*
+                  selected by the target decoding policy at position i —
+                  the recorded teacher-emitted label (paper Sec. 3.1
+                  surrogate S~ = sum_k prod_{i<=k} q_i, Eq. (4); under
+                  greedy verification z_i* equals teacher argmax).
+      --loss kl : D-PAKL (paper App. E): a_i = exp(-C_i) with
+                  C_i = -sum_x p_i(x) log q_i(x) the teacher->student
+                  cross-entropy (teacher_cross_entropy below).
 
-    Returns detached per-slot weights [..., C] (slot r = paper position
-    j = r+1).  The caller normalizes by sum(w) to keep the loss scale
-    comparable across weighting modes; the paper's Eq. (9) uses the
-    unnormalized sum.
+    Sec. 3.3, Eq. (7): asymmetric smoothing applied INSIDE the weight only,
+            q~_i = (1 - alpha) * q_i + alpha   (paper default alpha = 0.5)
+    Sec. 3.3, Eq. (8): closed-form coefficient
+            w_bar_j = sum_{m=j..B} prod_{i<=m} q~_i
+            i.e. suffix sums of the prefix products of q~.
+    Sec. 3.3, Eq. (9): L = sum_j w_bar_j * L_j with w_bar detached — an
+    UNNORMALIZED sum, so confident blocks carry larger total weight
+    (default --dpace-normalize none; 'block' re-normalizes per block for
+    comparison runs only).
     """
-    logp = F.log_softmax(logits.detach().float(), dim=-1)
-    q = logp.gather(-1, labels.unsqueeze(-1)).squeeze(-1).exp()
-    q = q.clamp(0.0, 1.0)                                    # [..., C]
-    qt = (1.0 - alpha) * q + alpha                           # Eq. (7)
+    conf = conf.detach().float().clamp(0.0, 1.0)             # [..., C]
+    qt = (1.0 - alpha) * conf + alpha                        # Eq. (7)
     prefix = torch.cumprod(qt, dim=-1)                       # prod_{i<=m} q~_i
-    w = prefix.flip(-1).cumsum(-1).flip(-1)                  # Eq. (8)
-    return w.detach()
+    return prefix.flip(-1).cumsum(-1).flip(-1).detach()      # Eq. (8)
+
+
+def teacher_cross_entropy(logits: torch.Tensor, t_logits: torch.Tensor,
+                          t_ids: torch.Tensor, t_res: torch.Tensor
+                          ) -> torch.Tensor:
+    """Per-slot teacher->student cross-entropy
+    C_i = -sum_x p_i(x) log q_i(x) under the same top-K + residual
+    approximation as per_slot_loss.
+
+    D-PAKL (arXiv:2605.18810 App. E) uses C_j as the per-position loss and
+    a_j = exp(-C_j) as the weight's confidence source."""
+    logits = logits.float()
+    s_logp = F.log_softmax(logits, dim=-1)
+    s_logp_k = s_logp.gather(-1, t_ids)
+    t_p_k = F.log_softmax(t_logits.float(), dim=-1).exp()
+    t_res = t_res.float().clamp_min(1e-9)
+    s_res = (1.0 - s_logp_k.exp().sum(-1)).clamp_min(1e-9)
+    return -((t_p_k * s_logp_k).sum(-1) + t_res * s_res.log())
 
 
 def position_weights(mode: str, C: int, logits: torch.Tensor | None,
-                     labels: torch.Tensor | None, args, device) -> torch.Tensor:
+                     labels: torch.Tensor | None, args, device,
+                     kl_ce: torch.Tensor | None = None) -> torch.Tensor:
     if mode == "pos_decay":
         return pos_decay_weights(C, args.pos_decay, device)
     if mode == "dpace":
-        return dpace_weights(logits, labels, args.dpace_alpha)
+        if args.loss == "kl":
+            conf = torch.exp(-kl_ce.detach())   # D-PAKL a_i = exp(-C_i)
+        else:
+            logp = F.log_softmax(logits.detach().float(), dim=-1)
+            conf = logp.gather(-1, labels.unsqueeze(-1)).squeeze(-1).exp()
+        return dpace_weights(conf, args.dpace_alpha)
     return torch.ones(C, device=device, dtype=torch.float32)
+
+
+def batch_loss_terms(logits: torch.Tensor, s: dict, args, device,
+                     eta: float):
+    """(per-slot loss, detached position weights, per-row loss) for a batch.
+
+    --pos-weighting dpace + --loss kl selects D-PAKL (arXiv:2605.18810
+    App. E): the weighted term is C_j = -sum_x p_j(x) log q_j(x) itself,
+    L = sum_j w_bar_j C_j.  --dpace-normalize none keeps the paper's
+    Eq. (9) unnormalized sum (confident blocks carry more total weight);
+    'block' divides each block by sum(w) for comparison runs."""
+    kl_ce = None
+    if args.loss == "kl" and args.pos_weighting == "dpace":
+        per = teacher_cross_entropy(logits, s["t_logits"], s["t_ids"],
+                                    s["t_res"])
+        kl_ce = per
+    else:
+        per = per_slot_loss(args.loss, logits, s["labels"], s["t_logits"],
+                            s["t_ids"], s["t_res"], eta)
+    w = position_weights(args.pos_weighting, per.shape[-1], logits,
+                         s["labels"], args, device, kl_ce=kl_ce)
+    if args.pos_weighting == "dpace" and args.dpace_normalize == "none":
+        rows = (per * w).sum(-1)                 # Eq. (9): unnormalized
+    else:
+        rows = (per * w).sum(-1) / w.sum(-1)
+    return per, w, rows
 
 
 # --------------------------------------------------------------------------- #
@@ -1084,11 +1131,9 @@ def evaluate(model, ds, anchor_ids: list[int], args, device,
             s = ds.sample_batch(ids, device)
             logits, _ = _forward(model, s, args, use_autocast,
                                  autocast_dev, amp_dtype)
-            per = per_slot_loss(args.loss, logits, s["labels"], s["t_logits"],
-                                s["t_ids"], s["t_res"], model.cfg.lk_eta)
-            w = position_weights(args.pos_weighting, C, logits,
-                                 s["labels"], args, device)
-            loss_sum += float(((per * w).sum(-1) / w.sum(-1)).sum())
+            _, _, rows = batch_loss_terms(logits, s, args, device,
+                                          model.cfg.lk_eta)
+            loss_sum += float(rows.sum())
             t1, t5 = slot_agreement(logits, s["t_ids"])
             t1_sum += t1.cpu().numpy()
             t5_sum += t5.cpu().numpy()
@@ -1105,6 +1150,13 @@ def train(args, quiet: bool = False) -> dict:
     random.seed(args.seed)
     device = torch.device(args.device)
     _install_sigusr1()
+
+    if args.pos_weighting == "dpace" and args.loss == "lk":
+        raise RuntimeError(
+            "--pos-weighting dpace is defined only for --loss ce (D-PACE, "
+            "arXiv:2605.18810 Sec. 3) and --loss kl (D-PAKL, App. E); the "
+            "'lk' blend has no paper-defined adaptive weighting — use "
+            "--pos-weighting pos_decay or none")
 
     reader = Dfly2ShardReader(args.export_dir)
 
@@ -1289,9 +1341,9 @@ def train(args, quiet: bool = False) -> dict:
                                                % len(order)]]], device)
             logits, _ = _forward(model, s, args, use_autocast,
                                  autocast_dev, amp_dtype)
-            per = per_slot_loss(args.loss, logits, s["labels"], s["t_logits"],
-                                s["t_ids"], s["t_res"], cfg.lk_eta)
-            per.mean().backward()
+            _, _, rows = batch_loss_terms(logits, s, args, device,
+                                          cfg.lk_eta)
+            rows.mean().backward()
             opt.zero_grad(set_to_none=True)
 
         per_sample = measure_bytes_per_sample(_probe, device)
@@ -1357,13 +1409,8 @@ def train(args, quiet: bool = False) -> dict:
                     s = ds.sample_batch(ks, device)
                     logits, _ = _forward(model, s, args, use_autocast,
                                          autocast_dev, amp_dtype)
-                    per = per_slot_loss(args.loss, logits, s["labels"],
-                                        s["t_logits"], s["t_ids"],
-                                        s["t_res"], cfg.lk_eta)
-                    w = position_weights(args.pos_weighting,
-                                         cfg.num_candidates, logits,
-                                         s["labels"], args, device)
-                    loss_rows = (per * w).sum(-1) / w.sum(-1)    # [chunk]
+                    _, w, loss_rows = batch_loss_terms(
+                        logits, s, args, device, cfg.lk_eta)
                     loss = loss_rows.sum() / global_batch
                     (scaler.scale(loss) if scaler is not None
                      else loss).backward()
@@ -1514,9 +1561,17 @@ def parse_args(argv=None):
                         "D-PACE adaptive weights (arXiv:2605.18810)")
     p.add_argument("--pos-decay", type=float, default=0.8,
                    help="fixed per-position decay for pos_decay mode "
-                        "(1.0 = uniform)")
+                        "(1.0 = uniform): slot r weight = decay^r = "
+                        "exp(-r/gamma). The paper's B=8 runs used gamma=4 "
+                        "(decay ~= 0.78); default 0.8 ~= gamma 4.5")
     p.add_argument("--dpace-alpha", type=float, default=0.5,
                    help="D-PACE asymmetric smoothing alpha (paper default 0.5)")
+    p.add_argument("--dpace-normalize", choices=["none", "block"],
+                   default="none",
+                   help="none = paper Eq. (9) unnormalized sum_j w_j L_j "
+                        "(confident blocks carry more total weight); "
+                        "block = divide each block by sum(w) "
+                        "(older comparison behavior)")
     p.add_argument("--lk-eta", type=float, default=3.0)
     p.add_argument("--num-candidates", type=int, default=5)
     p.add_argument("--ctx-local", type=int, default=None,
