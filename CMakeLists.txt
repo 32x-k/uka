@@ -57,6 +57,7 @@ add_library(uka_core STATIC
     src/targetrows_unispec.cpp
     src/suffix_tree.cpp
     src/dfly2_export.cpp
+    src/dfly2_loader.cpp
     src/hybridspec.cpp
     src/vision.cpp
     src/engine.cpp
@@ -145,6 +146,12 @@ add_executable(uka-shared-head-export-test
 target_include_directories(uka-shared-head-export-test PRIVATE include)
 target_compile_options(uka-shared-head-export-test PRIVATE -O3 -Wall -Wextra)
 target_link_libraries(uka-shared-head-export-test PRIVATE json-c)
+
+# DFly2 native drafter loader (safetensors + shared-head tie/untied +
+# QSA12 sparse-attention host reference) CPU test
+add_executable(uka-dfly2-loader-test src/dfly2_loader_test.cpp src/dfly2_loader.cpp)
+target_include_directories(uka-dfly2-loader-test PRIVATE include)
+target_compile_options(uka-dfly2-loader-test PRIVATE -O3 -Wall -Wextra -Werror)
 
 # Vision on-demand lifecycle + DFlash2 Context-KV window planner test (CPU-only, no HIP calls)
 add_executable(uka-vision-dflash-opt-test src/vision_dflash_opt_test.cpp)
