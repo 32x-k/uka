@@ -24,6 +24,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -671,6 +672,27 @@ private:
     // Atomically commit nodes spec.path_indices[0..n_keep-1] (root first):
     // GDN state+conv (parity-pool OOC), QSA tentative KV, PLE hist + ple_prev_.
     void commit_tree_state(const TreeSpec& spec, int n_keep, int pos0, hipStream_t ps);
+    // ---- Expert-aware speculation (UKA_EXPERT_AWARE=1, tree-spec only) ----
+    // Predicted 512-bit expert footprints steer DForkTree candidate selection
+    // toward draft paths that reuse already-resident experts (EcoSpec-style
+    // marginal union cost). Observed footprints come from the host-visible
+    // router ids of decode / batch-verify / tree-verify passes; verify itself
+    // is untouched — only draft-side scoring changes.
+    bool expert_aware_ = false;
+    TemporalRoutingTracker expert_tracker_;          // committed-token routing locality
+    ExpertSet expert_pending_;                       // accumulates router ids while forward_token runs
+    ExpertSet expert_step_union_;                    // union of footprints fetched by the last verify
+    ExpertSet expert_global_;                        // union of all observed sets (unseen-token fallback)
+    ExpertSet ea_node_sets_[kMaxVerifyT];            // per-verify-row observed footprint (all layers)
+    std::unordered_map<int32_t, ExpertSet> tok_experts_; // token -> last observed footprint
+    // Record the accepted prefix of a verify batch (row t <-> toks[t]) into
+    // the tracker + predictor. The _idx variant takes arbitrary row indices
+    // (tree-verify accepted nodes) alongside their tokens.
+    void expert_note_accepted(const int32_t* toks, int n_keep);
+    void expert_note_accepted_idx(const int32_t* rows, const int32_t* toks, int n);
+    // Fold every row of ea_node_sets_ into expert_step_union_.
+    void expert_refresh_step_union(int n_rows);
+
     DForkTreeBuilder dfork_;
     bool tree_spec_  = false;
     int  tree_offspine_acc_ = 0;

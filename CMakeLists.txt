@@ -115,6 +115,11 @@ add_executable(uka-dforktree-test src/dforktree_test.cpp src/dforktree.cpp src/t
 target_include_directories(uka-dforktree-test PRIVATE include)
 target_compile_options(uka-dforktree-test PRIVATE -O3 -Wall -Wextra -Werror)
 
+# Expert-aware speculation (ExpertSet/TemporalRoutingTracker/DForkTree penalty) CPU test
+add_executable(uka-expert-aware-test src/expert_aware_spec_test.cpp src/dforktree.cpp src/tree_spec.cpp)
+target_include_directories(uka-expert-aware-test PRIVATE include)
+target_compile_options(uka-expert-aware-test PRIVATE -O3 -Wall -Wextra -Werror)
+
 # Single-Sequence Checkpoint Cache store test (header-only, CPU-only)
 add_executable(uka-ckpt-test src/checkpoint_cache_test.cpp)
 target_include_directories(uka-ckpt-test PRIVATE include)
