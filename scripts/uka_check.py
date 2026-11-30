@@ -37,16 +37,36 @@ Two tiers:
             * spec-parity with --uka-args (drafter flags) present, the same
                           prompts are also run WITHOUT them; at --temp 0 the
                           generated text must be bit-identical (lossless
-                          speculation guarantee). SKIP when --uka-args is empty
+                          speculation guarantee). MANDATORY on --full: no
+                          --uka-args -> FAIL (SKIP only exists on --cpu,
+                          where model checks don't run anyway)
             * parity      rep-0 generated text per prompt sha256-compared
-                          against a baseline JSON from --write-baseline, after
-                          validating baseline metadata (bin, model, uka_args,
-                          n_tokens, temp, seed, forced + stripped UKA_* env)
-                          AND provenance (recorded git_commit must be an
-                          ancestor of --base; branch must be main).
-                          gen_sha256 uses the same "stdout before
-                          '=== Uka Stats ==='" definition as
+                          against THE CANONICAL BASELINE, always read as
+                          `git show <base>:uka-check-baseline/v1.json` —
+                          a branch cannot smuggle in its own copy. Baseline
+                          metadata (bin, model, uka_args, n_tokens, temp,
+                          seed, forced + stripped UKA_* env) AND provenance
+                          (recorded git_commit must be an ancestor of
+                          --base; branch must be main) are validated first.
+                          MANDATORY on --full: no canonical baseline on
+                          main -> FAIL. gen_sha256 uses the same "stdout
+                          before '=== Uka Stats ==='" definition as
                           uka_strict_bench.py
+            * parity-advisory
+                          --baseline <other-path> is rejected outright unless
+                          --advisory-baseline is passed; then it is compared
+                          as WARN-only and never affects the verdict
+
+The ONLY valid gate invocation is the bootstrap mode:
+
+    python3 scripts/uka_check.py --gate --full --model ... [args]
+    gpu-run r9700 -- python3 scripts/uka_check.py --gate --full ...
+
+`--gate` extracts `<base>:scripts/uka_check.py` and
+`<base>:scripts/uka_strict_bench.py` via `git show` into
+<repo>/.gate-bootstrap/ and runs THAT copy — the branch cannot weaken or
+delete the checks it is being measured by. Running --cpu/--full directly
+on the worktree copy is for development and the fixture tests only.
 
 Policy checks (both tiers):
 
@@ -62,13 +82,14 @@ Policy checks (both tiers):
               .devin/) is never eligible for auto-merge: the check reports
               HUMAN-REVIEW and fails the verdict until a human merges by hand.
 
-Baseline updates are human-only: --write-baseline is REFUSED unless both
---i-am-human and --reason "why" are given; the reason, git commit and branch
-are recorded in baseline meta. On a legit fp-order change that makes parity
-FAIL, the escape path is: rerun with --quality-report, review
-<out>/quality_report.json (token agreement / first-diff stats per prompt),
-and — only after human approval — record a new baseline on main. Never
-silently re-baseline.
+Baseline updates are human-only: --write-baseline targets the canonical
+path uka-check-baseline/v1.json (committed to main by a human) and is
+REFUSED unless both --i-am-human and --reason "why" are given; the reason,
+git commit and branch are recorded in baseline meta. On a legit fp-order
+change that makes parity FAIL, the escape path is: rerun with
+--quality-report, review <out>/quality_report.json (token agreement /
+first-diff stats per prompt), and — only after human approval — record a
+new baseline on main. Never silently re-baseline.
 
 Env: every inherited UKA_* variable is stripped from generation children so
 config can never leak in from the shell (UKA_PROF is always dropped). Pass
@@ -129,6 +150,14 @@ SOURCE_SUFFIXES = {".cpp", ".c", ".cc", ".h", ".hpp", ".hip"}
 # determinism gate therefore measures the deterministic path by default.
 STANDARD_GATE_ENV = {"UKA_BANDIT_SPEC": "0"}
 
+# The canonical baseline: a fixed repo path, always read via
+# `git show <base>:<path>` so a branch cannot smuggle in its own copy.
+CANON_BASELINE = "uka-check-baseline/v1.json"
+
+# Harness files extracted from <base> by --gate bootstrap mode.
+GATE_SOURCES = ("scripts/uka_check.py", "scripts/uka_strict_bench.py")
+BOOTSTRAP_DIR = ".gate-bootstrap"
+
 
 def sha256_hex(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
@@ -146,6 +175,37 @@ def _git(repo: Path, *args: str) -> tuple[int, str]:
         return p.returncode, p.stdout + p.stderr
     except (OSError, subprocess.TimeoutExpired) as e:
         return 127, str(e)
+
+
+def _git_show(repo: Path, spec: str) -> bytes | None:
+    """`git show <spec>` as raw bytes (None on failure)."""
+    try:
+        p = subprocess.run(["git", "-C", str(repo), "show", spec],
+                           capture_output=True, timeout=60)
+        return p.stdout if p.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def self_bootstrap(repo: Path, base: str, argv: list[str]) -> int:
+    """--gate: extract <base>'s copy of the harness and run it, so the
+    branch under test cannot weaken the gate it is measured by."""
+    d = repo / BOOTSTRAP_DIR
+    d.mkdir(exist_ok=True)
+    for rel in GATE_SOURCES:
+        data = _git_show(repo, f"{base}:{rel}")
+        if data is None:
+            print(f"[gate] FAIL: cannot extract {base}:{rel} "
+                  f"(gate sources must exist on {base})")
+            return 1
+        (d / Path(rel).name).write_bytes(data)
+    args = list(argv)
+    if not any(a == "--repo" or a.startswith("--repo=") for a in args):
+        args += ["--repo", str(repo)]
+    print(f"[gate] executing {base}:scripts/uka_check.py "
+          f"(extracted to {d})")
+    p = subprocess.run([sys.executable, str(d / "uka_check.py"), *args])
+    return p.returncode
 
 
 def git_head(repo: Path) -> str | None:
@@ -583,9 +643,14 @@ def check_determinism(runs: list[dict], reps: int,
 
 
 def check_spec_parity(runs: list[dict], prompts: list[tuple[str, str]],
-                      has_drafter_args: bool) -> dict:
+                      has_drafter_args: bool, mandatory: bool) -> dict:
     """rep-0 spec output must be bit-identical to rep-0 plain output."""
     if not has_drafter_args:
+        if mandatory:
+            return {"status": "FAIL",
+                    "detail": "spec-parity is mandatory on --full: pass "
+                              "--uka-args with the drafter flags (or gate "
+                              "with --cpu only)"}
         return {"status": "SKIP",
                 "detail": "no drafter args in --uka-args"}
     rep0 = {(r["config"], r["prompt"]): r for r in runs if r["rep"] == 0}
@@ -709,35 +774,30 @@ def quality_rows(rep0: dict[str, dict], prompts: list[tuple[str, str]],
     return rows
 
 
-def check_parity(rep0: dict[str, dict], prompts: list[tuple[str, str]],
-                 baseline_path: Path | None, wrote_baseline: Path | None,
-                 now_meta: dict, repo: Path, base_ref: str) -> dict:
-    if wrote_baseline is not None and baseline_path is None:
-        return {"status": "SKIP",
-                "detail": f"baseline recorded -> {wrote_baseline}"}
-    if baseline_path is None:
-        return {"status": "SKIP", "detail": "no --baseline given"}
-    doc = load_baseline(baseline_path)
-    if doc is None:
-        return {"status": "FAIL",
-                "detail": f"cannot read baseline {baseline_path} "
-                          f"(not {BASELINE_FORMAT})"}
+def compare_baseline_doc(rep0: dict[str, dict],
+                         prompts: list[tuple[str, str]], doc: dict,
+                         now_meta: dict, repo: Path, base_ref: str,
+                         check_provenance: bool = True,
+                         source: str = "") -> dict:
+    """Compare rep-0 outputs vs a loaded baseline doc (meta + provenance
+    + sha256). `source` is shown in PASS details."""
     base_meta = doc.get("meta") or {}
     meta_diffs = check_baseline_meta(base_meta, now_meta)
-    # provenance: baseline must have been human-approved on the base line
-    bc = base_meta.get("git_commit")
-    if not bc:
-        meta_diffs.append("git_commit: missing (re-record on "
-                          f"{base_ref} with --i-am-human --reason)")
-    else:
-        rc, _ = _git(repo, "merge-base", "--is-ancestor", bc, base_ref)
-        if rc != 0:
-            meta_diffs.append(
-                f"git_commit {bc[:8]} is not an ancestor of {base_ref}")
-    br = base_meta.get("git_branch")
-    if br != "main":
-        meta_diffs.append(f"git_branch: baseline written on {br!r}, "
-                          "expected 'main'")
+    if check_provenance:
+        # provenance: baseline must be human-approved on the base line
+        bc = base_meta.get("git_commit")
+        if not bc:
+            meta_diffs.append("git_commit: missing (re-record on "
+                              f"{base_ref} with --i-am-human --reason)")
+        else:
+            rc, _ = _git(repo, "merge-base", "--is-ancestor", bc, base_ref)
+            if rc != 0:
+                meta_diffs.append(
+                    f"git_commit {bc[:8]} is not an ancestor of {base_ref}")
+        br = base_meta.get("git_branch")
+        if br != "main":
+            meta_diffs.append(f"git_branch: baseline written on {br!r}, "
+                              "expected 'main'")
     if meta_diffs:
         return {"status": "FAIL",
                 "detail": "baseline meta/provenance mismatch: "
@@ -772,9 +832,53 @@ def check_parity(rep0: dict[str, dict], prompts: list[tuple[str, str]],
         return {"status": "FAIL", "detail": " | ".join(diffs),
                 "quality": quality_rows(rep0, prompts, base)}
     return {"status": "PASS",
-            "detail": f"{len(prompts)} prompt(s) bit-identical to "
-                      f"{baseline_path}",
+            "detail": f"{len(prompts)} prompt(s) bit-identical to {source}",
             "quality": quality_rows(rep0, prompts, base)}
+
+
+def check_parity(rep0: dict[str, dict], prompts: list[tuple[str, str]],
+                 canon_doc: dict | None, wrote_baseline: Path | None,
+                 now_meta: dict, repo: Path, base_ref: str,
+                 mandatory: bool) -> dict:
+    """Parity vs THE CANONICAL baseline (git show <base>:<CANON_BASELINE>).
+    Mandatory on --full — a missing canonical baseline is a FAIL, never a
+    silent SKIP."""
+    if wrote_baseline is not None:
+        return {"status": "SKIP",
+                "detail": f"baseline recorded -> {wrote_baseline} "
+                          "(human-approved; commit it on main)"}
+    if canon_doc is None:
+        if mandatory:
+            return {"status": "FAIL",
+                    "detail": f"no canonical baseline at "
+                              f"{base_ref}:{CANON_BASELINE} — parity is "
+                              "mandatory on --full; record one on main "
+                              "with --write-baseline --i-am-human --reason"}
+        return {"status": "SKIP",
+                "detail": f"no canonical baseline at {base_ref}:{CANON_BASELINE}"}
+    return compare_baseline_doc(rep0, prompts, canon_doc, now_meta,
+                                repo, base_ref, check_provenance=True,
+                                source=f"{base_ref}:{CANON_BASELINE}")
+
+
+def check_advisory_parity(rep0: dict[str, dict],
+                          prompts: list[tuple[str, str]],
+                          baseline_path: Path, now_meta: dict) -> dict:
+    """Non-canonical --baseline: WARN-only, never affects the verdict."""
+    doc = load_baseline(baseline_path)
+    if doc is None:
+        return {"status": "WARN",
+                "detail": f"advisory baseline unreadable: {baseline_path}"}
+    r = compare_baseline_doc(rep0, prompts, doc, now_meta, Path("."),
+                             "main", check_provenance=False,
+                             source=str(baseline_path))
+    if r["status"] == "FAIL":
+        return {"status": "WARN",
+                "detail": "advisory compare FAIL (verdict unaffected): "
+                          + r["detail"],
+                "quality": r.get("quality")}
+    return {"status": "PASS",
+            "detail": f"advisory compare PASS vs {baseline_path}"}
 
 
 # --------------------------------------------------------------------------- #
@@ -783,7 +887,9 @@ def check_parity(rep0: dict[str, dict], prompts: list[tuple[str, str]],
 
 
 def verdict(checks: dict[str, dict]) -> str:
-    return ("PASS" if all(c["status"] in ("PASS", "SKIP")
+    # WARN = advisory-only result (e.g. parity-advisory mismatch); never
+    # affects the verdict. Everything else not PASS/SKIP fails the gate.
+    return ("PASS" if all(c["status"] in ("PASS", "SKIP", "WARN")
                           for c in checks.values()) else "FAIL")
 
 
@@ -849,9 +955,13 @@ def main(argv: list[str] | None = None) -> int:
                          "inherited UKA_* is stripped; needed config must be "
                          "passed here, e.g. --env UKA_PIN_CHUNKS=4")
     ap.add_argument("--baseline", default=None, metavar="FILE",
-                    help="baseline JSON to sha256-compare rep-0 outputs against")
+                    help="NON-canonical baseline JSON — refused unless "
+                         "--advisory-baseline is also passed (verdict-"
+                         "unaffected WARN-only compare)")
+    ap.add_argument("--advisory-baseline", action="store_true",
+                    help="mark --baseline FILE as advisory (WARN-only)")
     ap.add_argument("--write-baseline", default=None, metavar="FILE",
-                    help="record rep-0 outputs into a baseline JSON — "
+                    help=f"record rep-0 outputs into {CANON_BASELINE} — "
                          "REFUSED without --i-am-human and --reason")
     ap.add_argument("--i-am-human", action="store_true",
                     help="declare a human is approving this baseline write "
@@ -867,7 +977,17 @@ def main(argv: list[str] | None = None) -> int:
                     help="per-run timeout seconds (0 = none)")
     ap.add_argument("--out", default="uka_check_out",
                     help="artifact dir (runs.jsonl, runs/, summary.json)")
+    ap.add_argument("--gate", action="store_true",
+                    help="bootstrap mode: extract and run <base>'s copy of "
+                         "this harness from <repo>/.gate-bootstrap/ — the "
+                         "only valid gate invocation")
     args = ap.parse_args(argv)
+
+    if args.gate:
+        return self_bootstrap(Path(args.repo).resolve(),
+                              args.base or "main",
+                              [a for a in (argv or sys.argv[1:])
+                               if a != "--gate"])
 
     repo = Path(args.repo).resolve()
     build_dir = Path(args.build_dir).resolve() if args.build_dir \
@@ -981,36 +1101,78 @@ def main(argv: list[str] | None = None) -> int:
     checks[det_key] = check_determinism(ok_runs, args.reps,
                                       bandit=bandit_active)
     checks["spec-parity"] = check_spec_parity(
-        ok_runs, prompts, has_drafter_args=bool(spec_args))
+        ok_runs, prompts, has_drafter_args=bool(spec_args),
+        mandatory=True)
 
     rep0 = {r["prompt"]: r for r in runs
             if r["rep"] == 0 and r["config"] == "spec"}
     now_meta = baseline_meta(args, prompts, forced_env, stripped, repo)
+    # canonical baseline: always read from <base>'s committed copy
+    canon_raw = _git_show(repo, f"{args.base}:{CANON_BASELINE}")
+    canon_doc = None
+    canon_err = None
+    if canon_raw is not None:
+        try:
+            cand = json.loads(canon_raw.decode("utf-8"))
+            if cand.get("format") == BASELINE_FORMAT and isinstance(
+                    cand.get("results"), dict):
+                canon_doc = cand
+            else:
+                canon_err = f"{args.base}:{CANON_BASELINE} is not " \
+                            f"{BASELINE_FORMAT}"
+        except json.JSONDecodeError:
+            canon_err = f"{args.base}:{CANON_BASELINE} is not valid JSON"
+
     # baselines are immutable artifacts: writes need human approval flags
+    # AND must target the canonical path
+    canon_path = repo / CANON_BASELINE
     write_refused = bool(args.write_baseline) and not (
         args.i_am_human and args.reason)
     wrote = None
     if args.write_baseline and not write_refused:
-        wrote = Path(args.write_baseline)
-        doc = baseline_doc(now_meta, rep0)
-        wrote.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n",
-                         encoding="utf-8")
-        print(f"[baseline] wrote {wrote} ({len(rep0)} prompt entries; "
-              f"human-approved: {args.reason!r})")
+        wrote = Path(args.write_baseline).resolve()
+        if wrote != canon_path:
+            write_refused = True
+            write_err = (f"--write-baseline must target the canonical "
+                         f"path {CANON_BASELINE}, got {args.write_baseline}")
+            wrote = None
+        else:
+            wrote.parent.mkdir(parents=True, exist_ok=True)
+            doc = baseline_doc(now_meta, rep0)
+            wrote.write_text(
+                json.dumps(doc, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8")
+            print(f"[baseline] wrote {wrote} ({len(rep0)} prompt entries; "
+                  f"human-approved: {args.reason!r})")
     if write_refused:
-        checks["parity"] = {
-            "status": "FAIL",
-            "detail": "baseline write refused: --write-baseline requires "
-                      "--i-am-human and --reason 'why' (human-approved "
-                      "updates on main only; agents may never re-baseline)"}
+        detail = ("baseline write refused: --write-baseline requires "
+                  "--i-am-human and --reason 'why' (human-approved "
+                  "updates on main only; agents may never re-baseline)")
+        if args.i_am_human and args.reason:
+            detail = f"baseline write refused: {write_err}"
+        checks["parity"] = {"status": "FAIL", "detail": detail}
+    elif canon_err:
+        checks["parity"] = {"status": "FAIL",
+                            "detail": f"corrupt canonical baseline: {canon_err}"}
     else:
         checks["parity"] = check_parity(
-            rep0, prompts,
-            Path(args.baseline) if args.baseline else None, wrote,
-            now_meta, repo, args.base)
+            rep0, prompts, canon_doc, wrote, now_meta, repo,
+            args.base, mandatory=True)
+
+    if args.baseline:
+        if not args.advisory_baseline:
+            checks["parity-advisory"] = {
+                "status": "FAIL",
+                "detail": f"non-canonical baseline {args.baseline} refused: "
+                          f"parity compares only {args.base}:{CANON_BASELINE}; "
+                          "pass --advisory-baseline to use a local file as "
+                          "WARN-only advisory"}
+        else:
+            checks["parity-advisory"] = check_advisory_parity(
+                rep0, prompts, Path(args.baseline), now_meta)
 
     if args.quality_report and checks["parity"].get("quality"):
-        qr = {"baseline": args.baseline, "meta": now_meta,
+        qr = {"baseline": f"{args.base}:{CANON_BASELINE}", "meta": now_meta,
               "verdict": checks["parity"]["status"],
               "prompts": checks["parity"]["quality"],
               "note": "human review only — a parity FAIL must be approved "

@@ -12,3 +12,4 @@ src/verify_debug_test.cpp
 __pycache__/
 *.pyc
 uka_check_out/
+.gate-bootstrap/
