@@ -65,6 +65,16 @@ bool alloc_vram(T*& ptr, size_t count, std::vector<void*>& track, std::string& e
     return true;
 }
 
+// Pre-upload an instantiated exec graph so the first hipGraphLaunch does not pay
+// the device-upload cost. Non-fatal: a failed upload still leaves a valid exec.
+void upload_graph_exec(hipGraphExec_t exec, hipStream_t ps) {
+    if (!exec) return;
+    const hipError_t st = hipGraphUpload(exec, ps);
+    if (st != hipSuccess) {
+        std::fprintf(stderr, "[uka] hipGraphUpload failed (non-fatal): %s\n", hipGetErrorString(st));
+    }
+}
+
 } // namespace
 
 UkaEngine::~UkaEngine() {
@@ -1849,6 +1859,7 @@ void UkaEngine::build_graphs() {
             destroy_graphs();
             return;
         }
+        upload_graph_exec(pre_graphs_[l], ps);
         hipGraphDestroy(g);
 
         hipGraph_t sg = nullptr;
@@ -1860,6 +1871,7 @@ void UkaEngine::build_graphs() {
             destroy_graphs();
             return;
         }
+        upload_graph_exec(shared_graphs_[l], ps);
         hipGraphDestroy(sg);
     }
 
@@ -1872,6 +1884,7 @@ void UkaEngine::build_graphs() {
         destroy_graphs();
         return;
     }
+    upload_graph_exec(lm_graph_, ps);
     hipGraphDestroy(lg);
 
     // Capture the sparse QSA decode path (indexer top-K tile selection + tile-sparse split-K
@@ -1899,6 +1912,7 @@ void UkaEngine::build_graphs() {
                 hipGraphDestroy(sg);
                 continue;
             }
+            upload_graph_exec(pre_sparse_graphs_[l], ps);
             pre_sparse_srcs_[l] = sg;
         }
         cur_pos_ = save_pos;
@@ -1967,7 +1981,7 @@ bool UkaEngine::find_sparse_graph_nodes(int l, hipGraph_t g) {
                    argp(p, 1) == static_cast<void*>(d_idx_tiles_)) {
             nd.sel = n;
             nd.sel_p = p;
-            grab_args(p, nd.sel_args, 4);        // decode_select_tiles
+            grab_args(p, nd.sel_args, 5);        // decode_select_tiles
         } else if (!nd.splitk && bd.x == unsigned(splitk_blk) && bd.y == 1 && bd.z == 1 &&
                    gd.x == unsigned(n_kv) && gd.y == unsigned(kernels::kQsaDecodeSplits) && gd.z == 1 &&
                    argp(p, 0) == static_cast<void*>(d_q_fp16_) &&
@@ -2405,6 +2419,7 @@ void UkaEngine::rebuild_lm_graphs() {
             record_lm_head(ps);
             if (hipStreamEndCapture(ps, &lg) == hipSuccess && lg) {
                 hipGraphInstantiate(&lm_graph_, lg, nullptr, nullptr, 0);
+                upload_graph_exec(lm_graph_, ps);
                 hipGraphDestroy(lg);
             }
         }
@@ -5491,6 +5506,7 @@ void UkaEngine::build_verify_graphs(int T) {
             if (hipGraphInstantiate(&gs.pre[p][l], g, nullptr, nullptr, 0) != hipSuccess) {
                 hipGraphDestroy(g); fail_cleanup(); return;
             }
+            upload_graph_exec(gs.pre[p][l], ps);
             hipGraphDestroy(g);
 
             hipGraph_t sg = nullptr;
@@ -5500,6 +5516,7 @@ void UkaEngine::build_verify_graphs(int T) {
             if (hipGraphInstantiate(&gs.sh[p][l], sg, nullptr, nullptr, 0) != hipSuccess) {
                 hipGraphDestroy(sg); fail_cleanup(); return;
             }
+            upload_graph_exec(gs.sh[p][l], ps);
             hipGraphDestroy(sg);
         }
     }
@@ -5510,6 +5527,7 @@ void UkaEngine::build_verify_graphs(int T) {
     if (hipGraphInstantiate(&gs.lm, lg, nullptr, nullptr, 0) != hipSuccess) {
         hipGraphDestroy(lg); fail_cleanup(); return;
     }
+    upload_graph_exec(gs.lm, ps);
     hipGraphDestroy(lg);
     gs.lm_fused = verify_lm_record_fused_;
     gs.ready = true;

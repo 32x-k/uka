@@ -5,6 +5,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include <cmath>
+#include <cstdlib>
 
 namespace uka::kernels {
 
@@ -5017,13 +5018,36 @@ __global__ void qsa_idx_q_norm_rope_batch_kernel(
     rms_norm_neox_rope_row_batch(in_row, q_norm, out_row, hd, n_rot, pos0 + t, freq_base, eps, lane);
 }
 
+// Ascending bitonic sort of s[0..n) in LDS (n <= 128). The caller must have all
+// s[0..n) writes visible before entering; s[n..npad) is padded internally.
+__device__ __forceinline__ void bitonic_sort_i32_asc(int32_t* s, int n, int tid) {
+    int npad = 1;
+    while (npad < n) npad <<= 1;
+    for (int i = n + tid; i < npad; i += blockDim.x) s[i] = 0x7fffffff;
+    __syncthreads();
+    for (int size = 2; size <= npad; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int i = tid; i < npad; i += blockDim.x) {
+                const int j = i ^ stride;
+                if (j > i) {
+                    const bool up = ((i & size) == 0);
+                    const int32_t a = s[i], b = s[j];
+                    if ((a > b) == up) { s[i] = b; s[j] = a; }
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
 // QSA Indexer Tile Selector: WMMA 64x32 scoring over 4-token compressed keys + parallel Top-K 32-token tile selection
 __global__ void qsa_idx_select_tiles_kernel(
     const __half* __restrict__ idx_q_fp16,
     const __half* __restrict__ idx_k_cache,
     int32_t* __restrict__ tile_ids,
     int32_t* __restrict__ tile_cnt,
-    int T, int pos0, int top_k_tiles, int sink_tiles, int local_tiles, int max_tiles_per_q) {
+    int T, int pos0, int top_k_tiles, int sink_tiles, int local_tiles, int max_tiles_per_q,
+    int sort_asc) {
     constexpr int kMaxScoreTiles = 4096; // covers up to 131,072 tokens (128K)
     __shared__ _Float16 s_IQ[64][136];
     __shared__ _Float16 s_IK[32][136];
@@ -5031,6 +5055,7 @@ __global__ void qsa_idx_select_tiles_kernel(
     __shared__ float    s_tile_scores[kMaxScoreTiles];
     __shared__ float    s_wmax[8];
     __shared__ int32_t  s_widx[8];
+    __shared__ int32_t  s_sel[kMaxSparseTiles];
 
     const int q_tile = blockIdx.x;
     const int q0     = q_tile * 16;
@@ -5172,14 +5197,19 @@ __global__ void qsa_idx_select_tiles_kernel(
             for (int w = 1; w < 8; ++w) {
                 if (s_wmax[w] > gv) { gv = s_wmax[w]; gi = s_widx[w]; }
             }
-            if (gi >= 0) {
-                my_tiles[out_cnt] = gi;
-                s_tile_scores[gi] = -1e30f;
-            }
+            s_sel[k] = (gi >= 0) ? gi : 0;
+            if (gi >= 0) s_tile_scores[gi] = -1e30f;
         }
         out_cnt++;
         __syncthreads();
     }
+
+    // Sinks (< sink_tiles), selected tiles (>= sink_tiles), and local tiles
+    // (>= local_start) occupy disjoint index ranges, so sorting only the
+    // selected segment makes the whole emitted list ascending -> monotonic KV
+    // cache reads in the tile-sparse attention kernel.
+    if (sort_asc) bitonic_sort_i32_asc(s_sel, k_sel, tid);
+    for (int i = tid; i < k_sel; i += 256) my_tiles[sink_tiles + i] = s_sel[i];
 
     // 5. Emit local window tiles [local_start .. n_tiles)
     const int n_loc = n_tiles - local_start;
@@ -5210,9 +5240,11 @@ void launch_qsa_idx_select_tiles(
     int32_t* tile_ids, int32_t* tile_cnt,
     int T, int pos0, int top_k_tiles, int sink_tiles, int local_tiles,
     int max_tiles_per_q, hipStream_t stream) {
+    // UKA_NO_SPARSE_REORDER=1 disables the ascending tile-id reorder for A/B.
+    static const int sort_asc = (std::getenv("UKA_NO_SPARSE_REORDER") == nullptr);
     hipLaunchKernelGGL(qsa_idx_select_tiles_kernel, dim3((T + 15) / 16), dim3(256), 0, stream,
                        idx_q_fp16, idx_k_cache, tile_ids, tile_cnt,
-                       T, pos0, top_k_tiles, sink_tiles, local_tiles, max_tiles_per_q);
+                       T, pos0, top_k_tiles, sink_tiles, local_tiles, max_tiles_per_q, sort_asc);
 }
 
 void launch_qsa_prefill_attn_gated_q8_sparse(
