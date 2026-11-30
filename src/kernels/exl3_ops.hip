@@ -2305,9 +2305,9 @@ __global__ void gmoe_tiled_fp8_gu(const Exl3Expert *experts,
   for (int ti = blockIdx.y; ti < hdr[kMoeNa]; ti += gridDim.y) {
   const int32_t *t = tasks + ti * 3;
   const Exl3Expert &e = experts[t[0]];
-  const Exl3Matrix w[2] = {e.gate, e.up};
-  const bool en[2] = {w[0].bits_x2() == BitsX2, w[1].bits_x2() == BitsX2};
-  if (!en[0] && !en[1])
+  const bool en_g = e.gate.bits_x2() == BitsX2,
+             en_u = e.up.bits_x2() == BitsX2;
+  if (!en_g && !en_u)
     continue;
   const int first_row = t[1], m_end = t[1] + t[2];
   constexpr int waves = 8;
@@ -2317,65 +2317,66 @@ __global__ void gmoe_tiled_fp8_gu(const Exl3Expert *experts,
   } lds;
   int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
   int col = lane % 16, base = lane / 16 * (16 - fragment_size);
-  float8 acc[2][4]{};
-  const half *xs[2] = {xg, e.up.suh == e.gate.suh ? xg : xu};
-  for (int k = wave * 16; k < w[0].cols; k += waves * 16) {
-    for (int wq = 0; wq < 2; ++wq) {
-      if (!en[wq])
-        continue;
-      auto tile = static_cast<const uint32_t *>(w[wq].trellis) +
-                  (size_t(k / 16) * (w[wq].rows / 16) + blockIdx.x) *
-                      (BitsX2 * 4);
-      LaneCodes<BitsX2> codes(tile, lane);
-      for (int j = 0; j < 8; ++j) {
-        uint16_t state = codes.state(j);
-        lds.tile[wq][wave][lane / 4 + (j / 4) * 8]
-                [lane % 4 * 2 + j % 2 + (j % 4 / 2) * 8] =
-            mul1_lut.code[__builtin_amdgcn_sad_u8(state * 0x83dcd12du, 0, 0)];
-      }
+  // Named per-matrix state: wq-indexed local arrays (acc[2][4], w[2], xs[2])
+  // landed in per-lane scratch; static names keep them in registers.
+  float8 accg[4]{}, accu[4]{};
+  const half *xg_sel = xg, *xu_sel = e.up.suh == e.gate.suh ? xg : xu;
+  auto stage = [&](const Exl3Matrix &wv, uint8_t (*dt)[16][16], int k) {
+    auto tile = static_cast<const uint32_t *>(wv.trellis) +
+                (size_t(k / 16) * (wv.rows / 16) + blockIdx.x) * (BitsX2 * 4);
+    LaneCodes<BitsX2> codes(tile, lane);
+    for (int j = 0; j < 8; ++j) {
+      uint16_t state = codes.state(j);
+      dt[wave][lane / 4 + (j / 4) * 8]
+        [lane % 4 * 2 + j % 2 + (j % 4 / 2) * 8] =
+          mul1_lut.code[__builtin_amdgcn_sad_u8(state * 0x83dcd12du, 0, 0)];
     }
+  };
+  for (int k = wave * 16; k < e.gate.cols; k += waves * 16) {
+    if (en_g) stage(e.gate, lds.tile[0], k);
+    if (en_u) stage(e.up, lds.tile[1], k);
     __syncthreads();
-    for (int wq = 0; wq < 2; ++wq) {
-      if (!en[wq])
-        continue;
+    auto wmma_rows = [&](const Exl3Matrix &wv, const half *xs,
+                         uint8_t (*dt)[16][16], float8 (&accw)[4], int k) {
       int2_frag b;
-      __builtin_memcpy(&b, &lds.tile[wq][wave][col][base], sizeof(b));
+      __builtin_memcpy(&b, &dt[wave][col][base], sizeof(b));
       for (int g = 0; g < 4 && first_row + g * 16 < m_end; ++g) {
         int row = first_row + g * 16 + col;
         int2_frag a{};
         if (row < m_end)
           __builtin_memcpy(
               &a,
-              reinterpret_cast<const uint8_t *>(xs[wq] + size_t(row) * w[wq].cols) +
+              reinterpret_cast<const uint8_t *>(xs + size_t(row) * wv.cols) +
                   k + base,
               sizeof(a));
-        acc[wq][g] =
-            __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, acc[wq][g]);
+        accw[g] =
+            __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, accw[g]);
       }
-    }
+    };
+    if (en_g) wmma_rows(e.gate, xg_sel, lds.tile[0], accg, k);
+    if (en_u) wmma_rows(e.up, xu_sel, lds.tile[1], accu, k);
     __syncthreads();
   }
-  for (int wq = 0; wq < 2; ++wq) {
-    if (!en[wq])
-      continue;
-    float *y = wq ? yu : yg;
+  auto emit_rows = [&](const Exl3Matrix &wv, const half *xs, float *y,
+                       float8 (&accw)[4], float (*part)[256]) {
     for (int g = 0; g < 4 && first_row + g * 16 < m_end; ++g) {
       for (int i = 0; i < 8; ++i)
-        lds.partial[wq][wave][fragment_row(lane, i) * 16 + col] = acc[wq][g][i];
+        part[wave][fragment_row(lane, i) * 16 + col] = accw[g][i];
       __syncthreads();
       float sum = 0;
       for (int j = 0; j < waves; ++j)
-        sum += lds.partial[wq][j][threadIdx.x];
+        sum += part[j][threadIdx.x];
       int row = first_row + g * 16 + threadIdx.x / 16;
       if (row < m_end) {
-        sum *= *reinterpret_cast<const float *>(xs[wq] +
-                                                size_t(row) * w[wq].cols +
-                                                w[wq].cols / 2);
-        y[size_t(row) * w[wq].rows + blockIdx.x * 16 + threadIdx.x % 16] = sum;
+        sum *= *reinterpret_cast<const float *>(xs + size_t(row) * wv.cols +
+                                                wv.cols / 2);
+        y[size_t(row) * wv.rows + blockIdx.x * 16 + threadIdx.x % 16] = sum;
       }
       __syncthreads();
     }
-  }
+  };
+  if (en_g) emit_rows(e.gate, xg_sel, yg, accg, lds.partial[0]);
+  if (en_u) emit_rows(e.up, xu_sel, yu, accu, lds.partial[1]);
   }
 #endif
 }
@@ -2392,72 +2393,75 @@ __global__ void gmoe_gemm_gu(const Exl3Expert *experts, const int32_t *tasks,
   if (!moe_slot_active(hdr, chunk, t[1]))
     continue;
   const Exl3Expert &e = experts[t[0]];
-  const Exl3Matrix w[2] = {e.gate, e.up};
   const int r0 = t[1], m_end = t[1] + t[2];
   __shared__ half tile[2][16][16];
   int lane = threadIdx.x, col = lane % 16,
       halfbase = lane / 16 * (16 - fragment_size);
   int n = blockIdx.x * 16 + col;
+  // Named per-matrix state (not wq-indexed arrays): dynamically indexed local
+  // arrays land in per-lane scratch, which dominated this kernel's cost.
+  const bool mul1_g = e.gate.cb == Exl3Codebook::MUL1;
+  const bool mul1_u = e.up.cb == Exl3Codebook::MUL1;
+  const half *xg_sel = xg, *xu_sel = e.up.suh == e.gate.suh ? xg : xu;
+  float8 accg[4], accu[4];
+  for (int rt = 0; rt < 4; ++rt)
+    for (int i = 0; i < 8; ++i) { accg[rt][i] = 0.f; accu[rt][i] = 0.f; }
+  auto stage_one = [&](const Exl3Matrix &wv, bool is_mul1, half (&dst)[16][16], int k) {
 #if defined(__gfx1201__)
-  const bool mul1[2] = {w[0].cb == Exl3Codebook::MUL1,
-                        w[1].cb == Exl3Codebook::MUL1};
-#endif
-  const half *xs[2] = {xg, e.up.suh == e.gate.suh ? xg : xu};
-  float8 acc[2][4];
-  for (int wq = 0; wq < 2; ++wq)
-    for (int rt = 0; rt < 4; ++rt)
-      for (int i = 0; i < 8; ++i) acc[wq][rt][i] = 0.f;
-  for (int k = 0; k < w[0].cols; k += 16) {
-    for (int wq = 0; wq < 2; ++wq) {
-#if defined(__gfx1201__)
-      if (mul1[wq]) {
-        switch (w[wq].bits_x2()) {
-          case 2: gmoe_stage_mul1<2>(w[wq], k, blockIdx.x, lane, tile[wq]); break;
-          case 3: gmoe_stage_mul1<3>(w[wq], k, blockIdx.x, lane, tile[wq]); break;
-          case 4: gmoe_stage_mul1<4>(w[wq], k, blockIdx.x, lane, tile[wq]); break;
-          case 5: gmoe_stage_mul1<5>(w[wq], k, blockIdx.x, lane, tile[wq]); break;
-          case 6: gmoe_stage_mul1<6>(w[wq], k, blockIdx.x, lane, tile[wq]); break;
-          case 7: gmoe_stage_mul1<7>(w[wq], k, blockIdx.x, lane, tile[wq]); break;
-          case 8: gmoe_stage_mul1<8>(w[wq], k, blockIdx.x, lane, tile[wq]); break;
-          default:
-            for (int i = lane; i < 256; i += 32)
-              tile[wq][i % 16][i / 16] =
-                  weight(w[wq], k + i / 16, blockIdx.x * 16 + i % 16);
-        }
-      } else {
-        for (int i = lane; i < 256; i += 32)
-          tile[wq][i % 16][i / 16] = weight(w[wq], k + i / 16, blockIdx.x * 16 + i % 16);
+    if (is_mul1) {
+      switch (wv.bits_x2()) {
+        case 2: gmoe_stage_mul1<2>(wv, k, blockIdx.x, lane, dst); break;
+        case 3: gmoe_stage_mul1<3>(wv, k, blockIdx.x, lane, dst); break;
+        case 4: gmoe_stage_mul1<4>(wv, k, blockIdx.x, lane, dst); break;
+        case 5: gmoe_stage_mul1<5>(wv, k, blockIdx.x, lane, dst); break;
+        case 6: gmoe_stage_mul1<6>(wv, k, blockIdx.x, lane, dst); break;
+        case 7: gmoe_stage_mul1<7>(wv, k, blockIdx.x, lane, dst); break;
+        case 8: gmoe_stage_mul1<8>(wv, k, blockIdx.x, lane, dst); break;
+        default:
+          for (int i = lane; i < 256; i += 32)
+            dst[i % 16][i / 16] =
+                weight(wv, k + i / 16, blockIdx.x * 16 + i % 16);
       }
-#else
-      for (int i = lane; i < 256; i += 32)
-        tile[wq][i % 16][i / 16] = weight(w[wq], k + i / 16, blockIdx.x * 16 + i % 16);
-#endif
+      return;
     }
+#else
+    (void)is_mul1;
+#endif
+    for (int i = lane; i < 256; i += 32)
+      dst[i % 16][i / 16] = weight(wv, k + i / 16, blockIdx.x * 16 + i % 16);
+  };
+  for (int k = 0; k < e.gate.cols; k += 16) {
+    stage_one(e.gate, mul1_g, tile[0], k);
+    stage_one(e.up, mul1_u, tile[1], k);
     __syncthreads();
-    for (int wq = 0; wq < 2; ++wq) {
+    auto wmma_rows = [&](half (*t)[16], const half *xs, const Exl3Matrix &wv,
+                         float8 (&accw)[4], int k) {
       fragment b;
       for (int i = 0; i < fragment_size; ++i)
-        b[i] = tile[wq][col][halfbase + i];
+        b[i] = t[col][halfbase + i];
       for (int rt = 0; rt < 4 && r0 + 16 * rt < m_end; ++rt) {
         const int token = r0 + 16 * rt + col;
         fragment a;
         for (int i = 0; i < fragment_size; ++i)
-          a[i] = token < m_end ? xs[wq][size_t(token) * w[wq].cols + k + halfbase + i]
+          a[i] = token < m_end ? xs[size_t(token) * wv.cols + k + halfbase + i]
                                : half(0);
-        acc[wq][rt] = wmma(a, b, acc[wq][rt]);
+        accw[rt] = wmma(a, b, accw[rt]);
       }
-    }
+    };
+    wmma_rows(tile[0], xg_sel, e.gate, accg, k);
+    wmma_rows(tile[1], xu_sel, e.up, accu, k);
     __syncthreads();
   }
-  for (int wq = 0; wq < 2; ++wq) {
-    float *y = wq ? yu : yg;
+  auto emit_rows = [&](const Exl3Matrix &wv, float *y, float8 (&accw)[4]) {
     for (int rt = 0; rt < 4; ++rt)
       for (int i = 0; i < 8; ++i) {
         int row = r0 + 16 * rt + fragment_row(lane, i);
         if (row < m_end)
-          y[size_t(row) * w[wq].rows + n] = acc[wq][rt][i];
+          y[size_t(row) * wv.rows + n] = accw[rt][i];
       }
-  }
+  };
+  emit_rows(e.gate, yg, accg);
+  emit_rows(e.up, yu, accu);
   }
 #endif
 }

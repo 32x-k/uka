@@ -1394,7 +1394,9 @@ __device__ __forceinline__ void tile_dot_q_fp16(
             const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
             const int base_k = b << 8;
 
-            for (int ti = 0; ti < m; ++ti) {
+            #pragma unroll
+            for (int ti = 0; ti < kTileT; ++ti) {
+                if (ti >= m) break;
                 const __half* xt = X_fp16 + static_cast<size_t>(tok_ids[ti]) * K;
                 float s0 = 0.0f, s1 = 0.0f, sx0 = 0.0f, sx1 = 0.0f;
                 #pragma unroll
@@ -1434,7 +1436,9 @@ __device__ __forceinline__ void tile_dot_q_fp16(
                 const uint8_t qb = blk.qs[p * 32 + lane];
                 const float w0 = d * float(sc0) * float((qb & 0x0Fu) | (((qh_b >> (2 * p)) & 1u) << 4)) - dmin * float(m0);
                 const float w1 = d * float(sc1) * float((qb >> 4)    | (((qh_b >> (2 * p + 1)) & 1u) << 4)) - dmin * float(m1);
-                for (int ti = 0; ti < m; ++ti) {
+                #pragma unroll
+                for (int ti = 0; ti < kTileT; ++ti) {
+                    if (ti >= m) break;
                     const __half* xt = X_fp16 + static_cast<size_t>(tok_ids[ti]) * K;
                     acc[ti] = fmaf(w0, __half2float(xt[base_k + p * 64 + lane]), acc[ti]);
                     acc[ti] = fmaf(w1, __half2float(xt[base_k + p * 64 + 32 + lane]), acc[ti]);
@@ -2244,7 +2248,9 @@ __global__ void grouped_moe_stage1_kernel(
         float au[kTileT] = {0, 0, 0, 0, 0, 0, 0, 0};
         tile_dot_q_fp16<GateT>(g_row, X_fp16, pair_tok_idx + p0, m, H, lane, ag);
         tile_dot_q_fp16<UpT>(u_row,   X_fp16, pair_tok_idx + p0, m, H, lane, au);
-        for (int ti = 0; ti < m; ++ti) {
+        #pragma unroll
+        for (int ti = 0; ti < kTileT; ++ti) {
+            if (ti >= m) break;
             float gv = wave32_sum(ag[ti]);
             float uv = wave32_sum(au[ti]);
             if (lane == 0) {
@@ -2295,7 +2301,9 @@ __global__ void grouped_moe_stage2_kernel(
                 const float w6 = fmaf(d, float(((qs4 >> 20) & 0x0Fu) | (((h1 >> 2) & 1u) << 4)), mn);
                 const float w7 = fmaf(d, float(((qs4 >> 28) & 0x0Fu) | (((h1 >> 3) & 1u) << 4)), mn);
                 const int base_k = b << 5;
-                for (int ti = 0; ti < m; ++ti) {
+                #pragma unroll
+                for (int ti = 0; ti < kTileT; ++ti) {
+                    if (ti >= m) break;
                     const float* inp = inter_buf + static_cast<size_t>(p0 + ti) * FFN;
                     const float4 x0 = load_f4(inp, base_k + off);
                     const float4 x1 = load_f4(inp, base_k + 16 + off);
@@ -2316,7 +2324,9 @@ __global__ void grouped_moe_stage2_kernel(
                 const float w0 = d * float(qp[0]), w1 = d * float(qp[1]), w2 = d * float(qp[2]), w3 = d * float(qp[3]);
                 const float w4 = d * float(qp[4]), w5 = d * float(qp[5]), w6 = d * float(qp[6]), w7 = d * float(qp[7]);
                 const int k_off = (b << 5) + q8;
-                for (int ti = 0; ti < m; ++ti) {
+                #pragma unroll
+                for (int ti = 0; ti < kTileT; ++ti) {
+                    if (ti >= m) break;
                     const float* inp = inter_buf + static_cast<size_t>(p0 + ti) * FFN + k_off;
                     const float4 x0 = load_f4(inp, 0), x1 = load_f4(inp, 4);
                     float s = acc[ti];
@@ -2340,7 +2350,9 @@ __global__ void grouped_moe_stage2_kernel(
                     const uint8_t qb = blk.qs[p * 32 + lane];
                     const float w0 = d * float(sc0) * float(qb & 0x0F) - dmin * float(m0);
                     const float w1 = d * float(sc1) * float(qb >> 4)   - dmin * float(m1);
-                    for (int ti = 0; ti < m; ++ti) {
+                    #pragma unroll
+                    for (int ti = 0; ti < kTileT; ++ti) {
+                        if (ti >= m) break;
                         const float* inp = inter_buf + static_cast<size_t>(p0 + ti) * FFN;
                         acc[ti] = fmaf(w0, inp[base_k + p * 64 + lane], acc[ti]);
                         acc[ti] = fmaf(w1, inp[base_k + p * 64 + 32 + lane], acc[ti]);
@@ -2349,7 +2361,9 @@ __global__ void grouped_moe_stage2_kernel(
             }
         }
 
-        for (int ti = 0; ti < m; ++ti) {
+        #pragma unroll
+        for (int ti = 0; ti < kTileT; ++ti) {
+            if (ti >= m) break;
             float v = wave32_sum(acc[ti]);
             if (lane == 0) {
                 const int tok = pair_tok_idx[p0 + ti];

@@ -2017,15 +2017,20 @@ void launch_gemv_batch(TensorType type, const void* W, const float* x, float* y,
             case TensorType::F32:
                 if (N <= 512 && (K & 3) == 0) {
                     hipLaunchKernelGGL(gemv_f32_small_n_batch_kernel<Rows>, dim3(N), dim3(256), 0, stream, static_cast<const float*>(W), x, y, N, K, T);
-                } else if (wide_ok && N >= 2048) {
-                    launch_r.template operator()<kBatchRows>();
+                } else if constexpr (wide_ok) {
+                    if (N >= 2048) launch_r.template operator()<kBatchRows>();
+                    else launch_r.template operator()<1>();
                 } else {
                     launch_r.template operator()<1>();
                 }
                 break;
             case TensorType::BF16:
-                if (wide_ok && N >= 2048) launch_r.template operator()<kBatchRows>();
-                else launch_r.template operator()<1>();
+                if constexpr (wide_ok) {
+                    if (N >= 2048) launch_r.template operator()<kBatchRows>();
+                    else launch_r.template operator()<1>();
+                } else {
+                    launch_r.template operator()<1>();
+                }
                 break;
             default: // other types: per-row fallback keeps identical results
                 for (int t = 0; t < T; ++t)

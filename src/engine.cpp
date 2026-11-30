@@ -4767,12 +4767,12 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                         rt_.primary().arch.rfind("gfx1201", 0) == 0;
                     // Fused gate+up: one prep pass over x and dual-accumulator
                     // gemm kernels — bitwise identical to the two stage calls.
-                    // Measured ~1.2 ms/layer SLOWER on gfx1201 (the doubled LDS
-                    // staging halves occupancy while weight decode stays per
-                    // matrix), so it is opt-in via UKA_EXL3_GU_FUSE=1.
+                    // After the private-array scratch was eliminated from the
+                    // _gu kernels it is ~8% faster on a 1024-token prefill, so
+                    // it is on by default; UKA_EXL3_GU_FUSE=0 opts out.
                     static const bool gu_fuse = []() {
                         const char* e = std::getenv("UKA_EXL3_GU_FUSE");
-                        return e && e[0] == '1';
+                        return !e || e[0] != '0';
                     }();
                     if (grouped_moe) {
                         // Hot stage mode -1: kernels read pc/P/counts from hdr
