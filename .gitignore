@@ -11,3 +11,4 @@ src/verify_debug_test.cpp
 .venv/
 __pycache__/
 *.pyc
+uka_check_out/
