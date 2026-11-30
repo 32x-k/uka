@@ -35,8 +35,9 @@ Two tiers:
                           steps/accepted are logged as informational
                           variance (min/max/mean), never required equal.
             * spec-parity with --uka-args (drafter flags) present, the same
-                          prompts are also run WITHOUT them; at --temp 0 the
-                          generated text must be bit-identical (lossless
+                          prompts are also run without drafter flags. Both use
+                          --target-args. At --temp 0, generated text must
+                          be bit-identical (lossless
                           speculation guarantee). MANDATORY on --full: no
                           --uka-args -> FAIL (SKIP only exists on --cpu,
                           where model checks don't run anyway)
@@ -44,7 +45,7 @@ Two tiers:
                           against THE CANONICAL BASELINE, always read as
                           `git show <base>:uka-check-baseline/v1.json` —
                           a branch cannot smuggle in its own copy. Baseline
-                          metadata (bin, model, uka_args, n_tokens, temp,
+                          metadata (model, target_args, uka_args, n_tokens, temp,
                           seed, forced + stripped UKA_* env) AND provenance
                           (recorded git_commit must be an ancestor of
                           --base; branch must be main) are validated first.
@@ -688,6 +689,7 @@ def baseline_meta(args: argparse.Namespace, prompts: list[tuple[str, str]],
         "model": str(Path(args.model).resolve()),
         "n_tokens": args.n_tokens, "temp": str(args.temp),
         "seed": args.seed, "uka_args": shlex.split(args.uka_args),
+        "target_args": shlex.split(args.target_args),
         "forced_env": forced_env,
         "stripped_inherited_env": stripped,
         "git_commit": git_head(repo),
@@ -700,7 +702,7 @@ def baseline_meta(args: argparse.Namespace, prompts: list[tuple[str, str]],
     }
 
 
-META_COMPARE_FIELDS = ("bin", "model", "uka_args", "n_tokens", "temp",
+META_COMPARE_FIELDS = ("model", "target_args", "uka_args", "n_tokens", "temp",
                        "seed", "forced_env", "stripped_inherited_env")
 
 
@@ -947,9 +949,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--reps", type=int, default=2)
     ap.add_argument("--temp", default="0")
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--target-args", default="",
+                    help="uka arguments shared by spec and plain (e.g. EXL3 and KV flags)")
     ap.add_argument("--uka-args", default="",
-                    help="drafter/spec argv: runs ALSO gate a plain (no-args) "
-                         "pass for spec-parity (lossless-spec check)")
+                    help="drafter arguments omitted from the plain spec-parity run")
     ap.add_argument("--env", action="append", default=[], metavar="K=V",
                     help="env forced onto every uka run (repeatable) — "
                          "inherited UKA_* is stripped; needed config must be "
@@ -1078,10 +1081,11 @@ def main(argv: list[str] | None = None) -> int:
 
     # "spec" = the config under test (--uka-args drafter flags);
     # "plain" = same prompts without them (lossless-spec reference).
+    target_args = shlex.split(args.target_args)
     spec_args = shlex.split(args.uka_args)
-    configs: dict[str, list[str]] = {"spec": spec_args}
+    configs: dict[str, list[str]] = {"spec": target_args + spec_args}
     if spec_args:
-        configs["plain"] = []
+        configs["plain"] = target_args
 
     out_dir = Path(args.out)
     runs_dir = out_dir / "runs"

@@ -499,10 +499,26 @@ def test_baseline(tmp: Path) -> None:
     p7 = run_full(tmp, repo, b, mock2, *spec,
                   "--prompts", "P1", "--n-tokens", "192", "--reps", "1")
     v7 = verdict_json(p7.stdout)
-    check("bin path mismatch -> meta FAIL",
-          p7.returncode == 1
-          and "meta/provenance mismatch" in v7["checks"]["parity"]["detail"],
+    check("different bin path with identical output -> parity PASS",
+          v7["checks"]["parity"]["status"] == "PASS",
           f"rc={p7.returncode} {v7}")
+
+    (tmp / "out").rename(tmp / "out7_target")
+    target = run_full(tmp, repo, b, mock, *spec,
+                      "--target-args", "--exl3 /fake/exl3 --kv-int8",
+                      "--prompts", "P1", "P2", "--n-tokens", "192", "--reps", "1")
+    target_verdict = verdict_json(target.stdout)
+    runs = [json.loads(line) for line in
+            (tmp / "out" / "runs.jsonl").read_text().splitlines()]
+    check("spec and plain retain target args, only spec receives drafter args",
+          len(runs) == 4 and all(
+              "--exl3" in r["cmd"] and "--kv-int8" in r["cmd"]
+              and ("--dflash2" in r["cmd"]) == (r["config"] == "spec")
+              for r in runs), str(runs))
+    check("changed target args -> baseline meta FAIL",
+          target_verdict["checks"]["parity"]["status"] == "FAIL"
+          and "target_args" in target_verdict["checks"]["parity"]["detail"],
+          str(target_verdict))
 
     # provenance: baseline commit must be an ancestor of main, written on main
     pdoc = json.loads(good_doc)
