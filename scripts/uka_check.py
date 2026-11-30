@@ -25,7 +25,15 @@ Two tiers:
             * determinism all --reps runs of one (config, prompt) must share
                           (gen sha256, spec steps, accepted drafts) bit-exact;
                           steps/accepted are reported per rep when the stats
-                          footer shows speculative decoding
+                          footer shows speculative decoding. The gate pins
+                          UKA_BANDIT_SPEC=0 in its standard forced env — it
+                          measures the deterministic spec path on purpose.
+                          With --env UKA_BANDIT_SPEC=1 the bandit controller
+                          is adaptive/timing-dependent by design, so the
+                          check runs as `determinism-bandit`: generated text
+                          must still be bit-identical across reps, while
+                          steps/accepted are logged as informational
+                          variance (min/max/mean), never required equal.
             * spec-parity with --uka-args (drafter flags) present, the same
                           prompts are also run WITHOUT them; at --temp 0 the
                           generated text must be bit-identical (lossless
@@ -114,6 +122,12 @@ GPU_TESTS = {
 CONFLICT_MARKER_RE = re.compile(rb"^(?:<{7}|>{7}|\|{7}|={7}(?=\s*$))")
 
 SOURCE_SUFFIXES = {".cpp", ".c", ".cc", ".h", ".hpp", ".hip"}
+
+# Standard env the gate pins on every generation run (overridable via
+# --env K=V). BanditSpec is adaptive/timing-dependent when enabled, which
+# would legitimately vary steps/accepted across reps; the strict
+# determinism gate therefore measures the deterministic path by default.
+STANDARD_GATE_ENV = {"UKA_BANDIT_SPEC": "0"}
 
 
 def sha256_hex(b: bytes) -> str:
@@ -516,28 +530,56 @@ def check_validity(runs: list[dict], n_tokens: int) -> dict:
     return {"status": "PASS", "detail": ""}
 
 
-def check_determinism(runs: list[dict], reps: int) -> dict:
+def _spec_variance(rs: list[dict]) -> str:
+    """min/max/mean of steps+accepted across reps (informational)."""
+    spec = [r for r in rs if r["spec_tag"]]
+    if not spec:
+        return ""
+    steps = [r["steps"] for r in spec]
+    acc = [r["accepted"] for r in spec]
+    return (f"steps {min(steps)}-{max(steps)} mean "
+            f"{sum(steps) / len(steps):.1f}; "
+            f"acc {min(acc)}-{max(acc)} mean {sum(acc) / len(acc):.1f}")
+
+
+def check_determinism(runs: list[dict], reps: int,
+                      bandit: bool = False) -> dict:
+    """Strict: (gen sha256, steps, accepted) identical across reps.
+    Bandit mode (UKA_BANDIT_SPEC=1): gen sha256 identical only —
+    steps/accepted are logged as variance data, never gated."""
     if reps < 2:
-        return {"status": "SKIP", "detail": "reps<2"}
+        return {"status": "SKIP", "detail": "reps<2",
+                "mode": "bandit" if bandit else "strict"}
     cells: dict[tuple[str, str], list[dict]] = {}
     for r in runs:
         cells.setdefault((r["config"], r["prompt"]), []).append(r)
     wobbles = []
     detail = []
     for (cname, pname), rs in sorted(cells.items()):
-        sigs = {(r["gen_sha256"], r["steps"], r["accepted"]) for r in rs}
+        rs = sorted(rs, key=lambda r: r["rep"])
+        if bandit:
+            sigs = {r["gen_sha256"] for r in rs}
+        else:
+            sigs = {(r["gen_sha256"], r["steps"], r["accepted"]) for r in rs}
         rep_s = " ".join(
             f"rep{r['rep']}[sha={r['gen_sha256'][:12]}"
             + (f" steps={r['steps']} acc={r['accepted']}"
                if r["spec_tag"] else "") + "]"
-            for r in sorted(rs, key=lambda r: r["rep"]))
-        detail.append(f"{cname}x{pname}: {rep_s}")
+            for r in rs)
+        var = _spec_variance(rs)
+        cell_s = f"{cname}x{pname}: {rep_s}" + (f" ({var})" if var else "")
+        detail.append(cell_s)
         if len(sigs) != 1:
             wobbles.append(f"{cname}x{pname}")
+    mode = "bandit" if bandit else "strict"
     if wobbles:
+        what = "text differs" if bandit else "sha/steps/accepted differ"
         return {"status": "NON-DETERMINISTIC",
-                "detail": " | ".join(detail)}
-    return {"status": "PASS", "detail": " | ".join(detail)}
+                "detail": f"mode={mode} {what}: " + " | ".join(detail),
+                "mode": mode}
+    return {"status": "PASS",
+            "detail": f"mode={mode} " + " | ".join(detail),
+            "mode": mode}
 
 
 def check_spec_parity(runs: list[dict], prompts: list[tuple[str, str]],
@@ -753,7 +795,7 @@ def emit_verdict(tier: str, checks: dict[str, dict], extra: dict) -> int:
     print("UKA-CHECK-JSON: " + json.dumps(
         {"verdict": v, "tier": tier,
          "checks": {k: {kk: vv for kk, vv in c.items()
-                        if kk in ("status", "detail")}
+                        if kk in ("status", "detail", "mode")}
                     for k, c in checks.items()},
          **extra}, ensure_ascii=False))
     return 0 if v == "PASS" else 1
@@ -900,7 +942,9 @@ def main(argv: list[str] | None = None) -> int:
     if not prompts:
         ap.error("no prompts selected")
 
-    forced_env = {}
+    # standard gate env first (bandit OFF — deterministic path); explicit
+    # --env overrides it (e.g. --env UKA_BANDIT_SPEC=1 -> bandit mode)
+    forced_env = dict(STANDARD_GATE_ENV)
     for kv in args.env:
         if "=" not in kv:
             ap.error(f"--env expects K=V, got {kv!r}")
@@ -932,7 +976,10 @@ def main(argv: list[str] | None = None) -> int:
 
     checks["runs"] = check_validity(runs, args.n_tokens)
     ok_runs = [r for r in runs if r["ok"]]
-    checks["determinism"] = check_determinism(ok_runs, args.reps)
+    bandit_active = forced_env.get("UKA_BANDIT_SPEC") == "1"
+    det_key = "determinism-bandit" if bandit_active else "determinism"
+    checks[det_key] = check_determinism(ok_runs, args.reps,
+                                      bandit=bandit_active)
     checks["spec-parity"] = check_spec_parity(
         ok_runs, prompts, has_drafter_args=bool(spec_args))
 

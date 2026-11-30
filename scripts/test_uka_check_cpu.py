@@ -26,6 +26,10 @@ Standard library only. Scenarios:
                  uncommitted src edits also require full
   9. gate-policy a diff touching the harness, *baseline*.json or rule docs
                  -> HUMAN-REVIEW (verdict FAIL, never auto-mergeable)
+ 10. bandit      UKA_BANDIT_SPEC=0 is pinned in forced env (baseline meta);
+                 with --env UKA_BANDIT_SPEC=1 the check row becomes
+                 determinism-bandit: identical text + wobbling steps ->
+                 PASS w/ variance logged; differing text -> FAIL
 
 The mock uka binary is reused verbatim from test_strict_bench_cpu.py
 (UKA_MOCK_SPEC_MUT mutates output only when spec flags are in argv).
@@ -333,6 +337,9 @@ def test_baseline(tmp: Path) -> None:
           doc["meta"].get("git_branch") == "main"
           and doc["meta"].get("reason") == "fp32 reorder approved"
           and doc["meta"].get("human_approved") is True, str(doc["meta"]))
+    check("bandit pinned off in meta forced_env",
+          doc["meta"]["forced_env"].get("UKA_BANDIT_SPEC") == "0",
+          str(doc["meta"]["forced_env"]))
     check("meta has bin/model/env fields",
           all(k in doc["meta"] for k in
               ("bin", "model", "uka_args", "forced_env",
@@ -674,6 +681,72 @@ def test_gate_policy(tmp: Path) -> None:
           str(v4["checks"]["gate-policy"]))
 
 
+def test_bandit(tmp: Path) -> None:
+    print("== test 10: bandit-aware determinism (UKA_BANDIT_SPEC) ==")
+    tmp = tmp / "t10"
+    tmp.mkdir()
+    b = make_build(tmp)
+    repo = make_repo(tmp)
+    mock = make_mock(tmp)
+
+    # bandit ON + spec steps wobble + identical text -> determinism-bandit
+    # PASS with steps/acc logged as variance, not gated
+    state = tmp / "s.txt"
+    p = run_full(tmp, repo, b, mock,
+                 "--prompts", "P1", "--n-tokens", "192", "--reps", "3",
+                 "--uka-args", "--dflash2 /fake/dflash2",
+                 "--env", "UKA_BANDIT_SPEC=1",
+                 "--env", "UKA_MOCK_NONDET=1",
+                 "--env", f"UKA_MOCK_STATE_FILE={state}")
+    v = verdict_json(p.stdout)
+    check("bandit run rc==0", p.returncode == 0,
+          f"rc={p.returncode}\n{p.stdout[-700:]}\n{p.stderr[-200:]}")
+    check("distinct determinism-bandit row",
+          "determinism-bandit" in v["checks"]
+          and "determinism" not in v["checks"], str(list(v["checks"])))
+    det = v["checks"]["determinism-bandit"]
+    check("bandit det PASS despite steps wobble", det["status"] == "PASS",
+          str(det))
+    check("variance logged (steps+acc min/max/mean)",
+          "steps" in det["detail"] and "acc" in det["detail"]
+          and "mean" in det["detail"], det["detail"])
+    check("mode field recorded", det.get("mode") == "bandit", str(det))
+
+    # bandit ON + generated text differs across reps -> FAIL
+    (tmp / "out").rename(tmp / "out2")
+    state2 = tmp / "s2.txt"
+    p2 = run_full(tmp, repo, b, mock,
+                  "--prompts", "P1", "--n-tokens", "192", "--reps", "3",
+                  "--uka-args", "--dflash2 /fake/dflash2",
+                  "--env", "UKA_BANDIT_SPEC=1",
+                  "--env", "UKA_MOCK_NONDET_TEXT=1",
+                  "--env", f"UKA_MOCK_STATE_FILE={state2}")
+    v2 = verdict_json(p2.stdout)
+    det2 = v2["checks"]["determinism-bandit"]
+    check("bandit text differs -> NON-DETERMINISTIC",
+          p2.returncode == 1
+          and det2["status"] == "NON-DETERMINISTIC"
+          and "text differs" in det2["detail"],
+          f"rc={p2.returncode} {det2}")
+
+    # strict default still gates steps/accepted (pinned bandit-off)
+    (tmp / "out").rename(tmp / "out3")
+    state3 = tmp / "s3.txt"
+    p3 = run_full(tmp, repo, b, mock,
+                  "--prompts", "P1", "--n-tokens", "192", "--reps", "2",
+                  "--uka-args", "--dflash2 /fake/dflash2",
+                  "--env", "UKA_MOCK_NONDET=1",
+                  "--env", f"UKA_MOCK_STATE_FILE={state3}")
+    v3 = verdict_json(p3.stdout)
+    check("strict mode: steps wobble -> NON-DETERMINISTIC",
+          p3.returncode == 1
+          and v3["checks"]["determinism"]["status"] == "NON-DETERMINISTIC",
+          f"rc={p3.returncode}")
+    check("forced_env pin visible in verdict",
+          v3["forced_env"].get("UKA_BANDIT_SPEC") == "0",
+          str(v3.get("forced_env")))
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="uka_check_test_") as td:
         tmp = Path(td)
@@ -686,6 +759,7 @@ def main() -> int:
         test_spec_parity(tmp)
         test_tier_policy(tmp)
         test_gate_policy(tmp)
+        test_bandit(tmp)
     print(f"\n{PASS_COUNT} passed, {FAIL_COUNT} failed")
     return 1 if FAIL_COUNT else 0
 
