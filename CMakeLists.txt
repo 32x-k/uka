@@ -40,6 +40,7 @@ set(UKA_HIP_SOURCES
     src/kernels/prefill_ops.hip
     src/kernels/mtp_ops.hip
     src/kernels/dflash2_ops.hip
+    src/kernels/hybridspec_ops.hip
     src/kernels/vision_ops.hip
 )
 set_source_files_properties(${UKA_HIP_SOURCES} PROPERTIES LANGUAGE CXX)
@@ -55,6 +56,7 @@ add_library(uka_core STATIC
     src/tree_spec.cpp
     src/suffix_tree.cpp
     src/dfly2_export.cpp
+    src/hybridspec.cpp
     src/vision.cpp
     src/engine.cpp
     src/server.cpp
@@ -119,6 +121,11 @@ target_compile_options(uka-dforktree-test PRIVATE -O3 -Wall -Wextra -Werror)
 add_executable(uka-expert-aware-test src/expert_aware_spec_test.cpp src/dforktree.cpp src/tree_spec.cpp)
 target_include_directories(uka-expert-aware-test PRIVATE include)
 target_compile_options(uka-expert-aware-test PRIVATE -O3 -Wall -Wextra -Werror)
+
+# HybridSpec router-boundary adaptive verify (prefix prune + calibrator) CPU test
+add_executable(uka-hybridspec-test src/hybridspec_test.cpp src/hybridspec.cpp)
+target_include_directories(uka-hybridspec-test PRIVATE include)
+target_compile_options(uka-hybridspec-test PRIVATE -O3 -Wall -Wextra -Werror)
 
 # Single-Sequence Checkpoint Cache store test (header-only, CPU-only)
 add_executable(uka-ckpt-test src/checkpoint_cache_test.cpp)

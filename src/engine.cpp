@@ -5295,9 +5295,30 @@ bool UkaEngine::init_verify_scratch(int graph_T, std::string& err) {
     vs_preds_     = static_cast<int32_t*>(ptake(size_t(kMaxVerifyT) * sizeof(int32_t)));
     vs_pos0_      = static_cast<int32_t*>(ptake(sizeof(int32_t)));
     vs_path_      = static_cast<int32_t*>(ptake(size_t(kMaxVerifyT) * sizeof(int32_t)));
+    vs_hs_out_    = static_cast<int32_t*>(ptake(64));
 
     verify_ready_ = true;
     build_verify_graphs(graph_T);
+
+    // HybridSpec router-boundary adaptive verify (UKA_HYBRID_SPEC=1; default
+    // OFF leaves the verify path bit-identical — no decide kernel launch, no
+    // row bound change). EXL3 linear verify only.
+    {
+        const char* hs_env = std::getenv("UKA_HYBRID_SPEC");
+        hybridspec_ = exl3_ && hs_env && hs_env[0] == '1';
+    }
+    if (hybridspec_) {
+        const ExpertSet hot_mask = hot_resident_mask();
+        hybridspec_ctl_.set_hot_mask(hot_mask);
+        hybridspec_ctl_.reset();
+        if (const char* e = std::getenv("UKA_HS_ROUND_MS"))   hybridspec_ctl_.cost.round_fixed_ms = float(std::atof(e));
+        if (const char* e = std::getenv("UKA_HS_ROW_MS"))     hybridspec_ctl_.cost.row_fixed_ms   = float(std::atof(e));
+        if (const char* e = std::getenv("UKA_HS_TRELLIS_MS")) hybridspec_ctl_.cost.trellis_ms     = float(std::atof(e));
+        if (const char* e = std::getenv("UKA_HS_EXPERT_MB"))  hybridspec_ctl_.cost.expert_bytes   = float(std::atof(e)) * 1048576.0f;
+        std::fprintf(stderr, "[uka] hybridspec router-prune ON (hot_ids=%d, hot=%.4fms cold=%.4fms row=%.3fms round=%.2fms)\n",
+                     hot_mask.popcount(), hybridspec_ctl_.cost.hot_ms(), hybridspec_ctl_.cost.cold_ms(),
+                     hybridspec_ctl_.cost.row_fixed_ms, hybridspec_ctl_.cost.round_fixed_ms);
+    }
     return true;
 }
 
@@ -6021,9 +6042,14 @@ static void dbg_dump_r(const char* tag, int l, const char* phase, const float* R
 }
 
 bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::vector<int32_t>& out_preds, std::string& err) {
-    const int T = static_cast<int>(toks.size());
+    // T may shrink below toks.size() at the layer-0 router boundary when
+    // HybridSpec prunes tail candidates; every per-row structure below is
+    // indexed by row, so only the kept prefix is processed.
+    int T = static_cast<int>(toks.size());
     if (expert_aware_)
         for (int t = 0; t < T && t < kMaxVerifyT; ++t) ea_node_sets_[t].clear();
+    if (hybridspec_)
+        for (int t = 0; t < T && t < kMaxVerifyT; ++t) hs_row_sets_[t].clear();
     const auto& cfg = model_.config();
     const int H        = static_cast<int>(cfg.embedding_length);
     const int FFN      = static_cast<int>(cfg.expert_ffn_length);
@@ -6341,6 +6367,12 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
         dense_mm(lw.ffn_gate_inp, vb_mixed_, vb_rlogits_, n_exp, H);
         kernels::launch_router_top10_batch(vb_rlogits_, v_to_d0(vs_rids_), v_to_d0(vs_rw_),
                                            T, n_exp, k_used, ps);
+        // HybridSpec: device-side kept-prefix decision straight off the
+        // layer-0 router output — rides the ev_primary_ sync, no extra stall.
+        if (hybridspec_ && l == 0)
+            kernels::launch_hybridspec_decide(v_to_d0(vs_rids_),
+                                              hybridspec_ctl_.decide_params(T, k_used),
+                                              v_to_d0(vs_hs_out_), ps);
         kernels::launch_f32_to_fp16_batch(vb_mixed_, vb_xfp16_, T * H, ps);
         hipMemcpyAsync(sh_x_fp16, vb_xfp16_, size_t(T) * H * sizeof(__half), hipMemcpyDeviceToHost, ps);
 
@@ -6353,6 +6385,16 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
         if (!exl3_mm(lw.ffn_down_shexp, e_x, vb_sh_out_, T)) return false;
         kernels::launch_shared_gate_scale_batch(vb_mixed_, static_cast<const float*>(lw.ffn_gate_inp_shexp.ptr), vb_sh_out_, T, H, ps);
         hipEventSynchronize(ev_primary_);
+
+        // HybridSpec router-boundary prune (layer 0 only): shrink the active
+        // prefix to the device-decided valid_rows. Rows >= T become dropped
+        // tail candidates — they behave like never-drafted tokens, so the
+        // kept prefix stays a contiguous 0..T-1 closure and the commit replay
+        // supersedes their layer-0-only state writes.
+        if (hybridspec_ && l == 0) {
+            const int vr = vs_hs_out_[0];
+            if (vr >= 1 && vr < T) T = vr;
+        }
 
         // Partition each token's Top-10 into Hot (R9700 VRAM) / Cold (8060S UMA)
         // in router order — identical to run_exl3_experts so the fused MoE
@@ -6367,6 +6409,7 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
                 if (eid < 0 || eid >= n_exp) continue;
                 ++expert_counts_[size_t(l) * n_exp + eid];
                 if (expert_aware_ && t < kMaxVerifyT) ea_node_sets_[t].set(eid);
+                if (hybridspec_ && t < kMaxVerifyT)  hs_row_sets_[t].set(eid);
                 if (lw.hot_slot[eid] >= 0) {
                     sh_hot_e[t * k_used + kh] = lw.exl3_experts[eid];
                     sh_hot_w[t * k_used + kh] = w;
@@ -6592,6 +6635,19 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
     out_preds.resize(T);
     for (int t = 0; t < T; ++t) out_preds[t] = vs_preds_[t];
     if (expert_aware_) expert_refresh_step_union(T);
+    if (hybridspec_) {
+        // Calibrator feedback: the measured all-layer marginal cost of the
+        // kept prefix vs the layer-0-only prediction the kernel reported.
+        float l0_ms = 0.0f;
+        std::memcpy(&l0_ms, &vs_hs_out_[1], sizeof(float));
+        ExpertSet uni;
+        double actual_ms = 0.0;
+        for (int t = 0; t < T; ++t) {
+            actual_ms += hybridspec_ctl_.marginal_ms(hs_row_sets_[t], uni);
+            uni.or_inplace(hs_row_sets_[t]);
+        }
+        hybridspec_ctl_.observe_cost(l0_ms, actual_ms);
+    }
     cur_pos_ += T;
     return true;
 }
@@ -6687,6 +6743,22 @@ void UkaEngine::rollback_verified_state(int pos0, int n_keep, const int32_t ple_
     cur_pos_ = pos0 + n_keep;
 }
 
+ExpertSet UkaEngine::hot_resident_mask() const {
+    // Hot residency is per layer; price an expert id as hot when it is
+    // R9700-resident in at least half of the MoE layers.
+    const int n_layers = static_cast<int>(model_.config().block_count);
+    const int n_exp    = static_cast<int>(model_.config().expert_count);
+    ExpertSet hot_mask;
+    for (int eid = 0; eid < n_exp && eid < kExpertBits; ++eid) {
+        int cnt = 0;
+        for (int l = 0; l < n_layers; ++l)
+            if (eid < static_cast<int>(layers_[l].hot_slot.size()) &&
+                layers_[l].hot_slot[eid] >= 0) ++cnt;
+        if (cnt * 2 >= n_layers) hot_mask.set(eid);
+    }
+    return hot_mask;
+}
+
 void UkaEngine::expert_refresh_step_union(int n_rows) {
     expert_step_union_.clear();
     for (int t = 0; t < n_rows && t < kMaxVerifyT; ++t)
@@ -6730,18 +6802,7 @@ bool UkaEngine::set_tree_spec(int nodes, std::string& err) {
         else dp.lambda_expert = 0.05f;
         if (const char* e = std::getenv("UKA_EXPERT_W_HOT"))  dfork_.expert_cost().w_hot  = float(std::atof(e));
         if (const char* e = std::getenv("UKA_EXPERT_W_COLD")) dfork_.expert_cost().w_cold = float(std::atof(e));
-        // Hot residency is per layer; price an expert id as hot when it is
-        // R9700-resident in at least half of the MoE layers.
-        const int n_layers = static_cast<int>(model_.config().block_count);
-        const int n_exp    = static_cast<int>(model_.config().expert_count);
-        ExpertSet hot_mask;
-        for (int eid = 0; eid < n_exp && eid < kExpertBits; ++eid) {
-            int cnt = 0;
-            for (int l = 0; l < n_layers; ++l)
-                if (eid < static_cast<int>(layers_[l].hot_slot.size()) &&
-                    layers_[l].hot_slot[eid] >= 0) ++cnt;
-            if (cnt * 2 >= n_layers) hot_mask.set(eid);
-        }
+        const ExpertSet hot_mask = hot_resident_mask();
         dfork_.expert_cost().hot = hot_mask;
         expert_tracker_.set_hot_mask(hot_mask);
         expert_tracker_.reset();
@@ -7689,13 +7750,17 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
             cached_tokens_.push_back(cur_tok);
             hist_note_appended(cached_tokens_.size() - 1, 1);
         }
+        // preds has one entry per *verified* row; HybridSpec may have pruned
+        // tail candidates at the layer-0 router, so bound the accept walk by
+        // preds.size() (identical to K+1 when pruning is off).
+        const int vrows = static_cast<int>(preds.size());
         // When the verify lm head ran fused it already applied ban/repeat
         // penalties into preds — skip the per-position sampling loop.
         if (use_host_sampling() && !last_verify_fused_) {
             const int V = static_cast<int>(tok_.vocab_size());
             int32_t bonus_tok = 0;
             bool rejected = false;
-            for (int p = 0; p < K; ++p) {
+            for (int p = 0; p < K && p + 1 < vrows; ++p) {
                 bool acc_p = false;
                 int32_t tok_p = 0;
                 sample_verify_step(v_logits_ + size_t(p) * V, V, verify_toks[p + 1], acc_p, tok_p, ps);
@@ -7713,16 +7778,17 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
                 }
             }
             if (!rejected) {
-                bonus_tok = sample_from_logits(v_logits_ + size_t(K) * V, V, ps);
+                bonus_tok = sample_from_logits(v_logits_ + size_t(std::min(K, vrows - 1)) * V, V, ps);
             }
             out_tokens.push_back(bonus_tok);
         } else {
-            while (n_acc < K && preds[n_acc] == verify_toks[n_acc + 1]) {
+            while (n_acc < K && n_acc + 1 < vrows && preds[n_acc] == verify_toks[n_acc + 1]) {
                 out_tokens.push_back(verify_toks[n_acc + 1]);
                 ++n_acc;
             }
             out_tokens.push_back(preds[n_acc]);
         }
+        if (hybridspec_) hybridspec_ctl_.observe_accept(n_acc, vrows - 1);
         const int n_keep = n_acc + 1;
         if (expert_aware_) expert_note_accepted(verify_toks.data(), n_keep);
         if (!update_sampling_history) {
@@ -7797,12 +7863,15 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
 
     // 3. Exact lossless greedy / rejection-sampling acceptance check!
     int n_acc = 0;
+    // preds has one entry per *verified* row; HybridSpec may have pruned tail
+    // candidates at the layer-0 router (identical to K+1 when pruning is off).
+    const int vrows = static_cast<int>(preds.size());
     // A fused verify lm head already applied ban/repeat penalties into preds.
     if (use_host_sampling() && !last_verify_fused_) {
         const int V = static_cast<int>(tok_.vocab_size());
         int32_t bonus_tok = 0;
         bool rejected = false;
-        for (int p = 0; p < K; ++p) {
+        for (int p = 0; p < K && p + 1 < vrows; ++p) {
             bool acc_p = false;
             int32_t tok_p = 0;
             sample_verify_step(v_logits_ + size_t(p) * V, V, verify_toks[p + 1], acc_p, tok_p, ps);
@@ -7816,17 +7885,18 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
             }
         }
         if (!rejected) {
-            bonus_tok = sample_from_logits(v_logits_ + size_t(K) * V, V, ps);
+            bonus_tok = sample_from_logits(v_logits_ + size_t(std::min(K, vrows - 1)) * V, V, ps);
         }
         out_tokens.push_back(bonus_tok);
     } else {
-        while (n_acc < K && preds[n_acc] == verify_toks[n_acc + 1]) {
+        while (n_acc < K && n_acc + 1 < vrows && preds[n_acc] == verify_toks[n_acc + 1]) {
             out_tokens.push_back(verify_toks[n_acc + 1]);
             ++n_acc;
         }
         // Always append the bonus token from main model at index n_acc!
         out_tokens.push_back(preds[n_acc]);
     }
+    if (hybridspec_) hybridspec_ctl_.observe_accept(n_acc, vrows - 1);
     const int n_keep = n_acc + 1;
     const size_t hist_base = cached_tokens_.size();
     cached_tokens_.insert(cached_tokens_.end(), verify_toks.begin(), verify_toks.begin() + n_keep);
