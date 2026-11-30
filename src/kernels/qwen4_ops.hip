@@ -824,6 +824,151 @@ __global__ void gdn_out_norm_sigmoid_kernel(
     }
 }
 
+// ---- Tree-verify single-pass variants --------------------------------------
+// Each kernel runs the SAME per-token math as its single-node counterpart for
+// every tree node in one launch. Recurrent inputs (conv window / GDN state)
+// come from the staged per-node slot of parent[n] (parents always precede
+// children in node order, and the same thread/wave owns the same channel/
+// column slice across node iterations, so the sequential in-block loop is
+// bit-identical to N sequential launches).
+
+__global__ void gdn_conv_silu_tree_kernel(
+    const float* __restrict__ hist_base, // [C,3] committed
+    float* __restrict__ hist_stag,       // [N][C,3]
+    const float* __restrict__ qkv,       // [N][C]
+    const float* __restrict__ w,         // [C,4]
+    float* __restrict__ h_out,           // [N][C]
+    const int32_t* __restrict__ parent,  // [N]
+    int C, int N) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const float* wc = w + static_cast<size_t>(c) * 4;
+    for (int n = 0; n < N; ++n) {
+        const int par = parent[n];
+        const float* hin = (par < 0 ? hist_base
+                                    : hist_stag + static_cast<size_t>(par) * C * 3)
+                           + static_cast<size_t>(c) * 3;
+        const float v0 = hin[0], v1 = hin[1], v2 = hin[2], v3 = qkv[static_cast<size_t>(n) * C + c];
+        const float sum = v0 * wc[0] + v1 * wc[1] + v2 * wc[2] + v3 * wc[3];
+        h_out[static_cast<size_t>(n) * C + c] = silu_f(sum);
+        float* hout = hist_stag + (static_cast<size_t>(n) * C + c) * 3;
+        hout[0] = v1; hout[1] = v2; hout[2] = v3;
+    }
+}
+
+__global__ void gdn_l2_norm_tree_kernel(float* __restrict__ data, int C, int S, float eps) {
+    const int row  = blockIdx.x;
+    const int node = blockIdx.y;
+    const int lane = threadIdx.x;
+    float* r = data + (static_cast<size_t>(node) * C + row) * S;
+    float v[4];
+    float acc = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        v[i] = r[i * 32 + lane];
+        acc = fmaf(v[i], v[i], acc);
+    }
+    acc = wave32_sum(acc);
+    const float inv = rsqrtf(acc + eps);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        r[i * 32 + lane] = v[i] * inv;
+    }
+}
+
+// Grid (n_v_heads, S/4): each block owns a (head, col) slice for every node,
+// so the node loop's parent-state reads hit values this same block staged.
+// q/k/v keep explicit per-node strides (q and k share the expanded buffer).
+__global__ void gdn_step_tree_kernel(
+    const float* __restrict__ state_base, // [S,h_v,S] committed
+    float* __restrict__ state_stag,       // [N][S,h_v,S]
+    const float* __restrict__ q,          // [N] stride q_str
+    const float* __restrict__ k,          // [N] stride k_str
+    const float* __restrict__ v,          // [N] stride v_str
+    const float* __restrict__ gate,       // [N][h_v]
+    const float* __restrict__ beta,       // [N][h_v]
+    float* __restrict__ o_out,            // [N][h_v*S]
+    const int32_t* __restrict__ parent,
+    size_t q_str, size_t k_str, size_t v_str,
+    int h_k, int h_v, int N) {
+    constexpr int S = 128;
+    const int head = blockIdx.x;
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int col  = blockIdx.y * 4 + wave;
+    const int qh   = head % h_k;
+    const size_t st_elems = static_cast<size_t>(S) * h_v * S;
+    const size_t sl_off   = (static_cast<size_t>(head) * S + col) * S;
+    for (int n = 0; n < N; ++n) {
+        const int par = parent[n];
+        const float* s_in  = (par < 0 ? state_base : state_stag + static_cast<size_t>(par) * st_elems) + sl_off;
+        float*       s_out = state_stag + static_cast<size_t>(n) * st_elems + sl_off;
+        const float* q_n   = q    + static_cast<size_t>(n) * q_str;
+        const float* k_n   = k    + static_cast<size_t>(n) * k_str;
+        const float* v_n   = v    + static_cast<size_t>(n) * v_str;
+        const float* gt_n  = gate + static_cast<size_t>(n) * h_v;
+        const float* bt_n  = beta + static_cast<size_t>(n) * h_v;
+        float s_sh[4], k_r[4], q_r[4];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int i = r * 32 + lane;
+            s_sh[r] = s_in[i];
+            k_r[r]  = k_n[qh * S + i];
+            q_r[r]  = q_n[qh * S + i];
+        }
+        const float g_val = expf(gt_n[head]);
+        float kv = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) kv = fmaf(s_sh[r], k_r[r], kv);
+        kv = wave32_sum(kv);
+        const float delta = (v_n[head * S + col] - g_val * kv) * bt_n[head];
+        float att = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            s_sh[r] = fmaf(k_r[r], delta, g_val * s_sh[r]);
+            att = fmaf(s_sh[r], q_r[r], att);
+        }
+        att = wave32_sum(att);
+        if (lane == 0) {
+            o_out[static_cast<size_t>(n) * h_v * S + head * S + col] = att * rsqrtf(float(S));
+        }
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int i = r * 32 + lane;
+            s_out[i] = s_sh[r];
+        }
+    }
+}
+
+__global__ void gdn_out_norm_sigmoid_tree_kernel(
+    const float* __restrict__ o,   // [N][h_v*S]
+    const float* __restrict__ z,   // [N][h_v*S]
+    const float* __restrict__ gamma,
+    float* __restrict__ y,         // [N][h_v*S]
+    int S, int h_v, float eps) {
+    const int head = blockIdx.x;
+    const int node = blockIdx.y;
+    const int lane = threadIdx.x;
+    const size_t off = (static_cast<size_t>(node) * h_v + head) * S;
+    const float* oh = o + off;
+    const float* zh = z + off;
+    float* yh = y + off;
+    float v[4];
+    float acc = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        v[i] = oh[i * 32 + lane];
+        acc = fmaf(v[i], v[i], acc);
+    }
+    acc = wave32_sum(acc);
+    const float inv = rsqrtf(acc / float(S) + eps);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int idx = i * 32 + lane;
+        yh[idx] = (v[i] * inv * gamma[idx]) * sigmoid_f(zh[idx]);
+    }
+}
+
 // ---- QSA (Qwen Sparse Attention) ----
 __device__ __forceinline__ void rms_norm_and_neox_rope_row(
     const float* in_row,
@@ -3289,6 +3434,435 @@ __global__ void qsa_decode_splitk_q8_kernel(
     }
 }
 
+// ---- Tree-verify single-pass QSA -------------------------------------------
+// One launch covers every tree node: the batched append writes each node's
+// transformed K/V into a per-node ancestor table (same math as the ring
+// append), and the attention kernel gathers committed rows below base_pos
+// plus that node's ancestors via anc_map[node][pos - base_pos] — producing
+// the identical byte stream the DFS re-append scratch ring provided, so the
+// split partials and merged outputs are bit-identical to the per-node decode
+// kernel sequence it replaces.
+
+__global__ void qsa_q_norm_rope_tree_kernel(
+    const float* __restrict__ q_full,   // [N][n_head, 2*hd]
+    const float* __restrict__ q_norm,
+    __half* __restrict__ q_out_fp16,    // [N][n_head, hd]
+    int n_head, int head_dim, int n_rot,
+    const int32_t* __restrict__ pos_arr, // [N]
+    float freq_base, float eps) {
+    const int pos = pos_arr[blockIdx.y];
+    const int h   = blockIdx.x;
+    const int lane = threadIdx.x;
+    const float* in_row = q_full + (static_cast<size_t>(blockIdx.y) * n_head + h) * (2 * head_dim);
+    __half* out_row = q_out_fp16 + (static_cast<size_t>(blockIdx.y) * n_head + h) * head_dim;
+    rms_norm_and_neox_rope_row(in_row, q_norm, out_row, head_dim, n_rot, pos, freq_base, eps, lane);
+}
+
+__global__ void qsa_k_norm_rope_append_tree_kernel(
+    const float* __restrict__ k_raw,  // [N][n_kv, hd]
+    const float* __restrict__ v_raw,  // [N][n_kv, hd]
+    const float* __restrict__ k_norm,
+    __half* __restrict__ anc_k,       // [N][n_kv, hd]
+    __half* __restrict__ anc_v,       // [N][n_kv, hd]
+    int n_kv, int head_dim, int n_rot,
+    const int32_t* __restrict__ pos_arr, // [N]
+    float freq_base, float eps) {
+    const int node = blockIdx.y;
+    const int pos  = pos_arr[node];
+    const int kvh  = blockIdx.x;
+    const int lane = threadIdx.x;
+    const size_t src = (static_cast<size_t>(node) * n_kv + kvh) * head_dim;
+    const float* k_in = k_raw + src;
+    const float* v_in = v_raw + src;
+    __half* k_dst = anc_k + src;
+    __half* v_dst = anc_v + src;
+    rms_norm_and_neox_rope_row(k_in, k_norm, k_dst, head_dim, n_rot, pos, freq_base, eps, lane);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int c = i * 32 + lane;
+        if (c < head_dim) v_dst[c] = __float2half(v_in[c]);
+    }
+}
+
+__global__ void qsa_k_norm_rope_append_tree_q8_kernel(
+    const float* __restrict__ k_raw,  // [N][n_kv, hd]
+    const float* __restrict__ v_raw,  // [N][n_kv, hd]
+    const float* __restrict__ k_norm,
+    int8_t* __restrict__ anc_k,       // [N][n_kv, hd]
+    __half* __restrict__ anc_ks,      // [N][n_kv, hd/32]
+    int8_t* __restrict__ anc_v,       // [N][n_kv, hd]
+    __half* __restrict__ anc_vs,      // [N][n_kv, hd/32]
+    int n_kv, int hd, int n_rot,
+    const int32_t* __restrict__ pos_arr, // [N]
+    float freq_base, float eps) {
+    const int node = blockIdx.y;
+    const int pos  = pos_arr[node];
+    const int kvh  = blockIdx.x;
+    const int lane = threadIdx.x;
+    const float* kin = k_raw + (static_cast<size_t>(node) * n_kv + kvh) * hd;
+    const float* vin = v_raw + (static_cast<size_t>(node) * n_kv + kvh) * hd;
+
+    float kv[8];
+    float sq = 0.0f;
+    #pragma unroll
+    for (int b = 0; b < 8; ++b) {
+        const float x = kin[b * 32 + lane];
+        kv[b] = x;
+        sq = fmaf(x, x, sq);
+    }
+    const float inv_rms = rsqrtf(wave32_sum(sq) / float(hd) + eps);
+    #pragma unroll
+    for (int b = 0; b < 8; ++b) kv[b] *= inv_rms * k_norm[b * 32 + lane];
+
+    if (n_rot == 64) {
+        const float theta = float(pos) * powf(freq_base, -2.0f * float(lane) / float(n_rot));
+        float s, c;
+        sincosf(theta, &s, &c);
+        const float x0 = kv[0], x1 = kv[1];
+        kv[0] = x0 * c - x1 * s;
+        kv[1] = x1 * c + x0 * s;
+    }
+
+    const size_t row = static_cast<size_t>(node) * n_kv + kvh;
+    int8_t* kq_dst = anc_k + row * hd;
+    __half* ks_dst = anc_ks + row * 8;
+    int8_t* vq_dst = anc_v + row * hd;
+    __half* vs_dst = anc_vs + row * 8;
+
+    #pragma unroll
+    for (int b = 0; b < 8; ++b) {
+        const float ka = wave32_max(fabsf(kv[b]));
+        const float kd = ka / 127.0f;
+        const __half kd_h = __float2half(kd);
+        const float kdf = __half2float(kd_h);
+        const float kinv = (kdf > 0.0f) ? (1.0f / kdf) : 0.0f;
+        int kq = __float2int_rn(kv[b] * kinv);
+        kq_dst[b * 32 + lane] = static_cast<int8_t>(max(-127, min(127, kq)));
+        if (lane == 0) ks_dst[b] = kd_h;
+
+        const float vv = vin[b * 32 + lane];
+        const float va = wave32_max(fabsf(vv));
+        const float vd = va / 127.0f;
+        const __half vd_h = __float2half(vd);
+        const float vdf = __half2float(vd_h);
+        const float vinv = (vdf > 0.0f) ? (1.0f / vdf) : 0.0f;
+        int vq = __float2int_rn(vv * vinv);
+        vq_dst[b * 32 + lane] = static_cast<int8_t>(max(-127, min(127, vq)));
+        if (lane == 0) vs_dst[b] = vd_h;
+    }
+}
+
+// FP16 KV: grid (n_kv, N, kQsaDecodeSplits).
+__global__ void qsa_tree_attn_kernel(
+    const __half* __restrict__ q_fp16,   // [N][n_head, hd]
+    const __half* __restrict__ k_cache,  // committed ring
+    const __half* __restrict__ v_cache,
+    const __half* __restrict__ anc_k,    // [N][n_kv, hd]
+    const __half* __restrict__ anc_v,    // [N][n_kv, hd]
+    const int32_t* __restrict__ anc_map, // [N][anc_stride] node at depth d
+    int anc_stride, int base_pos,
+    float* __restrict__ part_o,          // [N][splits, n_head, hd]
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    int n_head, int n_kv, int head_dim,
+    const int32_t* __restrict__ pos_arr, // [N]
+    int max_seq, float scale) {
+    constexpr int kTileKV = 8;
+    const int node    = blockIdx.y;
+    const int seq_len = pos_arr[node] + 1;
+    const int kvh     = blockIdx.x;
+    const int split   = blockIdx.z;
+    const int wave    = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int gqa     = n_head / n_kv;
+    const int qh      = kvh * gqa + wave;
+
+    const int chunk = (seq_len + kQsaDecodeSplits - 1) / kQsaDecodeSplits;
+    const int t_beg = split * chunk;
+    const int t_end = min(seq_len, t_beg + chunk);
+
+    const size_t ml_idx = (static_cast<size_t>(node) * kQsaDecodeSplits + split) * n_head + qh;
+    float* po_ptr = part_o + ml_idx * head_dim + lane * 8;
+
+    if (t_beg >= t_end) {
+        if (lane == 0) {
+            part_m[ml_idx] = -1e30f;
+            part_l[ml_idx] = 0.0f;
+        }
+        return;
+    }
+
+    __shared__ __half s_k[kTileKV][256];
+    __shared__ __half s_v[kTileKV][256];
+
+    const __half* q_ptr  = q_fp16 + (static_cast<size_t>(node) * n_head + qh) * head_dim;
+    const __half* k_base = k_cache + static_cast<size_t>(kvh) * max_seq * head_dim;
+    const __half* v_base = v_cache + static_cast<size_t>(kvh) * max_seq * head_dim;
+    const int32_t* anc_row = anc_map + static_cast<size_t>(node) * anc_stride;
+
+    float q_reg[8], o_reg[8];
+    const int vec_off = lane * 8;
+    const uint4 q_raw = *reinterpret_cast<const uint4*>(q_ptr + vec_off);
+    const __half* q_h = reinterpret_cast<const __half*>(&q_raw);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        q_reg[i] = __half2float(q_h[i]) * scale;
+        o_reg[i] = 0.0f;
+    }
+
+    float m = -1e30f;
+    float l = 0.0f;
+    const int tid = threadIdx.x;
+
+    for (int s0 = t_beg; s0 < t_end; s0 += kTileKV) {
+        const int n_kv_tile = min(kTileKV, t_end - s0);
+        for (int idx = tid; idx < n_kv_tile * 64; idx += blockDim.x) {
+            const int is_v  = idx & 1;
+            const int v_idx = idx >> 1;
+            const int ti    = v_idx >> 5;
+            const int c     = v_idx & 31;
+            const int p     = s0 + ti;
+            if (is_v == 0) {
+                const __half* src = (p < base_pos)
+                    ? k_base + static_cast<size_t>(p) * head_dim
+                    : anc_k + (static_cast<size_t>(anc_row[p - base_pos]) * n_kv + kvh) * head_dim;
+                reinterpret_cast<uint4*>(s_k[ti])[c] =
+                    reinterpret_cast<const uint4*>(src)[c];
+            } else {
+                const __half* src = (p < base_pos)
+                    ? v_base + static_cast<size_t>(p) * head_dim
+                    : anc_v + (static_cast<size_t>(anc_row[p - base_pos]) * n_kv + kvh) * head_dim;
+                reinterpret_cast<uint4*>(s_v[ti])[c] =
+                    reinterpret_cast<const uint4*>(src)[c];
+            }
+        }
+        __syncthreads();
+
+        for (int ti = 0; ti < n_kv_tile; ++ti) {
+            const uint4 k_raw = *reinterpret_cast<const uint4*>(s_k[ti] + vec_off);
+            const __half* k_h = reinterpret_cast<const __half*>(&k_raw);
+            float qk = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) qk = fmaf(q_reg[i], __half2float(k_h[i]), qk);
+            const float score = wave32_sum(qk);
+
+            const float m_new = fmaxf(m, score);
+            const float alpha = expf(m - m_new);
+            const float p     = expf(score - m_new);
+            l = l * alpha + p;
+            m = m_new;
+
+            const uint4 v_raw = *reinterpret_cast<const uint4*>(s_v[ti] + vec_off);
+            const __half* v_h = reinterpret_cast<const __half*>(&v_raw);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) o_reg[i] = fmaf(p, __half2float(v_h[i]), o_reg[i] * alpha);
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) po_ptr[i] = o_reg[i];
+    if (lane == 0) {
+        part_m[ml_idx] = m;
+        part_l[ml_idx] = l;
+    }
+}
+
+// INT8 KV: grid (n_kv, N, kQsaDecodeSplits).
+__global__ void qsa_tree_attn_q8_kernel(
+    const __half* __restrict__ q_fp16,
+    const int8_t* __restrict__ k_q8,
+    const __half* __restrict__ k_sc,
+    const int8_t* __restrict__ v_q8,
+    const __half* __restrict__ v_sc,
+    const int8_t* __restrict__ anc_k,   // [N][n_kv, hd]
+    const __half* __restrict__ anc_ks,  // [N][n_kv, hd/32]
+    const int8_t* __restrict__ anc_v,
+    const __half* __restrict__ anc_vs,
+    const int32_t* __restrict__ anc_map,
+    int anc_stride, int base_pos,
+    float* __restrict__ part_o,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    int n_head, int n_kv, int hd,
+    const int32_t* __restrict__ pos_arr,
+    int max_seq, float scale) {
+    constexpr int kTileKV = 8;
+    const int node    = blockIdx.y;
+    const int kvh     = blockIdx.x;
+    const int split   = blockIdx.z;
+    const int wave    = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int gqa     = n_head / n_kv;
+    const int qh      = kvh * gqa + wave;
+    const int seq_len = pos_arr[node] + 1;
+
+    const int length = seq_len;
+    const int chunk = (length + kQsaDecodeSplits - 1) / kQsaDecodeSplits;
+    const int s_beg = split * chunk;
+    const int s_end = min(length, s_beg + chunk);
+
+    const size_t ml_idx = (static_cast<size_t>(node) * kQsaDecodeSplits + split) * n_head + qh;
+    if (s_beg >= s_end) {
+        if (lane == 0) {
+            part_m[ml_idx] = -1e30f;
+            part_l[ml_idx] = 0.0f;
+        }
+        return;
+    }
+
+    __shared__ int8_t s_k[kTileKV][256];
+    __shared__ int8_t s_v[kTileKV][256];
+    __shared__ float  s_ks[kTileKV][8];
+    __shared__ float  s_vs[kTileKV][8];
+
+    const __half* q_ptr  = q_fp16 + (static_cast<size_t>(node) * n_head + qh) * hd;
+    const int8_t* kq_base = k_q8 + static_cast<size_t>(kvh) * max_seq * hd;
+    const __half* ks_base = k_sc + static_cast<size_t>(kvh) * max_seq * 8;
+    const int8_t* vq_base = v_q8 + static_cast<size_t>(kvh) * max_seq * hd;
+    const __half* vs_base = v_sc + static_cast<size_t>(kvh) * max_seq * 8;
+    const int32_t* anc_row = anc_map + static_cast<size_t>(node) * anc_stride;
+
+    float qf[8], o_reg[8];
+    const int vec_off = lane * 8;
+    const int blk     = lane >> 2;
+    const uint4 q_raw = *reinterpret_cast<const uint4*>(q_ptr + vec_off);
+    const __half* q_h = reinterpret_cast<const __half*>(&q_raw);
+    float q_amax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        qf[i] = __half2float(q_h[i]) * scale;
+        q_amax = fmaxf(q_amax, fabsf(qf[i]));
+        o_reg[i] = 0.0f;
+    }
+    q_amax = fmaxf(q_amax, __shfl_xor(q_amax, 1, 32));
+    q_amax = fmaxf(q_amax, __shfl_xor(q_amax, 2, 32));
+    const float q_d   = q_amax * (1.0f / 127.0f);
+    const float q_inv = (q_amax > 0.0f) ? (127.0f / q_amax) : 0.0f;
+    auto pack4_i8 = [&](float a, float b, float c, float d) -> int32_t {
+        uint32_t b0 = static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(a * q_inv)))));
+        uint32_t b1 = static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(b * q_inv)))));
+        uint32_t b2 = static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(c * q_inv)))));
+        uint32_t b3 = static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(d * q_inv)))));
+        return static_cast<int32_t>(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+    };
+    const int32_t q_i0 = pack4_i8(qf[0], qf[1], qf[2], qf[3]);
+    const int32_t q_i1 = pack4_i8(qf[4], qf[5], qf[6], qf[7]);
+
+    float m = -1e30f, l = 0.0f;
+    const int tid = threadIdx.x;
+
+    for (int s0 = s_beg; s0 < s_end; s0 += kTileKV) {
+        const int n_kv_tile = min(kTileKV, s_end - s0);
+        if (tid < 192) {
+            if (tid < n_kv_tile * 16) {
+                const int ti = tid >> 4;
+                const int c16 = (tid & 15) << 4;
+                const size_t p = static_cast<size_t>(s0 + ti);
+                const int8_t* src;
+                const __half* srcs;
+                if (p < static_cast<size_t>(base_pos)) {
+                    src  = kq_base + p * hd;
+                    srcs = ks_base + p * 8;
+                } else {
+                    const size_t arow = static_cast<size_t>(anc_row[p - base_pos]) * n_kv + kvh;
+                    src  = anc_k  + arow * hd;
+                    srcs = anc_ks + arow * 8;
+                }
+                *reinterpret_cast<uint4*>(&s_k[ti][c16]) = *reinterpret_cast<const uint4*>(src + c16);
+                if ((c16 & 31) == 0) s_ks[ti][c16 >> 5] = __half2float(srcs[c16 >> 5]);
+            }
+        } else {
+            const int vtid = tid - 192;
+            if (vtid < n_kv_tile * 16) {
+                const int ti = vtid >> 4;
+                const int c16 = (vtid & 15) << 4;
+                const size_t p = static_cast<size_t>(s0 + ti);
+                const int8_t* src;
+                const __half* srcs;
+                if (p < static_cast<size_t>(base_pos)) {
+                    src  = vq_base + p * hd;
+                    srcs = vs_base + p * 8;
+                } else {
+                    const size_t arow = static_cast<size_t>(anc_row[p - base_pos]) * n_kv + kvh;
+                    src  = anc_v  + arow * hd;
+                    srcs = anc_vs + arow * 8;
+                }
+                *reinterpret_cast<uint4*>(&s_v[ti][c16]) = *reinterpret_cast<const uint4*>(src + c16);
+                if ((c16 & 31) == 0) s_vs[ti][c16 >> 5] = __half2float(srcs[c16 >> 5]);
+            }
+        }
+        __syncthreads();
+
+        for (int ti = 0; ti < n_kv_tile; ++ti) {
+            const uint2 k_u2 = *reinterpret_cast<const uint2*>(&s_k[ti][vec_off]);
+            const uint2 v_u2 = *reinterpret_cast<const uint2*>(&s_v[ti][vec_off]);
+            int32_t dot_i = __builtin_amdgcn_sudot4(true, q_i0, true, static_cast<int32_t>(k_u2.x), 0, false);
+            dot_i = __builtin_amdgcn_sudot4(true, q_i1, true, static_cast<int32_t>(k_u2.y), dot_i, false);
+            const float score = wave32_sum(float(dot_i) * (q_d * s_ks[ti][blk]));
+            const float m_new = fmaxf(m, score);
+            const float alpha = __expf(m - m_new);
+            const float p     = __expf(score - m_new);
+            l = l * alpha + p;
+            m = m_new;
+            const float pv = p * s_vs[ti][blk];
+            const int8_t* v_i8 = reinterpret_cast<const int8_t*>(&v_u2);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) o_reg[i] = fmaf(pv, float(v_i8[i]), o_reg[i] * alpha);
+        }
+        __syncthreads();
+    }
+
+    float* po_ptr = part_o + ml_idx * hd + vec_off;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) po_ptr[i] = o_reg[i];
+    if (lane == 0) {
+        part_m[ml_idx] = m;
+        part_l[ml_idx] = l;
+    }
+}
+
+__global__ void qsa_tree_merge_gated_kernel(
+    const float* __restrict__ part_o,   // [N][splits, n_head, hd]
+    const float* __restrict__ part_m,
+    const float* __restrict__ part_l,
+    const float* __restrict__ q_full,   // [N][n_head, 2*hd]
+    float* __restrict__ out_f32,        // [N][n_head, hd]
+    int n_head, int head_dim) {
+    const int node = blockIdx.y;
+    const int qh   = blockIdx.x;
+    const int lane = threadIdx.x;
+    const int vec_off = lane * 8;
+    const size_t base = static_cast<size_t>(node) * kQsaDecodeSplits * n_head + qh;
+
+    float m_max = -1e30f;
+    for (int s = 0; s < kQsaDecodeSplits; ++s) {
+        const float ms = part_m[base + static_cast<size_t>(s) * n_head];
+        if (ms > m_max) m_max = ms;
+    }
+
+    float l_tot = 0.0f;
+    float o_acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int s = 0; s < kQsaDecodeSplits; ++s) {
+        const size_t idx = base + static_cast<size_t>(s) * n_head;
+        const float ls = part_l[idx];
+        if (ls <= 0.0f) continue;
+        const float w = expf(part_m[idx] - m_max);
+        l_tot += ls * w;
+        const float* po = part_o + idx * head_dim + vec_off;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) o_acc[i] = fmaf(w, po[i], o_acc[i]);
+    }
+
+    const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+    const float* gate_ptr = q_full + (static_cast<size_t>(node) * n_head + qh) * (2 * head_dim) + head_dim + vec_off;
+    float* out_ptr = out_f32 + (static_cast<size_t>(node) * n_head + qh) * head_dim + vec_off;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        out_ptr[i] = (o_acc[i] * inv_l) * sigmoid_f(gate_ptr[i]);
+    }
+}
+
 } // namespace
 
 void launch_qsa_k_norm_rope_append_q8(
@@ -3303,6 +3877,83 @@ void launch_qsa_k_norm_rope_append_q8(
 void launch_qsa_decode_pool_key(const float* raw, const float* norm, __half* cache,
                                 const int32_t* pos, int n_rot, float base, float eps, hipStream_t stream) {
     decode_pool_key<<<1, 32, 0, stream>>>(raw, norm, cache, pos, n_rot, base, eps);
+}
+
+// ---- Tree single-pass launchers --------------------------------------------
+void launch_gdn_conv_silu_l2_tree(const float* conv_base, float* conv_stag, const float* qkv,
+                                  const float* conv_w, float* h_out, const int32_t* parent,
+                                  int C, int n_k_heads, int head_dim, float eps, int N, hipStream_t stream) {
+    gdn_conv_silu_tree_kernel<<<dim3((C + 255) / 256), dim3(256), 0, stream>>>(
+        conv_base, conv_stag, qkv, conv_w, h_out, parent, C, N);
+    gdn_l2_norm_tree_kernel<<<dim3(2 * n_k_heads, N), dim3(32), 0, stream>>>(h_out, C, head_dim, eps);
+}
+
+void launch_gdn_step_out_norm_tree(
+    const float* state_base, float* state_stag, const float* q, const float* k, const float* v,
+    size_t q_str, size_t k_str, size_t v_str,
+    const float* gate, const float* beta, const float* z, const float* ssm_norm,
+    float* y_out, const int32_t* parent, int n_k_heads, int n_v_heads, int S, float eps,
+    int N, hipStream_t stream) {
+    gdn_step_tree_kernel<<<dim3(n_v_heads, S / 4), dim3(4 * 32), 0, stream>>>(
+        state_base, state_stag, q, k, v, gate, beta, y_out, parent, q_str, k_str, v_str,
+        n_k_heads, n_v_heads, N);
+    gdn_out_norm_sigmoid_tree_kernel<<<dim3(n_v_heads, N), dim3(32), 0, stream>>>(
+        y_out, z, ssm_norm, y_out, S, n_v_heads, eps);
+}
+
+void launch_qsa_q_norm_rope_tree(const float* q_full, const float* q_norm, __half* q_out_fp16,
+                                 int n_head, int head_dim, int n_rot, const int32_t* pos_arr,
+                                 float freq_base, float eps, int N, hipStream_t stream) {
+    qsa_q_norm_rope_tree_kernel<<<dim3(n_head, N), dim3(32), 0, stream>>>(
+        q_full, q_norm, q_out_fp16, n_head, head_dim, n_rot, pos_arr, freq_base, eps);
+}
+
+void launch_qsa_k_norm_rope_append_tree(const float* k_raw, const float* v_raw, const float* k_norm,
+                                      __half* anc_k, __half* anc_v,
+                                      int n_kv, int head_dim, int n_rot, const int32_t* pos_arr,
+                                      float freq_base, float eps, int N, hipStream_t stream) {
+    qsa_k_norm_rope_append_tree_kernel<<<dim3(n_kv, N), dim3(32), 0, stream>>>(
+        k_raw, v_raw, k_norm, anc_k, anc_v, n_kv, head_dim, n_rot, pos_arr, freq_base, eps);
+}
+
+void launch_qsa_k_norm_rope_append_tree_q8(const float* k_raw, const float* v_raw, const float* k_norm,
+                                         int8_t* anc_k, __half* anc_ks, int8_t* anc_v, __half* anc_vs,
+                                         int n_kv, int head_dim, int n_rot, const int32_t* pos_arr,
+                                         float freq_base, float eps, int N, hipStream_t stream) {
+    qsa_k_norm_rope_append_tree_q8_kernel<<<dim3(n_kv, N), dim3(32), 0, stream>>>(
+        k_raw, v_raw, k_norm, anc_k, anc_ks, anc_v, anc_vs, n_kv, head_dim, n_rot, pos_arr, freq_base, eps);
+}
+
+void launch_qsa_tree_attn(const __half* q_fp16, const float* q_full,
+                          const __half* k_cache, const __half* v_cache,
+                          const __half* anc_k, const __half* anc_v,
+                          const int32_t* anc_map, int anc_stride, int base_pos,
+                          float* part_o, float* part_m, float* part_l, float* out_f32,
+                          int n_head, int n_kv, int head_dim, const int32_t* pos_arr,
+                          int max_seq, float scale, int N, hipStream_t stream) {
+    const int gqa = n_head / n_kv;
+    qsa_tree_attn_kernel<<<dim3(n_kv, N, kQsaDecodeSplits), dim3(gqa * 32), 0, stream>>>(
+        q_fp16, k_cache, v_cache, anc_k, anc_v, anc_map, anc_stride, base_pos,
+        part_o, part_m, part_l, n_head, n_kv, head_dim, pos_arr, max_seq, scale);
+    qsa_tree_merge_gated_kernel<<<dim3(n_head, N), dim3(32), 0, stream>>>(
+        part_o, part_m, part_l, q_full, out_f32, n_head, head_dim);
+}
+
+void launch_qsa_tree_attn_q8(const __half* q_fp16, const float* q_full,
+                             const int8_t* k_q8, const __half* k_sc,
+                             const int8_t* v_q8, const __half* v_sc,
+                             const int8_t* anc_k, const __half* anc_ks,
+                             const int8_t* anc_v, const __half* anc_vs,
+                             const int32_t* anc_map, int anc_stride, int base_pos,
+                             float* part_o, float* part_m, float* part_l, float* out_f32,
+                             int n_head, int n_kv, int head_dim, const int32_t* pos_arr,
+                             int max_seq, float scale, int N, hipStream_t stream) {
+    const int gqa = n_head / n_kv;
+    qsa_tree_attn_q8_kernel<<<dim3(n_kv, N, kQsaDecodeSplits), dim3(gqa * 32), 0, stream>>>(
+        q_fp16, k_q8, k_sc, v_q8, v_sc, anc_k, anc_ks, anc_v, anc_vs, anc_map, anc_stride, base_pos,
+        part_o, part_m, part_l, n_head, n_kv, head_dim, pos_arr, max_seq, scale);
+    qsa_tree_merge_gated_kernel<<<dim3(n_head, N), dim3(32), 0, stream>>>(
+        part_o, part_m, part_l, q_full, out_f32, n_head, head_dim);
 }
 
 void launch_qsa_decode_select(const __half* query, const __half* cache, float* scores,
