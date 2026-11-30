@@ -22,3 +22,18 @@ that lack evidence.
 - Never report work as complete when the branch has no commit or a dirty tree.
 - Baseline comparisons must name the baseline (commit / file) and the tool
   used (`uka_strict_bench.py`, `uka_check.py`, manual diff).
+- Completion reports must paste the `UKA-CHECK-JSON` verdict line verbatim.
+- Agents must never run `uka_check.py --write-baseline` to make a failing
+  parity check pass — baseline updates are human-approved only.
+
+## Auto-merge eligibility
+
+A change may be merged without human confirmation only if ALL of these hold:
+
+- `uka_check.py` PASS at the tier required by the diff
+  (`src/` / `include/` / `CMakeLists.txt` → `--full`; `scripts/`/`docs/` only → `--cpu`).
+- For behavior changes: a `uka_strict_bench.py` (or `uka_check --full`)
+  comparison against the recorded baseline is attached.
+- The diff does NOT touch `scripts/uka_check.py`, the baseline file,
+  this document, or flip any default flag/env behavior — those always
+  require human review.
