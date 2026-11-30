@@ -150,12 +150,15 @@ def _record(g: np.random.RandomState, pos: int, doc_tok: int,
 
 
 def write_export(root: Path, with_head: bool = True,
-                 prompt_lens: list[int] | None = None) -> Path:
+                 prompt_lens: list[int] | None = None,
+                 teacher: dict | None = None) -> Path:
     """Write 3 shards / 300 records covering DOC_LENS + shared_head.
 
     prompt_lens: optional per-doc prompt boundary; writes a
     corpus_export_log.jsonl matching dfly2_export_session.py's format
-    (record_start = flat record index of each doc's first record)."""
+    (record_start = flat record index of each doc's first record).
+    teacher: optional dict pinned into meta.json['teacher'] the same way
+    dfly2_export_session.py/pipeline pin the deployment config."""
     exp = root / "export"
     exp.mkdir(parents=True)
     g = np.random.RandomState(20261130)
@@ -181,12 +184,15 @@ def write_export(root: Path, with_head: bool = True,
         idx = _idx_header(len(chunk), token_base, shard_index) + b"".join(
             struct.pack("<QQ", o, l) for o, l in offsets)
         (exp / f"shard_{shard_index:05d}.idx").write_bytes(idx)
-    (exp / "meta.json").write_text(json.dumps({
+    meta = {
         "version": 1, "hidden_size": H, "paired_layers": PAIRED,
         "kv_heads": KV_HEADS, "head_dim": HEAD_DIM, "topk": TOPK,
         "tile_size": TILE, "vocab": VOCAB, "mask_token_id": MASK_ID,
         "indexer": {"tile": TILE, "sink": 8, "topk_tiles": 64,
-                    "local": LOCAL_TILES}}))
+                    "local": LOCAL_TILES}}
+    if teacher is not None:
+        meta["teacher"] = teacher
+    (exp / "meta.json").write_text(json.dumps(meta))
     if with_head:
         dt.save_safetensors(
             {"embed_tokens.weight": torch.from_numpy(w_emb),
@@ -748,6 +754,85 @@ def test_val_export_dir(root: Path) -> None:
           f"export; all {len(ds)} train anchors kept")
 
 
+def test_teacher_meta(root: Path) -> None:
+    teacher = {"export_mode": "serve", "uka": "uka", "model": "/m",
+               "exl3": "/ckpt/model.exl3", "kv_int8": True, "max_seq": 8192,
+               "gen_tokens": 256,
+               "sampling": {"temp": 0.7, "top_p": 0.9, "seed": 0}}
+    exp = write_export(root / "tm", teacher=teacher,
+                       prompt_lens=[100, 80])
+
+    # matching expectations -> trains fine
+    out = dt.train(make_args(exp, root / "ck_tm_ok",
+                             ["--max-steps", "2", "--require-teacher-meta",
+                              "--expect-teacher", "kv_int8=true",
+                              "--expect-teacher", "gen_tokens=256",
+                              "--expect-teacher", "exl3=/ckpt/model.exl3",
+                              "--expect-teacher", "sampling.temp=0.7",
+                              "--anchor-region", "generated"]),
+                   quiet=True)
+    assert out["history"], "matching teacher expectations aborted"
+
+    # mismatched kv_int8 -> abort
+    try:
+        dt.train(make_args(exp, root / "ck_tm_kv",
+                           ["--max-steps", "2",
+                            "--expect-teacher", "kv_int8=false"]),
+                 quiet=True)
+        raise AssertionError("kv_int8 mismatch must abort")
+    except RuntimeError as e:
+        assert "kv_int8" in str(e) and "expected" in str(e)
+
+    # missing key -> abort
+    try:
+        dt.train(make_args(exp, root / "ck_tm_miss",
+                           ["--max-steps", "2",
+                            "--expect-teacher", "no_such_key=1"]),
+                 quiet=True)
+        raise AssertionError("missing teacher key must abort")
+    except RuntimeError as e:
+        assert "no_such_key" in str(e)
+
+    # gen_tokens=0 export + --anchor-region generated -> abort
+    exp_pf = write_export(root / "tm_pf",
+                          teacher={**teacher, "gen_tokens": 0},
+                          prompt_lens=[100, 80])
+    try:
+        dt.train(make_args(exp_pf, root / "ck_tm_pf",
+                           ["--max-steps", "2",
+                            "--anchor-region", "generated"]),
+                 quiet=True)
+        raise AssertionError("prefill-only export + generated region aborts")
+    except RuntimeError as e:
+        assert "gen_tokens" in str(e)
+
+    # no teacher meta at all: warns by default, aborts under either flag
+    exp_nt = write_export(root / "tm_nt")
+    dt.train(make_args(exp_nt, root / "ck_tm_nt", ["--max-steps", "2"]),
+             quiet=True)
+    for flag in (["--require-teacher-meta"],
+                 ["--expect-teacher", "kv_int8=true"]):
+        try:
+            dt.train(make_args(exp_nt, root / "ck_tm_nt2",
+                               ["--max-steps", "2"] + flag), quiet=True)
+            raise AssertionError(f"{flag} must abort on unpinned export")
+        except RuntimeError as e:
+            assert "teacher" in str(e)
+
+    # val export checked too: unpinned val export + require -> abort
+    exp_val = write_export(root / "tm_eval")
+    try:
+        dt.train(make_args(exp, root / "ck_tm_val",
+                           ["--max-steps", "2", "--require-teacher-meta",
+                            "--val-export-dir", str(exp_val)]),
+                 quiet=True)
+        raise AssertionError("unpinned val export must abort")
+    except RuntimeError as e:
+        assert "val-export" in str(e)
+    print("[PASS] teacher_meta: expect match ok / kv_int8+missing-key+"
+          "gen0+unpinned abort / val export checked")
+
+
 def test_export_session(root: Path) -> None:
     """Multi-doc serve export against a fake uka --serve (stdlib HTTP)."""
     import http.server
@@ -907,9 +992,15 @@ def test_pipeline_units(root: Path) -> None:
         a for a in dp.serve_export_cmd(manifest, Path(args3.export_dir), args3)
         if a in ("--exl3", "/ckpt")]
 
-    # (e) train cmd: gen>0 -> anchor-region generated; eval dir passthrough
+    # (e) train cmd: gen>0 -> anchor-region generated; eval dir passthrough;
+    #     deployment-pinned teacher expectations asserted at train time
     tc = dp.train_cmd(args3)
     assert "--anchor-region" in tc and "generated" in tc
+    assert "--require-teacher-meta" in tc
+    exps = [tc[i + 1] for i, a in enumerate(tc)
+            if a == "--expect-teacher"]
+    assert "kv_int8=true" in exps and "gen_tokens=128" in exps
+    assert "exl3=/ckpt" in exps
     args4 = dp.parse_args(argv + ["--eval-corpus", str(corpus),
                                   "--eval-export-dir", str(root / "evalexp")])
     tc4 = dp.train_cmd(args4)
@@ -947,10 +1038,11 @@ def main() -> int:
                    test_preemption, test_generations_and_resume,
                    test_portable_rng, test_batch_dtype_microbatch,
                    test_shared_head, test_val_split, test_anchor_region,
-                   test_val_export_dir, test_export_session,
+                   test_val_export_dir, test_teacher_meta,
+                   test_export_session,
                    test_pipeline_units, test_e2e_cli):
             fn(root)
-    print("\nALL PASS (17 test groups)")
+    print("\nALL PASS (18 test groups)")
     return 0
 
 

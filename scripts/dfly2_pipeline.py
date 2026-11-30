@@ -31,7 +31,10 @@ Orchestrates, over a corpus JSONL built by scripts/dfly2_corpus_prep.py:
            also passes --anchor-region generated (train only on the target's
            self-generated region); --eval-export-dir forwards as
            --val-export-dir so val_* metrics come from the corpus_prep eval
-           split rather than in-train held-out docs.
+           split rather than in-train held-out docs. The same teacher
+           settings are re-asserted at train time via --require-teacher-meta
+           + --expect-teacher, so an export made with a different
+           deployment config fails fast instead of training on wrong KV.
   eval     summarize SAVE_DIR/metrics.jsonl into SAVE_DIR/eval_summary.json.
 
 `--dry-run` prints the full command plan, the estimated shard disk usage
@@ -304,6 +307,15 @@ def train_cmd(args) -> list[str]:
         cmd += ["--anchor-region", "generated"]
     if args.eval_export_dir:
         cmd += ["--val-export-dir", args.eval_export_dir]
+    # assert the export was pinned with THIS deployment config (student
+    # reads teacher KV; an export made with different exl3/kv-int8 would
+    # teach the wrong distribution)
+    cmd += ["--require-teacher-meta",
+            "--expect-teacher",
+            f"kv_int8={'true' if args.kv_int8 else 'false'}",
+            "--expect-teacher", f"gen_tokens={args.gen_tokens}"]
+    if args.exl3:
+        cmd += ["--expect-teacher", f"exl3={args.exl3}"]
     if args.train_extra:
         cmd += shlex.split(args.train_extra)
     return gpu_wrap(cmd, args)

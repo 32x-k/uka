@@ -190,6 +190,80 @@ def load_doc_prompt_lens(export_dir: str,
     return out
 
 
+def load_teacher_meta(export_dir: str | Path) -> dict | None:
+    """meta.json['teacher'] pinned by dfly2_export_session.py/pipeline."""
+    mp = Path(export_dir) / "meta.json"
+    if not mp.exists():
+        return None
+    try:
+        t = json.loads(mp.read_text(encoding="utf-8")).get("teacher")
+    except (OSError, json.JSONDecodeError):
+        return None
+    return t if isinstance(t, dict) else None
+
+
+def _dget(d: dict, dotted: str):
+    cur: object = d
+    for k in dotted.split("."):
+        if not isinstance(cur, dict) or k not in cur:
+            return None, False
+        cur = cur[k]
+    return cur, True
+
+
+def check_teacher_meta(export_dir: str | Path,
+                       expects: list[str], require: bool,
+                       quiet: bool = False,
+                       label: str = "export") -> dict | None:
+    """Assert the export's pinned teacher config matches deployment.
+
+    The student consumes teacher KV/logits, so training on an export made
+    with a different quantization/KV/sampling setup silently teaches the
+    wrong distribution.  --expect-teacher KEY=VALUE entries are compared
+    against meta.json['teacher'] (dotted keys reach nested dicts, values
+    are JSON-parsed so true/256/0.7 work); any mismatch aborts.  A missing
+    teacher block aborts under --require-teacher-meta or when expectations
+    are given; otherwise it only warns (legacy unpinned exports)."""
+    teacher = load_teacher_meta(export_dir)
+    if teacher is None:
+        if require or expects:
+            raise RuntimeError(
+                f"{label}: {export_dir}/meta.json has no 'teacher' config "
+                "-- export was not pinned by dfly2_export_session.py/"
+                "dfly2_pipeline.py; refusing to train on an unverified "
+                "teacher")
+        if not quiet:
+            print(f"[warn] {label}: no meta.json['teacher']; teacher "
+                  "deployment parity unchecked")
+        return None
+    if not quiet:
+        print(f"teacher[{label}]: mode={teacher.get('export_mode')} "
+              f"exl3={teacher.get('exl3')} "
+              f"kv_int8={teacher.get('kv_int8')} "
+              f"gen_tokens={teacher.get('gen_tokens')} "
+              f"max_seq={teacher.get('max_seq')}")
+    bad = []
+    for kv in expects or []:
+        key, sep, val = kv.partition("=")
+        if not sep:
+            raise ValueError(
+                f"--expect-teacher wants KEY=VALUE, got {kv!r}")
+        try:
+            want = json.loads(val)
+        except ValueError:
+            want = val
+        got, found = _dget(teacher, key.strip())
+        if not found or (got != want
+                         and str(got).lower() != str(want).lower()):
+            bad.append(f"{key}={got!r} (expected {want!r})")
+    if bad:
+        raise RuntimeError(
+            f"{label}: teacher config mismatch vs --expect-teacher: "
+            + "; ".join(bad)
+            + " -- export must match deployment (student reads teacher KV)")
+    return teacher
+
+
 # --------------------------------------------------------------------------- #
 # Dataset continues
 # --------------------------------------------------------------------------- #
@@ -1033,6 +1107,23 @@ def train(args, quiet: bool = False) -> dict:
     _install_sigusr1()
 
     reader = Dfly2ShardReader(args.export_dir)
+
+    # ---- pinned teacher config: assert export matched deployment
+    # (student reads teacher KV/logits; EXL3/kv-int8/QSA/sampling drift
+    # teaches the wrong distribution)
+    teacher = check_teacher_meta(args.export_dir, args.expect_teacher,
+                                 args.require_teacher_meta, quiet)
+    if (args.anchor_region == "generated" and teacher is not None
+            and not teacher.get("gen_tokens", 0)):
+        raise RuntimeError(
+            "--anchor-region generated but the export pinned "
+            "gen_tokens=0 (prefill-only): there is no generated region to "
+            "supervise; re-export with --gen-tokens > 0")
+    if args.val_export_dir:
+        check_teacher_meta(args.val_export_dir, args.expect_teacher,
+                           args.require_teacher_meta, quiet,
+                           label="val-export")
+
     cfg = build_config(reader, args)
     model = DFly2StudentProto(cfg).to(device)
     n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -1398,6 +1489,15 @@ def parse_args(argv=None):
                    help="generated: keep only anchors in each doc's "
                         "model-generated region (pos >= logged prompt_tokens); "
                         "use for exports produced with --gen-tokens > 0")
+    p.add_argument("--expect-teacher", action="append", default=[],
+                   metavar="KEY=VALUE",
+                   help="assert meta.json['teacher'][KEY] == VALUE "
+                        "(dotted keys reach nested dicts, values JSON-parsed: "
+                        "kv_int8=true, gen_tokens=256); mismatch aborts. "
+                        "Repeatable")
+    p.add_argument("--require-teacher-meta", action="store_true",
+                   help="abort when meta.json has no pinned 'teacher' "
+                        "config (unverified export)")
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--warmup", type=int, default=100)
     p.add_argument("--weight-decay", type=float, default=0.1)
