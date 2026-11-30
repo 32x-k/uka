@@ -333,6 +333,7 @@ private:
     float* d_y_ = nullptr;          // [6144]
     float* d_alpha_ = nullptr;      // [48]
     float* d_beta_ = nullptr;       // [48]
+    unsigned* d_gdn_decode_ctr_ = nullptr; // [h_v] fused decode completion counters
     float* d_gdn_gate_ = nullptr;   // [48]
 
     // QSA scratch
