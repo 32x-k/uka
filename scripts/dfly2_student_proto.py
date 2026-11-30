@@ -12,7 +12,8 @@ Qwen3.8-Flash-Next target (36 GDN + 12 QSA) and Tencent AngelSpec's DFly2 spec:
   * Block = anchor + N_CANDIDATES mask slots; block-causal mask (default) or
     bidirectional (DFlash parity) -- in both modes block inputs never contain
     ground-truth future tokens, so no future leakage is possible.
-  * Losses: per-slot CE with D-PACE positional decay, teacher top-k KL with
+  * Losses: per-slot CE with DFlash fixed positional decay (decay^r; this is
+    NOT the adaptive D-PACE of arXiv:2605.18810), teacher top-k KL with
     residual-mass bin, and the LK term (lam*KL + (1-lam)*TV, lam = exp(-eta*(1-TV))).
 
 Self-test (python3 scripts/dfly2_student_proto.py):
@@ -62,8 +63,8 @@ class DFly2ProtoConfig:
     num_taps: int = 5
     use_mtp_fusion: bool = True        # slot0 fusion of target final hidden
     use_hidden_correction: bool = True
-    # D-PACE positional decay for the CE term
-    dpace_decay: float = 0.8
+    # DFlash fixed positional decay for the CE term (decay^r schedule)
+    pos_decay: float = 0.8
     # LK loss eta (AngelSpec default 3.0)
     lk_eta: float = 3.0
 
@@ -207,6 +208,56 @@ class QsaGatedAttention(nn.Module):
         out = out.reshape(B, nq, hd) * torch.sigmoid(gate)      # gated output
         return self.o_proj(out.reshape(B, nq * hd))
 
+    def forward_batch(
+        self,
+        x: torch.Tensor,               # [b, B, H] batched block rows
+        pos: torch.Tensor,             # [b, B] positions
+        ctx_k: torch.Tensor,           # [b, n_kv, S, hd] padded ctx K
+        ctx_v: torch.Tensor,           # [b, n_kv, S, hd] padded ctx V
+        ctx_mask: torch.Tensor,        # [b, S] bool: ctx positions visible to
+                                       #   THIS layer (sparse sel U local)
+    ) -> torch.Tensor:
+        """Batched twin of forward(): identical math, but the context set is
+        padded to S and visibility is expressed by ctx_mask instead of the
+        per-layer sel_idx gather.  ctx positions with mask False (including
+        all padding) contribute exactly zero attention weight."""
+        cfg = self.cfg
+        b, B = x.shape[0], x.shape[1]
+        nq, nkv, hd = cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim
+        S = ctx_k.shape[2]
+
+        qf = self.q_proj(x).view(b, B, nq, 2 * hd)
+        q = self.q_norm(qf[..., :hd])
+        gate = qf[..., hd:]                                     # [b, B, nq, hd]
+        k_blk = self.k_norm(self.k_proj(x).view(b, B, nkv, hd))
+        v_blk = self.v_proj(x).view(b, B, nkv, hd)
+        q = partial_neox_rope(q, pos, cfg.rope_dim, cfg.rope_theta)
+        k_blk = partial_neox_rope(k_blk, pos, cfg.rope_dim, cfg.rope_theta)
+
+        k_all = torch.cat([ctx_k.unsqueeze(1).expand(b, B, nkv, S, hd),
+                           k_blk.transpose(1, 2).unsqueeze(1)
+                           .expand(b, B, nkv, B, hd)], dim=3)   # [b,B,nkv,S+B,hd]
+        v_all = torch.cat([ctx_v.unsqueeze(1).expand(b, B, nkv, S, hd),
+                           v_blk.transpose(1, 2).unsqueeze(1)
+                           .expand(b, B, nkv, B, hd)], dim=3)
+
+        mask = torch.ones(b, B, S + B, dtype=torch.bool, device=x.device)
+        mask[:, :, :S] = ctx_mask.unsqueeze(1)
+        if cfg.block_mode == "causal":
+            r = torch.arange(B, device=x.device)
+            mask[:, :, S:] = (r.view(B, 1) >= r.view(1, B)).unsqueeze(0)
+        elif cfg.block_mode != "bidirectional":
+            raise ValueError(f"block_mode={cfg.block_mode!r}")
+
+        g = cfg.gqa_group
+        q_g = q.view(b, B, nkv, g, hd)
+        scores = torch.einsum("bevgh,bevkh->bevgk", q_g, k_all) / math.sqrt(hd)
+        scores = scores.masked_fill(~mask[:, :, None, None, :], float("-inf"))
+        probs = F.softmax(scores, dim=-1)
+        out = torch.einsum("bevgk,bevkh->bevgh", probs, v_all)  # [b,B,nkv,g,hd]
+        out = out.reshape(b, B, nq, hd) * torch.sigmoid(gate)
+        return self.o_proj(out.reshape(b, B, nq * hd))
+
 
 class SwiGluMlp(nn.Module):
     def __init__(self, cfg: DFly2ProtoConfig):
@@ -230,6 +281,11 @@ class DraftLayer(nn.Module):
 
     def forward(self, x, pos, ctx_k, ctx_v, ctx_pos, sel_idx, anchor_pos):
         x = x + self.attn(self.input_norm(x), pos, ctx_k, ctx_v, ctx_pos, sel_idx, anchor_pos)
+        return x + self.mlp(self.post_norm(x))
+
+    def forward_batch(self, x, pos, ctx_k, ctx_v, ctx_mask):
+        x = x + self.attn.forward_batch(self.input_norm(x), pos,
+                                        ctx_k, ctx_v, ctx_mask)
         return x + self.mlp(self.post_norm(x))
 
 
@@ -344,15 +400,56 @@ class DFly2StudentProto(nn.Module):
         logits = self.lm_head(h[1:])                            # [B-1, V]
         return logits, h
 
+    def forward_batch(self, input_ids, positions, ctx_kv, ctx_masks,
+                      anchor_hidden=None, taps=None, checkpoint=False):
+        """Batched forward for training (identical math to forward()).
+
+        input_ids    [b, B]  block tokens per anchor
+        positions    [b, B]  anchor_pos + r
+        ctx_kv       list per layer of (k_ctx, v_ctx) [b, n_kv, S, hd] padded
+        ctx_masks    list per layer [b, S] bool: ctx positions visible to that
+                     layer (sparse-index sel UNION forced local window; padded
+                     entries are False)
+        returns logits [b, B-1, vocab] and block hidden [b, B, H].
+        """
+        cfg = self.cfg
+        b, B = input_ids.shape
+        assert B == cfg.block_rows
+        h = self.embed(input_ids)                               # [b, B, H]
+        if cfg.use_tap_fc and taps is not None:
+            h = h + self.hidden_norm(self.fc(taps)).unsqueeze(1)
+        if cfg.use_mtp_fusion and anchor_hidden is not None:
+            fused = self.mtp_fusion.fuse(h[:, 0], anchor_hidden)
+            h = torch.cat([(h[:, 0] + fused).unsqueeze(1), h[:, 1:]], dim=1)
+        for i, layer in enumerate(self.layers):
+            k_ctx, v_ctx = ctx_kv[i]
+            if checkpoint and i > 0:
+                h = torch.utils.checkpoint.checkpoint(
+                    layer.forward_batch, h, positions, k_ctx, v_ctx,
+                    ctx_masks[i], use_reentrant=False)
+            else:
+                h = layer.forward_batch(h, positions, k_ctx, v_ctx,
+                                        ctx_masks[i])
+        h = self.final_norm(h)
+        if cfg.use_hidden_correction:
+            e_prev = torch.cat([h.new_zeros(b, 1, h.shape[-1]),
+                                self.embed(input_ids[:, :-1])], dim=1)
+            h = self.correction(h, e_prev)
+        logits = self.lm_head(h[:, 1:])                         # [b, B-1, V]
+        return logits, h
+
 
 # --------------------------------------------------------------------------- #
 # Losses (AngelSpec-compatible)
 # --------------------------------------------------------------------------- #
 
 
-def dpace_ce_loss(logits: torch.Tensor, labels: torch.Tensor, decay: float) -> torch.Tensor:
+def pos_decay_ce_loss(logits: torch.Tensor, labels: torch.Tensor, decay: float) -> torch.Tensor:
     """Per-slot CE, slot r weighted by decay^r (earlier in-block positions weigh
-    more; AngelSpec position_decay applied to in-block offsets)."""
+    more; AngelSpec position_decay applied to in-block offsets).
+
+    This is the fixed DFlash decayed-CE baseline (Eq. 2 of arXiv:2605.18810),
+    NOT the adaptive D-PACE weighting."""
     ce = F.cross_entropy(logits.float(), labels, reduction="none")
     w = decay ** torch.arange(logits.shape[0], device=logits.device, dtype=torch.float32)
     return (ce * w).sum() / w.sum()
@@ -441,7 +538,7 @@ def test_forward_backward(cfg: DFly2ProtoConfig) -> dict:
     tk_logits, tk_ids = teacher_logits.topk(topk, dim=-1)
     t_res = 1.0 - F.softmax(teacher_logits.float(), -1).gather(-1, tk_ids).sum(-1)
 
-    loss = (dpace_ce_loss(logits, labels, cfg.dpace_decay)
+    loss = (pos_decay_ce_loss(logits, labels, cfg.pos_decay)
             + 0.5 * topk_kl_residual_loss(logits, tk_logits, tk_ids, t_res)
             + 0.5 * lk_loss(logits, teacher_logits, eta=cfg.lk_eta, topk=topk))
     assert torch.isfinite(loss) and loss.item() > 0
@@ -541,7 +638,7 @@ def test_real_dims_smoke() -> dict:
                       anchor_hidden=torch.randn(cfg.hidden_size),
                       taps=torch.randn(cfg.num_taps * cfg.hidden_size))
     labels = torch.randint(0, cfg.vocab_size, (cfg.num_candidates,))
-    loss = dpace_ce_loss(logits, labels, cfg.dpace_decay)
+    loss = pos_decay_ce_loss(logits, labels, cfg.pos_decay)
     loss.backward()
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     return {"real_dim_forward": bool(torch.isfinite(logits).all()),

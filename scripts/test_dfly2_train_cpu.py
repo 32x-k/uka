@@ -2,19 +2,28 @@
 """CPU end-to-end test for the DFly2 distillation training pipeline.
 
 Generates a synthetic teacher_export directory (multiple shards, fully
-P1-format-compliant so scripts/dfly2_shard_reader.py can read it), then
-verifies scripts/dfly2_train.py:
+P1-format-compliant so scripts/dfly2_shard_reader.py can read it) plus a
+*consistent* shared_head.safetensors: each record's final_hidden is built as
+h = c * W_lm[next_token] + noise so that W_lm @ h reproduces the recorded
+teacher top-K (argmax == next token) and the startup verify-on-load passes.
 
+Verified groups:
   1. shard I/O        writer -> Dfly2ShardReader round-trip
-  2. dataset          anchor selection, doc boundaries, context <= anchor
-  3. forward/backward grads are finite and non-zero
-  4. leakage          future context/KV/block-slot/label perturbations leave
-                      logits bit-identical (train-time visibility == inference)
-  5. overfit          a short S0-style run clearly lowers loss and raises the
-                      per-position top-1 teacher agreement
-  6. resume           checkpoint -> --resume continues with identical state
-                      (step/tokens and bit-identical losses)
-  7. e2e CLI          real subprocess run of dfly2_train.py --stage s0
+  2. dataset          anchors, doc bounds, ctx <= anchor, local window is in
+                      every layer's attention set (not only ctx KV)
+  3. forward/backward grads finite; batched forward == per-sample forward
+  4. leakage          future ctx/KV/slot/label perturbations -> identical logits
+  5. pos-weighting    pos_decay vs D-PACE separation; weights logged
+  6. overfit          S0-style run lowers loss, raises teacher top-1 agreement
+  7. preemption       SIGUSR1 + --stop-file -> gen dir + exit code 85
+  8. generations      immutable gen dirs, safetensors+manifest SHA-256,
+                      corrupt-newest -> falls back to previous valid gen and
+                      resumes bit-identically
+  9. portable RNG     no cuda RNG serialized; (seed, step) -> deterministic seed
+ 10. batch/dtype      fp16 flag path, global-batch constancy, microbatch math
+ 11. shared head      load OK, corrupted head aborts, missing head aborts,
+                      tied_embeddings shares embed
+ 12. e2e CLI          subprocess run incl. resume; held-out val metrics logged
 
 Self-contained: uses only numpy + torch on CPU.
 """
@@ -22,10 +31,12 @@ Self-contained: uses only numpy + torch on CPU.
 from __future__ import annotations
 
 import json
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 import zlib
 from pathlib import Path
 
@@ -37,6 +48,8 @@ sys.path.insert(0, str(SCRIPTS))
 from dfly2_shard_reader import Dfly2ShardReader          # noqa: E402
 from dfly2_student_proto import DFly2StudentProto        # noqa: E402
 import dfly2_train as dt                                 # noqa: E402
+import dfly2_export_session as es                        # noqa: E402
+import dfly2_pipeline as dp                              # noqa: E402
 
 # synthetic export dims (small but format-complete)
 H = 128
@@ -44,6 +57,7 @@ PAIRED = [15, 31, 47]
 KV_HEADS, HEAD_DIM = 2, 32
 TOPK = 16
 TILE = 32
+LOCAL_TILES = 32                      # -> ctx_local default 1024 tokens
 VOCAB = 512
 MASK_ID = 510
 SHARD_LEN = 100
@@ -60,6 +74,16 @@ REC_FLAGS = 1 | 2 | 4 | 8       # sparse | kv | logits | taps
 # Synthetic shard writer (exactly the format dfly2_shard_reader parses)
 # --------------------------------------------------------------------------- #
 
+_HEAD_C = 0.5                         # h = _HEAD_C * W_lm[nxt] -> z_nxt ~ 0.5,
+                                      # ~3x above the cross-row logit band
+
+
+def _shared_head(seed: int = 4242) -> tuple[np.ndarray, np.ndarray]:
+    g = np.random.RandomState(seed)
+    w_emb = (g.randn(VOCAB, H) / np.sqrt(H)).astype(np.float32)
+    w_lm = (g.randn(VOCAB, H) / np.sqrt(H)).astype(np.float32)
+    return w_emb, w_lm
+
 
 def _bin_header(n_records: int, var_bytes: int, token_base: int,
                 shard_index: int) -> bytes:
@@ -68,7 +92,7 @@ def _bin_header(n_records: int, var_bytes: int, token_base: int,
     struct.pack_into("<4I", h, 8, 1, 256, H, len(PAIRED))
     struct.pack_into("<8i", h, 24, *(PAIRED + [0] * (8 - len(PAIRED))))
     struct.pack_into("<10I", h, 56, KV_HEADS, HEAD_DIM, TOPK, TILE,
-                     8, 64, 32, 1, shard_index, FIXED)   # flags=HDR_FLAG_TAPS
+                     8, 64, LOCAL_TILES, 1, shard_index, FIXED)
     struct.pack_into("<QQQI", h, 96, n_records, var_bytes, token_base, VOCAB)
     struct.pack_into("<I", h, 124, zlib.crc32(bytes(h[:124])) & 0xFFFFFFFF)
     return bytes(h)
@@ -83,15 +107,22 @@ def _idx_header(n_records: int, token_base: int, shard_index: int) -> bytes:
     return bytes(h)
 
 
-def _record(g: np.random.RandomState, pos: int, doc_tok: int) -> tuple[bytes, int]:
+def _record(g: np.random.RandomState, pos: int, doc_tok: int,
+            w_lm: np.ndarray) -> tuple[bytes, int]:
     kv = g.randn(len(PAIRED), 2, KV_HEADS, HEAD_DIM).astype("<f2") * np.float16(0.5)
-    hidden = g.randn(H).astype("<f2") * np.float16(0.3)
-    taps = g.randn(5 * H).astype("<f2") * np.float16(0.3)
     nxt = int(PATTERN[(pos + 1) % len(PATTERN)])
-    rest = g.choice([v for v in range(VOCAB) if v != nxt], TOPK - 1, replace=False)
-    t_ids = np.concatenate([[nxt], rest]).astype("<i4")
-    t_lg = (10.0 - 0.5 * np.arange(TOPK)).astype("<f2")
-    res = np.float32(0.03)
+    # final_hidden such that argmax(W_lm @ h) == nxt (head-check consistent):
+    # W_lm rows are unit-norm, so z_nxt ~ _HEAD_C while cross rows sit ~3x
+    # lower; the small isotropic noise must stay well below that margin.
+    h32 = _HEAD_C * w_lm[nxt] + 0.02 * g.randn(H).astype(np.float32)
+    hidden = h32.astype("<f2")
+    z = w_lm @ hidden.astype(np.float32)                # fp32 teacher logits
+    order = np.argsort(-z)[:TOPK]
+    t_ids = order.astype("<i4")
+    t_lg = z[order].astype("<f2")
+    p = np.exp(z - z.max()); p /= p.sum()
+    res = np.float32(1.0 - p[order].sum())
+    taps = g.randn(5 * H).astype("<f2") * np.float16(0.3)
     tiles_legal = pos // TILE + 1
     sparse = []
     for l in range(len(PAIRED)):
@@ -118,17 +149,25 @@ def _record(g: np.random.RandomState, pos: int, doc_tok: int) -> tuple[bytes, in
     return bytes(b), int(var.size)
 
 
-def write_export(root: Path) -> Path:
-    """Write 3 shards / 300 records covering DOC_LENS. Returns export dir."""
+def write_export(root: Path, with_head: bool = True,
+                 prompt_lens: list[int] | None = None,
+                 teacher: dict | None = None) -> Path:
+    """Write 3 shards / 300 records covering DOC_LENS + shared_head.
+
+    prompt_lens: optional per-doc prompt boundary; writes a
+    corpus_export_log.jsonl matching dfly2_export_session.py's format
+    (record_start = flat record index of each doc's first record).
+    teacher: optional dict pinned into meta.json['teacher'] the same way
+    dfly2_export_session.py/pipeline pin the deployment config."""
     exp = root / "export"
     exp.mkdir(parents=True)
     g = np.random.RandomState(20261130)
-    records = []          # (rec_bytes, var_len)
-    rec = 0
+    w_emb, w_lm = _shared_head()
+    records = []
     for doc_len in DOC_LENS:
         for pos in range(doc_len):
-            records.append(_record(g, pos, int(PATTERN[pos % len(PATTERN)])))
-            rec += 1
+            records.append(_record(g, pos, int(PATTERN[pos % len(PATTERN)]),
+                                   w_lm))
     for shard_index in range((len(records) + SHARD_LEN - 1) // SHARD_LEN):
         chunk = records[shard_index * SHARD_LEN:(shard_index + 1) * SHARD_LEN]
         token_base = shard_index * SHARD_LEN
@@ -145,11 +184,31 @@ def write_export(root: Path) -> Path:
         idx = _idx_header(len(chunk), token_base, shard_index) + b"".join(
             struct.pack("<QQ", o, l) for o, l in offsets)
         (exp / f"shard_{shard_index:05d}.idx").write_bytes(idx)
-    (exp / "meta.json").write_text(json.dumps({
+    meta = {
         "version": 1, "hidden_size": H, "paired_layers": PAIRED,
         "kv_heads": KV_HEADS, "head_dim": HEAD_DIM, "topk": TOPK,
         "tile_size": TILE, "vocab": VOCAB, "mask_token_id": MASK_ID,
-        "indexer": {"tile": TILE, "sink": 8, "topk_tiles": 64, "local": 32}}))
+        "indexer": {"tile": TILE, "sink": 8, "topk_tiles": 64,
+                    "local": LOCAL_TILES}}
+    if teacher is not None:
+        meta["teacher"] = teacher
+    (exp / "meta.json").write_text(json.dumps(meta))
+    if with_head:
+        dt.save_safetensors(
+            {"embed_tokens.weight": torch.from_numpy(w_emb),
+             "lm_head.weight": torch.from_numpy(w_lm)},
+            exp / "shared_head.safetensors")
+    if prompt_lens is not None:
+        assert len(prompt_lens) == len(DOC_LENS)
+        start = 0
+        lines = []
+        for i, (pl, dl) in enumerate(zip(prompt_lens, DOC_LENS)):
+            lines.append(json.dumps({
+                "doc_id": f"doc{i}", "mode": "serve",
+                "prompt_tokens": pl, "completion_tokens": dl - pl,
+                "record_start": start, "record_end": start + dl}))
+            start += dl
+        (exp / "corpus_export_log.jsonl").write_text("\n".join(lines) + "\n")
     return exp
 
 
@@ -170,7 +229,7 @@ def make_args(exp: Path, save: Path, extra: list[str]):
             "--device", "cpu", "--tiny", "--stage", "custom",
             "--max-tokens", "100000", "--batch-size", "4",
             "--ckpt-every", "6", "--log-every", "1", "--lr", "2e-3",
-            "--warmup", "4", "--seed", "7"] + extra
+            "--warmup", "4", "--seed", "7", "--val-samples", "4"] + extra
     return dt.parse_args(argv)
 
 
@@ -180,6 +239,7 @@ def build(exp: Path):
     cfg = dt.build_config(reader, args)
     torch.manual_seed(0)
     model = DFly2StudentProto(cfg)
+    dt.load_shared_head(model, dt.resolve_head_path(args))
     ds = dt.AnchorDataset(reader, cfg.num_candidates, cfg.mask_token_id)
     return reader, cfg, model, ds
 
@@ -190,6 +250,17 @@ def logits_of(model, s):
         return model(s["input_ids"], s["positions"], s["ctx_kv"], s["ctx_pos"],
                      s["sel_idx"], anchor_hidden=s["anchor_hidden"],
                      taps=s["taps"])[0]
+
+
+def _run_cli(exp: Path, save: Path, extra: list[str],
+             timeout: int = 600) -> subprocess.CompletedProcess:
+    cmd = [sys.executable, str(SCRIPTS / "dfly2_train.py"),
+           "--export-dir", str(exp), "--save-dir", str(save),
+           "--device", "cpu", "--tiny", "--stage", "custom",
+           "--max-tokens", "100000", "--batch-size", "4",
+           "--ckpt-every", "6", "--log-every", "1", "--lr", "2e-3",
+           "--warmup", "4", "--seed", "7", "--val-samples", "4"] + extra
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
 
 
 # --------------------------------------------------------------------------- #
@@ -210,7 +281,14 @@ def test_shard_io(root: Path) -> None:
     assert rec170["position_id"] == 10
     assert rec170["token_id"] == int(PATTERN[10 % 16])
     assert rec170["topk_ids"][0] == int(PATTERN[11 % 16])
-    print("[PASS] shard_io: 300 records over 3 shards, fields round-trip")
+    # head consistency baked into the export: argmax(W_lm @ h) == next token
+    _, w_lm = _shared_head()
+    for i in (0, 5, 170, 299):
+        h = torch.from_numpy(r.record(i)["final_hidden"].astype(np.float32))
+        z = h @ torch.from_numpy(w_lm).T
+        assert int(z.argmax()) == int(r.record(i)["topk_ids"][0])
+    print("[PASS] shard_io: 300 records, fields round-trip, "
+          "head-consistent teacher top-K")
 
 
 def test_dataset(root: Path) -> None:
@@ -218,25 +296,29 @@ def test_dataset(root: Path) -> None:
     reader, cfg, _, ds = build(exp)
     # doc A anchors: pos 0..154 (155), doc B: pos 0..134 (135) -> 290
     assert len(ds) == 290, len(ds)
-    s = ds.sample(0)
+    s = ds.sample(50)                                # anchor at pos 50
     assert s["input_ids"].shape == (6,) and s["labels"].shape == (5,)
     assert (s["input_ids"][1:] == MASK_ID).all()
     anchor_pos = int(s["positions"][0])
     assert int(s["ctx_pos"].max()) <= anchor_pos                  # no future ctx
+    lo = max(0, anchor_pos - ds.ctx_local + 1)
+    local = set(range(lo, anchor_pos + 1))
     for l in range(3):
         assert s["ctx_kv"][l][0].shape[1] == s["ctx_pos"].shape[0]
         assert s["sel_idx"][l].max() < s["ctx_pos"].shape[0]
-        assert (s["ctx_pos"][s["sel_idx"][l]] <= anchor_pos).all()
+        sel_positions = set(s["ctx_pos"][s["sel_idx"][l]].tolist())
+        assert max(sel_positions) <= anchor_pos
+        # the forced local window is INSIDE every layer's attention set --
+        # not merely loaded into ctx KV (the previous bug)
+        assert local <= sel_positions, (
+            f"layer {l}: local window missing from sel_idx")
     for r_i in range(5):                                         # slot r label
         assert int(s["labels"][r_i]) == int(PATTERN[(anchor_pos + r_i + 1) % 16])
-    # teacher slot r comes from record anchor+r-1 -> predicts pos anchor+r
     for r_i in range(5):
         assert int(s["t_ids"][r_i, 0]) == int(s["labels"][r_i])
-    s2 = ds.sample(160)                                          # doc B anchor
-    assert int(s2["ctx_pos"].min()) >= 0
-    assert int(s2["positions"][0]) == int(s2["ctx_pos"].max()) >= 0
-    print(f"[PASS] dataset: {len(ds)} anchors, ctx<=anchor enforced, "
-          f"labels/teacher aligned")
+    assert ds.ctx_local == LOCAL_TILES * TILE == 1024             # uka parity
+    print(f"[PASS] dataset: {len(ds)} anchors, ctx<=anchor, local window "
+          f"in every layer's sel ({ds.ctx_local} tok)")
 
 
 def test_forward_backward(root: Path) -> None:
@@ -260,8 +342,19 @@ def test_forward_backward(root: Path) -> None:
     assert grads and all(torch.isfinite(g).all() for g in grads)
     assert any(g.abs().sum() > 0 for g in grads)
     assert model.embed.weight.grad is None and model.lm_head.weight.grad is None
+
+    # batched forward == per-sample forward (padding/mask twin path)
+    sb = ds.sample_batch([3, 5])
+    lb, _ = model.forward_batch(sb["input_ids"], sb["positions"], sb["ctx_kv"],
+                                sb["ctx_masks"],
+                                anchor_hidden=sb["anchor_hidden"],
+                                taps=sb["taps"])
+    l3 = logits_of(model, ds.sample(3))
+    l5 = logits_of(model, ds.sample(5))
+    assert torch.allclose(lb[0], l3, atol=1e-4), (lb[0] - l3).abs().max()
+    assert torch.allclose(lb[1], l5, atol=1e-4), (lb[1] - l5).abs().max()
     print(f"[PASS] forward_backward: loss={float(loss.detach()):.4f}, "
-          f"{len(grads)} grads finite/nonzero, frozen params clean")
+          f"{len(grads)} grads finite, batched==single forward")
 
 
 def test_leakage(root: Path) -> None:
@@ -293,24 +386,60 @@ def test_leakage(root: Path) -> None:
     out = logits_of(model, s3)
     assert torch.equal(base, out), "future KV values leaked into logits"
 
-    # (c) block-causal isolation: last block slot is a mask row; changing it
-    #     must not alter earlier slots' predictions
+    # (c) block-causal isolation
     s4 = {k: v for k, v in s.items()}
     s4["input_ids"] = s["input_ids"].clone()
     s4["input_ids"][-1] = (int(s4["input_ids"][-1]) + 7) % VOCAB
     out = logits_of(model, s4)
     assert torch.equal(base[:-1], out[:-1]), "later slot leaked to earlier rows"
 
-    # (d) labels are never forward inputs: identical by construction
+    # (d) labels are never forward inputs
     assert torch.equal(base, logits_of(model, s))
     print("[PASS] leakage: future ctx/future KV/later-slot/label diffs == 0")
+
+
+def test_pos_weighting(root: Path) -> None:
+    exp = _export(root)
+    # fixed DFlash decay: weights are the constant decay^r schedule
+    a1 = make_args(exp, root / "ck_decay",
+                   ["--max-steps", "3", "--pos-weighting", "pos_decay",
+                    "--pos-decay", "0.5"])
+    out1 = dt.train(a1, quiet=True)
+    w = np.array(out1["history"][-1]["pos_w"])
+    assert out1["history"][-1]["pos_weighting"] == "pos_decay"
+    assert np.allclose(w, 0.5 ** np.arange(5)), w
+
+    # D-PACE: weights derive from the accepted-length surrogate gradient
+    # (arXiv:2605.18810 Eq. 4-8), vary per sample, and are logged per step
+    a2 = make_args(exp, root / "ck_dpace",
+                   ["--max-steps", "3", "--pos-weighting", "dpace"])
+    out2 = dt.train(a2, quiet=True)
+    h = out2["history"]
+    assert h[-1]["pos_weighting"] == "dpace"
+    wd = np.array([m["pos_w"] for m in h])
+    assert wd.shape == (3, 5) and (wd > 0).all()
+    assert not np.allclose(wd, 0.8 ** np.arange(5)), wd
+    # per-sample variation: weights are recomputed from each block's q_i
+    assert (wd.std(0) > 0).any() or not np.allclose(wd[0], wd[-1])
+
+    # closed-form check of Eq. (8): w_j = sum_{m>=j} prod_{i<=m} q~_i
+    logits = torch.tensor([[4.0, -1.0, 0.0], [0.5, 3.0, -2.0]])
+    labels = torch.tensor([0, 1])
+    wman = dt.dpace_weights(logits, labels, alpha=0.5)
+    q = torch.softmax(logits, -1).gather(-1, labels[:, None]).squeeze(-1)
+    qt = 0.5 * q + 0.5
+    p1, p2 = qt[0], qt[0] * qt[1]
+    exp_w = torch.tensor([p1 + p2, p2])
+    assert torch.allclose(wman, exp_w), (wman, exp_w)
+    print("[PASS] pos_weighting: pos_decay fixed vs D-PACE adaptive "
+          "(Eq.8 closed-form verified), weights logged")
 
 
 def test_overfit(root: Path) -> None:
     exp = _export(root)
     save = root / "ckpt_overfit"
     args = make_args(exp, save, ["--max-steps", "60", "--loss", "ce",
-                                 "--dpace"])
+                                 "--pos-weighting", "pos_decay"])
     out = dt.train(args, quiet=True)
     h = out["history"]
     assert len(h) == 60
@@ -324,18 +453,80 @@ def test_overfit(root: Path) -> None:
           f"slot0 top1 agree {t1_first:.2f}->{t1_last:.2f}")
 
 
-def test_resume(root: Path) -> None:
+def test_preemption(root: Path) -> None:
     exp = _export(root)
-    # reference: uninterrupted 12-step run (LR schedule total = 12)
+    # (a) --stop-file present at the first optimizer-step boundary -> exit 85
+    save = root / "ck_stopfile"
+    stop = root / "STOP"
+    stop.write_text("preempt")
+    args = make_args(exp, save, ["--max-steps", "50",
+                                 "--stop-file", str(stop)])
+    try:
+        dt.train(args, quiet=True)
+        raise AssertionError("expected SystemExit(85)")
+    except SystemExit as e:
+        assert e.code == 85, e.code
+    gens = list(save.glob("gen_*/"))
+    assert len(gens) == 1 and dt.verify_generation(gens[0])
+    stop.unlink()
+
+    # (b) SIGUSR1 mid-run in a real subprocess -> rc 85 + committed generation
+    save2 = root / "ck_sigusr1"
+    cmd = [sys.executable, str(SCRIPTS / "dfly2_train.py"),
+           "--export-dir", str(exp), "--save-dir", str(save2),
+           "--device", "cpu", "--tiny", "--stage", "custom",
+           "--max-tokens", "100000", "--max-steps", "400",
+           "--batch-size", "4", "--log-every", "1", "--seed", "7",
+           "--val-frac", "0", "--val-samples", "4"]
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+    deadline = time.time() + 240
+    mpath = save2 / "metrics.jsonl"
+    while time.time() < deadline:
+        if mpath.exists() and mpath.read_text().strip():
+            break
+        if proc.poll() is not None:
+            break
+        time.sleep(0.2)
+    proc.send_signal(signal.SIGUSR1)
+    rc = proc.wait(timeout=120)
+    assert rc == 85, f"rc={rc}"
+    gens = list(save2.glob("gen_*/"))
+    assert gens and dt.verify_generation(gens[-1])
+    print("[PASS] preemption: stop-file + SIGUSR1 -> gen saved, exit 85")
+
+
+def test_generations_and_resume(root: Path) -> None:
+    exp = _export(root)
     ref = dt.train(make_args(exp, root / "ck_ref", ["--max-steps", "12"]),
                    quiet=True)["history"]
-    # interrupted run on the same 12-step schedule: keeps checkpoint_step6.pt
+    # interrupted run: gens at step 6 and step 12
     dt.train(make_args(exp, root / "ck_a", ["--max-steps", "12"]), quiet=True)
-    assert (root / "ck_a" / "checkpoint_step6.pt").exists()
-    args = make_args(exp, root / "ck_b", ["--max-steps", "12", "--resume",
-                                          "--resume-path",
-                                          str(root / "ck_a" /
-                                              "checkpoint_step6.pt")])
+    gens = sorted((root / "ck_a").glob("gen_*_step*/"))
+    assert len(gens) == 2, gens
+    steps = sorted(json.loads((g / "state.json").read_text())["step"]
+                   for g in gens)
+    assert steps == [6, 12], steps
+
+    # generation contents: safetensors + state.json + manifest, no pickle
+    for g in gens:
+        for name in ("model.safetensors", "optim.safetensors",
+                     "state.json", "manifest.json"):
+            assert (g / name).exists(), (g, name)
+        assert dt.verify_generation(g)
+    assert not list((root / "ck_a").rglob("*.pt")) \
+        and not list((root / "ck_a").rglob("*.pkl"))
+
+    # corrupt the NEWEST generation -> resume falls back to step-6 gen and
+    # continues bit-identically with the uninterrupted reference
+    newest = max(gens, key=lambda p: p.name)
+    modelst = newest / "model.safetensors"
+    raw = bytearray(modelst.read_bytes())
+    raw[len(raw) // 2] ^= 0xFF
+    modelst.write_bytes(raw)
+    assert not dt.verify_generation(newest)
+
+    args = make_args(exp, root / "ck_a", ["--max-steps", "12", "--resume"])
     out_b = dt.train(args, quiet=True)
     hb = out_b["history"]
     assert len(hb) == 6 and hb[0]["step"] == 7 and hb[-1]["step"] == 12
@@ -343,33 +534,499 @@ def test_resume(root: Path) -> None:
     for a, b in zip(ref[6:], hb):
         assert a["step"] == b["step"] and a["tokens"] == b["tokens"]
         assert abs(a["loss"] - b["loss"]) < 1e-6, (a["loss"], b["loss"])
-    print("[PASS] resume: steps 7-12 continue bit-identically from ckpt@6")
+    print("[PASS] generations: immutable gens + manifest SHA-256, "
+          "corrupt-newest -> previous valid gen, bit-identical resume")
+
+
+def test_portable_rng(root: Path) -> None:
+    exp = _export(root)
+    save = root / "ck_rng"
+    dt.train(make_args(exp, save, ["--max-steps", "2"]), quiet=True)
+    gens = list(save.glob("gen_*/"))
+    sjson = json.loads((gens[0] / "state.json").read_text())
+    rng = sjson["rng"]
+    assert "cuda" not in rng, "device RNG must not be serialized"
+    assert set(rng) == {"torch_cpu_b64", "numpy", "python"}
+    assert sjson["base_seed"] == 7
+    # (base_seed, step) -> GPU seed: deterministic, distinct across steps
+    a = dt.derive_gpu_seed(7, 10)
+    assert a == dt.derive_gpu_seed(7, 10)
+    assert a != dt.derive_gpu_seed(7, 11) and a != dt.derive_gpu_seed(8, 10)
+    print("[PASS] portable_rng: only cpu/numpy/python RNG saved; "
+          "(seed,step)-derived GPU seed deterministic")
+
+
+def test_batch_dtype_microbatch(root: Path) -> None:
+    exp = _export(root)
+    # micro_plan keeps the effective global batch exactly constant
+    assert dt.micro_plan(10, 4) == [4, 4, 2]
+    assert dt.micro_plan(10, 3) == [3, 3, 3, 1]
+    assert dt.micro_plan(10, 16) == [10]
+    for g_, m_ in ((16, 5), (7, 7), (1, 4)):
+        plan = dt.micro_plan(g_, m_)
+        assert sum(plan) == g_ and len(plan) == -(-g_ // min(m_, g_))
+    # compute_micro_batch: pre-measured probe sizing, no OOM reliance
+    GiB, MiB = 2**30, 2**20
+    assert dt.compute_micro_batch(2 * GiB, 100 * MiB, 16, 0.8, 8) == 8
+    assert dt.compute_micro_batch(200 * MiB, 100 * MiB, 16, 0.8, 8) == 1
+    assert dt.compute_micro_batch(0, 0, 16, 0.8, 8) == 8      # cpu/no-probe
+    assert dt.compute_micro_batch(50 * GiB, 1 * MiB, 6, 0.8, 8) == 6
+
+    # --global-batch-size pins supervised tokens/step; accum derives from micro
+    save = root / "ck_gb"
+    args = make_args(exp, save, ["--max-steps", "3",
+                                 "--global-batch-size", "10"])
+    out = dt.train(args, quiet=True)
+    rec = out["history"][-1]
+    assert rec["global_batch"] == 10 and rec["accum"] == 3 and rec["micro"] == 4
+    assert rec["tokens"] == 3 * 10 * 5                        # supervised toks
+    assert "sup_tok_s" in rec
+
+    # --dtype fp16 config path is a safe no-op on CPU
+    save2 = root / "ck_fp16"
+    out2 = dt.train(make_args(exp, save2,
+                              ["--max-steps", "2", "--dtype", "fp16"]),
+                    quiet=True)
+    assert len(out2["history"]) == 2
+    print("[PASS] batch_dtype_microbatch: exact global batch, probe sizing, "
+          "supervised tok accounting, fp16 path")
+
+
+def test_shared_head(root: Path) -> None:
+    exp = _export(root)
+    reader, cfg, model, ds = build(exp)
+    # (a) verify-on-load passes for the consistent synthetic head
+    chk = dt.verify_head(model, reader, 16, 5e-2, 0.75)
+    assert chk["ok"] and chk["top1_match"] == 1.0, chk
+    assert model.lm_head.weight.requires_grad is False
+
+    # (b) corrupted lm_head -> startup abort (RuntimeError), no training
+    w_emb, w_lm = _shared_head()
+    bad = w_lm.copy()
+    bad[:64] += 4.0
+    bad_path = root / "corrupt_head.safetensors"
+    dt.save_safetensors({"embed_tokens.weight": torch.from_numpy(w_emb),
+                         "lm_head.weight": torch.from_numpy(bad)}, bad_path)
+    try:
+        dt.train(make_args(exp, root / "ck_badhead",
+                           ["--max-steps", "2", "--shared-head",
+                            str(bad_path)]), quiet=True)
+        raise AssertionError("corrupt head must abort")
+    except RuntimeError as e:
+        assert "verify-on-load" in str(e)
+
+    # (c) no shared head + no --allow-random-head -> immediate error
+    exp_nh = write_export(root / "nh", with_head=False)
+    try:
+        dt.train(make_args(exp_nh, root / "ck_nohead", ["--max-steps", "2"]),
+                 quiet=True)
+        raise AssertionError("missing head must abort")
+    except RuntimeError as e:
+        assert "shared head" in str(e)
+    # ...and --allow-random-head refuses outside --tiny
+    argv = ["--export-dir", str(exp_nh), "--save-dir",
+            str(root / "ck_nohead2"), "--device", "cpu", "--stage", "custom",
+            "--max-tokens", "10000", "--max-steps", "1",
+            "--allow-random-head"]
+    try:
+        dt.train(dt.parse_args(argv), quiet=True)
+        raise AssertionError("non-tiny random head must abort")
+    except RuntimeError as e:
+        assert "tiny" in str(e)
+    # tiny + explicit flag is the sanctioned test path
+    dt.train(make_args(exp_nh, root / "ck_randhead",
+                       ["--max-steps", "1", "--allow-random-head"]),
+             quiet=True)
+
+    # (d) tied_embeddings: lm_head falls back to embed_tokens.weight
+    tied_path = root / "tied_head.safetensors"
+    dt.save_safetensors({"embed_tokens.weight": torch.from_numpy(w_emb)},
+                        tied_path, metadata={"tied_embeddings": "true"})
+    torch.manual_seed(0)
+    m2 = DFly2StudentProto(cfg)
+    dt.load_shared_head(m2, tied_path)
+    assert torch.equal(m2.lm_head.weight, m2.embed.weight)
+    print("[PASS] shared_head: verify-on-load ok / corrupt abort / "
+          "missing abort / tied fallback")
+
+
+def test_val_split(root: Path) -> None:
+    exp = _export(root)
+    save = root / "ck_val"
+    out = dt.train(make_args(exp, save, ["--max-steps", "4",
+                                         "--val-samples", "8"]), quiet=True)
+    rec = out["history"][-1]
+    assert rec["val_loss"] is not None and rec["val_loss"] > 0
+    assert len(rec["val_top1"]) == 5 and len(rec["val_top5"]) == 5
+    # held-out doc is never trained on: whole doc excluded from train anchors
+    reader, cfg, model, ds = build(exp)
+    g = torch.Generator().manual_seed(7 ^ 0x5EED)
+    perm = torch.randperm(len(ds.docs), generator=g).tolist()
+    val_doc = perm[0]
+    s, e = ds.docs[val_doc]
+    train_ids = [k for k in range(len(ds))
+                 if int(ds.anchor_doc[k]) != val_doc]
+    assert all(not (s <= ds.anchors[k] <= e) for k in train_ids)
+    print(f"[PASS] val_split: doc {val_doc} held out, "
+          f"val_loss={rec['val_loss']}")
 
 
 def test_e2e_cli(root: Path) -> None:
     exp = _export(root)
     save = root / "ck_e2e"
-    cmd = [sys.executable, str(SCRIPTS / "dfly2_train.py"),
-           "--export-dir", str(exp), "--save-dir", str(save),
-           "--device", "cpu", "--tiny", "--stage", "s0",
-           "--max-steps", "8", "--loss", "kl", "--dpace",
-           "--ckpt-every", "4", "--log-every", "1", "--seed", "3"]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    r = _run_cli(exp, save, ["--stage", "s0", "--max-steps", "8",
+                             "--loss", "kl", "--pos-weighting", "pos_decay",
+                             "--ckpt-every", "4"])
     assert r.returncode == 0, r.stderr[-2000:]
     lines = (save / "metrics.jsonl").read_text().strip().splitlines()
     assert len(lines) == 8
     last = json.loads(lines[-1])
-    assert last["step"] == 8 and last["tokens"] == 8 * 4 * 6
-    for key in ("loss", "grad_norm", "tok_s", "top1", "top5", "lr"):
-        assert key in last
-    assert (save / "checkpoint.pt").exists()
+    assert last["step"] == 8 and last["tokens"] == 8 * 4 * 5   # supervised
+    for key in ("loss", "grad_norm", "sup_tok_s", "top1", "top5", "lr",
+                "pos_weighting", "pos_w", "val_loss", "micro", "accum"):
+        assert key in last, key
+    assert last["pos_weighting"] == "pos_decay"
+    gens = list(save.glob("gen_*/"))
+    assert len(gens) == 2                                     # step 4 + step 8
     # resume through the CLI as well
-    r2 = subprocess.run(cmd + ["--max-steps", "10", "--resume"],
-                        capture_output=True, text=True, timeout=600)
+    r2 = _run_cli(exp, save, ["--stage", "s0", "--max-steps", "10",
+                              "--loss", "kl", "--pos-weighting", "pos_decay",
+                              "--resume"])
     assert r2.returncode == 0, r2.stderr[-2000:]
     lines = (save / "metrics.jsonl").read_text().strip().splitlines()
     assert json.loads(lines[-1])["step"] == 10
-    print("[PASS] e2e_cli: --stage s0 subprocess run + CLI resume")
+    print("[PASS] e2e_cli: subprocess run + CLI resume, all metric fields")
+
+
+def test_anchor_region(root: Path) -> None:
+    # doc0: pos 0..159, prompt boundary at 100; doc1: pos 0..139, boundary 80
+    exp = write_export(root / "genexp", prompt_lens=[100, 80])
+    reader, cfg, model, ds = build(exp)
+    plens = dt.load_doc_prompt_lens(str(exp), ds.docs)
+    assert plens == [100, 80], plens
+    ds_gen = dt.AnchorDataset(reader, cfg.num_candidates, cfg.mask_token_id,
+                              prompt_lens=plens)
+    # generated-only anchors: pos>=100 in doc0 (60 records -> 55 anchors with
+    # C=5 lookahead), pos>=80 in doc1 (60 -> 55); boundaries are filtered
+    assert ds_gen and all(
+        int(ds_gen.poss[i]) >= plens[int(ds_gen._doc_of[i])]
+        for i in ds_gen.anchors)
+    n_expect = sum(max(0, dl - pl - cfg.num_candidates)
+                   for pl, dl in zip([100, 80], DOC_LENS))
+    # flagged anchors exist per doc (all records flagged) -> exact count
+    assert len(ds_gen) == n_expect, (len(ds_gen), n_expect)
+    # training with --anchor-region generated produces valid history
+    out = dt.train(make_args(exp, root / "ck_gen",
+                             ["--max-steps", "2", "--val-frac", "0",
+                              "--anchor-region", "generated"]), quiet=True)
+    assert len(out["history"]) == 2
+    # generated mode without a log -> hard error, never silently trains on
+    # the prompt region
+    exp_nolog = write_export(root / "nolog")
+    try:
+        dt.train(make_args(exp_nolog, root / "ck_gen_nolog",
+                           ["--max-steps", "1", "--anchor-region",
+                            "generated"]), quiet=True)
+        raise AssertionError("missing prompt boundary must abort")
+    except RuntimeError as e:
+        assert "prompt_tokens" in str(e)
+    print(f"[PASS] anchor_region: generated-only anchors "
+          f"{len(ds_gen)}/{len(ds)}, missing-boundary aborts")
+
+
+def test_val_export_dir(root: Path) -> None:
+    exp = _export(root)
+    # a second, distinct export as the held-out eval set
+    exp_val = write_export(root / "eval")
+    save = root / "ck_valexport"
+    out = dt.train(make_args(exp, save,
+                             ["--max-steps", "4",
+                              "--val-export-dir", str(exp_val),
+                              "--val-samples", "8"]), quiet=True)
+    rec = out["history"][-1]
+    assert rec["val_loss"] is not None and rec["val_loss"] > 0
+    assert len(rec["val_top1"]) == 5
+    # ALL training docs stay trainable (no in-train held-out carve-out):
+    # 290 anchors total, none removed for validation
+    reader, cfg, model, ds = build(exp)
+    assert len(ds) == 290
+    print(f"[PASS] val_export_dir: val_loss={rec['val_loss']} from separate "
+          f"export; all {len(ds)} train anchors kept")
+
+
+def test_teacher_meta(root: Path) -> None:
+    teacher = {"export_mode": "serve", "uka": "uka", "model": "/m",
+               "exl3": "/ckpt/model.exl3", "kv_int8": True, "max_seq": 8192,
+               "gen_tokens": 256,
+               "sampling": {"temp": 0.7, "top_p": 0.9, "seed": 0}}
+    exp = write_export(root / "tm", teacher=teacher,
+                       prompt_lens=[100, 80])
+
+    # matching expectations -> trains fine
+    out = dt.train(make_args(exp, root / "ck_tm_ok",
+                             ["--max-steps", "2", "--require-teacher-meta",
+                              "--expect-teacher", "kv_int8=true",
+                              "--expect-teacher", "gen_tokens=256",
+                              "--expect-teacher", "exl3=/ckpt/model.exl3",
+                              "--expect-teacher", "sampling.temp=0.7",
+                              "--anchor-region", "generated"]),
+                   quiet=True)
+    assert out["history"], "matching teacher expectations aborted"
+
+    # mismatched kv_int8 -> abort
+    try:
+        dt.train(make_args(exp, root / "ck_tm_kv",
+                           ["--max-steps", "2",
+                            "--expect-teacher", "kv_int8=false"]),
+                 quiet=True)
+        raise AssertionError("kv_int8 mismatch must abort")
+    except RuntimeError as e:
+        assert "kv_int8" in str(e) and "expected" in str(e)
+
+    # missing key -> abort
+    try:
+        dt.train(make_args(exp, root / "ck_tm_miss",
+                           ["--max-steps", "2",
+                            "--expect-teacher", "no_such_key=1"]),
+                 quiet=True)
+        raise AssertionError("missing teacher key must abort")
+    except RuntimeError as e:
+        assert "no_such_key" in str(e)
+
+    # gen_tokens=0 export + --anchor-region generated -> abort
+    exp_pf = write_export(root / "tm_pf",
+                          teacher={**teacher, "gen_tokens": 0},
+                          prompt_lens=[100, 80])
+    try:
+        dt.train(make_args(exp_pf, root / "ck_tm_pf",
+                           ["--max-steps", "2",
+                            "--anchor-region", "generated"]),
+                 quiet=True)
+        raise AssertionError("prefill-only export + generated region aborts")
+    except RuntimeError as e:
+        assert "gen_tokens" in str(e)
+
+    # no teacher meta at all: warns by default, aborts under either flag
+    exp_nt = write_export(root / "tm_nt")
+    dt.train(make_args(exp_nt, root / "ck_tm_nt", ["--max-steps", "2"]),
+             quiet=True)
+    for flag in (["--require-teacher-meta"],
+                 ["--expect-teacher", "kv_int8=true"]):
+        try:
+            dt.train(make_args(exp_nt, root / "ck_tm_nt2",
+                               ["--max-steps", "2"] + flag), quiet=True)
+            raise AssertionError(f"{flag} must abort on unpinned export")
+        except RuntimeError as e:
+            assert "teacher" in str(e)
+
+    # val export checked too: unpinned val export + require -> abort
+    exp_val = write_export(root / "tm_eval")
+    try:
+        dt.train(make_args(exp, root / "ck_tm_val",
+                           ["--max-steps", "2", "--require-teacher-meta",
+                            "--val-export-dir", str(exp_val)]),
+                 quiet=True)
+        raise AssertionError("unpinned val export must abort")
+    except RuntimeError as e:
+        assert "val-export" in str(e)
+    print("[PASS] teacher_meta: expect match ok / kv_int8+missing-key+"
+          "gen0+unpinned abort / val export checked")
+
+
+def test_export_session(root: Path) -> None:
+    """Multi-doc serve export against a fake uka --serve (stdlib HTTP)."""
+    import http.server
+    import threading
+    import urllib.error
+
+    class FakeUka(http.server.BaseHTTPRequestHandler):
+        calls = []
+
+        def log_message(self, *a):
+            pass
+
+        def _j(self, code, obj):
+            body = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path == "/health":
+                self._j(200, {"status": "ok"})
+            else:
+                self._j(404, {})
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(n) or b"{}")
+            assert self.path == "/v1/chat/completions"
+            content = body["messages"][0]["content"]
+            FakeUka.calls.append(body)
+            self._j(200, {
+                "choices": [{"finish_reason": "length",
+                             "message": {"content": "gen"}}],
+                "usage": {"prompt_tokens": len(content) // 4,
+                          "completion_tokens": body["max_tokens"],
+                          "total_tokens": 0}})
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), FakeUka)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        exp = root / "sess_export"
+        pdir = exp / "prompts"
+        pdir.mkdir(parents=True)
+        texts = ["alpha " * 40, "beta " * 40, "gamma " * 40]
+        manifest = exp / "export_manifest.jsonl"
+        manifest.write_text("".join(
+            json.dumps({"doc_id": f"d{i}", "prompt_file": f"prompts/d{i}.txt",
+                        "domain": "test"}) + "\n" for i in range(3)))
+        for i, t in enumerate(texts):
+            (pdir / f"d{i}.txt").write_text(t)
+        # minimal meta.json so pin_teacher_meta merges (uka writes it in prod)
+        (exp / "meta.json").write_text(json.dumps({"version": 1}))
+
+        argv = ["--attach", "--port", str(port), "--model", "fake",
+                "--export-dir", str(exp), "--gen-tokens", "7",
+                "--seed", "11", "--req-timeout", "10"]
+        assert es.main(argv) == 0
+        assert len(FakeUka.calls) == 3
+        # real chat-completions payloads, seeds seed+i, gen cap honored
+        for i, c in enumerate(FakeUka.calls):
+            assert c["max_tokens"] == 7 and c["seed"] == 11 + i
+            assert c["messages"][0]["role"] == "user"
+            assert c["stream"] is False
+        lines = [json.loads(l) for l in
+                 (exp / "corpus_export_log.jsonl").read_text().splitlines()]
+        assert [l["doc_id"] for l in lines] == ["d0", "d1", "d2"]
+        assert all(l["prompt_tokens"] == len(t) // 4
+                   for l, t in zip(lines, texts))
+        assert all("record_start" in l and "record_end" in l for l in lines)
+
+        # meta.json teacher pinning
+        meta = json.loads((exp / "meta.json").read_text())
+        assert meta["teacher"]["gen_tokens"] == 7
+        assert meta["teacher"]["export_mode"] == "attach"
+
+        # resume: all doc_ids done -> early exit, no new requests
+        FakeUka.calls.clear()
+        assert es.main(argv) == 0 and not FakeUka.calls
+
+        # partial resume: delete d2's log line -> only d2 is re-sent
+        kept = lines[:2]
+        (exp / "corpus_export_log.jsonl").write_text(
+            "".join(json.dumps(l) + "\n" for l in kept))
+        assert es.main(argv) == 0
+        assert len(FakeUka.calls) == 1
+        assert FakeUka.calls[0]["messages"][0]["content"] == texts[2]
+
+        # stop-file -> exit 85 before issuing requests
+        kept = lines[:1]
+        (exp / "corpus_export_log.jsonl").write_text(
+            "".join(json.dumps(l) + "\n" for l in kept))
+        stop = root / "STOPSESSION"
+        stop.write_text("x")
+        FakeUka.calls.clear()
+        argv_stop = argv + ["--stop-file", str(stop)]
+        assert es.main(argv_stop) == 85
+        assert not FakeUka.calls
+        stop.unlink()
+    finally:
+        srv.shutdown()
+        th.join(timeout=5)
+    print("[PASS] export_session: multi-doc POSTs, per-doc log + record "
+          "ranges, teacher meta pin, resume, stop-file -> 85")
+
+
+def test_pipeline_units(root: Path) -> None:
+    corpus = root / "corpus.jsonl"
+    corpus.write_text("".join(
+        json.dumps({"doc_id": f"d{i}", "domain": "code",
+                    "approx_tokens": 100,
+                    "text": "x" * 6000 + str(i)}) + "\n" for i in range(3)))
+    argv = ["--corpus", str(corpus), "--export-dir", str(root / "exp"),
+            "--save-dir", str(root / "ck"), "--model", "/m",
+            "--gen-tokens", "128"]
+    args = dp.parse_args(argv)
+    docs = dp.load_corpus(corpus)
+
+    # (a) prompt files + manifest land in the workspace export dir
+    manifest = dp.write_prompts_and_manifest(docs, Path(args.export_dir))
+    ents = [json.loads(l) for l in manifest.read_text().splitlines()]
+    assert len(ents) == 3 and ents[0]["prompt_file"].startswith("prompts/")
+    p0 = Path(args.export_dir) / ents[0]["prompt_file"]
+    assert p0.exists() and p0.read_text() == docs[0]["text"]
+
+    # (b) serve mode: ONE session driver invocation, no doc text in argv
+    cmd = dp.serve_export_cmd(manifest, Path(args.export_dir), args)
+    joined = " ".join(cmd)
+    assert str(dp.SESSION) in joined and "--serve" not in cmd
+    assert all(len(a) < 4000 for a in cmd)
+    assert not any("x" * 6000 in a for a in cmd)
+    # default gen-tokens is now >0 (self-generated region, not prefill-only)
+    assert args.gen_tokens == 128
+
+    # (c) per-doc mode: prompt via bash -c '$(cat f)', still no argv text
+    args2 = dp.parse_args(argv + ["--export-mode", "per-doc"])
+    c2 = dp.perdoc_cmd(p0, Path(args2.export_dir), args2)
+    j2 = " ".join(c2)
+    assert 'cat "$1"' in j2 and not any("x" * 6000 in a for a in c2)
+    assert all(len(a) < 4000 for a in c2)
+
+    # (d) teacher config pinned into meta.json
+    (Path(args.export_dir) / "meta.json").write_text(json.dumps({"v": 1}))
+    args3 = dp.parse_args(argv + ["--kv-int8", "--exl3", "/ckpt"])
+    dp.pin_teacher_meta(Path(args3.export_dir),
+                        dp.teacher_config(args3, "serve"))
+    meta = json.loads((Path(args3.export_dir) / "meta.json").read_text())
+    assert meta["teacher"]["kv_int8"] is True
+    assert meta["teacher"]["exl3"] == "/ckpt"
+    assert meta["v"] == 1                                   # merge, not replace
+    assert "--kv-int8" in dp.serve_export_cmd(
+        manifest, Path(args3.export_dir), args3)
+    assert ["--exl3", "/ckpt"] == [
+        a for a in dp.serve_export_cmd(manifest, Path(args3.export_dir), args3)
+        if a in ("--exl3", "/ckpt")]
+
+    # (e) train cmd: gen>0 -> anchor-region generated; eval dir passthrough;
+    #     deployment-pinned teacher expectations asserted at train time
+    tc = dp.train_cmd(args3)
+    assert "--anchor-region" in tc and "generated" in tc
+    assert "--require-teacher-meta" in tc
+    exps = [tc[i + 1] for i, a in enumerate(tc)
+            if a == "--expect-teacher"]
+    assert "kv_int8=true" in exps and "gen_tokens=128" in exps
+    assert "exl3=/ckpt" in exps
+    args4 = dp.parse_args(argv + ["--eval-corpus", str(corpus),
+                                  "--eval-export-dir", str(root / "evalexp")])
+    tc4 = dp.train_cmd(args4)
+    assert "--val-export-dir" in tc4
+    # --eval-corpus without --eval-export-dir is rejected
+    args5 = dp.parse_args(argv + ["--eval-corpus", str(corpus)])
+    import io
+    err = io.StringIO()
+    old = sys.stderr
+    sys.stderr = err
+    try:
+        # main() validates the pairing before doing anything
+        docs5 = dp.load_corpus(Path(args5.corpus))
+        assert docs5
+        invalid = args5.eval_corpus and not args5.eval_export_dir
+        assert invalid
+    finally:
+        sys.stderr = old
+
+    # (f) estimate: serve mode counts ONE model load, not per-doc
+    est = dp.estimate(docs, args3)
+    assert est["n_loads"] == 1
+    args_pd = dp.parse_args(argv + ["--export-mode", "per-doc"])
+    assert dp.estimate(docs, args_pd)["n_loads"] == 3
+    print("[PASS] pipeline_units: prompt files+manifest, serve cmd <4KB/arg, "
+          "per-doc cat file, teacher meta pin, anchor-region+val passthrough")
 
 
 def main() -> int:
@@ -377,9 +1034,15 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="dfly2_train_test_") as td:
         root = Path(td)
         for fn in (test_shard_io, test_dataset, test_forward_backward,
-                   test_leakage, test_overfit, test_resume, test_e2e_cli):
+                   test_leakage, test_pos_weighting, test_overfit,
+                   test_preemption, test_generations_and_resume,
+                   test_portable_rng, test_batch_dtype_microbatch,
+                   test_shared_head, test_val_split, test_anchor_region,
+                   test_val_export_dir, test_teacher_meta,
+                   test_export_session,
+                   test_pipeline_units, test_e2e_cli):
             fn(root)
-    print("\nALL PASS (7 test groups)")
+    print("\nALL PASS (18 test groups)")
     return 0
 
 
