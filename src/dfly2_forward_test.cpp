@@ -115,6 +115,49 @@ bool mkdirs(const std::string& d) {
     return std::filesystem::create_directories(d, ec) || std::filesystem::exists(d, ec);
 }
 
+// Minimal .npy v1.0 writer (C-order, little-endian) for the proto-parity
+// fixture — scripts/dfly2_parity_check.py consumes these with np.load.
+bool write_npy(const std::string& path, const char* descr,
+               const std::vector<int64_t>& shape, const void* data, size_t bytes) {
+    std::string dict = "{'descr': '";
+    dict += descr;
+    dict += "', 'fortran_order': False, 'shape': (";
+    for (size_t i = 0; i < shape.size(); ++i) {
+        if (i) dict += ", ";
+        dict += std::to_string(shape[i]);
+    }
+    if (shape.size() == 1) dict += ",";
+    dict += "), }";
+    // header: magic(6) + ver(2) + hlen(2) + dict, padded to 64-byte multiple
+    size_t total = 10 + dict.size() + 1;
+    const size_t pad = (64 - total % 64) % 64;
+    dict += std::string(pad, ' ');
+    dict += '\n';
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    const char magic[8] = {'\x93', 'N', 'U', 'M', 'P', 'Y', 1, 0};
+    const uint16_t hlen = uint16_t(dict.size());
+    bool ok = std::fwrite(magic, 1, 8, f) == 8 &&
+              std::fwrite(&hlen, 2, 1, f) == 1 &&
+              std::fwrite(dict.data(), 1, dict.size(), f) == dict.size() &&
+              (bytes == 0 || std::fwrite(data, 1, bytes, f) == bytes);
+    std::fclose(f);
+    return ok;
+}
+
+bool write_npy_f32(const std::string& path, const std::vector<float>& v,
+                   const std::vector<int64_t>& shape) {
+    return write_npy(path, "<f4", shape, v.data(), v.size() * sizeof(float));
+}
+bool write_npy_i32(const std::string& path, const std::vector<int32_t>& v,
+                   const std::vector<int64_t>& shape) {
+    return write_npy(path, "<i4", shape, v.data(), v.size() * sizeof(int32_t));
+}
+bool write_npy_u8(const std::string& path, const std::vector<uint8_t>& v,
+                  const std::vector<int64_t>& shape) {
+    return write_npy(path, "|u1", shape, v.data(), v.size());
+}
+
 // Tiny forward geometry: 2 student layers, 2 paired layers, B=4 (anchor+3).
 uka::Dfly2Config test_cfg() {
     uka::Dfly2Config c{};
@@ -268,8 +311,9 @@ std::vector<float> oracle_forward(const uka::Dfly2Checkpoint& ck,
         sel.tile_size = tile_size_oracle;
         std::vector<int32_t> pos;
         int n_ctx = 0;
-        if (sel.n_tiles > 0 && kv.len > 0) {
-            pos.resize(size_t(sel.n_tiles) * size_t(sel.tile_size));
+        if ((sel.n_tiles > 0 || sel.local_tiles > 0) && kv.len > 0) {
+            const int cap = (sel.n_tiles + sel.local_tiles) * sel.tile_size;
+            pos.resize(size_t(cap));
             n_ctx = uka::dfly2_expand_sparse_positions(sel, kv.len, pos.data(), int(pos.size()));
         }
         const int64_t hs = kv.head_stride ? kv.head_stride : int64_t(kv.len) * hd;
@@ -670,9 +714,119 @@ bool test_edges(const std::string& dir) {
     return ok;
 }
 
+// ---------------------------------------------------------------------------
+// Proto-parity fixture dump (--dump <dir>)
+// ---------------------------------------------------------------------------
+// Writes the checkpoint (model.safetensors), every forward input (block ids/
+// positions, per-layer committed KV + visibility mask, anchor hidden, taps)
+// and the host forward's reference logits as .npy + meta.json. The numpy
+// twin of scripts/dfly2_student_proto.py in scripts/dfly2_parity_check.py
+// must reproduce logits.npy within tolerance — the done criterion for the
+// draft-forward work.
+bool dump_parity_fixture(const std::string& dir) {
+    uka::Dfly2Config c = test_cfg();
+    c.local_tiles = 2;                 // exercise the forced local window union
+    if (!mkdirs(dir) || !write_ckpt(dir, c, 77, true)) return false;
+    uka::Dfly2Checkpoint ck;
+    if (!load_ckpt(dir, c, ck)) return false;
+
+    const int len = 20, anchor_pos = 15;
+    Ctx x = make_ctx(c, len, anchor_pos, 88);
+    // Per-layer sparse selections that genuinely differ from the local
+    // window: layer 0 picks tiles {0,3} (pos 0-3,12-15), layer 1 tile {1}
+    // (pos 4-7). Local window adds pos 8..15 to both.
+    const int32_t sel0[] = {0, 3}, sel1[] = {1};
+    x.idx[0].tile_ids = sel0; x.idx[0].n_tiles = 2;
+    x.idx[1].tile_ids = sel1; x.idx[1].n_tiles = 1;
+    x.idx[0].local_tiles = c.local_tiles;
+    x.idx[1].local_tiles = c.local_tiles;
+
+    auto ah = std::vector<float>(size_t(c.hidden_size));
+    auto taps = std::vector<float>(5 * size_t(c.hidden_size));
+    Lcg g(99);
+    for (auto& v : ah)   v = float(int(g.next() % 33) - 16) / 8.0f;
+    for (auto& v : taps) v = float(int(g.next() % 33) - 16) / 8.0f;
+
+    uka::Dfly2DraftInput in{};
+    in.anchor_token = 3;
+    in.anchor_pos = anchor_pos;
+    in.anchor_hidden = ah.data();
+    in.taps = taps.data();
+
+    uka::Dfly2DraftOutput out;
+    std::string err;
+    if (!uka::dfly2_draft_forward(ck, x.dctx, in, out, err, true)) {
+        std::printf("  forward failed: %s\n", err.c_str());
+        return false;
+    }
+
+    // Expanded per-layer ctx visibility over the committed rows 0..len-1
+    // (positions > anchor exist in the arrays, masked out like a real cache).
+    std::vector<uint8_t> mask[2];
+    for (int p = 0; p < 2; ++p) {
+        mask[p].assign(size_t(len), 0);
+        const int cap = (x.idx[p].n_tiles + x.idx[p].local_tiles) * c.tile_size;
+        auto pos = std::vector<int32_t>(size_t(cap));
+        const int np = uka::dfly2_expand_sparse_positions(x.idx[p], len, pos.data(), cap);
+        if (np < 0) return false;
+        for (int i = 0; i < np; ++i) mask[p][size_t(pos[size_t(i)])] = 1;
+    }
+    const int64_t H = c.hidden_size, n_kv = c.n_kv_heads, hd = c.head_dim;
+    bool ok = true;
+    for (int p = 0; p < 2; ++p) {
+        auto kf = std::vector<float>(x.k[p].size());
+        auto vf = std::vector<float>(x.v[p].size());
+        for (size_t i = 0; i < kf.size(); ++i) kf[i] = uka::dfly2_f16_to_f32(x.k[p][i]);
+        for (size_t i = 0; i < vf.size(); ++i) vf[i] = uka::dfly2_f16_to_f32(x.v[p][i]);
+        const std::string pp = dir + "/ctx" + std::to_string(p) + "_";
+        ok &= write_npy_f32(pp + "k.npy", kf, {n_kv, len, hd});
+        ok &= write_npy_f32(pp + "v.npy", vf, {n_kv, len, hd});
+        ok &= write_npy_u8(pp + "mask.npy", mask[p], {len});
+    }
+    std::vector<int32_t> ids(size_t(c.block_size), int32_t(c.mask_token_id));
+    ids[0] = in.anchor_token;
+    std::vector<int32_t> poss(size_t(c.block_size));
+    for (int r = 0; r < c.block_size; ++r) poss[size_t(r)] = anchor_pos + r;
+    ok &= write_npy_i32(dir + "/input_ids.npy", ids, {c.block_size});
+    ok &= write_npy_i32(dir + "/positions.npy", poss, {c.block_size});
+    ok &= write_npy_f32(dir + "/anchor_hidden.npy", ah, {H});
+    ok &= write_npy_f32(dir + "/taps.npy", taps, {5, H});
+    ok &= write_npy_f32(dir + "/logits.npy", out.logits, {c.block_size - 1, c.vocab_size});
+
+    char meta[1024];
+    std::snprintf(meta, sizeof(meta),
+        "{\n"
+        "  \"hidden_size\": %d, \"inter_size\": %d, \"num_layers\": %d,\n"
+        "  \"num_q_heads\": %d, \"num_kv_heads\": %d, \"head_dim\": %d,\n"
+        "  \"rope_dim\": %d, \"rope_theta\": %.9g, \"rms_eps\": %.9g,\n"
+        "  \"vocab_size\": %d, \"mask_token_id\": %d, \"block_rows\": %d,\n"
+        "  \"n_pairs\": %d, \"tile_size\": %d, \"local_tiles\": %d,\n"
+        "  \"block_mode\": \"%s\", \"gated_attention\": true,\n"
+        "  \"use_tap_fc\": true, \"use_mtp_fusion\": true,\n"
+        "  \"use_hidden_correction\": true, \"anchor_pos\": %d\n"
+        "}\n",
+        c.hidden_size, c.inter_size, c.n_layers, c.n_q_heads, c.n_kv_heads,
+        c.head_dim, c.rope_dim, double(c.rope_theta), double(c.rms_eps),
+        c.vocab_size, c.mask_token_id, c.block_size, x.dctx.n_pairs,
+        c.tile_size, c.local_tiles, c.causal_block_mask ? "causal" : "bidirectional",
+        anchor_pos);
+    FILE* f = std::fopen((dir + "/meta.json").c_str(), "wb");
+    ok &= f && std::fwrite(meta, 1, std::strlen(meta), f) == std::strlen(meta);
+    if (f) std::fclose(f);
+    return ok;
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 3 && std::string(argv[1]) == "--dump") {
+        if (!dump_parity_fixture(argv[2])) {
+            std::printf("FAILED: parity fixture dump\n");
+            return 1;
+        }
+        std::printf("parity fixture written to %s\n", argv[2]);
+        return 0;
+    }
     const std::string root = "dfly2_forward_test_out";
     std::error_code ec;
     std::filesystem::remove_all(root, ec);

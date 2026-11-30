@@ -191,6 +191,8 @@ void UkaEngine::unload() {
             repack_tmp_ = nullptr;
             repack_tmp_cap_ = 0;
         }
+        dfly2_gpu_release(dfly2_gpu_);
+        dfly2_gpu_ready_ = false;
         for (void* p : vram_allocs_) hipFree(p);
     }
     vram_allocs_.clear();
@@ -2815,8 +2817,11 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
 
     *s_pos_ = cur_pos_;
 
-    if (dfly2_exporter_) {
+    if (dfly2_exporter_ || dfly2_ckpt_.loaded) {
         dfly2_dec_tile_cnt_[0] = dfly2_dec_tile_cnt_[1] = dfly2_dec_tile_cnt_[2] = 0;
+        // A plain decode refreshes d_mixed_/d_dflash_cap_ — they become the
+        // freshest anchor inputs again (verify-retained copies are stale).
+        dfly2_anchor_valid_ = false;
     }
 
     // Precompute PLE embedding on CPU (takes ~5 us) and upload async
@@ -2970,6 +2975,14 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
         total_hot += k_hot; total_cold += k_cold;
         kernels::launch_moe_combine_and_gr_write(d_sh_out_, d_hot_out_, dev0_ptr(s_cold_out_),
                                                  k_hot > 0, k_cold > 0, d_inject_, d_R_, H, hc, ps);
+        if (d_dflash_cap_) {
+            // Same 5-tap stream-mean capture as the EXL3 branch above — feeds
+            // the DFly2 student's tap fusion on non-EXL3 targets.
+            const int dslot = DFlash2Drafter::tap_slot_for_layer(l);
+            if (dslot >= 0) {
+                kernels::launch_dflash2_stream_mean(d_R_, d_dflash_cap_, 1, H, dslot, 5, ps);
+            }
+        }
         if (prof) { spin_wait(ps, ev_primary_); t_moe_wait += now_ms() - tp1; }
     }
 
@@ -5975,7 +5988,8 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
             kernels::launch_q8_32_add_to_fp32(vb_sh_out_, to_d0(vs_cold_q8), to_d0(vs_cold_sc), T * H, ps);
         }
         kernels::launch_gr_write_batch(vb_R_, vb_sh_out_, vb_inj_, T, H, hc, ps);
-        if (dflash2_.is_loaded()) {
+        if (dflash2_.is_loaded() ||
+            (dfly2_ckpt_.loaded && dfly2_ckpt_.cfg.has_tap_fusion)) {
             const int dslot = DFlash2Drafter::tap_slot_for_layer(l);
             if (dslot >= 0) {
                 kernels::launch_dflash2_stream_mean(vb_R_, v_dflash_cap_, T, H, dslot, 5, ps);
@@ -6566,7 +6580,8 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
         kernels::launch_moe_combine_and_gr_write_batch(vb_sh_out_, hot16, cold16,
                                                        to_d0(sh_flags), vb_inj_, vb_R_, T, H, hc, ps);
         dbg_dump_r("lin", l, "ffn", vb_R_, T, hc_dim, ps);
-        if (dflash2_.is_loaded()) {
+        if (dflash2_.is_loaded() ||
+            (dfly2_ckpt_.loaded && dfly2_ckpt_.cfg.has_tap_fusion)) {
             const int dslot = DFlash2Drafter::tap_slot_for_layer(l);
             if (dslot >= 0) {
                 kernels::launch_dflash2_stream_mean(vb_R_, v_dflash_cap_, T, H, dslot, 5, ps);
@@ -7280,7 +7295,8 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         kernels::launch_moe_combine_and_gr_write_batch(vb_sh_out_, hot16, cold16,
                                                        to_d0(sh_flags), vb_inj_, vb_R_, N, H, hc, ps);
         dbg_dump_r("tree", l, "ffn", vb_R_, N, hc_dim, ps);
-        if (dflash2_.is_loaded()) {
+        if (dflash2_.is_loaded() ||
+            (dfly2_ckpt_.loaded && dfly2_ckpt_.cfg.has_tap_fusion)) {
             const int dslot = DFlash2Drafter::tap_slot_for_layer(l);
             if (dslot >= 0) {
                 kernels::launch_dflash2_stream_mean(vb_R_, v_dflash_cap_, N, H, dslot, 5, ps);
@@ -8009,7 +8025,6 @@ bool UkaEngine::speculative_step_dfly2(int32_t cur_tok, std::vector<int32_t>& ou
     const int pos0  = cur_pos_;
     const int H     = int(cfg.embedding_length);
     const int hc    = int(cfg.hc_count);
-    const int hc_dim = H * hc;
     const int n_kv  = int(cfg.head_count_kv);
     const int hd    = int(cfg.key_length);
     const int avail = max_seq_ - cur_pos_;
@@ -8029,7 +8044,10 @@ bool UkaEngine::speculative_step_dfly2(int32_t cur_tok, std::vector<int32_t>& ou
     Dfly2QsaKvView kv[kDfly2Pairs];
     Dfly2SparseIndex idx[kDfly2Pairs];
     std::vector<int32_t> dense_tiles[kDfly2Pairs];
-    if (kv_len > 0) {
+    // Host staging is only for the CPU reference path — the GPU path reads the
+    // caches zero-copy. (dfly2_gpu_ready_ implies !kv_int8_; the host path
+    // dequantizes through dfly2_fetch_kv either way.)
+    if (kv_len > 0 && !dfly2_gpu_ready_) {
         dfly2_h_kv_.resize(size_t(kDfly2Pairs) * 2 * n_kv * size_t(slab));
         if (kv_int8_) {
             dfly2_h_kv_q8_.resize(size_t(slab));
@@ -8049,9 +8067,12 @@ bool UkaEngine::speculative_step_dfly2(int32_t cur_tok, std::vector<int32_t>& ou
     for (int i = 0; i < kDfly2Pairs; ++i) {
         idx[i].tile_size = dc.tile_size;
         idx[i].anchor_pos = pos0;
+        idx[i].local_tiles = dc.local_tiles;   // forced local window union
         if (dfly2_dec_tile_cnt_[i] > 0) {
-            // Index Share: reuse the selection the target indexer made for the
-            // last decoded token (design doc §2.4: ~90% overlap one step on).
+            // Index Share: the selection the target indexer made for the
+            // anchor (captured during the decode that produced it and
+            // retained across the verify pass — batched verify runs dense
+            // QSA and computes no selection; design doc §2.4).
             idx[i].tile_ids = dfly2_dec_tiles_[i];
             idx[i].n_tiles = dfly2_dec_tile_cnt_[i];
         } else if (kv_len > 0) {
@@ -8065,33 +8086,98 @@ bool UkaEngine::speculative_step_dfly2(int32_t cur_tok, std::vector<int32_t>& ou
         }
     }
 
-    // anchor_hidden = the target's final hidden of the last committed token
-    // (d_mixed_ holds it after every decode forward — same source the teacher
-    // export uses for rec.final_hidden).
+    // anchor_hidden = the target's final hidden (lm_head input) of the last
+    // committed token — retained from vb_mixed_[n_acc] after each verify
+    // accept, or d_mixed_ after a plain decode (same tensor the teacher
+    // export serializes as rec.final_hidden). pos0 == 0: no previous token.
+    // taps = the 5-tap stream-mean capture of the same token (retained from
+    // v_dflash_cap_ after verify accepts, or the decode-time d_dflash_cap_).
+    const float* anchor_hid_dev =
+        (dc.has_mtp_fusion && pos0 > 0)
+            ? (dfly2_anchor_valid_ ? dfly2_d_anchor_hid_ : d_mixed_) : nullptr;
+    const float* taps_dev =
+        (dc.has_tap_fusion && pos0 > 0)
+            ? (dfly2_anchor_valid_ ? dfly2_d_anchor_taps_ : d_dflash_cap_) : nullptr;
+    // The host path needs CPU copies; the GPU path consumes the device
+    // pointers directly.
     const float* anchor_hidden = nullptr;
-    if (dc.has_mtp_fusion) {
-        dfly2_h_mixed_.resize(size_t(H));
-        if (hipMemcpy(dfly2_h_mixed_.data(), d_mixed_, size_t(H) * sizeof(float),
-                      hipMemcpyDeviceToHost) != hipSuccess) {
-            err = "DFly2 anchor-hidden D2H failed";
-            return false;
+    const float* taps_host = nullptr;
+    if (!dfly2_gpu_ready_) {
+        if (anchor_hid_dev) {
+            dfly2_h_mixed_.resize(size_t(H));
+            if (hipMemcpy(dfly2_h_mixed_.data(), anchor_hid_dev,
+                          size_t(H) * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) {
+                err = "DFly2 anchor-hidden D2H failed";
+                return false;
+            }
+            anchor_hidden = dfly2_h_mixed_.data();
         }
-        anchor_hidden = dfly2_h_mixed_.data();
+        if (taps_dev) {
+            dfly2_h_anchor_taps_.resize(size_t(5) * H);
+            if (hipMemcpy(dfly2_h_anchor_taps_.data(), taps_dev,
+                          size_t(5) * H * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) {
+                err = "DFly2 anchor-taps D2H failed";
+                return false;
+            }
+            taps_host = dfly2_h_anchor_taps_.data();
+        }
     }
 
-    // ---- 2. Host draft forward ---------------------------------------------
-    Dfly2DraftContext dctx{};
-    dctx.kv = kv;
-    dctx.index = idx;
-    dctx.n_pairs = kDfly2Pairs;
-    Dfly2DraftInput din{};
-    din.anchor_token = cur_tok;
-    din.anchor_pos = pos0;
-    din.anchor_hidden = anchor_hidden;
-    // Tap fusion input: the 5-tap capture only runs under DFlash2, so the
-    // host path passes nullptr (fc(0) -> RMSNorm(0) = 0, an exact no-op).
+    // ---- 2. Draft forward (GPU path when staged, else host reference) ------
     Dfly2DraftOutput dout;
-    if (!dfly2_draft_forward(dfly2_ckpt_, dctx, din, dout, err)) return false;
+    if (dfly2_gpu_ready_) {
+        // Expand the sparse+local ctx position list per paired layer on host
+        // (cheap: <= ~4K ints) and upload; KV views are zero-copy.
+        Dfly2GpuPairCtx gctx[kDfly2Pairs];
+        std::vector<int32_t> hpos[kDfly2Pairs];
+        for (int i = 0; i < kDfly2Pairs; ++i) {
+            const int l = kDfly2PairedLayers[i];
+            Dfly2SparseIndex sel = idx[i];
+            sel.anchor_pos = std::min(sel.anchor_pos, pos0);
+            hpos[i].resize(size_t(dfly2_gpu_.pos_cap_));
+            int np = 0;
+            if (kv_len > 0)
+                np = dfly2_expand_sparse_positions(sel, kv_len, hpos[i].data(), dfly2_gpu_.pos_cap_);
+            if (np < 0) {
+                // Dense fallback on a huge ctx can overflow pos_cap_ — degrade
+                // to the forced local window (the indexer-captured path, which
+                // is the norm, always fits).
+                sel.tile_ids = nullptr;
+                sel.n_tiles = 0;
+                np = dfly2_expand_sparse_positions(sel, kv_len, hpos[i].data(), dfly2_gpu_.pos_cap_);
+                if (np < 0) { err = "DFly2 ctx position overflow"; return false; }
+            }
+            if (np > 0 &&
+                hipMemcpy(dfly2_gpu_.d_pos_[i], hpos[i].data(), size_t(np) * sizeof(int32_t),
+                          hipMemcpyHostToDevice) != hipSuccess) {
+                err = "DFly2 ctx-pos H2D failed";
+                return false;
+            }
+            gctx[i].k = k_cache_[l];
+            gctx[i].v = v_cache_[l];
+            gctx[i].head_stride = int64_t(max_seq_) * hd;
+            gctx[i].seq_stride  = hd;
+            gctx[i].len = kv_len;
+            gctx[i].pos = dfly2_gpu_.d_pos_[i];
+            gctx[i].n_pos = np;
+        }
+        dout.n_slots = dc.block_size - 1;
+        dout.top1_prob.resize(size_t(dout.n_slots));
+        if (!dfly2_gpu_forward(dfly2_gpu_, dc, gctx, kDfly2Pairs,
+                               cur_tok, pos0, anchor_hid_dev, taps_dev,
+                               dout.tokens, dout.top1_prob, err, ps)) return false;
+    } else {
+        Dfly2DraftContext dctx{};
+        dctx.kv = kv;
+        dctx.index = idx;
+        dctx.n_pairs = kDfly2Pairs;
+        Dfly2DraftInput din{};
+        din.anchor_token = cur_tok;
+        din.anchor_pos = pos0;
+        din.anchor_hidden = anchor_hidden;
+        din.taps = taps_host;
+        if (!dfly2_draft_forward(dfly2_ckpt_, dctx, din, dout, err)) return false;
+    }
 
     const int K = std::min(dout.n_slots, avail - 1);
     if (K <= 0) {
@@ -8166,6 +8252,20 @@ bool UkaEngine::speculative_step_dfly2(int32_t cur_tok, std::vector<int32_t>& ou
                          dfly2_step_cnt, n_acc, K, t3 - t0, t1 - t0, t2 - t1, t3 - t2);
             std::fflush(stderr);
         }
+    }
+    // Retain the accepted anchor row's final hidden + tap capture on device —
+    // they are the NEXT draft block's anchor_hidden/taps inputs (design doc
+    // §2.1 slot0). vb_mixed_[n_acc] is the lm_head input of the last accepted
+    // token; v_dflash_cap_[n_acc] its 5-tap stream-mean (captured by the
+    // broadened gate above when the checkpoint has tap fusion).
+    if (vb_mixed_ && dfly2_d_anchor_hid_) {
+        hipMemcpyAsync(dfly2_d_anchor_hid_, vb_mixed_ + size_t(n_acc) * H,
+                       size_t(H) * sizeof(float), hipMemcpyDeviceToDevice, ps);
+        if (dc.has_tap_fusion && dfly2_d_anchor_taps_ && v_dflash_cap_) {
+            hipMemcpyAsync(dfly2_d_anchor_taps_, v_dflash_cap_ + size_t(n_acc) * 5 * H,
+                           size_t(5) * H * sizeof(float), hipMemcpyDeviceToDevice, ps);
+        }
+        dfly2_anchor_valid_ = true;
     }
     out_n_draft = K;
     out_n_acc = n_acc;
@@ -8311,6 +8411,22 @@ bool UkaEngine::load_dfly2(const std::string& dir, std::string& err) {
     const Dfly2Config& dc = dfly2_ckpt_.cfg;
     // The draft block proposes block_size - 1 tokens; verify runs B rows.
     if (!init_verify_scratch(std::min(dc.block_size, kMaxVerifyT), err)) return false;
+    // Draft-input retention: device buffers holding the last committed
+    // token's final hidden + tap capture (filled by each verify accept).
+    if (!dfly2_d_anchor_hid_ &&
+        !alloc_vram(dfly2_d_anchor_hid_, size_t(dc.hidden_size), vram_allocs_, err)) return false;
+    if (dc.has_tap_fusion) {
+        if (!dfly2_d_anchor_taps_ &&
+            !alloc_vram(dfly2_d_anchor_taps_, size_t(5) * dc.hidden_size, vram_allocs_, err)) return false;
+        if (!d_dflash_cap_ &&
+            !alloc_vram(d_dflash_cap_, size_t(5) * dc.hidden_size, vram_allocs_, err)) return false;
+    }
+    // Optional zero-copy GPU student forward (UKA_DFLY2_GPU=1). Requires the
+    // fp16 KV caches — --kv-int8 keeps the dequantizing host path.
+    if (std::getenv("UKA_DFLY2_GPU") != nullptr && !kv_int8_) {
+        if (!dfly2_gpu_stage(dfly2_ckpt_, dfly2_gpu_, err)) return false;
+        dfly2_gpu_ready_ = true;
+    }
     std::fprintf(stderr,
                  "[uka] DFly2 drafter: %d layers H=%d Q=%d/KV=%d hd=%d %s head"
                  " (paired QSA {%d,%d,%d}, sparse %d+%d+%d tiles)\n",

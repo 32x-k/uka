@@ -60,6 +60,7 @@ add_library(uka_core STATIC
     src/dfly2_export.cpp
     src/dfly2_loader.cpp
     src/dfly2_draft.cpp
+    src/dfly2_draft_gpu.cpp
     src/hybridspec.cpp
     src/vision.cpp
     src/engine.cpp

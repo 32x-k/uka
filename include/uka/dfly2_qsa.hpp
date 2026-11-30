@@ -62,12 +62,16 @@ struct Dfly2QsaKvView {
 };
 
 // Sparse tile selection for one draft block (Index Share): tile ids picked by
-// the target indexer at the anchor position, in arbitrary order.
+// the target indexer at the anchor position, in arbitrary order. `local_tiles`
+// forces a local window union: the last local_tiles*tile_size positions <=
+// anchor_pos are always visible (matching the trainer's `ctx_local` window —
+// a no-op when the selection already covers them).
 struct Dfly2SparseIndex {
     const int32_t* tile_ids = nullptr;
-    int n_tiles    = 0;
-    int tile_size  = 32;
-    int anchor_pos = 0;             // context positions must be <= anchor_pos
+    int n_tiles     = 0;
+    int tile_size   = 32;
+    int anchor_pos  = 0;            // context positions must be <= anchor_pos
+    int local_tiles = 0;            // forced local window, in tiles (0 = off)
 };
 
 // Expand `sel` into sorted, de-duplicated token positions bounded by

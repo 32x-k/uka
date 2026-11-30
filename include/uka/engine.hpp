@@ -3,6 +3,7 @@
 #include "uka/checkpoint_cache.hpp"
 #include "uka/dflash2.hpp"
 #include "uka/dfly2_export.hpp"
+#include "uka/dfly2_gpu.hpp"
 #include "uka/dfly2_loader.hpp"
 #include "uka/dforktree.hpp"
 #include "uka/tree_spec.hpp"
@@ -183,7 +184,8 @@ public:
     // weight map. When no GPU drafter (DFlash2/MTP) is loaded,
     // speculative_step runs the host-reference draft forward
     // (src/dfly2_draft.cpp — paired-layer KV/Index Share via D2H staging);
-    // the zero-copy GPU path lands with the dfly2_qsa_ops.hip kernels.
+    // UKA_DFLY2_GPU=1 additionally stages weights on-device and runs the
+    // zero-copy GPU forward (src/dfly2_draft_gpu.cpp + dfly2_qsa_ops.hip).
     bool load_dfly2(const std::string& dfly2_dir, std::string& err);
     bool has_dfly2() const { return dfly2_ckpt_.loaded; }
     const Dfly2Checkpoint& dfly2() const { return dfly2_ckpt_; }
@@ -637,6 +639,26 @@ private:
 
     // ---- DFly2 native drafter checkpoint (--dfly2, host-side weight map) ----
     Dfly2Checkpoint dfly2_ckpt_;
+    // Draft-time input capture (design doc §5 / forward contract):
+    //   dfly2_d_anchor_hid_  [H]    — the target's final hidden (lm_head input)
+    //      of the last committed token, retained from vb_mixed_[n_acc] after
+    //      every verify accept; identical tensor to exported final_hidden.
+    //   dfly2_d_anchor_taps_ [5H]   — the same row's 5-tap stream-mean capture
+    //      (retained from v_dflash_cap_).
+    //   dfly2_dec_tiles_            — indexer tile selection at the anchor,
+    //      captured in forward_token and retained across the verify pass
+    //      (batched verify runs dense QSA and computes no selection).
+    //   Local window: unioned at expansion time (Dfly2SparseIndex::local_tiles).
+    //   dfly2_anchor_valid_ = false means "use the decode buffers (d_mixed_ /
+    //   d_dflash_cap_)" — cleared whenever a plain forward_token runs.
+    float* dfly2_d_anchor_hid_  = nullptr;
+    float* dfly2_d_anchor_taps_ = nullptr;
+    bool   dfly2_anchor_valid_  = false;
+    std::vector<float> dfly2_h_anchor_taps_;
+    // GPU student forward (UKA_DFLY2_GPU=1, fp16 KV caches only): staged
+    // weights + workspace; falls back to the host path when not staged.
+    Dfly2GpuState dfly2_gpu_;
+    bool dfly2_gpu_ready_ = false;
 
     // ---- DFly2 teacher export (--export-dfly2) ----
     std::unique_ptr<Dfly2ShardWriter> dfly2_exporter_;
