@@ -565,19 +565,24 @@ struct RoutedRows {
 template <int MaxRows, bool Rotated, class Emit>
 __device__ void expert_project_rows(Exl3Matrix w, RoutedRows x, int m,
                                     int k0, int k1, Emit emit) {
-  auto run = [&]<int Bits, int Rows>() {
+  auto run = [&]<int Bits, int Rows>(RoutedRows xr, int mm, auto em) {
     project_rows<Bits, Exl3Codebook::MUL1, Rows, Rotated>(
-        w, x, Rows == 1 ? 1 : m, k0, k1, emit);
+        w, xr, Rows == 1 ? 1 : mm, k0, k1, em);
   };
   auto dispatch = [&]<int Bits>() {
-    if (m == 1) return run.template operator()<Bits, 1>();
-    if (MaxRows == 4 || m <= 4) return run.template operator()<Bits, 4>();
-    if constexpr (MaxRows > 4) {
-      if (MaxRows == 8 || m <= 8) return run.template operator()<Bits, 8>();
-      if constexpr (MaxRows > 8) {
-        if (m <= 16) return run.template operator()<Bits, 16>();
-        run.template operator()<Bits, 32>();
-      }
+    if (m == 1) return run.template operator()<Bits, 1>(x, m, emit);
+    if (MaxRows == 4 || m <= 4) return run.template operator()<Bits, 4>(x, m, emit);
+    if (MaxRows == 8 || m <= 8) return run.template operator()<Bits, 8>(x, m, emit);
+    // m > 8: process row batches of <=8 — each row keeps the identical
+    // per-row K traversal and accumulation order as the single-pass kernel,
+    // so results are bitwise identical while register pressure stays at the
+    // Rows=8 level (the Rows=16/32 accumulators spilled to scratch).
+    for (int base_r = 0; base_r < m; base_r += 8) {
+      const int bm = min(8, m - base_r);
+      RoutedRows xr{x.base + (x.tokens ? 0 : size_t(base_r) * x.stride),
+                    x.tokens ? x.tokens + base_r : nullptr, x.stride};
+      auto em = [&](int i, float4 v) { emit(base_r + i, v); };
+      run.template operator()<Bits, 8>(xr, bm, em);
     }
   };
   if (w.half_k) dispatch.template operator()<5>();
