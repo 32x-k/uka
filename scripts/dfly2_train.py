@@ -123,6 +123,8 @@ PREEMPT_EXIT = 85            # scheduler-friendly "preempted, resume me" code
 
 
 def build_config(reader: Dfly2ShardReader, args) -> DFly2ProtoConfig:
+    if reader.has_taps and reader.meta.get("tap_layer_ids") != [5, 15, 25, 35, 45]:
+        raise ValueError("tap export must specify ordered tap_layer_ids [5, 15, 25, 35, 45]")
     mask_id = int(reader.meta.get("mask_token_id", args.mask_token_id))
     if not (0 <= mask_id < reader.vocab):
         raise ValueError(f"mask_token_id {mask_id} outside vocab {reader.vocab}")
@@ -860,9 +862,9 @@ def verify_head(model: DFly2StudentProto, reader: Dfly2ShardReader,
 #                                               <- DFlash2 layers.{j}.mlp.{gate,up,down}_proj.weight (BF16)
 #   student  layers.{i}.{input,post}_norm.weight  <- DFlash2 layers.{j}.{input,post_attention}_layernorm.weight
 #   student  fc.weight / hidden_norm.weight       <- DFlash2 fc.weight / hidden_norm.weight
-#   mtp_fusion / correction: random / zero-init (unchanged — design §2.3 col C)
-# where L_i = paired_qsa_layers[i] and j = argmin_j |dflash2_target_layer[j]
-# - L_i|  (depth-nearest drafter layer: {15,31,47} -> j {1,3,4}).
+#   final_norm.weight <- DFlash2 norm.weight
+#   mtp_fusion / correction: random / zero-init (native MTP import pending)
+# where L_i = paired_qsa_layers[i] and j is selected by --init-dflash2-layers.
 # --------------------------------------------------------------------------- #
 
 _GGML_TYPE_SIZES = {0: ("<f4", 1, 1), 1: ("<f2", 1, 1), 30: ("<u2", 1, 1),
@@ -955,7 +957,7 @@ def _find_gguf_shards(gguf: str | Path) -> list[Path]:
 
 def hybrid_init(model: DFly2StudentProto, cfg: DFly2ProtoConfig,
                 gguf: str | Path, dflash2: str | Path,
-                quiet: bool = False) -> list[str]:
+                quiet: bool = False, dflash2_layers=(0, 2, 4)) -> list[str]:
     """Warm-start trainable tensors from the target QSA weights (attention)
     and the DFlash2 drafter (MLP + layer norms + tap fc).  Returns the list
     of 'student_name <- source' lines actually applied."""
@@ -1002,16 +1004,9 @@ def hybrid_init(model: DFly2StudentProto, cfg: DFly2ProtoConfig,
     if dpath.is_dir():
         dpath = dpath / "model.safetensors"
     tensors, _meta = load_safetensors(dpath)
-    # depth-nearest drafter layer: drafter taps target {5,15,25,35,45}
-    taps_cfg = [5, 15, 25, 35, 45]
-    cfgj = Path(dflash2) / "config.json" if Path(dflash2).is_dir() else None
-    if cfgj and cfgj.exists():
-        tids = (json.loads(cfgj.read_text()).get("dflash_config", {})
-                .get("target_layer_ids"))
-        if tids:
-            taps_cfg = list(tids)
-    for i, L in enumerate(cfg.paired_qsa_layers):
-        j = min(range(len(taps_cfg)), key=lambda k: abs(taps_cfg[k] - L))
+    if len(dflash2_layers) != len(cfg.paired_qsa_layers) or any(j < 0 for j in dflash2_layers):
+        raise ValueError("--init-dflash2-layers must have one nonnegative index per student layer")
+    for i, j in enumerate(dflash2_layers):
         lay = model.layers[i]
         for sname, dname in (("mlp.gate_proj", "mlp.gate_proj"),
                              ("mlp.up_proj", "mlp.up_proj"),
@@ -1025,6 +1020,8 @@ def hybrid_init(model: DFly2StudentProto, cfg: DFly2ProtoConfig,
                 dst = getattr(lay, sname).weight
             copy_(dst, src, f"layers.{i}.{sname}.weight",
                   f"layers.{j}.{dname}.weight")
+    copy_(model.final_norm.weight, tensors["norm.weight"].float().numpy(),
+          "final_norm.weight", "norm.weight")
     if cfg.use_tap_fc:
         copy_(model.fc.weight,
               tensors["fc.weight"].float().numpy(), "fc.weight", "fc.weight")
@@ -1402,7 +1399,11 @@ def train(args, quiet: bool = False) -> dict:
             raise RuntimeError(
                 "--init hybrid needs --init-dflash2 (DFlash2 drafter dir "
                 "or model.safetensors)")
-        hybrid_init(model, cfg, gguf_src, args.init_dflash2, quiet)
+        try:
+            layers = tuple(int(x) for x in args.init_dflash2_layers.split(","))
+        except ValueError as e:
+            raise ValueError("--init-dflash2-layers must be comma-separated integers") from e
+        hybrid_init(model, cfg, gguf_src, args.init_dflash2, quiet, layers)
 
     # ---- anchor region: generated-only uses per-doc prompt boundaries
     # logged by the export session (corpus_export_log.jsonl).  Built before
@@ -1803,6 +1804,8 @@ def parse_args(argv=None):
     p.add_argument("--init-dflash2", default=None,
                    help="DFlash2 drafter dir (with model.safetensors + "
                    "config.json) or the .safetensors file")
+    p.add_argument("--init-dflash2-layers", default="0,2,4",
+                   help="comma-separated DFlash2 source layer for each student layer")
     p.add_argument("--loss", choices=["ce", "kl", "lk"], default="ce")
     p.add_argument("--pos-weighting", choices=["none", "pos_decay", "dpace"],
                    default="none",

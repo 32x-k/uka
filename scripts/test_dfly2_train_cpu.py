@@ -188,6 +188,7 @@ def write_export(root: Path, with_head: bool = True,
         "version": 1, "hidden_size": H, "paired_layers": PAIRED,
         "kv_heads": KV_HEADS, "head_dim": HEAD_DIM, "topk": TOPK,
         "tile_size": TILE, "vocab": VOCAB, "mask_token_id": MASK_ID,
+        "tap_layer_ids": [5, 15, 25, 35, 45],
         "indexer": {"tile": TILE, "sink": 8, "topk_tiles": 64,
                     "local": LOCAL_TILES}}
     if teacher is not None:
@@ -993,6 +994,7 @@ def test_hybrid_init(root: Path) -> None:
     dtns["fc.weight"] = torch.from_numpy(g.randn(128, 640).astype(np.float32))
     dtns["hidden_norm.weight"] = torch.from_numpy(
         np.ones(128, dtype=np.float32) * 0.7)
+    dtns["norm.weight"] = torch.from_numpy(np.full(128, 0.8, dtype=np.float32))
     ddir = root / "dflash2"
     ddir.mkdir()
     dt.save_safetensors(dtns, ddir / "model.safetensors")
@@ -1001,6 +1003,13 @@ def test_hybrid_init(root: Path) -> None:
 
     exp = write_export(root / "hyb")
     reader, cfg, model, _ds = build(exp)
+    reader.meta["tap_layer_ids"] = [15, 5, 25, 35, 45]
+    try:
+        dt.build_config(reader, make_args(exp, root / "bad_taps", []))
+        raise AssertionError("misordered taps accepted")
+    except ValueError as e:
+        assert "tap_layer_ids" in str(e)
+    reader.meta["tap_layer_ids"] = [5, 15, 25, 35, 45]
     rep = dt.hybrid_init(model, cfg, root / "qsa.gguf", ddir, quiet=True)
 
     # every mapped student tensor equals its source
@@ -1019,8 +1028,8 @@ def test_hybrid_init(root: Path) -> None:
                               torch.from_numpy(deq("attn_q_norm.weight")))
         assert torch.allclose(attn.k_norm.weight,
                               torch.from_numpy(deq("attn_k_norm.weight")))
-    # depth-nearest drafter layer: paired {15,31,47} -> j {1,3,4}
-    for i, j in ((0, 1), (1, 3), (2, 4)):
+    # Explicit default source layers {0,2,4}, independent of target taps.
+    for i, j in ((0, 0), (1, 2), (2, 4)):
         lay = model.layers[i]
         for sn, dn in (("mlp.gate_proj", "mlp.gate_proj"),
                        ("mlp.up_proj", "mlp.up_proj"),
@@ -1034,11 +1043,12 @@ def test_hybrid_init(root: Path) -> None:
     assert torch.allclose(model.fc.weight, dtns["fc.weight"])
     assert torch.allclose(model.hidden_norm.weight,
                           dtns["hidden_norm.weight"])
+    assert torch.allclose(model.final_norm.weight, dtns["norm.weight"])
     # untouched parts: correction.down stays 0, mtp gate stays 0
     assert float(model.correction.down_proj.weight.abs().max()) == 0.0
     assert float(model.mtp_fusion.gate.abs().max()) == 0.0
     # report is complete: 6 attn * 3 + 5 mlp/norm * 3 + fc + hidden_norm
-    assert len(rep) == 6 * len(PAIRED) + 5 * len(PAIRED) + 2
+    assert len(rep) == 6 * len(PAIRED) + 5 * len(PAIRED) + 3
 
     # --init hybrid end-to-end through train() (teacher meta supplies GGUF)
     teacher = {"model": str(root / "qsa.gguf"), "kv_int8": True,
@@ -1068,8 +1078,8 @@ def test_hybrid_init(root: Path) -> None:
         raise AssertionError("hybrid without dflash2 must abort")
     except RuntimeError as e:
         assert "init-dflash2" in str(e)
-    print(f"[PASS] hybrid_init: q8_0+GGUF round-trip, 35-tensor mapping, "
-          f"depth-nearest drafter j={{1,3,4}}, e2e train")
+    print(f"[PASS] hybrid_init: q8_0+GGUF round-trip, 36-tensor mapping, "
+          f"drafter j={{0,2,4}}, final norm, e2e train")
 
 
 def test_export_session(root: Path) -> None:
