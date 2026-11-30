@@ -152,6 +152,9 @@ public:
     // node budget including the root anchor (8/12/16, clamped to <=kMaxVerifyT).
     bool set_tree_spec(int nodes, std::string& err);
     bool tree_spec_enabled() const { return tree_spec_; }
+    // Accepted draft tokens that reached the path through a non-first-child
+    // fork (i.e. tokens a linear chain of first children could not propose).
+    int  tree_offspine_accepted() const { return tree_offspine_acc_; }
 
     // Configure Chinese token filter (--ban-zh soft penalty -8.0, --ban-zh-hard -inf, --ban-zh-jis2013 JIS X 0213)
     bool configure_zh_filter(bool hard_ban, bool use_jis2013, std::string& err);
@@ -611,6 +614,7 @@ private:
     void commit_tree_state(const TreeSpec& spec, int n_keep, int pos0, hipStream_t ps);
     DForkTreeBuilder dfork_;
     bool tree_spec_  = false;
+    int  tree_offspine_acc_ = 0;
     int  tree_nodes_ = 16;
     bool tree_ready_ = false;
     std::vector<float*> v_tree_gdn_;    // [n_layers] per-GDN-layer [scratch | u | packed]

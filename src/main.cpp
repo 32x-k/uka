@@ -296,6 +296,10 @@ int main(int argc, char** argv) {
                     tag, spec_steps, total_accepted, total_drafts,
                     100.0 * total_accepted / std::max(1, total_drafts),
                     double(total_accepted + spec_steps) / spec_steps);
+        if (engine.tree_spec_enabled())
+            std::printf("DForkTree off-spine: %d/%d accepted draft tokens reached via non-first-child forks (%.1f%%)\n",
+                        engine.tree_offspine_accepted(), total_accepted,
+                        100.0 * engine.tree_offspine_accepted() / std::max(1, total_accepted));
     }
     return 0;
 }

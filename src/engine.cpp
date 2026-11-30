@@ -7326,6 +7326,19 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
         node = next;
     }
     for (int r = 0; r < n_keep; ++r) path_toks[r] = spec.tokens[path[r]];
+    // Off-spine accounting: once the greedy walk descends to any child that
+    // is not the first-listed child of its parent, every later accepted token
+    // lives on a branch a first-child chain could never have proposed.
+    {
+        bool off = false;
+        for (int r = 1; r < n_keep; ++r) {
+            int fc = -1;
+            for (int c = 1; c < spec.n_nodes; ++c)
+                if (spec.parent[c] == path[r - 1]) { fc = c; break; }
+            if (path[r] != fc) off = true;
+            if (off) ++tree_offspine_acc_;
+        }
+    }
     if (dbg) {
         std::fprintf(stderr, "[tree-debug] path=[");
         for (int r = 0; r < n_keep; ++r) std::fprintf(stderr, "%d(%d) ", path[r], path_toks[r]);
