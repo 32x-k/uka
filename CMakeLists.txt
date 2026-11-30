@@ -36,6 +36,7 @@ set(UKA_HIP_SOURCES
     src/kernels/splitk_attn.hip
     src/kernels/qwen4_ops.hip
     src/kernels/treewy_gdn_ops.hip
+    src/kernels/tree_qsa_ple_ops.hip
     src/kernels/prefill_ops.hip
     src/kernels/mtp_ops.hip
     src/kernels/dflash2_ops.hip
@@ -119,3 +120,8 @@ target_compile_options(uka-ckpt-test PRIVATE -O3 -Wall -Wextra)
 add_executable(uka-treewy-gdn-test src/treewy_gdn_test.cpp)
 target_compile_options(uka-treewy-gdn-test PRIVATE ${UKA_COMMON_FLAGS})
 target_link_libraries(uka-treewy-gdn-test PRIVATE uka_core)
+
+# TreeSpec ancestor-path PLE + QSA tree-verify kernels vs serial CPU oracle
+add_executable(uka-tree-qsa-ple-test src/tree_qsa_ple_test.cpp src/tree_spec.cpp)
+target_compile_options(uka-tree-qsa-ple-test PRIVATE ${UKA_COMMON_FLAGS})
+target_link_libraries(uka-tree-qsa-ple-test PRIVATE uka_core)
