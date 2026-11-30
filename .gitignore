@@ -9,3 +9,5 @@ models/
 run_4mode_test.sh
 src/verify_debug_test.cpp
 .venv/
+__pycache__/
+*.pyc
