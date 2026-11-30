@@ -37,7 +37,13 @@ struct SamplingParams {
     float    top_p          = 0.95f;
     int      top_k          = 40;
     float    repeat_penalty = 1.0f;  // > 1.0 penalizes recent tokens
+    float    draft_temperature = -1.0f; // <0 = same as `temperature` (exact stochastic draft);
+                                        //  0 = deterministic argmax drafts (q = point mass)
     uint64_t seed           = 0;     // 0 = std::random_device
+
+    // Resolved draft-sampling temperature. Only consulted when temperature > 0;
+    // the greedy path never reaches draft sampling.
+    float draft_temp() const { return (draft_temperature >= 0.0f) ? draft_temperature : temperature; }
 };
 
 struct DeviceTensor {
@@ -214,7 +220,12 @@ private:
     void compute_ple_ctx(const int32_t ctx[3], float* out_2560);
     bool use_host_sampling() const { return sampling_.temperature > 0.0f || sampling_.repeat_penalty > 1.0f; }
     int32_t sample_from_logits(const float* d_logits, int vocab_size, hipStream_t ps);
-    void sample_verify_step(const float* d_logits, int vocab_size, int32_t draft_tok, bool& out_accepted, int32_t& out_tok, hipStream_t ps);
+    // (q_toks, q_probs, q_n): the proposal distribution the drafter sampled
+    // draft_tok from (DFlash2 tempered candidate lattice). q_n == 0 means a
+    // deterministic drafter -> q = point mass at draft_tok.
+    void sample_verify_step(const float* d_logits, int vocab_size, int32_t draft_tok,
+                            const int32_t* q_toks, const double* q_probs, int q_n,
+                            bool& out_accepted, int32_t& out_tok, hipStream_t ps);
     // GPU-resident repeat-penalty window tracking (mirrors the CPU sampler's last-128
     // token window over cached_tokens_ exactly, incl. per-occurrence penalty counts).
     static constexpr size_t kRepeatHistWindow = 128;

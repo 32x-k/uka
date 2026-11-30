@@ -556,6 +556,9 @@ int run_http_server(UkaEngine& engine, const ServerConfig& cfg) {
         if (const JsonVal* v = root.get("repeat_penalty"); v && v->type == JsonVal::Number) {
             sp.repeat_penalty = static_cast<float>(v->nval);
         }
+        if (const JsonVal* v = root.get("draft_temperature"); v && v->type == JsonVal::Number) {
+            sp.draft_temperature = static_cast<float>(v->nval);
+        }
         if (const JsonVal* v = root.get("seed"); v && v->type == JsonVal::Number) {
             sp.seed = static_cast<uint64_t>(v->nval);
         }

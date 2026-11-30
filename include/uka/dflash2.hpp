@@ -6,6 +6,7 @@
 #include <hip/hip_runtime.h>
 #include <array>
 #include <cstdint>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -177,13 +178,26 @@ public:
                        hipStream_t ps, std::string& err);
 
     // Parallel block-diffusion draft: produces `k` (1..15) draft tokens given `anchor_id` at `base_pos`!
+    //
+    // draft_temp <= 0 (default): greedy lattice walk (argmax of unary+edge
+    // scores) — the proposal is deterministic, q = point mass at each draft.
+    // draft_temp > 0 with rng: each position is *sampled* from the tempered
+    // candidate distribution q'_j ∝ exp(score_j / draft_temp). When the
+    // out_q_* buffers are provided they receive the exact per-position
+    // proposal support (16 candidate ids + tempered probabilities) so the
+    // verifier can apply min(1, p/q') acceptance + norm(max(0, p-q'))
+    // residual sampling — exact lossless stochastic speculative decoding.
     bool draft_block(int k,
                      int base_pos,
                      int32_t anchor_id,
                      std::vector<int32_t>& out_drafts,
                      std::vector<float>& out_confidences,
                      hipStream_t ps,
-                     std::string& err);
+                     std::string& err,
+                     float draft_temp = 0.0f,
+                     std::mt19937_64* rng = nullptr,
+                     double* out_q_probs = nullptr,   // optional [k][16]
+                     int32_t* out_q_toks = nullptr);  // optional [k][16]
 
     // Same single draft forward as draft_block, but returns the per-position
     // top-16 candidate ids + TRUE marginal probabilities (softmax over the

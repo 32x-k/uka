@@ -158,3 +158,9 @@ add_executable(uka-targetrows-unispec-test
     src/dforktree.cpp src/tree_spec.cpp)
 target_include_directories(uka-targetrows-unispec-test PRIVATE include)
 target_compile_options(uka-targetrows-unispec-test PRIVATE -O3 -Wall -Wextra -Werror)
+
+# Draft Calibration (--draft-temp) stochastic spec-sampling Monte Carlo test
+# (header-only spec_sampling.hpp, CPU-only)
+add_executable(uka-draft-calib-test src/draft_calib_test.cpp)
+target_include_directories(uka-draft-calib-test PRIVATE include)
+target_compile_options(uka-draft-calib-test PRIVATE -O3 -Wall -Wextra -Werror)
