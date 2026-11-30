@@ -1,4 +1,5 @@
 #include "uka/engine.hpp"
+#include "uka/dfly2_draft.hpp"
 #include "uka/kernels.hpp"
 #include "uka/lmhead_fused.hpp"
 #include "uka/prefill_kernels.hpp"
@@ -2859,9 +2860,10 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
             record_layer_pre(l, ps, sparse);
         }
         spin_wait(ps, ev_primary_);
-        // DFly2 export: d_idx_tiles_ holds THIS layer's fresh selection only until
-        // the next sparse QSA layer overwrites it — grab paired layers now.
-        if (dfly2_exporter_ && sparse) {
+        // DFly2: d_idx_tiles_ holds THIS layer's fresh selection only until
+        // the next sparse QSA layer overwrites it — grab paired layers now
+        // (export path + host drafter's Index Share both consume these).
+        if ((dfly2_exporter_ || dfly2_ckpt_.loaded) && sparse) {
             const int slot = dfly2_pair_slot(l);
             if (slot >= 0) {
                 const int tiles = cur_pos_ / 32 + 1;
@@ -7646,6 +7648,13 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
         return speculative_step_tree(cur_tok, out_tokens, out_n_draft, out_n_acc, err);
     }
 
+    // DFly2 host-reference drafter (--dfly2): block-parallel student over the
+    // paired QSA12 KV/Index Share. Only when no GPU drafter is loaded — the
+    // D2H staging makes this the correctness path, not the fast path.
+    if (dfly2_ckpt_.loaded && !dflash2_.is_loaded() && !mtp_.is_loaded()) {
+        return speculative_step_dfly2(cur_tok, out_tokens, out_n_draft, out_n_acc, err);
+    }
+
     const int pos0 = cur_pos_;
     const int H = static_cast<int>(model_.config().embedding_length);
     const int hc = static_cast<int>(model_.config().hc_count);
@@ -7984,6 +7993,186 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
 }
 
 // ============================================================================
+// DFly2 Native Drafter (--dfly2) — host reference path
+// ============================================================================
+
+// One speculative round driven by the DFly2 student: the paired QSA layers'
+// committed KV + the last decode's indexer tile selection are staged to host
+// (KV Share / Index Share), dfly2_draft_forward produces the draft block, and
+// the standard target verify/accept/rollback pipeline decides the commit.
+// The D2H staging makes this the correctness reference; the zero-copy device
+// path lands with the dfly2_qsa_ops.hip kernels.
+bool UkaEngine::speculative_step_dfly2(int32_t cur_tok, std::vector<int32_t>& out_tokens,
+                                       int& out_n_draft, int& out_n_acc, std::string& err) {
+    const Dfly2Config& dc = dfly2_ckpt_.cfg;
+    const auto& cfg = model_.config();
+    const int pos0  = cur_pos_;
+    const int H     = int(cfg.embedding_length);
+    const int hc    = int(cfg.hc_count);
+    const int hc_dim = H * hc;
+    const int n_kv  = int(cfg.head_count_kv);
+    const int hd    = int(cfg.key_length);
+    const int avail = max_seq_ - cur_pos_;
+
+    hipSetDevice(rt_.primary().id);
+    hipStream_t ps = rt_.primary_stream();
+
+    const bool prof = (std::getenv("UKA_PROF") != nullptr);
+    auto now_ms = []() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    double t0 = prof ? now_ms() : 0.0;
+
+    // ---- 1. Stage paired-layer context on host -----------------------------
+    // Committed positions are 0..pos0-1 (cur_tok at pos0 is still pending, so
+    // its cache row is excluded by both the anchor cap and kv_len).
+    const int kv_len = pos0;
+    const int64_t slab = int64_t(kv_len) * hd;
+    Dfly2QsaKvView kv[kDfly2Pairs];
+    Dfly2SparseIndex idx[kDfly2Pairs];
+    std::vector<int32_t> dense_tiles[kDfly2Pairs];
+    if (kv_len > 0) {
+        dfly2_h_kv_.resize(size_t(kDfly2Pairs) * 2 * n_kv * size_t(slab));
+        if (kv_int8_) {
+            dfly2_h_kv_q8_.resize(size_t(slab));
+            dfly2_h_kv_sc_.resize(size_t(slab) / 32);
+        }
+        if (!dfly2_fetch_kv(0, kv_len, dfly2_h_kv_.data(), err)) return false;
+        for (int i = 0; i < kDfly2Pairs; ++i) {
+            kv[i].k = dfly2_h_kv_.data() + (size_t(i) * 2 + 0) * n_kv * size_t(slab);
+            kv[i].v = dfly2_h_kv_.data() + (size_t(i) * 2 + 1) * n_kv * size_t(slab);
+            kv[i].n_kv = n_kv;
+            kv[i].hd = hd;
+            kv[i].head_stride = slab;
+            kv[i].seq_stride = hd;
+            kv[i].len = kv_len;
+        }
+    }
+    for (int i = 0; i < kDfly2Pairs; ++i) {
+        idx[i].tile_size = dc.tile_size;
+        idx[i].anchor_pos = pos0;
+        if (dfly2_dec_tile_cnt_[i] > 0) {
+            // Index Share: reuse the selection the target indexer made for the
+            // last decoded token (design doc §2.4: ~90% overlap one step on).
+            idx[i].tile_ids = dfly2_dec_tiles_[i];
+            idx[i].n_tiles = dfly2_dec_tile_cnt_[i];
+        } else if (kv_len > 0) {
+            // No indexer capture (short context / first step): dense context,
+            // matching the target's own dense attention below indexer_top_k.
+            const int nt = (kv_len + dc.tile_size - 1) / dc.tile_size;
+            dense_tiles[i].resize(size_t(nt));
+            for (int t = 0; t < nt; ++t) dense_tiles[i][size_t(t)] = t;
+            idx[i].tile_ids = dense_tiles[i].data();
+            idx[i].n_tiles = nt;
+        }
+    }
+
+    // anchor_hidden = the target's final hidden of the last committed token
+    // (d_mixed_ holds it after every decode forward — same source the teacher
+    // export uses for rec.final_hidden).
+    const float* anchor_hidden = nullptr;
+    if (dc.has_mtp_fusion) {
+        dfly2_h_mixed_.resize(size_t(H));
+        if (hipMemcpy(dfly2_h_mixed_.data(), d_mixed_, size_t(H) * sizeof(float),
+                      hipMemcpyDeviceToHost) != hipSuccess) {
+            err = "DFly2 anchor-hidden D2H failed";
+            return false;
+        }
+        anchor_hidden = dfly2_h_mixed_.data();
+    }
+
+    // ---- 2. Host draft forward ---------------------------------------------
+    Dfly2DraftContext dctx{};
+    dctx.kv = kv;
+    dctx.index = idx;
+    dctx.n_pairs = kDfly2Pairs;
+    Dfly2DraftInput din{};
+    din.anchor_token = cur_tok;
+    din.anchor_pos = pos0;
+    din.anchor_hidden = anchor_hidden;
+    // Tap fusion input: the 5-tap capture only runs under DFlash2, so the
+    // host path passes nullptr (fc(0) -> RMSNorm(0) = 0, an exact no-op).
+    Dfly2DraftOutput dout;
+    if (!dfly2_draft_forward(dfly2_ckpt_, dctx, din, dout, err)) return false;
+
+    const int K = std::min(dout.n_slots, avail - 1);
+    if (K <= 0) {
+        int32_t next = 0;
+        if (!forward_token(cur_tok, next, err)) return false;
+        out_tokens.push_back(next);
+        return true;
+    }
+    std::vector<int32_t> verify_toks;
+    verify_toks.reserve(size_t(K) + 1);
+    verify_toks.push_back(cur_tok);
+    for (int d = 0; d < K; ++d) verify_toks.push_back(dout.tokens[size_t(d)]);
+    double t1 = prof ? now_ms() : 0.0;
+
+    // ---- 3. Verify K + 1 rows on the target (unchanged pipeline) ------------
+    const int32_t ple_prev_snap[2] = {ple_prev_[0], ple_prev_[1]};
+    std::vector<int32_t> preds;
+    if (!verify_tokens_batch(verify_toks, preds, err)) return false;
+    double t2 = prof ? now_ms() : 0.0;
+
+    int n_acc = 0;
+    const int vrows = static_cast<int>(preds.size());
+    if (use_host_sampling() && !last_verify_fused_) {
+        const int V = static_cast<int>(tok_.vocab_size());
+        int32_t bonus_tok = 0;
+        bool rejected = false;
+        for (int p = 0; p < K && p + 1 < vrows; ++p) {
+            bool acc_p = false;
+            int32_t tok_p = 0;
+            // Deterministic proposal (host argmax): q = point mass.
+            sample_verify_step(v_logits_ + size_t(p) * V, V, verify_toks[size_t(p) + 1],
+                               nullptr, nullptr, 0, acc_p, tok_p, ps);
+            if (acc_p) {
+                out_tokens.push_back(verify_toks[size_t(p) + 1]);
+                ++n_acc;
+            } else {
+                bonus_tok = tok_p;
+                rejected = true;
+                break;
+            }
+        }
+        if (!rejected) {
+            bonus_tok = sample_from_logits(v_logits_ + size_t(std::min(K, vrows - 1)) * V, V, ps);
+        }
+        out_tokens.push_back(bonus_tok);
+    } else {
+        while (n_acc < K && n_acc + 1 < vrows && preds[size_t(n_acc)] == verify_toks[size_t(n_acc) + 1]) {
+            out_tokens.push_back(verify_toks[size_t(n_acc) + 1]);
+            ++n_acc;
+        }
+        out_tokens.push_back(preds[size_t(n_acc)]);
+    }
+    if (hybridspec_) hybridspec_ctl_.observe_accept(n_acc, vrows - 1);
+    const int n_keep = n_acc + 1;
+    const size_t hist_base = cached_tokens_.size();
+    cached_tokens_.insert(cached_tokens_.end(), verify_toks.begin(), verify_toks.begin() + n_keep);
+    hist_note_appended(hist_base, n_keep);
+    if (suffix_drafter_) suffix_drafter_->append_tokens(verify_toks.data(), n_keep);
+
+    // ---- 4. Rollback / parity commit -----------------------------------------
+    if (n_keep < static_cast<int>(verify_toks.size())) {
+        rollback_verified_state(pos0, n_keep, ple_prev_snap, verify_toks, ps);
+    } else if (parity_pool_) {
+        gdn_parity_ ^= 1;
+    }
+    if (prof) {
+        hipStreamSynchronize(ps);
+        double t3 = now_ms();
+        static int dfly2_step_cnt = 0;
+        if (++dfly2_step_cnt <= 8) {
+            std::fprintf(stderr, "\n[uka-dfly2-prof step=%d acc=%d/%d] total=%.2fms | draft=%.2f | verify=%.2f | rollback=%.2f\n",
+                         dfly2_step_cnt, n_acc, K, t3 - t0, t1 - t0, t2 - t1, t3 - t2);
+            std::fflush(stderr);
+        }
+    }
+    out_n_draft = K;
+    out_n_acc = n_acc;
+    return true;
+}
+
+// ============================================================================
 // DFly2 Teacher Export (--export-dfly2)
 // ============================================================================
 
@@ -8120,6 +8309,8 @@ bool UkaEngine::load_dfly2(const std::string& dir, std::string& err) {
         }
     }
     const Dfly2Config& dc = dfly2_ckpt_.cfg;
+    // The draft block proposes block_size - 1 tokens; verify runs B rows.
+    if (!init_verify_scratch(std::min(dc.block_size, kMaxVerifyT), err)) return false;
     std::fprintf(stderr,
                  "[uka] DFly2 drafter: %d layers H=%d Q=%d/KV=%d hd=%d %s head"
                  " (paired QSA {%d,%d,%d}, sparse %d+%d+%d tiles)\n",

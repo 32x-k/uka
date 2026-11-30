@@ -156,7 +156,7 @@ public:
     bool load_dflash2(const std::string& dflash2_dir, int n_draft, std::string& err, bool use_cjk64k = true);
     bool enable_suffix_draft(std::string& err);
     bool has_dflash2() const { return dflash2_.is_loaded(); }
-    bool has_speculator() const { return mtp_.is_loaded() || dflash2_.is_loaded() || suffix_drafter_; }
+    bool has_speculator() const { return mtp_.is_loaded() || dflash2_.is_loaded() || suffix_drafter_ || dfly2_ckpt_.loaded; }
 
     // Enable DForkTree tree-structured speculative decoding on top of the
     // DFlash2 drafter (EXL3 model only, greedy decode). `nodes` is the total
@@ -180,9 +180,10 @@ public:
     // Optional DFly2 native drafter checkpoint (--dfly2 <dir>): loads +
     // validates the trained student safetensors (shared-head tie/untied,
     // paired-QSA12 {15,31,47} sparse KV/index config) into a host-resident
-    // weight map. Inference-path wiring (GPU KV Share into speculative_step)
-    // lands with the dfly2_qsa_ops.hip kernels; has_dfly2() only marks a
-    // validated checkpoint being resident.
+    // weight map. When no GPU drafter (DFlash2/MTP) is loaded,
+    // speculative_step runs the host-reference draft forward
+    // (src/dfly2_draft.cpp — paired-layer KV/Index Share via D2H staging);
+    // the zero-copy GPU path lands with the dfly2_qsa_ops.hip kernels.
     bool load_dfly2(const std::string& dfly2_dir, std::string& err);
     bool has_dfly2() const { return dfly2_ckpt_.loaded; }
     const Dfly2Checkpoint& dfly2() const { return dfly2_ckpt_; }
@@ -695,6 +696,11 @@ private:
 
     // ---- DForkTree speculative path (EXL3 + DFlash2, greedy only) ----
     bool speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out_tokens, int& out_n_draft, int& out_n_acc, std::string& err);
+    // DFly2 host-reference drafter (--dfly2, no GPU drafter loaded): stages
+    // the paired QSA layers' committed KV + the last indexer tile selection
+    // on host, runs dfly2_draft_forward for the draft block, and feeds the
+    // standard verify/accept/rollback pipeline.
+    bool speculative_step_dfly2(int32_t cur_tok, std::vector<int32_t>& out_tokens, int& out_n_draft, int& out_n_acc, std::string& err);
     bool ensure_tree_scratch(std::string& err);
     // Forward all spec.n_nodes tree rows through the target model; out_preds[i]
     // is the target argmax for the prefix ending at node i. No committed state
