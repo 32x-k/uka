@@ -4,6 +4,7 @@
 #include "uka/prefill_kernels.hpp"
 #include "uka/qwen4_kernels.hpp"
 #include "uka/quant.hpp"
+#include "uka/spec_sampling.hpp"
 #include "uka/tree_qsa_ple.hpp"
 #include "uka/treewy_gdn.hpp"
 #include "uka/zh_filter_tables.hpp"
@@ -2611,9 +2612,13 @@ int32_t UkaEngine::sample_from_logits(const float* d_logits, int vocab_size, hip
     return top[keep - 1].second;
 }
 
-// Exact lossless speculative rejection sampling for deterministic drafter Q(draft_tok)=1:
-//   Accept draft_tok with prob P(draft_tok); otherwise sample from P with P(draft_tok) zeroed & renormalized.
-void UkaEngine::sample_verify_step(const float* d_logits, int vocab_size, int32_t draft_tok, bool& out_accepted, int32_t& out_tok, hipStream_t ps) {
+// Exact lossless speculative rejection sampling:
+//   Accept draft_tok w.p. min(1, P(draft_tok)/Q(draft_tok)); otherwise sample
+//   from the residual norm(max(0, P - Q)). q_n == 0 is the deterministic
+//   drafter Q(draft_tok) = 1 (original behavior — identical RNG stream).
+void UkaEngine::sample_verify_step(const float* d_logits, int vocab_size, int32_t draft_tok,
+                                   const int32_t* q_toks, const double* q_probs, int q_n,
+                                   bool& out_accepted, int32_t& out_tok, hipStream_t ps) {
     // Greedy verify: penalized GPU argmax (ban mask + repeat-penalty histogram) — no D2H.
     const float rp = sampling_.repeat_penalty;
     const bool penalize = (rp > 1.0f) || (ban_penalty_ != 0.0f);
@@ -2668,81 +2673,17 @@ void UkaEngine::sample_verify_step(const float* d_logits, int vocab_size, int32_
         return;
     }
 
-    const int K = std::clamp(sampling_.top_k > 0 ? sampling_.top_k : 256, 1, vocab_size);
-    std::vector<std::pair<float, int32_t>> top;
-    top.reserve(K + 1);
-    float kth_min = -1e30f;
-    for (int i = 0; i < vocab_size; ++i) {
-        const float v = logits[i];
-        if (static_cast<int>(top.size()) < K) {
-            top.push_back({v, i});
-            if (static_cast<int>(top.size()) == K) {
-                std::make_heap(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-                kth_min = top.front().first;
-            }
-        } else if (v > kth_min) {
-            std::pop_heap(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-            top.back() = {v, i};
-            std::push_heap(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-            kth_min = top.front().first;
-        }
-    }
-    std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-
-    const float inv_t = 1.0f / std::max(1e-4f, sampling_.temperature);
-    const float max_l = top[0].first;
-    double sum = 0.0;
-    std::vector<double> probs(top.size());
-    for (size_t i = 0; i < top.size(); ++i) {
-        probs[i] = std::exp(double(top[i].first - max_l) * double(inv_t));
-        sum += probs[i];
-    }
-    const double inv_sum = (sum > 0.0) ? (1.0 / sum) : 1.0;
-    double cum = 0.0;
-    size_t keep = top.size();
-    const double top_p = std::clamp(double(sampling_.top_p), 0.01, 1.0);
-    for (size_t i = 0; i < top.size(); ++i) {
-        probs[i] *= inv_sum;
-        cum += probs[i];
-        if (cum >= top_p) { keep = i + 1; break; }
-    }
-    // Renormalize truncated top-p distribution
-    const double norm = (cum > 0.0) ? (1.0 / cum) : 1.0;
-    double p_draft = 0.0;
-    int draft_idx = -1;
-    for (size_t i = 0; i < keep; ++i) {
-        probs[i] *= norm;
-        if (top[i].second == draft_tok) {
-            p_draft = probs[i];
-            draft_idx = static_cast<int>(i);
-        }
-    }
-
-    const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng_);
-    if (u < p_draft) {
-        out_accepted = true;
-        out_tok = draft_tok;
-        return;
-    }
-
-    // Rejected: sample from residual distribution (probs with draft_idx zeroed out)
-    out_accepted = false;
-    double rem_sum = 0.0;
-    for (size_t i = 0; i < keep; ++i) {
-        if (static_cast<int>(i) != draft_idx) rem_sum += probs[i];
-    }
-    if (rem_sum <= 0.0) {
-        out_tok = top[0].second;
-        return;
-    }
-    double r = std::uniform_real_distribution<double>(0.0, rem_sum)(rng_);
-    double acc = 0.0;
-    for (size_t i = 0; i < keep; ++i) {
-        if (static_cast<int>(i) == draft_idx) continue;
-        acc += probs[i];
-        if (r <= acc) { out_tok = top[i].second; return; }
-    }
-    out_tok = top[0].second;
+    // Stochastic verify: shared pure-host primitives (identical top-K ->
+    // softmax -> top-P -> renormalize pipeline and RNG draw layout to the
+    // previous inline implementation for the q_n == 0 deterministic case).
+    spec::Dist p;
+    spec::target_dist(logits, vocab_size, sampling_.temperature,
+                      sampling_.top_k, sampling_.top_p, p);
+    const spec::Verdict v = spec::verify_token(
+        p.toks.data(), p.probs.data(), static_cast<int>(p.toks.size()),
+        draft_tok, q_toks, q_probs, q_n, rng_);
+    out_accepted = v.accepted;
+    out_tok = v.token;
 }
 
 bool UkaEngine::load_vision(const std::string& mmproj_gguf_path, std::string& err) {
@@ -7758,10 +7699,23 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
             drafts = std::move(proposal.tokens);
         }
 
+        // --draft-temp (stochastic draft): only when the target itself samples
+        // (--temp > 0). Resolved Td < 0 -> target temperature; Td == 0 -> the
+        // deterministic argmax walk (identical to the legacy draft stream).
+        // The realized per-position proposal q' feeds exact min(1, p/q')
+        // verification below. Suffix drafts stay deterministic (q = 1).
+        bool drafts_stochastic = false;
+        double  q_probs[15][16];
+        int32_t q_toks[15][16];
         if (drafts.empty()) {
             if (!dflash2_.is_loaded()) return decode_one(); // under bandit, select() only yields feasible arms
             const int limit = std::max(1, std::min(bandit_on ? barm.draft_len : dflash2_n_draft_, avail - 1));
-            if (!dflash2_.draft_block(limit, pos0, cur_tok, drafts, confs, ps, err)) return false;
+            const float td = (sampling_.temperature > 0.0f) ? sampling_.draft_temp() : 0.0f;
+            drafts_stochastic = (td > 0.0f);
+            if (!dflash2_.draft_block(limit, pos0, cur_tok, drafts, confs, ps, err,
+                                      td, drafts_stochastic ? &rng_ : nullptr,
+                                      drafts_stochastic ? &q_probs[0][0] : nullptr,
+                                      drafts_stochastic ? &q_toks[0][0] : nullptr)) return false;
         }
         // UKA_UNISPEC=1: estimate per-draft acceptance confidence from the
         // confidence-weighted n-gram scorer. This feeds the verify-length
@@ -7840,7 +7794,11 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
             for (int p = 0; p < K && p + 1 < vrows; ++p) {
                 bool acc_p = false;
                 int32_t tok_p = 0;
-                sample_verify_step(v_logits_ + size_t(p) * V, V, verify_toks[p + 1], acc_p, tok_p, ps);
+                const int32_t* qt = drafts_stochastic ? q_toks[p]  : nullptr;
+                const double*  qp = drafts_stochastic ? q_probs[p] : nullptr;
+                const int      qn = drafts_stochastic ? 16 : 0;
+                sample_verify_step(v_logits_ + size_t(p) * V, V, verify_toks[p + 1],
+                                   qt, qp, qn, acc_p, tok_p, ps);
                 if (acc_p) {
                     out_tokens.push_back(verify_toks[p + 1]);
                     if (update_sampling_history) {
@@ -7955,7 +7913,10 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
         for (int p = 0; p < K && p + 1 < vrows; ++p) {
             bool acc_p = false;
             int32_t tok_p = 0;
-            sample_verify_step(v_logits_ + size_t(p) * V, V, verify_toks[p + 1], acc_p, tok_p, ps);
+            // MTP drafts are produced by an on-GPU argmax: deterministic
+            // proposal (q = point mass), so --draft-temp does not apply here.
+            sample_verify_step(v_logits_ + size_t(p) * V, V, verify_toks[p + 1],
+                               nullptr, nullptr, 0, acc_p, tok_p, ps);
             if (acc_p) {
                 out_tokens.push_back(verify_toks[p + 1]);
                 ++n_acc;

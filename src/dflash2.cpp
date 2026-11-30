@@ -3,6 +3,7 @@
 #include "uka/qwen4_kernels.hpp"
 #include "uka/prefill_kernels.hpp"
 #include "uka/kernels.hpp"
+#include "uka/spec_sampling.hpp"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -635,12 +636,22 @@ bool DFlash2Drafter::draft_block(
     std::vector<int32_t>& out_drafts,
     std::vector<float>& out_confidences,
     hipStream_t ps,
-    std::string& err) {
+    std::string& err,
+    float draft_temp,
+    std::mt19937_64* rng,
+    double* out_q_probs,
+    int32_t* out_q_toks) {
     if (!loaded_) { err = "DFlash2 not loaded"; return false; }
     if (k < 1 || k > 15) { err = "Invalid DFlash2 draft count"; return false; }
     if (!run_draft_forward_(k, base_pos, anchor_id, ps, err)) return false;
 
-    // 4. Greedy Path Selection over Top-16 Candidate Lattice (10 us on CPU!)
+    // 4. Path Selection over Top-16 Candidate Lattice (10 us on CPU!).
+    //    draft_temp <= 0: greedy argmax walk (deterministic proposal, q = 1).
+    //    draft_temp > 0:  sample each position from the tempered candidate
+    //    distribution q'_j ∝ exp(score_j / draft_temp); the realized
+    //    (conditioned on the already-drawn prefix via `edges`) proposal
+    //    probabilities go to out_q_* for exact min(1, p/q') verification.
+    const bool stochastic = (draft_temp > 0.0f && rng != nullptr);
     out_drafts.resize(k);
     out_confidences.resize(k);
     int pred_idx = 0;
@@ -657,6 +668,23 @@ bool DFlash2Drafter::draft_block(
                 best_s = scores[j];
                 best_j = j;
             }
+        }
+        if (stochastic) {
+            double w[16];
+            spec::tempered_probs(scores, 16, double(draft_temp), w);
+            double sum = 0.0;
+            for (int j = 0; j < 16; ++j) sum += w[j];
+            const int j = spec::categorical(w, 16, sum, *rng);
+            if (out_q_probs && out_q_toks) {
+                for (int t = 0; t < 16; ++t) {
+                    out_q_toks[pos * 16 + t]  = static_cast<int32_t>(pos_cands[t]);
+                    out_q_probs[pos * 16 + t] = w[t];
+                }
+            }
+            out_drafts[pos]      = static_cast<int32_t>(pos_cands[j]);
+            out_confidences[pos] = static_cast<float>(w[j]);
+            pred_idx = j;
+            continue;
         }
         double mass = 0.0;
         for (int j = 0; j < 16; ++j) mass += std::exp(double(scores[j] - best_s));

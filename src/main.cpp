@@ -79,6 +79,7 @@ int main(int argc, char** argv) {
         else if (a == "--ban-zh-hard") { ban_zh = true; ban_zh_hard = true; }
         else if (a == "--ban-zh-jis2013") { ban_zh = true; ban_zh_jis2013 = true; }
         else if (a == "--temp" && i + 1 < argc) sampling.temperature = static_cast<float>(std::atof(argv[++i]));
+        else if (a == "--draft-temp" && i + 1 < argc) sampling.draft_temperature = static_cast<float>(std::atof(argv[++i]));
         else if (a == "--top-p" && i + 1 < argc) sampling.top_p = static_cast<float>(std::atof(argv[++i]));
         else if (a == "--top-k" && i + 1 < argc) sampling.top_k = std::atoi(argv[++i]);
         else if (a == "--repeat-penalty" && i + 1 < argc) sampling.repeat_penalty = static_cast<float>(std::atof(argv[++i]));
