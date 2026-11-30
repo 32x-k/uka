@@ -54,6 +54,7 @@ add_library(uka_core STATIC
     src/dflash2.cpp
     src/dforktree.cpp
     src/tree_spec.cpp
+    src/targetrows_unispec.cpp
     src/suffix_tree.cpp
     src/dfly2_export.cpp
     src/hybridspec.cpp
@@ -150,3 +151,10 @@ target_link_libraries(uka-treewy-gdn-test PRIVATE uka_core)
 add_executable(uka-tree-qsa-ple-test src/tree_qsa_ple_test.cpp src/tree_spec.cpp)
 target_compile_options(uka-tree-qsa-ple-test PRIVATE ${UKA_COMMON_FLAGS})
 target_link_libraries(uka-tree-qsa-ple-test PRIVATE uka_core)
+
+# TargetRows row-reuse + UniSpec confidence-weighted n-gram scorer CPU test
+add_executable(uka-targetrows-unispec-test
+    src/targetrows_unispec_test.cpp src/targetrows_unispec.cpp
+    src/dforktree.cpp src/tree_spec.cpp)
+target_include_directories(uka-targetrows-unispec-test PRIVATE include)
+target_compile_options(uka-targetrows-unispec-test PRIVATE -O3 -Wall -Wextra -Werror)

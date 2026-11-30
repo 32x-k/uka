@@ -11,6 +11,7 @@
 #include "uka/mtp.hpp"
 #include "uka/prefill_kernels.hpp"
 #include "uka/suffix_tree.hpp"
+#include "uka/targetrows_unispec.hpp"
 #include "uka/tokenizer.hpp"
 #include "uka/vision.hpp"
 
@@ -707,6 +708,25 @@ private:
     HybridSpecController hybridspec_ctl_;
     ExpertSet hs_row_sets_[kMaxVerifyT];   // per-row observed all-layer footprint
     int32_t* vs_hs_out_ = nullptr;         // pinned [valid_rows, l0_marginal_ms bits]
+
+    // ---- TargetRows + UniSpec draft-side helpers (UKA_TARGETROWS=1 /
+    // UKA_UNISPEC=1; both off by default and bit-identical when off) ----
+    // Draft-side only: a retained target row reranks the DForkTree depth-1
+    // candidates when the new root address matches exactly; UniSpec's
+    // confidence-weighted n-grams steer suffix-draft confidences. Verify and
+    // the accepted-token semantics are untouched.
+    TargetRowsCache target_rows_;
+    UniSpecScorer   unispec_;
+    // Next-round root row slot: filled by a target top-K capture at the
+    // (committed context + bonus) address; record() consumes it after the
+    // acceptance walk. Until a capture path produces a row the cache stays
+    // empty and depth-1 ranking is untouched.
+    struct TrPendingRow {
+        int32_t n = 0;
+        int32_t toks[kTargetRowTopK] = {};
+        float   probs[kTargetRowTopK] = {};
+    };
+    TrPendingRow tr_pending_row_;
 
     DForkTreeBuilder dfork_;
     bool tree_spec_  = false;
