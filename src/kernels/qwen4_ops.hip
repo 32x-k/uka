@@ -318,30 +318,44 @@ __global__ void gemv_bf16_kernel(const uint16_t* __restrict__ W, const float* __
 // Batched variants for EXL3 verify: one block computes its row's dot product
 // for ALL T inputs, reading W once. Per (row, t) accumulation order is
 // identical to the single-vector kernels, so results are bit-identical.
-template <int Rows>
+// Each wave covers R consecutive rows so the shared x reads are amortized
+// across rows (the per-lane K residue class and fma order of every row's dot
+// product are unchanged — bitwise identical to R=1).
+constexpr int kBatchRows = 4;
+template <int Rows, int R = 1>
 __global__ void gemv_f32_batch_kernel(const float* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int N, int K, int count) {
     const int T = Rows ? Rows : count;
-    const int row = blockIdx.x * kWaves + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
-    if (row >= N) return;
+    const int r0 = blockIdx.x * (kWaves * R) + (threadIdx.x >> 5) * R;
+    const int m = min(R, N - r0);
+    if (m <= 0) return;
     const int K4 = K >> 2;
-    const float4* r4 = reinterpret_cast<const float4*>(W + static_cast<size_t>(row) * K);
     const float4* x4 = reinterpret_cast<const float4*>(x);
-    float acc[Rows ? Rows : 16];
-    for (int t = 0; t < T; ++t) acc[t] = 0.0f;
+    float acc[R][Rows ? Rows : 16];
+    const float4* r4[R];
+    for (int rr = 0; rr < R; ++rr) {
+        r4[rr] = reinterpret_cast<const float4*>(W + static_cast<size_t>(min(r0 + rr, N - 1)) * K);
+        for (int t = 0; t < T; ++t) acc[rr][t] = 0.0f;
+    }
     for (int k = lane; k < K4; k += 32) {
-        const float4 wv = r4[k];
+        float4 wv[R];
+        for (int rr = 0; rr < R; ++rr)
+            wv[rr] = r4[rr][k]; // clamped pointer: dead rows re-read row N-1
         for (int t = 0; t < T; ++t) {
             const float4 xv = x4[size_t(t) * K4 + k];
-            acc[t] = fmaf(wv.x, xv.x, acc[t]);
-            acc[t] = fmaf(wv.y, xv.y, acc[t]);
-            acc[t] = fmaf(wv.z, xv.z, acc[t]);
-            acc[t] = fmaf(wv.w, xv.w, acc[t]);
+            for (int rr = 0; rr < R; ++rr) {
+                acc[rr][t] = fmaf(wv[rr].x, xv.x, acc[rr][t]);
+                acc[rr][t] = fmaf(wv[rr].y, xv.y, acc[rr][t]);
+                acc[rr][t] = fmaf(wv[rr].z, xv.z, acc[rr][t]);
+                acc[rr][t] = fmaf(wv[rr].w, xv.w, acc[rr][t]);
+            }
         }
     }
-    for (int t = 0; t < T; ++t) {
-        const float v = wave32_sum(acc[t]);
-        if (lane == 0) y[size_t(t) * N + row] = v;
+    for (int rr = 0; rr < m; ++rr) {
+        for (int t = 0; t < T; ++t) {
+            const float v = wave32_sum(acc[rr][t]);
+            if (lane == 0) y[size_t(t) * N + r0 + rr] = v;
+        }
     }
 }
 
@@ -384,22 +398,40 @@ __global__ void gemv_f32_small_n_batch_kernel(const float* __restrict__ W, const
     }
 }
 
-template <int Rows>
+// Narrow-N note: an LDS x-staging variant and a TG=2 wave split were both
+// measured slower here — the kernel is wave-count-limited (N/kWaves blocks)
+// and the extra staging/sync traffic outweighs the x reuse.
+template <int Rows, int R = 1, int TG = 1>
 __global__ void gemv_bf16_batch_kernel(const uint16_t* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int N, int K, int count) {
     const int T = Rows ? Rows : count;
-    const int row = blockIdx.x * kWaves + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
-    if (row >= N) return;
-    const uint16_t* r = W + static_cast<size_t>(row) * K;
-    float acc[Rows ? Rows : 16];
-    for (int t = 0; t < T; ++t) acc[t] = 0.0f;
-    for (int k = lane; k < K; k += 32) {
-        const float w = bf16_bits_to_f32(r[k]);
-        for (int t = 0; t < T; ++t) acc[t] = fmaf(w, x[size_t(t) * K + k], acc[t]);
+    const int wave = threadIdx.x >> 5;
+    const int r_local = wave / TG, tg = wave % TG;
+    const int t0 = (T * tg) / TG, t1 = (T * (tg + 1)) / TG;
+    const int r0 = blockIdx.x * (kWaves / TG * R) + r_local * R;
+    const int m = min(R, N - r0);
+    if (m <= 0) return;
+    float acc[R][Rows ? Rows : 16];
+    const uint16_t* rp[R];
+    for (int rr = 0; rr < R; ++rr) {
+        rp[rr] = W + static_cast<size_t>(min(r0 + rr, N - 1)) * K;
+        for (int t = 0; t < T; ++t) acc[rr][t] = 0.0f;
     }
-    for (int t = 0; t < T; ++t) {
-        const float v = wave32_sum(acc[t]);
-        if (lane == 0) y[size_t(t) * N + row] = v;
+    for (int k = lane; k < K; k += 32) {
+        float w[R];
+        for (int rr = 0; rr < R; ++rr)
+            w[rr] = bf16_bits_to_f32(rp[rr][k]); // clamped: dead rows re-read N-1
+        for (int t = t0; t < t1; ++t) {
+            const float xv = x[size_t(t) * K + k];
+            for (int rr = 0; rr < R; ++rr)
+                acc[rr][t] = fmaf(w[rr], xv, acc[rr][t]);
+        }
+    }
+    for (int rr = 0; rr < m; ++rr) {
+        for (int t = t0; t < t1; ++t) {
+            const float v = wave32_sum(acc[rr][t]);
+            if (lane == 0) y[size_t(t) * N + r0 + rr] = v;
+        }
     }
 }
 
@@ -1965,19 +1997,40 @@ void set_uka_q8_x_scratch(int8_t* x_q, float* x_d) {
 
 void launch_gemv_batch(TensorType type, const void* W, const float* x, float* y, int N, int K, int T, hipStream_t stream) {
     dim3 block(kWaves * 32);
-    dim3 grid((N + kWaves - 1) / kWaves);
     if (T <= 1) { launch_gemv(type, W, x, y, N, K, stream); return; }
     auto launch = [&]<int Rows>() {
+        // Wide-N launches amortize shared x reads across kBatchRows rows/wave;
+        // narrow N keeps one row per wave to preserve block parallelism.
+        constexpr bool wide_ok = Rows && Rows <= 8;
+        auto launch_r = [&]<int R, int TG = 1>() {
+            dim3 grid((N * TG + kWaves * R - 1) / (kWaves * R));
+            switch (type) {
+                case TensorType::F32:
+                    gemv_f32_batch_kernel<Rows, R><<<grid, block, 0, stream>>>(static_cast<const float*>(W), x, y, N, K, T);
+                    break;
+                case TensorType::BF16:
+                    gemv_bf16_batch_kernel<Rows, R, TG><<<grid, block, 0, stream>>>(static_cast<const uint16_t*>(W), x, y, N, K, T);
+                    break;
+            }
+        };
         switch (type) {
             case TensorType::F32:
                 if (N <= 512 && (K & 3) == 0) {
                     hipLaunchKernelGGL(gemv_f32_small_n_batch_kernel<Rows>, dim3(N), dim3(256), 0, stream, static_cast<const float*>(W), x, y, N, K, T);
+                } else if constexpr (wide_ok) {
+                    if (N >= 2048) launch_r.template operator()<kBatchRows>();
+                    else launch_r.template operator()<1>();
                 } else {
-                    hipLaunchKernelGGL(gemv_f32_batch_kernel<Rows>, grid, block, 0, stream, static_cast<const float*>(W), x, y, N, K, T);
+                    launch_r.template operator()<1>();
                 }
                 break;
             case TensorType::BF16:
-                hipLaunchKernelGGL(gemv_bf16_batch_kernel<Rows>, grid, block, 0, stream, static_cast<const uint16_t*>(W), x, y, N, K, T);
+                if constexpr (wide_ok) {
+                    if (N >= 2048) launch_r.template operator()<kBatchRows>();
+                    else launch_r.template operator()<1>();
+                } else {
+                    launch_r.template operator()<1>();
+                }
                 break;
             default: // other types: per-row fallback keeps identical results
                 for (int t = 0; t < T; ++t)
