@@ -10,7 +10,7 @@
 | :---: | :--- | :--- |
 | **高** | **GPU Token Histogram** | 970 KiB で `--repeat-penalty` も GPU 内サンプリング完結（実用チャット改善） |
 | **高** | **Fused GDN Decode** | 全 36 層（Conv1D + QKV + GDN 再帰融合）で Decode 全体に効果を期待 |
-| **高** | **EXL3 実モデル統合** | `2.18bpw_h6_ng8` DL 完了後。今後の最適化方針を左右する本命（目標 100+ tok/s） |
+| **高** | **EXL3 爆速化 (HIP Graph + INT8 Dot4 GEMV + Batched MoE)** | 実モデル動作済み (初動 32 tok/s) → HIP Graph 化・`mul1` INT8 Dot4 GEMV (`80949bc`)・Batched MoE (`f6cbf62`) で 100+ tok/s へ |
 | **高** | **SpecMoE** | 現行 GGUF でも即検証可能（R9700 Hot 代替 Draft → 正規 Verify、出力分布保存） |
 | **中** | **Single-Sequence Checkpoint Cache** | QSA KV + GDN State + Conv1D の RAM 退避（エージェント用途で有効） |
 | **中** | **XGrammar** | JSON / Tool Calling の Jump-forward＋構文保証（`--serve` 実用性向上） |
@@ -20,6 +20,8 @@
 | **低〜中** | **Draft Calibration (`--draft-temp`)** | 確率的 Draft (`--temp > 0`) が前提 |
 | **低〜中** | **Vegas (Sparse 選択結果の Draft 再利用)** | 近似による採択率への影響を要検証 |
 | **低** | **`hipGraphUpload()`** | 主に初回 Graph 起動レイテンシの改善 |
+| **中** | **Last-Layer MoE Pruning** | Prefill 最終層の Attention 後に末尾トークンのみ MoE 実行（完全一致・DFlash2 非使用時） |
+| **低〜中** | **HIP Batch Memory Operations** | `hipGraphAddBatchMemOpNode` で GPU 間同期を Graph ノード化（Beta API 要確認） |
 
 ---
 
@@ -27,7 +29,8 @@
 - **D3D 1.7B 級のオフライン学習**（余剰 8060S で非同期並列 Draft、目標 150〜200 tok/s）
 - **SpecForge による専用ドラフター蒸留**（ROCm 公式チュートリアル活用）
 - **DraftExpert の層単位残差学習**
-- **EXL3 GEMV の命令・帯域最適化**（Split-K / VGPR 削減 / `global_load_tr_b128` / VOPD Dual Issue / LDS XOR Swizzle、目標 350+ GB/s）
+- **EXL3 GEMV の命令・帯域最適化**（Split-K / VGPR 削減 / `mul1` INT8 Dot4 / Trellis 直接ロード `5c59a19` / Register Prefetch Ring + `sched_barrier` `2544138` / RMSNorm+Hadamard 融合 `60c1db7` / `global_load_tr_b128` / VOPD Dual Issue / LDS XOR Swizzle、目標 350+ GB/s）
+- **EXL3 Mixed-K Unified MoE (`516375f`) ＋ 16/32 行 Trellis 復号共有 (`5398aa6`, `d939b74`) ＋ Verify Row Split (`99b89d8`)**
 - **Hot / Cold 配置の再最適化**（EXL3 90.5% 常駐時の共起グラフ調整）
 - **HIP VMM (`hipMemAddressReserve` / `hipMemMap`)** による KV 動的拡張
 - **MonoMoE（単一 MoE 層の 1 カーネル融合）** / **GEAK v4 (`perf_knowledge`)** 自動探索
@@ -62,5 +65,6 @@
 - **DoSA**: 128K では Indexer が既に 1〜2 秒のため効果 < 1%
 - **AMD Monokernel (`sgl-amd-mono`) / Continuous Batching + Unified Radix Cache / TreeWY / Lookahead Decoding / CacheBlend**: 移植・設計負担が過大または GDN 再帰依存と非整合
 - **Universal Assisted Generation**: Flash-Next には公式 DFlash2 があるため不要
-- **D3D 8B 級学習 (360 GPU 時間) / MagnumQuant / PuzzleMoE**: 学習コスト過大または専用ウェイト変換必須
+- **D3D 8B 級学習 (360 GPU 時間) / MagnumQuant / PuzzleMoE / R4NX / CurveTQ**: 学習コスト過大または再量子化・専用ウェイト変換必須
+- **EVICT 直接移植**: 既存 `Adaptive Verify Budget` + `BanditSpec` と重複のため不要
 - **XDNA2 NPU 系**: 参考資料のみ（現時点で導入予定なし）
