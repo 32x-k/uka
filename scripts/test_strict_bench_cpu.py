@@ -104,6 +104,21 @@ tps = 40.0 + int.from_bytes(
     hashlib.sha256(cfg_key.encode()).digest()[:4], "big") % 20
 dec_s = max(0.001, gen / tps)
 
+# Placement fingerprint the way engine.cpp emits it: a hash of the profile
+# bytes when UKA_HOT_PROFILE names a file (drift in the file -> new fp),
+# else of the env string itself. Baselines pin the fp they recorded.
+_prof = os.environ.get("UKA_HOT_PROFILE") or ""
+try:
+    _fp_src = (open(_prof, "rb").read()
+               if _prof and os.path.exists(_prof) else _prof.encode())
+except OSError:
+    _fp_src = _prof.encode()
+_fp = 1469598103934665603
+for _b in _fp_src:
+    _fp = ((_fp ^ _b) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+sys.stderr.write(
+    f"[uka] hot placement fingerprint={_fp:016x} (profile={_prof})\n")
+
 sys.stderr.write("[uka-mock] Loaded in 0.01 s\n")
 sys.stdout.write(text)
 sys.stdout.write("\n\n=== Uka Stats ===\n")

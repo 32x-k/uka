@@ -23,8 +23,9 @@ that lack evidence.
 - Baseline comparisons must name the baseline (commit / file) and the tool
   used (`uka_strict_bench.py`, `uka_check.py`, manual diff).
 - Completion reports must paste the `UKA-CHECK-JSON` verdict line verbatim.
-- Agents must never run `uka_check.py --write-baseline` to make a failing
-  parity check pass — baseline updates are human-approved only.
+- Agents must never run `uka_check.py --propose-baseline` to make a failing
+  parity check pass — baseline updates are human-approved only
+  (proposal + `scripts/uka_baseline_approve.py` on the host terminal).
 
 ## Auto-merge eligibility
 

@@ -1,5 +1,7 @@
 #include "uka/engine.hpp"
 #include "uka/dfly2_draft.hpp"
+#include "uka/dfly2_export.hpp"
+#include "uka/hot_profile.hpp"
 #include "uka/kernels.hpp"
 #include "uka/lmhead_fused.hpp"
 #include "uka/prefill_kernels.hpp"
@@ -186,18 +188,33 @@ void UkaEngine::destroy_graphs() {
 
 void UkaEngine::load_hot_profile(const std::string& path) {
     profile_path_ = path;
+    profile_sha256_.clear();
     const size_t n = size_t(model_.config().block_count) * model_.config().expert_count;
     expert_counts_.assign(n, 0);
     std::ifstream f(path, std::ios::binary);
     if (f) {
-        f.read(reinterpret_cast<char*>(expert_counts_.data()), static_cast<std::streamsize>(n * sizeof(uint64_t)));
-        std::fprintf(stderr, "[uka] Loaded hot-expert frequency profile from %s\n", path.c_str());
+        std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)),
+                                   std::istreambuf_iterator<char>());
+        const size_t take = std::min(bytes.size(), n * sizeof(uint64_t));
+        std::memcpy(expert_counts_.data(), bytes.data(), take);
+        char hex[65];
+        if (dfly2_sha256_hex(bytes.data(), bytes.size(), hex))
+            profile_sha256_ = hex;
+        std::fprintf(stderr,
+                     "[uka] Loaded hot-expert frequency profile: path=%s sha256=%s\n",
+                     path.c_str(), profile_sha256_.c_str());
+    } else {
+        std::fprintf(stderr,
+                     "[uka] Hot-expert frequency profile missing: path=%s (zero counts)\n",
+                     path.c_str());
     }
 }
 
 void UkaEngine::save_hot_profile() const {
-    if (!save_profile_ || profile_path_.empty() || expert_counts_.empty()) return;
-    std::ofstream f(profile_path_, std::ios::binary | std::ios::trunc);
+    // Learned counts go to profile_save_path_ — NEVER the placement input
+    // (profile_path_) unless a human explicitly named it via --save-profile.
+    if (!save_profile_ || profile_save_path_.empty() || expert_counts_.empty()) return;
+    std::ofstream f(profile_save_path_, std::ios::binary | std::ios::trunc);
     if (f) {
         f.write(reinterpret_cast<const char*>(expert_counts_.data()),
                 static_cast<std::streamsize>(expert_counts_.size() * sizeof(uint64_t)));
@@ -941,11 +958,20 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     v_cache_q8_.assign(n_layers, nullptr);
     v_scale_q8_.assign(n_layers, nullptr);
     idx_k_cache_.assign(n_layers, nullptr);
-    // UKA_HOT_PROFILE overrides the profile path (debug/testing only).
-    if (const char* pp = std::getenv("UKA_HOT_PROFILE"); pp && pp[0])
-        load_hot_profile(pp);
-    else
-        load_hot_profile("/path/to/projects/uka/qwen38_hot.bin");
+    // Placement input: UKA_HOT_PROFILE override, else the frozen committed
+    // fixture (never the mutable learned file or the legacy qwen38_hot.bin).
+    // Learned counts are written to profile_save_path_ instead.
+    const char* pp = std::getenv("UKA_HOT_PROFILE");
+    load_hot_profile(resolve_placement_profile(
+        (pp && pp[0]) ? pp : nullptr,
+        std::filesystem::current_path().string()));
+    profile_save_path_ = kLearnedProfilePath;
+    if (legacy_profile_shadowed(profile_path_)) {
+        std::fprintf(stderr,
+                     "[uka] WARNING: legacy %s exists but is no longer read; "
+                     "placement uses %s (override: UKA_HOT_PROFILE)\n",
+                     kLegacyProfilePath, profile_path_.c_str());
+    }
 
     std::fprintf(stderr, "[uka] Uploading %d layers to R9700 VRAM (hot_experts/layer=%d, kv=%s)...\n",
                  n_layers, hot_per_layer_, kv_int8_ ? "INT8" : "FP16");
