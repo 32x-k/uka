@@ -167,6 +167,7 @@ public:
     // DFlash2 drafter (EXL3 model only, greedy decode). `nodes` is the total
     // node budget including the root anchor (default 8, clamped to <=kMaxVerifyT).
     bool set_tree_spec(int nodes, std::string& err);
+    bool calibrate_tree_evict(const std::vector<int32_t>& context, std::string& err);
     bool tree_spec_enabled() const { return tree_spec_; }
     // Accepted draft tokens that reached the path through a non-first-child
     // fork (i.e. tokens a linear chain of first children could not propose).
@@ -840,6 +841,7 @@ private:
     bool tree_spec_  = false;
     int  tree_offspine_acc_ = 0;
     int  tree_nodes_ = 16;
+    bool tree_evict_ = false;
     bool tree_ready_ = false;
     // Tree verify runs the same per-token kernels as decode, applied per node
     // along its ancestor path, so tree preds are bit-identical to linear verify:
