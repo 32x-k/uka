@@ -57,6 +57,9 @@ struct DeviceTensor {
 
 struct LayerWeights {
     std::vector<Exl3Expert> exl3_experts;
+    Exl3Expert* m1_experts = nullptr;
+    int32_t* m1_hot_slot = nullptr;
+    bool m1_has_cold = false;
     bool is_qsa = false;
 
     // Hyper-Connections
@@ -206,6 +209,12 @@ private:
     float* exl3_index_ = nullptr;
     Exl3Expert *exl3_hot_args_ = nullptr, *exl3_cold_args_ = nullptr;
     float* exl3_cold_out_ = nullptr;
+    Exl3Expert* d_m1_hot_ = nullptr;
+    float* d_m1_hot_w_ = nullptr;
+    int* d_m1_hot_count_ = nullptr; // followed by combine flags
+    int* s_m1_cold_count_ = nullptr;
+    int32_t* s_m1_router_history_ = nullptr;
+    hipGraphExec_t m1_hot_graph_ = nullptr, m1_cold_graph_ = nullptr;
     // EXL3 parallel checkpoint loading state
     std::string exl3_dir_;
     int exl3_shards_total_ = 0;
@@ -226,6 +235,8 @@ private:
     bool upload_exl3_tensor(const std::string& name, DeviceTensor& dst, std::string& err);
     bool upload_exl3_experts(int layer, int hot, int next_hot, std::string& err);
     bool run_exl3_experts(int layer, std::string& err);
+    bool run_exl3_m1_gpu(int layer, std::string& err);
+    hipError_t record_exl3_m1_experts(bool cold);
     void project(const DeviceTensor& w, const float* x, float* y, int rows, int cols, hipStream_t stream);
     bool upload_tensor(const std::string& name, DeviceTensor& dst, std::string& err);
     void compute_ple_host(int32_t token_id, float* out_2560);

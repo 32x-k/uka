@@ -1,8 +1,10 @@
 #include "uka/exl3.hpp"
 #include "uka/lmhead_fused.hpp"
+#include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <hip/hip_runtime.h>
-#include <cstdlib>
+#include <type_traits>
 
 namespace uka {
 namespace {
@@ -797,21 +799,70 @@ __host__ __device__ int moe_kslice(int cols, int splits) {
   return ((cols + splits - 1) / splits + 127) / 128 * 128;
 }
 
+__host__ __device__ int pick_splits(int blocks, int cols, int target = 160);
+
+__device__ __forceinline__ int m1_splits(int blocks, int target, int override_splits) {
+  return override_splits ? override_splits : pick_splits(blocks, 4096, target);
+}
+
+static __global__ void m1_route(
+    const int32_t* ids, const float* weights, int capacity,
+    int n_experts, const int32_t* hot_slot, const Exl3Expert* experts,
+    Exl3Expert* hot, float* hot_w, int* hot_count,
+    Exl3Expert* cold, float* cold_w, int* cold_count, int32_t* routed_ids) {
+  const int lane = threadIdx.x;
+  const int id = lane < capacity ? ids[lane] : -1;
+  const float w = lane < capacity ? weights[lane] : 0.f;
+  const bool valid = unsigned(id) < unsigned(n_experts) && isfinite(w);
+  const bool is_hot = valid && hot_slot[id] >= 0;
+  const bool is_cold = valid && !is_hot;
+  const uint32_t hot_mask = __ballot(is_hot);
+  const uint32_t cold_mask = __ballot(is_cold);
+  const uint32_t lower = (uint32_t(1) << lane) - 1;
+  if (lane < capacity) routed_ids[lane] = valid ? id : -1;
+  if (is_hot) {
+    const int slot = __popc(hot_mask & lower);
+    hot[slot] = experts[id];
+    hot_w[slot] = w;
+  }
+  if (is_cold) {
+    const int slot = __popc(cold_mask & lower);
+    cold[slot] = experts[id];
+    cold_w[slot] = w;
+  }
+  if (lane == 0) {
+    hot_count[0] = __popc(hot_mask);
+    hot_count[1] = (hot_mask ? 1 : 0) | (cold_mask ? 2 : 0);
+    *cold_count = __popc(cold_mask);
+  }
+}
+
 // Writes raw gate/up dots for one expert FFN tile into a fp32 buffer laid out
 // gu[(split*2 + which) * count * ffn + e * ffn + col], one slot per K split so
 // no atomics or pre-zeroing are needed. blockIdx.z: even gate, odd up.
+template <bool DeviceCount = false>
 __global__ void moe_prep(const Exl3Expert *experts, int count, int ffn,
-                         const half *x, float *gu, int splits) {
-  auto w = (blockIdx.z & 1) ? experts[blockIdx.y].up : experts[blockIdx.y].gate;
-  int k0 = (blockIdx.z >> 1) * moe_kslice(w.cols, splits);
+                         const half *x, float *gu, int splits,
+                         const int* active = nullptr, int override_splits = 0) {
+  int expert = blockIdx.y;
+  int projection = blockIdx.z;
+  if constexpr (DeviceCount) {
+    const int live = *active;
+    if (!live) return;
+    splits = m1_splits((ffn / 128) * live * 2, 640, override_splits);
+    if (expert >= live * 2 * splits) return;
+    projection = expert / live;
+    expert %= live;
+  }
+  auto w = (projection & 1) ? experts[expert].up : experts[expert].gate;
+  int k0 = (projection >> 1) * moe_kslice(w.cols, splits);
   if (k0 >= w.cols)
     return;
   float4 v = expert_project<false, false>(
       w, x, k0, min(w.cols, k0 + moe_kslice(w.cols, splits)));
   if (threadIdx.x < 32) {
-    float *dst = gu + (size_t(blockIdx.z >> 1) * 2 + (blockIdx.z & 1)) * count *
-                          ffn +
-                 size_t(blockIdx.y) * ffn + blockIdx.x * 128 + threadIdx.x * 4;
+    float *dst = gu + (size_t(projection) * count + expert) * ffn +
+                 blockIdx.x * 128 + threadIdx.x * 4;
     for (int i = 0; i < 4; ++i)
       dst[i] = v[i];
   }
@@ -819,15 +870,19 @@ __global__ void moe_prep(const Exl3Expert *experts, int count, int ffn,
 
 // Applies the output Hadamards, svh scales and silu(gate)*up*suh(down), then
 // rotates into the down projection's input domain. One wave per 128-FFN tile.
+template <bool DeviceCount = false>
 __global__ void moe_swiglu(const Exl3Expert *experts, int count, int ffn,
-                           const float *gu, half *scratch, int splits) {
+                           const float *gu, half *scratch, int splits,
+                           const int* active = nullptr, int override_splits = 0) {
+  const int live_count = DeviceCount ? *active : count;
   int lane = threadIdx.x % 32;
   int tiles = ffn / 128;
   int tile = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
-  if (tile >= count * tiles)
+  if (tile >= live_count * tiles)
     return;
   int e = tile / tiles, t = tile % tiles;
   auto &w = experts[e];
+  if (DeviceCount) splits = m1_splits(tiles * live_count * 2, 640, override_splits);
   int live = (w.gate.cols + moe_kslice(w.gate.cols, splits) - 1) /
              moe_kslice(w.gate.cols, splits);
   const float *base = gu + size_t(e) * ffn + t * 128 + lane * 4;
@@ -881,21 +936,32 @@ __global__ void moe_down(const Exl3Expert *experts, int count,
 // rotated+svh partial to part[(split*count + expert)*hidden + col], then
 // moe_down_reduce applies the router weights and sums in a fixed order —
 // bitwise reproducible unlike atomicAdd accumulation.
+template <bool DeviceCount = false>
 __global__ void moe_down_part(const Exl3Expert *experts, int count,
                               const half *scratch, float *part, int splits,
-                              int hidden) {
-  auto w = experts[blockIdx.y].down;
+                              int hidden, const int* active = nullptr, int override_splits = 0) {
+  int expert = blockIdx.y;
+  int split = blockIdx.z;
+  if constexpr (DeviceCount) {
+    const int live = *active;
+    if (!live) return;
+    splits = m1_splits((hidden / 128) * live, 160, override_splits);
+    if (expert >= live * splits) return;
+    split = expert / live;
+    expert %= live;
+  }
+  auto w = experts[expert].down;
   int kslice = ((w.cols + splits - 1) / splits + 127) / 128 * 128;
-  int k0 = blockIdx.z * kslice;
+  int k0 = split * kslice;
   int col = blockIdx.x * 128 + threadIdx.x * 4;
-  float *dst = part + (size_t(blockIdx.z) * count + blockIdx.y) * hidden + col;
+  float *dst = part + (size_t(split) * count + expert) * hidden + col;
   if (k0 >= w.cols) {
     if (threadIdx.x < 32)
       for (int i = 0; i < 4; ++i)
         dst[i] = 0.f;
     return;
   }
-  float4 v = expert_project<true, false>(w, scratch + size_t(blockIdx.y) * w.cols,
+  float4 v = expert_project<true, false>(w, scratch + size_t(expert) * w.cols,
                                         k0, min(w.cols, k0 + kslice));
   if (threadIdx.x >= 32)
     return;
@@ -904,13 +970,24 @@ __global__ void moe_down_part(const Exl3Expert *experts, int count,
     dst[i] = v[i] * float(static_cast<const half *>(w.svh)[col + i]);
 }
 
+template <bool DeviceCount = false>
 __global__ void moe_down_reduce(const float *part, const float *router,
-                                float *y, int count, int splits, int hidden) {
+                                std::conditional_t<DeviceCount, half, float> *y, int count, int splits, int hidden,
+                                const int* active = nullptr, int override_splits = 0) {
   int col = blockIdx.x * blockDim.x + threadIdx.x;
   if (col >= hidden)
     return;
+  const int live_count = DeviceCount ? *active : count;
+  if (DeviceCount && live_count) {
+    splits = m1_splits((hidden / 128) * live_count, 160, override_splits);
+    // The original single-expert, unsplit path uses a plain multiply.
+    if (live_count == 1 && splits == 1) {
+      y[col] = router[0] * part[col];
+      return;
+    }
+  }
   float acc = 0.f;
-  for (int e = 0; e < count; ++e) {
+  for (int e = 0; e < live_count; ++e) {
     const float w = router[e];
     for (int s = 0; s < splits; ++s)
       acc += w * part[(size_t(s) * count + e) * hidden + col];
@@ -1087,7 +1164,7 @@ __global__ void zero_f32(float *p, size_t n) {
 // so the K dimension is split across blockIdx.z and reduced with atomics.
 // Target ~160 blocks; keep each split at least 256 K-elements to amortize the
 // per-block staging and epilogue.
-int pick_splits(int blocks, int cols, int target = 160) {
+__host__ __device__ int pick_splits(int blocks, int cols, int target) {
   if (blocks >= target || cols < 256)
     return 1;
   int splits = (target + blocks - 1) / blocks;
@@ -1538,10 +1615,10 @@ hipError_t launch_exl3_moe_gate_up_swiglu(const Exl3Expert *experts, int count,
   float *gu = moe_buffer(2 * size_t(splits) * count * ffn);
   if (!gu)
     return hipErrorMemoryAllocation;
-  moe_prep<<<dim3(ffn / 128, count, 2 * splits), 1024, 0, stream>>>(
+  moe_prep<><<<dim3(ffn / 128, count, 2 * splits), 1024, 0, stream>>>(
       experts, count, ffn, x, gu, splits);
   int tiles = count * (ffn / 128);
-  moe_swiglu<<<(tiles + 7) / 8, 256, 0, stream>>>(experts, count, ffn, gu,
+  moe_swiglu<><<<(tiles + 7) / 8, 256, 0, stream>>>(experts, count, ffn, gu,
                                                   scratch, splits);
   return hipGetLastError();
 }
@@ -1557,9 +1634,9 @@ hipError_t launch_exl3_moe_down_weighted(const Exl3Expert *experts, int count,
     splits = atoi(e) < 1 ? 1 : atoi(e);
   if (count * splits > 1) {
     if (float *part = moe_buffer(size_t(splits) * count * hidden)) {
-      moe_down_part<<<dim3(hidden / 128, count, splits), 1024, 0, stream>>>(
+      moe_down_part<><<<dim3(hidden / 128, count, splits), 1024, 0, stream>>>(
           experts, count, scratch, part, splits, hidden);
-      moe_down_reduce<<<(unsigned(hidden) + 255) / 256, 256, 0, stream>>>(
+      moe_down_reduce<><<<(unsigned(hidden) + 255) / 256, 256, 0, stream>>>(
           part, router, y, count, splits, hidden);
       return hipGetLastError();
     }
@@ -1573,6 +1650,55 @@ hipError_t launch_exl3_moe_down_weighted(const Exl3Expert *experts, int count,
       experts, count, scratch, router, y, splits);
   return hipGetLastError();
 }
+hipError_t launch_exl3_m1_route(
+    const int32_t* ids, const float* weights, int capacity,
+    int n_experts, const int32_t* hot_slot, const Exl3Expert* experts,
+    Exl3Expert* hot, float* hot_w, int* hot_count,
+    Exl3Expert* cold, float* cold_w, int* cold_count, int32_t* routed_ids,
+    hipStream_t stream) {
+  m1_route<<<1, 32, 0, stream>>>(ids, weights, capacity, n_experts, hot_slot,
+      experts, hot, hot_w, hot_count, cold, cold_w, cold_count, routed_ids);
+  return hipGetLastError();
+}
+
+hipError_t launch_exl3_m1_experts(
+    const Exl3Expert* experts, const float* weights, const int* count, int capacity,
+    int hidden, int ffn, const half* input, half* scratch, half* output,
+    hipStream_t stream) {
+  static const int prep_override = [] {
+    const char* e = getenv("UKA_PREP_SPLITS");
+    return e ? std::max(1, atoi(e)) : 0;
+  }();
+  static const int down_override = [] {
+    const char* e = getenv("UKA_DOWN_SPLITS");
+    return e ? std::max(1, atoi(e)) : 0;
+  }();
+  const int tiles = ffn / 128;
+  const int prep_max = prep_override ? prep_override : pick_splits(tiles * 2, 4096, 640);
+  const int down_max = down_override ? down_override : pick_splits(hidden / 128, 4096);
+  float* partial = moe_buffer(std::max(2 * size_t(prep_max) * capacity * ffn,
+                                      size_t(down_max) * capacity * hidden));
+  if (!partial) return hipErrorMemoryAllocation;
+  // Pack expert/split work into one grid dimension. The maximum depends on
+  // their product, since layers with fewer experts use more K splits.
+  int prep_tasks = 0, down_tasks = 0;
+  for (int live = 1; live <= capacity; ++live) {
+    const int prep = prep_override ? prep_override : pick_splits(tiles * live * 2, 4096, 640);
+    const int down = down_override ? down_override : pick_splits((hidden / 128) * live, 4096);
+    prep_tasks = std::max(prep_tasks, live * 2 * prep);
+    down_tasks = std::max(down_tasks, live * down);
+  }
+  moe_prep<true><<<dim3(tiles, prep_tasks), 1024, 0, stream>>>(
+      experts, capacity, ffn, input, partial, prep_max, count, prep_override);
+  moe_swiglu<true><<<(capacity * tiles + 7) / 8, 256, 0, stream>>>(
+      experts, capacity, ffn, partial, scratch, prep_max, count, prep_override);
+  moe_down_part<true><<<dim3(hidden / 128, down_tasks), 1024, 0, stream>>>(
+      experts, capacity, scratch, partial, down_max, hidden, count, down_override);
+  moe_down_reduce<true><<<(hidden + 255) / 256, 256, 0, stream>>>(
+      partial, weights, output, capacity, down_max, hidden, count, down_override);
+  return hipGetLastError();
+}
+
 hipError_t launch_exl3_moe_grouped_gate_up_swiglu(
     const Exl3Expert *experts, const int32_t *off, const int32_t *tok,
     const int32_t *grp, const int32_t *splits, int groups, int pairs,

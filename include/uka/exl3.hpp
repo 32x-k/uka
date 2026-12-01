@@ -108,6 +108,16 @@ hipError_t launch_exl3_moe_down_weighted(const Exl3Expert *experts, int count,
                                          int hidden, const _Float16 *scratch,
                                          const float *router, float *y,
                                          hipStream_t stream = nullptr);
+// M=1 fixed grids use capacity for scratch strides and read active counts on-device.
+hipError_t launch_exl3_m1_route(const int32_t* ids, const float* weights, int capacity,
+                               int n_experts, const int32_t* hot_slot, const Exl3Expert* experts,
+                               Exl3Expert* hot, float* hot_w, int* hot_count,
+                               Exl3Expert* cold, float* cold_w, int* cold_count,
+                               int32_t* routed_ids, hipStream_t stream);
+hipError_t launch_exl3_m1_experts(const Exl3Expert* experts, const float* weights,
+                                 const int* count, int capacity, int hidden, int ffn,
+                                 const _Float16* input, _Float16* scratch, _Float16* output,
+                                 hipStream_t stream);
 // Expert-Union Grouped MoE for batched verify: pairs (token, expert) are
 // grouped so all rows in a group share one trellis fetch+decode per tile.
 // Each group must have one expert and identical gate/up and down K splits.
