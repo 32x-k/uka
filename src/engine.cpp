@@ -242,6 +242,22 @@ bool exl3_status(hipError_t status, std::string& err) {
     return false;
 }
 
+// UKA_LOAD_TIMING=1: per-phase wall-time marks on stderr ("[loadt] <phase> <sec>s [<MiB>]").
+constexpr double kMiB = 1024.0 * 1024.0;
+struct LoadPhaseTimer {
+    const bool on = std::getenv("UKA_LOAD_TIMING") != nullptr;
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    void mark(const char* name, double mib = -1.0) {
+        if (!on) return;
+        const auto now = std::chrono::steady_clock::now();
+        const double s = std::chrono::duration<double>(now - t0).count();
+        t0 = now;
+        if (mib >= 0.0) std::fprintf(stderr, "[loadt] %-15s %9.3f s  %10.1f MiB\n", name, s, mib);
+        else            std::fprintf(stderr, "[loadt] %-15s %9.3f s\n", name, s);
+        std::fflush(stderr);
+    }
+};
+
 // Each payload starts on a vector-load boundary, independently of shard offsets.
 size_t matrix_bytes(const Exl3Matrix& m) {
     return m.trellis_bytes + 2 * size_t(m.cols + m.rows);
@@ -435,6 +451,7 @@ bool UkaEngine::upload_exl3_tensor(const std::string& name, DeviceTensor& dst, s
             return false;
         }
         if (!allocate(matrix_bytes(m))) return false;
+        lt_io_bytes_ += matrix_bytes(m);
         uint8_t* device = static_cast<uint8_t*>(dst.ptr);
         for (auto field : {&m.trellis, &m.suh, &m.svh}) {
             size_t bytes = field == &m.trellis ? m.trellis_bytes : 2*(field == &m.suh ? m.cols : m.rows);
@@ -448,6 +465,7 @@ bool UkaEngine::upload_exl3_tensor(const std::string& name, DeviceTensor& dst, s
     bool bf16;
     if (!exl3_->dense(path, it->shape, data, bf16, err)) return false;
     size_t count = std::accumulate(it->shape.begin(), it->shape.end(), size_t(1), std::multiplies<>());
+    lt_io_bytes_ += count * 2;
     if (key == "token_embd.weight") {
         if (!bf16) { err = "Expected BF16 embeddings"; return false; }
         dst.type = TensorType::BF16;
@@ -520,6 +538,7 @@ bool UkaEngine::upload_exl3_experts(int layer, int hot, int next_hot, std::strin
     for (int j = 0; j < count; ++j) off[j + 1] = off[j] + expert_bytes[order[j]];
     const size_t hot_bytes = off[hot];
     const size_t cold_bytes = off[count] - off[hot];
+    lt_io_bytes_ += off[count];
 
     // Pack experts j0..j1 (rank order) into a contiguous host buffer while repointing
     // each matrix field at its final device address, split across a short-lived thread team.
@@ -691,6 +710,7 @@ bool UkaEngine::upload_tensor(const std::string& name, DeviceTensor& dst, std::s
         err = "Missing required tensor: " + name;
         return false;
     }
+    lt_io_bytes_ += t->nbytes;
 
     // Automatic UKA_Q8 16B-aligned coalesced repack (512B contiguous wave load, 0 extra VRAM, 0 x-quant!)
     const bool do_repack = (std::getenv("UKA_NO_REPACK_Q8") == nullptr) &&
@@ -759,6 +779,7 @@ bool UkaEngine::open_expert_trace(const std::string& path, std::string& err) {
 
 bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_per_layer, std::string& err, bool kv_int8, bool hot_uniform, const std::string& exl3_dir) {
     unload();
+    LoadPhaseTimer lt;
     max_seq_ = max_seq;
     hot_per_layer_ = hot_experts_per_layer;
     kv_int8_ = kv_int8;
@@ -777,9 +798,14 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
                  rt_.primary().vram_bytes / (1024.0 * 1024.0 * 1024.0),
                  rt_.has_helper() ? rt_.helper().name.c_str() : "none",
                  rt_.has_helper() ? rt_.helper().arch.c_str() : "-");
+    lt.mark("rt_init");
 
     if (!tok_.load_from_gguf(model_dir, err)) return false;
+    lt.mark("tokenizer");
     if (!model_.open(model_dir, err)) return false;
+    double gguf_mib = 0.0;
+    for (const auto& sh : model_.shards()) gguf_mib += sh.size / kMiB;
+    lt.mark("gguf_open", gguf_mib);
 
     const auto& cfg = model_.config();
     const int H = static_cast<int>(cfg.embedding_length);
@@ -808,9 +834,11 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         exl3_advised_vmas_.clear();
         exl3_prefetch_th_ = std::thread(&UkaEngine::exl3_prefetch_files, this);
     }
+    lt.mark("exl3_open");
     // 1. Upload global & dense layer weights + Hot Experts to R9700 VRAM FIRST
     //    (before hipHostRegister for 8060S, so hipMemcpyHostToDevice sees pure host pointers).
     hipSetDevice(rt_.primary().id);
+    const size_t lt_b_global = lt_io_bytes_;
     if (!upload_tensor("token_embd.weight", w_token_embd_, err) ||
         !upload_tensor("output_hc_norm.weight", w_out_hc_norm_, err) ||
         !upload_tensor("output_hc_down.weight", w_out_hc_down_, err) ||
@@ -818,6 +846,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         !upload_tensor("output.weight", w_output_, err)) {
         return false;
     }
+    lt.mark("global_upload", (lt_io_bytes_ - lt_b_global) / kMiB);
 
     const GgufTensor* ple_t = model_.find("per_layer_token_embd.weight");
     if (!ple_t) { err = "Missing per_layer_token_embd.weight"; return false; }
@@ -864,6 +893,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         }
         ::madvise(const_cast<uint8_t*>(ple_t->ptr), ple_t->nbytes, MADV_WILLNEED);
     }
+    lt.mark("ple_copy", ple_t->nbytes / kMiB);
 
     layers_.resize(n_layers);
     gdn_state_.assign(n_layers, nullptr);
@@ -888,6 +918,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     std::vector<uint64_t> min_off(n_shards, UINT64_MAX);
     std::vector<uint64_t> max_end(n_shards, 0);
     std::vector<int> last_layer_for_shard(n_shards, -1);
+    size_t uma_reg_bytes = 0;
     if (!exl3_ && rt_.has_helper()) {
         for (const auto& [name, t] : model_.tensors()) {
             if (name.find("_exps.weight") != std::string::npos) {
@@ -1070,6 +1101,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         const uint64_t reg_end = std::min<uint64_t>(sh.size, (max_end[s] + kPage - 1) & ~(kPage - 1));
         const size_t reg_len = static_cast<size_t>(reg_end - reg_beg);
         void* reg_ptr = static_cast<uint8_t*>(sh.base) + reg_beg;
+        uma_reg_bytes += reg_len;
         std::fprintf(stderr, "[uka] Pinning shard %zu experts for 8060S UMA (%.2f GiB, async, chunks=%d)...\n",
                      s, reg_len / (1024.0 * 1024.0 * 1024.0), pin_chunks);
         std::fflush(stderr);
@@ -1111,6 +1143,8 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
 
     const int n_copy_threads = std::min<int>(16, std::max<int>(1, static_cast<int>(std::thread::hardware_concurrency())));
     int stage_idx = 0;
+    const size_t lt_b_layers = lt_io_bytes_;
+    lt.mark("layer_setup");
 
     for (int l = 0; l < n_layers; ++l) {
         auto& lw = layers_[l];
@@ -1382,6 +1416,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     }
     cleanup_load_tmp();
     const double t_upload_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_upload_start).count();
+    lt.mark("layer_upload", (lt_io_bytes_ - lt_b_layers) / kMiB);
 
     // Launch any remaining shards that weren't triggered inside the loop, then join all 8060S UMA pin threads
     if (!exl3_ && rt_.has_helper()) {
@@ -1434,6 +1469,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         std::fflush(stderr);
         hipSetDevice(rt_.primary().id);
     }
+    lt.mark("uma_register", uma_reg_bytes / kMiB);
 
     const char* sparse_env = std::getenv("UKA_QSA_SPARSE");
     decode_index_enabled_ = kv_int8_ && unsigned(max_seq_) > cfg.indexer_top_k &&
@@ -1558,6 +1594,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         std::fprintf(stderr, "[uka] EXL3 hot experts %d/%d (%.2f%%)\n", slots,
                      n_layers*n_exp_cfg, 100.0*slots/(n_layers*n_exp_cfg));
     }
+    lt.mark("scratch_alloc");
     kernels::set_uka_q8_x_scratch(d_x_q8_, d_x_d_);
     if (exl3_) {
         // Grow the shared MoE/partial scratch to its worst case BEFORE graph
@@ -1594,8 +1631,11 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         ckpt_store_.set_max_bytes(ckpt_mb << 20);
         ckpt_store_.set_max_slots(ckpt_slots);
     }
+    lt.mark("reserve");
     reset_state();
+    lt.mark("reset_state");
     build_graphs();
+    lt.mark("build_graphs");
     std::fprintf(stderr, "[uka] Model ready (HIP Graphs: %s).\n", graphs_ready_ ? "ON" : "OFF");
     return true;
 }

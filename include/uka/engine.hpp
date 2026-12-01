@@ -295,6 +295,7 @@ private:
     SharedBuffer cold_experts_fallback_; // used only if file mmap cannot be hipHostRegistered directly
     void* repack_tmp_ = nullptr;
     size_t repack_tmp_cap_ = 0;
+    size_t lt_io_bytes_ = 0; // UKA_LOAD_TIMING payload-byte accumulator (tensor upload paths)
 
     // Persistent recurrent & KV states on R9700 VRAM
     std::vector<float*> gdn_state_;      // per GDN layer: [128, 48, 128]

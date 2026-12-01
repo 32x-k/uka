@@ -170,6 +170,11 @@ int main(int argc, char** argv) {
     auto t_load1 = std::chrono::steady_clock::now();
     double load_s = std::chrono::duration<double>(t_load1 - t_load0).count();
     std::fprintf(stderr, "[uka] Loaded in %.2f s\n", load_s);
+    const bool lt_on = std::getenv("UKA_LOAD_TIMING") != nullptr;
+    if (lt_on) {
+        std::fprintf(stderr, "[loadt] engine_load     %9.3f s\n", load_s);
+        std::fflush(stderr);
+    }
     engine.set_sampling(sampling);
 
     if (!serve_addr.empty()) {
@@ -239,6 +244,11 @@ int main(int argc, char** argv) {
     }
     auto t_pf1 = std::chrono::steady_clock::now();
     double pf_s = std::chrono::duration<double>(t_pf1 - t_pf0).count();
+    if (lt_on) {
+        std::fprintf(stderr, "[loadt] first_token     %9.3f s\n",
+                     std::chrono::duration<double>(t_pf1 - t_load0).count());
+        std::fflush(stderr);
+    }
 
     // Decode (standard or MTP Speculative Decoding!)
     auto t_dec0 = std::chrono::steady_clock::now();
