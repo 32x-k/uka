@@ -54,6 +54,7 @@ set_source_files_properties(${UKA_HIP_SOURCES} PROPERTIES LANGUAGE CXX)
 add_library(uka_core STATIC
     src/exl3.cpp
     src/gguf.cpp
+    src/direct_reader.cpp
     src/tokenizer.cpp
     src/hip_runtime.cpp
     src/mtp.cpp

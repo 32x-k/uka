@@ -33,12 +33,14 @@ bool integer(json_object *arr, size_t i, size_t &value) {
 struct Shard {
   void *data = MAP_FAILED;
   size_t size = 0, start = 0;
+  std::string full_path;
   Json header;
   ~Shard() {
     if (data != MAP_FAILED)
       munmap(data, size);
   }
   bool open(const std::filesystem::path &path) {
+    full_path = path.string();
     int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0)
       return false;
@@ -108,6 +110,19 @@ struct Exl3Checkpoint::Impl {
     t.ptr = static_cast<const char *>(shard->data) + shard->start + a;
     t.bytes = b - a;
     return true;
+  }
+  // Maps a tensor pointer back to its backing shard file + byte offset.
+  bool locate(const void *ptr, std::string &path, uint64_t &off) const {
+    auto p = static_cast<const char *>(ptr);
+    for (const auto &[file, shard] : shards) {
+      const char *base = static_cast<const char *>(shard->data);
+      if (p >= base && p < base + shard->size) {
+        path = shard->full_path;
+        off = uint64_t(p - base);
+        return true;
+      }
+    }
+    return false;
   }
 };
 
@@ -199,6 +214,11 @@ bool Exl3Checkpoint::matrix(const std::string &prefix, Exl3Matrix &result,
             cb,
             t.bytes};
   return true;
+}
+
+bool Exl3Checkpoint::locate(const void *ptr, std::string &path,
+                            uint64_t &off) const {
+  return impl && impl->locate(ptr, path, off);
 }
 
 static _Float16 codeword(uint32_t x, Exl3Codebook cb) {

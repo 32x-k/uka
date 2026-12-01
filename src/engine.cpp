@@ -1,5 +1,6 @@
 #include "uka/engine.hpp"
 #include "uka/dfly2_draft.hpp"
+#include "uka/direct_reader.hpp"
 #include "uka/kernels.hpp"
 #include "uka/lmhead_fused.hpp"
 #include "uka/prefill_kernels.hpp"
@@ -288,8 +289,16 @@ void UkaEngine::unload() {
     d_tok_hist_ = nullptr;
     d_pen_logits_ = nullptr;
     d_hist_ops_ = nullptr;
-    ple_table_ram_.reset();
+    free(ple_table_ram_);
+    ple_table_ram_ = nullptr;
     ple_table_host_ = nullptr;
+    free(exl3_src_bounce_);
+    exl3_src_bounce_ = nullptr;
+    exl3_src_bounce_cap_ = 0;
+    exl3_readers_.clear();
+    exl3_direct_use_.clear();
+    gguf_readers_.clear();
+    gguf_direct_use_.clear();
     ckpt_store_.clear();
     if (ckpt_stage_) {
         hipHostFree(ckpt_stage_);
@@ -306,13 +315,45 @@ bool exl3_status(hipError_t status, std::string& err) {
     return false;
 }
 
+// Word-wise multiplicative hash — fast enough (~10 GB/s/thread) for the
+// ~100 GB of loaded weights hashed under UKA_LOAD_HASH.
+uint64_t hash_mix(const uint8_t* p, size_t n, uint64_t h) {
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        std::memcpy(&w, p + i, 8);
+        const __uint128_t m = __uint128_t(w + h) * 0x9e3779b97f4a7c15ULL;
+        h ^= uint64_t(m) ^ uint64_t(m >> 64);
+        h *= 0xbf58476d1ce4e5b9ULL;
+    }
+    for (; i < n; ++i) { h ^= p[i]; h *= 0xbf58476d1ce4e5b9ULL; }
+    return h;
+}
+
+// UKA_LOAD_TIMING=1: per-phase wall-time marks on stderr ("[loadt] <phase> <sec>s [<MiB>]").
+constexpr double kMiB = 1024.0 * 1024.0;
+struct LoadPhaseTimer {
+    const bool on = std::getenv("UKA_LOAD_TIMING") != nullptr;
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    void mark(const char* name, double mib = -1.0) {
+        if (!on) return;
+        const auto now = std::chrono::steady_clock::now();
+        const double s = std::chrono::duration<double>(now - t0).count();
+        t0 = now;
+        if (mib >= 0.0) std::fprintf(stderr, "[loadt] %-15s %9.3f s  %10.1f MiB\n", name, s, mib);
+        else            std::fprintf(stderr, "[loadt] %-15s %9.3f s\n", name, s);
+        std::fflush(stderr);
+    }
+};
+
 // Each payload starts on a vector-load boundary, independently of shard offsets.
 size_t matrix_bytes(const Exl3Matrix& m) {
     return m.trellis_bytes + 2 * size_t(m.cols + m.rows);
 }
-void pack_matrix(Exl3Matrix& m, uint8_t*& host, uint8_t*& device) {
+void pack_matrix(Exl3Matrix& m, uint8_t*& host, uint8_t*& device,
+                 const std::function<void(void*, const void*, size_t)>& cp) {
     auto copy = [&](const void*& data, size_t n) {
-        std::memcpy(host, data, n);
+        cp(host, data, n);
         data = device;
         host += n;
         device += n;
@@ -370,6 +411,133 @@ void UkaEngine::exl3_advise_shards() {
         madvise(reinterpret_cast<void*>(static_cast<uintptr_t>(beg)),
                 static_cast<size_t>(end - beg), MADV_WILLNEED);
     }
+}
+
+void UkaEngine::init_exl3_direct_readers() {
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator(exl3_dir_, ec)) {
+        if (e.path().extension() != ".safetensors") continue;
+        const std::string fn = e.path().filename().string();
+        auto dr = std::make_unique<DirectReader>();
+        // >=90% resident -> keep the buffered/mmap path for this file (warm
+        // loads must not get slower); cold files get an O_DIRECT reader.
+        const bool use = dr->open(e.path().string()) && dr->direct_ok() &&
+                         file_resident_fraction(e.path().string()) < 0.9;
+        exl3_readers_[fn] = std::move(dr);
+        exl3_direct_use_[fn] = use;
+    }
+}
+
+void UkaEngine::init_gguf_direct_readers() {
+    const auto& shards = model_.shards();
+    for (uint32_t i = 0; i < shards.size(); ++i) {
+        auto dr = std::make_unique<DirectReader>();
+        const bool use = dr->open(shards[i].path) && dr->direct_ok() &&
+                         file_resident_fraction(shards[i].path) < 0.9;
+        gguf_readers_[i] = std::move(dr);
+        gguf_direct_use_[i] = use;
+    }
+}
+
+const DirectReader* UkaEngine::gguf_reader(uint32_t shard_idx) const {
+    auto it = gguf_direct_use_.find(shard_idx);
+    if (it == gguf_direct_use_.end() || !it->second) return nullptr;
+    return gguf_readers_.at(shard_idx).get();
+}
+
+const DirectReader* UkaEngine::src_reader(const void* src, uint64_t& off) const {
+    if (!direct_load_) return nullptr;
+    if (exl3_) {
+        std::string path;
+        if (!exl3_->locate(src, path, off)) return nullptr;
+        const std::string fn = std::filesystem::path(path).filename().string();
+        auto it = exl3_direct_use_.find(fn);
+        if (it == exl3_direct_use_.end() || !it->second) return nullptr;
+        return exl3_readers_.at(fn).get();
+    }
+    // GGUF shards: tensor pointers are mmap base + data_offset.
+    const auto* p = static_cast<const uint8_t*>(src);
+    const auto& shards = model_.shards();
+    for (uint32_t i = 0; i < shards.size(); ++i) {
+        const auto* base = static_cast<const uint8_t*>(shards[i].base);
+        if (p >= base && p < base + shards[i].size) {
+            const DirectReader* dr = gguf_reader(i);
+            if (!dr) return nullptr;
+            off = uint64_t(p - base);
+            return dr;
+        }
+    }
+    return nullptr;
+}
+
+bool UkaEngine::src_direct_copy(void* dst, const void* src, size_t n) {
+    uint64_t off = 0;
+    const DirectReader* dr = src_reader(src, off);
+    return dr && dr->read_into(dst, off, n);
+}
+
+// Returns a readable pointer for a safetensors source range: the mmap pointer
+// as-is (warm path) or the shared aligned bounce filled via O_DIRECT.
+const uint8_t* UkaEngine::src_fetch(const void* src, size_t n) {
+    uint64_t off = 0;
+    const DirectReader* dr = src_reader(src, off);
+    if (!dr) return static_cast<const uint8_t*>(src);
+    if (n > exl3_src_bounce_cap_) {
+        free(exl3_src_bounce_);
+        exl3_src_bounce_ = nullptr;
+        exl3_src_bounce_cap_ = 0;
+        void* p = nullptr;
+        if (posix_memalign(&p, 4096, n) != 0)
+            return static_cast<const uint8_t*>(src);
+        exl3_src_bounce_ = static_cast<uint8_t*>(p);
+        exl3_src_bounce_cap_ = n;
+    }
+    if (!dr->read_into(exl3_src_bounce_, off, n))
+        return static_cast<const uint8_t*>(src);
+    return exl3_src_bounce_;
+}
+
+// UKA_LOAD_HASH=1: hash every recorded weight region (DtoH for device buffers)
+// so mmap and direct loads can be compared bit-for-bit.
+void UkaEngine::hash_loaded_weights() {
+    const int nt = std::min<int>(8, std::max(1, int(std::thread::hardware_concurrency())));
+    const size_t nr = load_hash_regions_.size();
+    std::vector<uint64_t> h(nr, 0);
+    std::atomic<size_t> next{0};
+    std::vector<std::thread> ws;
+    ws.reserve(nt);
+    for (int t = 0; t < nt; ++t) ws.emplace_back([&, this] {
+        std::vector<uint8_t> bounce(4u << 20);
+        for (;;) {
+            const size_t i = next.fetch_add(1);
+            if (i >= nr) break;
+            const auto& r = load_hash_regions_[i];
+            if (!r.device) {
+                h[i] = hash_mix(static_cast<const uint8_t*>(r.ptr), r.bytes, 0xcbf29ce484222325ULL);
+                continue;
+            }
+            uint64_t v = 0xcbf29ce484222325ULL;
+            hipSetDevice(rt_.primary().id);
+            for (size_t done = 0; done < r.bytes; ) {
+                const size_t n = std::min(bounce.size(), r.bytes - done);
+                if (hipMemcpy(bounce.data(), static_cast<const uint8_t*>(r.ptr) + done, n,
+                              hipMemcpyDeviceToHost) != hipSuccess) { v = 0; break; }
+                v = hash_mix(bounce.data(), n, v);
+                done += n;
+            }
+            h[i] = v;
+        }
+    });
+    for (auto& w : ws) w.join();
+    uint64_t digest = 0x9e3779b97f4a7c15ULL;
+    size_t total = 0;
+    for (size_t i = 0; i < nr; ++i) {
+        total += load_hash_regions_[i].bytes;
+        digest ^= hash_mix(reinterpret_cast<const uint8_t*>(&h[i]), 8, digest + i + load_hash_regions_[i].bytes);
+    }
+    std::fprintf(stderr, "[loadhash] regions=%zu bytes=%.2fGiB digest=%016llx\n",
+                 nr, total / (1024.0 * 1024.0 * 1024.0), (unsigned long long)digest);
+    std::fflush(stderr);
 }
 
 bool UkaEngine::ensure_exl3_hstage(std::string& err) {
@@ -499,23 +667,35 @@ bool UkaEngine::upload_exl3_tensor(const std::string& name, DeviceTensor& dst, s
             return false;
         }
         if (!allocate(matrix_bytes(m))) return false;
+        lt_io_bytes_ += matrix_bytes(m);
         uint8_t* device = static_cast<uint8_t*>(dst.ptr);
         for (auto field : {&m.trellis, &m.suh, &m.svh}) {
             size_t bytes = field == &m.trellis ? m.trellis_bytes : 2*(field == &m.suh ? m.cols : m.rows);
-            if (!exl3_status(hipMemcpyAsync(device, *field, bytes, hipMemcpyHostToDevice, xfer), err)) return false;
+            const void* srcp = *field;
+            if (direct_load_) {
+                auto fill = [&](uint8_t* buf, size_t off, size_t n) {
+                    const uint8_t* s = static_cast<const uint8_t*>(srcp) + off;
+                    if (!src_direct_copy(buf, s, n)) std::memcpy(buf, s, n);
+                };
+                if (!exl3_stage_upload(device, bytes, fill, err)) return false;
+            } else if (!exl3_status(hipMemcpyAsync(device, *field, bytes, hipMemcpyHostToDevice, xfer), err)) return false;
             *field = device;
             device += bytes;
         }
+        if (load_hash_) load_hash_regions_.push_back({dst.ptr, matrix_bytes(m), true});
         return true;
     }
     const void* data;
     bool bf16;
     if (!exl3_->dense(path, it->shape, data, bf16, err)) return false;
     size_t count = std::accumulate(it->shape.begin(), it->shape.end(), size_t(1), std::multiplies<>());
+    lt_io_bytes_ += count * 2;
     if (key == "token_embd.weight") {
         if (!bf16) { err = "Expected BF16 embeddings"; return false; }
         dst.type = TensorType::BF16;
-        return allocate(count*2) && exl3_status(hipMemcpyAsync(dst.ptr, data, count*2, hipMemcpyHostToDevice, xfer), err);
+        if (!allocate(count*2)) return false;
+        if (load_hash_) load_hash_regions_.push_back({dst.ptr, count * 2, true});
+        return exl3_status(hipMemcpyAsync(dst.ptr, data, count*2, hipMemcpyHostToDevice, xfer), err);
     }
     // Mixer and PLE projections originate from BF16 model parameters. Keep
     // these large matrices compact for the existing BF16 GEMV.
@@ -530,11 +710,15 @@ bool UkaEngine::upload_exl3_tensor(const std::string& name, DeviceTensor& dst, s
     // pipelined through the ping-pong pinned staging buffers.
     auto fill = [&](uint8_t* buf, size_t off, size_t n) {
         const size_t i0 = off / esz, i1 = i0 + n / esz;
+        // sdata[k*2] holds element (i0 + k): mmap pointer, or the aligned
+        // bounce filled by O_DIRECT when UKA_DIRECT_LOAD is on.
+        const uint8_t* sdata = static_cast<const uint8_t*>(data) + 2 * i0;
+        if (direct_load_) sdata = src_fetch(sdata, (i1 - i0) * 2);
         if (compact) {
             uint16_t* halves = reinterpret_cast<uint16_t*>(buf);
             parallel_elems(i0, i1, [&](size_t i) {
                 uint16_t bits;
-                memcpy(&bits, static_cast<const uint8_t*>(data)+2*i, 2);
+                memcpy(&bits, sdata + 2*(i - i0), 2);
                 float v = bf16 ? std::bit_cast<float>(uint32_t(bits)<<16) : f16_to_f32_host(bits);
                 auto b = std::bit_cast<uint32_t>(v);
                 halves[i - i0] = (b + 0x7fff + ((b >> 16) & 1)) >> 16;
@@ -543,12 +727,13 @@ bool UkaEngine::upload_exl3_tensor(const std::string& name, DeviceTensor& dst, s
             float* floats = reinterpret_cast<float*>(buf);
             parallel_elems(i0, i1, [&](size_t i) {
                 uint16_t bits;
-                memcpy(&bits, static_cast<const uint8_t*>(data)+2*i, 2);
+                memcpy(&bits, sdata + 2*(i - i0), 2);
                 float v = bf16 ? std::bit_cast<float>(uint32_t(bits)<<16) : f16_to_f32_host(bits);
                 floats[i - i0] = add_one ? 1.0f + v : key == "ssm_a" ? -std::exp(v) : v;
             });
         }
     };
+    if (load_hash_) load_hash_regions_.push_back({dst.ptr, out_bytes, true});
     return exl3_stage_upload(static_cast<uint8_t*>(dst.ptr), out_bytes, fill, err);
 }
 
@@ -563,7 +748,7 @@ bool UkaEngine::upload_exl3_experts(int layer, int hot, int next_hot, std::strin
     for (int j = 0; j < hot; ++j) lw.hot_slot[order[j]] = j;
     lw.exl3_experts.resize(count);
     const std::string base = "model.language_model.layers." + std::to_string(layer) + ".mlp.experts.";
-    exl3_advise_shards();
+    if (!direct_load_) exl3_advise_shards(); // mmap readahead is wasted I/O under O_DIRECT reads
 
     // Gather every expert's matrix views + packed byte sizes (serial safetensors lookups).
     std::vector<size_t> expert_bytes(count, 0), off(count + 1, 0);
@@ -584,10 +769,15 @@ bool UkaEngine::upload_exl3_experts(int layer, int hot, int next_hot, std::strin
     for (int j = 0; j < count; ++j) off[j + 1] = off[j] + expert_bytes[order[j]];
     const size_t hot_bytes = off[hot];
     const size_t cold_bytes = off[count] - off[hot];
+    lt_io_bytes_ += off[count];
 
     // Pack experts j0..j1 (rank order) into a contiguous host buffer while repointing
     // each matrix field at its final device address, split across a short-lived thread team.
     const int nt = std::min<int>(12, std::max(1, int(std::thread::hardware_concurrency())));
+    const std::function<void(void*, const void*, size_t)> copy_fn =
+        [this](void* d, const void* s, size_t n) {
+            if (!src_direct_copy(d, s, n)) std::memcpy(d, s, n);
+        };
     auto pack_range = [&](int j0, int j1, uint8_t* host_base, uint8_t* dev_base) {
         const int span = j1 - j0;
         const int use = std::min(nt, span);
@@ -596,7 +786,7 @@ bool UkaEngine::upload_exl3_experts(int layer, int hot, int next_hot, std::strin
                 uint8_t* hp = host_base + (off[j] - off[j0]);
                 uint8_t* dp = dev_base + (off[j] - off[j0]);
                 auto& e = lw.exl3_experts[order[j]];
-                for (auto m : {&e.gate, &e.up, &e.down}) pack_matrix(*m, hp, dp);
+                for (auto m : {&e.gate, &e.up, &e.down}) pack_matrix(*m, hp, dp, copy_fn);
             }
             return;
         }
@@ -609,7 +799,7 @@ bool UkaEngine::upload_exl3_experts(int layer, int hot, int next_hot, std::strin
                     uint8_t* hp = host_base + (off[j] - off[j0]);
                     uint8_t* dp = dev_base + (off[j] - off[j0]);
                     auto& e = lw.exl3_experts[order[j]];
-                    for (auto m : {&e.gate, &e.up, &e.down}) pack_matrix(*m, hp, dp);
+                    for (auto m : {&e.gate, &e.up, &e.down}) pack_matrix(*m, hp, dp, copy_fn);
                 }
             });
         }
@@ -622,6 +812,7 @@ bool UkaEngine::upload_exl3_experts(int layer, int hot, int next_hot, std::strin
         if (!ensure_exl3_hstage(err)) return false;
         uint8_t* device = nullptr;
         if (!alloc_vram(device, hot_bytes, vram_allocs_, err)) return false;
+        if (load_hash_) load_hash_regions_.push_back({device, hot_bytes, true});
         // Pack whole experts per <=64MB stage chunk, DMA'd on the xfer stream (ping-pong).
         int b = 0;
         for (int j = 0; j < hot; b ^= 1) {
@@ -664,6 +855,7 @@ bool UkaEngine::upload_exl3_experts(int layer, int hot, int next_hot, std::strin
             host = pinned;
         }
         exl3_pinned_.push_back(host);
+        if (load_hash_) load_hash_regions_.push_back({host, cold_bytes, false});
         pack_range(hot, count, static_cast<uint8_t*>(host), static_cast<uint8_t*>(device));
         // Kick off next-layer pinned alloc in the background so it overlaps the upcoming
         // dense/hot uploads (bytes estimated by scaling this layer's cold payload).
@@ -755,6 +947,16 @@ bool UkaEngine::upload_tensor(const std::string& name, DeviceTensor& dst, std::s
         err = "Missing required tensor: " + name;
         return false;
     }
+    lt_io_bytes_ += t->nbytes;
+    // UKA_DIRECT_LOAD: read the shard range with O_DIRECT into pinned staging
+    // (skips the page-cache round-trip + mmap fault serialization on ntfs3).
+    const DirectReader* gdr = gguf_reader(t->shard_idx);
+    auto stage_in = [&](void* dev) -> bool {
+        auto fill = [&](uint8_t* buf, size_t off, size_t n) {
+            if (!src_direct_copy(buf, t->ptr + off, n)) std::memcpy(buf, t->ptr + off, n);
+        };
+        return exl3_stage_upload(static_cast<uint8_t*>(dev), t->nbytes, fill, err);
+    };
 
     // Automatic UKA_Q8 16B-aligned coalesced repack (512B contiguous wave load, 0 extra VRAM, 0 x-quant!)
     const bool do_repack = (std::getenv("UKA_NO_REPACK_Q8") == nullptr) &&
@@ -776,13 +978,21 @@ bool UkaEngine::upload_tensor(const std::string& name, DeviceTensor& dst, std::s
         void* dst_p = nullptr;
         hipError_t st = hipMalloc(&dst_p, t->nbytes);
         if (st != hipSuccess) { err = "hipMalloc(repack) failed for " + name; return false; }
-        st = hipMemcpyAsync(repack_tmp_, t->ptr, t->nbytes, hipMemcpyHostToDevice, rt_.primary_stream());
+        if (gdr) {
+            if (!stage_in(repack_tmp_)) { hipFree(dst_p); return false; }
+            // repack kernel runs on primary_stream; drain the xfer DMAs first.
+            hipStreamSynchronize(rt_.primary_xfer_stream());
+            st = hipSuccess;
+        } else {
+            st = hipMemcpyAsync(repack_tmp_, t->ptr, t->nbytes, hipMemcpyHostToDevice, rt_.primary_stream());
+        }
         if (st != hipSuccess) { hipFree(dst_p); err = "hipMemcpyAsync failed for " + name; return false; }
         kernels::launch_repack_q8_0_to_uka_q8(repack_tmp_, dst_p, static_cast<int>(t->dims[1]), static_cast<int>(t->dims[0]), rt_.primary_stream());
         dst.ptr = dst_p;
         dst.type = TensorType::UKA_Q8;
         dst.nbytes = t->nbytes;
         vram_allocs_.push_back(dst_p);
+        if (load_hash_) load_hash_regions_.push_back({dst_p, t->nbytes, true});
         return true;
     }
 
@@ -792,7 +1002,12 @@ bool UkaEngine::upload_tensor(const std::string& name, DeviceTensor& dst, std::s
         err = "hipMalloc failed for " + name + ": " + hipGetErrorString(st);
         return false;
     }
-    st = hipMemcpyAsync(p, t->ptr, t->nbytes, hipMemcpyHostToDevice, rt_.primary_stream());
+    if (gdr) {
+        if (!stage_in(p)) { hipFree(p); return false; }
+        st = hipSuccess;
+    } else {
+        st = hipMemcpyAsync(p, t->ptr, t->nbytes, hipMemcpyHostToDevice, rt_.primary_stream());
+    }
     if (st != hipSuccess) {
         hipFree(p);
         err = "hipMemcpyAsync failed for " + name + ": " + hipGetErrorString(st);
@@ -802,6 +1017,7 @@ bool UkaEngine::upload_tensor(const std::string& name, DeviceTensor& dst, std::s
     dst.type = t->type;
     dst.nbytes = t->nbytes;
     vram_allocs_.push_back(p);
+    if (load_hash_) load_hash_regions_.push_back({p, t->nbytes, true});
     return true;
 }
 
@@ -823,6 +1039,9 @@ bool UkaEngine::open_expert_trace(const std::string& path, std::string& err) {
 
 bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_per_layer, std::string& err, bool kv_int8, bool hot_uniform, const std::string& exl3_dir) {
     unload();
+    LoadPhaseTimer lt;
+    if (const char* e = std::getenv("UKA_DIRECT_LOAD")) direct_load_ = e[0] != '0';
+    if (const char* e = std::getenv("UKA_LOAD_HASH")) load_hash_ = e[0] != '0';
     max_seq_ = max_seq;
     hot_per_layer_ = hot_experts_per_layer;
     kv_int8_ = kv_int8;
@@ -843,9 +1062,15 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
                  rt_.primary().vram_bytes / (1024.0 * 1024.0 * 1024.0),
                  rt_.has_helper() ? rt_.helper().name.c_str() : "none",
                  rt_.has_helper() ? rt_.helper().arch.c_str() : "-");
+    lt.mark("rt_init");
 
     if (!tok_.load_from_gguf(model_dir, err)) return false;
+    lt.mark("tokenizer");
     if (!model_.open(model_dir, err)) return false;
+    double gguf_mib = 0.0;
+    for (const auto& sh : model_.shards()) gguf_mib += sh.size / kMiB;
+    lt.mark("gguf_open", gguf_mib);
+    if (direct_load_) init_gguf_direct_readers();
 
     const auto& cfg = model_.config();
     const int H = static_cast<int>(cfg.embedding_length);
@@ -872,11 +1097,14 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
             if (e.path().extension() == ".safetensors") ++exl3_shards_total_;
         }
         exl3_advised_vmas_.clear();
-        exl3_prefetch_th_ = std::thread(&UkaEngine::exl3_prefetch_files, this);
+        if (direct_load_) init_exl3_direct_readers();
+        else exl3_prefetch_th_ = std::thread(&UkaEngine::exl3_prefetch_files, this);
     }
+    lt.mark("exl3_open");
     // 1. Upload global & dense layer weights + Hot Experts to R9700 VRAM FIRST
     //    (before hipHostRegister for 8060S, so hipMemcpyHostToDevice sees pure host pointers).
     hipSetDevice(rt_.primary().id);
+    const size_t lt_b_global = lt_io_bytes_;
     if (!upload_tensor("token_embd.weight", w_token_embd_, err) ||
         !upload_tensor("output_hc_norm.weight", w_out_hc_norm_, err) ||
         !upload_tensor("output_hc_down.weight", w_out_hc_down_, err) ||
@@ -884,6 +1112,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         !upload_tensor("output.weight", w_output_, err)) {
         return false;
     }
+    lt.mark("global_upload", (lt_io_bytes_ - lt_b_global) / kMiB);
 
     const GgufTensor* ple_t = model_.find("per_layer_token_embd.weight");
     if (!ple_t) { err = "Missing per_layer_token_embd.weight"; return false; }
@@ -897,30 +1126,50 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     // UKA_PLE_RAM_COPY=0 keeps the old mmap'd behavior.
     const char* ple_ram_env = std::getenv("UKA_PLE_RAM_COPY");
     const bool ple_ram_copy = !ple_ram_env || ple_ram_env[0] != '0';
+    // UKA_DIRECT_LOAD=1: O_DIRECT the PLE table straight into host RAM, skipping
+    // the page-cache round-trip (~2x on ntfs3). Skipped when the shard is
+    // already >=90% resident so warm loads stay on the mmap path.
+    DirectReader ple_dr;
+    const bool ple_direct = ple_ram_copy && direct_load_ &&
+        ple_t->shard_idx < model_.shards().size() &&
+        ple_dr.open(model_.shards()[ple_t->shard_idx].path) && ple_dr.direct_ok() &&
+        file_resident_fraction(model_.shards()[ple_t->shard_idx].path) < 0.9;
     if (ple_ram_copy) {
-        ple_table_ram_.reset(new (std::nothrow) uint8_t[ple_t->nbytes]);
+        void* raw = nullptr;
+        const size_t align = ple_direct ? ple_dr.align() : 0;
+        if (posix_memalign(&raw, 4096, ple_t->nbytes + align) == 0)
+            ple_table_ram_ = static_cast<uint8_t*>(raw);
     }
     if (ple_table_ram_) {
         const auto ple_t0 = std::chrono::steady_clock::now();
         const int nt = std::min<int>(8, std::max<int>(1, static_cast<int>(std::thread::hardware_concurrency())));
-        const size_t slice = (ple_t->nbytes + size_t(nt) - 1) / size_t(nt);
-        std::vector<std::thread> ple_workers;
-        ple_workers.reserve(nt);
-        for (int i = 0; i < nt; ++i) {
-            const size_t off = size_t(i) * slice;
-            const size_t len = std::min(slice, ple_t->nbytes - off);
-            if (len) ple_workers.emplace_back([this, ple_t, off, len] {
-                std::memcpy(ple_table_ram_.get() + off, ple_t->ptr + off, len);
-            });
+        // Direct mode shifts the buffer so the tensor's file offset lands on a
+        // device-aligned address; the head slack is covered by the extra bytes.
+        ple_table_host_ = ple_table_ram_ +
+            (ple_direct ? size_t(ple_t->data_offset & (ple_dr.align() - 1)) : 0);
+        bool copied = ple_direct &&
+            ple_dr.read_into_mt(const_cast<uint8_t*>(ple_table_host_),
+                                ple_t->data_offset, ple_t->nbytes, nt);
+        if (!copied) {
+            const size_t slice = (ple_t->nbytes + size_t(nt) - 1) / size_t(nt);
+            std::vector<std::thread> ple_workers;
+            ple_workers.reserve(nt);
+            for (int i = 0; i < nt; ++i) {
+                const size_t off = size_t(i) * slice;
+                const size_t len = std::min(slice, ple_t->nbytes - off);
+                if (len) ple_workers.emplace_back([this, ple_t, off, len] {
+                    std::memcpy(const_cast<uint8_t*>(ple_table_host_) + off, ple_t->ptr + off, len);
+                });
+            }
+            for (auto& w : ple_workers) w.join();
         }
-        for (auto& w : ple_workers) w.join();
-        ple_table_host_ = ple_table_ram_.get();
         // Release the page-cache pages the copy just faulted in.
         ::madvise(const_cast<uint8_t*>(ple_t->ptr), ple_t->nbytes, MADV_DONTNEED);
-        std::fprintf(stderr, "[uka] PLE table resident in host RAM (%.2f GiB, copied in %.1fs; UKA_PLE_RAM_COPY=0 to disable)\n",
-                     ple_t->nbytes / (1024.0 * 1024.0 * 1024.0),
+        std::fprintf(stderr, "[uka] PLE table resident in host RAM (%.2f GiB, %s in %.1fs; UKA_PLE_RAM_COPY=0 to disable)\n",
+                     ple_t->nbytes / (1024.0 * 1024.0 * 1024.0), copied ? "O_DIRECT" : "copied",
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - ple_t0).count());
         std::fflush(stderr);
+        if (load_hash_) load_hash_regions_.push_back({ple_table_host_, ple_t->nbytes, false});
     } else {
         ple_table_host_ = ple_t->ptr;
         if (ple_ram_copy) {
@@ -930,6 +1179,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         }
         ::madvise(const_cast<uint8_t*>(ple_t->ptr), ple_t->nbytes, MADV_WILLNEED);
     }
+    lt.mark("ple_copy", ple_t->nbytes / kMiB);
 
     layers_.resize(n_layers);
     gdn_state_.assign(n_layers, nullptr);
@@ -958,6 +1208,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     std::vector<uint64_t> min_off(n_shards, UINT64_MAX);
     std::vector<uint64_t> max_end(n_shards, 0);
     std::vector<int> last_layer_for_shard(n_shards, -1);
+    size_t uma_reg_bytes = 0;
     if (!exl3_ && rt_.has_helper()) {
         for (const auto& [name, t] : model_.tensors()) {
             if (name.find("_exps.weight") != std::string::npos) {
@@ -1140,6 +1391,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         const uint64_t reg_end = std::min<uint64_t>(sh.size, (max_end[s] + kPage - 1) & ~(kPage - 1));
         const size_t reg_len = static_cast<size_t>(reg_end - reg_beg);
         void* reg_ptr = static_cast<uint8_t*>(sh.base) + reg_beg;
+        uma_reg_bytes += reg_len;
         std::fprintf(stderr, "[uka] Pinning shard %zu experts for 8060S UMA (%.2f GiB, async, chunks=%d)...\n",
                      s, reg_len / (1024.0 * 1024.0 * 1024.0), pin_chunks);
         std::fflush(stderr);
@@ -1181,6 +1433,8 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
 
     const int n_copy_threads = std::min<int>(16, std::max<int>(1, static_cast<int>(std::thread::hardware_concurrency())));
     int stage_idx = 0;
+    const size_t lt_b_layers = lt_io_bytes_;
+    lt.mark("layer_setup");
 
     for (int l = 0; l < n_layers; ++l) {
         auto& lw = layers_[l];
@@ -1348,6 +1602,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
                 return false;
             }
             vram_allocs_.push_back(hot_base);
+            if (load_hash_) load_hash_regions_.push_back({hot_base, total_hot_bytes, true});
             lw.hot_gate_vram = hot_base;
             lw.hot_up_vram   = static_cast<uint8_t*>(hot_base) + hg_bytes;
             lw.hot_down_vram = static_cast<uint8_t*>(hot_base) + hg_bytes + hu_bytes;
@@ -1369,6 +1624,9 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
                 uint8_t* dst_u = dst_g + hg_bytes;
                 uint8_t* dst_d = dst_u + hu_bytes;
                 const int nt = std::min(n_copy_threads, n_hot);
+                auto gcopy = [this](uint8_t* d, const uint8_t* s, size_t n) {
+                    if (!src_direct_copy(d, s, n)) std::memcpy(d, s, n);
+                };
                 std::vector<std::thread> workers;
                 workers.reserve(nt);
                 for (int tid = 0; tid < nt; ++tid) {
@@ -1377,12 +1635,12 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
                     workers.emplace_back([&, s0, s1, dst_g, dst_u, dst_d]() {
                         for (int slot = s0; slot < s1; ++slot) {
                             const int eid = order[slot];
-                            std::memcpy(dst_g + size_t(slot) * lw.exp_gate_stride,
-                                        tg->ptr + size_t(eid) * lw.exp_gate_stride, lw.exp_gate_stride);
-                            std::memcpy(dst_u + size_t(slot) * lw.exp_up_stride,
-                                        tu->ptr + size_t(eid) * lw.exp_up_stride, lw.exp_up_stride);
-                            std::memcpy(dst_d + size_t(slot) * lw.exp_down_stride,
-                                        td->ptr + size_t(eid) * lw.exp_down_stride, lw.exp_down_stride);
+                            gcopy(dst_g + size_t(slot) * lw.exp_gate_stride,
+                                  tg->ptr + size_t(eid) * lw.exp_gate_stride, lw.exp_gate_stride);
+                            gcopy(dst_u + size_t(slot) * lw.exp_up_stride,
+                                  tu->ptr + size_t(eid) * lw.exp_up_stride, lw.exp_up_stride);
+                            gcopy(dst_d + size_t(slot) * lw.exp_down_stride,
+                                  td->ptr + size_t(eid) * lw.exp_down_stride, lw.exp_down_stride);
                         }
                     });
                 }
@@ -1467,6 +1725,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     }
     cleanup_load_tmp();
     const double t_upload_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_upload_start).count();
+    lt.mark("layer_upload", (lt_io_bytes_ - lt_b_layers) / kMiB);
 
     // Launch any remaining shards that weren't triggered inside the loop, then join all 8060S UMA pin threads
     if (!exl3_ && rt_.has_helper()) {
@@ -1482,6 +1741,8 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
                 return false;
             }
             for (const auto& ch : shard_regs[s]) uma_registered_.push_back(ch.host);
+            if (load_hash_)
+                for (const auto& ch : shard_regs[s]) load_hash_regions_.push_back({ch.host, ch.len, false});
         }
         // Post-pin mitigation: immediately after ~75 GiB of expert ranges are
         // registered for 8060S UMA, subsequent HIP ops have been observed to
@@ -1545,6 +1806,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         std::fflush(stderr);
         hipSetDevice(rt_.primary().id);
     }
+    lt.mark("uma_register", uma_reg_bytes / kMiB);
 
     const char* sparse_env = std::getenv("UKA_QSA_SPARSE");
     decode_index_enabled_ = kv_int8_ && unsigned(max_seq_) > cfg.indexer_top_k &&
@@ -1672,6 +1934,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         std::fprintf(stderr, "[uka] EXL3 hot experts %d/%d (%.2f%%)\n", slots,
                      n_layers*n_exp_cfg, 100.0*slots/(n_layers*n_exp_cfg));
     }
+    lt.mark("scratch_alloc");
     kernels::set_uka_q8_x_scratch(d_x_q8_, d_x_d_);
     if (exl3_) {
         // Grow the shared MoE/partial scratch to its worst case BEFORE graph
@@ -1708,8 +1971,27 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         ckpt_store_.set_max_bytes(ckpt_mb << 20);
         ckpt_store_.set_max_slots(ckpt_slots);
     }
+    lt.mark("reserve");
     reset_state();
+    lt.mark("reset_state");
     build_graphs();
+    lt.mark("build_graphs");
+    if (direct_load_) {
+        // Direct reads bypass the page cache; drop the few stray buffered
+        // pages (un-aligned head/tail, headers) so they don't linger.
+        for (const auto& sh : model_.shards()) file_evict(sh.path);
+        if (exl3_) {
+            std::error_code ec;
+            for (const auto& e : std::filesystem::directory_iterator(exl3_dir_, ec))
+                file_evict(e.path().string());
+        }
+        lt.mark("post_evict");
+    }
+    if (load_hash_) {
+        hipSetDevice(rt_.primary().id);
+        hipDeviceSynchronize();
+        hash_loaded_weights();
+    }
     std::fprintf(stderr, "[uka] Model ready (HIP Graphs: %s).\n", graphs_ready_ ? "ON" : "OFF");
     return true;
 }
