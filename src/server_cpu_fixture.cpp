@@ -55,15 +55,25 @@ int main(int argc, char** argv) {
     }
     // Reference encodings for the fixed test message. The first uses the same
     // boundaries as the original server.
-    for (const std::string assistant : {"<|im_start|>assistant\n",
-                                        "<|im_start|>assistant\n<think>\n\n</think>\n\n"}) {
-        auto ids = tokenizer.encode("<|im_start|>user\n");
-        for (const std::string& piece : {std::string("Hello"), std::string("<|im_end|>\n"), assistant}) {
-            auto encoded = tokenizer.encode(piece);
-            ids.insert(ids.end(), encoded.begin(), encoded.end());
-        }
-        uka::print_ids(ids);
+    std::vector<int32_t> ids;
+    for (const char* piece : {"<|im_start|>user\n", "Hello", "<|im_end|>\n", "<|im_start|>assistant\n"}) {
+        auto encoded = tokenizer.encode(piece);
+        ids.insert(ids.end(), encoded.begin(), encoded.end());
     }
+    uka::print_ids(ids);
+    const auto newline = tokenizer.encode("\n\n");
+    for (const std::string tag : {"<think>", "</think>"}) {
+        // Find the dedicated vocabulary entry independently of encode().
+        uint32_t id = 0;
+        while (id < tokenizer.vocab_size() && tokenizer.decode(id) != tag) ++id;
+        if (id == tokenizer.vocab_size()) {
+            std::fprintf(stderr, "Tokenizer does not have the dedicated token %s\n", tag.c_str());
+            return 1;
+        }
+        ids.push_back(static_cast<int32_t>(id));
+        ids.insert(ids.end(), newline.begin(), newline.end());
+    }
+    uka::print_ids(ids);
     uka::ServerConfig cfg;
     cfg.host = "127.0.0.1";
     cfg.port = std::atoi(argv[2]);

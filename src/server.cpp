@@ -476,9 +476,9 @@ int run_http_server(UkaEngine& engine, const ServerConfig& cfg) {
         std::vector<int32_t> prompt_ids;
         std::vector<VisionInjection> vis_injs;
         std::string vis_err;
-        auto append_text = [&](const std::string& s) {
+        auto append_text = [&](const std::string& s, bool recognize_thinking_tags = false) {
             if (s.empty()) return;
-            auto ids = engine.tokenizer().encode(s);
+            auto ids = engine.tokenizer().encode(s, recognize_thinking_tags);
             prompt_ids.insert(prompt_ids.end(), ids.begin(), ids.end());
         };
         for (const auto& m : msgs->arr) {
@@ -540,8 +540,8 @@ int run_http_server(UkaEngine& engine, const ServerConfig& cfg) {
         const bool thinking_off =
             (enable_thinking && enable_thinking->type == JsonVal::Bool && !enable_thinking->bval) ||
             (reasoning_effort && reasoning_effort->type == JsonVal::String && reasoning_effort->sval == "none");
-        append_text(thinking_off ? "<|im_start|>assistant\n<think>\n\n</think>\n\n"
-                                 : "<|im_start|>assistant\n");
+        append_text("<|im_start|>assistant\n");
+        if (thinking_off) append_text("<think>\n\n</think>\n\n", true);
 
         int max_tokens = cfg.default_max_tokens;
         if (const JsonVal* v = root.get("max_tokens"); v && v->type == JsonVal::Number && v->nval > 0) {

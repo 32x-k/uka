@@ -10,7 +10,7 @@ class BpeTokenizer {
 public:
     bool load_from_gguf(const std::string& gguf_path, std::string& err);
 
-    std::vector<int32_t> encode(const std::string& text) const;
+    std::vector<int32_t> encode(const std::string& text, bool recognize_thinking_tags = false) const;
     std::string decode(int32_t token_id) const;
     std::string decode(const std::vector<int32_t>& ids) const;
 

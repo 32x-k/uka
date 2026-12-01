@@ -206,7 +206,7 @@ std::string BpeTokenizer::gpt2_unicode_to_bytes(const std::string& piece) const 
     return out;
 }
 
-std::vector<int32_t> BpeTokenizer::encode(const std::string& text) const {
+std::vector<int32_t> BpeTokenizer::encode(const std::string& text, bool recognize_thinking_tags) const {
     std::vector<int32_t> ids;
     size_t pos = 0;
 
@@ -258,6 +258,20 @@ std::vector<int32_t> BpeTokenizer::encode(const std::string& text) const {
                     matched = true;
                     break;
                 }
+            }
+        }
+        if (!matched && recognize_thinking_tags && text[pos] == '<') {
+            static const std::string tags[] = {"<think>", "</think>"};
+            for (const auto& tag : tags) {
+                if (text.compare(pos, tag.size(), tag) != 0) continue;
+                const auto it = piece_to_id_.find(tag);
+                if (it == piece_to_id_.end()) continue;
+                encode_plain(buf);
+                buf.clear();
+                ids.push_back(it->second);
+                pos += tag.size();
+                matched = true;
+                break;
             }
         }
         if (!matched) {
