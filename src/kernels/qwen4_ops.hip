@@ -304,12 +304,16 @@ __global__ void gemv_f32_kernel(const float* __restrict__ W, const float* __rest
     if (lane == 0) y[row] = acc;
 }
 
+template <int Waves, int Unroll>
 __global__ void gemv_bf16_kernel(const uint16_t* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int N, int K) {
-    const int row = blockIdx.x * kWaves + (threadIdx.x >> 5);
+    const int row = blockIdx.x * Waves + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
-    if (row >= N) return;
+    if constexpr (Waves > 1) {
+        if (row >= N) return;
+    }
     const uint16_t* r = W + static_cast<size_t>(row) * K;
     float acc = 0.0f;
+    #pragma unroll Unroll
     for (int k = lane; k < K; k += 32) acc = fmaf(bf16_bits_to_f32(r[k]), x[k], acc);
     acc = wave32_sum(acc);
     if (lane == 0) y[row] = acc;
@@ -2434,7 +2438,15 @@ void launch_gemv(TensorType type, const void* W, const float* x, float* y, int N
             }
             break;
         case TensorType::BF16:
-            hipLaunchKernelGGL(gemv_bf16_kernel, grid, block, 0, stream, static_cast<const uint16_t*>(W), x, y, N, K);
+            if (N > 0 && N <= 512 && K >= 1024) {
+                // One row per block exposes more parallelism. Unroll to overlap
+                // loads while keeping each lane's FMA and reduction order.
+                hipLaunchKernelGGL((gemv_bf16_kernel<1, 16>), dim3(N), dim3(32), 0, stream,
+                                   static_cast<const uint16_t*>(W), x, y, N, K);
+            } else {
+                hipLaunchKernelGGL((gemv_bf16_kernel<kWaves, 1>), grid, block, 0, stream,
+                                   static_cast<const uint16_t*>(W), x, y, N, K);
+            }
             break;
         case TensorType::Q8_0:
             launch_gemv_q8_0(W, x, y, N, K, stream);
