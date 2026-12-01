@@ -5,6 +5,7 @@
 #include "uka/dfly2_export.hpp"
 #include "uka/dfly2_loader.hpp"
 #include "uka/dforktree.hpp"
+#include "uka/direct_reader.hpp"
 #include "uka/tree_spec.hpp"
 #include "uka/gguf.hpp"
 #include "uka/exl3.hpp"
@@ -222,6 +223,12 @@ private:
                            const std::function<void(uint8_t*, size_t, size_t)>& fill, std::string& err);
     bool upload_exl3_tensor(const std::string& name, DeviceTensor& dst, std::string& err);
     bool upload_exl3_experts(int layer, int hot, int next_hot, std::string& err);
+    // UKA_DIRECT_LOAD helpers: per-shard reader lookup (filename-keyed maps are
+    // populated once, up front, so reads stay lock-free in pack threads).
+    void init_exl3_direct_readers();
+    const DirectReader* src_reader(const void* src, uint64_t& off) const;
+    bool src_direct_copy(void* dst, const void* src, size_t n);
+    const uint8_t* src_fetch(const void* src, size_t n);
     bool run_exl3_experts(int layer, std::string& err);
     void project(const DeviceTensor& w, const float* x, float* y, int rows, int cols, hipStream_t stream);
     bool upload_tensor(const std::string& name, DeviceTensor& dst, std::string& err);
@@ -284,8 +291,20 @@ private:
     DeviceTensor w_out_hc_norm_, w_out_hc_down_, w_out_hc_up_;
     DeviceTensor w_output_;
     const uint8_t* ple_table_host_ = nullptr; // IQ4_NL or Q8_0 table (RAM-resident copy or mmap)
+    bool direct_load_ = false;              // UKA_DIRECT_LOAD=1 (opt-in)
+    // Per-safetensors-shard O_DIRECT readers + warm-file policy (keyed by filename).
+    std::unordered_map<std::string, std::unique_ptr<DirectReader>> exl3_readers_;
+    std::unordered_map<std::string, bool> exl3_direct_use_;
+    uint8_t* exl3_src_bounce_ = nullptr;    // aligned bounce for converting readers
+    size_t exl3_src_bounce_cap_ = 0;
+    // UKA_LOAD_HASH=1: every uploaded weight region {ptr, bytes, on-device} —
+    // hashed at end of load for mmap-vs-direct bit equality checks.
+    struct HashRegion { const void* ptr; size_t bytes; bool device; };
+    std::vector<HashRegion> load_hash_regions_;
+    bool load_hash_ = false;
+    void hash_loaded_weights();
     TensorType   ple_table_type_   = TensorType::IQ4_NL;
-    std::unique_ptr<uint8_t[]> ple_table_ram_; // host-RAM copy of the PLE table (UKA_PLE_RAM_COPY != 0)
+    uint8_t* ple_table_ram_ = nullptr; // host-RAM copy of the PLE table (UKA_PLE_RAM_COPY != 0)
 
     std::vector<LayerWeights> layers_;
     std::vector<void*> vram_allocs_; // tracked for cleanup

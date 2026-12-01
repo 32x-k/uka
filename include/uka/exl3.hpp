@@ -47,6 +47,9 @@ public:
              const void*& data, bool& bf16, std::string& error);
   bool matrix(const std::string &prefix, Exl3Matrix &result,
               std::string &error);
+  // Maps a pointer returned by dense()/matrix() back to its shard file path
+  // and byte offset within that file (for direct-I/O loaders).
+  bool locate(const void *ptr, std::string &path, uint64_t &off) const;
 };
 
 void launch_exl3_embed(const uint16_t* row, float* residual, int hidden, int streams, hipStream_t stream);
