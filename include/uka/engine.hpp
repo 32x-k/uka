@@ -216,6 +216,11 @@ private:
     int* s_m1_cold_count_ = nullptr;
     int32_t* s_m1_router_history_ = nullptr;
     hipGraphExec_t m1_hot_graph_ = nullptr, m1_cold_graph_ = nullptr;
+    uint32_t* s_m1_graph_phase_ = nullptr;
+    hipGraphExec_t m1_primary_decode_graph_ = nullptr, m1_helper_decode_graph_ = nullptr;
+    std::vector<hipEvent_t> m1_primary_publish_, m1_helper_publish_;
+    bool m1_decode_capture_attempted_ = false;
+    bool m1_decode_graph_sparse_ = false;
     // EXL3 parallel checkpoint loading state
     std::string exl3_dir_;
     int exl3_shards_total_ = 0;
@@ -488,8 +493,13 @@ private:
     void destroy_graphs();
     bool find_sparse_graph_nodes(int l, hipGraph_t g);
     void update_sparse_graph_nodes(int l);
-    void record_layer_pre(int l, hipStream_t ps, bool sparse = false);
-    void record_layer_shared(int l, hipStream_t ps);
+    void record_layer_pre(int l, hipStream_t ps, bool sparse = false, bool fused_m1 = false);
+    void record_layer_shared(int l, hipStream_t ps, bool reuse_m1_input = false);
+    hipError_t record_m1_route(int layer);
+    void record_m1_combine();
+    hipError_t record_m1_decode_helper();
+    void build_m1_decode_graphs(bool sparse);
+    void destroy_m1_decode_graphs();
     void record_lm_head(hipStream_t ps);
     // Fused LM-head + exact argmax (greedy): skips the full logits write +
     // re-read. The predicates are pure functions of state that is either

@@ -214,7 +214,7 @@ target_compile_options(uka-draft-calib-test PRIVATE -O3 -Wall -Wextra -Werror)
 
 # CPU-only HTTP test fixture with real tokenization and stubbed model execution.
 add_executable(uka-server-cpu-fixture
-    src/server_cpu_fixture.cpp src/server.cpp src/tokenizer.cpp
+    src/server_cpu_fixture.cpp src/server.cpp src/tokenizer.cpp src/direct_reader.cpp
     src/hybridspec.cpp src/targetrows_unispec.cpp src/dforktree.cpp src/tree_spec.cpp)
 target_compile_options(uka-server-cpu-fixture PRIVATE ${UKA_COMMON_FLAGS})
 target_include_directories(uka-server-cpu-fixture PRIVATE include)

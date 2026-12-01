@@ -151,6 +151,7 @@ UkaEngine::~UkaEngine() {
 
 void UkaEngine::destroy_graphs() {
     if (rt_.primary().id >= 0) hipSetDevice(rt_.primary().id);
+    destroy_m1_decode_graphs();
     if (m1_hot_graph_) {
         hipGraphExecDestroy(m1_hot_graph_);
         m1_hot_graph_ = nullptr;
@@ -964,18 +965,27 @@ hipError_t UkaEngine::record_exl3_m1_experts(bool cold) {
         cold ? rt_.helper_stream() : rt_.primary_stream());
 }
 
-bool UkaEngine::run_exl3_m1_gpu(int layer, std::string& err) {
+hipError_t UkaEngine::record_m1_route(int layer) {
     const auto& lw = layers_[layer];
     const auto& cfg = model_.config();
     const int k = cfg.expert_used_count;
-    const int h = cfg.embedding_length;
-    auto ps = rt_.primary_stream(), hs = rt_.helper_stream();
-
-    if (!exl3_status(launch_exl3_m1_route(dev0_ptr(s_router_ids_), dev0_ptr(s_router_w_),
+    return launch_exl3_m1_route(dev0_ptr(s_router_ids_), dev0_ptr(s_router_w_),
             k, cfg.expert_count, lw.m1_hot_slot, lw.m1_experts,
             d_m1_hot_, d_m1_hot_w_, d_m1_hot_count_,
             dev0_ptr(exl3_cold_args_), dev0_ptr(s_cold_w_), dev0_ptr(s_m1_cold_count_),
-            dev0_ptr(s_m1_router_history_) + size_t(layer) * k, ps), err)) return false;
+            dev0_ptr(s_m1_router_history_) + size_t(layer) * k, rt_.primary_stream());
+}
+
+void UkaEngine::record_m1_combine() {
+    const auto& cfg = model_.config();
+    kernels::launch_moe_combine_and_gr_write_batch(d_sh_out_, d_hot_out_, dev0_ptr(s_cold_out_),
+        d_m1_hot_count_ + 1, d_inject_, d_R_, 1, cfg.embedding_length, cfg.hc_count, rt_.primary_stream());
+}
+
+bool UkaEngine::run_exl3_m1_gpu(int layer, std::string& err) {
+    const auto& lw = layers_[layer];
+    auto ps = rt_.primary_stream(), hs = rt_.helper_stream();
+    if (!exl3_status(record_m1_route(layer), err)) return false;
 
     if (lw.m1_has_cold) {
         // The helper reads this layer's mapped route and input after pre completes.
@@ -999,8 +1009,7 @@ bool UkaEngine::run_exl3_m1_gpu(int layer, std::string& err) {
     if (!exl3_status(hot_status, err)) return false;
 
     if (lw.m1_has_cold && !exl3_status(hipStreamWaitEvent(ps, ev_helper_, 0), err)) return false;
-    kernels::launch_moe_combine_and_gr_write_batch(d_sh_out_, d_hot_out_, dev0_ptr(s_cold_out_),
-        d_m1_hot_count_ + 1, d_inject_, d_R_, 1, h, cfg.hc_count, ps);
+    record_m1_combine();
     return true;
 }
 
@@ -1988,6 +1997,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     helper_sync_seq_ = 0;
 
     s_m1_router_history_ = nullptr;
+    s_m1_graph_phase_ = nullptr;
     if (exl3_) {
         if (!alloc_vram(exl3_input_, 6144, vram_allocs_, err) ||
             !alloc_vram(exl3_qk_, 12288, vram_allocs_, err) ||
@@ -2000,6 +2010,8 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         if (!gpu_dispatch || std::strcmp(gpu_dispatch, "0") != 0) {
             s_m1_cold_count_ = static_cast<int*>(take(sizeof(int)));
             s_m1_router_history_ = static_cast<int32_t*>(take(size_t(n_layers) * k * sizeof(int32_t)));
+            s_m1_graph_phase_ = static_cast<uint32_t*>(take(sizeof(uint32_t)));
+            *s_m1_graph_phase_ = 0;
             if (!alloc_vram(d_m1_hot_, k, vram_allocs_, err) ||
                 !alloc_vram(d_m1_hot_w_, k, vram_allocs_, err) ||
                 !alloc_vram(d_m1_hot_count_, 2, vram_allocs_, err)) return false;
@@ -2078,7 +2090,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     return true;
 }
 
-void UkaEngine::record_layer_pre(int l, hipStream_t ps, bool sparse) {
+void UkaEngine::record_layer_pre(int l, hipStream_t ps, bool sparse, bool fused_m1) {
     const auto& cfg = model_.config();
     const auto& lw = layers_[l];
     const int H = static_cast<int>(cfg.embedding_length);
@@ -2148,6 +2160,7 @@ void UkaEngine::record_layer_pre(int l, hipStream_t ps, bool sparse) {
             kernels::launch_qsa_q_norm_rope(d_q_full_, static_cast<const float*>(lw.attn_q_norm.ptr), d_q_fp16_,
                                             n_head, hd, static_cast<int>(cfg.rope_dim), dev0_ptr(s_pos_), cfg.rope_freq_base, eps, ps);
             int active_tiles = 0;
+            int dynamic_top_k = -1;
             if (decode_index_enabled_ && lw.has_indexer && idx_k_cache_[l]) {
                 if (exl3_) project(lw.idx_q_proj, d_mixed_, exl3_index_, 640, H, ps);
                 else project(lw.idx_k_proj, d_mixed_, d_idx_raw_, 128, H, ps);
@@ -2155,20 +2168,22 @@ void UkaEngine::record_layer_pre(int l, hipStream_t ps, bool sparse) {
                     idx_k_cache_[l], dev0_ptr(s_pos_), cfg.rope_dim, cfg.rope_freq_base, eps, ps);
                 if (sparse) {
                     if (!exl3_) project(lw.idx_q_proj, d_mixed_, d_idx_raw_, 4 * 128, H, ps);
+                    const auto* pos_ptr = fused_m1 ? dev0_ptr(s_pos_) : nullptr;
                     kernels::launch_qsa_idx_q_norm_rope_batch(exl3_ ? exl3_index_ : d_idx_raw_, static_cast<const float*>(lw.idx_q_norm.ptr),
-                        d_idx_query_, 1, 4, 128, cfg.rope_dim, cur_pos_, cfg.rope_freq_base, eps, ps);
-                    const int tiles = cur_pos_ / 32 + 1;
+                        d_idx_query_, 1, 4, 128, cfg.rope_dim, cur_pos_, cfg.rope_freq_base, eps, ps, pos_ptr);
+                    const int tiles = (fused_m1 ? max_seq_ - 1 : cur_pos_) / 32 + 1;
                     const int top_k = std::min(64, int(cfg.indexer_top_k / 32));
                     kernels::launch_qsa_decode_select(d_idx_query_, idx_k_cache_[l], d_idx_scores_, d_idx_tiles_,
-                                                      tiles, top_k, ps);
+                                                      tiles, top_k, ps, pos_ptr);
                     active_tiles = std::min(tiles, 40 + top_k);
+                    if (fused_m1) dynamic_top_k = top_k;
                 }
             }
             kernels::launch_qsa_decode_attn_gated_q8(d_q_fp16_, d_q_full_,
                                                      k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
                                                      d_qsa_part_o_, d_qsa_part_m_, d_qsa_part_l_, d_attn_out_,
                                                      n_head, n_kv, hd, dev0_ptr(s_pos_), max_seq_, 1.0f / std::sqrt(float(hd)), ps,
-                                                     active_tiles ? d_idx_tiles_ : nullptr, active_tiles);
+                                                     active_tiles ? d_idx_tiles_ : nullptr, active_tiles, dynamic_top_k);
         } else {
             kernels::launch_qsa_k_norm_rope_append(d_k_raw_, d_v_raw_, static_cast<const float*>(lw.attn_k_norm.ptr),
                                                    k_cache_[l], v_cache_[l], n_kv, hd, static_cast<int>(cfg.rope_dim),
@@ -2235,6 +2250,8 @@ void UkaEngine::record_layer_pre(int l, hipStream_t ps, bool sparse) {
 
     // Half 2 pre-MoE: Fused HC read (including hc_ffn_inject!) + Router Top-10 + Q8_1 activation publish
     kernels::launch_rms_norm_grouped(d_R_, static_cast<const float*>(lw.hc_ffn_norm.ptr), d_xn_, H, hc, hc, eps, ps);
+    const bool fuse_activation = fused_m1;
+    bool published_fp16 = false;
     if (lw.hc_ffn_down.type == TensorType::UKA_Q8 && lw.hc_ffn_up.type == TensorType::UKA_Q8 &&
         lw.hc_ffn_inject.type == TensorType::F32) {
         kernels::launch_hc_down_silu_inject_uka_q8(lw.hc_ffn_down.ptr,
@@ -2251,7 +2268,9 @@ void UkaEngine::record_layer_pre(int l, hipStream_t ps, bool sparse) {
         project(lw.hc_ffn_down, d_xn_, d_lo_,      hc_lr,  hc_dim, ps);
         kernels::launch_gr_down_silu(d_lo_, hc_lr, hc, ps);
         project(lw.hc_ffn_up,   d_lo_, d_gate_hc_, hc_dim, hc_lr,  ps);
-        kernels::launch_gr_pre_gated(d_xn_, d_gate_hc_, d_mixed_, H, hc, ps);
+        kernels::launch_gr_pre_gated(d_xn_, d_gate_hc_, d_mixed_, H, hc, ps,
+            fuse_activation ? d_x_fp16_ : nullptr, fuse_activation && lw.m1_has_cold ? dev0_ptr(s_x_fp16_) : nullptr);
+        published_fp16 = fuse_activation;
         project(lw.hc_ffn_inject, d_xn_, d_inject_, hc, hc_dim, ps);
     }
 
@@ -2260,8 +2279,12 @@ void UkaEngine::record_layer_pre(int l, hipStream_t ps, bool sparse) {
     kernels::launch_router_top10(d_router_logits_, dev0_ptr(s_router_ids_), dev0_ptr(s_router_w_),
                                  static_cast<int>(cfg.expert_count), k_used, ps);
     if (exl3_) {
-        kernels::launch_f32_to_fp16(d_mixed_, d_x_fp16_, H, ps);
-        hipMemcpyAsync(s_x_fp16_, d_x_fp16_, H * sizeof(__half), hipMemcpyDeviceToHost, ps);
+        if (!published_fp16) {
+            kernels::launch_f32_to_fp16(d_mixed_, d_x_fp16_, H, ps);
+            if (!fused_m1 || lw.m1_has_cold) {
+                hipMemcpyAsync(s_x_fp16_, d_x_fp16_, H * sizeof(__half), hipMemcpyDeviceToHost, ps);
+            }
+        }
         return;
     }
     kernels::launch_quantize_q8_1(d_mixed_, d_x_q8_1_, H, ps);
@@ -2272,7 +2295,7 @@ void UkaEngine::record_layer_pre(int l, hipStream_t ps, bool sparse) {
     }
 }
 
-void UkaEngine::record_layer_shared(int l, hipStream_t ps) {
+void UkaEngine::record_layer_shared(int l, hipStream_t ps, bool reuse_m1_input) {
     const auto& cfg = model_.config();
     const auto& lw = layers_[l];
     const int H = static_cast<int>(cfg.embedding_length);
@@ -2288,10 +2311,11 @@ void UkaEngine::record_layer_shared(int l, hipStream_t ps) {
         if (exl3_ && lw.ffn_gate_shexp.matrix.valid() && lw.ffn_up_shexp.matrix.valid()) {
             // Single fp16 conversion + one fused pair launch instead of two
             // conversions and two independent project() launches.
-            kernels::launch_f32_to_fp16(d_mixed_, exl3_input_, H, ps);
-            auto input = reinterpret_cast<_Float16*>(exl3_input_);
+            if (!reuse_m1_input) kernels::launch_f32_to_fp16(d_mixed_, exl3_input_, H, ps);
+            auto input = reinterpret_cast<_Float16*>(reuse_m1_input ? d_x_fp16_ : exl3_input_);
             launch_exl3_gemv_f16_pair(lw.ffn_gate_shexp.matrix, lw.ffn_up_shexp.matrix,
-                                      input, d_sh_gate_, d_sh_up_, input, 1, ps);
+                                      input, d_sh_gate_, d_sh_up_,
+                                      reinterpret_cast<_Float16*>(exl3_input_), 1, ps);
         } else {
             project(lw.ffn_gate_shexp, d_mixed_, d_sh_gate_, FFN, H, ps);
             project(lw.ffn_up_shexp,   d_mixed_, d_sh_up_,   FFN, H, ps);
@@ -2345,6 +2369,108 @@ void UkaEngine::record_lm_head(hipStream_t ps) {
     project(w_output_, d_mixed_, d_logits_, static_cast<int>(tok_.vocab_size()), H, ps);
     kernels::launch_argmax_f32(d_logits_, static_cast<int>(tok_.vocab_size()), dev0_ptr(s_next_tok_), ps, d_ban_mask_, ban_penalty_);
     lm_head_record_fused_ = false;
+}
+
+void UkaEngine::destroy_m1_decode_graphs() {
+    m1_decode_capture_attempted_ = false;
+    if (m1_primary_decode_graph_) {
+        hipGraphExecDestroy(m1_primary_decode_graph_);
+        m1_primary_decode_graph_ = nullptr;
+    }
+    for (auto event : m1_primary_publish_) if (event) hipEventDestroy(event);
+    m1_primary_publish_.clear();
+    if (m1_helper_decode_graph_ || !m1_helper_publish_.empty()) {
+        hipSetDevice(rt_.helper().id);
+        if (m1_helper_decode_graph_) hipGraphExecDestroy(m1_helper_decode_graph_);
+        m1_helper_decode_graph_ = nullptr;
+        for (auto event : m1_helper_publish_) if (event) hipEventDestroy(event);
+        m1_helper_publish_.clear();
+        hipSetDevice(rt_.primary().id);
+    }
+}
+
+hipError_t UkaEngine::record_m1_decode_helper() {
+    const auto hs = rt_.helper_stream();
+    auto* phase = dev1_ptr(s_m1_graph_phase_);
+    for (size_t l = 0; l < layers_.size(); ++l) {
+        if (!layers_[l].m1_has_cold) continue;
+        const uint32_t ready = 2 * l + 1;
+        auto st = hipStreamWaitValue32(hs, phase, ready, hipStreamWaitValueEq);
+        if (st == hipSuccess) st = record_exl3_m1_experts(true);
+        if (st == hipSuccess) st = hipEventRecordWithFlags(m1_helper_publish_[l], hs, hipEventRecordExternal);
+        if (st == hipSuccess) st = hipStreamWriteValue32(hs, phase, ready + 1, 0);
+        if (st != hipSuccess) return st;
+    }
+    return hipSuccess;
+}
+
+void UkaEngine::build_m1_decode_graphs(bool sparse) {
+    destroy_m1_decode_graphs();
+    // Capture each device independently. Each cold layer has two distinct
+    // phases: its route and input are ready, then its helper output is ready.
+    // A phase cannot repeat before both graphs complete a token.
+    auto capture = [](hipStream_t stream, hipGraphExec_t& exec, auto record) {
+        auto st = hipStreamBeginCapture(stream, hipStreamCaptureModeRelaxed);
+        if (st != hipSuccess) return st;
+        st = record();
+        hipGraph_t graph = nullptr;
+        const auto ended = hipStreamEndCapture(stream, &graph);
+        if (st == hipSuccess) st = ended;
+        if (st == hipSuccess) st = hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+        if (graph) hipGraphDestroy(graph);
+        if (st == hipSuccess) upload_graph_exec(exec, stream);
+        return st;
+    };
+    auto create_publish_events = [&](std::vector<hipEvent_t>& events) {
+        events.resize(layers_.size());
+        for (size_t l = 0; l < layers_.size(); ++l) {
+            if (!layers_[l].m1_has_cold) continue;
+            const auto st = hipEventCreateWithFlags(&events[l], hipEventDisableTiming | hipEventReleaseToSystem);
+            if (st != hipSuccess) return st;
+        }
+        return hipSuccess;
+    };
+    const auto ps = rt_.primary_stream();
+    auto st = create_publish_events(m1_primary_publish_);
+    if (st == hipSuccess) st = capture(ps, m1_primary_decode_graph_, [&] {
+        auto* phase = dev0_ptr(s_m1_graph_phase_);
+        for (int l = 0; l < static_cast<int>(layers_.size()); ++l) {
+            const bool cold = layers_[l].m1_has_cold;
+            const uint32_t ready = 2 * l + 1;
+            record_layer_pre(l, ps, sparse, /*fused_m1=*/true);
+            auto step = record_m1_route(l);
+            if (step == hipSuccess && cold) {
+                step = hipEventRecordWithFlags(m1_primary_publish_[l], ps, hipEventRecordExternal);
+            }
+            if (step == hipSuccess && cold) step = hipStreamWriteValue32(ps, phase, ready, 0);
+            if (step != hipSuccess) return step;
+            record_layer_shared(l, ps, /*reuse_m1_input=*/true);
+            step = record_exl3_m1_experts(false);
+            if (step == hipSuccess && cold) step = hipStreamWaitValue32(ps, phase, ready + 1, hipStreamWaitValueEq);
+            if (step != hipSuccess) return step;
+            record_m1_combine();
+        }
+        record_lm_head(ps);
+        return hipGetLastError();
+    });
+    if (st == hipSuccess && std::any_of(layers_.begin(), layers_.end(),
+                                      [](const auto& lw) { return lw.m1_has_cold; })) {
+        hipSetDevice(rt_.helper().id);
+        st = create_publish_events(m1_helper_publish_);
+        if (st == hipSuccess) {
+            st = capture(rt_.helper_stream(), m1_helper_decode_graph_, [this] { return record_m1_decode_helper(); });
+        }
+        hipSetDevice(rt_.primary().id);
+    }
+    if (st != hipSuccess) {
+        std::fprintf(stderr, "[uka] EXL3 M=1 decode graph capture failed: %s\n", hipGetErrorString(st));
+        destroy_m1_decode_graphs();
+    } else {
+        std::fprintf(stderr, "[uka] EXL3 M=1 decode graphs enabled (%d launches/token)\n",
+                     m1_helper_decode_graph_ ? 2 : 1);
+    }
+    m1_decode_capture_attempted_ = true;
+    m1_decode_graph_sparse_ = sparse;
 }
 
 void UkaEngine::build_graphs() {
@@ -2502,21 +2628,21 @@ bool UkaEngine::find_sparse_graph_nodes(int l, hipGraph_t g) {
             argi(p, 7) == cap_pos) {
             nd.rope = n;
             nd.rope_p = p;
-            grab_args(p, nd.rope_args, 10);      // qsa_idx_q_norm_rope_batch_kernel
+            grab_args(p, nd.rope_args, 11);      // qsa_idx_q_norm_rope_batch_kernel
         } else if (!nd.scores && bd.x == 256 && bd.y == 1 && bd.z == 1 &&
                    gd.x == unsigned(cap_tiles - 40) && gd.y == 1 && gd.z == 1 &&
                    argp(p, 0) == static_cast<void*>(d_idx_query_) &&
                    argp(p, 2) == static_cast<void*>(d_idx_scores_)) {
             nd.scores = n;
             nd.scores_p = p;
-            grab_args(p, nd.scores_args, 3);     // decode_tile_scores
+            grab_args(p, nd.scores_args, 5);     // decode_tile_scores
         } else if (!nd.sel && bd.x == 256 && bd.y == 1 && bd.z == 1 &&
                    gd.x == 1 && gd.y == 1 && gd.z == 1 &&
                    argp(p, 0) == static_cast<void*>(d_idx_scores_) &&
                    argp(p, 1) == static_cast<void*>(d_idx_tiles_)) {
             nd.sel = n;
             nd.sel_p = p;
-            grab_args(p, nd.sel_args, 5);        // decode_select_tiles
+            grab_args(p, nd.sel_args, 6);        // decode_select_tiles
         } else if (!nd.splitk && bd.x == unsigned(splitk_blk) && bd.y == 1 && bd.z == 1 &&
                    gd.x == unsigned(n_kv) && gd.y == unsigned(kernels::kQsaDecodeSplits) && gd.z == 1 &&
                    argp(p, 0) == static_cast<void*>(d_q_fp16_) &&
@@ -2964,6 +3090,8 @@ void UkaEngine::rebuild_lm_graphs() {
     // Recapture the LM-head decode graph and all ready verify graphs (same
     // capture pattern as the ban-mask rebuild).
     if (graphs_ready_) {
+        hipSetDevice(rt_.primary().id);
+        destroy_m1_decode_graphs();
         if (lm_graph_) { hipGraphExecDestroy(lm_graph_); lm_graph_ = nullptr; }
         hipGraph_t lg = nullptr;
         hipStream_t ps = rt_.primary_stream();
@@ -3358,6 +3486,15 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
     const bool use_graphs = graphs_ready_;
     const bool gpu_m1 = exl3_ && s_m1_router_history_ && !prof && !expert_aware_ &&
                         !has_speculator() && !dfly2_exporter_ && !state_dump_enabled();
+    const char* m1_graph_env = std::getenv("UKA_M1_DECODE_GRAPH");
+    const bool sparse_decode = decode_index_enabled_ && decode_index_valid_ &&
+        unsigned(cur_pos_ + 1) > cfg.indexer_top_k;
+    const bool m1_graph_eligible = gpu_m1 && use_graphs && gdn_parity_ == decode_graphs_parity_ &&
+        (!m1_graph_env || std::strcmp(m1_graph_env, "0") != 0);
+    if (m1_graph_eligible && (!m1_decode_capture_attempted_ || m1_decode_graph_sparse_ != sparse_decode)) {
+        build_m1_decode_graphs(sparse_decode);
+    }
+    const bool m1_graph = m1_graph_eligible && m1_primary_decode_graph_;
     auto now_ms = []() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     double t_pre = 0, t_moe_wait = 0, t_lm = 0;
     int total_hot = 0, total_cold = 0;
@@ -3372,12 +3509,11 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
     };
 
     // 2. 48 Transformer blocks (36 GDN + 12 QSA, each with Hyper-Connections + Dual-GPU MoE)
-    for (int l = 0; l < n_layers; ++l) {
+    for (int l = 0; !m1_graph && l < n_layers; ++l) {
         const auto& lw = layers_[l];
         double tp0 = prof ? now_ms() : 0.0;
 
-        const bool sparse = decode_index_enabled_ && decode_index_valid_ && lw.has_indexer &&
-                            idx_k_cache_[l] && unsigned(cur_pos_ + 1) > cfg.indexer_top_k;
+        const bool sparse = sparse_decode && lw.has_indexer && idx_k_cache_[l];
         // Captured pre graphs bake the GDN pool slot at decode_graphs_parity_;
         // after a parity flip GDN layers fall back to direct launches (QSA
         // layers hold no GDN pointers and stay graph-launched).
@@ -3531,7 +3667,18 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
         hist_note_appended(cached_tokens_.size() - 1, 1);
         hist_flush(ps);
     }
-    if (use_graphs && !dfly2_exporter_) {
+    if (m1_graph) {
+        if (!exl3_status(hipGraphLaunch(m1_primary_decode_graph_, ps), err)) return false;
+        if (m1_helper_decode_graph_) {
+            hipSetDevice(rt_.helper().id);
+            auto st = hipGraphLaunch(m1_helper_decode_graph_, hs);
+            // Keep the primary's phase waits serviced if the helper graph
+            // cannot be submitted but its stream can still accept work.
+            if (st != hipSuccess) st = record_m1_decode_helper();
+            hipSetDevice(rt_.primary().id);
+            if (!exl3_status(st, err)) return false;
+        }
+    } else if (use_graphs && !dfly2_exporter_ && lm_graph_) {
         hipGraphLaunch(lm_graph_, ps);
     } else {
         record_lm_head(ps);

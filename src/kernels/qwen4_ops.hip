@@ -544,7 +544,10 @@ __global__ void gr_down_silu_kernel(float* __restrict__ lo, int hc_lr, float inv
     lo[i] = silu_f(x);
 }
 
-__global__ void gr_pre_gated_kernel(const float* __restrict__ xn, float* __restrict__ gate, float* __restrict__ mixed, int H, int hc) {
+template <bool PublishFP16>
+__global__ void gr_pre_gated_kernel(const float* __restrict__ xn, float* __restrict__ gate,
+                                    float* __restrict__ mixed, int H, int hc,
+                                    __half* __restrict__ mixed16, __half* __restrict__ mapped16) {
     const int d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= H) return;
     float sum = 0.0f;
@@ -555,7 +558,13 @@ __global__ void gr_pre_gated_kernel(const float* __restrict__ xn, float* __restr
         gate[i] = p;
         sum += p;
     }
-    mixed[d] = sum / float(hc);
+    const float output = sum / float(hc);
+    mixed[d] = output;
+    if constexpr (PublishFP16) {
+        const __half rounded = __float2half(output);
+        mixed16[d] = rounded;
+        if (mapped16) mapped16[d] = rounded;
+    }
 }
 
 __global__ void gr_write_kernel(float* __restrict__ R, const float* __restrict__ bo, const float* __restrict__ inj, int H, int hc) {
@@ -2526,8 +2535,15 @@ void launch_gr_down_silu(float* lo, int hc_lr, int hc, hipStream_t stream) {
     hipLaunchKernelGGL(gr_down_silu_kernel, dim3((hc_lr + 255) / 256), dim3(256), 0, stream, lo, hc_lr, 1.0f / float(hc));
 }
 
-void launch_gr_pre_gated(const float* xn, float* gate, float* mixed, int H, int hc, hipStream_t stream) {
-    hipLaunchKernelGGL(gr_pre_gated_kernel, dim3((H + 255) / 256), dim3(256), 0, stream, xn, gate, mixed, H, hc);
+void launch_gr_pre_gated(const float* xn, float* gate, float* mixed, int H, int hc, hipStream_t stream,
+                         __half* mixed16, __half* mapped16) {
+    if (mixed16) {
+        gr_pre_gated_kernel<true><<<dim3((H + 255) / 256), dim3(256), 0, stream>>>(
+            xn, gate, mixed, H, hc, mixed16, mapped16);
+    } else {
+        gr_pre_gated_kernel<false><<<dim3((H + 255) / 256), dim3(256), 0, stream>>>(
+            xn, gate, mixed, H, hc, nullptr, nullptr);
+    }
 }
 
 void launch_gr_write(float* R, const float* block_out, const float* inject, int H, int hc, hipStream_t stream) {
@@ -3505,24 +3521,29 @@ __global__ void decode_pool_key(const float* raw, const float* norm, __half* cac
 }
 
 // One wave per pooled key. Match prefill's max over keys of summed positive head scores.
-__global__ void decode_tile_scores(const __half* query, const __half* cache, float* scores) {
-    const int tile = blockIdx.x + 8;
+__global__ void decode_tile_scores(const __half* query, const __half* cache, float* scores,
+                                   const int32_t* pos_ptr, int top_k) {
+    const int n_tiles = pos_ptr ? *pos_ptr / 32 + 1 : gridDim.x + 40;
+    if (n_tiles <= 40 + top_k) return;
     const int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
-    const __half* key = cache + (size_t(tile) * 8 + wave) * 128;
-    float score = 0;
-    for (int h = 0; h < 4; ++h) {
-        float dot = 0;
-        for (int c = lane; c < 128; c += 32)
-            dot = fmaf(__half2float(query[h * 128 + c]), __half2float(key[c]), dot);
-        score += fmaxf(0, wave32_sum(dot));
-    }
     __shared__ float keys[8];
-    if (!lane) keys[wave] = score;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float best = keys[0];
-        for (int k = 1; k < 8; ++k) best = fmaxf(best, keys[k]);
-        scores[tile] = best;
+    for (int tile = blockIdx.x + 8; tile < n_tiles - 32; tile += gridDim.x) {
+        const __half* key = cache + (size_t(tile) * 8 + wave) * 128;
+        float score = 0;
+        for (int h = 0; h < 4; ++h) {
+            float dot = 0;
+            for (int c = lane; c < 128; c += 32)
+                dot = fmaf(__half2float(query[h * 128 + c]), __half2float(key[c]), dot);
+            score += fmaxf(0, wave32_sum(dot));
+        }
+        if (!lane) keys[wave] = score;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float best = keys[0];
+            for (int k = 1; k < 8; ++k) best = fmaxf(best, keys[k]);
+            scores[tile] = best;
+        }
+        if (tile + gridDim.x < n_tiles - 32) __syncthreads();
     }
 }
 
@@ -3548,7 +3569,9 @@ __device__ __forceinline__ void bitonic_sort_i32_asc(int32_t* s, int n, int tid)
     }
 }
 
-__global__ void decode_select_tiles(float* scores, int32_t* ids, int n_tiles, int top_k, int sort_asc) {
+__global__ void decode_select_tiles(float* scores, int32_t* ids, int n_tiles, int top_k, int sort_asc,
+                                    const int32_t* pos_ptr) {
+    if (pos_ptr) n_tiles = *pos_ptr / 32 + 1;
     const int tid = threadIdx.x;
     if (n_tiles <= 40 + top_k) {
         if (tid < n_tiles) ids[tid] = tid;
@@ -3588,7 +3611,7 @@ __global__ void decode_select_tiles(float* scores, int32_t* ids, int n_tiles, in
     for (int i = tid; i < top_k; i += 256) ids[8 + i] = s_sel[i];
 }
 
-template<bool Sparse>
+template<bool Sparse, bool DynamicTiles = false>
 __global__ void qsa_decode_splitk_q8_kernel(
     const __half* __restrict__ q_fp16,
     const int8_t* __restrict__ k_q8,
@@ -3608,6 +3631,7 @@ __global__ void qsa_decode_splitk_q8_kernel(
     const int qh    = kvh * gqa + wave;
     const int seq_len = (*pos_ptr) + 1;
 
+    if constexpr (DynamicTiles) active = min((seq_len + 31) / 32, 40 + active);
     const int length = Sparse ? active * 32 : seq_len;
     const int chunk = (length + kQsaDecodeSplits - 1) / kQsaDecodeSplits;
     const int s_beg = split * chunk;
@@ -4268,12 +4292,15 @@ void launch_qsa_tree_attn_q8(const __half* q_fp16, const float* q_full,
 }
 
 void launch_qsa_decode_select(const __half* query, const __half* cache, float* scores,
-                              int32_t* ids, int n_tiles, int top_k, hipStream_t stream) {
+                              int32_t* ids, int n_tiles, int top_k, hipStream_t stream,
+                              const int32_t* pos_ptr) {
     // UKA_NO_SPARSE_REORDER=1 disables the ascending tile-id reorder for A/B.
     static const int sort_asc = (std::getenv("UKA_NO_SPARSE_REORDER") == nullptr);
-    if (n_tiles > 40 + top_k)
-        decode_tile_scores<<<n_tiles - 40, 256, 0, stream>>>(query, cache, scores);
-    decode_select_tiles<<<1, 256, 0, stream>>>(scores, ids, n_tiles, top_k, sort_asc);
+    if (n_tiles > 40 + top_k) {
+        const int blocks = pos_ptr ? std::min(n_tiles - 40, 256) : n_tiles - 40;
+        decode_tile_scores<<<blocks, 256, 0, stream>>>(query, cache, scores, pos_ptr, top_k);
+    }
+    decode_select_tiles<<<1, 256, 0, stream>>>(scores, ids, n_tiles, top_k, sort_asc, pos_ptr);
 }
 
 void launch_qsa_decode_attn_gated_q8(
@@ -4281,14 +4308,15 @@ void launch_qsa_decode_attn_gated_q8(
     const int8_t* k_q8, const __half* k_sc, const int8_t* v_q8, const __half* v_sc,
     float* part_o, float* part_m, float* part_l, float* out_f32,
     int n_head, int n_kv, int head_dim, const int32_t* pos_ptr,
-    int max_seq, float scale, hipStream_t stream, const int32_t* tile_ids, int n_active_tiles) {
+    int max_seq, float scale, hipStream_t stream, const int32_t* tile_ids, int n_active_tiles, int dynamic_top_k) {
     const int gqa = n_head / n_kv;
-    auto launch = [&]<bool Sparse>() {
-        qsa_decode_splitk_q8_kernel<Sparse><<<dim3(n_kv, kQsaDecodeSplits), gqa * 32, 0, stream>>>(
+    auto launch = [&]<bool Sparse, bool DynamicTiles = false>() {
+        qsa_decode_splitk_q8_kernel<Sparse, DynamicTiles><<<dim3(n_kv, kQsaDecodeSplits), gqa * 32, 0, stream>>>(
             q_fp16, k_q8, k_sc, v_q8, v_sc, part_o, part_m, part_l, n_head, n_kv, head_dim,
-            pos_ptr, max_seq, scale, tile_ids, n_active_tiles);
+            pos_ptr, max_seq, scale, tile_ids, DynamicTiles ? dynamic_top_k : n_active_tiles);
     };
-    if (tile_ids) launch.template operator()<true>();
+    if (dynamic_top_k >= 0) launch.template operator()<true, true>();
+    else if (tile_ids) launch.template operator()<true>();
     else launch.template operator()<false>();
     hipLaunchKernelGGL(qsa_decode_splitk_merge_gated_kernel, dim3(n_head), dim3(32), 0, stream,
                        part_o, part_m, part_l, q_full, out_f32, n_head, head_dim);

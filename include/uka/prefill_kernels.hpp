@@ -262,7 +262,8 @@ void launch_qsa_idx_k_norm_rope_pool_batch(
 
 void launch_qsa_idx_q_norm_rope_batch(
     const float* q_raw, const float* q_norm, __half* idx_q_fp16,
-    int T, int n_idx_head, int hd, int n_rot, int pos0, float freq_base, float eps, hipStream_t stream);
+    int T, int n_idx_head, int hd, int n_rot, int pos0, float freq_base, float eps, hipStream_t stream,
+    const int32_t* pos_ptr = nullptr);
 
 void launch_qsa_idx_select_tiles(
     const __half* idx_q_fp16, const __half* idx_k_cache,
