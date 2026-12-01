@@ -9030,7 +9030,6 @@ bool UkaEngine::speculative_step_dfly2(int32_t cur_tok, std::vector<int32_t>& ou
     const auto& cfg = model_.config();
     const int pos0  = cur_pos_;
     const int H     = int(cfg.embedding_length);
-    const int hc    = int(cfg.hc_count);
     const int n_kv  = int(cfg.head_count_kv);
     const int hd    = int(cfg.key_length);
     const int avail = max_seq_ - cur_pos_;

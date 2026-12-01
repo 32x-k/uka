@@ -198,7 +198,7 @@ __global__ void dfly2_gemv_kernel(const float* __restrict__ w,
     sred[threadIdx.x] = acc;
     __syncthreads();
     for (int s = 64; s > 0; s >>= 1) {
-        if (threadIdx.x < s) sred[threadIdx.x] += sred[threadIdx.x + s];
+        if (int(threadIdx.x) < s) sred[threadIdx.x] += sred[threadIdx.x + s];
         __syncthreads();
     }
     if (threadIdx.x == 0) y[n] = sred[0];
@@ -214,7 +214,7 @@ __global__ void dfly2_rmsnorm_kernel(const float* __restrict__ x,
     sred[threadIdx.x] = ss;
     __syncthreads();
     for (int s = 128; s > 0; s >>= 1) {
-        if (threadIdx.x < s) sred[threadIdx.x] += sred[threadIdx.x + s];
+        if (int(threadIdx.x) < s) sred[threadIdx.x] += sred[threadIdx.x + s];
         __syncthreads();
     }
     const float inv = rsqrtf(sred[0] / float(n) + eps);
@@ -269,7 +269,7 @@ __global__ void dfly2_argmax_prob_kernel(const float* __restrict__ logits,
     sidx[threadIdx.x] = mi;
     __syncthreads();
     for (int s = 128; s > 0; s >>= 1) {
-        if (threadIdx.x < s && smax[threadIdx.x + s] > smax[threadIdx.x]) {
+        if (int(threadIdx.x) < s && smax[threadIdx.x + s] > smax[threadIdx.x]) {
             smax[threadIdx.x] = smax[threadIdx.x + s];
             sidx[threadIdx.x] = sidx[threadIdx.x + s];
         }
@@ -281,7 +281,7 @@ __global__ void dfly2_argmax_prob_kernel(const float* __restrict__ logits,
     ssum[threadIdx.x] = part;
     __syncthreads();
     for (int s = 128; s > 0; s >>= 1) {
-        if (threadIdx.x < s) ssum[threadIdx.x] += ssum[threadIdx.x + s];
+        if (int(threadIdx.x) < s) ssum[threadIdx.x] += ssum[threadIdx.x + s];
         __syncthreads();
     }
     if (threadIdx.x == 0) {
