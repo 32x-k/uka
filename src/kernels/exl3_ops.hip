@@ -75,10 +75,15 @@ template <Exl3Codebook CB> __device__ half decode(uint32_t state) {
 
 // Both SAD results fit in ten bits. Accumulate them directly into the two
 // half encodings, then issue one packed FMA for the pair consumed by fdot2.
-template <Exl3Codebook CB>
+template <Exl3Codebook CB, bool Tuned = false>
 __device__ half2 decode_pair(uint16_t lo, uint16_t hi) {
+#if defined(__gfx1201__) || defined(__gfx1151__)
 #if defined(__gfx1201__)
-  if constexpr (CB == Exl3Codebook::MUL1) {
+  constexpr bool packed_sad = true;
+#else
+  constexpr bool packed_sad = Tuned;
+#endif
+  if constexpr (CB == Exl3Codebook::MUL1 && packed_sad) {
     uint32_t packed = __builtin_amdgcn_sad_u8(lo * 0x83dcd12du, 0, 0x64006400u);
     asm("v_sad_hi_u8 %0, %1, 0, %2" : "=v"(packed)
         : "v"(hi * 0x83dcd12du), "v"(packed));
@@ -448,6 +453,14 @@ __device__ RowTile &row_tile() {
   return tile;
 }
 
+bool tuned_exl3_rows() {
+  static const bool enabled = [] {
+    const char *value = getenv("UKA_EXL3_TUNED_ROWS");
+    return !value || atoi(value) != 0;
+  }();
+  return enabled;
+}
+
 // Multi-row variant of project(): every row in an expert's group shares each
 // decoded trellis tile, so the weights are fetched and decoded once per block
 // instead of once per token row. Each row accumulates in exactly the
@@ -455,10 +468,13 @@ __device__ RowTile &row_tile() {
 // callback runs on wave 0 once per row with that row's raw 128-output
 // partial, before the output Hadamard/svh (callers apply it, both linear).
 template <int BitsX2, Exl3Codebook CB, int MaxRows, bool Rotated = false,
-          bool Streaming = false, class Rows, class Emit>
+          bool Streaming = false, bool Tuned = false, bool FullRows = false,
+          class Rows, class Emit>
 __device__ void project_rows(Exl3Matrix w, Rows x, int m, int k0,
                              int k1, Emit emit) {
   constexpr int waves = 32, chunk = waves * 128 / MaxRows;
+  if constexpr (FullRows)
+    m = MaxRows;
   half *input = row_tile().input;
   int lane = threadIdx.x % 32, wave = threadIdx.x / 32;
   int n = blockIdx.x * 128;
@@ -488,9 +504,11 @@ __device__ void project_rows(Exl3Matrix w, Rows x, int m, int k0,
     // Same 16x16 tile decomposition as project(): each wave owns a disjoint
     // K residue class (wave/8) and a 16-output tile (wave%8).
     int k = (wave / 8) * 16;
-    // Down-projection K slices are short. Four in-flight tiles leave
-    // registers for the output Hadamard and the independent row sums.
-    using Pipe = std::conditional_t<Rotated, KPipe<BitsX2, false, 4>, KPipe<BitsX2>>;
+    // Down projections and full eight-row tiles have short K chunks.
+    // Four in-flight tiles leave registers for the independent row sums.
+    constexpr bool short_pipe = Rotated || (Tuned && FullRows && MaxRows == 8);
+    using Pipe = std::conditional_t<short_pipe, KPipe<BitsX2, false, 4>,
+                                    KPipe<BitsX2>>;
     Pipe pipe;
     pipe.init(w, base, n, wave, lane, limit, k);
     for (; k < limit; k += 64) {
@@ -504,8 +522,8 @@ __device__ void project_rows(Exl3Matrix w, Rows x, int m, int k0,
 #pragma unroll
       for (int r = 0; r < 2; ++r) {
         const int j = r * 2;
-        const half2 lo = decode_pair<CB>(codes.state(j), codes.state(j + 1));
-        const half2 hi = decode_pair<CB>(codes.state(j + 4), codes.state(j + 5));
+        const half2 lo = decode_pair<CB, Tuned>(codes.state(j), codes.state(j + 1));
+        const half2 hi = decode_pair<CB, Tuned>(codes.state(j + 4), codes.state(j + 5));
 #pragma unroll
         for (int p = 0; p < MaxRows; ++p) {
           if (p >= m)
@@ -564,15 +582,19 @@ struct RoutedRows {
   }
 };
 
-template <int MaxRows, bool Rotated, class Emit>
+template <int MaxRows, bool Rotated, bool Tuned, class Emit>
 __device__ void expert_project_rows(Exl3Matrix w, RoutedRows x, int m,
                                     int k0, int k1, Emit emit) {
   auto run = [&]<int Bits, int Rows>(RoutedRows xr, int mm, auto em) {
-    project_rows<Bits, Exl3Codebook::MUL1, Rows, Rotated>(
+    project_rows<Bits, Exl3Codebook::MUL1, Rows, Rotated, false, Tuned,
+                 Tuned && Rows <= 2>(
         w, xr, Rows == 1 ? 1 : mm, k0, k1, em);
   };
   auto dispatch = [&]<int Bits>() {
     if (m == 1) return run.template operator()<Bits, 1>(x, m, emit);
+    if constexpr (Tuned) {
+      if (m == 2) return run.template operator()<Bits, 2>(x, m, emit);
+    }
     if (MaxRows == 4 || m <= 4) return run.template operator()<Bits, 4>(x, m, emit);
     if (MaxRows == 8 || m <= 8) return run.template operator()<Bits, 8>(x, m, emit);
     // m > 8: process row batches of <=8 — each row keeps the identical
@@ -699,13 +721,13 @@ __global__ void fused(Exl3Matrix w, const half *x, float *y, int kslice = 0) {
 // rotated+svh partial to part[(split*m + tok)*rows + col] and fused_reduce
 // sums the splits in a fixed order, so repeated launches are bitwise
 // identical (unlike atomicAdd accumulation).
-template <int Bits, int Rows>
+template <int Bits, int Rows, bool Tuned, bool FullRows>
 __global__ void fused_part_rows(Exl3Matrix w, const half *x, float *part,
                                 int kslice, int m) {
   int row = blockIdx.y * Rows;
   int k0 = blockIdx.z * kslice;
   RoutedRows input{x + size_t(row) * w.cols, nullptr, w.cols};
-  project_rows<Bits, Exl3Codebook::MUL1, Rows>(
+  project_rows<Bits, Exl3Codebook::MUL1, Rows, false, false, Tuned, FullRows>(
       w, input, min(Rows, m - row), k0, min(w.cols, k0 + kslice),
       [&](int p, float4 v) {
         emit<false>(v, w.svh, blockIdx.x * 128 + threadIdx.x * 4,
@@ -1002,7 +1024,7 @@ __global__ void moe_down_reduce(const float *part, const float *router,
 // accumulation order (same K-split count => same grouping). gu layout mirrors
 // moe_prep: gu[((split*2) + which) * pairs * ffn + pair * ffn + col].
 // ============================================================================
-template <int MaxRows>
+template <int MaxRows, bool Tuned>
 __global__ void gmoe_prep(const Exl3Expert *experts, const int *off,
                           const int *gsplits, const int *tok, const half *x,
                           float *gu, int pairs, int ffn) {
@@ -1019,7 +1041,7 @@ __global__ void gmoe_prep(const Exl3Expert *experts, const int *off,
   const int p0 = off[g], m = off[g + 1] - p0;
   RoutedRows xrows{x, tok + p0, w.cols};
   const int which = blockIdx.z & 1;
-  expert_project_rows<MaxRows, false>(
+  expert_project_rows<MaxRows, false, Tuned>(
       w, xrows, m, k0, min(w.cols, k0 + ksl), [&](int i, float4 v) {
         float *dst = gu + (size_t(split) * 2 + which) * pairs * ffn +
                      size_t(p0 + i) * ffn + blockIdx.x * 128 + threadIdx.x * 4;
@@ -1071,7 +1093,7 @@ __global__ void gmoe_swiglu(const Exl3Expert *experts, const int *grp,
 
 // Grouped moe_down_part: deterministic partials part[(split*pairs + pair) *
 // hidden + col], same zero-fill for splits beyond the live range.
-template <int MaxRows>
+template <int MaxRows, bool Tuned>
 __global__ void gmoe_down_part(const Exl3Expert *experts, const int *off,
                                const int *gsplits, const half *scratch,
                                float *part, int pairs, int hidden) {
@@ -1094,7 +1116,15 @@ __global__ void gmoe_down_part(const Exl3Expert *experts, const int *off,
     return;
   }
   RoutedRows xrows{scratch + size_t(p0) * w.cols, nullptr, w.cols};
-  expert_project_rows<MaxRows, true>(w, xrows, m, k0, min(w.cols, k0 + ksl),
+  // The packed decoder helps this short projection on the 8060S.
+  // Keep the original grouped down projection on the R9700.
+#if defined(__gfx1151__)
+  constexpr bool tune_down = Tuned;
+#else
+  constexpr bool tune_down = false;
+#endif
+  expert_project_rows<MaxRows, true, tune_down>(w, xrows, m, k0,
+                               min(w.cols, k0 + ksl),
                                [&](int i, float4 v) {
                                  v = rotate128(v, threadIdx.x);
                                  for (int e = 0; e < 4; ++e)
@@ -1226,16 +1256,22 @@ void launch_fused(Exl3Matrix w, const half *x, float *y, int m, hipStream_t s,
     if (float *part = moe_buffer(size_t(z) * m * w.rows)) {
       dispatch_rate(w.bits_x2(), [&]<int Rate>() {
         if constexpr (CB == Exl3Codebook::MUL1) {
-          // Rows=8 shares each decoded trellis tile across all eight token
-          // rows (bitwise identical per row; halves weight traffic at m=8).
-          if (m > 4) {
-            fused_part_rows<Rate, 8><<<dim3(w.rows / 128, (m + 7) / 8, z), 1024, 0, s>>>(
-                w, x, part, kslice, m);
-            return;
-          }
           if (m >= 2) {
-            fused_part_rows<Rate, 4><<<dim3(w.rows / 128, (m + 3) / 4, z), 1024, 0, s>>>(
-                w, x, part, kslice, m);
+            auto launch = [&]<bool Tuned, int Rows, bool FullRows = false>() {
+              fused_part_rows<Rate, Rows, Tuned, FullRows>
+                  <<<dim3(w.rows / 128, (m + Rows - 1) / Rows, z), 1024, 0, s>>>(
+                      w, x, part, kslice, m);
+            };
+            if (tuned_exl3_rows()) {
+              if (m == 2) launch.template operator()<true, 2, true>();
+              else if (m == 4) launch.template operator()<true, 4, true>();
+              else if (m == 3) launch.template operator()<true, 4>();
+              else if (m % 8 == 0) launch.template operator()<true, 8, true>();
+              else launch.template operator()<true, 8>();
+            } else {
+              if (m <= 4) launch.template operator()<false, 4>();
+              else launch.template operator()<false, 8>();
+            }
             return;
           }
         }
@@ -1710,14 +1746,18 @@ hipError_t launch_exl3_moe_grouped_gate_up_swiglu(
   float *gu = moe_buffer(2 * size_t(splits_max) * pairs * ffn);
   if (!gu)
     return hipErrorMemoryAllocation;
-  auto launch = [&]<int Rows>() {
-    gmoe_prep<Rows><<<dim3(ffn / 128, groups, 2 * splits_max), 1024, 0, stream>>>(
+  auto launch = [&]<bool Tuned, int Rows>() {
+    gmoe_prep<Rows, Tuned><<<dim3(ffn / 128, groups, 2 * splits_max), 1024, 0, stream>>>(
       experts, off, splits, tok, reinterpret_cast<const half *>(x), gu, pairs,
       ffn);
   };
-  if (max_rows <= 4) launch.template operator()<4>();
-  else if (max_rows <= 8) launch.template operator()<8>();
-  else launch.template operator()<32>();
+  auto dispatch = [&]<bool Tuned>() {
+    if (max_rows <= 4) launch.template operator()<Tuned, 4>();
+    else if (max_rows <= 8) launch.template operator()<Tuned, 8>();
+    else launch.template operator()<Tuned, 32>();
+  };
+  if (tuned_exl3_rows()) dispatch.template operator()<true>();
+  else dispatch.template operator()<false>();
   int tiles = pairs * (ffn / 128);
   gmoe_swiglu<<<(tiles + 7) / 8, 256, 0, stream>>>(
       experts, grp, splits, pairs, ffn, gu, reinterpret_cast<half *>(scratch));
@@ -1735,14 +1775,18 @@ hipError_t launch_exl3_moe_grouped_down_weighted(
   float *part = moe_buffer(size_t(splits_max) * pairs * hidden);
   if (!part)
     return hipErrorMemoryAllocation;
-  auto launch = [&]<int Rows>() {
-    gmoe_down_part<Rows><<<dim3(hidden / 128, groups, splits_max), 1024, 0, stream>>>(
+  auto launch = [&]<bool Tuned, int Rows>() {
+    gmoe_down_part<Rows, Tuned><<<dim3(hidden / 128, groups, splits_max), 1024, 0, stream>>>(
       experts, off, splits, reinterpret_cast<const half *>(scratch), part,
       pairs, hidden);
   };
-  if (T <= 4) launch.template operator()<4>();
-  else if (T <= 8) launch.template operator()<8>();
-  else launch.template operator()<32>();
+  auto dispatch = [&]<bool Tuned>() {
+    if (T <= 4) launch.template operator()<Tuned, 4>();
+    else if (T <= 8) launch.template operator()<Tuned, 8>();
+    else launch.template operator()<Tuned, 32>();
+  };
+  if (tuned_exl3_rows()) dispatch.template operator()<true>();
+  else dispatch.template operator()<false>();
   gmoe_down_reduce<<<(unsigned(T) * hidden + 255) / 256, 256, 0, stream>>>(
       part, tpair, trw, grp, splits, T, k_used, pairs, hidden, y);
   return hipGetLastError();
