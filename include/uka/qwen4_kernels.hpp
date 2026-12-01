@@ -57,7 +57,8 @@ void launch_rms_norm_grouped(
 
 // Hyper-Connection ops
 void launch_gr_down_silu(float* lo, int hc_lr, int hc, hipStream_t stream);
-void launch_gr_pre_gated(const float* xn, float* gate, float* mixed, int H, int hc, hipStream_t stream);
+void launch_gr_pre_gated(const float* xn, float* gate, float* mixed, int H, int hc, hipStream_t stream,
+                         __half* mixed16 = nullptr, __half* mapped16 = nullptr);
 void launch_gr_write(float* R, const float* block_out, const float* inject, int H, int hc, hipStream_t stream);
 
 // PLE (Layer 1) post-ops
@@ -171,14 +172,16 @@ void launch_qsa_decode_pool_key(const float* raw, const float* norm, __half* cac
 
 // The list contains min(n_tiles, 8 + top_k + 32) distinct physical tile IDs.
 void launch_qsa_decode_select(const __half* query, const __half* cache, float* scores,
-                              int32_t* ids, int n_tiles, int top_k, hipStream_t stream);
+                              int32_t* ids, int n_tiles, int top_k, hipStream_t stream,
+                              const int32_t* pos_ptr = nullptr);
 
 void launch_qsa_decode_attn_gated_q8(
     const __half* q_fp16, const float* q_full,
     const int8_t* k_q8, const __half* k_sc, const int8_t* v_q8, const __half* v_sc,
     float* part_o, float* part_m, float* part_l, float* out_f32,
     int n_head, int n_kv, int head_dim, const int32_t* pos_ptr,
-    int max_seq, float scale, hipStream_t stream, const int32_t* tile_ids = nullptr, int n_active_tiles = 0);
+    int max_seq, float scale, hipStream_t stream, const int32_t* tile_ids = nullptr,
+    int n_active_tiles = 0, int dynamic_top_k = -1);
 
 // ---- Tree-verify single-pass ops -------------------------------------------
 // One launch covers all N nodes with the same per-token math as the

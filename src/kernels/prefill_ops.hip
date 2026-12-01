@@ -5058,14 +5058,16 @@ __global__ void qsa_idx_k_norm_rope_pool_batch_kernel(
 // QSA Indexer Q: RMSNorm + NeoX RoPE -> idx_q_fp16[T, 4, 128]
 __global__ void qsa_idx_q_norm_rope_batch_kernel(
     const float* __restrict__ q_raw, const float* __restrict__ q_norm, __half* __restrict__ idx_q_fp16,
-    int T, int n_idx_head, int hd, int n_rot, int pos0, float freq_base, float eps) {
+    int T, int n_idx_head, int hd, int n_rot, int pos0, float freq_base, float eps,
+    const int32_t* pos_ptr) {
     const int h    = blockIdx.x;
     const int t    = blockIdx.y;
     const int lane = threadIdx.x;
     if (t >= T) return;
     const float* in_row = q_raw + (static_cast<size_t>(t) * n_idx_head + h) * hd;
     __half* out_row     = idx_q_fp16 + (static_cast<size_t>(t) * n_idx_head + h) * hd;
-    rms_norm_neox_rope_row_batch(in_row, q_norm, out_row, hd, n_rot, pos0 + t, freq_base, eps, lane);
+    const int pos = pos_ptr ? *pos_ptr : pos0;
+    rms_norm_neox_rope_row_batch(in_row, q_norm, out_row, hd, n_rot, pos + t, freq_base, eps, lane);
 }
 
 // Ascending bitonic sort of s[0..n) in LDS (n <= 128). The caller must have all
@@ -5280,9 +5282,10 @@ void launch_qsa_idx_k_norm_rope_pool_batch(
 
 void launch_qsa_idx_q_norm_rope_batch(
     const float* q_raw, const float* q_norm, __half* idx_q_fp16,
-    int T, int n_idx_head, int hd, int n_rot, int pos0, float freq_base, float eps, hipStream_t stream) {
+    int T, int n_idx_head, int hd, int n_rot, int pos0, float freq_base, float eps, hipStream_t stream,
+    const int32_t* pos_ptr) {
     hipLaunchKernelGGL(qsa_idx_q_norm_rope_batch_kernel, dim3(n_idx_head, T), dim3(32), 0, stream,
-                       q_raw, q_norm, idx_q_fp16, T, n_idx_head, hd, n_rot, pos0, freq_base, eps);
+                       q_raw, q_norm, idx_q_fp16, T, n_idx_head, hd, n_rot, pos0, freq_base, eps, pos_ptr);
 }
 
 void launch_qsa_idx_select_tiles(
