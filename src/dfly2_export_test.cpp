@@ -292,6 +292,12 @@ bool test_helpers() {
     ok &= uka::dfly2_f32_to_f16(0.5f) == 0x3800;
     ok &= uka::dfly2_f32_to_f16(-2.0f) == 0xC000;
     ok &= uka::dfly2_f32_to_f16(0.0f) == 0x0000;
+    // Round ties to even and propagate mantissa carry into the exponent.
+    ok &= uka::dfly2_f32_to_f16(1.0f + 0x1p-11f) == 0x3C00;
+    ok &= uka::dfly2_f32_to_f16(1.0f + 3 * 0x1p-11f) == 0x3C02;
+    ok &= uka::dfly2_f32_to_f16(1.9999f) == 0x4000;
+    ok &= uka::dfly2_f32_to_f16(0x1p-25f) == 0x0000;
+    ok &= uka::dfly2_f32_to_f16(3 * 0x1p-25f) == 0x0002;
     ok &= uka::dfly2_f16_to_f32(0x3C00) == 1.0f;
     ok &= uka::dfly2_f16_to_f32(0xC000) == -2.0f;
     for (float v : {0.001f, -3.14159f, 65504.0f, 1e-6f, 123.5f}) {

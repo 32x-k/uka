@@ -374,7 +374,9 @@ class DFly2StudentProto(nn.Module):
         B = input_ids.shape[0]
         assert B == cfg.block_rows
         h = self.embed(input_ids)                               # [B, H]
-        if cfg.use_tap_fc and taps is not None:
+        if cfg.use_tap_fc and taps is None:
+            raise ValueError("tap-enabled model requires ordered tap features")
+        if cfg.use_tap_fc:
             h = h + self.hidden_norm(self.fc(taps)).unsqueeze(0)
         if cfg.use_mtp_fusion and anchor_hidden is not None:
             fused = self.mtp_fusion.fuse(h[0], anchor_hidden)
@@ -416,7 +418,9 @@ class DFly2StudentProto(nn.Module):
         b, B = input_ids.shape
         assert B == cfg.block_rows
         h = self.embed(input_ids)                               # [b, B, H]
-        if cfg.use_tap_fc and taps is not None:
+        if cfg.use_tap_fc and taps is None:
+            raise ValueError("tap-enabled model requires ordered tap features")
+        if cfg.use_tap_fc:
             h = h + self.hidden_norm(self.fc(taps)).unsqueeze(1)
         if cfg.use_mtp_fusion and anchor_hidden is not None:
             fused = self.mtp_fusion.fuse(h[:, 0], anchor_hidden)

@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.24)
 project(uka LANGUAGES CXX)
 
+# Standalone CPU exporter: the same host dequantization used for shared heads.
+add_executable(uka-dfly2-target-init tools/dfly2_target_init.cpp src/gguf.cpp src/dfly2_export.cpp)
+target_include_directories(uka-dfly2-target-init PRIVATE include)
+target_link_libraries(uka-dfly2-target-init PRIVATE json-c)
+
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
