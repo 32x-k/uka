@@ -57,6 +57,65 @@ inline float f16_to_f32_host(uint16_t h) {
     return out;
 }
 
+// UKA_ALLOC_FILL=<byte>: memset every allocation at alloc time (uninit-read probe).
+// UKA_ALLOC_FILL255=<tag-substring>: sites whose tag contains it fill 255 instead.
+// UKA_ALLOC_LOG=1: log each allocation's size + address mod 256.
+int alloc_fill_byte() {
+    static const int v = [] {
+        const char* e = std::getenv("UKA_ALLOC_FILL");
+        return e ? std::atoi(e) : -1;
+    }();
+    return v;
+}
+// Tagged fill: returns fill byte for this site (-1 = no fill).
+int alloc_fill_byte_tag(const char* tag) {
+    const int v = alloc_fill_byte();
+    if (v < 0) return -1;
+    if (const char* t = std::getenv("UKA_ALLOC_FILL255"); t && tag && std::strstr(tag, t))
+        return 255;
+    return v;
+}
+// Default-stream memset + device sync so the fill can never overlap the next
+// launch on a non-blocking stream.
+void alloc_fill_memset(void* p, size_t bytes, const char* tag) {
+    const int v = alloc_fill_byte_tag(tag);
+    if (v < 0) return;
+    hipMemset(p, v, bytes);
+    hipDeviceSynchronize();
+}
+bool alloc_log_enabled() {
+    static const bool v = std::getenv("UKA_ALLOC_LOG") != nullptr;
+    return v;
+}
+bool state_dump_enabled() {
+    static const bool v = std::getenv("UKA_STATE_DUMP") != nullptr;
+    return v;
+}
+bool dump_layers_enabled() {
+    static const bool v = std::getenv("UKA_DUMP_LAYERS") != nullptr;
+    return v;
+}
+void state_dump_line(const char* what, int pos, int layer, const void* ptr, size_t bytes) {
+    hipDeviceSynchronize();
+    std::vector<uint8_t> tmp(bytes);
+    if (hipMemcpy(tmp.data(), ptr, bytes, hipMemcpyDeviceToHost) != hipSuccess) return;
+    uint64_t h = 1469598103934665603ULL;
+    for (uint8_t b : tmp) { h ^= b; h *= 1099511628211ULL; }
+    std::fprintf(stderr, "[sd] pos=%d %s%d=%016llx\n", pos, what, layer, (unsigned long long)h);
+    std::fflush(stderr);
+    static const char* raw_dir = std::getenv("UKA_STATE_RAW_DIR");
+    if (raw_dir && what[0] == 'p' && what[1] == 'f' && what[2] == 'L') {
+        char path[512];
+        std::snprintf(path, sizeof(path), "%s/%s%d_p%d.bin", raw_dir, what, layer, (int)getpid());
+        FILE* f = std::fopen(path, "wb");
+        if (f) { std::fwrite(tmp.data(), 1, tmp.size(), f); std::fclose(f); }
+    }
+}
+void alloc_log(const void* p, size_t bytes, const char* tag) {
+    if (alloc_log_enabled())
+        std::fprintf(stderr, "[alloc] %s %zu bytes @%p mod256=%zu\n", tag, bytes, p,
+                     reinterpret_cast<uintptr_t>(p) & 255);
+}
 template <typename T>
 bool alloc_vram(T*& ptr, size_t count, std::vector<void*>& track, std::string& err) {
     void* p = nullptr;
@@ -65,6 +124,8 @@ bool alloc_vram(T*& ptr, size_t count, std::vector<void*>& track, std::string& e
         err = std::string("hipMalloc failed: ") + hipGetErrorString(st);
         return false;
     }
+    alloc_fill_memset(p, count * sizeof(T), "vram");
+    alloc_log(p, count * sizeof(T), "vram");
     ptr = static_cast<T*>(p);
     track.push_back(p);
     return true;
@@ -765,7 +826,9 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     // --hot-uniform is the reproducible-placement mode: keep the loaded
     // frequency profile read-only so marginal rank-`hot` experts cannot
     // reshuffle the hot/cold split between runs (a silent bit-level
-    // nondeterminism source in greedy decode).
+    // nondeterminism source in greedy decode). NOTE: ranking still follows
+    // the profile file — pin it with UKA_HOT_PROFILE for true reproducibility
+    // (the placement fingerprint below makes any drift visible).
     if (hot_uniform) {
         save_profile_ = false;
         std::fprintf(stderr, "[uka] --hot-uniform: expert frequency profile frozen (no save)\n");
@@ -875,7 +938,11 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     v_cache_q8_.assign(n_layers, nullptr);
     v_scale_q8_.assign(n_layers, nullptr);
     idx_k_cache_.assign(n_layers, nullptr);
-    load_hot_profile("/path/to/projects/uka/qwen38_hot.bin");
+    // UKA_HOT_PROFILE overrides the profile path (debug/testing only).
+    if (const char* pp = std::getenv("UKA_HOT_PROFILE"); pp && pp[0])
+        load_hot_profile(pp);
+    else
+        load_hot_profile("/path/to/projects/uka/qwen38_hot.bin");
 
     std::fprintf(stderr, "[uka] Uploading %d layers to R9700 VRAM (hot_experts/layer=%d, kv=%s)...\n",
                  n_layers, hot_per_layer_, kv_int8_ ? "INT8" : "FP16");
@@ -1368,6 +1435,21 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         }
     }
 
+    // Placement fingerprint: the hot/cold expert split is a load-time input
+    // (ranked by the shared mutable profile file) that silently changes
+    // outputs. Hash it so drift across launches is visible in stderr.
+    {
+        uint64_t fp = 1469598103934665603ULL;
+        for (int l = 0; l < n_layers; ++l) {
+            fp = (fp ^ uint64_t(layer_n_hot[l])) * 1099511628211ULL;
+            for (int32_t s : layers_[l].hot_slot) {
+                fp = (fp ^ uint32_t(s)) * 1099511628211ULL;
+            }
+        }
+        std::fprintf(stderr, "[uka] hot placement fingerprint=%016llx (profile=%s)\n",
+                     (unsigned long long)fp, profile_path_.c_str());
+    }
+
     if (const hipError_t st = hipStreamSynchronize(rt_.primary_stream()); st != hipSuccess) {
         err = std::string("hipStreamSynchronize(primary) failed after weight upload: ") + hipGetErrorString(st);
         for (auto& th : uma_threads) if (th.joinable()) th.join();
@@ -1499,6 +1581,8 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         const size_t inter_bytes = size_t(cfg.expert_used_count) * FFN * sizeof(float);
         hipSetDevice(rt_.helper().id);
         const hipError_t mst = hipMalloc(&h8060_inter_, inter_bytes);
+        if (mst == hipSuccess) alloc_fill_memset(h8060_inter_, inter_bytes, "h8060");
+        if (mst == hipSuccess) alloc_log(h8060_inter_, inter_bytes, "h8060_inter");
         hipSetDevice(rt_.primary().id);
         if (mst != hipSuccess) {
             err = std::string("hipMalloc(8060S inter, ") + std::to_string(inter_bytes) +
@@ -2909,6 +2993,10 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
 
         if (exl3_) {
             if (!run_exl3_experts(l, err)) return false;
+            if (state_dump_enabled() && dump_layers_enabled()) {
+                spin_wait(ps, ev_primary_);
+                state_dump_line("R", cur_pos_, l, d_R_, size_t(hc) * H * sizeof(float));
+            }
             if (d_dflash_cap_) {
                 const int dslot = DFlash2Drafter::tap_slot_for_layer(l);
                 if (dslot >= 0) {
@@ -3038,6 +3126,11 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
         next_token = sample_from_logits(d_logits_, static_cast<int>(tok_.vocab_size()), ps);
     } else {
         next_token = *s_next_tok_;
+    }
+    if (state_dump_enabled()) {
+        state_dump_line("mixed", cur_pos_, -1, d_mixed_, size_t(H) * sizeof(float));
+        std::fprintf(stderr, "[sd] pos=%d tok=%d\n", cur_pos_, next_token);
+        std::fflush(stderr);
     }
     // DFly2 export: d_mixed_/d_logits_ hold this token's final hidden + logits,
     // paired-layer KV row `cur_pos_` is committed, and sparse tiles were staged
@@ -3228,6 +3321,10 @@ bool UkaEngine::ensure_prefill_scratch(int max_T, std::string& err) {
             free_prefill_scratch();
             return false;
         }
+        alloc_fill_memset(S.c_inter, max_pairs * FFN * sizeof(float), "c_inter");
+        alloc_fill_memset(S.c_out_f32, size_t(max_T) * H * sizeof(float), "c_out");
+        alloc_log(S.c_inter, max_pairs * FFN * sizeof(float), "c_inter");
+        alloc_log(S.c_out_f32, size_t(max_T) * H * sizeof(float), "c_out_f32");
         hipSetDevice(rt_.primary().id);
     }
     S.max_T = max_T;
@@ -4974,6 +5071,9 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             }
             pf_mark(pf_ev_moe);
             } // for mb
+            if (state_dump_enabled() && dump_layers_enabled()) {
+                state_dump_line("pfL", pos0 + T, l, b_R, size_t(T) * hc_dim * sizeof(float));
+            }
         }
         finish_pending(); // drain the last micro-batch's deferred scatter
 
@@ -5025,6 +5125,11 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                 next_token = sample_from_logits(d_logits_, static_cast<int>(tok_.vocab_size()), ps);
             } else {
                 next_token = *s_next_tok_;
+            }
+            if (state_dump_enabled()) {
+                state_dump_line("pfR", n_tot, -2, b_R + size_t(T - 1) * hc_dim, size_t(hc_dim) * sizeof(float));
+                std::fprintf(stderr, "[sd] prefill_end tok=%d\n", next_token);
+                std::fflush(stderr);
             }
         }
     }
@@ -5290,6 +5395,10 @@ bool UkaEngine::init_verify_scratch(int graph_T, std::string& err) {
         hipHostGetDevicePointer(&vs_d1_, v_shared_.host_ptr, 0);
         hipMalloc(&vc_inter_, max_pairs * FFN * sizeof(float));
         hipMalloc(&vc_out_f32_, size_t(max_T) * H * sizeof(float));
+        alloc_fill_memset(vc_inter_, max_pairs * FFN * sizeof(float), "vc_inter");
+        alloc_fill_memset(vc_out_f32_, size_t(max_T) * H * sizeof(float), "vc_out");
+        alloc_log(vc_inter_, max_pairs * FFN * sizeof(float), "vc_inter");
+        alloc_log(vc_out_f32_, size_t(max_T) * H * sizeof(float), "vc_out_f32");
         hipSetDevice(rt_.primary().id);
     }
 

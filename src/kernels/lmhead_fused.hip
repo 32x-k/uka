@@ -3,6 +3,8 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 // Fused LM-Head + exact argmax kernels. Each stage-1 kernel replicates the
 // dot-product accumulation order of the unfused kernel it replaces (per-row
@@ -472,6 +474,12 @@ LmhPart* lmhead_partials(size_t n) {
     if (g_lmh_part && g_lmh_part_cap >= n) return g_lmh_part;
     void* p = nullptr;
     if (hipMalloc(&p, n * sizeof(LmhPart)) != hipSuccess) return nullptr;
+    if (const char* fe = getenv("UKA_ALLOC_FILL"); fe && atoi(fe) >= 0) {
+        const char* t255 = getenv("UKA_ALLOC_FILL255");
+        hipMemset(p, t255 && strstr("lmh_part", t255) ? 255 : atoi(fe),
+                  n * sizeof(LmhPart));
+        hipDeviceSynchronize();
+    }
     if (g_lmh_part && g_lmh_nretired < 64) g_lmh_retired[g_lmh_nretired++] = g_lmh_part;
     g_lmh_part = static_cast<LmhPart*>(p);
     g_lmh_part_cap = n;
