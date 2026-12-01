@@ -557,26 +557,35 @@ bool Dfly2Loader::validate(Dfly2Checkpoint& ckpt, std::string& err) {
 
 int dfly2_expand_sparse_positions(const Dfly2SparseIndex& sel, int kv_len,
                                   int32_t* out_positions, int out_cap) {
-    if (!out_positions || out_cap < 0 || kv_len <= 0 ||
-        sel.n_tiles <= 0 || !sel.tile_ids || sel.tile_size <= 0) return 0;
+    if (!out_positions || out_cap < 0 || kv_len <= 0 || sel.tile_size <= 0) return 0;
+    if (sel.n_tiles > 0 && !sel.tile_ids) return 0;
     const int hi = std::min(sel.anchor_pos, kv_len - 1);
     if (hi < 0) return 0;
     const int max_tile = hi / sel.tile_size;
-    std::vector<int32_t> tiles(sel.tile_ids, sel.tile_ids + sel.n_tiles);
-    std::sort(tiles.begin(), tiles.end());
-    tiles.erase(std::unique(tiles.begin(), tiles.end()), tiles.end());
-    int n = 0;
-    for (int32_t t : tiles) {
-        if (t < 0) continue;
-        if (t > max_tile) break;
-        const int base = int(t) * sel.tile_size;
-        const int lim = std::min(base + sel.tile_size, hi + 1);
-        for (int p = base; p < lim; ++p) {
-            if (n >= out_cap) return -1;
-            out_positions[n++] = p;
+    std::vector<int32_t> pos;
+    if (sel.n_tiles > 0) {
+        std::vector<int32_t> tiles(sel.tile_ids, sel.tile_ids + sel.n_tiles);
+        std::sort(tiles.begin(), tiles.end());
+        tiles.erase(std::unique(tiles.begin(), tiles.end()), tiles.end());
+        for (int32_t t : tiles) {
+            if (t < 0 || t > max_tile) continue;
+            const int base = int(t) * sel.tile_size;
+            const int lim = std::min(base + sel.tile_size, hi + 1);
+            for (int p = base; p < lim; ++p) pos.push_back(p);
         }
     }
-    return n;
+    // Forced local window (design doc §5 / trainer ctx_local): the last
+    // local_tiles*tile_size *token* positions <= anchor_pos, unioned +
+    // deduplicated — a no-op when the tiles already cover the window.
+    if (sel.local_tiles > 0) {
+        const int lo = std::max(0, hi - sel.local_tiles * sel.tile_size + 1);
+        for (int p = lo; p <= hi; ++p) pos.push_back(p);
+    }
+    std::sort(pos.begin(), pos.end());
+    pos.erase(std::unique(pos.begin(), pos.end()), pos.end());
+    if (int(pos.size()) > out_cap) return -1;
+    std::memcpy(out_positions, pos.data(), pos.size() * sizeof(int32_t));
+    return int(pos.size());
 }
 
 bool dfly2_qsa_attention_ref(const float* q_gated, const float* blk_k,
@@ -594,8 +603,10 @@ bool dfly2_qsa_attention_ref(const float* q_gated, const float* blk_k,
 
     std::vector<int32_t> pos;
     int n_ctx = 0;
-    if (sel.n_tiles > 0 && ctx.len > 0) {
-        pos.resize(size_t(sel.n_tiles) * size_t(sel.tile_size));
+    if ((sel.n_tiles > 0 || sel.local_tiles > 0) && ctx.len > 0) {
+        // Upper bound on the union: selected tiles + local window span.
+        const int cap = sel.n_tiles * sel.tile_size + sel.local_tiles * sel.tile_size;
+        pos.resize(size_t(cap));
         n_ctx = dfly2_expand_sparse_positions(sel, ctx.len, pos.data(), int(pos.size()));
         if (n_ctx < 0) return false;
     }

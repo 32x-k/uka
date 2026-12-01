@@ -45,6 +45,7 @@ set(UKA_HIP_SOURCES
     src/kernels/prefill_ops.hip
     src/kernels/mtp_ops.hip
     src/kernels/dflash2_ops.hip
+    src/kernels/dfly2_qsa_ops.hip
     src/kernels/hybridspec_ops.hip
     src/kernels/vision_ops.hip
 )
@@ -63,6 +64,8 @@ add_library(uka_core STATIC
     src/suffix_tree.cpp
     src/dfly2_export.cpp
     src/dfly2_loader.cpp
+    src/dfly2_draft.cpp
+    src/dfly2_draft_gpu.cpp
     src/hybridspec.cpp
     src/vision.cpp
     src/engine.cpp
@@ -157,6 +160,19 @@ target_link_libraries(uka-shared-head-export-test PRIVATE json-c)
 add_executable(uka-dfly2-loader-test src/dfly2_loader_test.cpp src/dfly2_loader.cpp)
 target_include_directories(uka-dfly2-loader-test PRIVATE include)
 target_compile_options(uka-dfly2-loader-test PRIVATE -O3 -Wall -Wextra -Werror)
+
+# DFly2 host draft-forward (block-parallel student over paired-QSA KV/Index
+# Share) CPU test — oracle + edge cases + end-to-end load->forward->draft
+add_executable(uka-dfly2-forward-test
+    src/dfly2_forward_test.cpp src/dfly2_draft.cpp src/dfly2_loader.cpp)
+target_include_directories(uka-dfly2-forward-test PRIVATE include)
+target_compile_options(uka-dfly2-forward-test PRIVATE -O3 -Wall -Wextra -Werror)
+
+# GPU variant emits the same fixture plus actual student logits.
+add_executable(uka-dfly2-gpu-fixture src/dfly2_forward_test.cpp)
+target_compile_definitions(uka-dfly2-gpu-fixture PRIVATE DFLY2_GPU_FIXTURE)
+target_compile_options(uka-dfly2-gpu-fixture PRIVATE ${UKA_COMMON_FLAGS})
+target_link_libraries(uka-dfly2-gpu-fixture PRIVATE uka_core)
 
 # Vision on-demand lifecycle + DFlash2 Context-KV window planner test (CPU-only, no HIP calls)
 add_executable(uka-vision-dflash-opt-test src/vision_dflash_opt_test.cpp)
