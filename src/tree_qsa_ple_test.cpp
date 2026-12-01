@@ -821,7 +821,7 @@ int main(int argc, char **argv) {
     return 2;
   }
   std::mt19937 rng(271);
-  for (int n : {1, 4, 8, 16, 32})
+  for (int n : {1, 2, 4, 6, 8, 10, 12, 16, 32})
     for (int shape = 0; shape < (n == 1 ? 1 : 3); ++shape)
       for (int q8 = 0; q8 < 2; ++q8) run(n, shape, q8 != 0, !cpu, rng);
   if (fails) {

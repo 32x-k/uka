@@ -35,6 +35,8 @@
 
 namespace uka {
 
+enum class TreeEvictSet;
+
 struct SamplingParams {
     float    temperature    = 0.0f;  // 0.0 = greedy (fast GPU argmax)
     float    top_p          = 0.95f;
@@ -842,6 +844,7 @@ private:
     int  tree_offspine_acc_ = 0;
     int  tree_nodes_ = 16;
     bool tree_evict_ = false;
+    TreeEvictSet tree_evict_set_{};
     bool tree_ready_ = false;
     // Tree verify runs the same per-token kernels as decode, applied per node
     // along its ancestor path, so tree preds are bit-identical to linear verify:

@@ -7,8 +7,8 @@
 #include "uka/qwen4_kernels.hpp"
 #include "uka/quant.hpp"
 #include "uka/spec_sampling.hpp"
-#include "uka/tree_qsa_ple.hpp"
 #include "uka/tree_evict_lut.hpp"
+#include "uka/tree_qsa_ple.hpp"
 #include "uka/treewy_gdn.hpp"
 #include "uka/zh_filter_tables.hpp"
 
@@ -7511,12 +7511,15 @@ bool UkaEngine::set_tree_spec(int nodes, std::string& err) {
     if (!exl3_)                { err = "--tree-spec requires an EXL3 model"; return false; }
     if (!dflash2_.is_loaded()) { err = "--tree-spec requires --dflash2";     return false; }
     const bool evict = tree_evict_requested();
+    const auto set = evict ? tree_evict_set() : TreeEvictSet::Legacy;
     const char* pre_capture = std::getenv("UKA_TREE_PRECAPTURE");
     if (evict || (pre_capture && std::string_view(pre_capture) == "1")) {
         hipSetDevice(rt_.primary().id);
-        if (!dflash2_.pre_capture_per_N(0, rt_.primary_stream(), err)) return false;
+        if (!dflash2_.pre_capture_per_N(0, rt_.primary_stream(), err, tree_evict_nodes(set),
+                                        set != TreeEvictSet::Legacy)) return false;
     }
     tree_evict_ = evict;
+    tree_evict_set_ = set;
     tree_nodes_ = std::clamp(nodes, 2, kMaxVerifyT);
     DForkTreeParams& dp = dfork_.params_mut();
     dp.max_nodes  = tree_nodes_ - 1;
@@ -8489,15 +8492,23 @@ void UkaEngine::commit_tree_state(const TreeSpec& spec, int n_keep, int pos0, hi
 }
 
 bool UkaEngine::calibrate_tree_evict(const std::vector<int32_t>& context, std::string& err) {
+    const auto set = tree_evict_set();
+    const auto budgets = tree_evict_nodes(set);
+    const int draft_depth = budgets.back() - 1;
+    const int min_seq = 8192 + budgets.back();
     if (!tree_spec_ || tree_evict_ || use_host_sampling() || expert_aware_ ||
-        context.size() != 8192 || max_seq_ < 8200 || cur_pos_ != 0) {
-        err = "Tree calibration requires fixed greedy EXL3 tree mode, a fresh 8K context and max-seq >= 8200";
+        context.size() != 8192 || max_seq_ < min_seq || cur_pos_ != 0) {
+        err = "Tree calibration requires fixed greedy EXL3 tree mode, a fresh 8K context and max-seq >= " +
+              std::to_string(min_seq);
         return false;
     }
     hipSetDevice(rt_.primary().id);
     const auto stream = rt_.primary_stream();
-    if (!ensure_tree_scratch(err) || !dflash2_.pre_capture_per_N(context.front(), stream, err)) return false;
+    if (!ensure_tree_scratch(err) || !dflash2_.pre_capture_per_N(context.front(), stream, err, budgets,
+                                  set != TreeEvictSet::Legacy)) return false;
 
+    static_assert(kTreeEvictWideNodes.back() <= kMaxVerifyT &&
+                  kTreeEvictWideNodes.back() <= DFlash2Drafter::kMaxBlockRows);
     auto params = dfork_.params();
     DForkTreeBuilder builder(params);
     std::vector<int32_t> predictions;
@@ -8511,14 +8522,14 @@ bool UkaEngine::calibrate_tree_evict(const std::vector<int32_t>& context, std::s
             if (!prefill_tokens(chunk, anchor, err)) return false;
         }
         for (int trial = 0; trial < 25; ++trial) {
-            for (size_t j = 0; j < kTreeEvictNodes.size(); ++j) {
-                const int nodes = kTreeEvictNodes[(trial + j) % kTreeEvictNodes.size()];
-                int32_t tokens[7][kMaxBranch];
-                float probs[7][kMaxBranch];
+            for (size_t j = 0; j < budgets.size(); ++j) {
+                const int nodes = budgets[(trial + j) % budgets.size()];
+                int32_t tokens[kMaxVerifyT - 1][kMaxBranch];
+                float probs[kMaxVerifyT - 1][kMaxBranch];
                 const auto start = Clock::now();
-                if (!dflash2_.draft_marginals(7, ctx, anchor, &tokens[0][0], &probs[0][0], stream, err))
+                if (!dflash2_.draft_marginals(draft_depth, ctx, anchor, &tokens[0][0], &probs[0][0], stream, err))
                     return false;
-                DForkCands cands[7];
+                DForkCands cands[kMaxVerifyT - 1];
                 for (int d = 0; d < nodes - 1; ++d) {
                     cands[d].n = kMaxBranch;
                     std::copy_n(tokens[d], kMaxBranch, cands[d].toks);
@@ -8557,10 +8568,11 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
 
     if (!ensure_tree_scratch(err)) return false;
 
+    const auto evict_nodes = tree_evict_nodes(tree_evict_set_);
     int draft_nodes = tree_nodes_;
     if (tree_evict_) {
-        const auto end = std::upper_bound(kTreeEvictNodes.begin(), kTreeEvictNodes.end(), avail);
-        draft_nodes = end == kTreeEvictNodes.begin() ? 1 : *(end - 1);
+        const auto end = std::upper_bound(evict_nodes.begin(), evict_nodes.end(), avail);
+        draft_nodes = end == evict_nodes.begin() ? 1 : *(end - 1);
     }
     const int limit = std::min({draft_nodes - 1, DFlash2Drafter::kMaxBlockRows - 1, avail - 1});
     if (limit < 1) {
@@ -8616,8 +8628,8 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
         double best_score = -1.0;
         auto& params = dfork_.params_mut();
         const int original_budget = params.max_nodes;
-        for (size_t i = 0; i < kTreeEvictNodes.size(); ++i) {
-            const int nodes = kTreeEvictNodes[i];
+        for (size_t i = 0; i < evict_nodes.size(); ++i) {
+            const int nodes = evict_nodes[i];
             if (nodes > draft_nodes) break;
             params.max_nodes = nodes - 1;
             TreeSpec candidate;
@@ -8637,7 +8649,8 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
                 }
                 expected += reach[node];
             }
-            const double score = expected / tree_evict_round_cost(i, pos0);
+            const double cost = tree_evict_round_cost(tree_evict_set_, i, pos0);
+            const double score = expected / cost;
             if (score > best_score) {
                 best_score = score;
                 spec = candidate;

@@ -695,11 +695,17 @@ bool DFlash2Drafter::draft_block(
     return true;
 }
 
-bool DFlash2Drafter::pre_capture_per_N(int32_t anchor, hipStream_t stream, std::string& err) {
+bool DFlash2Drafter::pre_capture_per_N(int32_t anchor, hipStream_t stream, std::string& err,
+                                      std::span<const int> nodes, bool require_graphs) {
     if (std::getenv("UKA_NO_GRAPH")) return true;
     if (d_row_to_tok_) { err = "Tree EVICT requires the full-vocab head"; return false; }
-    for (int k : {3, 5, 7}) {
+    for (int n : nodes) {
+        const int k = n - 1;
         if (!draft_graphs_[k] && !run_draft_forward_(k, 0, anchor, stream, err)) return false;
+        if (require_graphs && !draft_graphs_[k]) {
+            err = "DFlash2 failed to pre-capture the draft graph for k=" + std::to_string(k);
+            return false;
+        }
     }
     return true;
 }
