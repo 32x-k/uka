@@ -249,17 +249,27 @@ static void rotate(float *p, int stride) {
         b = old - b;
       }
 }
-std::vector<float> exl3_dequantize(const Exl3Matrix &w) {
-  int k = w.cols, n = w.rows, words = 8 * w.bits_x2();
-  if (!w.valid() || k <= 0 || n <= 0 || k % 128 || n % 128 || words < 24 ||
-      words > 128 || w.trellis_bytes != size_t(k) * n / 256 * words * 2)
+static bool valid_matrix_shape(const Exl3Matrix &w, int &words) {
+  words = 8 * w.bits_x2();
+  int k = w.cols, n = w.rows;
+  return w.valid() && k > 0 && n > 0 && k % 128 == 0 && n % 128 == 0 &&
+         words >= 24 && words <= 128 &&
+         w.trellis_bytes == size_t(k) * n / 256 * words * 2;
+}
+
+template <class TileIndex>
+static std::vector<float> dequantize_impl(const Exl3Matrix &w,
+                                          TileIndex tile_index) {
+  int words = 0;
+  if (!valid_matrix_shape(w, words))
     return {};
+  int k = w.cols, n = w.rows;
   std::vector<float> dense(size_t(k) * n);
   for (int kt = 0; kt < k / 16; ++kt)
     for (int nt = 0; nt < n / 16; ++nt) {
       // Checkpoint tensors may start at an odd offset within the shard.
       uint16_t p[128];
-      size_t tile = size_t(kt) * (n / 16) + nt;
+      size_t tile = tile_index(kt, nt);
       std::memcpy(p,
                   static_cast<const std::byte *>(w.trellis) +
                       tile * words * sizeof(uint16_t),
@@ -290,5 +300,115 @@ std::vector<float> exl3_dequantize(const Exl3Matrix &w) {
     for (int j = 0; j < k; ++j)
       dense[size_t(i) * k + j] *= float(suh[j]) * float(svh[i]) / 128;
   return dense;
+}
+
+std::vector<float> exl3_dequantize(const Exl3Matrix &w) {
+  return dequantize_impl(w, [&](int kt, int nt) {
+    return size_t(kt) * (w.rows / 16) + nt;
+  });
+}
+
+// Maps a logical checkpoint tile to its ordinal in one of the wave32 layouts.
+// Dimensions are tile counts (K/16, N/16), both multiples of eight because the
+// supported matrices have K/N divisible by 128.
+static bool wave32_tile_index(Exl3RepackLayout layout, int kt, int nt,
+                              int ktiles, int ntiles, size_t &index) {
+  if (kt < 0 || nt < 0 || kt >= ktiles || nt >= ntiles)
+    return false;
+  if (layout == Exl3RepackLayout::Gfx1201Gemv) {
+    constexpr int kg = 4, ng = 8;
+    const int ksb = ktiles / kg;
+    index = (size_t(nt / ng) * ksb + kt / kg) * (kg * ng) +
+            size_t(kt % kg) * ng + (nt % ng);
+    return true;
+  }
+  if (layout == Exl3RepackLayout::Gfx1151Wmma) {
+    constexpr int kg = 8;
+    const int ksb = ktiles / kg;
+    index = (size_t(nt) * ksb + kt / kg) * kg + (kt % kg);
+    return true;
+  }
+  return false;
+}
+
+static bool valid_wave32_matrix(const Exl3Matrix &w, int &words,
+                               std::string &error) {
+  if (!valid_matrix_shape(w, words)) {
+    error = "unsupported EXL3 dimensions or payload size";
+    return false;
+  }
+  error.clear();
+  return true;
+}
+
+bool exl3_wave32_repack(const Exl3Matrix &w, Exl3RepackLayout layout,
+                        std::vector<uint16_t> &repacked, std::string &error) {
+  int words = 0;
+  if (!valid_wave32_matrix(w, words, error))
+    return false;
+  const int ktiles = w.cols / 16, ntiles = w.rows / 16;
+  repacked.assign(size_t(ktiles) * ntiles * words, 0);
+  const auto *src = static_cast<const std::byte *>(w.trellis);
+  auto *dst = reinterpret_cast<std::byte *>(repacked.data());
+  for (int kt = 0; kt < ktiles; ++kt)
+    for (int nt = 0; nt < ntiles; ++nt) {
+      size_t index;
+      if (!wave32_tile_index(layout, kt, nt, ktiles, ntiles, index)) {
+        error = "unsupported EXL3 wave32 repack layout";
+        repacked.clear();
+        return false;
+      }
+      const size_t native = size_t(kt) * ntiles + nt;
+      std::memcpy(dst + index * words * sizeof(uint16_t),
+                  src + native * words * sizeof(uint16_t),
+                  words * sizeof(uint16_t));
+    }
+  error.clear();
+  return true;
+}
+
+bool exl3_wave32_unrepack(const Exl3Matrix &w, Exl3RepackLayout layout,
+                          const std::vector<uint16_t> &repacked,
+                          std::vector<uint16_t> &native, std::string &error) {
+  int words = 0;
+  if (!valid_wave32_matrix(w, words, error))
+    return false;
+  const int ktiles = w.cols / 16, ntiles = w.rows / 16;
+  const size_t count = size_t(ktiles) * ntiles * words;
+  if (repacked.size() != count) {
+    error = "wave32 repacked payload size mismatch";
+    return false;
+  }
+  native.assign(count, 0);
+  auto *dst = reinterpret_cast<std::byte *>(native.data());
+  const auto *src = reinterpret_cast<const std::byte *>(repacked.data());
+  for (int kt = 0; kt < ktiles; ++kt)
+    for (int nt = 0; nt < ntiles; ++nt) {
+      size_t index;
+      if (!wave32_tile_index(layout, kt, nt, ktiles, ntiles, index)) {
+        error = "unsupported EXL3 wave32 repack layout";
+        native.clear();
+        return false;
+      }
+      const size_t logical = size_t(kt) * ntiles + nt;
+      std::memcpy(dst + logical * words * sizeof(uint16_t),
+                  src + index * words * sizeof(uint16_t),
+                  words * sizeof(uint16_t));
+    }
+  error.clear();
+  return true;
+}
+
+std::vector<float> exl3_wave32_dequantize(const Exl3Matrix &w,
+                                         Exl3RepackLayout layout) {
+  if (layout != Exl3RepackLayout::Gfx1201Gemv &&
+      layout != Exl3RepackLayout::Gfx1151Wmma)
+    return {};
+  return dequantize_impl(w, [&](int kt, int nt) {
+    size_t index = 0;
+    if (!wave32_tile_index(layout, kt, nt, w.cols / 16, w.rows / 16, index))
+      return size_t(-1);
+    return index;
+  });
 }
 } // namespace uka
