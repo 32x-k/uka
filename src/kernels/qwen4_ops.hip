@@ -976,6 +976,223 @@ __global__ void gdn_out_norm_sigmoid_tree_kernel(
     }
 }
 
+// Fused tree verify prep: gdn_verify_prep_kernel adapted to the tree layout.
+// Row blocks (one 8-row strip per block, one 128-channel row per wave) loop
+// nodes in topological order — node n reads its parent's staged conv window
+// written earlier in the same thread's loop (same-channel ownership + asm
+// barriers, identical to gdn_conv_silu_tree_kernel). The conv sum keeps the
+// plain v*w expression so the contraction is bit-identical to the unfused
+// kernels; L2 normalization for q/k rows matches gdn_l2_norm_tree_kernel;
+// h is written straight into the expanded [N][3*h_v*S] layout (replaces
+// expand_qk_batch + the v-row memcpy2d). Blocks past row_blocks run the fused
+// alpha/beta F32 GEMV (bit-identical to gdn_fused_ab_gate_batch_kernel) into
+// the persisted per-layer gate/beta buffers and zero done_ctr for
+// gdn_tree_step_norm_kernel.
+__global__ void gdn_tree_verify_prep_kernel(
+    const float* __restrict__ conv_base, // [C,3] committed window
+    float* __restrict__ conv_stag,       // [N][C,3]
+    const float* __restrict__ qkv,       // [N][C]
+    const float* __restrict__ conv_w,    // [C,4]
+    float* __restrict__ h_expanded,      // [N][3*h_v*S]
+    const int32_t* __restrict__ parent,  // [N]
+    const float* __restrict__ W_alpha,   // [h_v,H]
+    const float* __restrict__ W_beta,    // [h_v,H]
+    const float* __restrict__ x_ab,      // [N][H]
+    const float* __restrict__ dt_bias,   // [h_v]
+    const float* __restrict__ ssm_a,     // [h_v]
+    float* __restrict__ gate_out,        // [N][h_v]
+    float* __restrict__ beta_out,        // [N][h_v]
+    unsigned* __restrict__ done_ctr,     // [h_v]
+    int row_blocks,
+    int N, int C, int h_k, int h_v, int H, float eps) {
+    constexpr int S = 128;
+    const int tid  = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    if (static_cast<int>(blockIdx.x) < row_blocks) {
+        const int row = blockIdx.x * 8 + wave;
+        if (row * S >= C) return;
+        const int c0 = row * S;
+        const bool normed = row < 2 * h_k;
+        const int rep = h_v / h_k;
+        const int nwr = (row < 2 * h_k) ? rep : 1;
+        const int e_row = (row < h_k) ? row * rep
+                        : (row < 2 * h_k) ? h_v + (row - h_k) * rep
+                                          : 2 * h_v + (row - 2 * h_k);
+        const size_t exp_pitch = static_cast<size_t>(3) * h_v * S;
+        for (int n = 0; n < N; ++n) {
+            asm volatile("" ::: "memory");
+            const int par = parent[n];
+            const float* hbase = (par < 0 ? conv_base
+                                          : conv_stag + static_cast<size_t>(par) * C * 3);
+            float hv[4];
+            float acc = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int c = c0 + i * 32 + lane;
+                const float* hs = hbase + static_cast<size_t>(c) * 3;
+                const float v0 = hs[0], v1 = hs[1], v2 = hs[2];
+                const float* wc = conv_w + static_cast<size_t>(c) * 4;
+                const float x = qkv[static_cast<size_t>(n) * C + c];
+                const float sum = v0 * wc[0] + v1 * wc[1] + v2 * wc[2] + x * wc[3];
+                hv[i] = silu_f(sum);
+                float* hout = conv_stag + (static_cast<size_t>(n) * C + c) * 3;
+                hout[0] = v1; hout[1] = v2; hout[2] = x;
+                acc = fmaf(hv[i], hv[i], acc);
+            }
+            const float inv = normed ? rsqrtf(wave32_sum(acc) + eps) : 1.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int d = i * 32 + lane;
+                const float out = hv[i] * inv;
+                const size_t base = static_cast<size_t>(n) * exp_pitch +
+                                    static_cast<size_t>(e_row) * S + d;
+                #pragma unroll
+                for (int j = 0; j < nwr; ++j) h_expanded[base + static_cast<size_t>(j) * S] = out;
+            }
+            asm volatile("" ::: "memory");
+        }
+        return;
+    }
+
+    // ---- gate/beta GEMV + step-kernel counter reset ----
+    const int ab = static_cast<int>(blockIdx.x) - row_blocks;
+    if (ab == 0 && tid < h_v) done_ctr[tid] = 0;
+    const int t    = ab / h_v;
+    const int head = ab % h_v;
+    if (t >= N) return;
+    __shared__ float s_a[8], s_b[8];
+    const int H4 = H >> 2;
+    const float4* wa4 = reinterpret_cast<const float4*>(W_alpha + static_cast<size_t>(head) * H);
+    const float4* wb4 = reinterpret_cast<const float4*>(W_beta  + static_cast<size_t>(head) * H);
+    const float4* x4  = reinterpret_cast<const float4*>(x_ab + static_cast<size_t>(t) * H);
+
+    float aa = 0.0f, bb = 0.0f;
+    for (int k = tid; k < H4; k += 256) {
+        const float4 xv = x4[k];
+        const float4 av = wa4[k];
+        const float4 bv = wb4[k];
+        aa = fmaf(av.x, xv.x, fmaf(av.y, xv.y, fmaf(av.z, xv.z, fmaf(av.w, xv.w, aa))));
+        bb = fmaf(bv.x, xv.x, fmaf(bv.y, xv.y, fmaf(bv.z, xv.z, fmaf(bv.w, xv.w, bb))));
+    }
+    aa = wave32_sum(aa);
+    bb = wave32_sum(bb);
+    if (lane == 0) { s_a[wave] = aa; s_b[wave] = bb; }
+    __syncthreads();
+    if (wave == 0) {
+        float ta = wave32_sum((lane < 8) ? s_a[lane] : 0.0f);
+        float tb = wave32_sum((lane < 8) ? s_b[lane] : 0.0f);
+        if (lane == 0) {
+            beta_out[size_t(t) * h_v + head] = sigmoid_f(tb);
+            const float val = ta + dt_bias[head];
+            const float sp = (val > 20.0f) ? val : log1pf(expf(val));
+            gate_out[size_t(t) * h_v + head] = sp * ssm_a[head];
+        }
+    }
+}
+
+// Fused tree GDN step + output RMSNorm + sigmoid(z) gate: the same
+// node-looping staged-state scan as gdn_step_tree_kernel, followed by the
+// threadfence+ticket handoff from gdn_verify_step_norm_kernel — the last
+// block per v-head applies the gdn_out_norm_sigmoid_tree_kernel math to all
+// N rows in place (bit-identical). done_ctr[head] must start at 0 (reset by
+// gdn_tree_verify_prep_kernel).
+__global__ void gdn_tree_step_norm_kernel(
+    const float* __restrict__ state_base, // [S,h_v,S] committed
+    float* __restrict__ state_stag,       // [N][S,h_v,S]
+    const float* __restrict__ q,          // [N] stride q_str
+    const float* __restrict__ k,          // [N] stride k_str
+    const float* __restrict__ v,          // [N] stride v_str
+    size_t q_str, size_t k_str, size_t v_str,
+    int qk_heads,
+    const float* __restrict__ gate,       // [N][h_v]
+    const float* __restrict__ beta,       // [N][h_v]
+    const float* __restrict__ z,          // [N][h_v*S]
+    const float* __restrict__ gamma,      // [S]
+    float* __restrict__ y_out,            // [N][h_v*S]
+    unsigned* __restrict__ done_ctr,      // [h_v]
+    const int32_t* __restrict__ parent,
+    int h_k, int h_v, int N, float eps) {
+    constexpr int S = 128;
+    const int head = blockIdx.x;
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int col  = blockIdx.y * 4 + wave;
+    const int qh   = head % qk_heads;
+    const size_t st_elems = static_cast<size_t>(S) * h_v * S;
+    const size_t sl_off   = (static_cast<size_t>(head) * S + col) * S;
+    for (int n = 0; n < N; ++n) {
+        asm volatile("" ::: "memory");
+        const int par = parent[n];
+        const float* s_in  = (par < 0 ? state_base : state_stag + static_cast<size_t>(par) * st_elems) + sl_off;
+        float*       s_out = state_stag + static_cast<size_t>(n) * st_elems + sl_off;
+        const float* q_n   = q    + static_cast<size_t>(n) * q_str;
+        const float* k_n   = k    + static_cast<size_t>(n) * k_str;
+        const float* v_n   = v    + static_cast<size_t>(n) * v_str;
+        const float* gt_n  = gate + static_cast<size_t>(n) * h_v;
+        const float* bt_n  = beta + static_cast<size_t>(n) * h_v;
+        float s_sh[4], k_r[4], q_r[4];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int i = r * 32 + lane;
+            s_sh[r] = s_in[i];
+            k_r[r]  = k_n[qh * S + i];
+            q_r[r]  = q_n[qh * S + i];
+        }
+        const float g_val = expf(gt_n[head]);
+        float kv = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) kv = fmaf(s_sh[r], k_r[r], kv);
+        kv = wave32_sum(kv);
+        const float delta = (v_n[head * S + col] - g_val * kv) * bt_n[head];
+        float att = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            s_sh[r] = fmaf(k_r[r], delta, g_val * s_sh[r]);
+            att = fmaf(s_sh[r], q_r[r], att);
+        }
+        att = wave32_sum(att);
+        if (lane == 0) {
+            y_out[static_cast<size_t>(n) * h_v * S + head * S + col] = att * rsqrtf(float(S));
+        }
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int i = r * 32 + lane;
+            s_out[i] = s_sh[r];
+        }
+        asm volatile("" ::: "memory");
+    }
+
+    // Handoff: release this block's writes, then the last block of this head
+    // normalizes all N rows in place (same math as
+    // gdn_out_norm_sigmoid_tree_kernel: 4 elems/lane + wave32_sum).
+    __threadfence();
+    __syncthreads();
+    __shared__ unsigned s_last;
+    if (threadIdx.x == 0) s_last = (atomicAdd(done_ctr + head, 1u) == gridDim.y - 1) ? 1u : 0u;
+    __syncthreads();
+    if (!s_last) return;
+    __threadfence();
+    for (int n = wave; n < N; n += 4) {
+        const size_t off = (static_cast<size_t>(n) * h_v + head) * S;
+        float* oh = y_out + off;
+        const float* zh = z + off;
+        float vv[4];
+        float acc = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            vv[i] = oh[i * 32 + lane];
+            acc = fmaf(vv[i], vv[i], acc);
+        }
+        const float inv = rsqrtf(wave32_sum(acc) / float(S) + eps);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int idx = i * 32 + lane;
+            oh[idx] = (vv[i] * inv * gamma[idx]) * sigmoid_f(zh[idx]);
+        }
+    }
+}
+
 // ---- QSA (Qwen Sparse Attention) ----
 __device__ __forceinline__ void rms_norm_and_neox_rope_row(
     const float* in_row,
@@ -3906,6 +4123,33 @@ void launch_gdn_step_out_norm_tree(
         n_k_heads, n_v_heads, N);
     gdn_out_norm_sigmoid_tree_kernel<<<dim3(n_v_heads, N), dim3(32), 0, stream>>>(
         y_out, z, ssm_norm, y_out, S, n_v_heads, eps);
+}
+
+void launch_gdn_tree_verify_prep(
+    const float* conv_base, float* conv_stag, const float* qkv,
+    const float* conv_w, float* h_expanded, const int32_t* parent,
+    const float* W_alpha, const float* W_beta, const float* x_ab, int H,
+    const float* dt_bias, const float* ssm_a,
+    float* gate_out, float* beta_out, unsigned* done_ctr,
+    int N, int C, int n_k_heads, int n_v_heads, float eps, hipStream_t stream) {
+    const int row_blocks = (C / 128 + 7) / 8;
+    const int ab_blocks  = N * n_v_heads;
+    gdn_tree_verify_prep_kernel<<<dim3(row_blocks + ab_blocks), dim3(256), 0, stream>>>(
+        conv_base, conv_stag, qkv, conv_w, h_expanded, parent,
+        W_alpha, W_beta, x_ab, dt_bias, ssm_a, gate_out, beta_out, done_ctr,
+        row_blocks, N, C, n_k_heads, n_v_heads, H, eps);
+}
+
+void launch_gdn_tree_step_norm(
+    const float* state_base, float* state_stag, const float* q, const float* k, const float* v,
+    size_t q_str, size_t k_str, size_t v_str,
+    int qk_heads,
+    const float* gate, const float* beta, const float* z, const float* ssm_norm,
+    float* y_out, unsigned* done_ctr, const int32_t* parent,
+    int n_k_heads, int n_v_heads, int S, float eps, int N, hipStream_t stream) {
+    gdn_tree_step_norm_kernel<<<dim3(n_v_heads, S / 4), dim3(4 * 32), 0, stream>>>(
+        state_base, state_stag, q, k, v, q_str, k_str, v_str, qk_heads,
+        gate, beta, z, ssm_norm, y_out, done_ctr, parent, n_k_heads, n_v_heads, N, eps);
 }
 
 void launch_qsa_q_norm_rope_tree(const float* q_full, const float* q_norm, __half* q_out_fp16,

@@ -7203,20 +7203,6 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
             }
             if (!exl3_mm(lw.attn_output, e_x, vb_bout_, N)) return false;
         } else {
-            kernels::launch_gdn_fused_ab_gate_batch(static_cast<const float*>(lw.ssm_alpha.ptr),
-                                                    static_cast<const float*>(lw.ssm_beta.ptr),
-                                                    static_cast<const float*>(lw.ssm_dt_bias.ptr),
-                                                    static_cast<const float*>(lw.ssm_a.ptr),
-                                                    vb_mixed_, vb_beta_, vb_ggate_, h_v, H, N, ps);
-            // Persist per-layer gate/beta rows (node order) for the commit
-            // replay, which recomputes the accepted path's states.
-            hipMemcpyAsync(v_gdn_gate_[l], vb_ggate_, size_t(N) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps);
-            hipMemcpyAsync(v_gdn_beta_[l], vb_beta_,  size_t(N) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps);
-            if (!exl3_mm(lw.attn_gate, e_x, vb_z_, N)) return false;
-            // The QKV GEMV writes the conv-input rows directly: the old
-            // vb_qkv_ -> v_gdn_qkv_ copy is unnecessary since nothing else
-            // consumes vb_qkv_.
-            if (!exl3_mm(lw.attn_qkv, e_x, v_gdn_qkv_[l], N)) return false;
             // Single-pass tree GDN: each kernel launch covers all N nodes in
             // topological (node) order; node n reads its parent's staged
             // state/conv window — the same channel/column slice is owned by
@@ -7227,8 +7213,44 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
             const size_t cv_elems = size_t(10240) * (cfg.ssm_conv_kernel - 1);
             float* st_stag = v_tree_gdn_;
             float* cv_stag = st_stag + size_t(kMaxVerifyT) * st_elems;
-            static const bool tree_gdn_seq = std::getenv("UKA_TREE_GDN_SEQ") != nullptr;
-            if (tree_gdn_seq) {
+            static const bool tree_gdn_seq  = std::getenv("UKA_TREE_GDN_SEQ") != nullptr;
+            static const bool tree_gdn_fuse = std::getenv("UKA_GDN_DECODE_FUSE") != nullptr;
+            const bool fuse_ok = tree_gdn_fuse && !tree_gdn_seq && Sd_l == 128 &&
+                                 (h_v % h_k) == 0 && 10240 == (2 * h_k + h_v) * Sd_l &&
+                                 vb_gdn_ctr_ != nullptr;
+            if (!fuse_ok) {
+                kernels::launch_gdn_fused_ab_gate_batch(static_cast<const float*>(lw.ssm_alpha.ptr),
+                                                        static_cast<const float*>(lw.ssm_beta.ptr),
+                                                        static_cast<const float*>(lw.ssm_dt_bias.ptr),
+                                                        static_cast<const float*>(lw.ssm_a.ptr),
+                                                        vb_mixed_, vb_beta_, vb_ggate_, h_v, H, N, ps);
+                // Persist per-layer gate/beta rows (node order) for the commit
+                // replay, which recomputes the accepted path's states.
+                hipMemcpyAsync(v_gdn_gate_[l], vb_ggate_, size_t(N) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps);
+                hipMemcpyAsync(v_gdn_beta_[l], vb_beta_,  size_t(N) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps);
+            }
+            if (!exl3_mm(lw.attn_gate, e_x, vb_z_, N)) return false;
+            // The QKV GEMV writes the conv-input rows directly: the old
+            // vb_qkv_ -> v_gdn_qkv_ copy is unnecessary since nothing else
+            // consumes vb_qkv_.
+            if (!exl3_mm(lw.attn_qkv, e_x, v_gdn_qkv_[l], N)) return false;
+            if (fuse_ok) {
+                // Fused: conv+silu+L2 + expanded-layout writes + fused
+                // alpha/beta GEMV + gate/beta persist + done_ctr reset in a
+                // single launch (bit-identical to the unfused sequence).
+                kernels::launch_gdn_tree_verify_prep(
+                    parity_pool_ ? gdn_conv_base(l) : gdn_conv_state_[l],
+                    cv_stag, v_gdn_qkv_[l],
+                    static_cast<const float*>(lw.ssm_conv1d.ptr),
+                    v_gdn_exp_[l], d_parent,
+                    static_cast<const float*>(lw.ssm_alpha.ptr),
+                    static_cast<const float*>(lw.ssm_beta.ptr),
+                    vb_mixed_, H,
+                    static_cast<const float*>(lw.ssm_dt_bias.ptr),
+                    static_cast<const float*>(lw.ssm_a.ptr),
+                    v_gdn_gate_[l], v_gdn_beta_[l], vb_gdn_ctr_,
+                    N, 10240, h_k, h_v, eps, ps);
+            } else if (tree_gdn_seq) {
                 for (int n = 0; n < N; ++n) {
                     const int par = spec.parent[n];
                     const float* cv_in  = par < 0 ? (parity_pool_ ? gdn_conv_base(l) : gdn_conv_state_[l])
@@ -7245,10 +7267,23 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                     static_cast<const float*>(lw.ssm_conv1d.ptr),
                     vb_h_, d_parent, 10240, h_k, Sd_l, eps, N, ps);
             }
-            launch_exl3_expand_qk_batch(vb_h_, v_gdn_exp_[l], h_k, h_v, Sd_l, N, 10240, size_t(Cexp), ps);
-            hipMemcpy2DAsync(v_gdn_exp_[l] + 2 * V, size_t(Cexp) * sizeof(float), vb_h_ + 2 * qk,
-                             size_t(10240) * sizeof(float), size_t(V) * sizeof(float), N, hipMemcpyDeviceToDevice, ps);
-            if (tree_gdn_seq) {
+            if (!fuse_ok) {
+                launch_exl3_expand_qk_batch(vb_h_, v_gdn_exp_[l], h_k, h_v, Sd_l, N, 10240, size_t(Cexp), ps);
+                hipMemcpy2DAsync(v_gdn_exp_[l] + 2 * V, size_t(Cexp) * sizeof(float), vb_h_ + 2 * qk,
+                                 size_t(10240) * sizeof(float), size_t(V) * sizeof(float), N, hipMemcpyDeviceToDevice, ps);
+            }
+            if (fuse_ok) {
+                // Fused step+norm: staged-state scan + ticket handoff that
+                // applies the output norm/sigmoid in the same launch.
+                kernels::launch_gdn_tree_step_norm(
+                    parity_pool_ ? gdn_state_base(l) : gdn_state_[l],
+                    st_stag,
+                    v_gdn_exp_[l], v_gdn_exp_[l] + V, v_gdn_exp_[l] + 2 * V,
+                    size_t(Cexp), size_t(Cexp), size_t(Cexp), h_v,
+                    v_gdn_gate_[l], v_gdn_beta_[l], vb_z_,
+                    static_cast<const float*>(lw.ssm_norm.ptr), vb_y_, vb_gdn_ctr_,
+                    d_parent, h_v, h_v, Sd_l, eps, N, ps);
+            } else if (tree_gdn_seq) {
                 for (int n = 0; n < N; ++n) {
                     const int par = spec.parent[n];
                     const float* st_in  = par < 0 ? (parity_pool_ ? gdn_state_base(l) : gdn_state_[l])
