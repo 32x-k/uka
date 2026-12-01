@@ -1203,6 +1203,12 @@ float *moe_buffer(size_t floats) {
       cap[dev] = 0;
       return nullptr;
     }
+    if (const char *fe = getenv("UKA_ALLOC_FILL"); fe && atoi(fe) >= 0) {
+      const char *t255 = getenv("UKA_ALLOC_FILL255");
+      hipMemset(buf[dev], t255 && strstr("moe_buf", t255) ? 255 : atoi(fe),
+                floats * sizeof(float));
+      hipDeviceSynchronize();
+    }
     cap[dev] = floats;
   }
   return buf[dev];
@@ -1222,6 +1228,12 @@ float *moe_buffer2(size_t floats) {
       buf[dev] = nullptr;
       cap[dev] = 0;
       return nullptr;
+    }
+    if (const char *fe = getenv("UKA_ALLOC_FILL"); fe && atoi(fe) >= 0) {
+      const char *t255 = getenv("UKA_ALLOC_FILL255");
+      hipMemset(buf[dev], t255 && strstr("moe_buf2", t255) ? 255 : atoi(fe),
+                floats * sizeof(float));
+      hipDeviceSynchronize();
     }
     cap[dev] = floats;
   }

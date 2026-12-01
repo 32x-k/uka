@@ -1,6 +1,8 @@
 #include "uka/hip_runtime.hpp"
 
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 
 namespace uka {
@@ -17,6 +19,13 @@ bool SharedBuffer::alloc(size_t nbytes, std::string& err) {
         host_ptr = nullptr;
         return false;
     }
+    if (const char* fe = std::getenv("UKA_ALLOC_FILL"); fe && std::atoi(fe) >= 0) {
+        const char* t255 = std::getenv("UKA_ALLOC_FILL255");
+        std::memset(host_ptr, t255 && std::strstr("shared_buf", t255) ? 255 : std::atoi(fe), nbytes);
+    }
+    if (std::getenv("UKA_ALLOC_LOG"))
+        std::fprintf(stderr, "[alloc] SharedBuffer %zu bytes @%p mod256=%zu\n",
+                     nbytes, host_ptr, reinterpret_cast<uintptr_t>(host_ptr) & 255);
     bytes = nbytes;
     return true;
 }

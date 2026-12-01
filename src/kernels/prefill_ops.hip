@@ -6,6 +6,7 @@
 #include <hip/hip_runtime.h>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 
 namespace uka::kernels {
 
@@ -2756,6 +2757,12 @@ struct GdnWyScratch {
         const size_t total_bytes = (2 * n_wu + n_m) * sizeof(__half) + n_g * sizeof(float) + 256;
         void* base = nullptr;
         if (hipMalloc(&base, total_bytes) != hipSuccess) return false;
+        if (const char* fe = getenv("UKA_ALLOC_FILL"); fe && atoi(fe) >= 0) {
+            const char* t255 = getenv("UKA_ALLOC_FILL255");
+            hipMemset(base, t255 && strstr("gdn_wy", t255) ? 255 : atoi(fe),
+                      total_bytes);
+            hipDeviceSynchronize();
+        }
         d_W = static_cast<__half*>(base);
         d_U = d_W + n_wu;
         d_M = d_U + n_wu;
