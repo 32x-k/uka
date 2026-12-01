@@ -199,6 +199,8 @@ public:
                      double* out_q_probs = nullptr,   // optional [k][16]
                      int32_t* out_q_toks = nullptr);  // optional [k][16]
 
+    bool pre_capture_per_N(int32_t anchor, hipStream_t stream, std::string& err);
+
     // Same single draft forward as draft_block, but returns the per-position
     // top-16 candidate ids + TRUE marginal probabilities (softmax over the
     // full vocab, ban-penalty aware; tail mass is implicit via probs sum < 1).

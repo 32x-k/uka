@@ -8,6 +8,7 @@
 #include "uka/quant.hpp"
 #include "uka/spec_sampling.hpp"
 #include "uka/tree_qsa_ple.hpp"
+#include "uka/tree_evict_lut.hpp"
 #include "uka/treewy_gdn.hpp"
 #include "uka/zh_filter_tables.hpp"
 
@@ -6242,10 +6243,11 @@ bool UkaEngine::load_dflash2(const std::string& dflash2_dir, int n_draft, std::s
 
     // Optional DForkTree speculative decoding: UKA_TREE_SPEC=1 enables it,
     // UKA_TREE_NODES sets the total node budget incl. root (default 8).
-    if (std::getenv("UKA_TREE_SPEC")) {
+    if (std::getenv("UKA_TREE_SPEC") || tree_evict_requested()) {
         const char* tn = std::getenv("UKA_TREE_NODES");
         std::string terr;
         if (!set_tree_spec(tn ? std::atoi(tn) : 8, terr)) {
+            if (tree_evict_requested()) { err = terr; return false; }
             std::fprintf(stderr, "[uka] tree-spec disabled: %s\n", terr.c_str());
         }
     }
@@ -7508,6 +7510,13 @@ void UkaEngine::expert_note_accepted_idx(const int32_t* rows, const int32_t* tok
 bool UkaEngine::set_tree_spec(int nodes, std::string& err) {
     if (!exl3_)                { err = "--tree-spec requires an EXL3 model"; return false; }
     if (!dflash2_.is_loaded()) { err = "--tree-spec requires --dflash2";     return false; }
+    const bool evict = tree_evict_requested();
+    const char* pre_capture = std::getenv("UKA_TREE_PRECAPTURE");
+    if (evict || (pre_capture && std::string_view(pre_capture) == "1")) {
+        hipSetDevice(rt_.primary().id);
+        if (!dflash2_.pre_capture_per_N(0, rt_.primary_stream(), err)) return false;
+    }
+    tree_evict_ = evict;
     tree_nodes_ = std::clamp(nodes, 2, kMaxVerifyT);
     DForkTreeParams& dp = dfork_.params_mut();
     dp.max_nodes  = tree_nodes_ - 1;
@@ -8479,6 +8488,59 @@ void UkaEngine::commit_tree_state(const TreeSpec& spec, int n_keep, int pos0, hi
     cur_pos_ = pos0 + n_keep;
 }
 
+bool UkaEngine::calibrate_tree_evict(const std::vector<int32_t>& context, std::string& err) {
+    if (!tree_spec_ || tree_evict_ || use_host_sampling() || expert_aware_ ||
+        context.size() != 8192 || max_seq_ < 8200 || cur_pos_ != 0) {
+        err = "Tree calibration requires fixed greedy EXL3 tree mode, a fresh 8K context and max-seq >= 8200";
+        return false;
+    }
+    hipSetDevice(rt_.primary().id);
+    const auto stream = rt_.primary_stream();
+    if (!ensure_tree_scratch(err) || !dflash2_.pre_capture_per_N(context.front(), stream, err)) return false;
+
+    auto params = dfork_.params();
+    DForkTreeBuilder builder(params);
+    std::vector<int32_t> predictions;
+    using Clock = std::chrono::steady_clock;
+    auto ms = [](auto elapsed) { return std::chrono::duration<double, std::milli>(elapsed).count(); };
+
+    for (int ctx = 0; ctx <= 8192; ctx += 1024) {
+        int32_t anchor = context.front();
+        if (ctx != 0) {
+            const std::vector<int32_t> chunk(context.begin() + ctx - 1024, context.begin() + ctx);
+            if (!prefill_tokens(chunk, anchor, err)) return false;
+        }
+        for (int trial = 0; trial < 25; ++trial) {
+            for (size_t j = 0; j < kTreeEvictNodes.size(); ++j) {
+                const int nodes = kTreeEvictNodes[(trial + j) % kTreeEvictNodes.size()];
+                int32_t tokens[7][kMaxBranch];
+                float probs[7][kMaxBranch];
+                const auto start = Clock::now();
+                if (!dflash2_.draft_marginals(7, ctx, anchor, &tokens[0][0], &probs[0][0], stream, err))
+                    return false;
+                DForkCands cands[7];
+                for (int d = 0; d < nodes - 1; ++d) {
+                    cands[d].n = kMaxBranch;
+                    std::copy_n(tokens[d], kMaxBranch, cands[d].toks);
+                    std::copy_n(probs[d], kMaxBranch, cands[d].probs);
+                }
+                builder.params_mut().max_nodes = nodes - 1;
+                TreeSpec spec;
+                builder.build(anchor, ctx, cands, nodes - 1, spec);
+                if (spec.n_nodes != nodes) { err = "Tree calibration did not fill the node budget"; return false; }
+                const auto before_verify = Clock::now();
+                if (!verify_tree_exl3(spec, predictions, err)) return false;
+                const auto end = Clock::now();
+                if (trial >= 5)
+                    std::printf("TREE_CALIB %d %d %.6f %.6f\n", ctx, nodes,
+                                ms(end - before_verify), ms(end - start));
+            }
+        }
+        std::fflush(stdout);
+    }
+    return true;
+}
+
 bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out_tokens,
                                       int& out_n_draft, int& out_n_acc, std::string& err) {
     out_tokens.clear();
@@ -8495,7 +8557,12 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
 
     if (!ensure_tree_scratch(err)) return false;
 
-    const int limit = std::min({tree_nodes_ - 1, DFlash2Drafter::kMaxBlockRows - 1, avail - 1});
+    int draft_nodes = tree_nodes_;
+    if (tree_evict_) {
+        const auto end = std::upper_bound(kTreeEvictNodes.begin(), kTreeEvictNodes.end(), avail);
+        draft_nodes = end == kTreeEvictNodes.begin() ? 1 : *(end - 1);
+    }
+    const int limit = std::min({draft_nodes - 1, DFlash2Drafter::kMaxBlockRows - 1, avail - 1});
     if (limit < 1) {
         int32_t next = 0;
         if (!forward_token(cur_tok, next, err)) return false;
@@ -8545,7 +8612,41 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
                                    tn, cur_tok, cands[0].toks, cands[0].probs, cands[0].n);
     }
     TreeSpec spec;
-    dfork_.build(cur_tok, pos0, cands, limit, spec);
+    if (tree_evict_) {
+        double best_score = -1.0;
+        auto& params = dfork_.params_mut();
+        const int original_budget = params.max_nodes;
+        for (size_t i = 0; i < kTreeEvictNodes.size(); ++i) {
+            const int nodes = kTreeEvictNodes[i];
+            if (nodes > draft_nodes) break;
+            params.max_nodes = nodes - 1;
+            TreeSpec candidate;
+            dfork_.build(cur_tok, pos0, cands, params.max_nodes, candidate);
+            // The diffusion marginals model each child given its drafted
+            // prefix. Sum the resulting node reach probabilities, plus the
+            // target token returned at the terminal node.
+            double expected = 1.0;
+            double reach[kMaxTreeNodes] = {1.0};
+            for (int node = 1; node < candidate.n_nodes; ++node) {
+                const auto& row = cands[candidate.depth[node] - 1];
+                for (int j = 0; j < row.n; ++j) {
+                    if (row.toks[j] == candidate.tokens[node]) {
+                        reach[node] = reach[candidate.parent[node]] * row.probs[j];
+                        break;
+                    }
+                }
+                expected += reach[node];
+            }
+            const double score = expected / tree_evict_round_cost(i, pos0);
+            if (score > best_score) {
+                best_score = score;
+                spec = candidate;
+            }
+        }
+        params.max_nodes = original_budget;
+    } else {
+        dfork_.build(cur_tok, pos0, cands, limit, spec);
+    }
 
     // 3. Verify every tree node through the 48-layer target.
     std::vector<int32_t> preds;

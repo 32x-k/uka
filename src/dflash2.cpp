@@ -695,6 +695,15 @@ bool DFlash2Drafter::draft_block(
     return true;
 }
 
+bool DFlash2Drafter::pre_capture_per_N(int32_t anchor, hipStream_t stream, std::string& err) {
+    if (std::getenv("UKA_NO_GRAPH")) return true;
+    if (d_row_to_tok_) { err = "Tree EVICT requires the full-vocab head"; return false; }
+    for (int k : {3, 5, 7}) {
+        if (!draft_graphs_[k] && !run_draft_forward_(k, 0, anchor, stream, err)) return false;
+    }
+    return true;
+}
+
 bool DFlash2Drafter::draft_marginals(
     int k,
     int base_pos,

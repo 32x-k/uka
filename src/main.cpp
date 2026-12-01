@@ -1,6 +1,8 @@
 #include "uka/engine.hpp"
 #include "uka/server.hpp"
+#include "uka/tree_evict_lut.hpp"
 
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -24,6 +26,7 @@ int main(int argc, char** argv) {
     const char* suffix_env = std::getenv("UKA_SUFFIX_DRAFT");
     bool suffix_draft = suffix_env && std::string_view(suffix_env) == "1";
     bool dflash2_cjk64k = true;
+    bool calibrate_tree_evict = false;
     int tree_nodes = 0; // >0: DForkTree speculative decoding with N total nodes
     std::string mmproj_path;
     std::string image_path;
@@ -57,6 +60,7 @@ int main(int argc, char** argv) {
         else if (a == "--save-profile") save_profile = true;
         else if (a == "--reset-profile") reset_profile = true;
         else if (a == "--expert-trace" && i + 1 < argc) expert_trace_path = argv[++i];
+        else if (a == "--calibrate-tree-evict") calibrate_tree_evict = true;
         else if (a == "--bench-prefill" && i + 1 < argc) bench_prefill = std::atoi(argv[++i]);
         else if (a == "--mtp" && i + 1 < argc) mtp_path = argv[++i];
         else if (a == "--mtp-drafts" && i + 1 < argc) mtp_drafts = std::atoi(argv[++i]);
@@ -90,6 +94,10 @@ int main(int argc, char** argv) {
         else if (a == "--dfly2" && i + 1 < argc) dfly2_load_dir = argv[++i];
     }
 
+    if (calibrate_tree_evict) {
+        bench_prefill = 8192;
+        if (tree_nodes == 0) tree_nodes = 8;
+    }
     if (!exl3_dir.empty()) {
         if (!hot_explicit) hot_experts = 400;
         if (!mtp_path.empty() || !mmproj_path.empty()) {
@@ -235,6 +243,14 @@ int main(int argc, char** argv) {
     }
     std::fprintf(stderr, "[uka] Prompt tokens: %zu\n", prompt_ids.size());
 
+    if (calibrate_tree_evict) {
+        if (!engine.calibrate_tree_evict(prompt_ids, err)) {
+            std::fprintf(stderr, "[uka] Tree calibration error: %s\n", err.c_str());
+            return 1;
+        }
+        return 0;
+    }
+
     // Batched Prefill
     auto t_pf0 = std::chrono::steady_clock::now();
     int32_t next_tok = 0;
@@ -254,6 +270,8 @@ int main(int argc, char** argv) {
     auto t_dec0 = std::chrono::steady_clock::now();
     int generated = 0;
     int total_drafts = 0, total_accepted = 0, spec_steps = 0;
+    const bool evict_stats = uka::tree_evict_requested() && engine.tree_spec_enabled();
+    std::array<int, uka::kTreeEvictNodes.size()> evict_rounds{};
     if (engine.has_speculator()) {
         while (generated < max_tokens) {
             if (next_tok == engine.tokenizer().eos_id()) break;
@@ -272,6 +290,11 @@ int main(int argc, char** argv) {
             total_drafts += nd;
             total_accepted += na;
             ++spec_steps;
+            if (evict_stats) {
+                for (size_t i = 0; i < evict_rounds.size(); ++i) {
+                    if (nd + 1 == uka::kTreeEvictNodes[i]) ++evict_rounds[i];
+                }
+            }
 
             // Emit all accepted draft tokens (batch_out[0 .. size-2]); last token becomes next_tok!
             bool hit_eos = false;
@@ -310,6 +333,10 @@ int main(int argc, char** argv) {
                 prompt_ids.size(), pf_s, prompt_ids.size() / std::max(1e-6, pf_s));
     std::printf("Decode : %d tok in %.3f s (%.2f tok/s)\n",
                 generated, dec_s, generated / std::max(1e-6, dec_s));
+    if (evict_stats) {
+        std::printf("EVICT rounds: N=4 %d, N=6 %d, N=8 %d\n",
+                    evict_rounds[0], evict_rounds[1], evict_rounds[2]);
+    }
     if (spec_steps > 0) {
         const char* tag = engine.has_dflash2() ? "DFlash2" : "MTP    ";
         if (suffix_draft && engine.has_dflash2()) tag = "Suffix/DFlash2";
