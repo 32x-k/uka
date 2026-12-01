@@ -1,7 +1,7 @@
 # EXL3 RDNA4 Offline Repack 監査・設計メモ（GPU 不使用フェーズ）
 
-作成日: 2026-12-02  
-対象 worktree: `exl3-offline-repack`  
+作成日: 2026-12-02
+対象 worktree: `exl3-offline-repack`
 範囲: 既存実装監査、可逆レイアウト設計、CPU round-trip / bitwise decode 検証、静的 ISA 比較。GPU 実行・`gpu-run`・`main` マージは行っていない。
 
 ## 1. 結論
