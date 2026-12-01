@@ -200,6 +200,11 @@ add_executable(uka-targetrows-unispec-test
 target_include_directories(uka-targetrows-unispec-test PRIVATE include)
 target_compile_options(uka-targetrows-unispec-test PRIVATE -O3 -Wall -Wextra -Werror)
 
+# EXL3 Trellis GEMV roofline microbench (standalone, measurement only)
+add_executable(uka-exl3-roofline src/exl3_roofline.cpp)
+target_compile_options(uka-exl3-roofline PRIVATE ${UKA_COMMON_FLAGS})
+target_link_libraries(uka-exl3-roofline PRIVATE uka_core)
+
 # Draft Calibration (--draft-temp) stochastic spec-sampling Monte Carlo test
 # (header-only spec_sampling.hpp, CPU-only)
 add_executable(uka-draft-calib-test src/draft_calib_test.cpp)
