@@ -497,21 +497,21 @@ __device__ void project_rows(Exl3Matrix w, Rows x, int m, int k0,
                              {},
                              &pipe};
       codes.init();
+      // Both output halves consume the same activation pair. Load it once
+      // per row, keeping the two fdot2 updates in their original K order.
 #pragma unroll
-      for (int side = 0; side < 2; ++side) {
+      for (int r = 0; r < 2; ++r) {
+        const int j = r * 2;
+        const half2 lo = decode_pair<CB>(codes.state(j), codes.state(j + 1));
+        const half2 hi = decode_pair<CB>(codes.state(j + 4), codes.state(j + 5));
 #pragma unroll
-        for (int r = 0; r < 2; ++r) {
-          int j = side * 4 + r * 2;
-          half2 weights = decode_pair<CB>(codes.state(j), codes.state(j + 1));
-#pragma unroll
-          for (int p = 0; p < MaxRows; ++p) {
-            if (p >= m)
-              break;
-            half2 values = *reinterpret_cast<const half2 *>(
-                &input[p * chunk + k + 2 * (lane % 4) + 8 * r]);
-            acc[p][side] =
-                __builtin_amdgcn_fdot2(weights, values, acc[p][side], false);
-          }
+        for (int p = 0; p < MaxRows; ++p) {
+          if (p >= m)
+            break;
+          const half2 values = *reinterpret_cast<const half2 *>(
+              &input[p * chunk + k + 2 * (lane % 4) + 8 * r]);
+          acc[p][0] = __builtin_amdgcn_fdot2(lo, values, acc[p][0], false);
+          acc[p][1] = __builtin_amdgcn_fdot2(hi, values, acc[p][1], false);
         }
       }
       pipe.advance(k, limit);
