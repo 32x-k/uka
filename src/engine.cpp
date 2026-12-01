@@ -233,6 +233,8 @@ void UkaEngine::unload() {
     exl3_src_bounce_cap_ = 0;
     exl3_readers_.clear();
     exl3_direct_use_.clear();
+    gguf_readers_.clear();
+    gguf_direct_use_.clear();
     ckpt_store_.clear();
     if (ckpt_stage_) {
         hipHostFree(ckpt_stage_);
@@ -362,14 +364,46 @@ void UkaEngine::init_exl3_direct_readers() {
     }
 }
 
+void UkaEngine::init_gguf_direct_readers() {
+    const auto& shards = model_.shards();
+    for (uint32_t i = 0; i < shards.size(); ++i) {
+        auto dr = std::make_unique<DirectReader>();
+        const bool use = dr->open(shards[i].path) && dr->direct_ok() &&
+                         file_resident_fraction(shards[i].path) < 0.9;
+        gguf_readers_[i] = std::move(dr);
+        gguf_direct_use_[i] = use;
+    }
+}
+
+const DirectReader* UkaEngine::gguf_reader(uint32_t shard_idx) const {
+    auto it = gguf_direct_use_.find(shard_idx);
+    if (it == gguf_direct_use_.end() || !it->second) return nullptr;
+    return gguf_readers_.at(shard_idx).get();
+}
+
 const DirectReader* UkaEngine::src_reader(const void* src, uint64_t& off) const {
-    if (!direct_load_ || !exl3_) return nullptr;
-    std::string path;
-    if (!exl3_->locate(src, path, off)) return nullptr;
-    const std::string fn = std::filesystem::path(path).filename().string();
-    auto it = exl3_direct_use_.find(fn);
-    if (it == exl3_direct_use_.end() || !it->second) return nullptr;
-    return exl3_readers_.at(fn).get();
+    if (!direct_load_) return nullptr;
+    if (exl3_) {
+        std::string path;
+        if (!exl3_->locate(src, path, off)) return nullptr;
+        const std::string fn = std::filesystem::path(path).filename().string();
+        auto it = exl3_direct_use_.find(fn);
+        if (it == exl3_direct_use_.end() || !it->second) return nullptr;
+        return exl3_readers_.at(fn).get();
+    }
+    // GGUF shards: tensor pointers are mmap base + data_offset.
+    const auto* p = static_cast<const uint8_t*>(src);
+    const auto& shards = model_.shards();
+    for (uint32_t i = 0; i < shards.size(); ++i) {
+        const auto* base = static_cast<const uint8_t*>(shards[i].base);
+        if (p >= base && p < base + shards[i].size) {
+            const DirectReader* dr = gguf_reader(i);
+            if (!dr) return nullptr;
+            off = uint64_t(p - base);
+            return dr;
+        }
+    }
+    return nullptr;
 }
 
 bool UkaEngine::src_direct_copy(void* dst, const void* src, size_t n) {
@@ -850,6 +884,15 @@ bool UkaEngine::upload_tensor(const std::string& name, DeviceTensor& dst, std::s
         return false;
     }
     lt_io_bytes_ += t->nbytes;
+    // UKA_DIRECT_LOAD: read the shard range with O_DIRECT into pinned staging
+    // (skips the page-cache round-trip + mmap fault serialization on ntfs3).
+    const DirectReader* gdr = gguf_reader(t->shard_idx);
+    auto stage_in = [&](void* dev) -> bool {
+        auto fill = [&](uint8_t* buf, size_t off, size_t n) {
+            if (!src_direct_copy(buf, t->ptr + off, n)) std::memcpy(buf, t->ptr + off, n);
+        };
+        return exl3_stage_upload(static_cast<uint8_t*>(dev), t->nbytes, fill, err);
+    };
 
     // Automatic UKA_Q8 16B-aligned coalesced repack (512B contiguous wave load, 0 extra VRAM, 0 x-quant!)
     const bool do_repack = (std::getenv("UKA_NO_REPACK_Q8") == nullptr) &&
@@ -871,7 +914,14 @@ bool UkaEngine::upload_tensor(const std::string& name, DeviceTensor& dst, std::s
         void* dst_p = nullptr;
         hipError_t st = hipMalloc(&dst_p, t->nbytes);
         if (st != hipSuccess) { err = "hipMalloc(repack) failed for " + name; return false; }
-        st = hipMemcpyAsync(repack_tmp_, t->ptr, t->nbytes, hipMemcpyHostToDevice, rt_.primary_stream());
+        if (gdr) {
+            if (!stage_in(repack_tmp_)) { hipFree(dst_p); return false; }
+            // repack kernel runs on primary_stream; drain the xfer DMAs first.
+            hipStreamSynchronize(rt_.primary_xfer_stream());
+            st = hipSuccess;
+        } else {
+            st = hipMemcpyAsync(repack_tmp_, t->ptr, t->nbytes, hipMemcpyHostToDevice, rt_.primary_stream());
+        }
         if (st != hipSuccess) { hipFree(dst_p); err = "hipMemcpyAsync failed for " + name; return false; }
         kernels::launch_repack_q8_0_to_uka_q8(repack_tmp_, dst_p, static_cast<int>(t->dims[1]), static_cast<int>(t->dims[0]), rt_.primary_stream());
         dst.ptr = dst_p;
@@ -888,7 +938,12 @@ bool UkaEngine::upload_tensor(const std::string& name, DeviceTensor& dst, std::s
         err = "hipMalloc failed for " + name + ": " + hipGetErrorString(st);
         return false;
     }
-    st = hipMemcpyAsync(p, t->ptr, t->nbytes, hipMemcpyHostToDevice, rt_.primary_stream());
+    if (gdr) {
+        if (!stage_in(p)) { hipFree(p); return false; }
+        st = hipSuccess;
+    } else {
+        st = hipMemcpyAsync(p, t->ptr, t->nbytes, hipMemcpyHostToDevice, rt_.primary_stream());
+    }
     if (st != hipSuccess) {
         hipFree(p);
         err = "hipMemcpyAsync failed for " + name + ": " + hipGetErrorString(st);
@@ -949,6 +1004,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     double gguf_mib = 0.0;
     for (const auto& sh : model_.shards()) gguf_mib += sh.size / kMiB;
     lt.mark("gguf_open", gguf_mib);
+    if (direct_load_) init_gguf_direct_readers();
 
     const auto& cfg = model_.config();
     const int H = static_cast<int>(cfg.embedding_length);
@@ -1498,6 +1554,9 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
                 uint8_t* dst_u = dst_g + hg_bytes;
                 uint8_t* dst_d = dst_u + hu_bytes;
                 const int nt = std::min(n_copy_threads, n_hot);
+                auto gcopy = [this](uint8_t* d, const uint8_t* s, size_t n) {
+                    if (!src_direct_copy(d, s, n)) std::memcpy(d, s, n);
+                };
                 std::vector<std::thread> workers;
                 workers.reserve(nt);
                 for (int tid = 0; tid < nt; ++tid) {
@@ -1506,12 +1565,12 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
                     workers.emplace_back([&, s0, s1, dst_g, dst_u, dst_d]() {
                         for (int slot = s0; slot < s1; ++slot) {
                             const int eid = order[slot];
-                            std::memcpy(dst_g + size_t(slot) * lw.exp_gate_stride,
-                                        tg->ptr + size_t(eid) * lw.exp_gate_stride, lw.exp_gate_stride);
-                            std::memcpy(dst_u + size_t(slot) * lw.exp_up_stride,
-                                        tu->ptr + size_t(eid) * lw.exp_up_stride, lw.exp_up_stride);
-                            std::memcpy(dst_d + size_t(slot) * lw.exp_down_stride,
-                                        td->ptr + size_t(eid) * lw.exp_down_stride, lw.exp_down_stride);
+                            gcopy(dst_g + size_t(slot) * lw.exp_gate_stride,
+                                  tg->ptr + size_t(eid) * lw.exp_gate_stride, lw.exp_gate_stride);
+                            gcopy(dst_u + size_t(slot) * lw.exp_up_stride,
+                                  tu->ptr + size_t(eid) * lw.exp_up_stride, lw.exp_up_stride);
+                            gcopy(dst_d + size_t(slot) * lw.exp_down_stride,
+                                  td->ptr + size_t(eid) * lw.exp_down_stride, lw.exp_down_stride);
                         }
                     });
                 }

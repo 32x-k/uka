@@ -295,6 +295,11 @@ private:
     // Per-safetensors-shard O_DIRECT readers + warm-file policy (keyed by filename).
     std::unordered_map<std::string, std::unique_ptr<DirectReader>> exl3_readers_;
     std::unordered_map<std::string, bool> exl3_direct_use_;
+    // Per-GGUF-shard O_DIRECT readers + warm-file policy (keyed by shard index).
+    std::unordered_map<uint32_t, std::unique_ptr<DirectReader>> gguf_readers_;
+    std::unordered_map<uint32_t, bool> gguf_direct_use_;
+    void init_gguf_direct_readers();
+    const DirectReader* gguf_reader(uint32_t shard_idx) const;
     uint8_t* exl3_src_bounce_ = nullptr;    // aligned bounce for converting readers
     size_t exl3_src_bounce_cap_ = 0;
     // UKA_LOAD_HASH=1: every uploaded weight region {ptr, bytes, on-device} —
