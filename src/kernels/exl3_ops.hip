@@ -248,7 +248,8 @@ template <int Rate, bool Streaming = false> struct LaneCodes {
 // or wave syncs. Ring entry layout per tile (all word indices per-lane const):
 //   BitsX2<=8: {cur, prev} — the two words of the tail window (alignbit later)
 //   BitsX2>8 : {w0-1, w0, w0+1} — the three words spanning the lane's 8 states
-template <int BitsX2, bool Streaming = false, int Depth = (BitsX2 <= 8 ? 4 : 6)>
+template <int BitsX2, bool Streaming = false, int Depth = (BitsX2 <= 8 ? 4 : 6),
+          bool Repacked = false>
 struct KPipe {
   static constexpr int words = BitsX2 * 4;
   static constexpr int nw = BitsX2 <= 8 ? 2 : 3;
@@ -274,9 +275,19 @@ struct KPipe {
       e0 = lane * 4 * BitsX2;
       r0 = ((lane * 8 + 1) * BitsX2 - 2) % 64;
     }
-    step = size_t(w.rows) * BitsX2;
-    tp = static_cast<const uint32_t *>(w.trellis) +
-         (size_t((base + k) / 16) * (w.rows / 16) + n / 16 + wave % 8) * words;
+    if constexpr (Repacked) {
+      // project() starts each 4096-wide chunk at a 128-aligned K boundary and
+      // wave = (wave/8)*8 + wave%8, so the 4x8-superblock ordinal collapses to
+      // output_superblock * K/2 + base/2 + wave. Each 64-wide K step advances
+      // exactly one 32-tile superblock.
+      const size_t tile = size_t(n / 128) * (w.cols / 2) + base / 2 + wave;
+      step = size_t(32) * words;
+      tp = static_cast<const uint32_t *>(w.trellis) + tile * words;
+    } else {
+      step = size_t(w.rows) * BitsX2;
+      tp = static_cast<const uint32_t *>(w.trellis) +
+           (size_t((base + k) / 16) * (w.rows / 16) + n / 16 + wave % 8) * words;
+    }
     const uint32_t *p = tp;
 #pragma unroll
     for (int d = 0; d < depth; ++d, p += step)
@@ -364,7 +375,7 @@ template <int BitsX2, class Pipe = KPipe<BitsX2>> struct WinCodes {
 // (four outputs per lane over the block's 128 rows). Callers apply the output
 // Hadamard and svh, both linear, so K-split partials sum correctly.
 template <int BitsX2, Exl3Codebook CB, bool Rotated = false,
-          bool Streaming = false>
+          bool Streaming = false, bool Repacked = false>
 __device__ float4 project(Exl3Matrix w, const half *x, int k0, int k1,
                           int bx = -1) {
   constexpr int waves = 32, chunk = waves * 128;
@@ -393,13 +404,14 @@ __device__ float4 project(Exl3Matrix w, const half *x, int k0, int k1,
     int limit = min(chunk, k1 - base);
     // Eight waves cover 128 outputs. Each group of eight takes a K slice.
     int k = (wave / 8) * 16;
-    KPipe<BitsX2> pipe;
+    using Pipe = KPipe<BitsX2, false, (BitsX2 <= 8 ? 4 : 6), Repacked>;
+    Pipe pipe;
     pipe.init(w, base, n, wave, lane, limit, k);
     for (; k < limit; k += 64) {
-      WinCodes<BitsX2> codes{pipe.ring[0], lane, pipe.shift,
-                             pipe.e0,     pipe.r0,    {},
-                             {},
-                             &pipe};
+      WinCodes<BitsX2, Pipe> codes{pipe.ring[0], lane, pipe.shift,
+                                   pipe.e0,     pipe.r0,    {},
+                                   {},
+                                   &pipe};
       codes.init();
 #pragma unroll
       for (int side = 0; side < 2; ++side) {
@@ -714,6 +726,18 @@ __global__ void fused(Exl3Matrix w, const half *x, float *y, int kslice = 0) {
   float4 v = project<BitsX2, CB, false, false>(
       w, x + size_t(blockIdx.y) * w.cols, k0, k1);
   emit<Split>(v, w.svh, blockIdx.x * 128 + threadIdx.x * 4,
+              y + size_t(blockIdx.y) * w.rows, 1.f);
+}
+
+// Compile-time prototype for the Gfx1201Gemv host repack. It is the unsplit
+// fused kernel with only the trellis tile ordinal/stride changed; production
+// dispatch does not use it while GPU bit-exactness validation is unavailable.
+template <int BitsX2, Exl3Codebook CB>
+__global__ void fused_wave32_repack_probe(Exl3Matrix w, const half *x,
+                                         float *y, int kslice) {
+  float4 v = project<BitsX2, CB, false, false, true>(
+      w, x + size_t(blockIdx.y) * w.cols, 0, w.cols);
+  emit<false>(v, w.svh, blockIdx.x * 128 + threadIdx.x * 4,
               y + size_t(blockIdx.y) * w.rows, 1.f);
 }
 
@@ -1606,6 +1630,28 @@ void launch_exl3_expand_qk_batch(const float* qk, float* expanded, int groups, i
 hipError_t launch_exl3_gemv_f16(Exl3Matrix w, const half *x, float *y,
                                 half *scratch, int m, hipStream_t s) {
   return launch(false, w, x, y, scratch, m, s);
+}
+hipError_t launch_exl3_wave32_repack_probe(Exl3Matrix w, const half *x,
+                                          float *y, int m, hipStream_t s) {
+  if (!w.valid() || !x || !y || w.rows <= 0 || w.cols <= 0 ||
+      w.rows % 128 || w.cols % 128 || w.bits_x2() < 3 ||
+      (w.bits_x2() > 8 && w.bits_x2() != 12) ||
+      w.trellis_bytes != size_t(w.rows) * w.cols / 16 * w.bits_x2() ||
+      m < 1 || m > 8)
+    return hipErrorInvalidValue;
+  auto launch_cb = [&]<Exl3Codebook CB>() {
+    dispatch_rate(w.bits_x2(), [&]<int Rate>() {
+      fused_wave32_repack_probe<Rate, CB>
+          <<<dim3(w.rows / 128, m), 1024, 0, s>>>(w, x, y, 0);
+    });
+  };
+  if (w.cb == Exl3Codebook::MUL1)
+    launch_cb.template operator()<Exl3Codebook::MUL1>();
+  else if (w.cb == Exl3Codebook::MCG)
+    launch_cb.template operator()<Exl3Codebook::MCG>();
+  else
+    launch_cb.template operator()<Exl3Codebook::ThreeInst>();
+  return hipGetLastError();
 }
 // Explicit K-split override for callers that do not need m=1-equivalent
 // accumulation order (e.g. the DFlash2 draft head, whose logits only steer

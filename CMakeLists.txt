@@ -98,6 +98,12 @@ add_executable(uka-exl3-test src/exl3_test.cpp)
 target_compile_options(uka-exl3-test PRIVATE ${UKA_COMMON_FLAGS})
 target_link_libraries(uka-exl3-test PRIVATE uka_core)
 
+# CPU-only EXL3 wave32 offline-repack round-trip and bitwise decode test.
+add_executable(uka-exl3-repack-test src/exl3_repack_test.cpp src/exl3.cpp)
+target_include_directories(uka-exl3-repack-test PRIVATE include)
+target_compile_options(uka-exl3-repack-test PRIVATE -O3 -march=native -Wall -Wextra -Werror)
+target_link_libraries(uka-exl3-repack-test PRIVATE json-c)
+
 # GPU token-histogram repeat-penalty sampling test (vs CPU reference)
 add_executable(uka-sample-test src/gpu_hist_sample_test.cpp)
 target_compile_options(uka-sample-test PRIVATE ${UKA_COMMON_FLAGS})

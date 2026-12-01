@@ -2432,6 +2432,8 @@ void launch_gemv_batch(TensorType type, const void* W, const float* x, float* y,
                 case TensorType::BF16:
                     gemv_bf16_batch_kernel<Rows, R, TG><<<grid, block, 0, stream>>>(static_cast<const uint16_t*>(W), x, y, N, K, T);
                     break;
+                default:
+                    break;
             }
         };
         switch (type) {
@@ -3543,7 +3545,7 @@ __global__ void decode_tile_scores(const __half* query, const __half* cache, flo
             for (int k = 1; k < 8; ++k) best = fmaxf(best, keys[k]);
             scores[tile] = best;
         }
-        if (tile + gridDim.x < n_tiles - 32) __syncthreads();
+        if (size_t(tile) + size_t(gridDim.x) < size_t(n_tiles - 32)) __syncthreads();
     }
 }
 

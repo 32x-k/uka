@@ -63,11 +63,38 @@ void launch_exl3_expand_qk_batch(const float* qk, float* expanded, int groups, i
 // scales.
 std::vector<float> exl3_dequantize(const Exl3Matrix &matrix);
 
+// Lossless load-time tile permutations for RDNA wave32 kernels. The repacked
+// payload has exactly the same byte count as the checkpoint tensor; no header,
+// padding, duplicate weight copy, or requantization is introduced. Gfx1201
+// groups the 4x8 K/N tiles consumed by one 1024-thread fdot2 GEMV block.
+// Gfx1151 groups the eight K tiles consumed by one 8-wave WMMA tile block.
+enum class Exl3RepackLayout : uint8_t {
+  Gfx1201Gemv,
+  Gfx1151Wmma,
+};
+bool exl3_wave32_repack(const Exl3Matrix &matrix, Exl3RepackLayout layout,
+                        std::vector<uint16_t> &repacked, std::string &error);
+bool exl3_wave32_unrepack(const Exl3Matrix &matrix, Exl3RepackLayout layout,
+                          const std::vector<uint16_t> &repacked,
+                          std::vector<uint16_t> &native, std::string &error);
+// Same host reference as exl3_dequantize(), but reads a trellis payload stored
+// in the selected wave32 layout. Bitwise equality with exl3_dequantize() is a
+// hard requirement of the format.
+std::vector<float> exl3_wave32_dequantize(const Exl3Matrix &matrix,
+                                         Exl3RepackLayout layout);
+
 // Device buffers: x[M,K] fp16, y[M,N] fp32 and scratch[M,K] fp16.
 // All launches are asynchronous on stream. WMMA supports gfx1201 and gfx1151.
 hipError_t launch_exl3_gemv_f16(Exl3Matrix w, const _Float16 *x, float *y,
                                 _Float16 *scratch, int m,
                                 hipStream_t stream = nullptr);
+// Unsplit compile-time probe for the Gfx1201Gemv repacked trellis layout.
+// This is not used by production dispatch and intentionally has no K-split
+// reduction path yet; it exists for static ISA comparison while GPU validation
+// is unavailable.
+hipError_t launch_exl3_wave32_repack_probe(Exl3Matrix w, const _Float16 *x,
+                                          float *y, int m,
+                                          hipStream_t stream = nullptr);
 // Explicit K-split count override (re-associates the dot products; only for
 // callers whose outputs do not need m=1-equivalent bitwise order).
 hipError_t launch_exl3_gemv_f16_sp(Exl3Matrix w, const _Float16 *x, float *y,

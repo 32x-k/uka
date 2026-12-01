@@ -21,7 +21,7 @@ using namespace uka::kernels;
 namespace {
 
 constexpr int NHEAD = 24, NKV = 2, HD = 256, NROT = 64;
-constexpr int MAXSEQ = 384, BASE = 40, N = 8;
+constexpr int MAXSEQ = 384, N = 8;
 constexpr float EPS = 1e-6f, FREQ = 10000.0f, SCALE = 1.0f / 16.0f;
 
 void chk(hipError_t e, const char* what) {
