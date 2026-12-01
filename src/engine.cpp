@@ -1463,6 +1463,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         !alloc_vram(d_alpha_, cfg.ssm_time_step_rank, vram_allocs_, err) ||
         !alloc_vram(d_beta_, cfg.ssm_time_step_rank, vram_allocs_, err) ||
         !alloc_vram(d_gdn_gate_, cfg.ssm_time_step_rank, vram_allocs_, err) ||
+        !alloc_vram(d_gdn_decode_ctr_, cfg.ssm_time_step_rank, vram_allocs_, err) ||
         !alloc_vram(d_q_full_, cfg.head_count * 2 * cfg.key_length, vram_allocs_, err) ||
         !alloc_vram(d_q_fp16_, cfg.head_count * cfg.key_length, vram_allocs_, err) ||
         !alloc_vram(d_k_raw_, cfg.head_count_kv * cfg.key_length, vram_allocs_, err) ||
@@ -1718,18 +1719,38 @@ void UkaEngine::record_layer_pre(int l, hipStream_t ps, bool sparse) {
             project(lw.attn_qkv,  d_mixed_, d_qkv_, 10240, H, ps);
             project(lw.attn_gate, d_mixed_, d_z_,   V,     H, ps);
         }
-        kernels::launch_gdn_conv_silu_l2(gdn_conv_base(l), gdn_conv_base(l), d_qkv_, static_cast<const float*>(lw.ssm_conv1d.ptr),
-                                         d_h_, 10240, h_k, S, eps, ps);
-        kernels::launch_gdn_fused_ab_gate(static_cast<const float*>(lw.ssm_alpha.ptr),
-                                          static_cast<const float*>(lw.ssm_beta.ptr),
-                                          static_cast<const float*>(lw.ssm_dt_bias.ptr),
-                                          static_cast<const float*>(lw.ssm_a.ptr),
-                                          d_mixed_, d_beta_, d_gdn_gate_, h_v, H, ps);
-        if (exl3_) launch_exl3_expand_qk(d_h_, exl3_qk_, h_k, h_v, S, ps);
-        kernels::launch_gdn_step_out_norm(gdn_state_base(l), gdn_state_base(l), exl3_ ? exl3_qk_ : d_h_,
-                                          exl3_ ? exl3_qk_ + V : d_h_ + qk, d_h_ + 2 * qk,
-                                          d_gdn_gate_, d_beta_, d_z_, static_cast<const float*>(lw.ssm_norm.ptr),
-                                          d_y_, exl3_ ? h_v : h_k, h_v, S, eps, ps);
+        // The verify kernels also support a single token. Keep this experimental
+        // decode path opt-in; the original launches remain the default.
+        const char* fuse_env = std::getenv("UKA_GDN_DECODE_FUSE");
+        if (fuse_env && std::strcmp(fuse_env, "1") == 0 && S == 128 &&
+            h_k > 0 && h_v % h_k == 0 && 10240 == (2 * h_k + h_v) * S) {
+            kernels::launch_gdn_verify_prep(
+                gdn_conv_base(l), gdn_conv_base(l), d_qkv_, static_cast<const float*>(lw.ssm_conv1d.ptr),
+                nullptr, d_h_, nullptr, nullptr, nullptr,
+                static_cast<const float*>(lw.ssm_alpha.ptr), static_cast<const float*>(lw.ssm_beta.ptr),
+                d_mixed_, H, static_cast<const float*>(lw.ssm_dt_bias.ptr), static_cast<const float*>(lw.ssm_a.ptr),
+                d_gdn_gate_, d_beta_, d_gdn_decode_ctr_, 1, 10240, h_k, h_v, eps, true, ps);
+            if (exl3_) launch_exl3_expand_qk(d_h_, exl3_qk_, h_k, h_v, S, ps);
+            kernels::launch_gdn_verify_step_norm(
+                gdn_state_base(l), gdn_state_base(l), exl3_ ? exl3_qk_ : d_h_,
+                exl3_ ? exl3_qk_ + V : d_h_ + qk, d_h_ + 2 * qk,
+                10240, exl3_ ? h_v : h_k, d_gdn_gate_, d_beta_, d_z_,
+                static_cast<const float*>(lw.ssm_norm.ptr), d_y_, d_gdn_decode_ctr_,
+                1, h_v, S, eps, ps);
+        } else {
+            kernels::launch_gdn_conv_silu_l2(gdn_conv_base(l), gdn_conv_base(l), d_qkv_, static_cast<const float*>(lw.ssm_conv1d.ptr),
+                                             d_h_, 10240, h_k, S, eps, ps);
+            kernels::launch_gdn_fused_ab_gate(static_cast<const float*>(lw.ssm_alpha.ptr),
+                                              static_cast<const float*>(lw.ssm_beta.ptr),
+                                              static_cast<const float*>(lw.ssm_dt_bias.ptr),
+                                              static_cast<const float*>(lw.ssm_a.ptr),
+                                              d_mixed_, d_beta_, d_gdn_gate_, h_v, H, ps);
+            if (exl3_) launch_exl3_expand_qk(d_h_, exl3_qk_, h_k, h_v, S, ps);
+            kernels::launch_gdn_step_out_norm(gdn_state_base(l), gdn_state_base(l), exl3_ ? exl3_qk_ : d_h_,
+                                              exl3_ ? exl3_qk_ + V : d_h_ + qk, d_h_ + 2 * qk,
+                                              d_gdn_gate_, d_beta_, d_z_, static_cast<const float*>(lw.ssm_norm.ptr),
+                                              d_y_, exl3_ ? h_v : h_k, h_v, S, eps, ps);
+        }
         project(lw.ssm_out, d_y_, d_block_out_, H, V, ps);
     }
 

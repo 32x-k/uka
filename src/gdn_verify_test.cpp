@@ -248,12 +248,48 @@ bool test_exl3(int T, const Inputs& in, hipStream_t st) {
     return ok;
 }
 
+bool test_decode(const Inputs& in, bool exl3, hipStream_t st) {
+    Dev<float> cr(in.conv0), cf(in.conv0), sr(in.state0), sf(in.state0);
+    Dev<float> hr(C), hf(C), er(2 * V), ef(2 * V), br(HV), bf(HV), gr(HV), gf(HV), yr(V), yf(V);
+    Dev<unsigned> ctr(HV);
+    kernels::launch_gdn_conv_silu_l2(cr.p, cr.p, in.d_qkv->p, in.d_cw->p, hr.p, C, HK, S, kEps, st);
+    kernels::launch_gdn_fused_ab_gate(in.d_wa->p, in.d_wb->p, in.d_dt->p, in.d_sa->p,
+                                     in.d_xab->p, br.p, gr.p, HV, H, st);
+    if (exl3) launch_exl3_expand_qk(hr.p, er.p, HK, HV, S, st);
+    kernels::launch_gdn_step_out_norm(sr.p, sr.p, exl3 ? er.p : hr.p,
+        exl3 ? er.p + V : hr.p + QK, hr.p + 2 * QK, gr.p, br.p,
+        in.d_z->p, in.d_norm->p, yr.p, exl3 ? HV : HK, HV, S, kEps, st);
+    kernels::launch_gdn_verify_prep(cf.p, cf.p, in.d_qkv->p, in.d_cw->p,
+        nullptr, hf.p, nullptr, nullptr, nullptr, in.d_wa->p, in.d_wb->p, in.d_xab->p, H,
+        in.d_dt->p, in.d_sa->p, gf.p, bf.p, ctr.p, 1, C, HK, HV, kEps, true, st);
+    if (exl3) launch_exl3_expand_qk(hf.p, ef.p, HK, HV, S, st);
+    kernels::launch_gdn_verify_step_norm(sf.p, sf.p, exl3 ? ef.p : hf.p,
+        exl3 ? ef.p + V : hf.p + QK, hf.p + 2 * QK, C, exl3 ? HV : HK,
+        gf.p, bf.p, in.d_z->p, in.d_norm->p, yf.p, ctr.p, 1, HV, S, kEps, st);
+    HIP_CHECK(hipStreamSynchronize(st));
+    bool ok = true;
+    ok &= cmp_dev("decode conv", cr, cf, size_t(C) * 3);
+    ok &= cmp_dev("decode h", hr, hf, C);
+    ok &= cmp_dev("decode gate", gr, gf, HV);
+    ok &= cmp_dev("decode beta", br, bf, HV);
+    ok &= cmp_dev("decode state", sr, sf, size_t(HV) * S * S);
+    ok &= cmp_dev("decode y", yr, yf, V);
+    return ok;
+}
+
 } // namespace
 
 int main() {
     const char* dev_env = std::getenv("UKA_GDN_TEST_DEV");
     HIP_CHECK(hipSetDevice(dev_env ? std::atoi(dev_env) : 0));
     std::mt19937 rng(0x6a09e667u);
+    Inputs decode = gen_inputs(1, rng);
+    for (bool exl3 : {false, true}) {
+        const bool ok = test_decode(decode, exl3, nullptr);
+        std::fprintf(stderr, "decode %s: %s\n", exl3 ? "EXL3" : "GGUF", ok ? "PASS" : "FAIL");
+        if (!ok) ++g_fail;
+    }
+    free_inputs(decode);
     int n_pass = 0, n_fail = 0;
     for (int T : {2, 3, 4, 5, 6, 8, 12, 16}) {
         Inputs in = gen_inputs(T, rng);
