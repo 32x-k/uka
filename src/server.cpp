@@ -476,9 +476,9 @@ int run_http_server(UkaEngine& engine, const ServerConfig& cfg) {
         std::vector<int32_t> prompt_ids;
         std::vector<VisionInjection> vis_injs;
         std::string vis_err;
-        auto append_text = [&](const std::string& s) {
+        auto append_text = [&](const std::string& s, bool recognize_thinking_tags = false) {
             if (s.empty()) return;
-            auto ids = engine.tokenizer().encode(s);
+            auto ids = engine.tokenizer().encode(s, recognize_thinking_tags);
             prompt_ids.insert(prompt_ids.end(), ids.begin(), ids.end());
         };
         for (const auto& m : msgs->arr) {
@@ -534,7 +534,14 @@ int run_http_server(UkaEngine& engine, const ServerConfig& cfg) {
             ::close(cfd);
             continue;
         }
+        const JsonVal* template_kwargs = root.get("chat_template_kwargs");
+        const JsonVal* enable_thinking = template_kwargs ? template_kwargs->get("enable_thinking") : nullptr;
+        const JsonVal* reasoning_effort = root.get("reasoning_effort");
+        const bool thinking_off =
+            (enable_thinking && enable_thinking->type == JsonVal::Bool && !enable_thinking->bval) ||
+            (reasoning_effort && reasoning_effort->type == JsonVal::String && reasoning_effort->sval == "none");
         append_text("<|im_start|>assistant\n");
+        if (thinking_off) append_text("<think>\n\n</think>\n\n", true);
 
         int max_tokens = cfg.default_max_tokens;
         if (const JsonVal* v = root.get("max_tokens"); v && v->type == JsonVal::Number && v->nval > 0) {
@@ -567,6 +574,9 @@ int run_http_server(UkaEngine& engine, const ServerConfig& cfg) {
         if (const JsonVal* v = root.get("stream"); v && v->type == JsonVal::Bool) {
             stream = v->bval;
         }
+        const JsonVal* stream_options = root.get("stream_options");
+        const JsonVal* include_usage = stream_options ? stream_options->get("include_usage") : nullptr;
+        const bool stream_include_usage = include_usage && include_usage->type == JsonVal::Bool && include_usage->bval;
 
         std::vector<std::string> stops;
         if (const JsonVal* v = root.get("stop")) {
@@ -714,6 +724,15 @@ int run_http_server(UkaEngine& engine, const ServerConfig& cfg) {
         const double dec_ms = std::chrono::duration<double, std::milli>(t_dec1 - t_dec0).count();
         const double tok_s  = (dec_ms > 0.0) ? (generated * 1000.0 / dec_ms) : 0.0;
 
+        char tbuf[256];
+        std::snprintf(tbuf, sizeof(tbuf),
+                      "{\"prefill_ms\":%.1f,\"decode_ms\":%.1f,\"tok_per_sec\":%.2f,\"cache_hit_tokens\":%d}",
+                      pf_ms, dec_ms, tok_s, cache_hit);
+        const std::string usage =
+            "{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
+            ",\"completion_tokens\":" + std::to_string(generated) +
+            ",\"total_tokens\":" + std::to_string(prompt_tokens + generated) + "}";
+
         if (stream && client_alive) {
             if (!pending_utf8.empty()) {
                 std::string sse = "data: {\"id\":\"" + comp_id +
@@ -726,24 +745,19 @@ int run_http_server(UkaEngine& engine, const ServerConfig& cfg) {
             std::string done_chunk = "data: {\"id\":\"" + comp_id +
                 "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created_ts) +
                 ",\"model\":\"" + json_escape(cfg.model_id) +
-                "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + finish_reason + "\"}]}\n\n"
-                "data: [DONE]\n\n";
+                "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + finish_reason + "\"}]" +
+                ",\"timings\":" + tbuf;
+            if (stream_include_usage) done_chunk += ",\"usage\":" + usage;
+            done_chunk += "}\n\ndata: [DONE]\n\n";
             send_str(cfd, done_chunk);
         } else if (!stream) {
-            char tbuf[256];
-            std::snprintf(tbuf, sizeof(tbuf),
-                          "{\"prefill_ms\":%.1f,\"decode_ms\":%.1f,\"tok_per_sec\":%.2f,\"cache_hit_tokens\":%d}",
-                          pf_ms, dec_ms, tok_s, cache_hit);
             std::string resp =
                 "{\"id\":\"" + comp_id +
                 "\",\"object\":\"chat.completion\",\"created\":" + std::to_string(created_ts) +
                 ",\"model\":\"" + json_escape(cfg.model_id) +
                 "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" +
                 json_escape(full_text) + "\"},\"finish_reason\":\"" + finish_reason +
-                "\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
-                ",\"completion_tokens\":" + std::to_string(generated) +
-                ",\"total_tokens\":" + std::to_string(prompt_tokens + generated) +
-                "},\"timings\":" + std::string(tbuf) + "}";
+                "\"}],\"usage\":" + usage + ",\"timings\":" + tbuf + "}";
             send_http_json(cfd, 200, "OK", resp);
         }
 
