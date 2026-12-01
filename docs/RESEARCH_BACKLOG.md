@@ -55,6 +55,7 @@
 ---
 
 ## 4. 見送り・No-Go（重複調査不要）
+- **DFly2 チェックポイントを Tree Verify のドラフターとして使う**: `/path/to/work/dfly2/runs/smoke_hardening` の gen_* は全て 8 step の smoke 産物（top1≈0, val_accepted_length_proxy≈1.0）。命名も trainer 流 (`layers.0.attn.*`, `embed.weight`) で `Dfly2Loader` 期待の DFlash2 流 (`layers.{i}.self_attn.*`, `token_embd.weight`) と不一致。さらにエンジン側は `load_dfly2()` がホスト常駐検証のみで、推論配線 (dfly2_qsa_ops.hip) が未実装 — 接続はドラフトモデル全体の GPU forward を新規実装する規模。2026-12-01 時点で usable なチェックポイントなし → skip。
 - **AsyncEP / ZeRO-Prefill 型 Cold 重み転送**: OCuLink 7.23 GB/s の壁
 - **`hipMallocManaged`**: 4.3 s/GiB ＋ XNACK 非対応
 - **既存 `Q4_K` のロスレス圧縮 (MINE/zlib)**: 3.8% しか縮まず
