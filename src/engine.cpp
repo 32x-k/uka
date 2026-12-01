@@ -1398,6 +1398,32 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
             }
             for (const auto& ch : shard_regs[s]) uma_registered_.push_back(ch.host);
         }
+        // Post-pin mitigation: immediately after ~75 GiB of expert ranges are
+        // registered for 8060S UMA, subsequent HIP ops have been observed to
+        // crawl (~5s/op, looks like a load hang and trips job timeouts). The
+        // crawl is transient and correlates with teardown/allocation convoys
+        // in the driver while it digests the new mappings. Every non-registered
+        // shard byte has already been H2D-copied by this point, so the
+        // page-cache pages under the mmap outside the registered span are dead
+        // weight; dropping them here shrinks the resident footprint the driver
+        // has to juggle and empirically avoids the crawl. The pages refault
+        // from disk on demand if anything later touches them, so this is safe.
+        // UKA_FREE_UPLOADED_PAGES=0 disables.
+        if (!std::getenv("UKA_FREE_UPLOADED_PAGES") ||
+            std::getenv("UKA_FREE_UPLOADED_PAGES")[0] != '0') {
+            for (size_t s = 0; s < n_shards; ++s) {
+                const auto& sh = model_.shards()[s];
+                const uint64_t reg_beg = (min_off[s] == UINT64_MAX)
+                    ? 0 : (min_off[s] & ~(kPage - 1));
+                const uint64_t reg_end = (min_off[s] >= max_end[s])
+                    ? 0 : std::min<uint64_t>(sh.size, (max_end[s] + kPage - 1) & ~(kPage - 1));
+                ::madvise(sh.base, static_cast<size_t>(reg_beg), MADV_DONTNEED);
+                if (reg_end < sh.size) {
+                    ::madvise(static_cast<uint8_t*>(sh.base) + reg_end,
+                              static_cast<size_t>(sh.size - reg_end), MADV_DONTNEED);
+                }
+            }
+        }
         // Remap every layer's cold expert pointer to 8060S device virtual address.
         // FAIL-FAST: passing an unregistered host pointer to the non-XNACK 8060S hangs the GPU.
         auto to_dev1 = [&](const GgufTensor* t, const std::string& name, const void*& out) -> bool {
