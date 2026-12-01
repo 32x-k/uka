@@ -246,6 +246,31 @@ bool run_moe(const Exl3Expert *real = nullptr) {
   std::vector<float> out(hidden);
   check(hipMemcpy(out.data(), dy.p, hidden * sizeof(float),
                   hipMemcpyDeviceToHost));
+  // Exercise empty, single and multiple expert dispatches with the same grid capacity.
+  Device<int> active(1);
+  Device<_Float16> device_out(hidden);
+  std::vector<float> legacy(hidden);
+  std::vector<_Float16> dynamic(hidden);
+  for (int live : {0, 1, 2, 7, count}) {
+    if (live > count) continue;
+    check(hipMemcpy(active.p, &live, sizeof(live), hipMemcpyHostToDevice));
+    check(launch_exl3_m1_experts(de.p, dr.p, active.p, count, hidden, ffn,
+                                dx.p, scratch.p, device_out.p, nullptr));
+    check(hipMemcpy(dynamic.data(), device_out.p, hidden * sizeof(_Float16),
+                    hipMemcpyDeviceToHost));
+    if (live) {
+      check(launch_exl3_moe_gate_up_swiglu(de.p, live, ffn, dx.p, scratch.p));
+      check(launch_exl3_moe_down_weighted(de.p, live, hidden, scratch.p, dr.p, dy.p));
+      check(hipMemcpy(legacy.data(), dy.p, hidden * sizeof(float), hipMemcpyDeviceToHost));
+    }
+    for (int i = 0; i < hidden; ++i) {
+      const _Float16 expected = live ? legacy[i] : 0.f;
+      if (std::memcmp(&dynamic[i], &expected, sizeof(expected)) != 0) {
+        fprintf(stderr, "M=1 fixed-grid MoE differs at count %d, element %d\n", live, i);
+        return false;
+      }
+    }
+  }
   double dot = 0, xx = 0, yy = 0;
   float error = 0;
   for (int i = 0; i < hidden; ++i) {

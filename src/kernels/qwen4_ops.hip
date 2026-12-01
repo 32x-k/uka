@@ -252,7 +252,7 @@ __device__ __forceinline__ float dot_q5_1_w32(const BlockQ5_1* __restrict__ row,
 
 constexpr int kWaves = 4;
 
-// Vectorized float4 F32 GEMV with Split-K for small N (e.g. hc_inject N=4 K=10240, ssm_alpha/beta N=48 K=2560, router N=512 K=2560)
+// Vectorized float4 F32 GEMV with Split-K for small N.
 __global__ void gemv_f32_small_n_kernel(const float* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int N, int K) {
     __shared__ float s_wave[8];
     const int row  = blockIdx.x;
@@ -284,6 +284,44 @@ __global__ void gemv_f32_small_n_kernel(const float* __restrict__ W, const float
     }
 }
 
+// Compute two logical waves per physical wave. Keep the 256-thread
+// kernel's per-lane FMA order and wave-sum pairing for the router.
+__global__ void gemv_f32_router_kernel(const float* __restrict__ W,
+                                      const float* __restrict__ x, float* __restrict__ y) {
+    constexpr int input_vectors = 2560 / 4;
+    __shared__ float sums[4];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const float4* weights = reinterpret_cast<const float4*>(W) + blockIdx.x * input_vectors;
+    const float4* input = reinterpret_cast<const float4*>(x);
+    float lo = 0.0f;
+    float hi = 0.0f;
+    #pragma unroll
+    for (int k = tid; k < input_vectors; k += 256) {
+        const float4 a = weights[k];
+        const float4 b = input[k];
+        lo = fmaf(a.x, b.x, lo);
+        lo = fmaf(a.y, b.y, lo);
+        lo = fmaf(a.z, b.z, lo);
+        lo = fmaf(a.w, b.w, lo);
+    }
+    #pragma unroll
+    for (int k = tid + 128; k < input_vectors; k += 256) {
+        const float4 a = weights[k];
+        const float4 b = input[k];
+        hi = fmaf(a.x, b.x, hi);
+        hi = fmaf(a.y, b.y, hi);
+        hi = fmaf(a.z, b.z, hi);
+        hi = fmaf(a.w, b.w, hi);
+    }
+    lo = wave32_sum(lo);
+    hi = wave32_sum(hi);
+    if (lane == 0) sums[wave] = lo + hi;
+    __syncthreads();
+    if (tid == 0) y[blockIdx.x] = (sums[0] + sums[2]) + (sums[1] + sums[3]);
+}
+
 __global__ void gemv_f32_kernel(const float* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int N, int K) {
     const int row = blockIdx.x * kWaves + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
@@ -304,13 +342,18 @@ __global__ void gemv_f32_kernel(const float* __restrict__ W, const float* __rest
     if (lane == 0) y[row] = acc;
 }
 
+template <int Waves, int Unroll, int FixedK = 0>
 __global__ void gemv_bf16_kernel(const uint16_t* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int N, int K) {
-    const int row = blockIdx.x * kWaves + (threadIdx.x >> 5);
+    const int row = blockIdx.x * Waves + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
-    if (row >= N) return;
-    const uint16_t* r = W + static_cast<size_t>(row) * K;
+    if constexpr (Waves > 1) {
+        if (row >= N) return;
+    }
+    const int width = FixedK ? FixedK : K;
+    const uint16_t* r = W + static_cast<size_t>(row) * width;
     float acc = 0.0f;
-    for (int k = lane; k < K; k += 32) acc = fmaf(bf16_bits_to_f32(r[k]), x[k], acc);
+    #pragma unroll Unroll
+    for (int k = lane; k < width; k += 32) acc = fmaf(bf16_bits_to_f32(r[k]), x[k], acc);
     acc = wave32_sum(acc);
     if (lane == 0) y[row] = acc;
 }
@@ -2427,14 +2470,31 @@ void launch_gemv(TensorType type, const void* W, const float* x, float* y, int N
             launch_gemv_uka_q8(W, x, g_uka_x_q, g_uka_x_d, y, N, K, stream);
             break;
         case TensorType::F32:
-            if (N <= 512 && (K & 3) == 0) {
+            if (N == 512 && K == 2560) {
+                hipLaunchKernelGGL(gemv_f32_router_kernel, dim3(N), dim3(128), 0, stream,
+                                   static_cast<const float*>(W), x, y);
+            } else if (N <= 512 && (K & 3) == 0) {
                 hipLaunchKernelGGL(gemv_f32_small_n_kernel, dim3(N), dim3(256), 0, stream, static_cast<const float*>(W), x, y, N, K);
             } else {
                 hipLaunchKernelGGL(gemv_f32_kernel, grid, block, 0, stream, static_cast<const float*>(W), x, y, N, K);
             }
             break;
         case TensorType::BF16:
-            hipLaunchKernelGGL(gemv_bf16_kernel, grid, block, 0, stream, static_cast<const uint16_t*>(W), x, y, N, K);
+            if (N > 0 && N <= 512 && K >= 1024) {
+                // One row per block exposes more parallelism. Unroll to overlap
+                // loads while keeping each lane's FMA and reduction order.
+                hipLaunchKernelGGL((gemv_bf16_kernel<1, 16>), dim3(N), dim3(32), 0, stream,
+                                   static_cast<const uint16_t*>(W), x, y, N, K);
+            } else if (N == 10240 && K == 320) {
+                hipLaunchKernelGGL((gemv_bf16_kernel<kWaves, 10, 320>), grid, block, 0, stream,
+                                   static_cast<const uint16_t*>(W), x, y, N, K);
+            } else if (N == 10240 && K == 2560) {
+                hipLaunchKernelGGL((gemv_bf16_kernel<kWaves, 20, 2560>), grid, block, 0, stream,
+                                   static_cast<const uint16_t*>(W), x, y, N, K);
+            } else {
+                hipLaunchKernelGGL((gemv_bf16_kernel<kWaves, 1>), grid, block, 0, stream,
+                                   static_cast<const uint16_t*>(W), x, y, N, K);
+            }
             break;
         case TensorType::Q8_0:
             launch_gemv_q8_0(W, x, y, N, K, stream);

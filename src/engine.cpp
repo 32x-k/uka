@@ -151,6 +151,10 @@ UkaEngine::~UkaEngine() {
 
 void UkaEngine::destroy_graphs() {
     if (rt_.primary().id >= 0) hipSetDevice(rt_.primary().id);
+    if (m1_hot_graph_) {
+        hipGraphExecDestroy(m1_hot_graph_);
+        m1_hot_graph_ = nullptr;
+    }
     for (auto& g : pre_graphs_) {
         if (g) hipGraphExecDestroy(g);
     }
@@ -176,10 +180,16 @@ void UkaEngine::destroy_graphs() {
         hipEventDestroy(ev_primary_);
         ev_primary_ = nullptr;
     }
-    if (ev_helper_ && rt_.has_helper()) {
+    if ((ev_helper_ || m1_cold_graph_) && rt_.has_helper()) {
         hipSetDevice(rt_.helper().id);
-        hipEventDestroy(ev_helper_);
-        ev_helper_ = nullptr;
+        if (m1_cold_graph_) {
+            hipGraphExecDestroy(m1_cold_graph_);
+            m1_cold_graph_ = nullptr;
+        }
+        if (ev_helper_) {
+            hipEventDestroy(ev_helper_);
+            ev_helper_ = nullptr;
+        }
         hipSetDevice(rt_.primary().id);
     }
     graphs_ready_ = false;
@@ -878,6 +888,7 @@ bool UkaEngine::upload_exl3_experts(int layer, int hot, int next_hot, std::strin
             });
         }
     }
+    lw.m1_has_cold = hot < count;
     return true;
 }
 
@@ -937,6 +948,59 @@ bool UkaEngine::run_exl3_experts(int layer, std::string& err) {
     }
     kernels::launch_moe_combine_and_gr_write(d_sh_out_, d_hot_out_, dev0_ptr(s_cold_out_), hot, cold,
                                               d_inject_, d_R_, h, model_.config().hc_count, ps);
+    return true;
+}
+
+hipError_t UkaEngine::record_exl3_m1_experts(bool cold) {
+    const auto& cfg = model_.config();
+    return launch_exl3_m1_experts(
+        cold ? dev1_ptr(exl3_cold_args_) : d_m1_hot_,
+        cold ? dev1_ptr(s_cold_w_) : d_m1_hot_w_,
+        cold ? dev1_ptr(s_m1_cold_count_) : d_m1_hot_count_,
+        cfg.expert_used_count, cfg.embedding_length, cfg.expert_ffn_length,
+        reinterpret_cast<_Float16*>(cold ? dev1_ptr(s_x_fp16_) : d_x_fp16_),
+        cold ? reinterpret_cast<_Float16*>(h8060_inter_) : reinterpret_cast<_Float16*>(d_hot_inter_),
+        reinterpret_cast<_Float16*>(cold ? dev1_ptr(s_cold_out_) : d_hot_out_),
+        cold ? rt_.helper_stream() : rt_.primary_stream());
+}
+
+bool UkaEngine::run_exl3_m1_gpu(int layer, std::string& err) {
+    const auto& lw = layers_[layer];
+    const auto& cfg = model_.config();
+    const int k = cfg.expert_used_count;
+    const int h = cfg.embedding_length;
+    auto ps = rt_.primary_stream(), hs = rt_.helper_stream();
+
+    if (!exl3_status(launch_exl3_m1_route(dev0_ptr(s_router_ids_), dev0_ptr(s_router_w_),
+            k, cfg.expert_count, lw.m1_hot_slot, lw.m1_experts,
+            d_m1_hot_, d_m1_hot_w_, d_m1_hot_count_,
+            dev0_ptr(exl3_cold_args_), dev0_ptr(s_cold_w_), dev0_ptr(s_m1_cold_count_),
+            dev0_ptr(s_m1_router_history_) + size_t(layer) * k, ps), err)) return false;
+
+    if (lw.m1_has_cold) {
+        // The helper reads this layer's mapped route and input after pre completes.
+        // The primary waits before combining and before those buffers are reused.
+        if (!exl3_status(hipEventRecord(ev_primary_, ps), err)) return false;
+        hipSetDevice(rt_.helper().id);
+        auto st = hipStreamWaitEvent(hs, ev_primary_, 0);
+        if (st == hipSuccess) {
+            st = m1_cold_graph_ ? hipGraphLaunch(m1_cold_graph_, hs) : record_exl3_m1_experts(true);
+        }
+        if (st == hipSuccess) st = hipEventRecord(ev_helper_, hs);
+        hipSetDevice(rt_.primary().id);
+        if (!exl3_status(st, err)) return false;
+    }
+    if (graphs_ready_) {
+        if (!exl3_status(hipGraphLaunch(shared_graphs_[layer], ps), err)) return false;
+    } else {
+        record_layer_shared(layer, ps);
+    }
+    const auto hot_status = m1_hot_graph_ ? hipGraphLaunch(m1_hot_graph_, ps) : record_exl3_m1_experts(false);
+    if (!exl3_status(hot_status, err)) return false;
+
+    if (lw.m1_has_cold && !exl3_status(hipStreamWaitEvent(ps, ev_helper_, 0), err)) return false;
+    kernels::launch_moe_combine_and_gr_write_batch(d_sh_out_, d_hot_out_, dev0_ptr(s_cold_out_),
+        d_m1_hot_count_ + 1, d_inject_, d_R_, 1, h, cfg.hc_count, ps);
     return true;
 }
 
@@ -1923,6 +1987,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     *s_sync_flag_    = 0;
     helper_sync_seq_ = 0;
 
+    s_m1_router_history_ = nullptr;
     if (exl3_) {
         if (!alloc_vram(exl3_input_, 6144, vram_allocs_, err) ||
             !alloc_vram(exl3_qk_, 12288, vram_allocs_, err) ||
@@ -1930,6 +1995,23 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         exl3_hot_args_ = static_cast<Exl3Expert*>(take(16 * sizeof(Exl3Expert)));
         exl3_cold_args_ = static_cast<Exl3Expert*>(take(16 * sizeof(Exl3Expert)));
         exl3_cold_out_ = static_cast<float*>(take(H * sizeof(float)));
+        const char* gpu_dispatch = std::getenv("UKA_M1_GPU_DISPATCH");
+        const int k = cfg.expert_used_count;
+        if (!gpu_dispatch || std::strcmp(gpu_dispatch, "0") != 0) {
+            s_m1_cold_count_ = static_cast<int*>(take(sizeof(int)));
+            s_m1_router_history_ = static_cast<int32_t*>(take(size_t(n_layers) * k * sizeof(int32_t)));
+            if (!alloc_vram(d_m1_hot_, k, vram_allocs_, err) ||
+                !alloc_vram(d_m1_hot_w_, k, vram_allocs_, err) ||
+                !alloc_vram(d_m1_hot_count_, 2, vram_allocs_, err)) return false;
+            for (auto& lw : layers_) {
+                if (!alloc_vram(lw.m1_experts, n_exp_cfg, vram_allocs_, err) ||
+                    !alloc_vram(lw.m1_hot_slot, n_exp_cfg, vram_allocs_, err) ||
+                    !exl3_status(hipMemcpy(lw.m1_experts, lw.exl3_experts.data(),
+                        size_t(n_exp_cfg) * sizeof(Exl3Expert), hipMemcpyHostToDevice), err) ||
+                    !exl3_status(hipMemcpy(lw.m1_hot_slot, lw.hot_slot.data(),
+                        size_t(n_exp_cfg) * sizeof(int32_t), hipMemcpyHostToDevice), err)) return false;
+            }
+        }
         int slots = std::accumulate(layer_n_hot.begin(), layer_n_hot.end(), 0);
         std::fprintf(stderr, "[uka] EXL3 hot experts %d/%d (%.2f%%)\n", slots,
                      n_layers*n_exp_cfg, 100.0*slots/(n_layers*n_exp_cfg));
@@ -2276,6 +2358,25 @@ void UkaEngine::build_graphs() {
     }
     if (std::getenv("UKA_NO_GRAPH") != nullptr) return;
     hipStream_t ps = rt_.primary_stream();
+    if (s_m1_router_history_) {
+        // The expert grids use the same buffers and capacity in every layer.
+        auto capture_m1 = [this](hipStream_t stream, bool cold, hipGraphExec_t& exec) {
+            if (hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal) != hipSuccess) return;
+            const auto launched = record_exl3_m1_experts(cold);
+            hipGraph_t graph = nullptr;
+            const auto captured = hipStreamEndCapture(stream, &graph);
+            if (captured == hipSuccess && graph && launched == hipSuccess) {
+                if (hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0) != hipSuccess) exec = nullptr;
+            }
+            if (graph) hipGraphDestroy(graph);
+        };
+        capture_m1(ps, false, m1_hot_graph_);
+        if (std::any_of(layers_.begin(), layers_.end(), [](const auto& lw) { return lw.m1_has_cold; })) {
+            hipSetDevice(rt_.helper().id);
+            capture_m1(rt_.helper_stream(), true, m1_cold_graph_);
+            hipSetDevice(rt_.primary().id);
+        }
+    }
     const int n_layers = static_cast<int>(layers_.size());
     pre_graphs_.assign(n_layers, nullptr);
     shared_graphs_.assign(n_layers, nullptr);
@@ -3255,15 +3356,19 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
 
     const bool prof = (std::getenv("UKA_PROF") != nullptr);
     const bool use_graphs = graphs_ready_;
+    const bool gpu_m1 = exl3_ && s_m1_router_history_ && !prof && !expert_aware_ &&
+                        !has_speculator() && !dfly2_exporter_ && !state_dump_enabled();
     auto now_ms = []() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     double t_pre = 0, t_moe_wait = 0, t_lm = 0;
     int total_hot = 0, total_cold = 0;
 
     auto spin_wait = [](hipStream_t st, hipEvent_t ev) {
-        hipEventRecord(ev, st);
-        while (hipEventQuery(ev) == hipErrorNotReady) {
+        auto status = hipEventRecord(ev, st);
+        if (status != hipSuccess) return status;
+        while ((status = hipEventQuery(ev)) == hipErrorNotReady) {
             _mm_pause();
         }
+        return status;
     };
 
     // 2. 48 Transformer blocks (36 GDN + 12 QSA, each with Hyper-Connections + Dual-GPU MoE)
@@ -3284,6 +3389,10 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
             hipGraphLaunch(pre_sparse_graphs_[l], ps);
         } else {
             record_layer_pre(l, ps, sparse);
+        }
+        if (gpu_m1) {
+            if (!run_exl3_m1_gpu(l, err)) return false;
+            continue;
         }
         spin_wait(ps, ev_primary_);
         // DFly2: d_idx_tiles_ holds THIS layer's fresh selection only until
@@ -3427,7 +3536,20 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
     } else {
         record_lm_head(ps);
     }
-    spin_wait(ps, ev_primary_);
+    if (!exl3_status(spin_wait(ps, ev_primary_), err)) return false;
+    if (gpu_m1) {
+        // The LM-head wait also makes every layer's mapped router IDs visible.
+        for (int l = 0; l < n_layers; ++l) {
+            const auto* ids = s_m1_router_history_ + size_t(l) * k_used;
+            for (int i = 0; i < k_used; ++i) {
+                if (ids[i] < 0) {
+                    err = "Invalid EXL3 router output at layer " + std::to_string(l);
+                    return false;
+                }
+                ++expert_counts_[size_t(l) * cfg.expert_count + ids[i]];
+            }
+        }
+    }
     if (prof && cur_pos_ == 25) {
         t_lm = now_ms() - tp_lm0;
         double sum = t_pre + t_moe_wait + t_lm;
