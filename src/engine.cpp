@@ -5519,11 +5519,11 @@ bool UkaEngine::load_dflash2(const std::string& dflash2_dir, int n_draft, std::s
     }
 
     // Optional DForkTree speculative decoding: UKA_TREE_SPEC=1 enables it,
-    // UKA_TREE_NODES sets the total node budget incl. root (default 16).
+    // UKA_TREE_NODES sets the total node budget incl. root (default 8).
     if (std::getenv("UKA_TREE_SPEC")) {
         const char* tn = std::getenv("UKA_TREE_NODES");
         std::string terr;
-        if (!set_tree_spec(tn ? std::atoi(tn) : 16, terr)) {
+        if (!set_tree_spec(tn ? std::atoi(tn) : 8, terr)) {
             std::fprintf(stderr, "[uka] tree-spec disabled: %s\n", terr.c_str());
         }
     }
@@ -7717,7 +7717,7 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
 
     if (!ensure_tree_scratch(err)) return false;
 
-    const int limit = std::min({tree_nodes_ - 1, kMaxVerifyT - 1, avail - 1});
+    const int limit = std::min({tree_nodes_ - 1, DFlash2Drafter::kMaxBlockRows - 1, avail - 1});
     if (limit < 1) {
         int32_t next = 0;
         if (!forward_token(cur_tok, next, err)) return false;

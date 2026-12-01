@@ -68,7 +68,7 @@ int main(int argc, char** argv) {
             dflash2_cjk64k = (v != "full");
         }
         else if (a == "--tree-spec") {
-            // Optional node count: --tree-spec 8|12|16 (default UKA_TREE_NODES or 16)
+            // Optional node count: --tree-spec 8|12|16 (default UKA_TREE_NODES or 8)
             if (i + 1 < argc && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9') tree_nodes = std::atoi(argv[++i]);
             else tree_nodes = -1;
         }
@@ -132,7 +132,7 @@ int main(int argc, char** argv) {
         if (tree_nodes != 0) {
             if (tree_nodes < 0) {
                 const char* tn = std::getenv("UKA_TREE_NODES");
-                tree_nodes = tn ? std::atoi(tn) : 16;
+                tree_nodes = tn ? std::atoi(tn) : 8;
             }
             if (!engine.set_tree_spec(tree_nodes, err)) {
                 std::fprintf(stderr, "[uka] Tree spec failed: %s\n", err.c_str());

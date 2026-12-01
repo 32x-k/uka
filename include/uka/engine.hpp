@@ -160,7 +160,7 @@ public:
 
     // Enable DForkTree tree-structured speculative decoding on top of the
     // DFlash2 drafter (EXL3 model only, greedy decode). `nodes` is the total
-    // node budget including the root anchor (8/12/16, clamped to <=kMaxVerifyT).
+    // node budget including the root anchor (default 8, clamped to <=kMaxVerifyT).
     bool set_tree_spec(int nodes, std::string& err);
     bool tree_spec_enabled() const { return tree_spec_; }
     // Accepted draft tokens that reached the path through a non-first-child
