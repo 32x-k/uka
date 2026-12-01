@@ -180,6 +180,81 @@ void launch_qsa_decode_attn_gated_q8(
     int n_head, int n_kv, int head_dim, const int32_t* pos_ptr,
     int max_seq, float scale, hipStream_t stream, const int32_t* tile_ids = nullptr, int n_active_tiles = 0);
 
+// ---- Tree-verify single-pass ops -------------------------------------------
+// One launch covers all N nodes with the same per-token math as the
+// single-node kernels; recurrent inputs come from the staged slot of
+// parent[n] (GDN) or the per-node ancestor KV table + anc_map (QSA).
+
+void launch_gdn_conv_silu_l2_tree(
+    const float* conv_base, float* conv_stag, const float* qkv,
+    const float* conv_w, float* h_out, const int32_t* parent,
+    int C, int n_k_heads, int head_dim, float eps, int N, hipStream_t stream);
+
+void launch_gdn_step_out_norm_tree(
+    const float* state_base, float* state_stag, const float* q, const float* k, const float* v,
+    size_t q_str, size_t k_str, size_t v_str,
+    const float* gate, const float* beta, const float* z, const float* ssm_norm,
+    float* y_out, const int32_t* parent, int n_k_heads, int n_v_heads, int S, float eps,
+    int N, hipStream_t stream);
+
+// Fused variants (UKA_GDN_DECODE_FUSE=1): one launch each replaces
+// {ab_gate_batch, conv_silu_l2_tree, expand_qk, v-row memcpy2d} and
+// {step_tree, out_norm_sigmoid_tree}. Outputs are bit-identical; gate/beta
+// are written straight into the persisted per-layer buffers, so the two
+// gate/beta save memcpys are folded away as well.
+void launch_gdn_tree_verify_prep(
+    const float* conv_base, float* conv_stag, const float* qkv,
+    const float* conv_w, float* h_expanded, const int32_t* parent,
+    const float* W_alpha, const float* W_beta, const float* x_ab, int H,
+    const float* dt_bias, const float* ssm_a,
+    float* gate_out, float* beta_out, unsigned* done_ctr,
+    int N, int C, int n_k_heads, int n_v_heads, float eps, hipStream_t stream);
+
+void launch_gdn_tree_step_norm(
+    const float* state_base, float* state_stag, const float* q, const float* k, const float* v,
+    size_t q_str, size_t k_str, size_t v_str,
+    int qk_heads,
+    const float* gate, const float* beta, const float* z, const float* ssm_norm,
+    float* y_out, unsigned* done_ctr, const int32_t* parent,
+    int n_k_heads, int n_v_heads, int S, float eps, int N, hipStream_t stream);
+
+void launch_qsa_q_norm_rope_tree(
+    const float* q_full, const float* q_norm, __half* q_out_fp16,
+    int n_head, int head_dim, int n_rot, const int32_t* pos_arr,
+    float freq_base, float eps, int N, hipStream_t stream);
+
+void launch_qsa_k_norm_rope_append_tree(
+    const float* k_raw, const float* v_raw, const float* k_norm,
+    __half* anc_k, __half* anc_v,
+    int n_kv, int head_dim, int n_rot, const int32_t* pos_arr,
+    float freq_base, float eps, int N, hipStream_t stream);
+
+void launch_qsa_k_norm_rope_append_tree_q8(
+    const float* k_raw, const float* v_raw, const float* k_norm,
+    int8_t* anc_k, __half* anc_ks, int8_t* anc_v, __half* anc_vs,
+    int n_kv, int head_dim, int n_rot, const int32_t* pos_arr,
+    float freq_base, float eps, int N, hipStream_t stream);
+
+void launch_qsa_tree_attn(
+    const __half* q_fp16, const float* q_full,
+    const __half* k_cache, const __half* v_cache,
+    const __half* anc_k, const __half* anc_v,
+    const int32_t* anc_map, int anc_stride, int base_pos,
+    float* part_o, float* part_m, float* part_l, float* out_f32,
+    int n_head, int n_kv, int head_dim, const int32_t* pos_arr,
+    int max_seq, float scale, int N, hipStream_t stream);
+
+void launch_qsa_tree_attn_q8(
+    const __half* q_fp16, const float* q_full,
+    const int8_t* k_q8, const __half* k_sc,
+    const int8_t* v_q8, const __half* v_sc,
+    const int8_t* anc_k, const __half* anc_ks,
+    const int8_t* anc_v, const __half* anc_vs,
+    const int32_t* anc_map, int anc_stride, int base_pos,
+    float* part_o, float* part_m, float* part_l, float* out_f32,
+    int n_head, int n_kv, int head_dim, const int32_t* pos_arr,
+    int max_seq, float scale, int N, hipStream_t stream);
+
 // MoE ops
 void launch_router_top10(
     const float* logits,   // [512]

@@ -55,6 +55,8 @@
 ---
 
 ## 4. 見送り・No-Go（重複調査不要）
+- **Tree Verify (EXL3) の HIP Graph 化**: 2026-12-01 監査 (`bench_out/prof2_t8{,f}`, `prof2_plain`)。tree8 verify は 1 step ≈ 2300 launches、stream1 busy 81%。ギャップの内訳: 36 個の >100µs ギャップ計 39ms (marginal DtoH + DFork 構築 + spec 書き込み等の逐次ホスト区間) と ~35k 個の平均 4µs ギャップ計 146ms。後者は **plain decode (Graph 使用済み) でも同じ ~3.9µs/カーネル** の GPU 側ターンアラウンド気泡であり、Graph 化してもほぼ回収できない。加えて verify ループ内に host-data 依存が残る (`vs_rids_` ルータ結果の pinned 読み取り → per-layer expert bucketing、8060S cold-expert 経路の `hipStreamSynchronize(hs)`、`spec.base_pos` スカラ引数、GDN parity pool の step 依存ポインタ) — 実質「MoE dispatch の device 化」を要する大改修で ROI なし。残り改善は kernel 数そのものを減らす多段融合のみ (bit-identity 制約で難度高)。GDN 融合 (b862073) で -4300 launches/48tok ≈ +0.8% 実測済みがこの路線の上限規模感。
+- **DFly2 チェックポイントを Tree Verify のドラフターとして使う**: `/path/to/work/dfly2/runs/smoke_hardening` の gen_* は全て 8 step の smoke 産物（top1≈0, val_accepted_length_proxy≈1.0）。命名も trainer 流 (`layers.0.attn.*`, `embed.weight`) で `Dfly2Loader` 期待の DFlash2 流 (`layers.{i}.self_attn.*`, `token_embd.weight`) と不一致。さらにエンジン側は `load_dfly2()` がホスト常駐検証のみで、推論配線 (dfly2_qsa_ops.hip) が未実装 — 接続はドラフトモデル全体の GPU forward を新規実装する規模。2026-12-01 時点で usable なチェックポイントなし → skip。
 - **AsyncEP / ZeRO-Prefill 型 Cold 重み転送**: OCuLink 7.23 GB/s の壁
 - **`hipMallocManaged`**: 4.3 s/GiB ＋ XNACK 非対応
 - **既存 `Q4_K` のロスレス圧縮 (MINE/zlib)**: 3.8% しか縮まず

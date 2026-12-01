@@ -167,6 +167,11 @@ add_executable(uka-tree-qsa-ple-test src/tree_qsa_ple_test.cpp src/tree_spec.cpp
 target_compile_options(uka-tree-qsa-ple-test PRIVATE ${UKA_COMMON_FLAGS})
 target_link_libraries(uka-tree-qsa-ple-test PRIVATE uka_core)
 
+# Single-pass tree-verify kernels vs sequential scratch-ring reference
+add_executable(uka-tree-singlepass-test src/tree_singlepass_test.cpp)
+target_compile_options(uka-tree-singlepass-test PRIVATE ${UKA_COMMON_FLAGS})
+target_link_libraries(uka-tree-singlepass-test PRIVATE uka_core)
+
 # TargetRows row-reuse + UniSpec confidence-weighted n-gram scorer CPU test
 add_executable(uka-targetrows-unispec-test
     src/targetrows_unispec_test.cpp src/targetrows_unispec.cpp
