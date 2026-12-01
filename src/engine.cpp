@@ -1125,7 +1125,10 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     v_cache_q8_.assign(n_layers, nullptr);
     v_scale_q8_.assign(n_layers, nullptr);
     idx_k_cache_.assign(n_layers, nullptr);
-    load_hot_profile("/path/to/projects/uka/qwen38_hot.bin");
+    {
+        const char* hp = std::getenv("UKA_HOT_PROFILE");
+        load_hot_profile((hp && *hp) ? hp : "/path/to/projects/uka/qwen38_hot.bin");
+    }
 
     std::fprintf(stderr, "[uka] Uploading %d layers to R9700 VRAM (hot_experts/layer=%d, kv=%s)...\n",
                  n_layers, hot_per_layer_, kv_int8_ ? "INT8" : "FP16");
