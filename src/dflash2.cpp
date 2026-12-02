@@ -717,11 +717,13 @@ bool DFlash2Drafter::draft_marginals(
     int32_t* out_toks,
     float* out_probs,
     hipStream_t ps,
-    std::string& err) {
+    std::string& err,
+    const float** out_edges) {
     if (!loaded_) { err = "DFlash2 not loaded"; return false; }
     if (k < 1 || k > 15) { err = "Invalid DFlash2 draft count"; return false; }
     if (d_row_to_tok_) { err = "draft_marginals requires the full-vocab head"; return false; }
     if (!run_draft_forward_(k, base_pos, anchor_id, ps, err)) return false;
+    if (out_edges) *out_edges = h_sel_->edges;
 
     // unary[j] is the ban-adjusted logit of candidate j; lse is the normalizer
     // over the same adjusted logits, so probs[j] is the true marginal q(z).

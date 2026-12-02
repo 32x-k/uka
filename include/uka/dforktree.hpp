@@ -86,6 +86,9 @@ struct DForkCands {
     // nullptr => this position carries no expert information (treated as an
     // empty footprint: zero marginal cost, union unchanged).
     const ExpertSet* experts = nullptr;
+    // Selector deltas [previous candidate slot][current candidate slot].
+    // At the root only predecessor slot 0 is used (the anchor).
+    const float* selector_edges = nullptr;
 };
 
 struct DForkTreeParams {
@@ -102,6 +105,7 @@ struct DForkTreeParams {
     // 0 disables the feature entirely: identical behavior and bit-identical
     // trees vs a builder that never heard of experts.
     float   lambda_expert = 0.0f;
+    double  selector_gamma = 0.0;
 };
 
 class DForkTreeBuilder {
@@ -130,11 +134,12 @@ public:
 
     // Dynamic beam expansion + global top-B ancestor-closed selection.
     // cands[k] is the marginal candidate list for draft position k (tree
-    // depth k+1); position 0's children of the root stay uncorrected.
+    // depth k+1). With selector edges and positive gamma, expand best-first
+    // and optionally return the sum of selected draft-node reaches.
     // Returns out.n_nodes.
     int32_t build(int32_t anchor_id, int32_t base_pos,
                   const DForkCands* cands, int32_t n_positions,
-                  TreeSpec& out) const;
+                  TreeSpec& out, double* selector_reach = nullptr) const;
 
     // Generated (pre-selection) candidate pool of the last build().
     struct NodeInfo {
@@ -147,6 +152,8 @@ public:
         // Weighted marginal expert cost charged to this node (0 when
         // expert-aware scoring is off); already included in `score`.
         float   ea_cost = 0.0f;
+        int32_t slot = 0;
+        double  log_reach = 0.0;
     };
     const std::vector<NodeInfo>& nodes() const { return nodes_; }
 

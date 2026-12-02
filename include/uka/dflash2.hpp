@@ -208,13 +208,15 @@ public:
     // full vocab, ban-penalty aware; tail mass is implicit via probs sum < 1).
     // out_toks/out_probs are host arrays [k][16]. Requires full-vocab logits
     // (fails when a gathered cjk64k vocab is active).
+    // Optional edges view [k][16][16] stays valid until the next draft forward.
     bool draft_marginals(int k,
                          int base_pos,
                          int32_t anchor_id,
                          int32_t* out_toks,   // [k][16]
                          float* out_probs,    // [k][16]
                          hipStream_t ps,
-                         std::string& err);
+                         std::string& err,
+                         const float** out_edges = nullptr);
 
     static int tap_slot_for_layer(int layer_idx) {
         for (int s = 0; s < 5; ++s) {

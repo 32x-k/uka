@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <numeric>
+#include <span>
 
 namespace uka {
 
@@ -211,7 +212,8 @@ double DForkTreeBuilder::corrected_prob(const DForkCands& cl, int32_t idx,
 
 int32_t DForkTreeBuilder::build(int32_t anchor_id, int32_t base_pos,
                                 const DForkCands* cands, int32_t n_positions,
-                                TreeSpec& out) const {
+                                TreeSpec& out, double* selector_reach) const {
+    if (selector_reach) *selector_reach = 0.0;
     out = TreeSpec{};
     out.n_nodes = 1;
     out.base_pos = base_pos;
@@ -238,8 +240,15 @@ int32_t DForkTreeBuilder::build(int32_t anchor_id, int32_t base_pos,
     nodes_.reserve(1 + size_t(n_positions) * size_t(W));
     if (ea) ea_union_.reserve(1 + size_t(n_positions) * size_t(W));
 
-    std::vector<int32_t> beam{0}, next_beam;
-    for (int32_t d = 0; d < n_positions; ++d) {
+    const bool selector = params_.selector_gamma > 0.0 && cands[0].selector_edges;
+    const auto higher_score = [&](int32_t x, int32_t y) {
+        if (selector && !ea && nodes_[x].log_reach != nodes_[y].log_reach)
+            return nodes_[x].log_reach > nodes_[y].log_reach;
+        return nodes_[x].score > nodes_[y].score ||
+               (nodes_[x].score == nodes_[y].score && x < y);
+    };
+    const auto expand = [&](int32_t d, std::span<const int32_t> parents,
+                            std::vector<int32_t>& children) {
         const DForkCands& cl = cands[d];
         // candidates ranked by marginal prob desc; rank 0 = top-1 = spine token
         int32_t ord[kMaxBranch];
@@ -247,7 +256,7 @@ int32_t DForkTreeBuilder::build(int32_t anchor_id, int32_t base_pos,
         for (int32_t j = 0; j < cl.n && j < kMaxBranch; ++j) {
             if (cl.probs[j] > 0.0f) ord[m++] = j;
         }
-        if (m == 0 || beam.empty()) break;
+        if (m == 0) return;
         for (int32_t i = 1; i < m; ++i) { // stable insertion sort
             const int32_t v = ord[i];
             int32_t k = i;
@@ -262,8 +271,7 @@ int32_t DForkTreeBuilder::build(int32_t anchor_id, int32_t base_pos,
             rho -= cl.probs[j] > 0.0f ? double(cl.probs[j]) : 0.0;
         rho = std::max(rho, 0.0);
 
-        next_beam.clear();
-        for (const int32_t p : beam) {
+        for (const int32_t p : parents) {
             // Copy parent fields: nodes_ may reallocate while children append.
             const int32_t p_parent = nodes_[p].parent;
             const int32_t p_forks  = nodes_[p].forks;
@@ -278,7 +286,28 @@ int32_t DForkTreeBuilder::build(int32_t anchor_id, int32_t base_pos,
 
             double lq[kMaxBranch];
             int32_t jtop = -1;
-            if (d == 0) {
+            if (selector) {
+                const float* edges = cl.selector_edges
+                    ? cl.selector_edges + nodes_[p].slot * kMaxBranch : nullptr;
+                const double log_tail = std::log(rho);
+                double max_log = log_tail;
+                for (int32_t jj = 0; jj < m; ++jj) {
+                    const int32_t j = ord[jj];
+                    const double delta = edges ? params_.selector_gamma * edges[j] : 0.0;
+                    lq[j] = std::log(double(cl.probs[j])) + delta;
+                    if (d > 0) lq[j] += lam * pmi_.pmi(a, b, cl.toks[j]);
+                    if (jtop < 0 || lq[j] > lq[jtop]) jtop = j;
+                    max_log = std::max(max_log, lq[j]);
+                }
+                double den = std::exp(log_tail - max_log);
+                for (int32_t jj = 0; jj < m; ++jj)
+                    den += std::exp(lq[ord[jj]] - max_log);
+                const double log_den_shifted = std::log(den);
+                for (int32_t jj = 0; jj < m; ++jj) {
+                    const int32_t j = ord[jj];
+                    lq[j] = (lq[j] - max_log) - log_den_shifted;
+                }
+            } else if (d == 0) {
                 for (int32_t jj = 0; jj < m; ++jj) {
                     const int32_t j = ord[jj];
                     lq[j] = std::log(double(cl.probs[j])); // first pos: q~ = q
@@ -301,6 +330,7 @@ int32_t DForkTreeBuilder::build(int32_t anchor_id, int32_t base_pos,
                 }
             }
 
+            const double parent_log_reach = nodes_[p].log_reach;
             for (int32_t jj = 0; jj < m; ++jj) {
                 const int32_t j = ord[jj];
                 const int32_t forks = p_forks + (j == jtop ? 0 : 1);
@@ -316,38 +346,60 @@ int32_t DForkTreeBuilder::build(int32_t anchor_id, int32_t base_pos,
                 const int32_t idx = int32_t(nodes_.size());
                 nodes_.push_back({cl.toks[j], p, d + 1, forks,
                                   p_score + float(lq[j]) - params_.lambda_expert * ea_cost,
-                                  p_spine && jj == 0, ea_cost});
-                next_beam.push_back(idx);
+                                  p_spine && jj == 0, ea_cost, j,
+                                  selector ? parent_log_reach + lq[j] : 0.0});
+                children.push_back(idx);
             }
         }
-        std::sort(next_beam.begin(), next_beam.end(), [&](int32_t x, int32_t y) {
-            const NodeInfo& nx = nodes_[x];
-            const NodeInfo& ny = nodes_[y];
-            return nx.score > ny.score || (nx.score == ny.score && x < y);
-        });
-        if (int32_t(next_beam.size()) > W) next_beam.resize(size_t(W));
-        beam = next_beam;
-    }
+    };
 
-    // Global top-B selection with ancestor closure: a node's score can never
-    // exceed its parent's, so a (score desc, pool index asc) order processes
-    // every parent before its children (indices are unique => total order).
-    const int32_t total = int32_t(nodes_.size());
-    std::vector<int32_t> order(size_t(total) - 1);
-    std::iota(order.begin(), order.end(), 1);
-    std::sort(order.begin(), order.end(), [&](int32_t x, int32_t y) {
-        return nodes_[x].score > nodes_[y].score ||
-               (nodes_[x].score == nodes_[y].score && x < y);
-    });
-    std::vector<char> picked(size_t(total), 0);
-    picked[0] = 1;
     std::vector<int32_t> sel{0};
     sel.reserve(size_t(B) + 1);
-    for (const int32_t idx : order) {
-        if (int32_t(sel.size()) > B) break;
-        if (picked[nodes_[idx].parent]) {
-            picked[idx] = 1;
-            sel.push_back(idx);
+    if (selector) {
+        // An ancestor's reach cannot be smaller than its child's. Expand
+        // a prefix only when it wins a slot, and queue its children once.
+        const auto lower_score = [&](int32_t x, int32_t y) { return higher_score(y, x); };
+        std::vector<int32_t> frontier;
+        frontier.reserve(size_t(B) * kMaxBranch);
+        int32_t prefix = 0;
+        while (int32_t(sel.size()) <= B) {
+            const int32_t d = nodes_[prefix].depth;
+            if (d < n_positions) {
+                const size_t old_size = frontier.size();
+                expand(d, std::span(&prefix, 1), frontier);
+                for (size_t i = old_size; i < frontier.size(); ++i)
+                    std::push_heap(frontier.begin(), frontier.begin() + i + 1, lower_score);
+            }
+            if (frontier.empty()) break;
+            std::pop_heap(frontier.begin(), frontier.end(), lower_score);
+            prefix = frontier.back();
+            frontier.pop_back();
+            sel.push_back(prefix);
+            if (selector_reach) *selector_reach += std::exp(nodes_[prefix].log_reach);
+        }
+    } else {
+        std::vector<int32_t> beam{0}, next_beam;
+        for (int32_t d = 0; d < n_positions && !beam.empty(); ++d) {
+            next_beam.clear();
+            expand(d, beam, next_beam);
+            std::sort(next_beam.begin(), next_beam.end(), higher_score);
+            if (int32_t(next_beam.size()) > W) next_beam.resize(size_t(W));
+            beam = next_beam;
+        }
+
+        // A node's score cannot exceed its parent's. Index order breaks
+        // ties, ensuring every parent is processed before its children.
+        std::vector<int32_t> order(nodes_.size() - 1);
+        std::iota(order.begin(), order.end(), 1);
+        std::sort(order.begin(), order.end(), higher_score);
+        std::vector<char> picked(nodes_.size(), 0);
+        picked[0] = 1;
+        for (const int32_t idx : order) {
+            if (int32_t(sel.size()) > B) break;
+            if (picked[nodes_[idx].parent]) {
+                picked[idx] = 1;
+                sel.push_back(idx);
+            }
         }
     }
     // Emit sorted by depth (parents strictly before children); sel was built in
@@ -356,7 +408,7 @@ int32_t DForkTreeBuilder::build(int32_t anchor_id, int32_t base_pos,
         return nodes_[x].depth < nodes_[y].depth;
     });
 
-    std::vector<int32_t> remap(size_t(total), -1);
+    std::vector<int32_t> remap(nodes_.size(), -1);
     const int32_t n = int32_t(sel.size());
     out.n_nodes = n;
     out.valid_mask = n == kMaxTreeNodes ? 0xffffffffu : ((1u << n) - 1u);
