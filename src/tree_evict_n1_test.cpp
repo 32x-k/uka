@@ -1,0 +1,126 @@
+#include "uka/tree_evict_select.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+namespace {
+
+using uka::DForkCands;
+using uka::DForkTreeBuilder;
+using uka::TreeEvictChoice;
+using uka::TreeEvictSet;
+
+[[noreturn]] void fail(const char* what) {
+    std::fprintf(stderr, "FAIL: %s\n", what);
+    std::exit(1);
+}
+
+void check(bool ok, const char* what) {
+    if (!ok) fail(what);
+    std::printf("ok: %s\n", what);
+}
+
+bool approx(double a, double b, double tol = 1e-9) {
+    return std::abs(a - b) <= tol * std::max(1.0, std::abs(b));
+}
+
+std::vector<DForkCands> chain_rows(float first, float rest) {
+    std::vector<DForkCands> rows(7);
+    for (int i = 0; i < 7; ++i) {
+        rows[i].n = 1;
+        rows[i].toks[0] = 100 + i;
+        rows[i].probs[0] = i == 0 ? first : rest;
+    }
+    return rows;
+}
+
+TreeEvictChoice choose(const std::vector<DForkCands>& rows) {
+    DForkTreeBuilder builder;
+    return uka::tree_evict_select(500, 0, 8, rows.data(), builder, false,
+                                  TreeEvictSet::Compact);
+}
+
+void compact_env() {
+    setenv("UKA_TREE_EVICT_COMPACT", "1", 1);
+    unsetenv("UKA_TREE_EVICT_WIDE");
+}
+
+void test_candidate_sets() {
+    compact_env();
+    unsetenv("UKA_TREE_EVICT_ALLOW_N1");
+    auto nodes = uka::tree_evict_nodes(TreeEvictSet::Compact);
+    check(nodes.size() == 4 && nodes[0] == 2 && nodes[1] == 4 && nodes[2] == 6 && nodes[3] == 8,
+          "unset ALLOW_N1 keeps compact candidates unchanged");
+    setenv("UKA_TREE_EVICT_ALLOW_N1", "0", 1);
+    nodes = uka::tree_evict_nodes(TreeEvictSet::Compact);
+    check(nodes.size() == 4 && nodes[0] == 2,
+          "ALLOW_N1=0 keeps compact candidates unchanged");
+    setenv("UKA_TREE_EVICT_ALLOW_N1", "1", 1);
+    nodes = uka::tree_evict_nodes(TreeEvictSet::Compact);
+    check(nodes.size() == 5 && nodes[0] == 1 && nodes[1] == 2 && nodes[2] == 4 &&
+          nodes[3] == 6 && nodes[4] == 8,
+          "ALLOW_N1=1 prepends N=1 to compact candidates");
+    const auto verify = uka::tree_evict_verify_nodes(TreeEvictSet::Compact);
+    check(verify.size() == 4 && verify[0] == 2,
+          "verify precapture budget list excludes N=1");
+}
+
+void test_n1_cost() {
+    const double c0 = uka::tree_evict_round_cost(TreeEvictSet::Compact, 1, 0);
+    const double c8k = uka::tree_evict_round_cost(TreeEvictSet::Compact, 1, 8192);
+    const double c128k = uka::tree_evict_round_cost(TreeEvictSet::Compact, 1, 131072);
+    check(approx(c0, 1000.0 / 45.7 + 2.5, 1e-12), "N=1 short-context cost is plain M1 plus draft");
+    check(c8k > c0 && c128k > c8k, "N=1 cost increases with context length");
+    check(approx(c128k, 1000.0 / 41.82 + 2.5, 1e-12), "N=1 long-context cost reaches measured plain M1 plus draft");
+    check(approx(uka::tree_evict_round_cost(TreeEvictSet::Compact, 2, 0),
+                 35.652187, 1e-12), "N=2 compact cost lookup unchanged");
+}
+
+void test_low_confidence_selects_n1() {
+    compact_env();
+    setenv("UKA_TREE_EVICT_ALLOW_N1", "1", 1);
+    const auto rows = chain_rows(0.05f, 0.05f);
+    const auto choice = choose(rows);
+    check(choice.nodes == 1, "very low first-token confidence selects N=1");
+    check(approx(choice.expected, 1.0, 1e-12), "N=1 expectation is exactly one bonus token");
+}
+
+void test_medium_high_confidence_selects_tree() {
+    compact_env();
+    setenv("UKA_TREE_EVICT_ALLOW_N1", "1", 1);
+
+    const auto low_tail = chain_rows(0.99f, 0.01f);
+    const auto n2 = choose(low_tail);
+    check(n2.nodes == 2, "high first-token confidence without deep support selects N=2");
+
+    const auto medium = chain_rows(0.5f, 0.5f);
+    const auto n4 = choose(medium);
+    check(n4.nodes == 4, "medium confidence sustained over depth selects N=4");
+
+    const auto high = chain_rows(0.9f, 0.9f);
+    const auto n8 = choose(high);
+    check(n8.nodes == 8, "high confidence sustained over depth selects N=8");
+    check(n4.nodes != 1 && n8.nodes != 1, "medium/high confidence never falls back to N=1");
+}
+
+void test_opt_in_off_invariance() {
+    compact_env();
+    setenv("UKA_TREE_EVICT_ALLOW_N1", "0", 1);
+    const auto rows = chain_rows(0.05f, 0.05f);
+    const auto choice = choose(rows);
+    check(choice.nodes == 2, "ALLOW_N1=0 keeps very low confidence on the N=2 tree");
+}
+
+} // namespace
+
+int main() {
+    test_candidate_sets();
+    test_n1_cost();
+    test_low_confidence_selects_n1();
+    test_medium_high_confidence_selects_tree();
+    test_opt_in_off_invariance();
+    std::printf("tree-evict-n1: all tests passed\n");
+    return 0;
+}

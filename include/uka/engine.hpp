@@ -123,7 +123,7 @@ public:
     void reset_state();
 
     // Run one token step and return greedy next token ID
-    bool forward_token(int32_t token_id, int32_t& next_token, std::string& err);
+    bool forward_token(int32_t token_id, int32_t& next_token, std::string& err, bool force_m1 = false);
 
     // Batched prefill for prompt tokens (processes in chunks up to 2048 tokens using WMMA GEMM + grouped MoE)
     // Optional vis_injs injects VisionEncoder [N_vis, 2560] embeddings at <|image_pad|> spans!
@@ -177,6 +177,7 @@ public:
     // Accepted draft tokens that reached the path through a non-first-child
     // fork (i.e. tokens a linear chain of first children could not propose).
     int  tree_offspine_accepted() const { return tree_offspine_acc_; }
+    int  tree_last_nodes() const { return tree_last_nodes_; }
 
     // Configure Chinese token filter (--ban-zh soft penalty -8.0, --ban-zh-hard -inf, --ban-zh-jis2013 JIS X 0213)
     bool configure_zh_filter(bool hard_ban, bool use_jis2013, std::string& err);
@@ -223,10 +224,12 @@ private:
     int32_t* s_m1_router_history_ = nullptr;
     hipGraphExec_t m1_hot_graph_ = nullptr, m1_cold_graph_ = nullptr;
     uint32_t* s_m1_graph_phase_ = nullptr;
-    hipGraphExec_t m1_primary_decode_graph_ = nullptr, m1_helper_decode_graph_ = nullptr;
-    std::vector<hipEvent_t> m1_primary_publish_, m1_helper_publish_;
-    bool m1_decode_capture_attempted_ = false;
-    bool m1_decode_graph_sparse_ = false;
+    hipGraphExec_t m1_primary_decode_graph_[2] = {nullptr, nullptr};
+    hipGraphExec_t m1_helper_decode_graph_[2] = {nullptr, nullptr};
+    std::vector<hipEvent_t> m1_primary_publish_[2], m1_helper_publish_[2];
+    bool m1_decode_capture_attempted_[2] = {false, false};
+    bool m1_decode_graph_sparse_[2] = {false, false};
+    bool m1_decode_graph_dflash_[2] = {false, false};
     // EXL3 parallel checkpoint loading state
     std::string exl3_dir_;
     int exl3_shards_total_ = 0;
@@ -505,7 +508,9 @@ private:
     void record_layer_shared(int l, hipStream_t ps, bool reuse_m1_input = false);
     hipError_t record_m1_route(int layer);
     void record_m1_combine();
-    hipError_t record_m1_decode_helper();
+    void record_dflash_hidden_tap(int layer, hipStream_t ps);
+    hipError_t record_m1_decode_helper(int parity);
+    void destroy_m1_decode_graph_slot(int parity);
     void build_m1_decode_graphs(bool sparse);
     void destroy_m1_decode_graphs();
     void record_lm_head(hipStream_t ps);
@@ -846,6 +851,7 @@ private:
 
     DForkTreeBuilder dfork_;
     bool tree_spec_  = false;
+    int  tree_last_nodes_ = 0;
     int  tree_offspine_acc_ = 0;
     int  tree_nodes_ = 16;
     bool tree_evict_ = false;

@@ -13,6 +13,15 @@ and the endpoint values outside the calibrated range. Ties favor the smaller
 budget. The selected tree goes through the existing target verifier and
 accepted-path commit.
 
+Set `UKA_TREE_EVICT_ALLOW_N1=1` to prepend an opt-in N=1 fallback to the
+candidate sets. N=1 has an expected acceptance of exactly one token and is
+charged the context-dependent Plain M=1 decode cost plus the DFlash2 draft
+cost. When it wins, the round skips tree verification and commits one token
+through the full-layer dual-GPU M=1 graph path, including the hidden-state
+tap needed by the next DFlash2 draft. Unset or `0` leaves the candidate
+sets, pre-captured budgets, calibration, verification, and output behavior
+unchanged.
+
 Set `UKA_TREE_SEQUOIA=1` to replace only the tree-shape proposal with the
 Sequoia-style asymmetric depth-by-width dynamic program. The DP uses the same
 DFlash2 per-position top-k marginals, removes duplicate sibling tokens, keeps

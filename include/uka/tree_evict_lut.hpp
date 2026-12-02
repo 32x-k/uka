@@ -13,6 +13,9 @@ enum class TreeEvictSet { Legacy, Compact, Wide };
 inline constexpr std::array kTreeEvictNodes{4, 6, 8};
 inline constexpr std::array kTreeEvictCompactNodes{2, 4, 6, 8};
 inline constexpr std::array kTreeEvictWideNodes{2, 4, 6, 8, 10, 12};
+inline constexpr std::array kTreeEvictN1Nodes{1, 4, 6, 8};
+inline constexpr std::array kTreeEvictCompactN1Nodes{1, 2, 4, 6, 8};
+inline constexpr std::array kTreeEvictWideN1Nodes{1, 2, 4, 6, 8, 10, 12};
 
 template <size_t Width>
 struct TreeEvictCostRow {
@@ -61,6 +64,12 @@ inline constexpr std::array<TreeEvictCostRow<kTreeEvictCompactNodes.size()>, 13>
     {131072, {53.121477, 72.522971, 93.633909, 112.319435}},
 }};
 
+inline constexpr std::array<TreeEvictCostRow<1>, 2> kTreeEvictPlainM1Costs{{
+    {0, {1000.0 / 45.7}},
+    {131072, {1000.0 / 41.82}},
+}};
+inline constexpr double kTreeEvictN1DraftMs = 2.5;
+
 inline TreeEvictSet tree_evict_set() {
     if (const char* wide = std::getenv("UKA_TREE_EVICT_WIDE"); wide && std::string_view(wide) == "1")
         return TreeEvictSet::Wide;
@@ -70,12 +79,28 @@ inline TreeEvictSet tree_evict_set() {
     return TreeEvictSet::Legacy;
 }
 
-inline std::span<const int> tree_evict_nodes(TreeEvictSet set) {
+inline bool tree_evict_n1_allowed() {
+    const char* value = std::getenv("UKA_TREE_EVICT_ALLOW_N1");
+    return value && std::string_view(value) == "1";
+}
+
+inline std::span<const int> tree_evict_verify_nodes(TreeEvictSet set) {
     switch (set) {
         case TreeEvictSet::Compact: return kTreeEvictCompactNodes;
         case TreeEvictSet::Wide: return kTreeEvictWideNodes;
         default: return kTreeEvictNodes;
     }
+}
+
+inline std::span<const int> tree_evict_nodes(TreeEvictSet set) {
+    if (tree_evict_n1_allowed()) {
+        switch (set) {
+            case TreeEvictSet::Compact: return kTreeEvictCompactN1Nodes;
+            case TreeEvictSet::Wide: return kTreeEvictWideN1Nodes;
+            default: return kTreeEvictN1Nodes;
+        }
+    }
+    return tree_evict_verify_nodes(set);
 }
 
 inline bool tree_evict_requested() {
@@ -95,7 +120,16 @@ inline double tree_evict_round_cost(const std::array<TreeEvictCostRow<Width>, Ro
     return lower.round_ms[index] + fraction * (upper->round_ms[index] - lower.round_ms[index]);
 }
 
-inline double tree_evict_round_cost(TreeEvictSet set, size_t index, int context) {
+inline double tree_evict_plain_m1_cost(int context) {
+    return tree_evict_round_cost(kTreeEvictPlainM1Costs, 0, context);
+}
+
+inline double tree_evict_round_cost(TreeEvictSet set, int nodes, int context) {
+    if (nodes == 1) return tree_evict_plain_m1_cost(context) + kTreeEvictN1DraftMs;
+    const auto widths = tree_evict_verify_nodes(set);
+    const auto it = std::find(widths.begin(), widths.end(), nodes);
+    if (it == widths.end()) return 0.0;
+    const size_t index = static_cast<size_t>(it - widths.begin());
     switch (set) {
         case TreeEvictSet::Compact: return tree_evict_round_cost(kTreeEvictCompactCosts, index, context);
         case TreeEvictSet::Wide: return tree_evict_round_cost(kTreeEvictWideCosts, index, context);

@@ -84,6 +84,11 @@ add_executable(uka src/main.cpp)
 target_compile_options(uka PRIVATE ${UKA_COMMON_FLAGS})
 target_link_libraries(uka PRIVATE uka_core)
 
+# Persistent-process EVICT N=1 comparison harness (one model load per sweep)
+add_executable(uka-evict-n1-bench src/evict_n1_bench.cpp)
+target_compile_options(uka-evict-n1-bench PRIVATE ${UKA_COMMON_FLAGS})
+target_link_libraries(uka-evict-n1-bench PRIVATE uka_core)
+
 # Phase 0: Hardware & kernel microbenchmark
 add_executable(uka-bench src/bench_main.cpp)
 target_compile_options(uka-bench PRIVATE ${UKA_COMMON_FLAGS})
@@ -140,6 +145,11 @@ add_executable(uka-sequoia-tree-test
     src/sequoia_tree_test.cpp src/sequoia_tree.cpp src/dforktree.cpp src/tree_spec.cpp)
 target_include_directories(uka-sequoia-tree-test PRIVATE include)
 target_compile_options(uka-sequoia-tree-test PRIVATE -O3 -Wall -Wextra -Werror)
+
+add_executable(uka-tree-evict-n1-test
+    src/tree_evict_n1_test.cpp src/dforktree.cpp src/sequoia_tree.cpp src/tree_spec.cpp)
+target_include_directories(uka-tree-evict-n1-test PRIVATE include)
+target_compile_options(uka-tree-evict-n1-test PRIVATE -O3 -Wall -Wextra -Werror)
 
 # Expert-aware speculation (ExpertSet/TemporalRoutingTracker/DForkTree penalty) CPU test
 add_executable(uka-expert-aware-test src/expert_aware_spec_test.cpp src/dforktree.cpp src/tree_spec.cpp)
