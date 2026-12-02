@@ -117,6 +117,9 @@ public:
     // Optional zero-overhead Expert Routing Profiler (--expert-trace <path>); no GPU syncs
     bool open_expert_trace(const std::string& path, std::string& err);
     void set_save_profile(bool enable) { save_profile_ = enable; }
+    // Redirect the learned-counts sink (--save-profile PATH). The placement
+    // input (profile_path_) is never a save target unless explicitly named here.
+    void set_save_profile_path(const std::string& path) { profile_save_path_ = path; }
     void reset_state();
 
     // Run one token step and return greedy next token ID
@@ -439,7 +442,9 @@ private:
 
     // Frequency-based hot expert profile (48 * 512 counts)
     std::vector<uint64_t> expert_counts_;
-    std::string profile_path_;
+    std::string profile_path_;       // placement input (read-only at runtime)
+    std::string profile_sha256_;     // sha256 of the loaded profile file bytes
+    std::string profile_save_path_;  // learned-counts output (mutable sink)
     void load_hot_profile(const std::string& path);
     void save_hot_profile() const;
 

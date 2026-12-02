@@ -13,11 +13,14 @@ Standard library only. Scenarios:
                  caught by `git diff --check <merge-base>...HEAD`; unknown
                  --base -> FAIL
   5. baseline    canonical baseline is uka-check-baseline/v1.json committed
-                 on main and read via `git show`; --write-baseline writes
-                 only that path and requires --i-am-human/--reason; missing
-                 canonical baseline -> parity FAIL (mandatory on --full);
-                 meta/provenance/sha mismatches -> FAIL; --baseline <other>
-                 is refused unless --advisory-baseline -> WARN-only
+                 on main and read via `git show`; --propose-baseline writes
+                 ONLY uka-check-baseline/v1.proposed.json (never v1.json,
+                 always human_approved:false); missing canonical baseline
+                 -> parity FAIL (mandatory on --full); meta/provenance/sha
+                 mismatches -> FAIL; --baseline <other> is refused unless
+                 --advisory-baseline -> WARN-only. Parity is authoritative
+                 only when the approval anchor's sha256 equals the
+                 committed baseline bytes; otherwise ADVISORY WARN
   6. determinism UKA_MOCK_NONDET (steps/accepted wobble per rep, spec
                  active via --uka-args --dflash2) -> NON-DETERMINISTIC, rc 1
   7. spec-parity plain vs drafter runs bit-identical -> PASS; a spec-only
@@ -37,6 +40,18 @@ Standard library only. Scenarios:
                  into <repo>/.gate-bootstrap/ and runs THAT copy — a
                  tampered worktree copy never runs; missing gate sources
                  on <base> -> FAIL
+ 12. placement   baseline meta binds the hot-expert profile (path, sha256,
+                 fingerprint); runs are forced to UKA_HOT_PROFILE=<bound>;
+                 fingerprint or profile-content drift -> NOT_COMPARABLE,
+                 never PASS/FAIL
+ 13. anchor      approval anchor missing / sha-mismatch / tampered ->
+                 parity WARN (verdict-unaffected advisory); matching anchor
+                 -> authoritative PASS/FAIL; post-approval baseline byte
+                 change -> WARN
+ 14. approve     scripts/uka_baseline_approve.py refuses non-TTY and
+                 AGENT_ENV/T3_AGENT_SANDBOX_PROFILE; under a pty it
+                 promotes proposed->v1.json atomically and writes the
+                 anchor with sha256(v1.json)
 
 The mock uka binary is reused verbatim from test_strict_bench_cpu.py
 (UKA_MOCK_SPEC_MUT mutates output only when spec flags are in argv).
@@ -44,11 +59,13 @@ The mock uka binary is reused verbatim from test_strict_bench_cpu.py
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -112,7 +129,8 @@ def make_repo(tmp: Path, name: str = "repo") -> Path:
     repo.mkdir()
     git(repo, "init", "-q", "-b", "main")
     (repo / ".gitignore").write_text(
-        ".gate-bootstrap/\nuka_check_out/\n", encoding="utf-8")
+        ".gate-bootstrap/\nuka_check_out/\n.uka-baseline-approved\n"
+        "uka-check-baseline/v1.proposed.json\n", encoding="utf-8")
     (repo / "hello.txt").write_text("hello\n", encoding="utf-8")
     git(repo, "add", "-A")
     git(repo, "-c", "user.email=t@t", "-c", "user.name=t",
@@ -123,6 +141,41 @@ def make_repo(tmp: Path, name: str = "repo") -> Path:
 def run_gate(*argv: str) -> subprocess.CompletedProcess:
     return subprocess.run([sys.executable, str(SCRIPTS / "uka_check.py"),
                            *argv], capture_output=True, text=True)
+
+
+# --- approval-anchor helpers ------------------------------------------------ #
+# Every gate subprocess sees UKA_BASELINE_ANCHOR (set once in main()); it is
+# a UKA_* var so uka_check strips it from generation children — which also
+# means it lands in meta.stripped_inherited_env consistently for all tests.
+
+
+def anchor_path() -> Path:
+    return Path(os.environ["UKA_BASELINE_ANCHOR"])
+
+
+def write_anchor_for(canon_bytes: bytes | None) -> None:
+    """Simulate the human-owned anchor file (or remove it when None)."""
+    p = anchor_path()
+    if canon_bytes is None:
+        if p.exists():
+            p.unlink()
+        return
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({
+        "baseline": "uka-check-baseline/v1.json",
+        "sha256": hashlib.sha256(canon_bytes).hexdigest(),
+        "approved_utc": "2026-01-01T00:00:00Z"}), encoding="utf-8")
+
+
+def approve_proposal(repo: Path) -> None:
+    """What scripts/uka_baseline_approve.py does on a host TTY:
+    atomically promote v1.proposed.json -> v1.json and anchor its sha256."""
+    proposed = repo / "uka-check-baseline" / "v1.proposed.json"
+    canon = repo / "uka-check-baseline" / "v1.json"
+    assert proposed.exists(), "no proposal to approve"
+    canon.write_bytes(proposed.read_bytes())
+    proposed.unlink()
+    write_anchor_for(canon.read_bytes())
 
 
 def verdict_json(out: str) -> dict | None:
@@ -305,9 +358,11 @@ def run_full(tmp: Path, repo: Path, build: Path, mock: Path,
                     "--out", str(tmp / "out"), *extra)
 
 
-def commit_canon(repo: Path, doc_text: str | None = None) -> Path:
+def commit_canon(repo: Path, doc_text: str | None = None,
+                 anchor: bool = True) -> Path:
     """Commit the canonical baseline file on main (doc_text=None keeps the
-    worktree copy as written by --write-baseline)."""
+    worktree copy). anchor=True also re-points the test anchor at the
+    committed bytes — what uka_baseline_approve.py + a commit produce."""
     canon = repo / "uka-check-baseline" / "v1.json"
     if doc_text is not None:
         canon.parent.mkdir(parents=True, exist_ok=True)
@@ -315,17 +370,20 @@ def commit_canon(repo: Path, doc_text: str | None = None) -> Path:
     git(repo, "add", "-A")
     git(repo, "-c", "user.email=t@t", "-c", "user.name=t",
         "commit", "-qm", "baseline")
+    if anchor:
+        write_anchor_for(canon.read_bytes())
     return canon
 
 
 def test_baseline(tmp: Path) -> None:
-    print("== test 5: canonical baseline / advisory / mandatory on --full ==")
+    print("== test 5: canonical baseline / propose / advisory / mandatory ==")
     tmp = tmp / "t5"
     tmp.mkdir()
     b = make_build(tmp)
     repo = make_repo(tmp)
     mock = make_mock(tmp)
     canon = repo / "uka-check-baseline" / "v1.json"
+    proposed = repo / "uka-check-baseline" / "v1.proposed.json"
     spec = ("--uka-args", "--dflash2 /fake/dflash2")
 
     # on --full, parity + spec-parity are MANDATORY: no canonical baseline
@@ -342,43 +400,29 @@ def test_baseline(tmp: Path) -> None:
           and "mandatory" in v0["checks"]["spec-parity"]["detail"],
           str(v0["checks"]["spec-parity"]))
 
-    # baseline write without human-approval flags is REFUSED
-    (tmp / "out").rename(tmp / "out0")
+    # the old self-approval flags are gone entirely
     p0b = run_full(tmp, repo, b, mock,
-                   "--write-baseline", str(canon), *spec,
-                   "--prompts", "P1", "--n-tokens", "192", "--reps", "1")
-    v0b = verdict_json(p0b.stdout)
-    check("unapproved write refused",
-          p0b.returncode == 1
-          and "write refused" in v0b["checks"]["parity"]["detail"],
-          f"rc={p0b.returncode} {v0b}")
-    check("refused write wrote no file", not canon.exists())
-
-    # even approved, a non-canonical --write-baseline target is refused
-    (tmp / "out").rename(tmp / "out0c")
-    stray = tmp / "stray.json"
-    p0c = run_full(tmp, repo, b, mock,
-                   "--write-baseline", str(stray),
+                   "--write-baseline", str(canon),
                    "--i-am-human", "--reason", "nope",
                    *spec, "--prompts", "P1", "--n-tokens", "192", "--reps", "1")
-    v0c = verdict_json(p0c.stdout)
-    check("non-canonical write target refused",
-          p0c.returncode == 1
-          and "canonical" in v0c["checks"]["parity"]["detail"],
-          f"rc={p0c.returncode} {v0c['checks']['parity']}")
-    check("stray file not written", not stray.exists())
+    check("--write-baseline/--i-am-human removed (argparse rc=2)",
+          p0b.returncode == 2
+          and "unrecognized arguments" in p0b.stderr,
+          f"rc={p0b.returncode} err={p0b.stderr[-200:]}")
+    check("removed flags wrote nothing",
+          not canon.exists() and not proposed.exists())
 
-    # approved write to the canonical path
+    # --propose-baseline: writes ONLY v1.proposed.json, human_approved:false
     (tmp / "out").rename(tmp / "out0d")
     p = run_full(tmp, repo, b, mock,
-                 "--write-baseline", str(canon),
-                 "--i-am-human", "--reason", "fp32 reorder approved",
+                 "--propose-baseline", "--reason", "fp32 reorder approved",
                  *spec,
                  "--prompts", "P1", "P2", "--n-tokens", "192", "--reps", "2")
     v = verdict_json(p.stdout)
-    check("write-baseline wrote canonical file", canon.exists(),
+    check("propose wrote v1.proposed.json", proposed.exists(),
           f"rc={p.returncode}\n{p.stdout[-600:]}\n{p.stderr[-300:]}")
-    doc = json.loads(canon.read_text(encoding="utf-8"))
+    check("propose did NOT touch v1.json", not canon.exists())
+    doc = json.loads(proposed.read_text(encoding="utf-8"))
     check("baseline format", doc["format"] == "uka-check-baseline/v1")
     check("baseline has P1+P2 sha256",
           doc["results"]["P1"]["gen_sha256"]
@@ -387,10 +431,10 @@ def test_baseline(tmp: Path) -> None:
                           capture_output=True, text=True).stdout.strip()
     check("git_commit recorded",
           doc["meta"].get("git_commit") == head, str(doc["meta"]))
-    check("git_branch + reason recorded",
+    check("git_branch + reason + never-approved recorded",
           doc["meta"].get("git_branch") == "main"
           and doc["meta"].get("reason") == "fp32 reorder approved"
-          and doc["meta"].get("human_approved") is True, str(doc["meta"]))
+          and doc["meta"].get("human_approved") is False, str(doc["meta"]))
     check("bandit pinned off in meta forced_env",
           doc["meta"]["forced_env"].get("UKA_BANDIT_SPEC") == "0",
           str(doc["meta"]["forced_env"]))
@@ -398,12 +442,28 @@ def test_baseline(tmp: Path) -> None:
           all(k in doc["meta"] for k in
               ("bin", "model", "uka_args", "forced_env",
                "stripped_inherited_env", "n_tokens", "temp", "seed")))
-    check("write mode parity SKIP",
+    check("meta records placement binding",
+          all(k in doc["meta"] for k in
+              ("profile", "profile_sha256", "placement_fingerprint"))
+          and doc["meta"]["placement_fingerprint"], str(doc["meta"]))
+    check("propose mode parity SKIP",
           v and v["checks"]["parity"]["status"] == "SKIP", str(v))
+
+    # a second proposal still never touches v1.json
+    canon.write_text("SENTINEL\n", encoding="utf-8")
+    p_pb = run_full(tmp, repo, b, mock,
+                    "--propose-baseline", *spec,
+                    "--prompts", "P1", "P2", "--n-tokens", "192",
+                    "--reps", "1")
+    check("propose never overwrites existing v1.json",
+          canon.read_text(encoding="utf-8") == "SENTINEL\n",
+          f"rc={p_pb.returncode}")
+    canon.unlink()
 
     # the uncommitted worktree baseline counts for NOTHING: parity still
     # fails (git show can't see it) and gate-policy flags it as
-    # gate-sensitive
+    # gate-sensitive — even with the proposal + anchor in place
+    approve_proposal(repo)   # human act, uncommitted
     (tmp / "out").rename(tmp / "out1")
     p1b = run_full(tmp, repo, b, mock, *spec,
                    "--prompts", "P1", "--n-tokens", "192", "--reps", "1")
@@ -428,28 +488,46 @@ def test_baseline(tmp: Path) -> None:
     v2 = verdict_json(p2.stdout)
     check("compare rc==0", p2.returncode == 0,
           f"rc={p2.returncode}\n{p2.stdout[-600:]}")
-    check("parity PASS vs main baseline",
+    check("parity PASS vs main baseline (anchor-approved)",
           v2 and v2["checks"]["parity"]["status"] == "PASS", str(v2))
     check("parity detail names canonical source",
           "main:uka-check-baseline/v1.json"
           in v2["checks"]["parity"]["detail"],
           v2["checks"]["parity"]["detail"])
+    check("parity marked approved",
+          v2["checks"]["parity"].get("approved") is True,
+          str(v2["checks"]["parity"]))
 
-    # sha mismatch with meta intact: tamper the committed baseline on main
+    # baseline bytes changed post-approval -> anchor mismatch -> ADVISORY
+    # WARN, never a verdict-affecting FAIL
     tdoc = json.loads(good_doc)
     tdoc["results"]["P1"]["gen_sha256"] = "0" * 64
     t = tdoc["results"]["P1"]["gen_text"]
     tdoc["results"]["P1"]["gen_text"] = t[:10] + "X" + t[11:]
     tampered_text = json.dumps(tdoc)
-    commit_canon(repo, tampered_text)
+    commit_canon(repo, tampered_text, anchor=False)
     (tmp / "out").rename(tmp / "out3")
     p3 = run_full(tmp, repo, b, mock, *spec,
                   "--prompts", "P1", "P2", "--n-tokens", "192", "--reps", "2")
     v3 = verdict_json(p3.stdout)
-    check("mutant rc==1", p3.returncode == 1, f"rc={p3.returncode}")
-    check("parity FAIL", v3["checks"]["parity"]["status"] == "FAIL", str(v3))
+    check("post-approval byte change -> advisory WARN (not FAIL)",
+          v3["checks"]["parity"]["status"] == "WARN"
+          and "not anchor-approved" in v3["checks"]["parity"]["detail"],
+          f"rc={p3.returncode} {v3['checks']['parity']}")
+    check("advisory WARN -> verdict unaffected",
+          p3.returncode == 0 and v3["verdict"] == "PASS",
+          f"rc={p3.returncode} {v3['verdict']}")
+
+    # re-approve the tampered bytes -> authoritative FAIL again
+    write_anchor_for(canon.read_bytes())
+    p3b = run_full(tmp, repo, b, mock, *spec,
+                   "--prompts", "P1", "P2", "--n-tokens", "192", "--reps", "2")
+    v3b = verdict_json(p3b.stdout)
+    check("re-anchored tamper -> parity FAIL",
+          p3b.returncode == 1
+          and v3b["checks"]["parity"]["status"] == "FAIL", f"{v3b}")
     check("first diff byte reported", "first diff byte" in
-          v3["checks"]["parity"]["detail"])
+          v3b["checks"]["parity"]["detail"])
 
     # quality report on parity FAIL (the human-approval escape path)
     (tmp / "out").rename(tmp / "out3q")
@@ -598,16 +676,18 @@ def test_baseline(tmp: Path) -> None:
 
 def seed_baseline(repo: Path, tmp: Path, build: Path, mock: Path,
                   *extra: str) -> None:
-    """Record the canonical baseline (rep-0) and commit it on main so
+    """Record the canonical baseline (rep-0): --propose-baseline, simulated
+    human approve (promote + anchor), commit on main so
     `git show main:uka-check-baseline/v1.json` resolves. Extra args must
     match the compared run's --uka-args/--env exactly (meta is compared)."""
-    canon = repo / "uka-check-baseline" / "v1.json"
     r = run_full(tmp, repo, build, mock,
-                 "--write-baseline", str(canon),
-                 "--i-am-human", "--reason", "fixture baseline",
+                 "--propose-baseline",
+                 "--reason", "fixture baseline",
                  "--prompts", "P1", "P2", "--n-tokens", "192", "--reps", "1",
                  "--out", str(tmp / "seedout"), *extra)
-    assert canon.exists(), f"seed write failed\n{r.stdout}\n{r.stderr}"
+    prop = repo / "uka-check-baseline" / "v1.proposed.json"
+    assert prop.exists(), f"seed propose failed\n{r.stdout}\n{r.stderr}"
+    approve_proposal(repo)
     commit_canon(repo)
 
 
@@ -957,9 +1037,320 @@ def test_bootstrap(tmp: Path) -> None:
           verdict_json(p2.stdout) is None)
 
 
+def fnv1a(data: bytes) -> str:
+    """Same hash the mock (and engine placement fingerprint) applies."""
+    h = 1469598103934665603
+    for bb in data:
+        h = ((h ^ bb) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+    return f"{h:016x}"
+
+
+def test_placement_binding(tmp: Path) -> None:
+    print("== test 12: baseline binds the placement profile ==")
+    tmp = tmp / "t12"
+    tmp.mkdir()
+    b = make_build(tmp)
+    repo = make_repo(tmp)
+    mock = make_mock(tmp)
+    canon = repo / "uka-check-baseline" / "v1.json"
+    prof = repo / "uka-check-baseline" / "hot_profile.frozen"
+    prof.parent.mkdir(exist_ok=True)
+    prof_bytes = b"frozen-placement\x00\x01\x02profile"
+    prof.write_bytes(prof_bytes)
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@t", "-c", "user.name=t",
+        "commit", "-qm", "profile fixture")
+    spec = ("--uka-args", "--dflash2 /fake/dflash2")
+    penv = ("--env", f"UKA_HOT_PROFILE={prof}")
+
+    # seed a baseline bound to the profile file (env is recorded in meta)
+    seed_baseline(repo, tmp, b, mock, *spec, *penv)
+    doc = json.loads(canon.read_text(encoding="utf-8"))
+    check("meta.profile = bound file",
+          doc["meta"].get("profile") == str(prof), str(doc["meta"]))
+    check("meta.profile_sha256 = file hash",
+          doc["meta"].get("profile_sha256")
+          == hashlib.sha256(prof_bytes).hexdigest(), str(doc["meta"]))
+    want_fp = fnv1a(prof_bytes)
+    check("meta.placement_fingerprint = run fp",
+          doc["meta"].get("placement_fingerprint") == want_fp,
+          str(doc["meta"]))
+
+    # parity run: every run record carried the bound fingerprint+path
+    p = run_full(tmp, repo, b, mock, *spec, *penv,
+                 "--prompts", "P1", "P2", "--n-tokens", "192", "--reps", "2")
+    v = verdict_json(p.stdout)
+    check("bound parity PASS", p.returncode == 0
+          and v["checks"]["parity"]["status"] == "PASS",
+          f"rc={p.returncode} {v['checks']['parity']}")
+    runs = [json.loads(line) for line in
+            (tmp / "out" / "runs.jsonl").read_text().splitlines()]
+    check("UKA_HOT_PROFILE forced into every run",
+          all(r.get("profile_path") == str(prof)
+              and r.get("placement_fp") == want_fp for r in runs)
+          and len(runs) == 8, str(runs)[:400])
+    check("bound path reported",
+          v.get("bound_profile") == str(prof), str(v.get("bound_profile")))
+
+    # recorded fingerprint tampered -> NOT_COMPARABLE, never FAIL/PASS
+    good_doc = canon.read_text(encoding="utf-8")
+    tdoc = json.loads(good_doc)
+    tdoc["meta"]["placement_fingerprint"] = "f" * 16
+    commit_canon(repo, json.dumps(tdoc))   # re-anchors to tampered bytes
+    p2 = run_full(tmp, repo, b, mock, *spec, *penv,
+                  "--prompts", "P1", "--n-tokens", "192", "--reps", "1")
+    v2 = verdict_json(p2.stdout)
+    check("fp mismatch -> NOT_COMPARABLE",
+          p2.returncode == 1
+          and v2["checks"]["parity"]["status"] == "NOT_COMPARABLE"
+          and "fingerprint" in v2["checks"]["parity"]["detail"],
+          f"rc={p2.returncode} {v2['checks']['parity']}")
+    commit_canon(repo, good_doc)
+
+    # profile file content drift -> recorded sha256 unreproducible ->
+    # NOT_COMPARABLE (runs are not even forced to a drifted file)
+    prof.write_bytes(b"drifted-hot-ranking")
+    p3 = run_full(tmp, repo, b, mock, *spec, *penv,
+                  "--prompts", "P1", "--n-tokens", "192", "--reps", "1")
+    v3 = verdict_json(p3.stdout)
+    check("profile sha drift -> NOT_COMPARABLE",
+          p3.returncode == 1
+          and v3["checks"]["parity"]["status"] == "NOT_COMPARABLE"
+          and "sha256" in v3["checks"]["parity"]["detail"],
+          f"rc={p3.returncode} {v3['checks']['parity']}")
+    runs3 = [json.loads(line) for line in
+             (tmp / "out" / "runs.jsonl").read_text().splitlines()]
+    check("runs on drifted profile emit a different fingerprint",
+          all(r.get("placement_fp") != want_fp for r in runs3)
+          and all(r.get("profile_path") == str(prof) for r in runs3),
+          str(runs3)[:300])
+    prof.write_bytes(prof_bytes)
+
+    # baseline missing placement binding entirely -> NOT_COMPARABLE
+    ldoc = json.loads(good_doc)
+    for k in ("profile", "profile_sha256", "placement_fingerprint"):
+        ldoc["meta"].pop(k, None)
+    commit_canon(repo, json.dumps(ldoc))
+    p4 = run_full(tmp, repo, b, mock, *spec, *penv,
+                  "--prompts", "P1", "--n-tokens", "192", "--reps", "1")
+    v4 = verdict_json(p4.stdout)
+    check("legacy unbound baseline -> NOT_COMPARABLE",
+          p4.returncode == 1
+          and v4["checks"]["parity"]["status"] == "NOT_COMPARABLE"
+          and "no placement binding" in v4["checks"]["parity"]["detail"],
+          f"rc={p4.returncode} {v4['checks']['parity']}")
+    commit_canon(repo, good_doc)
+
+
+def test_anchor(tmp: Path) -> None:
+    print("== test 13: approval anchor gates authoritative parity ==")
+    tmp = tmp / "t13"
+    tmp.mkdir()
+    b = make_build(tmp)
+    repo = make_repo(tmp)
+    mock = make_mock(tmp)
+    spec = ("--uka-args", "--dflash2 /fake/dflash2")
+    canon = repo / "uka-check-baseline" / "v1.json"
+
+    seed_baseline(repo, tmp, b, mock, *spec)
+    good_doc = canon.read_text(encoding="utf-8")
+
+    # anchor present + matching -> authoritative PASS
+    p = run_full(tmp, repo, b, mock, *spec,
+                 "--prompts", "P1", "--n-tokens", "192", "--reps", "1")
+    v = verdict_json(p.stdout)
+    check("anchor match -> parity PASS",
+          v["checks"]["parity"]["status"] == "PASS"
+          and v["checks"]["parity"].get("approved") is True, str(v))
+
+    # anchor missing -> advisory WARN, verdict unaffected
+    write_anchor_for(None)
+    p1 = run_full(tmp, repo, b, mock, *spec,
+                  "--prompts", "P1", "--n-tokens", "192", "--reps", "1")
+    v1 = verdict_json(p1.stdout)
+    check("anchor missing -> WARN not FAIL",
+          v1["checks"]["parity"]["status"] == "WARN"
+          and v1["checks"]["parity"].get("approved") is False,
+          str(v1["checks"]["parity"]))
+    check("verdict still PASS (advisory)", v1["verdict"] == "PASS"
+          and p1.returncode == 0, f"rc={p1.returncode}")
+
+    # anchor sha mismatch -> WARN
+    anchor_path().write_text(json.dumps(
+        {"sha256": "0" * 64, "approved_utc": "x"}), encoding="utf-8")
+    p2 = run_full(tmp, repo, b, mock, *spec,
+                  "--prompts", "P1", "--n-tokens", "192", "--reps", "1")
+    v2 = verdict_json(p2.stdout)
+    check("anchor sha mismatch -> WARN",
+          v2["checks"]["parity"]["status"] == "WARN"
+          and "!=" in v2["checks"]["parity"]["detail"],
+          str(v2["checks"]["parity"]))
+
+    # anchor tampered (not JSON / no sha256) -> WARN
+    for bad in ("not-json{", "{}"):
+        anchor_path().write_text(bad, encoding="utf-8")
+        pb = run_full(tmp, repo, b, mock, *spec,
+                      "--prompts", "P1", "--n-tokens", "192", "--reps", "1")
+        vb = verdict_json(pb.stdout)
+        check(f"tampered anchor {bad[:9]!r} -> WARN",
+              vb["checks"]["parity"]["status"] == "WARN",
+              str(vb["checks"]["parity"]))
+
+    # anchor ok again -> PASS; then baseline bytes flip -> WARN
+    write_anchor_for(canon.read_bytes())
+    p3 = run_full(tmp, repo, b, mock, *spec,
+                  "--prompts", "P1", "--n-tokens", "192", "--reps", "1")
+    v3 = verdict_json(p3.stdout)
+    check("restored anchor -> PASS",
+          v3["checks"]["parity"]["status"] == "PASS", str(v3))
+    tdoc = json.loads(good_doc)
+    tdoc["meta"]["reason"] = "tampered after approval"
+    commit_canon(repo, json.dumps(tdoc), anchor=False)
+    p4 = run_full(tmp, repo, b, mock, *spec,
+                  "--prompts", "P1", "--n-tokens", "192", "--reps", "1")
+    v4 = verdict_json(p4.stdout)
+    check("post-approval baseline change -> advisory WARN",
+          v4["checks"]["parity"]["status"] == "WARN",
+          str(v4["checks"]["parity"]))
+    commit_canon(repo, good_doc)
+
+
+def test_approve_script(tmp: Path) -> None:
+    print("== test 14: uka_baseline_approve.py refuses agents/non-TTY ==")
+    tmp = tmp / "t14"
+    tmp.mkdir()
+    repo = make_repo(tmp, "aprepo")
+    script = SCRIPTS / "uka_baseline_approve.py"
+    anch = tmp / "anch" / ".uka-baseline-approved"
+
+    def proposal() -> Path:
+        doc = {"format": "uka-check-baseline/v1",
+               "meta": {"human_approved": False, "git_commit": "abc",
+                        "git_branch": "main", "profile": "/p",
+                        "profile_sha256": "s", "placement_fingerprint": "f",
+                        "prompts": {"P1": "hi"}},
+               "results": {"P1": {"gen_sha256": "0" * 64, "gen_bytes": 3,
+                                  "decode_tok": 2, "spec_tag": None,
+                                  "steps": None, "accepted": None,
+                                  "gen_text": "tok tok"}}}
+        p = repo / "uka-check-baseline" / "v1.proposed.json"
+        p.parent.mkdir(exist_ok=True)
+        p.write_text(json.dumps(doc), encoding="utf-8")
+        return p
+
+    clean_env = {k: v for k, v in os.environ.items()
+                 if k not in ("AGENT_ENV", "T3_AGENT_SANDBOX_PROFILE")}
+
+    # agent-box envs are refused outright (even before the TTY check)
+    for var in ("AGENT_ENV", "T3_AGENT_SANDBOX_PROFILE"):
+        env = dict(clean_env)
+        env[var] = "1"
+        pp = subprocess.run([sys.executable, str(script), "--repo", str(repo),
+                             "--anchor", str(anch)],
+                            env=env, capture_output=True, text=True)
+        check(f"{var} set -> refuse",
+              pp.returncode != 0
+              and ("AGENT_ENV" in pp.stderr or "SANDBOX" in pp.stderr),
+              f"rc={pp.returncode} {pp.stderr[-200:]}")
+        check("refusal wrote nothing",
+              not anch.exists()
+              and not (repo / "uka-check-baseline" / "v1.json").exists())
+
+    # non-TTY (piped) stdin/out -> refuse
+    env = dict(clean_env)
+    pp = subprocess.run([sys.executable, str(script), "--repo", str(repo),
+                         "--anchor", str(anch)],
+                        env=env, capture_output=True, text=True,
+                        input="approve\n")
+    check("non-TTY -> refuse", pp.returncode != 0
+          and "TTY" in pp.stderr, f"rc={pp.returncode} {pp.stderr[-200:]}")
+    check("non-TTY refusal wrote nothing", not anch.exists())
+
+    # happy path under a real pty: type "approve", proposal promotes,
+    # anchor lands with sha256(v1.json)
+    prop = proposal()
+    import pty
+    import select
+    master, slave = pty.openpty()
+    proc = subprocess.Popen(
+        [sys.executable, str(script), "--repo", str(repo),
+         "--anchor", str(anch)],
+        stdin=slave, stdout=slave, stderr=slave, env=clean_env,
+        close_fds=True)
+    os.close(slave)
+    out = b""
+    try:
+        deadline = time.monotonic() + 30
+        while proc.poll() is None and time.monotonic() < deadline:
+            r, _, _ = select.select([master], [], [], 1.0)
+            if not r:
+                continue
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            out += chunk
+            if b"promote this baseline" in out:
+                os.write(master, b"approve\n")
+                out = out.replace(b"promote this baseline", b"")
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=10)
+    finally:
+        os.close(master)
+    canon = repo / "uka-check-baseline" / "v1.json"
+    check("pty approve rc==0", proc.returncode == 0,
+          f"rc={proc.returncode} out={out[-400:]!r}")
+    check("proposal promoted -> v1.json, proposed gone",
+          canon.exists() and not prop.exists())
+    check("anchor written with sha256(v1.json)",
+          anch.exists()
+          and json.loads(anch.read_text())["sha256"]
+          == hashlib.sha256(canon.read_bytes()).hexdigest())
+    check("approved_utc recorded",
+          "approved_utc" in json.loads(anch.read_text()))
+
+    # typing anything else refuses
+    prop2 = proposal()
+    master, slave = pty.openpty()
+    proc = subprocess.Popen(
+        [sys.executable, str(script), "--repo", str(repo),
+         "--anchor", str(tmp / "anch2")],
+        stdin=slave, stdout=slave, stderr=slave, env=clean_env,
+        close_fds=True)
+    os.close(slave)
+    try:
+        buf = b""
+        deadline = time.monotonic() + 30
+        while proc.poll() is None and time.monotonic() < deadline:
+            r, _, _ = select.select([master], [], [], 1.0)
+            if not r:
+                continue
+            try:
+                buf += os.read(master, 65536)
+            except OSError:
+                break
+            if b"promote this baseline" in buf:
+                os.write(master, b"no\n")
+                buf = buf.replace(b"promote this baseline", b"")
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=10)
+    finally:
+        os.close(master)
+    check("non-'approve' input -> refuse, proposal kept",
+          proc.returncode != 0 and prop2.exists())
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="uka_check_test_") as td:
         tmp = Path(td)
+        # the test anchor lives inside the temp tree; every gate subprocess
+        # inherits this so stripped_inherited_env stays consistent
+        os.environ["UKA_BASELINE_ANCHOR"] = str(
+            tmp / "anchor" / ".uka-baseline-approved")
         test_discovery(tmp)
         test_build_check(tmp)
         test_cpu_fail(tmp)
@@ -971,6 +1362,9 @@ def main() -> int:
         test_gate_policy(tmp)
         test_bandit(tmp)
         test_bootstrap(tmp)
+        test_placement_binding(tmp)
+        test_anchor(tmp)
+        test_approve_script(tmp)
     print(f"\n{PASS_COUNT} passed, {FAIL_COUNT} failed")
     return 1 if FAIL_COUNT else 0
 

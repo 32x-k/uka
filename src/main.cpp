@@ -1,4 +1,5 @@
 #include "uka/engine.hpp"
+#include "uka/hot_profile.hpp"
 #include "uka/server.hpp"
 #include "uka/tree_evict_lut.hpp"
 
@@ -6,6 +7,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -34,7 +36,7 @@ int main(int argc, char** argv) {
     bool hot_uniform = false;
     bool no_save_profile = false;
     bool reset_profile = false;
-    bool save_profile = false;
+    std::string save_profile_path;   // --save-profile PATH (explicit sink)
     std::string expert_trace_path;
     bool ban_zh = false;
     bool ban_zh_hard = false;
@@ -57,7 +59,7 @@ int main(int argc, char** argv) {
         else if (a == "--hot-experts" && i + 1 < argc) { hot_experts = std::atoi(argv[++i]); hot_explicit = true; }
         else if (a == "--hot-uniform") hot_uniform = true;
         else if (a == "--no-save-profile") no_save_profile = true;
-        else if (a == "--save-profile") save_profile = true;
+        else if (a == "--save-profile" && i + 1 < argc) save_profile_path = argv[++i];
         else if (a == "--reset-profile") reset_profile = true;
         else if (a == "--expert-trace" && i + 1 < argc) expert_trace_path = argv[++i];
         else if (a == "--calibrate-tree-evict") calibrate_tree_evict = true;
@@ -106,8 +108,26 @@ int main(int argc, char** argv) {
         }
     }
     if (reset_profile) {
-        std::remove("/path/to/projects/uka/qwen38_hot.bin");
-        std::fprintf(stderr, "[uka] Reset hot-expert frequency profile\n");
+        // Only the learned-counts sink may be deleted — never the placement
+        // input (frozen fixture or a UKA_HOT_PROFILE target).
+        const char* pp = std::getenv("UKA_HOT_PROFILE");
+        const std::string learned = !save_profile_path.empty()
+            ? save_profile_path : uka::kLearnedProfilePath;
+        const std::string target = uka::reset_profile_target(
+            learned, (pp && pp[0]) ? pp : nullptr,
+            std::filesystem::current_path().string());
+        if (target.empty()) {
+            std::fprintf(stderr,
+                         "[uka] --reset-profile refused: %s is the active "
+                         "placement profile\n", learned.c_str());
+            return 1;
+        }
+        if (std::filesystem::remove(target))
+            std::fprintf(stderr, "[uka] Reset learned hot-expert profile %s\n",
+                         target.c_str());
+        else
+            std::fprintf(stderr, "[uka] Learned hot-expert profile %s absent\n",
+                         target.c_str());
     }
 
     uka::UkaEngine engine;
@@ -117,9 +137,15 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[uka] Load failed: %s\n", err.c_str());
         return 1;
     }
-    if (bench_prefill > 0 || no_save_profile) {
-        engine.set_save_profile(save_profile);
-    }
+    // Learned counts default to the mutable sink; --save-profile PATH
+    // redirects them (the only way saving may touch a placement input —
+    // it is explicit by construction). --bench-prefill suppresses saving
+    // unless a sink was explicitly named; --no-save-profile always wins;
+    // --hot-uniform's in-engine save_profile_=false is preserved.
+    if (!save_profile_path.empty())
+        engine.set_save_profile_path(save_profile_path);
+    if (bench_prefill > 0 || no_save_profile)
+        engine.set_save_profile(!save_profile_path.empty() && !no_save_profile);
     if (!expert_trace_path.empty()) {
         if (!engine.open_expert_trace(expert_trace_path, err)) {
             std::fprintf(stderr, "[uka] Expert trace failed: %s\n", err.c_str());

@@ -149,6 +149,13 @@ add_executable(uka-ckpt-test src/checkpoint_cache_test.cpp)
 target_include_directories(uka-ckpt-test PRIVATE include)
 target_compile_options(uka-ckpt-test PRIVATE -O3 -Wall -Wextra)
 
+# Hot-expert profile path policy test (header-only hot_profile.hpp, CPU-only):
+# frozen default / UKA_HOT_PROFILE override / learned-file separation and the
+# --reset-profile delete guard that protects the frozen fixture + env target.
+add_executable(uka-hot-profile-test src/hot_profile_test.cpp)
+target_include_directories(uka-hot-profile-test PRIVATE include)
+target_compile_options(uka-hot-profile-test PRIVATE -O3 -Wall -Wextra -Werror)
+
 # DFly2 teacher-export shard writer/reader round-trip test (host-only)
 add_executable(uka-dfly2-export-test src/dfly2_export_test.cpp src/dfly2_export.cpp)
 target_include_directories(uka-dfly2-export-test PRIVATE include)

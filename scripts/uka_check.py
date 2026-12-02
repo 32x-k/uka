@@ -52,7 +52,21 @@ Two tiers:
                           MANDATORY on --full: no canonical baseline on
                           main -> FAIL. gen_sha256 uses the same "stdout
                           before '=== Uka Stats ==='" definition as
-                          uka_strict_bench.py
+                          uka_strict_bench.py.
+                          Two bindings make the comparison trustworthy:
+                          - APPROVAL: sha256(<base>:v1.json bytes) must equal
+                            the sha256 in the human-owned anchor file
+                            (ANCHOR_PATH, ro-bind-mounted into agent boxes).
+                            Missing/tampered/mismatched anchor -> the parity
+                            compare still runs but is ADVISORY (WARN) and
+                            never affects the verdict.
+                          - PLACEMENT: baseline meta pins the hot-expert
+                            profile (path + sha256) and the load-time
+                            placement fingerprint. Every run is forced to
+                            UKA_HOT_PROFILE=<that profile>; the fingerprint
+                            parsed from run stderr differing from the
+                            baseline's -> NOT_COMPARABLE (placement drift),
+                            never PASS/FAIL.
             * parity-advisory
                           --baseline <other-path> is rejected outright unless
                           --advisory-baseline is passed; then it is compared
@@ -83,14 +97,22 @@ Policy checks (both tiers):
               .devin/) is never eligible for auto-merge: the check reports
               HUMAN-REVIEW and fails the verdict until a human merges by hand.
 
-Baseline updates are human-only: --write-baseline targets the canonical
-path uka-check-baseline/v1.json (committed to main by a human) and is
-REFUSED unless both --i-am-human and --reason "why" are given; the reason,
-git commit and branch are recorded in baseline meta. On a legit fp-order
-change that makes parity FAIL, the escape path is: rerun with
---quality-report, review <out>/quality_report.json (token agreement /
-first-diff stats per prompt), and — only after human approval — record a
-new baseline on main. Never silently re-baseline.
+Baseline updates are human-only and two-step:
+
+  1. an agent may only PROPOSE: --propose-baseline writes
+     uka-check-baseline/v1.proposed.json (never v1.json) with
+     human_approved:false baked into meta;
+  2. a human on a host terminal runs scripts/uka_baseline_approve.py —
+     it refuses under AGENT_ENV/T3_AGENT_SANDBOX_PROFILE or a non-TTY,
+     shows the proposal's meta + full gen_text + bound profile sha256 +
+     placement fingerprint, requires typing "approve", then atomically
+     promotes v1.proposed.json -> v1.json and writes the anchor file
+     {sha256(v1.json), approved_utc}. The human commits v1.json.
+
+On a legit fp-order change that makes parity FAIL, the escape path is:
+rerun with --quality-report, review <out>/quality_report.json (token
+agreement / first-diff stats per prompt), and — only after human
+approval — record a new baseline on main. Never silently re-baseline.
 
 Env: every inherited UKA_* variable is stripped from generation children so
 config can never leak in from the shell (UKA_PROF is always dropped). Pass
@@ -139,6 +161,7 @@ GPU_TESTS = {
     "uka-lmhead-test",
     "uka-treewy-gdn-test",
     "uka-tree-qsa-ple-test",
+    "uka-tree-singlepass-test",
 }
 
 CONFLICT_MARKER_RE = re.compile(rb"^(?:<{7}|>{7}|\|{7}|={7}(?=\s*$))")
@@ -154,6 +177,26 @@ STANDARD_GATE_ENV = {"UKA_BANDIT_SPEC": "0"}
 # The canonical baseline: a fixed repo path, always read via
 # `git show <base>:<path>` so a branch cannot smuggle in its own copy.
 CANON_BASELINE = "uka-check-baseline/v1.json"
+
+# --propose-baseline output: the only baseline artifact an agent may write.
+PROPOSED_BASELINE = "uka-check-baseline/v1.proposed.json"
+
+# Frozen hot-expert placement fixture (committed; the engine's default
+# profile). Baselines bind to it (or to an explicit UKA_HOT_PROFILE path).
+FROZEN_PROFILE = "uka-check-baseline/hot_profile.frozen"
+
+# Human-owned approval anchor: sha256 of the approved v1.json bytes +
+# approval time. ro-bind-mounted into agent boxes by a human; agents never
+# create or modify it. UKA_BASELINE_ANCHOR overrides the path for tests.
+ANCHOR_PATH = Path(os.environ.get(
+    "UKA_BASELINE_ANCHOR",
+    "/path/to/projects/uka/.uka-baseline-approved"))
+
+# Placement fingerprint emitted by engine stderr after weight upload:
+#   [uka] hot placement fingerprint=<16 hex> (profile=<path>)
+FINGERPRINT_RE = re.compile(rb"hot placement fingerprint=([0-9a-fA-F]{16})")
+PROFILE_PATH_RE = re.compile(
+    rb"hot placement fingerprint=[0-9a-fA-F]{16} \(profile=([^)]*)\)")
 
 # Harness files extracted from <base> by --gate bootstrap mode.
 GATE_SOURCES = ("scripts/uka_check.py", "scripts/uka_strict_bench.py")
@@ -549,9 +592,15 @@ def run_generation(args: argparse.Namespace, prompts: list[tuple[str, str]],
                 stem = f"{sb.sanitize(cname)}__{sb.sanitize(pname)}__rep{rep}"
                 (runs_dir / f"{stem}.stdout.txt").write_bytes(out_b)
                 (runs_dir / f"{stem}.stderr.txt").write_bytes(err_b)
+                m_fp = FINGERPRINT_RE.search(err_b)
+                m_pp = PROFILE_PATH_RE.search(err_b)
                 rec = {
                     "config": cname, "prompt": pname, "rep": rep, "rc": rc,
                     "timed_out": timed_out, "wall_s": round(wall, 3), "ok": ok,
+                    "placement_fp": (m_fp.group(1).decode().lower()
+                                     if m_fp else None),
+                    "profile_path": (m_pp.group(1).decode("utf-8", "replace")
+                                     if m_pp else None),
                     "gen_sha256": sha256_hex(st["gen_text"]),
                     "gen_bytes": len(st["gen_text"]),
                     "gen_text": st["gen_text"],
@@ -683,8 +732,8 @@ def check_spec_parity(runs: list[dict], prompts: list[tuple[str, str]],
 
 def baseline_meta(args: argparse.Namespace, prompts: list[tuple[str, str]],
                   forced_env: dict, stripped: list[str],
-                  repo: Path) -> dict:
-    return {
+                  repo: Path, rep0: dict | None = None) -> dict:
+    meta = {
         "bin": str(Path(args.bin).resolve()),
         "model": str(Path(args.model).resolve()),
         "n_tokens": args.n_tokens, "temp": str(args.temp),
@@ -694,12 +743,27 @@ def baseline_meta(args: argparse.Namespace, prompts: list[tuple[str, str]],
         "stripped_inherited_env": stripped,
         "git_commit": git_head(repo),
         "git_branch": git_branch(repo),
-        "human_approved": bool(args.i_am_human),
+        "human_approved": False,   # proposals are never human-approved;
+                                   # approval lives in the anchor file
         "reason": args.reason or "",
         "created_utc": datetime.datetime.now(datetime.timezone.utc)
                         .strftime("%Y-%m-%dT%H:%M:%SZ"),
         "prompts": {p: t for p, t in prompts},
     }
+    # Placement binding: record which profile ranked the hot/cold split,
+    # its content hash, and the placement fingerprint the run emitted.
+    r0 = rep0.get(prompts[0][0]) if rep0 and prompts else None
+    prof = (r0 or {}).get("profile_path")
+    meta["placement_fingerprint"] = (r0 or {}).get("placement_fp")
+    meta["profile"] = str(Path(prof).resolve()) if prof else None
+    meta["profile_sha256"] = None
+    if prof:
+        p = Path(prof)
+        if not p.is_absolute():
+            p = Path.cwd() / p
+        if p.is_file():
+            meta["profile_sha256"] = sha256_hex(p.read_bytes())
+    return meta
 
 
 META_COMPARE_FIELDS = ("model", "target_args", "uka_args", "n_tokens", "temp",
@@ -790,7 +854,8 @@ def compare_baseline_doc(rep0: dict[str, dict],
         bc = base_meta.get("git_commit")
         if not bc:
             meta_diffs.append("git_commit: missing (re-record on "
-                              f"{base_ref} with --i-am-human --reason)")
+                              f"{base_ref} via --propose-baseline + human "
+                              "approve)")
         else:
             rc, _ = _git(repo, "merge-base", "--is-ancestor", bc, base_ref)
             if rc != 0:
@@ -838,29 +903,142 @@ def compare_baseline_doc(rep0: dict[str, dict],
             "quality": quality_rows(rep0, prompts, base)}
 
 
+def resolve_bound_profile(repo: Path,
+                          meta: dict) -> tuple[Path | None, str, bool]:
+    """The profile file the baseline binds runs to (UKA_HOT_PROFILE).
+    Returns (path, detail, failed); path is None when the baseline recorded
+    no profile file (vacuous binding — runs go unforced, matching record
+    time) or for unbound baselines. failed=True only when a recorded
+    profile sha256 cannot be reproduced — placement drift."""
+    if not meta.get("placement_fingerprint"):
+        return None, "baseline has no placement binding", False
+    want_sha = meta.get("profile_sha256")
+    p = meta.get("profile")
+    if not p and want_sha is None:
+        return None, "baseline bound to no profile file", False
+    cands: list[Path] = []
+    if p:
+        pp = Path(p)
+        cands.append(pp if pp.is_absolute() else repo / pp)
+    cands.append(repo / FROZEN_PROFILE)
+    seen: set[str] = set()
+    tried: list[str] = []
+    for c in cands:
+        key = str(c)
+        if key in seen:
+            continue
+        seen.add(key)
+        if not c.is_file():
+            tried.append(f"{c} (missing)")
+            continue
+        sha = sha256_hex(c.read_bytes())
+        tried.append(f"{c} sha256={sha[:12]}")
+        if want_sha is None or sha == want_sha:
+            return c, f"bound {c}", False
+    return None, ("recorded profile sha256 "
+                  f"{str(want_sha)[:12] if want_sha else '?'} matches none of: "
+                  + "; ".join(tried)), True
+
+
+def approval_state(canon_raw: bytes | None) -> dict:
+    """Anchor gate: parity is authoritative only when the human-owned
+    anchor file's sha256 equals the committed baseline's exact bytes."""
+    if canon_raw is None:
+        return {"approved": False, "detail": "no baseline bytes"}
+    try:
+        anchor = json.loads(ANCHOR_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        return {"approved": False,
+                "detail": f"no readable approval anchor {ANCHOR_PATH} ({e})"}
+    want = anchor.get("sha256") if isinstance(anchor, dict) else None
+    if not want:
+        return {"approved": False,
+                "detail": f"approval anchor {ANCHOR_PATH} lacks sha256 "
+                          "(tampered?)"}
+    got = sha256_hex(canon_raw)
+    if got != want:
+        return {"approved": False,
+                "detail": f"baseline sha256 {got[:12]} != anchor "
+                          f"{str(want)[:12]} ({ANCHOR_PATH})"}
+    return {"approved": True,
+            "detail": f"anchor-approved sha256 {got[:12]} "
+                      f"({anchor.get('approved_utc', '?')})"}
+
+
+def check_placement(base_meta: dict, rep0: dict[str, dict],
+                    bind_err: str | None) -> dict | None:
+    """Placement-drift gate: the run's hot-expert fingerprint must equal the
+    baseline's. Returns a NOT_COMPARABLE check, or None when bound."""
+    want_fp = base_meta.get("placement_fingerprint")
+    if not want_fp:
+        return {"status": "NOT_COMPARABLE",
+                "detail": "baseline has no placement binding (profile/"
+                          "fingerprint) — re-record via --propose-baseline"}
+    if bind_err:
+        return {"status": "NOT_COMPARABLE",
+                "detail": f"placement profile drift: {bind_err}"}
+    missing = sorted(p for p, r in rep0.items()
+                     if not r.get("placement_fp"))
+    if missing:
+        return {"status": "NOT_COMPARABLE",
+                "detail": "run(s) emitted no placement fingerprint: "
+                          + ", ".join(missing)}
+    drift = [f"{p}: fp {r['placement_fp']} != baseline {want_fp}"
+             for p, r in sorted(rep0.items())
+             if r["placement_fp"] != want_fp]
+    if drift:
+        return {"status": "NOT_COMPARABLE",
+                "detail": "placement fingerprint drift: " + " | ".join(drift)}
+    return None
+
+
 def check_parity(rep0: dict[str, dict], prompts: list[tuple[str, str]],
-                 canon_doc: dict | None, wrote_baseline: Path | None,
+                 canon_doc: dict | None, canon_raw: bytes | None,
+                 proposed_path: Path | None,
                  now_meta: dict, repo: Path, base_ref: str,
-                 mandatory: bool) -> dict:
+                 bind_err: str | None, mandatory: bool) -> dict:
     """Parity vs THE CANONICAL baseline (git show <base>:<CANON_BASELINE>).
     Mandatory on --full — a missing canonical baseline is a FAIL, never a
-    silent SKIP."""
-    if wrote_baseline is not None:
+    silent SKIP. Authoritative only when the approval anchor's sha256
+    matches the baseline bytes; otherwise ADVISORY (WARN). Placement drift
+    is NOT_COMPARABLE, never PASS/FAIL."""
+    if proposed_path is not None:
         return {"status": "SKIP",
-                "detail": f"baseline recorded -> {wrote_baseline} "
-                          "(human-approved; commit it on main)"}
+                "detail": f"baseline proposal -> {proposed_path} "
+                          "(promote: scripts/uka_baseline_approve.py, "
+                          "then commit v1.json on main)"}
     if canon_doc is None:
         if mandatory:
             return {"status": "FAIL",
                     "detail": f"no canonical baseline at "
                               f"{base_ref}:{CANON_BASELINE} — parity is "
-                              "mandatory on --full; record one on main "
-                              "with --write-baseline --i-am-human --reason"}
+                              "mandatory on --full; a human records one on "
+                              "main via --propose-baseline + "
+                              "scripts/uka_baseline_approve.py"}
         return {"status": "SKIP",
                 "detail": f"no canonical baseline at {base_ref}:{CANON_BASELINE}"}
-    return compare_baseline_doc(rep0, prompts, canon_doc, now_meta,
-                                repo, base_ref, check_provenance=True,
-                                source=f"{base_ref}:{CANON_BASELINE}")
+    appr = approval_state(canon_raw)
+    placement = check_placement(canon_doc.get("meta") or {}, rep0, bind_err)
+    if not appr["approved"]:
+        r = compare_baseline_doc(rep0, prompts, canon_doc, now_meta,
+                                 repo, base_ref, check_provenance=True,
+                                 source=f"{base_ref}:{CANON_BASELINE}")
+        note = ("" if placement is None
+                else " | placement: " + placement["detail"][:200])
+        return {"status": "WARN",
+                "detail": f"baseline not anchor-approved "
+                          f"({appr['detail']}) — advisory compare "
+                          f"{r['status']}: {r['detail'][:300]}{note}",
+                "approved": False}
+    if placement is not None:
+        placement["approved"] = True
+        placement["detail"] += f" [{appr['detail']}]"
+        return placement
+    r = compare_baseline_doc(rep0, prompts, canon_doc, now_meta,
+                             repo, base_ref, check_provenance=True,
+                             source=f"{base_ref}:{CANON_BASELINE}")
+    r["approved"] = True
+    return r
 
 
 def check_advisory_parity(rep0: dict[str, dict],
@@ -903,7 +1081,7 @@ def emit_verdict(tier: str, checks: dict[str, dict], extra: dict) -> int:
     print("UKA-CHECK-JSON: " + json.dumps(
         {"verdict": v, "tier": tier,
          "checks": {k: {kk: vv for kk, vv in c.items()
-                        if kk in ("status", "detail", "mode")}
+                        if kk in ("status", "detail", "mode", "approved")}
                     for k, c in checks.items()},
          **extra}, ensure_ascii=False))
     return 0 if v == "PASS" else 1
@@ -963,14 +1141,13 @@ def main(argv: list[str] | None = None) -> int:
                          "unaffected WARN-only compare)")
     ap.add_argument("--advisory-baseline", action="store_true",
                     help="mark --baseline FILE as advisory (WARN-only)")
-    ap.add_argument("--write-baseline", default=None, metavar="FILE",
-                    help=f"record rep-0 outputs into {CANON_BASELINE} — "
-                         "REFUSED without --i-am-human and --reason")
-    ap.add_argument("--i-am-human", action="store_true",
-                    help="declare a human is approving this baseline write "
-                         "(required with --write-baseline; recorded in meta)")
+    ap.add_argument("--propose-baseline", action="store_true",
+                    help=f"record rep-0 outputs into {PROPOSED_BASELINE} "
+                         f"(never {CANON_BASELINE}); a human promotes it on "
+                         "a host terminal with "
+                         "scripts/uka_baseline_approve.py")
     ap.add_argument("--reason", default="",
-                    help="human-approval reason recorded in baseline meta")
+                    help="reason recorded in the proposal's baseline meta")
     ap.add_argument("--quality-report", action="store_true",
                     help="write <out>/quality_report.json (per-prompt token "
                          "agreement / first-diff stats) for human review of "
@@ -1065,6 +1242,36 @@ def main(argv: list[str] | None = None) -> int:
     if not prompts:
         ap.error("no prompts selected")
 
+    # canonical baseline: always read from <base>'s committed copy — needed
+    # BEFORE the generation runs so the bound placement profile can be
+    # forced into every child env.
+    canon_raw = _git_show(repo, f"{args.base}:{CANON_BASELINE}")
+    canon_doc = None
+    canon_err = None
+    if canon_raw is not None:
+        try:
+            cand = json.loads(canon_raw.decode("utf-8"))
+            if cand.get("format") == BASELINE_FORMAT and isinstance(
+                    cand.get("results"), dict):
+                canon_doc = cand
+            else:
+                canon_err = f"{args.base}:{CANON_BASELINE} is not " \
+                            f"{BASELINE_FORMAT}"
+        except json.JSONDecodeError:
+            canon_err = f"{args.base}:{CANON_BASELINE} is not valid JSON"
+
+    # Placement binding: force the baseline's profile onto every run so a
+    # shared-mutable profile file can never silently rerank the hot set.
+    canon_meta = (canon_doc or {}).get("meta") or {}
+    bound_profile, bound_detail, bind_failed = \
+        resolve_bound_profile(repo, canon_meta)
+    bind_err = None
+    if bound_profile is not None:
+        print(f"[parity] UKA_HOT_PROFILE={bound_profile} ({bound_detail})")
+    elif bind_failed:
+        bind_err = bound_detail
+        print(f"[parity] placement binding failed: {bind_err}")
+
     # standard gate env first (bandit OFF — deterministic path); explicit
     # --env overrides it (e.g. --env UKA_BANDIT_SPEC=1 -> bandit mode)
     forced_env = dict(STANDARD_GATE_ENV)
@@ -1076,8 +1283,13 @@ def main(argv: list[str] | None = None) -> int:
     if "UKA_PROF" in forced_env:
         ap.error("UKA_PROF may not be forced on for the gate")
     gen_env, stripped = stripped_env(forced_env)
+    if bound_profile is not None:
+        # Not part of recorded forced_env — the binding is captured by
+        # meta.profile / profile_sha256 / placement_fingerprint instead.
+        gen_env["UKA_HOT_PROFILE"] = str(bound_profile)
     extra["stripped_inherited_env"] = stripped
     extra["forced_env"] = forced_env
+    extra["bound_profile"] = str(bound_profile) if bound_profile else None
 
     # "spec" = the config under test (--uka-args drafter flags);
     # "plain" = same prompts without them (lossless-spec reference).
@@ -1110,58 +1322,28 @@ def main(argv: list[str] | None = None) -> int:
 
     rep0 = {r["prompt"]: r for r in runs
             if r["rep"] == 0 and r["config"] == "spec"}
-    now_meta = baseline_meta(args, prompts, forced_env, stripped, repo)
-    # canonical baseline: always read from <base>'s committed copy
-    canon_raw = _git_show(repo, f"{args.base}:{CANON_BASELINE}")
-    canon_doc = None
-    canon_err = None
-    if canon_raw is not None:
-        try:
-            cand = json.loads(canon_raw.decode("utf-8"))
-            if cand.get("format") == BASELINE_FORMAT and isinstance(
-                    cand.get("results"), dict):
-                canon_doc = cand
-            else:
-                canon_err = f"{args.base}:{CANON_BASELINE} is not " \
-                            f"{BASELINE_FORMAT}"
-        except json.JSONDecodeError:
-            canon_err = f"{args.base}:{CANON_BASELINE} is not valid JSON"
+    now_meta = baseline_meta(args, prompts, forced_env, stripped, repo, rep0)
 
-    # baselines are immutable artifacts: writes need human approval flags
-    # AND must target the canonical path
-    canon_path = repo / CANON_BASELINE
-    write_refused = bool(args.write_baseline) and not (
-        args.i_am_human and args.reason)
-    wrote = None
-    if args.write_baseline and not write_refused:
-        wrote = Path(args.write_baseline).resolve()
-        if wrote != canon_path:
-            write_refused = True
-            write_err = (f"--write-baseline must target the canonical "
-                         f"path {CANON_BASELINE}, got {args.write_baseline}")
-            wrote = None
-        else:
-            wrote.parent.mkdir(parents=True, exist_ok=True)
-            doc = baseline_doc(now_meta, rep0)
-            wrote.write_text(
-                json.dumps(doc, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8")
-            print(f"[baseline] wrote {wrote} ({len(rep0)} prompt entries; "
-                  f"human-approved: {args.reason!r})")
-    if write_refused:
-        detail = ("baseline write refused: --write-baseline requires "
-                  "--i-am-human and --reason 'why' (human-approved "
-                  "updates on main only; agents may never re-baseline)")
-        if args.i_am_human and args.reason:
-            detail = f"baseline write refused: {write_err}"
-        checks["parity"] = {"status": "FAIL", "detail": detail}
-    elif canon_err:
+    # agents may only PROPOSE a baseline — the proposal is immutable (never
+    # v1.json) and only a human promotes it via uka_baseline_approve.py
+    proposed = None
+    if args.propose_baseline:
+        proposed = repo / PROPOSED_BASELINE
+        proposed.parent.mkdir(parents=True, exist_ok=True)
+        doc = baseline_doc(now_meta, rep0)
+        proposed.write_text(
+            json.dumps(doc, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8")
+        print(f"[baseline] proposal -> {proposed} ({len(rep0)} prompt "
+              f"entries; human_approved=false — promote with "
+              f"scripts/uka_baseline_approve.py)")
+    if canon_err:
         checks["parity"] = {"status": "FAIL",
                             "detail": f"corrupt canonical baseline: {canon_err}"}
     else:
         checks["parity"] = check_parity(
-            rep0, prompts, canon_doc, wrote, now_meta, repo,
-            args.base, mandatory=True)
+            rep0, prompts, canon_doc, canon_raw, proposed, now_meta, repo,
+            args.base, bind_err, mandatory=True)
 
     if args.baseline:
         if not args.advisory_baseline:

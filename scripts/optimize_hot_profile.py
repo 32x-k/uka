@@ -92,7 +92,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--trace", default="/tmp/calib_trace.csv")
     ap.add_argument("--orig", default="/tmp/qwen38_hot.bin.orig")
-    ap.add_argument("--out", default="/path/to/projects/uka/qwen38_hot.bin")
+    ap.add_argument("--out", required=True,
+                    help="output profile path — never defaults to a shared "
+                         "file; pass the learned sink "
+                         "(qwen38_hot.learned.bin) or an explicit new path")
     ap.add_argument("--n-layers", type=int, default=48)
     ap.add_argument("--n-experts", type=int, default=512)
     ap.add_argument("--hot-per-layer", type=int, default=165)

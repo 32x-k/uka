@@ -9,7 +9,10 @@ models/
 run_4mode_test.sh
 src/verify_debug_test.cpp
 .venv/
+.uka-baseline-approved
+uka-check-baseline/v1.proposed.json
 __pycache__/
 *.pyc
 uka_check_out/
 .gate-bootstrap/
+*_test_out/
