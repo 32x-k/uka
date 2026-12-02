@@ -19,8 +19,10 @@ DFLASH2=${DFLASH2:-/path/to/projects/uka/models/dflash2}
 TREE_NODES=${TREE_NODES:-16}
 N_TOKENS=${N_TOKENS:-256}
 REPS=${REPS:-2}
-LEASE_MINUTES=${LEASE_MINUTES:-180}
+LEASE_MINUTES=${LEASE_MINUTES:-60}
 RUN_TIMEOUT=${RUN_TIMEOUT:-1200}
+MANAGE_LEASE=${MANAGE_LEASE:-1}
+GPU_RUN_MODE=${GPU_RUN_MODE:-all}
 HOT_EXPERTS=${HOT_EXPERTS:-400}
 WIDTH=${UKA_TREE_JP_GRAFT_WIDTH:-1}
 MAX_NODES=${UKA_TREE_JP_GRAFT_MAX_NODES:-4}
@@ -68,11 +70,27 @@ mkdir -p "$OUT_DIR"
 cp "$PROMPTS_FILE" "$OUT_DIR/prompts.tsv"
 
 lease_acquired=0
-if [[ $DRY_RUN != 1 ]]; then
+if [[ $DRY_RUN != 1 && $MANAGE_LEASE == 1 ]]; then
     echo "[a4b] acquiring GPU lease: all for ${LEASE_MINUTES} min"
-    if ! gpu-run --lease all --for "$LEASE_MINUTES"; then
-        echo "[a4b] GPU busy or lease rejected; retry when free (no job was started)" >&2
-        exit 75
+    lease_out=$(gpu-run --lease all --for "$LEASE_MINUTES" --queue 2>&1) || lease_rc=$?
+    lease_rc=${lease_rc:-0}
+    echo "$lease_out"
+    if (( lease_rc != 0 )); then
+        ticket=$(sed -n 's/.*LEASE_TICKET \([A-Za-z0-9_-]\+\).*/\1/p' <<<"$lease_out" | head -1)
+        if [[ -z $ticket ]]; then
+            echo "[a4b] GPU lease rejected; retry when free (no job was started)" >&2
+            exit 75
+        fi
+        while true; do
+            if gpu-run --lease-wait "$ticket" --max 240; then
+                break
+            fi
+            wait_rc=$?
+            if (( wait_rc != 3 )); then
+                echo "[a4b] GPU lease wait failed rc=$wait_rc" >&2
+                exit "$wait_rc"
+            fi
+        done
     fi
     lease_acquired=1
     trap 'if [[ $lease_acquired == 1 ]]; then gpu-run --release >/dev/null 2>&1 || true; fi' EXIT
@@ -106,7 +124,7 @@ cmd=(
     --seed 42
     --common-args "${common_args[*]}"
     --env UKA_BANDIT_SPEC=0
-    --gpu-run all
+    --gpu-run "$GPU_RUN_MODE"
     --run-timeout "$RUN_TIMEOUT"
     --out "$OUT_DIR"
 )
