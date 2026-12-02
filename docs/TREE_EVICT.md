@@ -16,10 +16,10 @@ accepted-path commit.
 ## Calibration
 
 The [measured LUT](tree_evict_lut.json) uses Qwen3.8-Flash-Next EXL3 and DFlash2
-on R9700 + 8060S with INT8 KV, uniform hot placement at 360 experts per layer,
-and the frozen profile shipped in this repository. Calibration and ablation
-use the same configuration. The 400-expert configuration exhausted VRAM
-during prefill at the first nonzero context length.
+on R9700 + 8060S with INT8 KV. The points through 8K use uniform hot placement
+at 360 experts per layer and the frozen profile shipped in this repository.
+The short-context ablation uses the same configuration. The 400-expert
+configuration exhausted VRAM during prefill at the first nonzero context length.
 
 Use `UKA_TREE_EVICT_WIDE=1` with `--calibrate-tree-evict --max-seq 8448`,
 `--kv-int8 --temp 0 --hot-uniform --hot-experts 360`, and the target and DFlash2
@@ -40,6 +40,16 @@ Aggregate the saved output with
 Set `UKA_TREE_EVICT_COMPACT=1` instead and pass `--compact` to collect and
 aggregate the four-budget LUT. The executable uses the round-cost columns
 in `include/uka/tree_evict_lut.hpp`.
+
+For the compact long-context points, set `UKA_TREE_EVICT_COMPACT=1` and
+`UKA_TREE_EVICT=0` with
+`--calibrate-tree-evict --bench-prefill 131072 --max-seq 131080`,
+`--kv-int8 --temp 0 --hot-uniform --hot-experts 320`, and the same frozen
+profile. Use a long prompt with `-p`. This measures 16K, 32K, 64K and 128K
+with the same rotation and sample counts as the short grid. The sequence
+capacity includes eight slots for verification after the final prefill.
+Run `python3 scripts/tree_evict_results.py calibration --compact --long-context 131072 CALIBRATION_STDOUT`
+to aggregate the four points.
 
 ## Ablation
 
@@ -123,3 +133,29 @@ mode in the paired run (+0.57%). It selected N=2 in 46 rounds (7.69%), N=4 in
 chat prompts, throughput rose from 54.91 to 56.98 tok/s and from 48.97 to
 50.20 tok/s. The four-budget set was the fastest in this ablation. Enable it
 with `UKA_TREE_EVICT=1 UKA_TREE_EVICT_COMPACT=1`.
+
+## Long-context compact GPU results
+
+The calibration used a code-corpus prompt from the generate benchmark.
+Calibration job `6957f4dab873255c4e22b63c0affc46b`. Decode jobs
+`b880f5eb3ec99b2fe22f0d5550f7f71f` and
+`9d31aaad0cc54160d6e016e6a950fc21`. The decode prompts use the generate
+benchmark corpus and code investigation task. The 64K prompt also requests
+a direct answer and a patch to keep the completion within the measurement
+range. Both prompts use greedy decode with 320 hot experts and a 131,072-token
+capacity. Adaptive throughput pools tokens and decode time across two runs
+per mode with reversed execution order. Fixed N=8 ran once per prompt.
+
+| Context tokens | Generated tokens per run | 8K clamp tok/s | Extended LUT tok/s | Change | Fixed N=8 tok/s |
+|---:|---:|---:|---:|---:|---:|
+| 31,564 | 173 | 56.67 | 56.89 | +0.38% | 51.47 |
+| 64,160 | 256 | 40.69 | 42.21 | +3.73% | 32.33 |
+
+| Context tokens | 8K clamp N=2 / 4 / 6 / 8 (%) | Extended LUT N=2 / 4 / 6 / 8 (%) |
+|---:|---:|---:|
+| 31,564 | 2.27 / 22.73 / 13.64 / 61.36 | 4.17 / 50.00 / 6.25 / 39.58 |
+| 64,160 | 10.42 / 61.46 / 12.50 / 15.62 | 29.13 / 59.22 / 10.68 / 0.97 |
+
+All three modes produced identical output bytes and token IDs within each
+prompt. CPU and GPU tests in scope passed. GPU test job
+`55a633a987a94ec8ef2b709f2e0cf6fe`.

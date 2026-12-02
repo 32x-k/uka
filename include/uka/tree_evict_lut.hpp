@@ -45,7 +45,7 @@ inline constexpr std::array<TreeEvictCostRow<kTreeEvictWideNodes.size()>, 9> kTr
     {8192, {39.881355, 45.572190, 51.985090, 55.857357, 110.774943, 125.536434}},
 }};
 
-inline constexpr std::array<TreeEvictCostRow<kTreeEvictCompactNodes.size()>, 9> kTreeEvictCompactCosts{{
+inline constexpr std::array<TreeEvictCostRow<kTreeEvictCompactNodes.size()>, 13> kTreeEvictCompactCosts{{
     {0, {35.652187, 39.616170, 45.537470, 49.646245}},
     {1024, {37.337267, 42.173921, 49.600690, 53.752778}},
     {2048, {38.929815, 44.758612, 52.701557, 57.478008}},
@@ -55,6 +55,10 @@ inline constexpr std::array<TreeEvictCostRow<kTreeEvictCompactNodes.size()>, 9> 
     {6144, {38.138573, 43.489026, 50.890530, 56.697102}},
     {7168, {37.921182, 43.279881, 49.948413, 54.853318}},
     {8192, {36.474944, 42.171648, 48.163126, 52.093412}},
+    {16384, {44.738195, 54.414865, 65.275544, 76.065232}},
+    {32768, {43.876922, 54.693365, 68.961229, 80.592287}},
+    {65536, {46.699694, 58.824652, 72.656547, 86.227776}},
+    {131072, {53.121477, 72.522971, 93.633909, 112.319435}},
 }};
 
 inline TreeEvictSet tree_evict_set() {
