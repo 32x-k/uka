@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # GPU-free preparation script: run this only when the GPU lease lane is free.
-# It uses scripts/uka_strict_bench.py to compare baseline vs UKA_PF_GEMM_V5=1
+# It uses scripts/uka_strict_bench.py to compare UKA_PF_GEMM_V5=0 vs UKA_PF_GEMM_V5=1
 # with byte-exact generated-text parity, determinism, full-length, and env gates.
 #
 # Required env:
@@ -39,9 +39,9 @@ mkdir -p "$OUT_DIR"
 python3 "$ROOT/scripts/uka_strict_bench.py" \
     --bin "$UKA_BIN" \
     --model "$MODEL_DIR" \
-    --configs linear \
+    --config "pfv5_off | UKA_PF_GEMM_V5=0 |" \
     --config "pfv5 | UKA_PF_GEMM_V5=1 |" \
-    --baseline linear \
+    --baseline pfv5_off \
     --prompts P1 \
     --n-tokens 32 \
     --reps "$REPS" \

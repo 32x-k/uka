@@ -85,10 +85,12 @@ int main() {
     check(select_prefill_gemm_v5(TensorType::Q8_0, 256, 48, 2560) == PrefillGemmV5Path::Baseline,
           "v5 leaves Q8_0 tile8 unchanged");
 
-    // Environment parser: unset/empty/0 disable, any other value opts in.
-    check(!prefill_gemm_v5_env_enabled(nullptr), "env unset disables v5");
-    check(!prefill_gemm_v5_env_enabled(""), "env empty disables v5");
+    // Environment parser: v5 is default-on; 0/off/false explicitly disable it.
+    check(prefill_gemm_v5_env_enabled(nullptr), "env unset enables v5 by default");
+    check(prefill_gemm_v5_env_enabled(""), "env empty keeps v5 enabled");
     check(!prefill_gemm_v5_env_enabled("0"), "env 0 disables v5");
+    check(!prefill_gemm_v5_env_enabled("off"), "env off disables v5");
+    check(!prefill_gemm_v5_env_enabled("false"), "env false disables v5");
     check(prefill_gemm_v5_env_enabled("1"), "env 1 enables v5");
     check(prefill_gemm_v5_env_enabled("true"), "env non-zero text enables v5");
 

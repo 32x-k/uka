@@ -1,5 +1,7 @@
 #pragma once
 
+#include "uka/env_flags.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cstdlib>
@@ -73,15 +75,13 @@ inline constexpr double kTreeEvictN1DraftMs = 2.5;
 inline TreeEvictSet tree_evict_set() {
     if (const char* wide = std::getenv("UKA_TREE_EVICT_WIDE"); wide && std::string_view(wide) == "1")
         return TreeEvictSet::Wide;
-    if (const char* compact = std::getenv("UKA_TREE_EVICT_COMPACT");
-        compact && std::string_view(compact) == "1")
-        return TreeEvictSet::Compact;
-    return TreeEvictSet::Legacy;
+    if (!env_flag_default_on(std::getenv("UKA_TREE_EVICT_COMPACT")))
+        return TreeEvictSet::Legacy;
+    return TreeEvictSet::Compact;
 }
 
 inline bool tree_evict_n1_allowed() {
-    const char* value = std::getenv("UKA_TREE_EVICT_ALLOW_N1");
-    return value && std::string_view(value) == "1";
+    return env_flag_default_on(std::getenv("UKA_TREE_EVICT_ALLOW_N1"));
 }
 
 inline std::span<const int> tree_evict_verify_nodes(TreeEvictSet set) {
@@ -104,8 +104,7 @@ inline std::span<const int> tree_evict_nodes(TreeEvictSet set) {
 }
 
 inline bool tree_evict_requested() {
-    const char* value = std::getenv("UKA_TREE_EVICT");
-    return value && std::string_view(value) == "1";
+    return env_flag_default_on(std::getenv("UKA_TREE_EVICT"));
 }
 
 template <size_t Width, size_t Rows>

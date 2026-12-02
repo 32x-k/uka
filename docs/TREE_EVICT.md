@@ -1,10 +1,15 @@
 # DFlash2 EVICT tree budgets
 
-Set `UKA_TREE_EVICT=1` with EXL3, DFlash2, and greedy decoding. The engine
+`UKA_TREE_EVICT` is enabled by default when DForkTree tree speculation is
+in use with EXL3, DFlash2, and greedy decoding; set `UKA_TREE_EVICT=0` to
+disable adaptive eviction. The default-on policy does not enable tree
+speculation by itself, while an explicit `UKA_TREE_EVICT=1` retains the
+legacy auto-enable behavior. The engine
 draws one block of draft marginals per round, builds the existing DForkTree
-proposals for budgets 4, 6, and 8 by default. Add `UKA_TREE_EVICT_WIDE=1`
-to use budgets 2, 4, 6, 8, 10, and 12, or `UKA_TREE_EVICT_COMPACT=1` to use
-budgets 2, 4, 6, and 8. The engine chooses the greatest estimated
+proposals for compact budgets 2, 4, 6, and 8 by default. Add
+`UKA_TREE_EVICT_WIDE=1` to use budgets 2, 4, 6, 8, 10, and 12, or set
+`UKA_TREE_EVICT_COMPACT=0` to use the legacy budgets 4, 6, and 8. The engine
+chooses the greatest estimated
 `(1 + sum of non-root reach probabilities) / round_ms`. Each reach estimate
 multiplies the parent's reach by the current DFlash2 marginal for the child
 token, using a conditional-independence approximation. The estimator ignores
@@ -13,14 +18,15 @@ and the endpoint values outside the calibrated range. Ties favor the smaller
 budget. The selected tree goes through the existing target verifier and
 accepted-path commit.
 
-Set `UKA_TREE_EVICT_ALLOW_N1=1` to prepend an opt-in N=1 fallback to the
-candidate sets. N=1 has an expected acceptance of exactly one token and is
-charged the context-dependent Plain M=1 decode cost plus the DFlash2 draft
-cost. When it wins, the round skips tree verification and commits one token
-through the full-layer dual-GPU M=1 graph path, including the hidden-state
-tap needed by the next DFlash2 draft. Unset or `0` leaves the candidate
-sets, pre-captured budgets, calibration, verification, and output behavior
-unchanged.
+`UKA_TREE_EVICT_ALLOW_N1` is enabled by default and prepends an N=1 fallback
+to the candidate sets. N=1 has an expected acceptance of exactly one token
+and is charged the context-dependent Plain M=1 decode cost plus the DFlash2
+draft cost. When it wins, the round skips tree verification and commits one
+token through the full-layer dual-GPU M=1 graph path, including the
+hidden-state tap needed by the next DFlash2 draft. Set
+`UKA_TREE_EVICT_ALLOW_N1=0` to remove the fallback while leaving the rest of
+the candidate sets, pre-captured budgets, calibration, verification, and
+output behavior unchanged.
 
 Set `UKA_TREE_SEQUOIA=1` to replace only the tree-shape proposal with the
 Sequoia-style asymmetric depth-by-width dynamic program. The DP uses the same

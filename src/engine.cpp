@@ -1,4 +1,5 @@
 #include "uka/engine.hpp"
+#include "uka/env_flags.hpp"
 #include "uka/dfly2_draft.hpp"
 #include "uka/dfly2_export.hpp"
 #include "uka/direct_reader.hpp"
@@ -2130,8 +2131,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
 }
 
 static bool gdn_decode_fuse_io() {
-    const char* flag = std::getenv("UKA_GDN_DECODE_FUSE_IO");
-    return flag && std::strcmp(flag, "1") == 0;
+    return env_flag_default_on(std::getenv("UKA_GDN_DECODE_FUSE_IO"));
 }
 
 void UkaEngine::record_layer_pre(int l, hipStream_t ps, bool sparse, bool fused_m1) {
@@ -6441,13 +6441,16 @@ bool UkaEngine::load_dflash2(const std::string& dflash2_dir, int n_draft, std::s
         if (t <= dflash2_n_draft_ + 1 && !v_graphs_[t].ready) build_verify_graphs(t);
     }
 
-    // Optional DForkTree speculative decoding: UKA_TREE_SPEC=1 enables it,
-    // UKA_TREE_NODES sets the total node budget incl. root (default 8).
-    if (std::getenv("UKA_TREE_SPEC") || tree_evict_requested()) {
+    // Optional DForkTree speculative decoding: UKA_TREE_SPEC=1 or explicit
+    // UKA_TREE_EVICT=1 enables it; UKA_TREE_NODES sets the node budget (default 8).
+    const bool tree_spec_env = std::getenv("UKA_TREE_SPEC") != nullptr;
+    const bool evict_auto_env = std::getenv("UKA_TREE_EVICT") != nullptr &&
+                                tree_evict_requested();
+    if (tree_spec_env || evict_auto_env) {
         const char* tn = std::getenv("UKA_TREE_NODES");
         std::string terr;
         if (!set_tree_spec(tn ? std::atoi(tn) : 8, terr)) {
-            if (tree_evict_requested()) { err = terr; return false; }
+            if (evict_auto_env) { err = terr; return false; }
             std::fprintf(stderr, "[uka] tree-spec disabled: %s\n", terr.c_str());
         }
     }
@@ -7726,7 +7729,7 @@ bool UkaEngine::set_tree_spec(int nodes, std::string& err) {
     dp.beam_width = kMaxTreeNodes - 1; // W >= B keeps the top-B selection exact
     dp.max_forks  = kMaxTreeNodes - 1;
     dp.selector_gamma = 0.0;
-    if (const char* on = std::getenv("UKA_TREE_SELECTOR"); on && std::string_view(on) == "1") {
+    if (env_flag_default_on(std::getenv("UKA_TREE_SELECTOR"))) {
         const char* value = std::getenv("UKA_TREE_SELECTOR_GAMMA");
         char* end = nullptr;
         const float gamma = value ? std::strtof(value, &end) : 0.5f;

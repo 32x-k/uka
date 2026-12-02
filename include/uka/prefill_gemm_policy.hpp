@@ -1,5 +1,6 @@
 #pragma once
 
+#include "uka/env_flags.hpp"
 #include "uka/quant.hpp"
 
 namespace uka::kernels {
@@ -47,7 +48,7 @@ inline constexpr bool prefill_gemm_v5_dense_type(TensorType type) {
     return type == TensorType::BF16 || type == TensorType::F32;
 }
 
-// v5 keeps the baseline as the default.  The experimental dense path uses:
+// v5 is enabled by default (UKA_PF_GEMM_V5=0 opts out).  The dense path uses:
 //   * skinny-N matrices that would pad the 128-wide tile (notably N=320) on
 //     the narrower 64x64 WMMA tile for more CTAs and no padding waste (the K
 //     reduction order is unchanged);
@@ -71,7 +72,7 @@ inline constexpr PrefillGemmV5Path select_prefill_gemm_v5(
 }
 
 inline constexpr bool prefill_gemm_v5_env_enabled(const char* value) {
-    return value != nullptr && value[0] != '\0' && value[0] != '0';
+    return env_flag_default_on(value);
 }
 
 } // namespace uka::kernels

@@ -47,12 +47,28 @@ void compact_env() {
     unsetenv("UKA_TREE_EVICT_WIDE");
 }
 
+void test_default_on_envs() {
+    unsetenv("UKA_TREE_EVICT_WIDE");
+    unsetenv("UKA_TREE_EVICT_COMPACT");
+    unsetenv("UKA_TREE_EVICT");
+    check(uka::tree_evict_set() == TreeEvictSet::Compact,
+          "unset EVICT_COMPACT selects compact candidates by default");
+    check(uka::tree_evict_requested(), "unset EVICT enables adaptive eviction by default");
+    setenv("UKA_TREE_EVICT_COMPACT", "0", 1);
+    check(uka::tree_evict_set() == TreeEvictSet::Legacy,
+          "EVICT_COMPACT=0 restores the legacy candidate set");
+    setenv("UKA_TREE_EVICT", "0", 1);
+    check(!uka::tree_evict_requested(), "EVICT=0 disables adaptive eviction");
+    unsetenv("UKA_TREE_EVICT");
+}
+
 void test_candidate_sets() {
     compact_env();
     unsetenv("UKA_TREE_EVICT_ALLOW_N1");
     auto nodes = uka::tree_evict_nodes(TreeEvictSet::Compact);
-    check(nodes.size() == 4 && nodes[0] == 2 && nodes[1] == 4 && nodes[2] == 6 && nodes[3] == 8,
-          "unset ALLOW_N1 keeps compact candidates unchanged");
+    check(nodes.size() == 5 && nodes[0] == 1 && nodes[1] == 2 && nodes[2] == 4 &&
+          nodes[3] == 6 && nodes[4] == 8,
+          "unset ALLOW_N1 enables the compact N=1 fallback by default");
     setenv("UKA_TREE_EVICT_ALLOW_N1", "0", 1);
     nodes = uka::tree_evict_nodes(TreeEvictSet::Compact);
     check(nodes.size() == 4 && nodes[0] == 2,
@@ -116,6 +132,7 @@ void test_opt_in_off_invariance() {
 } // namespace
 
 int main() {
+    test_default_on_envs();
     test_candidate_sets();
     test_n1_cost();
     test_low_confidence_selects_n1();
