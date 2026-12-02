@@ -218,6 +218,14 @@ add_executable(uka-draft-calib-test src/draft_calib_test.cpp)
 target_include_directories(uka-draft-calib-test PRIVATE include)
 target_compile_options(uka-draft-calib-test PRIVATE -O3 -Wall -Wextra -Werror)
 
+add_executable(uka-tokenizer-test src/tokenizer_test.cpp src/tokenizer.cpp)
+target_include_directories(uka-tokenizer-test PRIVATE include)
+target_compile_options(uka-tokenizer-test PRIVATE -O3 -march=native -Wall -Wextra -Werror)
+
+add_executable(uka-tokenizer-bench src/tokenizer_bench.cpp src/tokenizer.cpp)
+target_include_directories(uka-tokenizer-bench PRIVATE include)
+target_compile_options(uka-tokenizer-bench PRIVATE -O3 -march=native -Wall -Wextra -Werror)
+
 # CPU-only HTTP test fixture with real tokenization and stubbed model execution.
 add_executable(uka-server-cpu-fixture
     src/server_cpu_fixture.cpp src/server.cpp src/tokenizer.cpp src/direct_reader.cpp
