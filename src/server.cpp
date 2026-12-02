@@ -785,15 +785,6 @@ int run_http_server(UkaEngine& engine, const ServerConfig& cfg) {
             send_http_json(cfd, 200, "OK", resp);
         }
 
-        // UKA_PREFIX_CHECKPOINT=1 / UKA_CKPT_AUTOSAVE=1: also snapshot
-        // prompt+generated state so the next multi-turn request prefix-matches
-        // (committed tokens = prompt + reply).
-        if (ckpt_autosave && client_alive) {
-            std::string ck_err;
-            if (!engine.save_checkpoint("", ck_err, next_tok, !vis_injs.empty())) {
-                std::fprintf(stderr, "[uka-server] checkpoint save failed: %s\n", ck_err.c_str());
-            }
-        }
 
         std::fprintf(stderr, "[uka-server] #%llu POST /v1/chat/completions | prompt=%d (cache_hit=%d) | gen=%d | pf=%.0fms | dec=%.2f tok/s | stream=%d\n",
                      static_cast<unsigned long long>(req_seq), prompt_tokens, cache_hit, generated, pf_ms, tok_s, stream ? 1 : 0);

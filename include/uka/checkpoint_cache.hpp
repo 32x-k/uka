@@ -54,6 +54,7 @@ struct SequenceCheckpoint {
     bool kv_int8 = false;            // KV blobs were dumped from --kv-int8 layout
     int32_t next_token_hint = -1;    // prediction after the last token (-1 = unknown)
     int dflash_ctx_next = -1;        // DFlash2 committed high-water mark (-1 = no drafter state)
+    bool continuation_safe = true;
     std::vector<CheckpointBlob> blobs;
 
     // Bookkeeping maintained by CheckpointStore.
@@ -126,6 +127,12 @@ public:
     // Touches the winner for LRU. Returns nullptr when nothing matches.
     const SequenceCheckpoint* best_prefix_match(const std::vector<int32_t>& prompt,
                                                 size_t& out_hit) {
+        return best_prefix_match_aligned(prompt, out_hit, 0);
+    }
+
+    const SequenceCheckpoint* best_prefix_match_aligned(const std::vector<int32_t>& prompt,
+                                                        size_t& out_hit,
+                                                        int continuation_alignment) {
         out_hit = 0;
         const auto keys = radix_terminal_keys(prompt);
         for (auto kit = keys.rbegin(); kit != keys.rend(); ++kit) {
@@ -135,7 +142,11 @@ public:
             if (ck.had_vision) continue;
             const size_t n = ck.tokens.size();
             if (n == 0 || n > prompt.size()) continue;
-            if (n == prompt.size() && ck.next_token_hint < 0) continue;
+            const bool exact = (n == prompt.size());
+            if (!ck.continuation_safe) continue;
+            if (exact && ck.next_token_hint < 0) continue;
+            if (!exact && continuation_alignment > 0 &&
+                (ck.cur_pos % continuation_alignment) != 0) continue;
             ck.last_used = ++tick_;
             out_hit = n;
             return &ck;

@@ -2846,7 +2846,30 @@ bool UkaEngine::ckpt_h2d(void* dst_dev, const uint8_t* src_host, size_t bytes, h
     return true;
 }
 
-bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int32_t next_token_hint, bool had_vision) {
+int UkaEngine::prefill_checkpoint_alignment() const {
+    if (exl3_) return 512;
+    return (max_seq_ <= 65536) ? 4096 : 1024;
+}
+
+void UkaEngine::maybe_save_aligned_prefill_checkpoint(int abs_end_pos, bool had_vision) {
+    static const bool enabled = []() {
+        const char* e = std::getenv("UKA_CKPT_AUTOSAVE");
+        const char* p = std::getenv("UKA_PREFIX_CHECKPOINT");
+        return (e && e[0] == '1') || (p && p[0] == '1');
+    }();
+    if (!enabled) return;
+    const int alignment = prefill_checkpoint_alignment();
+    if (alignment <= 0 || abs_end_pos <= 0 || (abs_end_pos % alignment) == 0) return;
+    const int target = (abs_end_pos / alignment) * alignment;
+    if (target <= 0 || cur_pos_ != target) return;
+    std::string ck_err;
+    if (!save_checkpoint("", ck_err, -1, had_vision)) {
+        std::fprintf(stderr, "[uka] aligned prefill checkpoint save failed: %s\n", ck_err.c_str());
+    }
+}
+
+bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int32_t next_token_hint,
+                                bool had_vision, bool continuation_safe) {
     if (layers_.empty()) {
         err = "save_checkpoint requires a loaded model";
         return false;
@@ -2880,6 +2903,7 @@ bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int
     ck.had_vision = had_vision;
     ck.kv_int8 = kv_int8_;
     ck.next_token_hint = next_token_hint;
+    ck.continuation_safe = continuation_safe;
 
     char name[64];
     // Contiguous single-tensor dump
@@ -3462,7 +3486,8 @@ bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& full_prompt_id
     // exact prompt match with a recorded next-token hint needs no prefill at all.
     if (!has_vis) {
         size_t ck_hit = 0;
-        const SequenceCheckpoint* ck = ckpt_store_.best_prefix_match(full_prompt_ids, ck_hit);
+        const SequenceCheckpoint* ck = ckpt_store_.best_prefix_match_aligned(
+            full_prompt_ids, ck_hit, prefill_checkpoint_alignment());
         if (ck && ck_hit > live_hit) {
             const int32_t hint = ck->next_token_hint;
             if (!restore_checkpoint_state_(*ck, err)) return false;
@@ -4075,6 +4100,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
 
     const int n_tot = static_cast<int>(token_ids.size());
     const int max_T = std::min(kMaxChunk, n_tot);
+    const int abs_end_pos = cur_pos_ + n_tot;
 
     hipSetDevice(rt_.primary().id);
     hipStream_t ps = rt_.primary_stream();
@@ -4619,6 +4645,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
             dfork_.pmi().add_tokens(token_ids.data() + offset, T);
 
         if (suffix_drafter_) suffix_drafter_->append_tokens(token_ids.data() + offset, T);
+        maybe_save_aligned_prefill_checkpoint(abs_end_pos, vis_injs && !vis_injs->empty());
 
         // On the final chunk, copy the last token's R[4, H] into d_R_ and run LM Head -> Argmax/Sample!
         if (offset + T >= n_tot) {
@@ -4672,6 +4699,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
     constexpr int kMaxChunk = 512;
     const int n_tot    = static_cast<int>(token_ids.size());
     const int max_T    = std::min(kMaxChunk, n_tot);
+    const int abs_end_pos = cur_pos_ + n_tot;
     const int qk       = Sd * h_k;
     const int Cexp     = 3 * V; // expanded per-token GDN layout [q(h_v) | k(h_v) | v(h_v)]
 
@@ -5951,6 +5979,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             dfork_.pmi().add_tokens(token_ids.data() + offset, T);
 
         if (suffix_drafter_) suffix_drafter_->append_tokens(token_ids.data() + offset, T);
+        maybe_save_aligned_prefill_checkpoint(abs_end_pos, false);
 
         // On the final chunk, copy the last token's R[4, H] into d_R_ and run LM Head -> Argmax/Sample!
         if (offset + T >= n_tot) {

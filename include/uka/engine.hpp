@@ -147,7 +147,8 @@ public:
     // prefix. `next_token_hint` preserves the post-prefill prediction so an exact
     // prompt match can skip prefill entirely. RAM budget: UKA_CKPT_MAX_MB (default
     // 8192) / UKA_CKPT_MAX_SLOTS (default 8); exceeding entries are LRU-evicted.
-    bool save_checkpoint(const std::string& key, std::string& err, int32_t next_token_hint = -1, bool had_vision = false);
+    bool save_checkpoint(const std::string& key, std::string& err, int32_t next_token_hint = -1,
+                         bool had_vision = false, bool continuation_safe = true);
 
     // Optional Vision Encoder (Qwen3-VL / Qwen3.8-Flash-Next mmproj GGUF -> UKA_Q8 on R9700 VRAM!)
     bool load_vision(const std::string& mmproj_gguf_path, std::string& err);
@@ -314,6 +315,8 @@ private:
     bool ckpt_d2h(uint8_t* dst_host, const void* src_dev, size_t bytes, hipStream_t ps, std::string& err);
     bool ckpt_h2d(void* dst_dev, const uint8_t* src_host, size_t bytes, hipStream_t ps, std::string& err);
     bool restore_checkpoint_state_(const SequenceCheckpoint& ck, std::string& err);
+    int prefill_checkpoint_alignment() const;
+    void maybe_save_aligned_prefill_checkpoint(int abs_end_pos, bool had_vision);
 
     // Global weights on R9700 VRAM
     DeviceTensor w_token_embd_;

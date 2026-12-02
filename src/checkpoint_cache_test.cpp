@@ -239,6 +239,46 @@ void test_radix_copy_on_write_and_branch_isolation() {
           "off store never changes prefix behavior");
 }
 
+void test_aligned_continuation_match() {
+    CheckpointStore store;
+    store.put(make_ckpt("aligned", {1, 2, 3, 4}));
+    store.put(make_ckpt("unaligned", {1, 2, 3, 4, 5}));
+    const std::vector<int32_t> prompt{1, 2, 3, 4, 5, 6};
+
+    size_t hit = 0;
+    const SequenceCheckpoint* best = store.best_prefix_match(prompt, hit);
+    check(best != nullptr && best->key == "unaligned" && hit == 5,
+          "legacy lookup still picks the longest prefix");
+
+    best = store.best_prefix_match_aligned(prompt, hit, 4);
+    check(best != nullptr && best->key == "aligned" && hit == 4,
+          "aligned lookup skips unaligned partial continuations");
+
+    auto exact = make_ckpt("exact-unaligned", prompt);
+    exact.next_token_hint = 77;
+    store.put(exact);
+    best = store.best_prefix_match_aligned(prompt, hit, 4);
+    check(best != nullptr && best->key == "exact-unaligned" && hit == 6,
+          "exact matches remain eligible without chunk alignment");
+
+    CheckpointStore miss;
+    miss.put(make_ckpt("unaligned-only", {1, 2, 3, 4, 5}));
+    check(miss.best_prefix_match_aligned(prompt, hit, 4) == nullptr && hit == 0,
+          "unaligned partial checkpoint is not used lossily");
+
+    auto decode_produced = make_ckpt("decode-produced", {1, 2, 3, 4});
+    decode_produced.continuation_safe = false;
+    CheckpointStore unsafe;
+    unsafe.put(decode_produced);
+    check(unsafe.best_prefix_match_aligned(prompt, hit, 4) == nullptr && hit == 0,
+          "decode-produced checkpoint is not used for strict continuations");
+    auto unsafe_exact = make_ckpt("decode-produced-exact", prompt, 0, 99);
+    unsafe_exact.continuation_safe = false;
+    unsafe.put(unsafe_exact);
+    check(unsafe.best_prefix_match_aligned(prompt, hit, 4) == nullptr && hit == 0,
+          "decode-produced exact checkpoint is not assumed lossless");
+}
+
 void test_hash() {
     const std::vector<int32_t> a{1, 2, 3};
     const std::vector<int32_t> b{1, 2, 4};
@@ -256,6 +296,7 @@ int main() {
     test_prefix_match();
     test_lru_eviction();
     test_radix_copy_on_write_and_branch_isolation();
+    test_aligned_continuation_match();
     test_hash();
     std::printf("checkpoint_cache_test: all tests passed\n");
     return 0;

@@ -95,6 +95,7 @@ def server_cmd(args: argparse.Namespace, port: int) -> list[str]:
         "--dflash2", args.dflash2,
         "--dflash2-drafts", str(args.drafts),
         "--tree-spec", str(args.tree_nodes),
+        "--hot-experts", str(args.hot_experts),
         "--kv-int8",
         "--max-seq", str(args.max_seq),
         "--no-save-profile",
@@ -240,6 +241,8 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--drafts", type=int, default=7)
     ap.add_argument("--tree-nodes", type=int, default=8)
+    ap.add_argument("--hot-experts", type=int, default=360,
+                    help="per-layer hot-expert slots; 360 leaves R9700 room for DFlash2 and 128K KV")
     ap.add_argument("--gpu-run", choices=["none", "r9700", "all"], default="all")
     ap.add_argument("--gpu-timeout", type=int, default=14400)
     ap.add_argument("--port", type=int, default=18600)

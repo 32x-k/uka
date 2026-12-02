@@ -35,7 +35,7 @@ bool UkaEngine::forward_token(int32_t, int32_t& next, std::string&, bool) {
     next = tok_.eos_id();
     return true;
 }
-bool UkaEngine::save_checkpoint(const std::string&, std::string&, int32_t, bool) { std::abort(); }
+bool UkaEngine::save_checkpoint(const std::string&, std::string&, int32_t, bool, bool) { std::abort(); }
 bool UkaEngine::speculative_step(int32_t, std::vector<int32_t>&, int&, int&, std::string&) { std::abort(); }
 bool VisionEncoder::encode_image_bytes(const uint8_t*, size_t, std::vector<float>&, int&, hipStream_t,
                                       std::string&) { std::abort(); }
