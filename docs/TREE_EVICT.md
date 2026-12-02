@@ -13,6 +13,14 @@ and the endpoint values outside the calibrated range. Ties favor the smaller
 budget. The selected tree goes through the existing target verifier and
 accepted-path commit.
 
+Set `UKA_TREE_SEQUOIA=1` to replace only the tree-shape proposal with the
+Sequoia-style asymmetric depth-by-width dynamic program. The DP uses the same
+DFlash2 per-position top-k marginals, removes duplicate sibling tokens, keeps
+every tree prefix-closed within the candidate budget, and maximizes the same
+reach-probability objective. Unset, `0`, or any other value keeps the legacy
+DForkTree builder bit-identically. Verification, ancestor masks, rollback, and
+accepted-path commit are unchanged.
+
 ## Calibration
 
 The [measured LUT](tree_evict_lut.json) uses Qwen3.8-Flash-Next EXL3 and DFlash2

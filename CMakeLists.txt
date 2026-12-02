@@ -60,6 +60,7 @@ add_library(uka_core STATIC
     src/mtp.cpp
     src/dflash2.cpp
     src/dforktree.cpp
+    src/sequoia_tree.cpp
     src/tree_spec.cpp
     src/targetrows_unispec.cpp
     src/suffix_tree.cpp
@@ -133,6 +134,12 @@ target_compile_options(uka-bandit-test PRIVATE -O3 -Wall -Wextra)
 add_executable(uka-dforktree-test src/dforktree_test.cpp src/dforktree.cpp src/tree_spec.cpp)
 target_include_directories(uka-dforktree-test PRIVATE include)
 target_compile_options(uka-dforktree-test PRIVATE -O3 -Wall -Wextra -Werror)
+
+# Sequoia-style asymmetric depth x width tree DP CPU oracle test
+add_executable(uka-sequoia-tree-test
+    src/sequoia_tree_test.cpp src/sequoia_tree.cpp src/dforktree.cpp src/tree_spec.cpp)
+target_include_directories(uka-sequoia-tree-test PRIVATE include)
+target_compile_options(uka-sequoia-tree-test PRIVATE -O3 -Wall -Wextra -Werror)
 
 # Expert-aware speculation (ExpertSet/TemporalRoutingTracker/DForkTree penalty) CPU test
 add_executable(uka-expert-aware-test src/expert_aware_spec_test.cpp src/dforktree.cpp src/tree_spec.cpp)
