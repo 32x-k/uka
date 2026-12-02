@@ -4636,6 +4636,16 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
         const char* e = std::getenv("UKA_NO_EXL3_PF_GPU_MOE");
         return !(e && e[0] == '1');
     }();
+    // UKA_EXL3_PF_COLD_LOCAL=0 restores the original pair exchange.
+    // Mode 1 reduces cold expert rows on the helper and changes FP32 sum order.
+    // Mode 2 (default) stages inputs per token and preserves expert sum order.
+    enum class ColdExchange { Legacy, LocalSum, Ordered };
+    static const ColdExchange cold_exchange = []() {
+        const char* e = std::getenv("UKA_EXL3_PF_COLD_LOCAL");
+        if (e && e[0] == '0') return ColdExchange::Legacy;
+        if (e && e[0] == '1') return ColdExchange::LocalSum;
+        return ColdExchange::Ordered;
+    }();
     if (gpu_moe_enabled && !pf_ev_router_[0]) {
         for (int g = 0; g < 2; ++g) {
             hipEventCreateWithFlags(&pf_ev_router_[g], hipEventDisableTiming);
@@ -4761,6 +4771,9 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
         const int n_mb = use_asap ? 2 : 1;
         const int mb_T[2] = {use_asap ? T / 2 : T, use_asap ? T - T / 2 : 0};
         const int mb_base[2] = {0, mb_T[0]};
+        // Fixed offsets keep the exchange generations disjoint even if the
+        // final chunk has a different size.
+        const size_t exchange_row[2] = {0, size_t(max_T / 2)};
 
         const Exl3MoeMeta lay_meta{int(max_pairs), max_T,
                                    int(max_pairs) / 16 + n_exp,
@@ -4774,6 +4787,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
         struct PfPending {
             int mb = 0, mgen = 0, layer = -1, off = 0, T = 0;
             bool active = false, has_cold = false, cold_two = false, p2p = false;
+            ColdExchange exchange = ColdExchange::Legacy;
         } pending{};
         auto finish_pending = [&]() {
             if (!pending.active) return;
@@ -4787,15 +4801,19 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                                         d_meta_p + lay_meta.o_w());
             if (pending.has_cold) {
                 hipStreamWaitEvent(ps, pf_ev_cold_[g], 0);
-                if (pending.cold_two)
+                if (pending.cold_two && pending.exchange != ColdExchange::LocalSum)
                     hipStreamWaitEvent(ps, pf_ev_cold2_[g], 0);
             }
             pf_mark(pf_ev_cw);
             float* f_sh_out = b_sh_out + size_t(pending.off) * H;
-            launch_exl3_moe_scatter(pending.p2p ? S.exl3_perm_out + pb * H
-                                                : to_d0(sh_perm_out + pb * H),
-                                    S.exl3_perm_out, p_hdr, p_off, p_list,
-                                    p_w, pending.T, H, b_hot_out, ps);
+            const float* cold_out = pending.p2p ? S.exl3_perm_out + pb * H
+                                               : to_d0(sh_perm_out + pb * H);
+            if (pending.exchange == ColdExchange::LocalSum)
+                cold_out = pending.has_cold ? to_d0(sh_moe_out + exchange_row[g] * H)
+                                            : nullptr;
+            launch_exl3_moe_scatter(cold_out, S.exl3_perm_out, p_hdr, p_off, p_list,
+                                    p_w, pending.T, H, b_hot_out, ps,
+                                    pending.exchange == ColdExchange::LocalSum);
             kernels::launch_add_fp32_to_fp32(f_sh_out, b_hot_out,
                                              size_t(pending.T) * H, ps);
             kernels::launch_gr_write_batch(b_R + size_t(pending.off) * hc_dim,
@@ -5260,6 +5278,9 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                 // GPU gather: hot slots -> VRAM. With peer access the 8060S
                 // gathers its own cold rows from b_xfp16; without it this one
                 // kernel covers cold -> pinned as well.
+                const ColdExchange exchange = !p2p_ok && rt_.has_helper()
+                    ? cold_exchange : ColdExchange::Legacy;
+                const bool cold_local = exchange != ColdExchange::Legacy;
                 const int g0 = p2p_ok ? pc : 0;
                 const size_t pb = mb ? max_pairs : 0; // this mb's pinned generation base
                 if (!p2p_ok) {
@@ -5268,7 +5289,24 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     hipStreamWaitEvent(ps, pf_ev_cold_[mb], 0);
                     hipStreamWaitEvent(ps, pf_ev_cold2_[mb], 0);
                 }
-                if (gpu_meta || P - g0 > 0)
+                const int pair_capacity = int(mb ? cap_pairs : max_pairs);
+                __half* exchange_x = sh_x_fp16 + exchange_row[mb] * H;
+                if (cold_local && (pc > 0 || gpu_meta)) {
+                    if (!exl3_status(hipMemcpyAsync(exchange_x, f_xfp16,
+                            size_t(fT) * H * sizeof(__half), hipMemcpyDeviceToHost, ps), err))
+                        return false;
+                    // The device builder keeps these tables in VRAM. Copy
+                    // only the prefix consumed by helper gather and reduce.
+                    if (gpu_meta && !exl3_status(hipMemcpyAsync(sh_meta_g, d_meta_g,
+                            size_t(exchange == ColdExchange::LocalSum ? lay.o_off() + fT + 1 : lay.mp) *
+                                sizeof(int32_t), hipMemcpyDeviceToHost, ps), err))
+                        return false;
+                    launch_exl3_moe_gather(reinterpret_cast<const _Float16*>(f_xfp16),
+                                           d_src, nullptr,
+                                           reinterpret_cast<_Float16*>(S.exl3_perm_x),
+                                           d_hdr, 0, gpu_meta ? pair_capacity : P, H, ps,
+                                           true);
+                } else if (gpu_meta || P - g0 > 0)
                     launch_exl3_moe_gather(reinterpret_cast<const _Float16*>(f_xfp16), d_src,
                                            reinterpret_cast<_Float16*>(to_d0(sh_perm_x + pb * H)),
                                            reinterpret_cast<_Float16*>(S.exl3_perm_x), d_hdr, g0,
@@ -5316,9 +5354,12 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     const int32_t* cgrp  = to_d1(m_grp);
                     const int32_t* cpath = to_d1(m_path);
                     const int32_t* cbta  = to_d1(m_cbta);
-                    const int32_t* ccpa  = to_d1(m_ccpa);
-                    const int32_t* ccta  = to_d1(m_cta);
-                    const int32_t* cfta  = to_d1(m_cfta);
+                    // Both builders emit only cbta tasks for grouped cold
+                    // experts. Skip the empty tiled and split-K dispatches
+                    // while retaining the old launch sequence in legacy mode.
+                    const int32_t* ccpa  = cold_local ? nullptr : to_d1(m_ccpa);
+                    const int32_t* ccta  = cold_local ? nullptr : to_d1(m_cta);
+                    const int32_t* cfta  = cold_local ? nullptr : to_d1(m_cfta);
                     const Exl3Expert* cexp = to_d1(sh_exp_g);
                     const int32_t* chdr  = to_d1(m_hdr_p);
                     if (grouped_cold) {
@@ -5351,21 +5392,32 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                         // split/counts from hdr and self-prune, so the host
                         // needs no routing data (mode 0 = [0, sp or pc),
                         // mode 1 = [sp, pc)).
+                        // Grouped prep can read the token rows directly.
+                        // Per-slice GEMMs still need contiguous gathered rows.
+                        const int32_t* token_src = cold_local && (gpu_meta || cold_psl.empty())
+                            ? to_d1(m_src) : nullptr;
+                        const __half* gate_up_x = token_src ? to_d1(exchange_x) : cx;
                         auto cold_chunk = [&](int mode, __half* cxr_, int pid,
                                               hipStream_t s2, bool mark) -> hipError_t {
+                            if (cold_local && !token_src)
+                                launch_exl3_moe_cold_gather(
+                                    reinterpret_cast<const _Float16*>(to_d1(exchange_x)),
+                                    to_d1(m_src),
+                                    reinterpret_cast<_Float16*>(to_d1(sh_perm_x + pb * H)),
+                                    chdr, mode, pair_capacity, H, s2);
                             hipError_t st = launch_exl3_pf_moe_stage(
                                 cexp, cgrp, cpath, chdr, mode, nullptr, cbta,
                                 ccpa, ccta, cfta, int(max_pairs), n_exp, 0,
                                 FFN, H,
-                                reinterpret_cast<const _Float16*>(cx),
-                                reinterpret_cast<_Float16*>(cxr_), cg, s2, pid, 64);
+                                reinterpret_cast<const _Float16*>(gate_up_x),
+                                reinterpret_cast<_Float16*>(cxr_), cg, s2, pid, 64, token_src);
                             if (st == hipSuccess)
                                 st = launch_exl3_pf_moe_stage(
                                     cexp, cgrp, cpath, chdr, mode, nullptr,
                                     cbta, ccpa, ccta, cfta, int(max_pairs),
                                     n_exp, 1, FFN, H,
-                                    reinterpret_cast<const _Float16*>(cx),
-                                    reinterpret_cast<_Float16*>(cxr_), cu, s2, pid, 64);
+                                    reinterpret_cast<const _Float16*>(gate_up_x),
+                                    reinterpret_cast<_Float16*>(cxr_), cu, s2, pid, 64, token_src);
                             if (st != hipSuccess) return st;
                             if (!gpu_meta) {
                                 const int p0c = mode == 0 ? 0 : cold_p0_2;
@@ -5418,6 +5470,11 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                         hipEventRecord(pf_ev_cold2_[mb], hs2);
                         if (!exl3_status(st, err)) { hipSetDevice(rt_.primary().id); return false; }
                     } else {
+                        if (cold_local)
+                            launch_exl3_moe_gather(
+                                reinterpret_cast<const _Float16*>(to_d1(exchange_x)),
+                                to_d1(m_src), reinterpret_cast<_Float16*>(to_d1(sh_perm_x + pb * H)),
+                                nullptr, chdr, 0, pc, H, hs);
                         if (p2p_ok) {
                             hipStreamWaitEvent(hs, pf_ev_router_[mb], 0);
                             hipStreamWaitEvent(hs, pf_ev_cold2_[mb], 0);
@@ -5444,6 +5501,11 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                             hipError_t st = exl3_gemm(e.down, ch + size_t(sl.p0) * FFN, co + size_t(sl.p0) * H, cxr, sl.m, hs);
                             if (!exl3_status(st, err)) { hipSetDevice(rt_.primary().id); return false; }
                         }
+                    }
+                    if (exchange == ColdExchange::LocalSum) {
+                        if (cold_two) hipStreamWaitEvent(hs, pf_ev_cold2_[mb], 0);
+                        launch_exl3_moe_cold_reduce(co, to_d1(sh_meta_g), lay, fT, H,
+                                                    to_d1(sh_moe_out + exchange_row[mb] * H), hs);
                     }
                     hipEventRecord(pf_ev_cold_[mb], hs);
                     // Stamp this generation's consumers so the host's next
@@ -5561,6 +5623,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                 pending.off = f_off; pending.T = fT;
                 pending.has_cold = has_cold; pending.cold_two = cold_two;
                 pending.p2p = p2p_ok;
+                pending.exchange = exchange;
                 pending.active = true;
                 if (!use_asap) finish_pending();
             } else {
