@@ -4751,14 +4751,19 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
     };
 
     // EXL3 projection: fp32 activations -> fp16 -> Trellis GEMM (GEMV for tiny m).
-    auto exl3_gemm = [](const Exl3Matrix& w, const __half* x, float* y, __half* xr, int m, hipStream_t s) {
+    auto exl3_gemm = [](const Exl3Matrix& w, const __half* x, float* y, __half* xr, int m,
+                        hipStream_t s, bool shared_prefill = false) {
         auto xf = reinterpret_cast<const _Float16*>(x);
         auto xrf = reinterpret_cast<_Float16*>(xr);
-        return (m < 8) ? launch_exl3_gemv_f16(w, xf, y, xrf, m, s)
-                       : launch_exl3_gemm_wmma(w, xf, y, xrf, m, s);
+        if (m < 8)
+            return launch_exl3_gemv_f16(w, xf, y, xrf, m, s);
+        if (shared_prefill)
+            return launch_exl3_shared_prefill(w, xf, y, xrf, m, s);
+        return launch_exl3_gemm_wmma(w, xf, y, xrf, m, s);
     };
-    auto exl3_mm = [&](const DeviceTensor& w, const __half* x, float* y, int m) -> bool {
-        return exl3_status(exl3_gemm(w.matrix, x, y, e_xr, m, ps), err);
+    auto exl3_mm = [&](const DeviceTensor& w, const __half* x, float* y, int m,
+                       bool shared_prefill = false) -> bool {
+        return exl3_status(exl3_gemm(w.matrix, x, y, e_xr, m, ps, shared_prefill), err);
     };
 
     for (int offset = 0; offset < n_tot; offset += kMaxChunk) {
@@ -5038,10 +5043,10 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
 
             // Inject + Shared Expert (EXL3) run while the host gathers expert rows below
             kernels::launch_gemm(lw.hc_ffn_inject.type, lw.hc_ffn_inject.ptr, b_xn, f_inj, fT, hc, hc_dim, ps);
-            if (!exl3_mm(lw.ffn_gate_shexp, f_xfp16, b_sh_g, fT) || !exl3_mm(lw.ffn_up_shexp, f_xfp16, b_sh_u, fT)) return false;
+            if (!exl3_mm(lw.ffn_gate_shexp, f_xfp16, b_sh_g, fT, true) || !exl3_mm(lw.ffn_up_shexp, f_xfp16, b_sh_u, fT, true)) return false;
             kernels::launch_swiglu(b_sh_g, b_sh_u, b_sh_g, fT * FFN, ps);
             kernels::launch_f32_to_fp16_batch(b_sh_g, e_x, fT * FFN, ps);
-            if (!exl3_mm(lw.ffn_down_shexp, e_x, f_sh_out, fT)) return false;
+            if (!exl3_mm(lw.ffn_down_shexp, e_x, f_sh_out, fT, true)) return false;
             kernels::launch_shared_gate_scale_batch(b_mixed, static_cast<const float*>(lw.ffn_gate_inp_shexp.ptr), f_sh_out, fT, H, ps);
             pf_mark(pf_ev_sh);
             if (prof) pf_t_bucket = now_ms();

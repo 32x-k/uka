@@ -103,6 +103,8 @@ hipError_t launch_exl3_gemv_f16_sp(Exl3Matrix w, const _Float16 *x, float *y,
 hipError_t launch_exl3_gemm_wmma(Exl3Matrix w, const _Float16 *x, float *y,
                                  _Float16 *scratch, int m,
                                  hipStream_t stream = nullptr);
+hipError_t launch_exl3_shared_prefill(Exl3Matrix w, const _Float16 *x, float *y,
+                                      _Float16 *scratch, int m, hipStream_t stream);
 // Fused LM head + exact argmax (greedy): bit-exact vs
 // launch_exl3_gemv_f16 + ban/repeat penalty + argmax with the
 // lowest-token-id tie-break, but the full logits are never written.

@@ -1405,8 +1405,9 @@ __global__ void tiled_gemm(Exl3Matrix w, const half *x, float *y, int m) {
 #endif
   int first_row = blockIdx.y * Groups * 16;
   constexpr int waves = 8;
+  constexpr int stride = Groups == 8 && fp8 ? 24 : 16;
   __shared__ union {
-    std::conditional_t<fp8, uint8_t, half> tile[waves][16][16];
+    std::conditional_t<fp8, uint8_t, half> tile[waves][16][stride];
     float partial[waves][256];
   } lds;
   int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -1515,8 +1516,17 @@ __global__ void gemm(Exl3Matrix w, const half *x, float *y, int m) {
 #endif
 }
 
+static bool moe_prefill_reuse_enabled() {
+  static const bool enabled = [] {
+    const char *value = getenv("UKA_EXL3_MOE_PREFILL_REUSE");
+    return !value || strcmp(value, "0") != 0;
+  }();
+  return enabled;
+}
+
 hipError_t launch(bool multi, Exl3Matrix w, const half *x, float *y,
-                  half *scratch, int m, hipStream_t s, int force_splits = 0) {
+                  half *scratch, int m, hipStream_t s, int force_splits = 0,
+                  bool shared_prefill = false) {
   if (!w.valid() || !x || !y || !scratch || w.rows <= 0 || w.cols <= 0 ||
       w.rows % 128 || w.cols % 128 || w.bits_x2() < 3 ||
       (w.bits_x2() > 8 && w.bits_x2() != 12) ||
@@ -1563,6 +1573,15 @@ hipError_t launch(bool multi, Exl3Matrix w, const half *x, float *y,
       dispatch_rate(w.bits_x2(), [&]<int Rate>() {
         if constexpr (CB == Exl3Codebook::MUL1) {
           const char *reuse = getenv("UKA_EXL3_DENSE_PREFILL_REUSE");
+          // The larger tile carries more live accumulators. Use it only
+          // when the full tiles supply enough workgroups to fill the R9700.
+          if (fp8 && shared_prefill && grid * (unsigned(m) / 128) >= 128 &&
+              moe_prefill_reuse_enabled() && (!reuse || strcmp(reuse, "0") != 0)) {
+            tiled_gemm<8, Rate, CB, true>
+                <<<dim3(grid, (unsigned(m) + 127) / 128), 256, 0, s>>>(
+                    w, scratch, y, m);
+            return;
+          }
           if (fp8 && m > 64 && (!reuse || strcmp(reuse, "0") != 0)) {
             tiled_gemm<4, Rate, CB, true>
                 <<<dim3(grid, (unsigned(m) + 63) / 64), 256, 0, s>>>(
@@ -1703,6 +1722,10 @@ hipError_t launch_exl3_gemv_f16_pair(Exl3Matrix w0, Exl3Matrix w1,
 hipError_t launch_exl3_gemm_wmma(Exl3Matrix w, const half *x, float *y,
                                  half *scratch, int m, hipStream_t s) {
   return launch(true, w, x, y, scratch, m, s);
+}
+hipError_t launch_exl3_shared_prefill(Exl3Matrix w, const half *x, float *y,
+                                      half *scratch, int m, hipStream_t s) {
+  return launch(true, w, x, y, scratch, m, s, 0, true);
 }
 hipError_t launch_exl3_moe_gate_up_swiglu(const Exl3Expert *experts, int count,
                                           int ffn, const half *x, half *scratch,
@@ -2132,7 +2155,7 @@ __global__ void gmoe_prep_x(const Exl3Expert *experts, const int32_t *grp,
 // fp8 tiled_gemm (m>=16): identical math to tiled_gemm<4,BitsX2,MUL1> — one
 // LaneCodes decode per k-step feeds up to 4 stacked 16-row tiles of a task
 // {g,row0,m<=64}. Per-wave K accumulation is unchanged.
-template <int BitsX2>
+template <int BitsX2, bool WaveLocal>
 __global__ void gmoe_tiled_fp8(const Exl3Expert *experts, const int32_t *tasks,
                                const int32_t *hdr, int which, const half *x,
                                float *y) {
@@ -2144,8 +2167,10 @@ __global__ void gmoe_tiled_fp8(const Exl3Expert *experts, const int32_t *tasks,
     continue;
   const int first_row = t[1], m_end = t[1] + t[2];
   constexpr int waves = 8;
+  // Keep FP8 fragments aligned while distributing rows across more LDS banks.
+  constexpr int stride = WaveLocal ? 24 : 16;
   __shared__ union {
-    uint8_t tile[waves][16][16];
+    uint8_t tile[waves][16][stride];
     float partial[waves][256];
   } lds;
   int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -2161,7 +2186,10 @@ __global__ void gmoe_tiled_fp8(const Exl3Expert *experts, const int32_t *tasks,
               [lane % 4 * 2 + j % 2 + (j % 4 / 2) * 8] =
           mul1_lut.code[__builtin_amdgcn_sad_u8(state * 0x83dcd12du, 0, 0)];
     }
-    __syncthreads();
+    if constexpr (WaveLocal)
+      __syncwarp();
+    else
+      __syncthreads();
     int2_frag b;
     __builtin_memcpy(&b, &lds.tile[wave][col][base], sizeof(b));
     for (int g = 0; g < 4 && first_row + g * 16 < m_end; ++g) {
@@ -2175,8 +2203,14 @@ __global__ void gmoe_tiled_fp8(const Exl3Expert *experts, const int32_t *tasks,
       acc[g] =
           __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, acc[g]);
     }
-    __syncthreads();
+    if constexpr (WaveLocal)
+      __syncwarp();
+    else
+      __syncthreads();
   }
+  // Partial sums alias the tiles of all waves.
+  if constexpr (WaveLocal)
+    __syncthreads();
   for (int g = 0; g < 4 && first_row + g * 16 < m_end; ++g) {
     for (int i = 0; i < 8; ++i)
       lds.partial[wave][fragment_row(lane, i) * 16 + col] = acc[g][i];
@@ -2262,9 +2296,9 @@ __global__ void gmoe_tiled_h16(const Exl3Expert *experts, const int32_t *tasks,
 // Stages one 16x16 weight tile into shared[n'][k'] via LaneCodes — the same
 // states weight() would produce for MUL1 codebooks, read lane-structured
 // instead of per-element gathers.
-template <int BitsX2>
+template <int BitsX2, int Stride>
 __device__ inline void gmoe_stage_mul1(const Exl3Matrix &w, int k, int nblk,
-                                       int lane, half (&tile)[16][16]) {
+                                       int lane, half (&tile)[16][Stride]) {
   auto tp = static_cast<const uint32_t *>(w.trellis) +
             (size_t(k / 16) * (w.rows / 16) + nblk) * (BitsX2 * 4);
   LaneCodes<BitsX2> codes(tp, lane);
@@ -2276,7 +2310,7 @@ __device__ inline void gmoe_stage_mul1(const Exl3Matrix &w, int k, int nblk,
 // gemm path: one task per <=64-row chunk {g,row0,m}; each block computes 16
 // n-columns x up to 4 stacked 16-row tiles, sharing one decoded weight tile
 // per k-step. Per-row math is identical to emitting one 16-row task per tile.
-template <bool TuneGfx1151 = false>
+template <bool TuneGfx1151 = false, bool TuneGfx1201 = false>
 __global__ void gmoe_gemm(const Exl3Expert *experts, const int32_t *tasks,
                           const int32_t *hdr, int chunk, int which,
                           const half *x, float *y) {
@@ -2291,9 +2325,9 @@ __global__ void gmoe_gemm(const Exl3Expert *experts, const int32_t *tasks,
 #if defined(__gfx1151__)
   constexpr bool tuned = TuneGfx1151;
 #else
-  constexpr bool tuned = false;
+  constexpr bool tuned = TuneGfx1201;
 #endif
-  // On gfx1151, a nine-dword stride spreads the 16 columns across LDS banks.
+  // A nine-dword stride distributes the decoded columns across LDS banks.
   __shared__ half tile[16][tuned ? 18 : 16];
   int lane = threadIdx.x, col = lane % 16,
       halfbase = lane / 16 * (16 - fragment_size);
@@ -2473,12 +2507,17 @@ hipError_t launch_exl3_pf_moe_stage(
         experts, grp, path, hdr, mode, which, xh, xrh, cols, nullptr);
   if (ata) {
     const unsigned ga = std::min(capA, gcap);
-    gmoe_tiled_fp8<4><<<dim3(rows / 16, ga), 256, 0, stream>>>(experts, ata,
-                                                              hdr, which,
-                                                              xrh, y);
-    gmoe_tiled_fp8<5><<<dim3(rows / 16, ga), 256, 0, stream>>>(experts, ata,
-                                                              hdr, which,
-                                                              xrh, y);
+    const dim3 grid(rows / 16, ga);
+    auto launch_fp8 = [&]<bool WaveLocal>() {
+      gmoe_tiled_fp8<4, WaveLocal><<<grid, 256, 0, stream>>>(
+          experts, ata, hdr, which, xrh, y);
+      gmoe_tiled_fp8<5, WaveLocal><<<grid, 256, 0, stream>>>(
+          experts, ata, hdr, which, xrh, y);
+    };
+    if (mode < 0 && moe_prefill_reuse_enabled())
+      launch_fp8.template operator()<true>();
+    else
+      launch_fp8.template operator()<false>();
   }
   if (cta) {
     const unsigned ga = std::min(capA, gcap);
@@ -2509,6 +2548,9 @@ hipError_t launch_exl3_pf_moe_stage(
     const dim3 grid(rows / 16, gt);
     if (tuned)
       gmoe_gemm<true><<<grid, 32, 0, stream>>>(experts, bta, hdr, mode, which, xrh, y);
+    else if (mode < 0 && moe_prefill_reuse_enabled())
+      gmoe_gemm<false, true><<<grid, 32, 0, stream>>>(
+          experts, bta, hdr, mode, which, xrh, y);
     else
       gmoe_gemm<><<<grid, 32, 0, stream>>>(experts, bta, hdr, mode, which, xrh, y);
   }
@@ -2634,7 +2676,7 @@ __global__ void gmoe_prep_x2(const Exl3Expert *experts, const int32_t *grp,
 // feeds up to 4 stacked 16-row tiles of BOTH projections. Per-row acc order
 // matches gmoe_tiled_fp8 bitwise; tasks where only one matrix matches BitsX2
 // run that side alone, so rate-mismatched (gate,up) pairs stay covered.
-template <int BitsX2>
+template <int BitsX2, bool WaveLocal>
 __global__ void gmoe_tiled_fp8_gu(const Exl3Expert *experts,
                                   const int32_t *tasks, const int32_t *hdr,
                                   const half *xg, const half *xu, float *yg,
@@ -2649,8 +2691,10 @@ __global__ void gmoe_tiled_fp8_gu(const Exl3Expert *experts,
     continue;
   const int first_row = t[1], m_end = t[1] + t[2];
   constexpr int waves = 8;
+  // Keep FP8 fragments aligned while distributing rows across more LDS banks.
+  constexpr int stride = WaveLocal ? 24 : 16;
   __shared__ union {
-    uint8_t tile[2][waves][16][16];
+    uint8_t tile[2][waves][16][stride];
     float partial[2][waves][256];
   } lds;
   int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -2659,7 +2703,7 @@ __global__ void gmoe_tiled_fp8_gu(const Exl3Expert *experts,
   // landed in per-lane scratch; static names keep them in registers.
   float8 accg[4]{}, accu[4]{};
   const half *xg_sel = xg, *xu_sel = e.up.suh == e.gate.suh ? xg : xu;
-  auto stage = [&](const Exl3Matrix &wv, uint8_t (*dt)[16][16], int k) {
+  auto stage = [&](const Exl3Matrix &wv, uint8_t (*dt)[16][stride], int k) {
     auto tile = static_cast<const uint32_t *>(wv.trellis) +
                 (size_t(k / 16) * (wv.rows / 16) + blockIdx.x) * (BitsX2 * 4);
     LaneCodes<BitsX2> codes(tile, lane);
@@ -2673,9 +2717,12 @@ __global__ void gmoe_tiled_fp8_gu(const Exl3Expert *experts,
   for (int k = wave * 16; k < e.gate.cols; k += waves * 16) {
     if (en_g) stage(e.gate, lds.tile[0], k);
     if (en_u) stage(e.up, lds.tile[1], k);
-    __syncthreads();
+    if constexpr (WaveLocal)
+      __syncwarp();
+    else
+      __syncthreads();
     auto wmma_rows = [&](const Exl3Matrix &wv, const half *xs,
-                         uint8_t (*dt)[16][16], float8 (&accw)[4], int k) {
+                         uint8_t (*dt)[16][stride], float8 (&accw)[4], int k) {
       int2_frag b;
       __builtin_memcpy(&b, &dt[wave][col][base], sizeof(b));
       for (int g = 0; g < 4 && first_row + g * 16 < m_end; ++g) {
@@ -2693,8 +2740,14 @@ __global__ void gmoe_tiled_fp8_gu(const Exl3Expert *experts,
     };
     if (en_g) wmma_rows(e.gate, xg_sel, lds.tile[0], accg, k);
     if (en_u) wmma_rows(e.up, xu_sel, lds.tile[1], accu, k);
-    __syncthreads();
+    if constexpr (WaveLocal)
+      __syncwarp();
+    else
+      __syncthreads();
   }
+  // Partial sums alias the tiles of all waves.
+  if constexpr (WaveLocal)
+    __syncthreads();
   auto emit_rows = [&](const Exl3Matrix &wv, const half *xs, float *y,
                        float8 (&accw)[4], float (*part)[256]) {
     for (int g = 0; g < 4 && first_row + g * 16 < m_end; ++g) {
@@ -2721,6 +2774,7 @@ __global__ void gmoe_tiled_fp8_gu(const Exl3Expert *experts,
 
 // Fused gemm path (8..15-row slices): same dual-accumulator scheme as
 // gmoe_tiled_fp8_gu for the 32-thread gmoe_gemm shape.
+template <bool TuneGfx1201>
 __global__ void gmoe_gemm_gu(const Exl3Expert *experts, const int32_t *tasks,
                              const int32_t *hdr, int chunk, const half *xg,
                              const half *xu, float *yg, float *yu) {
@@ -2732,7 +2786,13 @@ __global__ void gmoe_gemm_gu(const Exl3Expert *experts, const int32_t *tasks,
     continue;
   const Exl3Expert &e = experts[t[0]];
   const int r0 = t[1], m_end = t[1] + t[2];
-  __shared__ half tile[2][16][16];
+#if defined(__gfx1201__)
+  constexpr bool tuned = TuneGfx1201;
+#else
+  constexpr bool tuned = false;
+#endif
+  constexpr int stride = tuned ? 18 : 16;
+  __shared__ half tile[2][16][stride];
   int lane = threadIdx.x, col = lane % 16,
       halfbase = lane / 16 * (16 - fragment_size);
   int n = blockIdx.x * 16 + col;
@@ -2744,7 +2804,7 @@ __global__ void gmoe_gemm_gu(const Exl3Expert *experts, const int32_t *tasks,
   float8 accg[4], accu[4];
   for (int rt = 0; rt < 4; ++rt)
     for (int i = 0; i < 8; ++i) { accg[rt][i] = 0.f; accu[rt][i] = 0.f; }
-  auto stage_one = [&](const Exl3Matrix &wv, bool is_mul1, half (&dst)[16][16], int k) {
+  auto stage_one = [&](const Exl3Matrix &wv, bool is_mul1, half (&dst)[16][stride], int k) {
 #if defined(__gfx1201__)
     if (is_mul1) {
       switch (wv.bits_x2()) {
@@ -2771,8 +2831,11 @@ __global__ void gmoe_gemm_gu(const Exl3Expert *experts, const int32_t *tasks,
   for (int k = 0; k < e.gate.cols; k += 16) {
     stage_one(e.gate, mul1_g, tile[0], k);
     stage_one(e.up, mul1_u, tile[1], k);
-    __syncthreads();
-    auto wmma_rows = [&](half (*t)[16], const half *xs, const Exl3Matrix &wv,
+    if constexpr (tuned)
+      __syncwarp();
+    else
+      __syncthreads();
+    auto wmma_rows = [&](half (*t)[stride], const half *xs, const Exl3Matrix &wv,
                          float8 (&accw)[4], int k) {
       fragment b;
       for (int i = 0; i < fragment_size; ++i)
@@ -2788,7 +2851,10 @@ __global__ void gmoe_gemm_gu(const Exl3Expert *experts, const int32_t *tasks,
     };
     wmma_rows(tile[0], xg_sel, e.gate, accg, k);
     wmma_rows(tile[1], xu_sel, e.up, accu, k);
-    __syncthreads();
+    if constexpr (tuned)
+      __syncwarp();
+    else
+      __syncthreads();
   }
   auto emit_rows = [&](const Exl3Matrix &wv, float *y, float8 (&accw)[4]) {
     for (int rt = 0; rt < 4; ++rt)
@@ -2887,14 +2953,27 @@ hipError_t launch_exl3_pf_moe_stage_gu(
       experts, grp, path, hdr, mode, xh, xrg, xru, cols);
   if (ata) {
     const unsigned ga = std::min(capA, gcap);
-    gmoe_tiled_fp8_gu<4><<<dim3(rows / 16, ga), 256, 0, stream>>>(
-        experts, ata, hdr, xrg, xru, y_g, y_u);
-    gmoe_tiled_fp8_gu<5><<<dim3(rows / 16, ga), 256, 0, stream>>>(
-        experts, ata, hdr, xrg, xru, y_g, y_u);
+    const dim3 grid(rows / 16, ga);
+    auto launch_fp8 = [&]<bool WaveLocal>() {
+      gmoe_tiled_fp8_gu<4, WaveLocal><<<grid, 256, 0, stream>>>(
+          experts, ata, hdr, xrg, xru, y_g, y_u);
+      gmoe_tiled_fp8_gu<5, WaveLocal><<<grid, 256, 0, stream>>>(
+          experts, ata, hdr, xrg, xru, y_g, y_u);
+    };
+    if (mode < 0 && moe_prefill_reuse_enabled())
+      launch_fp8.template operator()<true>();
+    else
+      launch_fp8.template operator()<false>();
   }
-  if (bta)
-    gmoe_gemm_gu<<<dim3(rows / 16, gt), 32, 0, stream>>>(
-        experts, bta, hdr, mode, xrg, xru, y_g, y_u);
+  if (bta) {
+    const dim3 grid(rows / 16, gt);
+    if (mode < 0 && moe_prefill_reuse_enabled())
+      gmoe_gemm_gu<true><<<grid, 32, 0, stream>>>(
+          experts, bta, hdr, mode, xrg, xru, y_g, y_u);
+    else
+      gmoe_gemm_gu<false><<<grid, 32, 0, stream>>>(
+          experts, bta, hdr, mode, xrg, xru, y_g, y_u);
+  }
   auto err = hipGetLastError();
   if (err != hipSuccess)
     return err;
