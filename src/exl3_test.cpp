@@ -28,6 +28,67 @@ template <class T> struct Device {
   ~Device() { hipFree(p); }
 };
 
+bool prefill_moe_exact(Exl3Matrix w, const _Float16 *x, _Float16 *scratch,
+                       float *y, const std::vector<float> &dense, int m) {
+  const int n = w.rows, k = w.cols;
+  std::vector<float> out(dense.size());
+  auto matches = [&](const std::vector<float> &expected, const float *device,
+                     const char *projection) {
+    check(hipMemcpy(out.data(), device, out.size() * sizeof(float), hipMemcpyDeviceToHost));
+    if (!std::memcmp(out.data(), expected.data(), out.size() * sizeof(float)))
+      return true;
+    fprintf(stderr, "%s differs bitwise: bits_x2=%d M=%d\n", projection, w.bits_x2(), m);
+    return false;
+  };
+  check(launch_exl3_shared_prefill(w, x, y, scratch, m, nullptr));
+  bool ok = matches(dense, y, "Shared prefill");
+  if (w.bits_x2() != 4 && w.bits_x2() != 5)
+    return ok;
+
+  Device<Exl3Expert> experts(std::vector<Exl3Expert>{{w, w, w}});
+  Device<int32_t> grp(std::vector<int32_t>(m, 0)), path(m);
+  std::vector<int32_t> tasks, header(32);
+  for (int row = 0; row < m; row += 64)
+    tasks.insert(tasks.end(), {0, row, std::min(64, m - row)});
+  Device<int32_t> task(tasks), hdr(32);
+  Device<_Float16> scratch_up(size_t(m) * k);
+  Device<float> up(size_t(m) * n);
+  for (bool fp8 : {true, false}) {
+    std::vector<float> fp16_ref(dense.size());
+    const int32_t *ata = fp8 ? task.p : nullptr;
+    const int32_t *bta = fp8 ? nullptr : task.p;
+    std::vector<int32_t> paths(m, fp8 ? 0 : 1);
+    check(hipMemcpy(path.p, paths.data(), m * sizeof(int32_t), hipMemcpyHostToDevice));
+    auto set_header = [&](bool hot) {
+      header[kMoeP] = m;
+      header[kMoePc] = hot ? 0 : m;
+      header[kMoeNa] = fp8 ? tasks.size() / 3 : 0;
+      header[kMoeNb] = header[kMoeNbc] = fp8 ? 0 : tasks.size() / 3;
+      check(hipMemcpy(hdr.p, header.data(), header.size() * sizeof(int32_t), hipMemcpyHostToDevice));
+    };
+    auto stage = [&](int mode) {
+      check(launch_exl3_pf_moe_stage(experts.p, grp.p, path.p, hdr.p, mode,
+          ata, bta, nullptr, nullptr, nullptr, m, 1, 0, n, k, x, scratch, y, nullptr));
+    };
+    if (!fp8) {
+      // Cold mode selects the original FP16 kernel on gfx1201.
+      set_header(false);
+      stage(0);
+      check(hipMemcpy(fp16_ref.data(), y, dense.size() * sizeof(float), hipMemcpyDeviceToHost));
+    }
+    const auto &expected = fp8 ? dense : fp16_ref;
+    set_header(true);
+    stage(-1);
+    ok &= matches(expected, y, fp8 ? "Hot FP8" : "Hot FP16");
+    check(launch_exl3_pf_moe_stage_gu(experts.p, grp.p, path.p, hdr.p, -1,
+        ata, bta, nullptr, nullptr, m, 1, n, k, x, scratch, scratch_up.p,
+        y, up.p, nullptr));
+    ok &= matches(expected, y, fp8 ? "Hot FP8 fused gate" : "Hot FP16 fused gate");
+    ok &= matches(expected, up.p, fp8 ? "Hot FP8 fused up" : "Hot FP16 fused up");
+  }
+  return ok;
+}
+
 bool run_matrix(Exl3Matrix w, std::mt19937 &rng, bool bench,
                 std::initializer_list<int> batches, bool wmma8,
                 bool checkpoint) {
@@ -97,6 +158,8 @@ bool run_matrix(Exl3Matrix w, std::mt19937 &rng, bool bench,
         ok = false;
       }
     }
+    if (m >= 128 && rdna4 && w.cb == Exl3Codebook::MUL1)
+      ok &= prefill_moe_exact(w, dx.p, scratch.p, dy.p, out, m);
     double xx = 0, yy = 0, xy = 0, err = 0;
     for (size_t i = 0; i < out.size(); ++i) {
       double a = ref[i], b = out[i];
@@ -609,6 +672,9 @@ int main() {
       found_primary = true;
       for (int rate : {3, 4, 5, 6, 7, 8, 12})
         ok &= run(256, 384, rate, Exl3Codebook::MUL1, false, {65, 128, 129});
+      // Enough full tiles to select 128-row shared prefill, with a tail row.
+      for (int rate : {4, 5})
+        ok &= run(2048, 128, rate, Exl3Codebook::MUL1, false, {129});
       for (auto cb : {Exl3Codebook::MCG, Exl3Codebook::ThreeInst})
         ok &= run(128, 128, 6, cb, false);
       for (int n : {2560, 640})
