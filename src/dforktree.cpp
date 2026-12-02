@@ -517,7 +517,7 @@ int32_t DForkTreeBuilder::build(int32_t anchor_id, int32_t base_pos,
                         const int32_t idx = int32_t(nodes_.size());
                         nodes_.push_back({inj_toks[i], p, d + 1, p_forks + 1,
                                           p_score + float(std::log(double(q))), false, 0.0f});
-                        next_beam.push_back(idx);
+                        children.push_back(idx);
                         ++jp_stats_.injected;
                     }
                 }
