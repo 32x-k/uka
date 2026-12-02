@@ -10,6 +10,7 @@ import statistics
 
 
 CONTEXTS = range(0, 8193, 1024)
+LONG_CONTEXTS = (16384, 32768, 65536, 131072)
 NODES = (4, 6, 8)
 COMPACT_NODES = (2, 4, 6, 8)
 COMPACT_MODES = ("fixed8", "evict", "evict_compact")
@@ -19,7 +20,7 @@ MODES = ("fixed4", "fixed6", "fixed8", "evict")
 MARKER = b"\n\n=== Uka Stats ===\n"
 
 
-def calibration(source, budgets=NODES):
+def calibration(source, budgets=NODES, contexts=CONTEXTS):
     samples = collections.defaultdict(list)
     for line in source.read_text().splitlines():
         if line.startswith("TREE_CALIB "):
@@ -27,7 +28,7 @@ def calibration(source, budgets=NODES):
             samples[int(context), int(nodes)].append((float(verify), float(round_time)))
 
     rows = []
-    for context in CONTEXTS:
+    for context in contexts:
         verify_ms, round_ms = [], []
         for nodes in budgets:
             trials = samples[context, nodes]
@@ -90,10 +91,17 @@ if __name__ == "__main__":
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--wide", action="store_true", help="use the six-budget calibration or three-arm ablation")
     group.add_argument("--compact", action="store_true", help="use the four-budget calibration or three-arm ablation")
+    parser.add_argument("--long-context", type=int, choices=LONG_CONTEXTS,
+                        help="last context in a compact long-context calibration")
     args = parser.parse_args()
+    if args.long_context and (args.mode != "calibration" or not args.compact):
+        parser.error("--long-context requires calibration --compact")
     if args.mode == "calibration":
         budgets = WIDE_NODES if args.wide else COMPACT_NODES if args.compact else NODES
-        result = calibration(args.source, budgets)
+        contexts = CONTEXTS
+        if args.long_context:
+            contexts = [ctx for ctx in LONG_CONTEXTS if ctx <= args.long_context]
+        result = calibration(args.source, budgets, contexts)
     else:
         modes = WIDE_MODES if args.wide else COMPACT_MODES if args.compact else MODES
         result = ablation(args.source, modes)

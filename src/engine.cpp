@@ -8558,11 +8558,15 @@ bool UkaEngine::calibrate_tree_evict(const std::vector<int32_t>& context, std::s
     const auto set = tree_evict_set();
     const auto budgets = tree_evict_nodes(set);
     const int draft_depth = budgets.back() - 1;
-    const int min_seq = 8192 + budgets.back();
+    const bool short_grid = context.size() == 8192;
+    const bool long_grid = set == TreeEvictSet::Compact &&
+        (context.size() == 16384 || context.size() == 32768 ||
+         context.size() == 65536 || context.size() == 131072);
     if (!tree_spec_ || tree_evict_ || use_host_sampling() || expert_aware_ ||
-        context.size() != 8192 || max_seq_ < min_seq || cur_pos_ != 0) {
-        err = "Tree calibration requires fixed greedy EXL3 tree mode, a fresh 8K context and max-seq >= " +
-              std::to_string(min_seq);
+        (!short_grid && !long_grid) || context.size() + budgets.back() > size_t(max_seq_) ||
+        cur_pos_ != 0) {
+        err = "Tree calibration requires fresh fixed greedy EXL3 tree mode and an 8K context "
+              "(or 16K, 32K, 64K, 128K in compact mode), with room for one verification round";
         return false;
     }
     hipSetDevice(rt_.primary().id);
@@ -8578,11 +8582,15 @@ bool UkaEngine::calibrate_tree_evict(const std::vector<int32_t>& context, std::s
     using Clock = std::chrono::steady_clock;
     auto ms = [](auto elapsed) { return std::chrono::duration<double, std::milli>(elapsed).count(); };
 
-    for (int ctx = 0; ctx <= 8192; ctx += 1024) {
+    const int context_end = static_cast<int>(context.size());
+    int previous = 0;
+    for (int ctx = short_grid ? 0 : 16384; ctx <= context_end;
+         ctx = short_grid ? ctx + 1024 : ctx * 2) {
         int32_t anchor = context.front();
         if (ctx != 0) {
-            const std::vector<int32_t> chunk(context.begin() + ctx - 1024, context.begin() + ctx);
+            const std::vector<int32_t> chunk(context.begin() + previous, context.begin() + ctx);
             if (!prefill_tokens(chunk, anchor, err)) return false;
+            previous = ctx;
         }
         for (int trial = 0; trial < 25; ++trial) {
             for (size_t j = 0; j < budgets.size(); ++j) {

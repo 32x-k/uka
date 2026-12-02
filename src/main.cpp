@@ -95,7 +95,7 @@ int main(int argc, char** argv) {
     }
 
     if (calibrate_tree_evict) {
-        bench_prefill = 8192;
+        if (bench_prefill == 0) bench_prefill = 8192;
         if (tree_nodes == 0) tree_nodes = 8;
     }
     if (!exl3_dir.empty()) {
