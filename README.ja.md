@@ -1,0 +1,105 @@
+# uka（宇迦）
+
+英語版は [README.md](README.md) を参照してください。
+uka はデュアル AMD GPU ワークステーション向けに設計した外部ライブラリ非依存の C++23 + Native HIP LLM/VLM 推論エンジンです。
+外部の推論・BLAS・HTTP・JSON・SYCL ライブラリは不要で、GGUF と EXL3 の両形式で 125B MoE モデルを高速かつ厳密ロスレスに推論できます。
+
+- Primary GPU: AMD Radeon AI PRO R9700（`gfx1201`、32 GiB GDDR6、OCuLink 約 7.2 GB/s）
+- Helper GPU: AMD Radeon 8060S（`gfx1151`、96 GiB UMA でのゼロコピー Cold Expert 実行）
+- Target Model: `Qwen3.8-Flash-Next`（125B MoE、48 層: 36 GDN + 12 QSA、512 エキスパート top-10、Hyper-Connections、PLE、GGUF / EXL3 対応）
+
+## 何ができるか
+
+- デュアル GPU 異種 MoE 実行: Hot Expert を R9700 VRAM に層別の非均等割り当てで常駐させ、Cold Expert を 8060S UMA 上で並列実行することで、推論時の OCuLink 重み転送をゼロにします。
+- EXL3 対応（`--exl3`）と高速モデルロード: `Qwen3.8-Flash-Next-exl3` に対応し、GGUF の並列モデルロード（ウォームキャッシュ約 11.9 秒）に加え、`O_DIRECT` モデルローダ（`UKA_DIRECT_LOAD=1`）でコールドロードを 93.2 秒から 29.4 秒へ 3.17 倍高速化します。
+- Dual-GPU 全層 HIP Graph（Plain M=1）: ホスト同期を 49 回から 1 回/tok へ、GraphLaunch を 193 回から 2 回/tok へ削減し、Plain Decode で 45+ tok/s を達成します。
+- DForkTree + EVICT 適応ツリー（`UKA_TREE_SPEC=1 UKA_TREE_NODES=8 UKA_TREE_EVICT=1 UKA_TREE_EVICT_COMPACT=1`）: EMA なしの 0〜128K 静的 LUT と現在の confidence から `N ∈ {2,4,6,8}` を動的に選択する厳密ロスレス投機デコードで、8 プロンプト平均 70.6〜72.5 tok/s、コードリファクタ 93 tok/s、64K Decode +3.73% を記録し、opt-in の `UKA_TREE_SEQUOIA=1` にも対応します。
+- MTP（`--mtp`）と日本語/CJK 向け DFlash2（`--dflash2`）: 100% R9700 常駐・HIP Graph 化の厳密ロスレス MTP と、`cjk64k` 語彙（170 MiB）・75 カーネル HIP Graph・適応 Burst-15 検証（`T ∈ {2,3,4,6,8,12,16}`）を備えた DFlash2 を利用できます。
+- 16K Prefill 高速化と RDNA 4 / RDNA 3.5 最適化カーネル: 2-Stage WMMA Chunkwise WY GDN、`64×64` Grouped MoE WMMA、ベクトル化 FlashAttention-2 に加え、gfx1151 8060S cold MoE 最適化（+28.1%）、UMA 1 回転送（+4.35%）、R9700 FP8 Dense 64 行重み再利用（+13.9%）、R9700 MoE 重み再利用（+0.9%）により EXL3 16K Prefill で 1,029.2 tok/s（15.92 秒）を達成します。
+- QSA Indexer Wave32 Shuffle と GDN Decode Fuse: QSA Indexer Wave32 Shuffle により Decode Top-K を -40.8%、32K Plain Decode を +3.6% 高速化し、`UKA_GDN_DECODE_FUSE=1 UKA_GDN_DECODE_FUSE_IO=1` による GDN Decode Fuse にも対応します。
+- O(N log N) 高速 BPE トークナイザ: 16K を 12.7 ms（2,680 倍）、32K を 38.9 ms（4,793 倍）、128K を 218.7 ms（0.22 秒、約 14,000 倍）でトークナイズします。
+- INT8 KV キャッシュ（`--kv-int8`）: 32 要素ブロックごとの対称 INT8 KV と raw INT8 LDS および `__builtin_amdgcn_sudot4` FlashDecoding により、128K KV の VRAM 使用量を 3.00 GiB から 1.59 GiB へ半減します。
+- Native HIP Vision エンコーダ（`--mmproj` / `--image`）: 27 層 Qwen3-VL ViT、2D Vision RoPE、2×2 Spatial Patch Merger（`450.5 MiB UKA_Q8`）を備え、PPM にネイティブ対応し、PNG/JPEG/WebP は `ffmpeg` 経由、OpenAI `image_url`（base64）にも対応します。
+- OpenAI 互換 HTTP/SSE サーバー（`--serve`）と生成制御: Raw POSIX ソケットで `GET /health`、`GET /v1/models`、`POST /v1/chat/completions`、SSE ストリーミング、CORS、`SIGINT`/`SIGTERM` による安全な終了に対応し、`chat_template_kwargs.enable_thinking=false` や `reasoning_effort="none"` による thinking-off、`stream=true` 最終 SSE チャンクへの `timings`（常時）と `usage`（`stream_options.include_usage=true` 時）の出力、中国語フィルタ（`--ban-zh` / `--ban-zh-hard` / `--ban-zh-jis2013`）、サンプリング制御（`--temp`, `--top-p`, `--top-k`, `--repeat-penalty`, `--seed`）、マルチターン Prefix Cache を備えます。
+- オフライン Expert 配置評価: 無効時オーバーヘッドゼロの `--expert-trace <csv>` と `tools/expert_oracle.py` により、ルーティング傾向をオフラインで評価できます。
+
+## 実測ベンチマーク
+
+### EXL3（`Qwen3.8-Flash-Next-exl3`、R9700 + 8060S）および共通最適化
+
+| 項目 | 速度・レイテンシ |
+| :--- | :--- |
+| **Dual-GPU 全層 HIP Graph**（Plain M=1） | Plain Decode **45+ tok/s**（ホスト同期 49 → 1 回/tok、GraphLaunch 193 → 2 回/tok） |
+| **DForkTree + EVICT 適応ツリー**（厳密ロスレス） | 8 プロンプト平均 **70.6〜72.5 tok/s**、コードリファクタ **93 tok/s**、64K Decode **+3.73%** |
+| **16K Prefill**（EXL3、4 段階最適化後） | **1,029.2 tok/s**（15.92 秒） |
+| **O(N log N) BPE トークナイザ**（16K / 32K / 128K） | **12.7 ms**（2,680×） / **38.9 ms**（4,793×） / **218.7 ms**（0.22 秒、約 14,000×） |
+| **O_DIRECT モデルローダ**（`UKA_DIRECT_LOAD=1`、コールド） | **29.4 秒**（93.2 秒から **3.17×** 高速化） |
+| **QSA Indexer Wave32 Shuffle** | Decode Top-K **-40.8%**、32K Plain Decode **+3.6%** |
+
+### GGUF（`Qwen3.8-Flash-Next-UD-Q4_K_XL`、`--kv-int8`）
+
+| 項目 | 速度・レイテンシ |
+| :--- | :--- |
+| **モデルロード**（125B、ウォームキャッシュ） | **11.9〜12.3 秒** |
+| **2K Prefill**（未見テキスト） | **1,584.5 tok/s**（1.29 秒） |
+| **8K Prefill**（未見テキスト） | **1,698.4 tok/s**（4.82 秒） |
+| **16K Prefill**（未見テキスト、INT8 / FP16 KV） | **1,649.9 / 1,621.9 tok/s**（9.93 / 10.10 秒） |
+| **36K Prefill**（未見テキスト、`--hot-experts 155`） | **1,405.0 tok/s**（26.24 秒） |
+| **128K Prefill**（未見テキスト、`--hot-experts 150`） | **655.8 tok/s**（199.9 秒） |
+| **128K Base Decode**（`--hot-experts 150`） | **31.79 tok/s** |
+| **短文 Base Decode**（未見 Rust / 日本語） | **49.74 / 47.90 tok/s** |
+| **短文 MTP Decode**（未見 Rust） | **69.42 tok/s** |
+| **短文 DFlash2 Decode**（Rust Burst-15 / 日本語 `--ban-zh`） | **61.71 / 58.98 tok/s** |
+| **Vision Encode**（`1414×2000 → 640×896`、560 トークン） | **621.6 ms** |
+
+## 導入方法
+
+ROCm（`/opt/rocm/bin/hipcc`）、CMake、Ninja を備えた環境で次のコマンドを実行してビルドします。
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=/opt/rocm/bin/hipcc
+cmake --build build -j16
+```
+
+## 使用方法
+
+### 1. OpenAI 互換チャット + Vision サーバー（DFlash2 + 日本語フィルタ + 128K INT8 KV）
+
+```bash
+./build/uka \
+  --model /path/to/docs/Strata-data/models/UD-Q4_K_XL \
+  --mmproj /path/to/docs/Strata-data/models/mmproj-Qwen3.8-Flash-Next-BF16.gguf \
+  --dflash2 /path/to/projects/uka/models/dflash2 --dflash2-drafts 15 \
+  --ban-zh --kv-int8 --hot-experts 150 --max-seq 131072 \
+  --serve 0.0.0.0:8080
+```
+
+### 2. EXL3 + DForkTree + EVICT 適応ツリー推論
+
+```bash
+UKA_DIRECT_LOAD=1 UKA_GDN_DECODE_FUSE=1 UKA_GDN_DECODE_FUSE_IO=1 \
+UKA_TREE_SPEC=1 UKA_TREE_NODES=8 UKA_TREE_EVICT=1 UKA_TREE_EVICT_COMPACT=1 \
+./build/uka \
+  --exl3 /path/to/Qwen3.8-Flash-Next-exl3 \
+  --kv-int8 --max-seq 131072 \
+  --prompt "日本の四季について教えてください。" --max-tokens 256
+```
+
+### 3. Vision CLI 推論
+
+```bash
+./build/uka \
+  --model /path/to/docs/Strata-data/models/UD-Q4_K_XL \
+  --mmproj /path/to/docs/Strata-data/models/mmproj-Qwen3.8-Flash-Next-BF16.gguf \
+  --image /path/to/image.jpg \
+  --dflash2 /path/to/projects/uka/models/dflash2 --ban-zh --kv-int8 --hot-experts 150 \
+  --prompt "この画像の内容を日本語で説明してください。" --max-tokens 256
+```
+
+### 4. Expert Routing プロファイラとオフライン評価
+
+```bash
+./build/uka --no-save-profile --kv-int8 --hot-experts 155 --max-tokens 256 \
+  --expert-trace trace.csv --prompt "日本の四季について教えてください。"
+python3 tools/expert_oracle.py --trace trace.csv --overlap 0.0
+```

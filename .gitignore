@@ -16,3 +16,4 @@ __pycache__/
 uka_check_out/
 .gate-bootstrap/
 *_test_out/
+*.tsuzuri/
