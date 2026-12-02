@@ -177,11 +177,20 @@ hipError_t launch_exl3_moe_grouped_down_weighted(
 void launch_exl3_moe_gather(const _Float16 *x, const int32_t *pair_src,
                             _Float16 *cold_x, _Float16 *hot_x,
                             const int32_t *hdr, int p0,
-                            int pairs, int width, hipStream_t stream);
+                            int pairs, int width, hipStream_t stream,
+                            bool hot_only = false);
 void launch_exl3_moe_scatter(const float *cold_out, const float *hot_out,
                              const int32_t *hdr, const int32_t *tok_off,
                              const int32_t *tok_list, const float *pair_w,
-                             int T, int width, float *out, hipStream_t stream);
+                             int T, int width, float *out, hipStream_t stream,
+                             bool cold_partial = false);
+struct Exl3MoeMeta;
+void launch_exl3_moe_cold_reduce(const float *cold_out, const int32_t *meta,
+                                 Exl3MoeMeta lay, int T, int width,
+                                 float *out, hipStream_t stream);
+void launch_exl3_moe_cold_gather(const _Float16 *x, const int32_t *src,
+                                 _Float16 *out, const int32_t *hdr, int mode,
+                                 int capacity, int width, hipStream_t stream);
 // Batched per-stage dispatch over every routed hot expert for prefill: emits
 // prep -> (fp8 tiled | gemm | fused) GEMM -> epilogue launches covering all
 // pair slots [pair0, pair0+ph) in one call per projection. Each pair follows
@@ -236,7 +245,8 @@ hipError_t launch_exl3_pf_moe_stage(
     const int32_t *cta, const int32_t *fta,
     int npairs, int n_exp, int which, int rows, int cols,
     const _Float16 *x, _Float16 *xr, float *y, hipStream_t stream,
-    int part_id = 0, unsigned gcap = 128);
+    int part_id = 0, unsigned gcap = 128,
+    const int32_t *token_src = nullptr);
 // Fused gate+up variant: runs both projections (which 0 -> y_g, 1 -> y_u) in
 // one stage — one rotated-input prep pass over x into xr_g/xr_u (xr_u rows
 // are skipped when an expert's gate.suh == up.suh since the fused gemm

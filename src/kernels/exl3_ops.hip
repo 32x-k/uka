@@ -1872,16 +1872,24 @@ __device__ inline void moe_slot_range(const int32_t *hdr, int mode, int &lo,
   }
 }
 
+template <bool cold_chunk>
 static __global__ void moe_gather_rows(const half *__restrict__ x,
                                        const int32_t *__restrict__ pair_src,
                                        half *__restrict__ cold_x,
                                        half *__restrict__ hot_x,
                                        const int32_t *__restrict__ hdr,
-                                       int p0, int pairs, int width) {
-  const int pend = min(p0 + pairs, hdr[kMoeP]);
+                                       int p0, int pairs, int width,
+                                       bool hot_only) {
   const int pc = hdr[kMoePc];
+  int begin, end;
+  if constexpr (cold_chunk) {
+    moe_slot_range(hdr, p0, begin, end);
+  } else {
+    begin = hot_only ? max(p0, pc) : p0;
+    end = min(p0 + pairs, hdr[kMoeP]);
+  }
   const int vec = width / 8;
-  for (int p = p0 + blockIdx.x; p < pend; p += gridDim.x) {
+  for (int p = begin + blockIdx.x; p < end; p += gridDim.x) {
     const half *src = x + size_t(pair_src[p]) * width;
     half *dst = (p < pc) ? cold_x + size_t(p) * width
                         : hot_x + size_t(p) * width;
@@ -1898,6 +1906,10 @@ static __global__ void moe_gather_rows(const half *__restrict__ x,
 // token's pair slots in append order — the same accumulation sequence as the
 // host loop it replaces, so results stay bitwise identical. Cold slice rows
 // live in the UMA pinned buffer (read over the interconnect), hot rows in VRAM.
+// The split path reduces cold rows on the helper, then uses that sum as
+// the initial accumulator for the hot rows.
+enum class MoeScatter { ExpertOrder, ColdSum, AddHot };
+template <MoeScatter mode>
 static __global__ void moe_scatter_rows(const float *__restrict__ cold_out,
                                        const float *__restrict__ hot_out,
                                        const int32_t *__restrict__ hdr,
@@ -1911,8 +1923,14 @@ static __global__ void moe_scatter_rows(const float *__restrict__ cold_out,
     return;
   const int pc = hdr[kMoePc];
   float acc = 0.f;
+  if constexpr (mode == MoeScatter::AddHot)
+    if (cold_out && pc > 0) acc = cold_out[size_t(t) * width + col];
   for (int j = tok_off[t]; j < tok_off[t + 1]; ++j) {
     const int p = tok_list[j];
+    if constexpr (mode == MoeScatter::ColdSum)
+      if (p >= pc) continue;
+    if constexpr (mode == MoeScatter::AddHot)
+      if (p < pc) continue;
     const float *src = (p < pc) ? cold_out + size_t(p) * width
                                 : hot_out + size_t(p) * width;
     acc += pair_w[p] * src[col];
@@ -1923,19 +1941,44 @@ static __global__ void moe_scatter_rows(const float *__restrict__ cold_out,
 void launch_exl3_moe_gather(const _Float16 *x, const int32_t *pair_src,
                             _Float16 *cold_x, _Float16 *hot_x,
                             const int32_t *hdr, int p0,
-                            int pairs, int width, hipStream_t stream) {
-  moe_gather_rows<<<std::min(pairs, 2048), 128, 0, stream>>>(
+                            int pairs, int width, hipStream_t stream,
+                            bool hot_only) {
+  moe_gather_rows<false><<<std::min(pairs, 2048), 128, 0, stream>>>(
       reinterpret_cast<const half *>(x), pair_src,
       reinterpret_cast<half *>(cold_x), reinterpret_cast<half *>(hot_x), hdr,
-      p0, pairs, width);
+      p0, pairs, width, hot_only);
 }
 
 void launch_exl3_moe_scatter(const float *cold_out, const float *hot_out,
                              const int32_t *hdr, const int32_t *tok_off,
                              const int32_t *tok_list, const float *pair_w,
-                             int T, int width, float *out, hipStream_t stream) {
-  moe_scatter_rows<<<dim3((unsigned(width) + 255) / 256, T), 256, 0, stream>>>(
-      cold_out, hot_out, hdr, tok_off, tok_list, pair_w, width, out);
+                             int T, int width, float *out, hipStream_t stream,
+                             bool cold_partial) {
+  const dim3 grid((unsigned(width) + 255) / 256, T);
+  if (cold_partial)
+    moe_scatter_rows<MoeScatter::AddHot><<<grid, 256, 0, stream>>>(
+        cold_out, hot_out, hdr, tok_off, tok_list, pair_w, width, out);
+  else
+    moe_scatter_rows<MoeScatter::ExpertOrder><<<grid, 256, 0, stream>>>(
+        cold_out, hot_out, hdr, tok_off, tok_list, pair_w, width, out);
+}
+
+void launch_exl3_moe_cold_reduce(const float *cold_out, const int32_t *meta,
+                                 Exl3MoeMeta lay, int T, int width,
+                                 float *out, hipStream_t stream) {
+  const dim3 grid((unsigned(width) + 255) / 256, T);
+  moe_scatter_rows<MoeScatter::ColdSum><<<grid, 256, 0, stream>>>(
+      cold_out, nullptr, meta + lay.o_hdr(), meta + lay.o_off(),
+      meta + lay.o_list(), reinterpret_cast<const float *>(meta + lay.o_w()),
+      width, out);
+}
+
+void launch_exl3_moe_cold_gather(const _Float16 *x, const int32_t *src,
+                                 _Float16 *out, const int32_t *hdr, int mode,
+                                 int capacity, int width, hipStream_t stream) {
+  moe_gather_rows<true><<<std::min(capacity, 2048), 128, 0, stream>>>(
+      reinterpret_cast<const half *>(x), src, reinterpret_cast<half *>(out),
+      nullptr, hdr, mode, 0, width, false);
 }
 
 // Elementwise ops bounded to a chunk's pair-slot range: element i of pair
@@ -2001,10 +2044,11 @@ __device__ inline Exl3Matrix gmoe_w(const Exl3Expert *ex, int g, int which) {
 
 // Rotated-input prep for every hot pair row: fp8-packed for tiled slices
 // (prepare_fp8 semantics) and fp16-rotated for gemm slices (hadamard<true>).
+template <bool indexed>
 __global__ void gmoe_prep_x(const Exl3Expert *experts, const int32_t *grp,
                             const int32_t *path, const int32_t *hdr,
                             int chunk, int which, const half *x, half *xr,
-                            int k) {
+                            int k, const int32_t *token_src) {
   int lo, hi;
   moe_slot_range(hdr, chunk, lo, hi);
   for (int p = lo + blockIdx.x; p < hi; p += gridDim.x) {
@@ -2013,6 +2057,7 @@ __global__ void gmoe_prep_x(const Exl3Expert *experts, const int32_t *grp,
     continue;
   const Exl3Matrix w = gmoe_w(experts, grp[p], which);
   const half *suh = static_cast<const half *>(w.suh);
+  const size_t src_row = size_t(indexed ? token_src[p] : p) * k;
   const int lane = threadIdx.x % 32, wave = threadIdx.x / 32;
 #if defined(__gfx1201__)
   if (mode == 0) {
@@ -2022,7 +2067,7 @@ __global__ void gmoe_prep_x(const Exl3Expert *experts, const int32_t *grp,
     auto transform = [&](int col) {
       float4 v;
       for (int i = 0; i < 4; ++i)
-        v[i] = float(x[row + col + i]) * float(suh[col + i]);
+        v[i] = float(x[src_row + col + i]) * float(suh[col + i]);
       return rotate128(v, lane);
     };
     float peak = 0;
@@ -2055,7 +2100,7 @@ __global__ void gmoe_prep_x(const Exl3Expert *experts, const int32_t *grp,
     const int col = tile * 128 + lane * 4;
     float4 v;
     for (int i = 0; i < 4; ++i)
-      v[i] = float(x[size_t(p) * k + col + i]) * float(suh[col + i]);
+      v[i] = float(x[src_row + col + i]) * float(suh[col + i]);
     v = rotate128(v, lane);
     for (int i = 0; i < 4; ++i)
       xr[size_t(p) * k + col + i] = v[i];
@@ -2388,9 +2433,10 @@ hipError_t launch_exl3_pf_moe_stage(
     const int32_t *cta, const int32_t *fta,
     int npairs, int n_exp, int which, int rows, int cols,
     const _Float16 *x, _Float16 *xr, float *y, hipStream_t stream,
-    int part_id, unsigned gcap) {
+    int part_id, unsigned gcap, const int32_t *token_src) {
+  // Fused split-K reads pair rows directly, bypassing the indexed prep.
   if (!experts || !grp || !path || !hdr || !x || !xr || !y || rows <= 0 ||
-      cols <= 0 || rows % 128 || cols % 128)
+      cols <= 0 || rows % 128 || cols % 128 || (token_src && fta))
     return hipErrorInvalidValue;
   const half *xh = reinterpret_cast<const half *>(x);
   half *xrh = reinterpret_cast<half *>(xr);
@@ -2400,8 +2446,13 @@ hipError_t launch_exl3_pf_moe_stage(
   // bounded caps and kernels grid-stride over the live range — dead slots
   // never spawn blocks.
   const unsigned gt = std::min(capB, gcap);
-  gmoe_prep_x<<<std::min(unsigned(npairs), 1024u), 256, 0, stream>>>(
-      experts, grp, path, hdr, mode, which, xh, xrh, cols);
+  const unsigned prep_grid = std::min(unsigned(npairs), 1024u);
+  if (token_src)
+    gmoe_prep_x<true><<<prep_grid, 256, 0, stream>>>(
+        experts, grp, path, hdr, mode, which, xh, xrh, cols, token_src);
+  else
+    gmoe_prep_x<false><<<prep_grid, 256, 0, stream>>>(
+        experts, grp, path, hdr, mode, which, xh, xrh, cols, nullptr);
   if (ata) {
     const unsigned ga = std::min(capA, gcap);
     gmoe_tiled_fp8<4><<<dim3(rows / 16, ga), 256, 0, stream>>>(experts, ata,
