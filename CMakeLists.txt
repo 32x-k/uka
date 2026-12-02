@@ -84,6 +84,11 @@ add_executable(uka src/main.cpp)
 target_compile_options(uka PRIVATE ${UKA_COMMON_FLAGS})
 target_link_libraries(uka PRIVATE uka_core)
 
+# Persistent-process EVICT N=1 comparison harness (one model load per sweep)
+add_executable(uka-evict-n1-bench src/evict_n1_bench.cpp)
+target_compile_options(uka-evict-n1-bench PRIVATE ${UKA_COMMON_FLAGS})
+target_link_libraries(uka-evict-n1-bench PRIVATE uka_core)
+
 # Phase 0: Hardware & kernel microbenchmark
 add_executable(uka-bench src/bench_main.cpp)
 target_compile_options(uka-bench PRIVATE ${UKA_COMMON_FLAGS})
