@@ -2091,6 +2091,11 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     return true;
 }
 
+static bool gdn_decode_fuse_io() {
+    const char* flag = std::getenv("UKA_GDN_DECODE_FUSE_IO");
+    return flag && std::strcmp(flag, "1") == 0;
+}
+
 void UkaEngine::record_layer_pre(int l, hipStream_t ps, bool sparse, bool fused_m1) {
     const auto& cfg = model_.config();
     const auto& lw = layers_[l];
@@ -2223,13 +2228,14 @@ void UkaEngine::record_layer_pre(int l, hipStream_t ps, bool sparse, bool fused_
                 static_cast<const float*>(lw.ssm_alpha.ptr), static_cast<const float*>(lw.ssm_beta.ptr),
                 d_mixed_, H, static_cast<const float*>(lw.ssm_dt_bias.ptr), static_cast<const float*>(lw.ssm_a.ptr),
                 d_gdn_gate_, d_beta_, d_gdn_decode_ctr_, 1, 10240, h_k, h_v, eps, true, ps);
-            if (exl3_) launch_exl3_expand_qk(d_h_, exl3_qk_, h_k, h_v, S, ps);
+            const bool expand_qk = exl3_ && !gdn_decode_fuse_io();
+            if (expand_qk) launch_exl3_expand_qk(d_h_, exl3_qk_, h_k, h_v, S, ps);
             kernels::launch_gdn_verify_step_norm(
-                gdn_state_base(l), gdn_state_base(l), exl3_ ? exl3_qk_ : d_h_,
-                exl3_ ? exl3_qk_ + V : d_h_ + qk, d_h_ + 2 * qk,
-                10240, exl3_ ? h_v : h_k, d_gdn_gate_, d_beta_, d_z_,
+                gdn_state_base(l), gdn_state_base(l), expand_qk ? exl3_qk_ : d_h_,
+                expand_qk ? exl3_qk_ + V : d_h_ + qk, d_h_ + 2 * qk,
+                10240, expand_qk ? h_v : h_k, d_gdn_gate_, d_beta_, d_z_,
                 static_cast<const float*>(lw.ssm_norm.ptr), d_y_, d_gdn_decode_ctr_,
-                1, h_v, S, eps, ps);
+                1, h_v, S, eps, ps, exl3_ && !expand_qk ? h_v / h_k : 0);
         } else {
             kernels::launch_gdn_conv_silu_l2(gdn_conv_base(l), gdn_conv_base(l), d_qkv_, static_cast<const float*>(lw.ssm_conv1d.ptr),
                                              d_h_, 10240, h_k, S, eps, ps);
@@ -7971,6 +7977,8 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
             const bool fuse_ok = tree_gdn_fuse && !tree_gdn_seq && Sd_l == 128 &&
                                  (h_v % h_k) == 0 && 10240 == (2 * h_k + h_v) * Sd_l &&
                                  vb_gdn_ctr_ != nullptr;
+            const bool fuse_output = fuse_ok && gdn_decode_fuse_io() &&
+                                     !std::getenv("UKA_TREE_ADUMP");
             if (!fuse_ok) {
                 kernels::launch_gdn_fused_ab_gate_batch(static_cast<const float*>(lw.ssm_alpha.ptr),
                                                         static_cast<const float*>(lw.ssm_beta.ptr),
@@ -8035,7 +8043,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                     size_t(Cexp), size_t(Cexp), size_t(Cexp), h_v,
                     v_gdn_gate_[l], v_gdn_beta_[l], vb_z_,
                     static_cast<const float*>(lw.ssm_norm.ptr), vb_y_, vb_gdn_ctr_,
-                    d_parent, h_v, h_v, Sd_l, eps, N, ps);
+                    d_parent, h_v, h_v, Sd_l, eps, N, ps, fuse_output ? e_x : nullptr);
             } else if (tree_gdn_seq) {
                 for (int n = 0; n < N; ++n) {
                     const int par = spec.parent[n];
@@ -8108,7 +8116,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                     std::fprintf(stderr, "%016llx,", (unsigned long long)h64(sb.data() + size_t(n) * st_elems, st_elems));
                 std::fprintf(stderr, "]\n");
             }
-            kernels::launch_f32_to_fp16_batch(vb_y_, e_x, N * V, ps);
+            if (!fuse_output) kernels::launch_f32_to_fp16_batch(vb_y_, e_x, N * V, ps);
             if (!exl3_mm(lw.ssm_out, e_x, vb_bout_, N)) return false;
         }
         kernels::launch_gr_write_batch(vb_R_, vb_bout_, vb_inj_, N, H, hc, ps);

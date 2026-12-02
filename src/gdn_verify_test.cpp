@@ -250,7 +250,7 @@ bool test_exl3(int T, const Inputs& in, hipStream_t st) {
 
 bool test_decode(const Inputs& in, bool exl3, hipStream_t st) {
     Dev<float> cr(in.conv0), cf(in.conv0), sr(in.state0), sf(in.state0);
-    Dev<float> hr(C), hf(C), er(2 * V), ef(2 * V), br(HV), bf(HV), gr(HV), gf(HV), yr(V), yf(V);
+    Dev<float> hr(C), hf(C), er(2 * V), br(HV), bf(HV), gr(HV), gf(HV), yr(V), yf(V);
     Dev<unsigned> ctr(HV);
     kernels::launch_gdn_conv_silu_l2(cr.p, cr.p, in.d_qkv->p, in.d_cw->p, hr.p, C, HK, S, kEps, st);
     kernels::launch_gdn_fused_ab_gate(in.d_wa->p, in.d_wb->p, in.d_dt->p, in.d_sa->p,
@@ -262,10 +262,8 @@ bool test_decode(const Inputs& in, bool exl3, hipStream_t st) {
     kernels::launch_gdn_verify_prep(cf.p, cf.p, in.d_qkv->p, in.d_cw->p,
         nullptr, hf.p, nullptr, nullptr, nullptr, in.d_wa->p, in.d_wb->p, in.d_xab->p, H,
         in.d_dt->p, in.d_sa->p, gf.p, bf.p, ctr.p, 1, C, HK, HV, kEps, true, st);
-    if (exl3) launch_exl3_expand_qk(hf.p, ef.p, HK, HV, S, st);
-    kernels::launch_gdn_verify_step_norm(sf.p, sf.p, exl3 ? ef.p : hf.p,
-        exl3 ? ef.p + V : hf.p + QK, hf.p + 2 * QK, C, exl3 ? HV : HK,
-        gf.p, bf.p, in.d_z->p, in.d_norm->p, yf.p, ctr.p, 1, HV, S, kEps, st);
+    kernels::launch_gdn_verify_step_norm(sf.p, sf.p, hf.p, hf.p + QK, hf.p + 2 * QK, C, HK,
+        gf.p, bf.p, in.d_z->p, in.d_norm->p, yf.p, ctr.p, 1, HV, S, kEps, st, exl3 ? HV / HK : 0);
     HIP_CHECK(hipStreamSynchronize(st));
     bool ok = true;
     ok &= cmp_dev("decode conv", cr, cf, size_t(C) * 3);
@@ -275,6 +273,38 @@ bool test_decode(const Inputs& in, bool exl3, hipStream_t st) {
     ok &= cmp_dev("decode state", sr, sf, size_t(HV) * S * S);
     ok &= cmp_dev("decode y", yr, yf, V);
     return ok;
+}
+
+bool test_tree_fp16(const Inputs& in, hipStream_t st) {
+    constexpr int N = 3;
+    constexpr size_t state_size = size_t(HV) * S * S;
+    const int32_t parents[N] = {-1, 0, 0};
+    Dev<int32_t> parent(parents, N);
+    Dev<float> conv(in.conv0), conv_stag(size_t(N) * C * 3), state(in.state0);
+    Dev<float> staged_ref(N * state_size), staged_fused(N * state_size);
+    Dev<float> expanded(N * CEXP), gate(N * HV), beta(N * HV), y_ref(N * V), scratch(N * V);
+    Dev<unsigned> ctr(HV);
+    Dev<__half> ref(N * V), fused(N * V);
+
+    auto run = [&](float* staged, float* y, __half* y_fp16) {
+        kernels::launch_gdn_tree_verify_prep(conv.p, conv_stag.p, in.d_qkv->p,
+            in.d_cw->p, expanded.p, parent.p, in.d_wa->p, in.d_wb->p,
+            in.d_xab->p, H, in.d_dt->p, in.d_sa->p, gate.p, beta.p, ctr.p,
+            N, C, HK, HV, kEps, st);
+        kernels::launch_gdn_tree_step_norm(state.p, staged, expanded.p,
+            expanded.p + V, expanded.p + 2 * V, CEXP, CEXP, CEXP, HV,
+            gate.p, beta.p, in.d_z->p, in.d_norm->p, y, ctr.p, parent.p,
+            HK, HV, S, kEps, N, st, y_fp16);
+    };
+    run(staged_ref.p, y_ref.p, nullptr);
+    kernels::launch_f32_to_fp16_batch(y_ref.p, ref.p, N * V, st);
+    run(staged_fused.p, scratch.p, fused.p);
+    HIP_CHECK(hipStreamSynchronize(st));
+    std::vector<uint16_t> ref_bits(N * V), fused_bits(N * V);
+    HIP_CHECK(hipMemcpy(ref_bits.data(), ref.p, N * V * sizeof(__half), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(fused_bits.data(), fused.p, N * V * sizeof(__half), hipMemcpyDeviceToHost));
+    const bool state_ok = cmp_dev("tree state", staged_ref, staged_fused, N * state_size);
+    return state_ok && ref_bits == fused_bits;
 }
 
 } // namespace
@@ -290,6 +320,11 @@ int main() {
         if (!ok) ++g_fail;
     }
     free_inputs(decode);
+    Inputs tree = gen_inputs(3, rng);
+    const bool tree_ok = test_tree_fp16(tree, nullptr);
+    std::fprintf(stderr, "tree FP16 output and FP32 state: %s\n", tree_ok ? "PASS" : "FAIL");
+    if (!tree_ok) ++g_fail;
+    free_inputs(tree);
     int n_pass = 0, n_fail = 0;
     for (int T : {2, 3, 4, 5, 6, 8, 12, 16}) {
         Inputs in = gen_inputs(T, rng);

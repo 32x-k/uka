@@ -1164,7 +1164,7 @@ __global__ void gdn_tree_step_norm_kernel(
     float* __restrict__ y_out,            // [N][h_v*S]
     unsigned* __restrict__ done_ctr,      // [h_v]
     const int32_t* __restrict__ parent,
-    int h_k, int h_v, int N, float eps) {
+    int h_k, int h_v, int N, float eps, __half* __restrict__ y_fp16) {
     constexpr int S = 128;
     const int head = blockIdx.x;
     const int wave = threadIdx.x >> 5;
@@ -1240,7 +1240,9 @@ __global__ void gdn_tree_step_norm_kernel(
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int idx = i * 32 + lane;
-            oh[idx] = (vv[i] * inv * gamma[idx]) * sigmoid_f(zh[idx]);
+            const float out = (vv[i] * inv * gamma[idx]) * sigmoid_f(zh[idx]);
+            if (y_fp16) y_fp16[off + idx] = __float2half(out);
+            else oh[idx] = out;
         }
     }
 }
@@ -4232,10 +4234,10 @@ void launch_gdn_tree_step_norm(
     int qk_heads,
     const float* gate, const float* beta, const float* z, const float* ssm_norm,
     float* y_out, unsigned* done_ctr, const int32_t* parent,
-    int n_k_heads, int n_v_heads, int S, float eps, int N, hipStream_t stream) {
+    int n_k_heads, int n_v_heads, int S, float eps, int N, hipStream_t stream, __half* y_fp16) {
     gdn_tree_step_norm_kernel<<<dim3(n_v_heads, S / 4), dim3(4 * 32), 0, stream>>>(
         state_base, state_stag, q, k, v, q_str, k_str, v_str, qk_heads,
-        gate, beta, z, ssm_norm, y_out, done_ctr, parent, n_k_heads, n_v_heads, N, eps);
+        gate, beta, z, ssm_norm, y_out, done_ctr, parent, n_k_heads, n_v_heads, N, eps, y_fp16);
 }
 
 void launch_qsa_q_norm_rope_tree(const float* q_full, const float* q_norm, __half* q_out_fp16,

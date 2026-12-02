@@ -3030,11 +3030,11 @@ template <int columns_per_wave>
 __global__ void gdn_verify_step_norm_kernel(
     const float* __restrict__ state_in,  // [h_v,S,S]
     float* __restrict__ state_out,       // [h_v,S,S] (may alias state_in)
-    const float* __restrict__ q,     // [T,stride] rows, head index = head % qk_heads
+    const float* __restrict__ q,     // [T,stride] rows, interleaved or contiguous Q/K groups
     const float* __restrict__ k,
     const float* __restrict__ v,
     size_t stride,
-    int qk_heads,
+    int qk_heads, int qk_group_size,
     const float* __restrict__ gate,  // [T,h_v]
     const float* __restrict__ beta,  // [T,h_v]
     const float* __restrict__ z,     // [T,h_v*S]
@@ -3047,7 +3047,7 @@ __global__ void gdn_verify_step_norm_kernel(
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int first_col = (blockIdx.y * 4 + wave) * columns_per_wave;
-    const int qh   = head % qk_heads;
+    const int qh = qk_group_size ? head / qk_group_size : head % qk_heads;
 
     const size_t col_off = (static_cast<size_t>(head) * S + first_col) * S + lane;
     const float* base = state_in + col_off;
@@ -3140,11 +3140,11 @@ void launch_gdn_verify_step_norm(
     size_t stride, int qk_heads,
     const float* gate, const float* beta, const float* z,
     const float* ssm_norm, float* y_out, unsigned* done_ctr,
-    int T, int h_v, int S, float eps, hipStream_t stream) {
+    int T, int h_v, int S, float eps, hipStream_t stream, int qk_group_size) {
     constexpr int columns_per_wave = 4;
     hipLaunchKernelGGL(gdn_verify_step_norm_kernel<columns_per_wave>,
                        dim3(h_v, S / (4 * columns_per_wave)), dim3(4 * 32), 0, stream,
-                       state_in, state_out, q, k, v, stride, qk_heads,
+                       state_in, state_out, q, k, v, stride, qk_heads, qk_group_size,
                        gate, beta, z, ssm_norm, y_out, done_ctr, T, h_v, eps);
 }
 
