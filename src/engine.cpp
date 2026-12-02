@@ -7645,6 +7645,17 @@ bool UkaEngine::set_tree_spec(int nodes, std::string& err) {
     dp.max_nodes  = tree_nodes_ - 1;
     dp.beam_width = kMaxTreeNodes - 1; // W >= B keeps the top-B selection exact
     dp.max_forks  = kMaxTreeNodes - 1;
+    dp.selector_gamma = 0.0;
+    if (const char* on = std::getenv("UKA_TREE_SELECTOR"); on && std::string_view(on) == "1") {
+        const char* value = std::getenv("UKA_TREE_SELECTOR_GAMMA");
+        char* end = nullptr;
+        const float gamma = value ? std::strtof(value, &end) : 0.5f;
+        if ((value && (end == value || *end != '\0')) || !std::isfinite(gamma) || gamma < 0.0f) {
+            err = "UKA_TREE_SELECTOR_GAMMA requires a finite nonnegative number";
+            return false;
+        }
+        dp.selector_gamma = gamma;
+    }
     tree_spec_ = true;
 
     // Expert-aware DForkTree scoring (UKA_EXPERT_AWARE=1; off by default and
@@ -8712,11 +8723,15 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
         return true;
     }
 
+    const bool sequoia_on = sequoia_tree_requested();
+    const bool selector = !sequoia_on && dfork_.params().selector_gamma > 0.0;
+    const float* selector_edges = nullptr;
     // 1. One DFlash2 block-diffusion forward -> per-position TRUE marginals.
     int32_t cand_toks[kMaxVerifyT - 1][kMaxBranch];
     float   cand_probs[kMaxVerifyT - 1][kMaxBranch];
     if (!dflash2_.draft_marginals(limit, pos0, cur_tok, &cand_toks[0][0],
-                                  &cand_probs[0][0], ps, err)) return false;
+                                  &cand_probs[0][0], ps, err,
+                                  selector ? &selector_edges : nullptr)) return false;
     double t1 = prof ? now_ms() : 0.0;
 
     // 2. DForkTree build (beam expand + global top-B ancestor-closed select).
@@ -8725,6 +8740,8 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
         cands[k].n = kMaxBranch;
         std::memcpy(cands[k].toks,  cand_toks[k],  kMaxBranch * sizeof(int32_t));
         std::memcpy(cands[k].probs, cand_probs[k], kMaxBranch * sizeof(float));
+        if (selector)
+            cands[k].selector_edges = selector_edges + k * kMaxBranch * kMaxBranch;
     }
     // Expert-aware: predict each candidate's expert footprint (token -> last
     // observed set; unseen tokens get the conservative global union) and seed
@@ -8754,12 +8771,11 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
                                    tn, cur_tok, cands[0].toks, cands[0].probs, cands[0].n);
     }
     TreeSpec spec;
-    const bool sequoia_on = sequoia_tree_requested();
     SequoiaTreeBuilder sequoia;
     int selected_nodes = 0;
     if (tree_evict_) {
         const auto choice = tree_evict_select(cur_tok, pos0, draft_nodes, cands, dfork_,
-                                              sequoia_on, tree_evict_set_);
+                                              sequoia_on, tree_evict_set_, selector);
         spec = choice.spec;
         selected_nodes = choice.nodes;
         tree_last_nodes_ = choice.nodes;

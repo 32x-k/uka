@@ -188,6 +188,43 @@ void tail_mass_kept() {
     }
 }
 
+void selector_prefix_reach() {
+    DForkCands rows[] = {
+        cl({{10, 0.6f}, {11, 0.2f}}),
+        cl({{20, 0.45f}, {21, 0.05f}}),
+    };
+    float edges[2][uka::kMaxBranch * uka::kMaxBranch] = {};
+    edges[0][1] = std::log(4.0f);
+    edges[1][uka::kMaxBranch + 1] = std::log(18.0f);
+    rows[0].selector_edges = edges[0];
+    rows[1].selector_edges = edges[1];
+
+    DForkTreeBuilder b;
+    TreeSpec tree;
+    b.params_mut().max_nodes = 1;
+    b.build(1, 0, rows, 2, tree);
+    check(tree.tokens[1] == 10, "gamma zero uses unary root ranking");
+
+    b.params_mut().selector_gamma = 1.0;
+    double reach = 0.0;
+    b.build(1, 0, rows, 2, tree, &reach);
+    check(tree.tokens[1] == 11 && approx(reach, 0.5, 1e-6),
+          "anchor odds use selector and retain the neutral tail");
+
+    b.params_mut().max_nodes = 2;
+    b.build(1, 0, rows, 2, tree, &reach);
+    check(tree.tokens[2] == 10 && tree.parent[2] == 0 && approx(reach, 0.875, 1e-6),
+          "root sibling wins over a less reachable continuation");
+
+    b.params_mut().max_nodes = 3;
+    b.build(1, 0, rows, 2, tree, &reach);
+    check(uka::tree_spec_validate(tree), "selector tree validates");
+    check(tree.tokens[3] == 21 && tree.parent[3] == 1,
+          "child uses the predecessor's original candidate slot");
+    check(approx(reach, 0.875 + 0.5 * 0.9 / 1.85, 1e-6),
+          "EVICT reach is the sum of conditional prefix probabilities");
+}
+
 void linear_chain() {
     DForkTreeBuilder b;
     std::vector<DForkCands> cs;
@@ -441,6 +478,7 @@ int main() {
     smoothing_and_pmi();
     pmi_persist_roundtrip();
     tail_mass_kept();
+    selector_prefix_reach();
     linear_chain();
     first_position_uncorrected();
     end_to_end_oracle();

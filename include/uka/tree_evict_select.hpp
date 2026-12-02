@@ -16,7 +16,8 @@ struct TreeEvictChoice {
 
 inline TreeEvictChoice tree_evict_select(int32_t cur_tok, int pos0, int draft_nodes,
                                          const DForkCands* cands, DForkTreeBuilder& dfork,
-                                         bool sequoia_on, TreeEvictSet set) {
+                                         bool sequoia_on, TreeEvictSet set,
+                                         bool selector = false) {
     TreeEvictChoice best;
     SequoiaTreeBuilder sequoia;
     auto& params = dfork.params_mut();
@@ -42,6 +43,10 @@ inline TreeEvictChoice tree_evict_select(int32_t cur_tok, int pos0, int draft_no
                 sequoia.build(cur_tok, pos0, cands, params.max_nodes, candidate,
                               &seq_expected);
                 expected += seq_expected;
+            } else if (selector) {
+                double reach = 0.0;
+                dfork.build(cur_tok, pos0, cands, params.max_nodes, candidate, &reach);
+                expected += reach;
             } else {
                 dfork.build(cur_tok, pos0, cands, params.max_nodes, candidate);
                 // The diffusion marginals model each child given its drafted
