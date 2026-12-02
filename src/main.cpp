@@ -43,6 +43,7 @@ int main(int argc, char** argv) {
     bool ban_zh_jis2013 = false;
     uka::SamplingParams sampling{};
     std::string serve_addr;
+    std::string token_ids_out;
     std::string dfly2_dir;
     std::string dfly2_load_dir;
 
@@ -92,6 +93,7 @@ int main(int argc, char** argv) {
         else if (a == "--repeat-penalty" && i + 1 < argc) sampling.repeat_penalty = static_cast<float>(std::atof(argv[++i]));
         else if (a == "--seed" && i + 1 < argc) sampling.seed = static_cast<uint64_t>(std::strtoull(argv[++i], nullptr, 10));
         else if (a == "--serve" && i + 1 < argc) serve_addr = argv[++i];
+        else if (a == "--token-ids-out" && i + 1 < argc) token_ids_out = argv[++i];
         else if (a == "--export-dfly2" && i + 1 < argc) dfly2_dir = argv[++i];
         else if (a == "--dfly2" && i + 1 < argc) dfly2_load_dir = argv[++i];
     }
@@ -292,6 +294,20 @@ int main(int argc, char** argv) {
         std::fflush(stderr);
     }
 
+    FILE* token_ids_file = nullptr;
+    bool token_ids_ok = true;
+    if (!token_ids_out.empty()) {
+        token_ids_file = std::fopen(token_ids_out.c_str(), "w");
+        if (!token_ids_file) {
+            std::fprintf(stderr, "[uka] Token ID output open failed: %s\n", token_ids_out.c_str());
+            return 1;
+        }
+    }
+    const auto record_token_id = [&](int32_t tok) {
+        if (token_ids_file && std::fprintf(token_ids_file, "%d\n", tok) < 0)
+            token_ids_ok = false;
+    };
+
     // Decode (standard or MTP Speculative Decoding!)
     auto t_dec0 = std::chrono::steady_clock::now();
     int generated = 0;
@@ -305,6 +321,7 @@ int main(int argc, char** argv) {
             std::string piece = engine.tokenizer().decode(next_tok);
             std::fwrite(piece.data(), 1, piece.size(), stdout);
             std::fflush(stdout);
+            record_token_id(next_tok);
             ++generated;
             if (generated >= max_tokens) break;
 
@@ -328,6 +345,7 @@ int main(int argc, char** argv) {
                 std::string p2 = engine.tokenizer().decode(batch_out[j]);
                 std::fwrite(p2.data(), 1, p2.size(), stdout);
                 std::fflush(stdout);
+                record_token_id(batch_out[j]);
                 ++generated;
             }
             if (hit_eos) break;
@@ -339,6 +357,7 @@ int main(int argc, char** argv) {
             std::string piece = engine.tokenizer().decode(next_tok);
             std::fwrite(piece.data(), 1, piece.size(), stdout);
             std::fflush(stdout);
+            record_token_id(next_tok);
             ++generated;
 
             if (step + 1 < max_tokens) {
@@ -352,6 +371,12 @@ int main(int argc, char** argv) {
     }
     auto t_dec1 = std::chrono::steady_clock::now();
     double dec_s = std::chrono::duration<double>(t_dec1 - t_dec0).count();
+
+    if (token_ids_file && std::fclose(token_ids_file) != 0) token_ids_ok = false;
+    if (!token_ids_ok) {
+        std::fprintf(stderr, "[uka] Token ID output write failed: %s\n", token_ids_out.c_str());
+        return 1;
+    }
 
     std::printf("\n\n=== Uka Stats ===\n");
     std::printf("Prefill: %zu tok in %.3f s (%.2f tok/s)\n",
