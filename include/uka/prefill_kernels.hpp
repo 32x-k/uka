@@ -144,7 +144,8 @@ void launch_gdn_verify_prep(
 // ONE launch (replaces gdn_chunk_step_kernel + gdn_chunk_out_norm_sigmoid).
 // The last block per v-head normalizes the [T,S] rows in place after a
 // threadfence+ticket handoff (bit-identical). q/k/v are row bases with the
-// given t-stride; q/k head for v-head h is (h % qk_heads).
+// given t-stride. Q/K heads are interleaved by default (h % qk_heads).
+// Pass the number of contiguous value heads per group for packed EXL3 Q/K.
 // Requires S == 128 and done_ctr[h_v] zeroed beforehand (verify_prep does it).
 void launch_gdn_verify_step_norm(
     const float* state_in,      // [h_v,S,S] input state (parity base)
@@ -164,7 +165,7 @@ void launch_gdn_verify_step_norm(
     int h_v,
     int S,
     float eps,
-    hipStream_t stream);
+    hipStream_t stream, int qk_group_size = 0);
 
 // Batched QSA (Causal FlashAttention + RoPE + Gate)
 void launch_qsa_k_norm_rope_append_batch(

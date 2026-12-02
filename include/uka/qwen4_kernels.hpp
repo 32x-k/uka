@@ -213,13 +213,15 @@ void launch_gdn_tree_verify_prep(
     float* gate_out, float* beta_out, unsigned* done_ctr,
     int N, int C, int n_k_heads, int n_v_heads, float eps, hipStream_t stream);
 
+// With y_fp16, y_out is scratch and the normalized rows go directly to y_fp16.
 void launch_gdn_tree_step_norm(
     const float* state_base, float* state_stag, const float* q, const float* k, const float* v,
     size_t q_str, size_t k_str, size_t v_str,
     int qk_heads,
     const float* gate, const float* beta, const float* z, const float* ssm_norm,
     float* y_out, unsigned* done_ctr, const int32_t* parent,
-    int n_k_heads, int n_v_heads, int S, float eps, int N, hipStream_t stream);
+    int n_k_heads, int n_v_heads, int S, float eps, int N, hipStream_t stream,
+    __half* y_fp16 = nullptr);
 
 void launch_qsa_q_norm_rope_tree(
     const float* q_full, const float* q_norm, __half* q_out_fp16,
