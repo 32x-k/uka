@@ -39,6 +39,14 @@ public:
     double trigram(int32_t a, int32_t b, int32_t c) const;
     double pmi(int32_t a, int32_t b, int32_t c) const; // clamped to +-kClip
 
+    // Most frequent observed continuations c of the exact trigram context
+    // (a,b), ordered by count desc then token id asc. Fixed-size insertion
+    // selection: no allocation in the tree-build hot path. Returns the count
+    // written (<= max_n); out_counts may be nullptr.
+    int32_t top_trigram_continuations(int32_t a, int32_t b,
+                                      int32_t* out_toks, uint32_t* out_counts,
+                                      int32_t max_n, uint32_t min_count = 1) const;
+
     bool save(const char* path) const;
     bool load(const char* path);
 
@@ -91,6 +99,40 @@ struct DForkCands {
     const float* selector_edges = nullptr;
 };
 
+// A4B missing-candidate trigram graft. This is strictly draft-side: novel
+// continuations observed in the committed prompt/generation n-gram stream
+// (plus an optional compact Japanese suffix table supplied by the engine) are
+// appended as low-scored children below off-spine parents. Verification still
+// decides acceptance, so enabling it cannot change the target distribution;
+// disabled (the default) it is bit-identical to the legacy builder.
+struct JpGraftParams {
+    bool    enabled         = false; // master switch; all other fields inert when false
+    bool    dynamic_trigram = true;  // exact observed (a,b,c) continuations
+    bool    static_suffix   = true;  // fill unused width from suffix_tokens
+    int32_t width           = 1;     // novel children per off-spine parent, clamped to [0,4]
+    int32_t max_per_tree    = 4;     // total novel nodes per tree, clamped to [0,16]
+    uint32_t min_count      = 1;     // minimum exact-trigram occurrence count
+    float   qscale          = 1.0f;  // dynamic q = weakest listed marginal q * qscale
+    float   static_qscale   = 0.5f;  // static-table q multiplier relative to dynamic q
+    float   static_trigger  = 0.5f;  // static fallback only when top marginal q < this
+    int32_t max_table       = 128;   // engine-side scan cap (0 disables the table)
+    std::vector<int32_t> suffix_tokens; // compact Japanese particles/endings/punct IDs
+
+    static JpGraftParams from_env();
+    bool active() const {
+        return enabled && width > 0 && max_per_tree > 0 && qscale > 0.0f &&
+               (dynamic_trigram || (static_suffix && !suffix_tokens.empty()));
+    }
+};
+
+struct JpGraftStats {
+    uint64_t parents_considered = 0;
+    uint64_t dynamic_hits       = 0;
+    uint64_t static_hits        = 0;
+    uint64_t deduped            = 0;
+    uint64_t injected           = 0;
+};
+
 struct DForkTreeParams {
     int32_t max_nodes    = kMaxTreeNodes - 1; // B draft nodes (excluding root)
     int32_t beam_width   = kMaxTreeNodes - 1; // W kept per depth; W >= B = exact
@@ -106,6 +148,9 @@ struct DForkTreeParams {
     // trees vs a builder that never heard of experts.
     float   lambda_expert = 0.0f;
     double  selector_gamma = 0.0;
+    // A4B missing-candidate graft; enabled == false by default, in which case
+    // the builder takes exactly the legacy code path.
+    JpGraftParams jp_graft;
 };
 
 class DForkTreeBuilder {
@@ -157,6 +202,10 @@ public:
     };
     const std::vector<NodeInfo>& nodes() const { return nodes_; }
 
+    // Counters for the most recent build (reset at every build call). These
+    // are inspection-only and do not affect construction.
+    const JpGraftStats& jp_graft_stats() const { return jp_stats_; }
+
 private:
     DForkTreeParams params_;
     SuffixPmi pmi_;
@@ -164,6 +213,7 @@ private:
     ExpertSet       expert_base_;
     mutable std::vector<NodeInfo>  nodes_;    // scratch kept for inspection
     mutable std::vector<ExpertSet> ea_union_; // per-node ancestor+base union (expert-aware only)
+    mutable JpGraftStats jp_stats_;
 };
 
 } // namespace uka

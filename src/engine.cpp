@@ -3,6 +3,7 @@
 #include "uka/dfly2_export.hpp"
 #include "uka/direct_reader.hpp"
 #include "uka/hot_profile.hpp"
+#include "uka/jp_suffix.hpp"
 #include "uka/kernels.hpp"
 #include "uka/lmhead_fused.hpp"
 #include "uka/prefill_kernels.hpp"
@@ -3084,6 +3085,11 @@ bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::str
         unispec_.note_committed(cached_tokens_.data(),
                                 static_cast<int32_t>(cached_tokens_.size()));
     }
+    if (dfork_.params().jp_graft.enabled) {
+        dfork_.pmi().new_context();
+        if (!cached_tokens_.empty())
+            dfork_.pmi().add_tokens(cached_tokens_.data(), cached_tokens_.size());
+    }
     if (suffix_drafter_) {
         suffix_drafter_->reset();
         if (!cached_tokens_.empty()) {
@@ -4564,6 +4570,8 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
         const size_t hist_base = cached_tokens_.size();
         cached_tokens_.insert(cached_tokens_.end(), token_ids.begin() + offset, token_ids.begin() + offset + T);
         hist_note_appended(hist_base, T);
+        if (dfork_.params().jp_graft.enabled)
+            dfork_.pmi().add_tokens(token_ids.data() + offset, T);
 
         if (suffix_drafter_) suffix_drafter_->append_tokens(token_ids.data() + offset, T);
 
@@ -5887,6 +5895,8 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
         const size_t hist_base = cached_tokens_.size();
         cached_tokens_.insert(cached_tokens_.end(), token_ids.begin() + offset, token_ids.begin() + offset + T);
         hist_note_appended(hist_base, T);
+        if (dfork_.params().jp_graft.enabled)
+            dfork_.pmi().add_tokens(token_ids.data() + offset, T);
 
         if (suffix_drafter_) suffix_drafter_->append_tokens(token_ids.data() + offset, T);
 
@@ -7727,6 +7737,27 @@ bool UkaEngine::set_tree_spec(int nodes, std::string& err) {
         dp.selector_gamma = gamma;
     }
     tree_spec_ = true;
+
+    // A4B Japanese missing-candidate graft (UKA_TREE_JP_GRAFT=1). This is a
+    // CPU-only draft-proposal perturbation: no target rows/kernels change.
+    // Default-off keeps both the PMI stream and the tree construction exactly
+    // on the legacy path.
+    dp.jp_graft = JpGraftParams::from_env();
+    if (dp.jp_graft.enabled) {
+        if (dp.jp_graft.static_suffix && dp.jp_graft.suffix_tokens.empty() &&
+            dp.jp_graft.max_table > 0) {
+            dp.jp_graft.suffix_tokens = collect_jp_suffix_token_ids(
+                tok_.vocab_size(), [&](int32_t id) { return tok_.decode(id); },
+                dp.jp_graft.max_table);
+        }
+        std::fprintf(stderr,
+                     "[uka] JP trigram graft ON (width=%d, dynamic=%d, static=%d table=%zu, "
+                     "min_count=%u, qscale=%.2f/%.2f, trigger=%.2f)\n",
+                     dp.jp_graft.width, dp.jp_graft.dynamic_trigram ? 1 : 0,
+                     dp.jp_graft.static_suffix ? 1 : 0, dp.jp_graft.suffix_tokens.size(),
+                     dp.jp_graft.min_count, dp.jp_graft.qscale, dp.jp_graft.static_qscale,
+                     dp.jp_graft.static_trigger);
+    }
 
     // Expert-aware DForkTree scoring (UKA_EXPERT_AWARE=1; off by default and
     // bit-identical to the legacy path when off): predicted expert footprints

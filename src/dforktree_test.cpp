@@ -2,6 +2,7 @@
 // + SuffixPmi). Independent reimplementation of the counting/scoring math is
 // used as the oracle wherever practical.
 #include "uka/dforktree.hpp"
+#include "uka/jp_suffix.hpp"
 #include "uka/tree_spec.hpp"
 
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 #include <map>
 #include <numeric>
@@ -441,6 +443,280 @@ void beam_fork_limit() {
         check(t.parent[i] == i - 1 && (t.spine_mask >> i & 1u), "fork limit chain");
 }
 
+void clear_jp_env() {
+    const char* names[] = {
+        "UKA_TREE_JP_GRAFT", "UKA_TREE_JP_GRAFT_DYNAMIC", "UKA_TREE_JP_GRAFT_STATIC",
+        "UKA_TREE_JP_GRAFT_WIDTH", "UKA_TREE_JP_GRAFT_MAX_NODES",
+        "UKA_TREE_JP_GRAFT_MIN_COUNT",
+        "UKA_TREE_JP_GRAFT_QSCALE", "UKA_TREE_JP_GRAFT_STATIC_QSCALE",
+        "UKA_TREE_JP_GRAFT_STATIC_TRIGGER", "UKA_TREE_JP_GRAFT_TABLE_SIZE",
+        "UKA_TREE_JP_GRAFT_SUFFIX_IDS",
+    };
+    for (const char* n : names) unsetenv(n);
+}
+
+void jp_env_parse() {
+    clear_jp_env();
+    uka::JpGraftParams off = uka::JpGraftParams::from_env();
+    check(!off.enabled && !off.active(), "JP graft env default off");
+
+    setenv("UKA_TREE_JP_GRAFT", "1", 1);
+    setenv("UKA_TREE_JP_GRAFT_WIDTH", "99", 1);
+    setenv("UKA_TREE_JP_GRAFT_MAX_NODES", "99", 1);
+    setenv("UKA_TREE_JP_GRAFT_MIN_COUNT", "2", 1);
+    setenv("UKA_TREE_JP_GRAFT_QSCALE", "2.5", 1);
+    setenv("UKA_TREE_JP_GRAFT_STATIC_QSCALE", "0.25", 1);
+    setenv("UKA_TREE_JP_GRAFT_STATIC_TRIGGER", "0.4", 1);
+    setenv("UKA_TREE_JP_GRAFT_TABLE_SIZE", "3", 1);
+    setenv("UKA_TREE_JP_GRAFT_SUFFIX_IDS", "11,22:33,444444", 1);
+    const uka::JpGraftParams p = uka::JpGraftParams::from_env();
+    check(p.enabled && p.width == 4 && p.max_per_tree == 16 && p.min_count == 2,
+          "JP graft env parse/clamp");
+    check(approx(p.qscale, 1.0) && approx(p.static_qscale, 0.25) &&
+          approx(p.static_trigger, 0.4), "JP graft float env parse/clamp");
+    check(p.suffix_tokens.size() == 3 && p.suffix_tokens[0] == 11 &&
+          p.suffix_tokens[1] == 22 && p.suffix_tokens[2] == 33,
+          "JP graft explicit suffix id parse");
+    setenv("UKA_TREE_JP_GRAFT", "0", 1);
+    check(!uka::JpGraftParams::from_env().enabled, "JP graft env zero disables");
+    clear_jp_env();
+}
+
+std::vector<DForkCands> jp_candidate_fixture() {
+    return {
+        cl({{20, 0.60f}, {40, 0.35f}}),
+        cl({{60, 0.45f}, {70, 0.25f}}),
+    };
+}
+
+DForkTreeParams jp_params(int32_t width = 1) {
+    DForkTreeParams p;
+    p.max_nodes = 12;
+    p.beam_width = 31;
+    p.max_forks = 31;
+    p.jp_graft.enabled = true;
+    p.jp_graft.width = width;
+    p.jp_graft.qscale = 1.0f;
+    p.jp_graft.static_suffix = false;
+    return p;
+}
+
+int32_t pool_node(const DForkTreeBuilder& b, int32_t tok, int32_t depth) {
+    for (int32_t i = 0; i < int32_t(b.nodes().size()); ++i)
+        if (b.nodes()[i].token == tok && b.nodes()[i].depth == depth) return i;
+    return -1;
+}
+
+int32_t tree_node(const TreeSpec& t, int32_t tok, int32_t depth) {
+    for (int32_t i = 0; i < t.n_nodes; ++i)
+        if (t.tokens[i] == tok && t.depth[i] == depth) return i;
+    return -1;
+}
+
+void jp_trigram_topk_order() {
+    SuffixPmi pmi;
+    const int32_t seq[] = {
+        10, 40, 50,
+        10, 40, 70, 10, 40, 70,
+        10, 40, 60, 10, 40, 60, 10, 40, 60,
+    };
+    pmi.add_tokens(seq, std::size(seq));
+    int32_t toks[4] = {};
+    uint32_t counts[4] = {};
+    const int32_t n = pmi.top_trigram_continuations(10, 40, toks, counts, 4, 1);
+    check(n >= 3 && toks[0] == 60 && counts[0] == 3 && toks[1] == 70 &&
+          counts[1] == 2 && toks[2] == 50 && counts[2] == 1,
+          "trigram continuation ordering");
+    const int32_t n2 = pmi.top_trigram_continuations(10, 40, toks, counts, 4, 3);
+    check(n2 == 1 && toks[0] == 60, "trigram continuation min_count");
+}
+
+void jp_dynamic_graft_injects_on_offspine() {
+    DForkTreeBuilder b(jp_params(1));
+    const int32_t train[] = {10, 40, 50, 10, 40, 50};
+    b.pmi().add_tokens(train, std::size(train));
+    auto cs = jp_candidate_fixture();
+    TreeSpec t;
+    b.build(10, 100, cs.data(), int32_t(cs.size()), t);
+    check(uka::tree_spec_validate(t), "JP dynamic graft tree validates");
+    const int32_t p40 = tree_node(t, 40, 1);
+    const int32_t g50 = tree_node(t, 50, 2);
+    check(p40 >= 0 && g50 >= 0 && t.parent[g50] == p40,
+          "JP dynamic trigram grafted under off-spine parent");
+    check(!(t.spine_mask & (1u << g50)), "JP graft node is never spine");
+    check(b.jp_graft_stats().parents_considered > 0 &&
+          b.jp_graft_stats().dynamic_hits == 1 && b.jp_graft_stats().injected == 1,
+          "JP dynamic graft stats");
+}
+
+void jp_graft_deduplicates_existing_candidates() {
+    DForkTreeBuilder b(jp_params(1));
+    for (int i = 0; i < 3; ++i) {
+        const int32_t train[] = {10, 40, 70};
+        b.pmi().add_tokens(train, std::size(train));
+        b.pmi().new_context();
+    }
+    for (int i = 0; i < 2; ++i) {
+        const int32_t train[] = {10, 40, 50};
+        b.pmi().add_tokens(train, std::size(train));
+        b.pmi().new_context();
+    }
+    auto cs = jp_candidate_fixture();
+    TreeSpec t;
+    b.build(10, 100, cs.data(), int32_t(cs.size()), t);
+    const int32_t p40 = pool_node(b, 40, 1);
+    check(p40 >= 0, "JP dedupe parent exists in pool");
+    int count70 = 0;
+    int count50 = 0;
+    for (const auto& nd : b.nodes()) {
+        if (nd.parent == p40 && nd.token == 70) ++count70;
+        if (nd.parent == p40 && nd.token == 50) ++count50;
+    }
+    check(count70 == 1 && count50 == 1 && b.jp_graft_stats().deduped >= 1,
+          "JP graft deduplicates then uses next novel continuation");
+}
+
+void jp_graft_retains_budget() {
+    DForkTreeParams p = jp_params(2);
+    p.max_nodes = 3; // root + three draft nodes
+    DForkTreeBuilder b(p);
+    const int32_t train[] = {10, 40, 50, 10, 40, 50};
+    b.pmi().add_tokens(train, std::size(train));
+    auto cs = jp_candidate_fixture();
+    TreeSpec t;
+    b.build(10, 100, cs.data(), int32_t(cs.size()), t);
+    check(t.n_nodes <= 4 && uka::tree_spec_validate(t),
+          "JP graft retains fixed node budget");
+    for (int32_t i = 1; i < t.n_nodes; ++i)
+        check(t.score[i] <= t.score[t.parent[i]] + 1e-5f,
+              "JP graft path scores remain monotone");
+}
+
+void jp_static_suffix_fallback_and_trigger() {
+    DForkTreeParams p = jp_params(2);
+    p.jp_graft.dynamic_trigram = false;
+    p.jp_graft.static_suffix = true;
+    p.jp_graft.static_trigger = 0.5f;
+    p.jp_graft.static_qscale = 0.5f;
+    p.jp_graft.suffix_tokens = {80, 81};
+    DForkTreeBuilder b(p);
+    auto cs = jp_candidate_fixture();
+    TreeSpec t;
+    b.build(10, 100, cs.data(), int32_t(cs.size()), t);
+    const int32_t p40 = tree_node(t, 40, 1);
+    const int32_t g80 = tree_node(t, 80, 2);
+    const int32_t g81 = tree_node(t, 81, 2);
+    check(p40 >= 0 && g80 >= 0 && g81 >= 0 &&
+          t.parent[g80] == p40 && t.parent[g81] == p40,
+          "JP static suffix fallback grafts low-confidence tail");
+    check(b.jp_graft_stats().static_hits == 2, "JP static graft stats");
+
+    DForkTreeParams off = p;
+    off.jp_graft.static_trigger = 0.4f; // top marginal is 0.45: no fallback
+    DForkTreeBuilder b2(off);
+    TreeSpec t2;
+    b2.build(10, 100, cs.data(), int32_t(cs.size()), t2);
+    check(tree_node(t2, 80, 2) < 0 && tree_node(t2, 81, 2) < 0,
+          "JP static suffix confidence trigger");
+}
+
+void jp_graft_off_bit_invariant() {
+    auto cs = jp_candidate_fixture();
+    DForkTreeBuilder legacy;
+    const int32_t train[] = {10, 40, 50, 10, 40, 50};
+    legacy.pmi().add_tokens(train, std::size(train));
+    DForkTreeParams off = jp_params(2);
+    off.jp_graft.enabled = false;
+    off.jp_graft.suffix_tokens = {80, 81};
+    DForkTreeBuilder disabled(off);
+    disabled.pmi().add_tokens(train, std::size(train));
+    TreeSpec a, b;
+    legacy.build(10, 100, cs.data(), int32_t(cs.size()), a);
+    disabled.build(10, 100, cs.data(), int32_t(cs.size()), b);
+    check(std::memcmp(&a, &b, sizeof(TreeSpec)) == 0,
+          "JP graft disabled is bit-identical");
+}
+
+void jp_suffix_table_classification() {
+    check(uka::jp_suffix_piece_match("は") && uka::jp_suffix_piece_match("です") &&
+          uka::jp_suffix_piece_match("。") && uka::jp_suffix_piece_match("ています"),
+          "Japanese particle/ending table positive matches");
+    check(uka::jp_suffix_piece_match(" です"), "suffix table accepts leading-space piece");
+    check(!uka::jp_suffix_piece_match("猫") && !uka::jp_suffix_piece_match("compute") &&
+          !uka::jp_suffix_piece_match("日本"),
+          "suffix table rejects lexical/content pieces");
+    const std::vector<std::string> pieces = {"", "猫", "は", "x", "。", "です", "日本"};
+    auto ids = uka::collect_jp_suffix_token_ids(
+        uint32_t(pieces.size()), [&](int32_t id) { return pieces[size_t(id)]; }, 8);
+    check(ids.size() == 3 && ids[0] == 2 && ids[1] == 4 && ids[2] == 5,
+          "suffix token-id collection order");
+}
+
+void jp_graft_latency() {
+    std::vector<int32_t> train;
+    for (int32_t rep = 0; rep < 600; ++rep)
+        for (int32_t i = 0; i < 40; ++i)
+            train.push_back(10 + (rep + i) % 40);
+
+    std::vector<DForkCands> cs(15);
+    uint64_t s = 0x9e3779b97f4a7c15ull;
+    auto lcg = [&] { s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s; };
+    for (auto& c : cs) {
+        c.n = 16;
+        float sum = 0.0f;
+        for (int32_t j = 0; j < 16; ++j) {
+            c.toks[j] = 10 + int32_t(lcg() % 40);
+            c.probs[j] = float((lcg() % 1000) / 1000.0 + 0.02);
+            sum += c.probs[j];
+        }
+        for (int32_t j = 0; j < 16; ++j) c.probs[j] = c.probs[j] / sum * 0.92f;
+    }
+
+    DForkTreeParams p;
+    p.max_nodes = 31;
+    p.beam_width = 31;
+    DForkTreeBuilder base(p);
+    base.pmi().add_tokens(train.data(), train.size());
+    DForkTreeParams gp = p;
+    gp.jp_graft.enabled = true;
+    gp.jp_graft.width = 2;
+    gp.jp_graft.static_suffix = true;
+    gp.jp_graft.static_trigger = 1.0f;
+    gp.jp_graft.suffix_tokens = {11, 12};
+    DForkTreeBuilder graft(gp);
+    graft.pmi().add_tokens(train.data(), train.size());
+
+    TreeSpec t;
+    base.build(10, 0, cs.data(), int32_t(cs.size()), t);
+    graft.build(10, 0, cs.data(), int32_t(cs.size()), t);
+    check(uka::tree_spec_validate(t), "JP latency tree validates");
+    constexpr int groups = 7;
+    constexpr int inner = 20;
+    std::vector<double> base_samples, graft_samples;
+    auto measure = [&](DForkTreeBuilder& b) {
+        const auto t0 = Clock::now();
+        for (int i = 0; i < inner; ++i) b.build(10, 0, cs.data(), int32_t(cs.size()), t);
+        return std::chrono::duration<double, std::micro>(Clock::now() - t0).count() / inner;
+    };
+    for (int group = 0; group < groups; ++group) {
+        if ((group & 1) == 0) {
+            base_samples.push_back(measure(base));
+            graft_samples.push_back(measure(graft));
+        } else {
+            graft_samples.push_back(measure(graft));
+            base_samples.push_back(measure(base));
+        }
+    }
+    std::sort(base_samples.begin(), base_samples.end());
+    std::sort(graft_samples.begin(), graft_samples.end());
+    const double base_us = base_samples[base_samples.size() / 2];
+    const double graft_us = graft_samples[graft_samples.size() / 2];
+    std::printf("JP graft latency: base %.1f us, graft %.1f us, delta %+.1f us (median of %d x %d)\n",
+                base_us, graft_us, graft_us - base_us, groups, inner);
+    check(graft_us < 20000.0 && graft_us - base_us < 5000.0,
+          "JP graft CPU latency bound");
+}
+
 void benchmark() {
     DForkTreeBuilder b;
     OracleNG og;
@@ -486,6 +762,15 @@ int main() {
     conv_src_sibling_isolation();
     validate_catches_corruption();
     beam_fork_limit();
+    jp_env_parse();
+    jp_trigram_topk_order();
+    jp_dynamic_graft_injects_on_offspine();
+    jp_graft_deduplicates_existing_candidates();
+    jp_graft_retains_budget();
+    jp_static_suffix_fallback_and_trigger();
+    jp_graft_off_bit_invariant();
+    jp_suffix_table_classification();
+    jp_graft_latency();
     benchmark();
     std::puts("All DForkTree tests passed.");
 }
