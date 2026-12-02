@@ -1,3 +1,4 @@
+#include "qsa_topk.cuh"
 #include "uka/qwen4_kernels.hpp"
 #include "uka/kernels.hpp"
 #include "uka/prefill_kernels.hpp"
@@ -3571,6 +3572,7 @@ __device__ __forceinline__ void bitonic_sort_i32_asc(int32_t* s, int n, int tid)
     }
 }
 
+template<bool WaveTopK>
 __global__ void decode_select_tiles(float* scores, int32_t* ids, int n_tiles, int top_k, int sort_asc,
                                     const int32_t* pos_ptr) {
     if (pos_ptr) n_tiles = *pos_ptr / 32 + 1;
@@ -3586,30 +3588,36 @@ __global__ void decode_select_tiles(float* scores, int32_t* ids, int n_tiles, in
     // window), so sorting just the top-K middle segment makes the emitted list
     // fully ascending -> monotonic KV cache reads in the sparse split-K kernel.
     __shared__ int32_t s_sel[kMaxSparseTiles];
-    for (int k = 0; k < top_k; ++k) {
-        int best = -1;
-        float value = -1;
-        for (int t = 8 + tid; t < n_tiles - 32; t += 256) {
-            if (scores[t] > value) { best = t; value = scores[t]; }
-        }
-        for (int offset = 16; offset; offset >>= 1) {
-            const float v = __shfl_down(value, offset, 32);
-            const int t = __shfl_down(best, offset, 32);
-            if (v > value) { best = t; value = v; }
-        }
-        if (!(tid & 31)) winners[tid / 32] = best;
-        __syncthreads();
-        if (!tid) {
-            for (int w = 0; w < 8; ++w) {
-                const int t = winners[w];
-                if (t >= 0 && scores[t] > value) { best = t; value = scores[t]; }
+    if constexpr (WaveTopK) {
+        qsa_select_tiles_wave32(scores, 8, n_tiles - 32, top_k, -1.0f, s_sel);
+    } else {
+        for (int k = 0; k < top_k; ++k) {
+            int best = -1;
+            float value = -1;
+            for (int t = 8 + tid; t < n_tiles - 32; t += 256) {
+                if (scores[t] > value) { best = t; value = scores[t]; }
             }
-            s_sel[k] = (best >= 0) ? best : 0;
-            if (best >= 0) scores[best] = -1;
+            for (int offset = 16; offset; offset >>= 1) {
+                const float v = __shfl_down(value, offset, 32);
+                const int t = __shfl_down(best, offset, 32);
+                if (v > value) { best = t; value = v; }
+            }
+            if (!(tid & 31)) winners[tid / 32] = best;
+            __syncthreads();
+            if (!tid) {
+                for (int w = 0; w < 8; ++w) {
+                    const int t = winners[w];
+                    if (t >= 0 && scores[t] > value) { best = t; value = scores[t]; }
+                }
+                s_sel[k] = (best >= 0) ? best : 0;
+                if (best >= 0) scores[best] = -1;
+            }
+            __syncthreads();
         }
-        __syncthreads();
     }
+
     if (sort_asc) bitonic_sort_i32_asc(s_sel, top_k, tid);
+    else if constexpr (WaveTopK) __syncthreads();
     for (int i = tid; i < top_k; i += 256) ids[8 + i] = s_sel[i];
 }
 
@@ -4302,7 +4310,11 @@ void launch_qsa_decode_select(const __half* query, const __half* cache, float* s
         const int blocks = pos_ptr ? std::min(n_tiles - 40, 256) : n_tiles - 40;
         decode_tile_scores<<<blocks, 256, 0, stream>>>(query, cache, scores, pos_ptr, top_k);
     }
-    decode_select_tiles<<<1, 256, 0, stream>>>(scores, ids, n_tiles, top_k, sort_asc, pos_ptr);
+    static const bool wave_topk = std::getenv("UKA_QSA_LEGACY_TOPK") == nullptr;
+    if (wave_topk)
+        decode_select_tiles<true><<<1, 256, 0, stream>>>(scores, ids, n_tiles, top_k, sort_asc, pos_ptr);
+    else
+        decode_select_tiles<false><<<1, 256, 0, stream>>>(scores, ids, n_tiles, top_k, sort_asc, pos_ptr);
 }
 
 void launch_qsa_decode_attn_gated_q8(
