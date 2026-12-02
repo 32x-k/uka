@@ -494,6 +494,9 @@ private:
     hipEvent_t pf_ev_cold_[2]  = {};
     hipEvent_t pf_ev_cold2_[2] = {};
     hipEvent_t pf_ev_scat_[2]  = {};
+    hipStream_t pf_cold_copy_stream_ = nullptr;
+    hipEvent_t pf_ev_copy_ready_[2] = {};
+    hipEvent_t pf_ev_copy_done_[2] = {};
     // Per-parity "cold dispatch complete" events: gate the host's rewrite of
     // the double-buffered pinned MoE metadata dev1 kernels read lazily.
     // Parity = micro-batch index under ASAP (one dispatch per mb per layer).
@@ -686,6 +689,7 @@ private:
         int32_t *moe_scratch = nullptr;             // ecnt|vc|srec|slot for device meta build
     };
     PfScratch pf_scr_;
+    void free_prefill_cold_copy();
     void free_prefill_scratch();
     bool ensure_prefill_scratch(int max_T, std::string& err);
     bool prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32_t& next_token, std::string& err);

@@ -181,11 +181,15 @@ void launch_exl3_moe_gather(const _Float16 *x, const int32_t *pair_src,
                             const int32_t *hdr, int p0,
                             int pairs, int width, hipStream_t stream,
                             bool hot_only = false);
+// Copy one cold chunk into its original slot range in primary VRAM.
+void launch_exl3_moe_stage_cold_rows(const float *cold_out, const int32_t *hdr,
+                                    int width, int chunk, float *slots, hipStream_t stream);
 void launch_exl3_moe_scatter(const float *cold_out, const float *hot_out,
                              const int32_t *hdr, const int32_t *tok_off,
                              const int32_t *tok_list, const float *pair_w,
                              int T, int width, float *out, hipStream_t stream,
-                             bool cold_partial = false);
+                             bool cold_partial = false,
+                             bool ordered_combine = false);
 struct Exl3MoeMeta;
 void launch_exl3_moe_cold_reduce(const float *cold_out, const int32_t *meta,
                                  Exl3MoeMeta lay, int T, int width,
