@@ -153,6 +153,12 @@ add_executable(uka-prefill-gemm-policy-test src/prefill_gemm_policy_test.cpp)
 target_include_directories(uka-prefill-gemm-policy-test PRIVATE include)
 target_compile_options(uka-prefill-gemm-policy-test PRIVATE -O3 -Wall -Wextra -Werror)
 
+# CASCADE_EP prefill microbatch env/parser, chunk boundary, generation-layout,
+# and token-order invariance test (header-only, CPU-only)
+add_executable(uka-prefill-cascade-test src/prefill_cascade_test.cpp)
+target_include_directories(uka-prefill-cascade-test PRIVATE include)
+target_compile_options(uka-prefill-cascade-test PRIVATE -O3 -Wall -Wextra -Werror)
+
 # DForkTree core (TreeSpec + fork-aware builder + suffix PMI) CPU oracle test
 add_executable(uka-dforktree-test src/dforktree_test.cpp src/dforktree.cpp src/tree_spec.cpp)
 target_include_directories(uka-dforktree-test PRIVATE include)

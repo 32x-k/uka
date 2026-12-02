@@ -12,6 +12,7 @@
 #include "uka/exl3.hpp"
 #include "uka/hip_runtime.hpp"
 #include "uka/mtp.hpp"
+#include "uka/prefill_cascade.hpp"
 #include "uka/prefill_kernels.hpp"
 #include "uka/suffix_tree.hpp"
 #include "uka/targetrows_unispec.hpp"
@@ -489,18 +490,18 @@ private:
     // micro-batch pipeline each micro-batch owns slot [mb] so a deferred
     // cold wait can overlap the other micro-batch's R9700 work; scat-done
     // (primary->helper) re-gates dev1's reuse of the pinned cold-out region.
-    hipEvent_t pf_ev_router_[2] = {};
-    hipEvent_t pf_ev_gather_[2] = {};
-    hipEvent_t pf_ev_cold_[2]  = {};
-    hipEvent_t pf_ev_cold2_[2] = {};
-    hipEvent_t pf_ev_scat_[2]  = {};
+    hipEvent_t pf_ev_router_[kMaxPrefillCascadeChunks] = {};
+    hipEvent_t pf_ev_gather_[kMaxPrefillCascadeChunks] = {};
+    hipEvent_t pf_ev_cold_[kMaxPrefillCascadeChunks]  = {};
+    hipEvent_t pf_ev_cold2_[kMaxPrefillCascadeChunks] = {};
+    hipEvent_t pf_ev_scat_[kMaxPrefillCascadeChunks]  = {};
     hipStream_t pf_cold_copy_stream_ = nullptr;
-    hipEvent_t pf_ev_copy_ready_[2] = {};
-    hipEvent_t pf_ev_copy_done_[2] = {};
+    hipEvent_t pf_ev_copy_ready_[kMaxPrefillCascadeChunks] = {};
+    hipEvent_t pf_ev_copy_done_[kMaxPrefillCascadeChunks] = {};
     // Per-parity "cold dispatch complete" events: gate the host's rewrite of
     // the double-buffered pinned MoE metadata dev1 kernels read lazily.
     // Parity = micro-batch index under ASAP (one dispatch per mb per layer).
-    hipEvent_t pf_ev_meta_[4][2] = {};
+    hipEvent_t pf_ev_meta_[2 * kMaxPrefillCascadeChunks][2] = {};
     bool pf_p2p_ok_ = false;
     bool graphs_ready_ = false;
     void build_graphs();

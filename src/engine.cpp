@@ -3804,7 +3804,7 @@ void UkaEngine::free_prefill_cold_copy() {
     hipStreamSynchronize(pf_cold_copy_stream_);
     hipStreamDestroy(pf_cold_copy_stream_);
     pf_cold_copy_stream_ = nullptr;
-    for (int g = 0; g < 2; ++g) {
+    for (int g = 0; g < kMaxPrefillCascadeChunks; ++g) {
         hipEventDestroy(pf_ev_copy_ready_[g]);
         hipEventDestroy(pf_ev_copy_done_[g]);
         pf_ev_copy_ready_[g] = pf_ev_copy_done_[g] = nullptr;
@@ -3853,7 +3853,7 @@ void UkaEngine::free_prefill_scratch() {
     S.moe_meta = nullptr;
     S.moe_exp = nullptr;
     if (pf_ev_router_[0]) {
-        for (int g = 0; g < 2; ++g) {
+        for (int g = 0; g < kMaxPrefillCascadeChunks; ++g) {
             hipEventDestroy(pf_ev_router_[g]);
             hipEventDestroy(pf_ev_gather_[g]);
             pf_ev_router_[g] = pf_ev_gather_[g] = nullptr;
@@ -3861,13 +3861,13 @@ void UkaEngine::free_prefill_scratch() {
     }
     if (pf_ev_cold_[0]) {
         if (rt_.has_helper()) hipSetDevice(rt_.helper().id);
-        for (int g = 0; g < 2; ++g) {
+        for (int g = 0; g < kMaxPrefillCascadeChunks; ++g) {
             hipEventDestroy(pf_ev_cold_[g]);
             hipEventDestroy(pf_ev_cold2_[g]);
             if (pf_ev_scat_[g]) hipEventDestroy(pf_ev_scat_[g]);
             pf_ev_cold_[g] = pf_ev_cold2_[g] = pf_ev_scat_[g] = nullptr;
         }
-        for (int g = 0; g < 4; ++g) {
+        for (int g = 0; g < 2 * kMaxPrefillCascadeChunks; ++g) {
             if (pf_ev_meta_[g][0]) hipEventDestroy(pf_ev_meta_[g][0]);
             if (pf_ev_meta_[g][1]) hipEventDestroy(pf_ev_meta_[g][1]);
             pf_ev_meta_[g][0] = pf_ev_meta_[g][1] = nullptr;
@@ -3955,11 +3955,10 @@ bool UkaEngine::ensure_prefill_scratch(int max_T, std::string& err) {
                    !alloc_tmp(S.exl3_idx, size_t(max_T) * (cfg.indexer_head_count + 1) * cfg.indexer_key_length) ||
                    !alloc_tmp(S.exl3_perm_x, max_pairs * cfg.embedding_length) ||
                    !alloc_tmp(S.exl3_perm_out, (max_pairs + size_t(max_T - max_T / 2) * k_used) * cfg.embedding_length) ||
-                   // Four metadata generations: the ASAP micro-batch pipeline
-                   // keeps mb A's routing tables alive while mb B builds its
-                   // own, and the deferred scatter still reads them while the
+                   // Two parity generations per possible cascade chunk: a
+                   // deferred scatter still reads one generation while the
                    // same micro-batch builds next layer's tables (mb*2+parity).
-                   !alloc_tmp(S.moe_meta, 4 * size_t(Exl3MoeMeta{
+                   !alloc_tmp(S.moe_meta, 2 * size_t(kMaxPrefillCascadeChunks) * size_t(Exl3MoeMeta{
                                   int(max_pairs), max_T,
                                   int(max_pairs) / 16 + n_exp,
                                   n_exp + int(max_pairs) / 64 + 8}.total())) ||
@@ -4678,7 +4677,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
     // region [0, max_pairs) and mb 1 owns [max_pairs, max_pairs + cap_pairs).
     const size_t cap_pairs = size_t(max_T - max_T / 2) * k_used; // larger mb (ceil(T/2))
     float*   sh_ple_host = static_cast<float*>(ptake(size_t(max_T) * H * sizeof(float)));
-    __half*  sh_x_fp16   = static_cast<__half*>(ptake(size_t(max_T) * H * sizeof(__half)));
+    __half*  sh_x_fp16   = static_cast<__half*>(ptake(size_t(max_T + kMaxPrefillCascadeChunks) * H * sizeof(__half)));
     int32_t* sh_rids     = static_cast<int32_t*>(ptake(2 * max_pairs * sizeof(int32_t)));
     float*   sh_rw       = static_cast<float*>(ptake(2 * max_pairs * sizeof(float)));
     __half*  sh_perm_x   = static_cast<__half*>(ptake((max_pairs + cap_pairs) * H * sizeof(__half)));
@@ -4691,7 +4690,10 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
     // streams cannot share one buffer without colliding.
     __half*  sh_xr_c2    = static_cast<__half*>(ptake((max_pairs + cap_pairs) * H * sizeof(__half)));
     float*   sh_perm_out = static_cast<float*>(ptake((max_pairs + cap_pairs) * H * sizeof(float)));
-    float*   sh_moe_out  = static_cast<float*>(ptake(size_t(max_T) * H * sizeof(float)));
+    // Cascade generation strides can overshoot max_T by at most chunks-1
+    // rows (n*ceil(max_T/n)); keep that tiny padding for exchange-local sums.
+    float*   sh_moe_out  = static_cast<float*>(ptake(
+        size_t(max_T + kMaxPrefillCascadeChunks) * H * sizeof(float)));
     // GPU-MoE metadata staging: [src P | w P | list P | off fT+1 | grp P | path P |
     //   ata 3*capA | bta 3*capB | cpa P | fta 4*capB | cbta 3*capB | ccpa P |
     //   cta 3*capA | cfta 4*capB] with capA = P/16 + n_exp,
@@ -4700,9 +4702,11 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
     // execution time, so the host may only rewrite generation p after the
     // layer l-2 cold work that consumed it has completed.
     int32_t* sh_meta     = static_cast<int32_t*>(ptake(
-        4 * (7 * max_pairs + size_t(max_T) + 1 + 6 * (max_pairs / 16 + n_exp) +
+        2 * kMaxPrefillCascadeChunks *
+        (7 * max_pairs + size_t(max_T) + 1 + 6 * (max_pairs / 16 + n_exp) +
          14 * (n_exp + max_pairs / 64 + 8) + 32) * sizeof(int32_t)));
-    Exl3Expert* sh_exp   = static_cast<Exl3Expert*>(ptake(4 * size_t(n_exp) * sizeof(Exl3Expert)));
+    Exl3Expert* sh_exp   = static_cast<Exl3Expert*>(ptake(
+        2 * kMaxPrefillCascadeChunks * size_t(n_exp) * sizeof(Exl3Expert)));
 
     // UKA_NO_EXL3_PF_GPU_MOE=1 restores the host gather/scatter prefill path.
     static const bool gpu_moe_enabled = []() {
@@ -4730,13 +4734,13 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
     if (use_cold_copy && !pf_cold_copy_stream_) {
         hipStream_t stream = nullptr;
         hipError_t status = hipStreamCreateWithFlags(&stream, hipStreamNonBlocking);
-        for (int g = 0; g < 2 && status == hipSuccess; ++g) {
+        for (int g = 0; g < kMaxPrefillCascadeChunks && status == hipSuccess; ++g) {
             status = hipEventCreateWithFlags(&pf_ev_copy_ready_[g], hipEventDisableTiming);
             if (status == hipSuccess)
                 status = hipEventCreateWithFlags(&pf_ev_copy_done_[g], hipEventDisableTiming);
         }
         if (!exl3_status(status, err)) {
-            for (int g = 0; g < 2; ++g) {
+            for (int g = 0; g < kMaxPrefillCascadeChunks; ++g) {
                 if (pf_ev_copy_ready_[g]) hipEventDestroy(pf_ev_copy_ready_[g]);
                 if (pf_ev_copy_done_[g]) hipEventDestroy(pf_ev_copy_done_[g]);
                 pf_ev_copy_ready_[g] = pf_ev_copy_done_[g] = nullptr;
@@ -4747,7 +4751,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
         pf_cold_copy_stream_ = stream;
     }
     if (gpu_moe_enabled && !pf_ev_router_[0]) {
-        for (int g = 0; g < 2; ++g) {
+        for (int g = 0; g < kMaxPrefillCascadeChunks; ++g) {
             hipEventCreateWithFlags(&pf_ev_router_[g], hipEventDisableTiming);
             hipEventCreateWithFlags(&pf_ev_gather_[g], hipEventDisableTiming);
             // Recorded on ps (dev0); only waited on by dev1 streams.
@@ -4755,11 +4759,11 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
         }
         if (rt_.has_helper()) {
             hipSetDevice(rt_.helper().id);
-            for (int g = 0; g < 2; ++g) {
+            for (int g = 0; g < kMaxPrefillCascadeChunks; ++g) {
                 hipEventCreateWithFlags(&pf_ev_cold_[g], hipEventDisableTiming);
                 hipEventCreateWithFlags(&pf_ev_cold2_[g], hipEventDisableTiming);
             }
-            for (int g = 0; g < 4; ++g) {
+            for (int g = 0; g < 2 * kMaxPrefillCascadeChunks; ++g) {
                 hipEventCreateWithFlags(&pf_ev_meta_[g][0], hipEventDisableTiming);
                 hipEventCreateWithFlags(&pf_ev_meta_[g][1], hipEventDisableTiming);
             }
@@ -4809,7 +4813,9 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
     std::vector<hipEvent_t> pf_ev_cs, pf_ev_ce;   // cold start/end on hs
     std::vector<hipEvent_t> pf_ev_cgu, pf_ev_csw; // cold: gate+up done, swiglu done
     std::vector<hipEvent_t> pf_ev_gu, pf_ev_sw; // hot: gate+up done, swiglu done
+    std::vector<hipEvent_t> pf_ev_cw_start;     // flush point before cold wait
     std::vector<hipEvent_t> pf_ev_cw;           // cold wait done, scatter starts
+    std::vector<hipEvent_t> pf_ev_scat_done;    // scatter + residual write done
     auto pf_mark = [&](std::vector<hipEvent_t>& v, hipStream_t st = nullptr) {
         if (!prof) return;
         v.push_back(nullptr);
@@ -4871,14 +4877,51 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             const char* e = std::getenv("UKA_NO_EXL3_PF_ASAP");
             return !(e && e[0] == '1');
         }();
+        // Opt-in CASCADE_EP chunk count.  Unset preserves the legacy A/B
+        // pipeline exactly; a numeric value selects the cascade layout (and
+        // value 1 deliberately disables microbatching).  Chunk rows remain
+        // contiguous and in original token order, so routing pairs and the
+        // FP32 combine see the same per-token expert sequence.
+        static const int cascade_env = []() {
+            return prefill_cascade_env_chunks(std::getenv("UKA_PF_CASCADE_CHUNKS"));
+        }();
         const bool use_asap = asap_enabled && gpu_moe_enabled &&
-                              rt_.has_helper() && T >= 64;
-        const int n_mb = use_asap ? 2 : 1;
-        const int mb_T[2] = {use_asap ? T / 2 : T, use_asap ? T - T / 2 : 0};
-        const int mb_base[2] = {0, mb_T[0]};
+                              rt_.has_helper() && T >= 64 && cascade_env != 1;
+        const bool use_cascade = use_asap && cascade_env >= 2 &&
+                                 prefill_cascade_shape_safe(T, cascade_env);
+        const int n_mb = !use_asap ? 1 : (use_cascade ? cascade_env : 2);
+        int mb_T[kMaxPrefillCascadeChunks] = {};
+        int mb_base[kMaxPrefillCascadeChunks] = {};
+        if (use_cascade) {
+            prefill_cascade_chunk_sizes(T, n_mb, mb_T);
+            for (int i = 1; i < n_mb; ++i) mb_base[i] = mb_base[i - 1] + mb_T[i - 1];
+        } else {
+            mb_T[0] = use_asap ? T / 2 : T;
+            mb_T[1] = use_asap ? T - T / 2 : 0;
+            mb_base[1] = mb_T[0];
+        }
         // Fixed offsets keep the exchange generations disjoint even if the
-        // final chunk has a different size.
-        const size_t exchange_row[2] = {0, size_t(max_T / 2)};
+        // final chunk has a different size.  Cascade uses compact equal
+        // strides; the legacy two-generation layout is retained bit-for-bit
+        // when the env is unset.
+        const int cascade_tstride = use_cascade ? prefill_cascade_token_stride(max_T, n_mb) : 0;
+        const size_t cascade_pstride = size_t(cascade_tstride) * k_used;
+        auto pair_base_at = [&](int mb) -> size_t {
+            return use_cascade ? size_t(mb) * cascade_pstride
+                               : (mb ? max_pairs : 0);
+        };
+        auto pair_cap_at = [&](int mb) -> size_t {
+            return use_cascade ? cascade_pstride
+                               : (mb ? cap_pairs : max_pairs);
+        };
+        auto router_base_at = [&](int mb) -> size_t {
+            return use_cascade ? size_t(mb) * cascade_pstride
+                               : size_t(mb) * max_pairs;
+        };
+        auto exchange_row_at = [&](int mb) -> size_t {
+            return use_cascade ? size_t(mb) * cascade_tstride
+                               : size_t(mb ? max_T / 2 : 0);
+        };
 
         const Exl3MoeMeta lay_meta{int(max_pairs), max_T,
                                    int(max_pairs) / 16 + n_exp,
@@ -4891,14 +4934,16 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
         // (PLE reads all b_R rows), and at chunk end.
         struct PfPending {
             int mb = 0, mgen = 0, layer = -1, off = 0, T = 0;
+            size_t pair_base = 0;
             bool active = false, has_cold = false, cold_two = false, p2p = false;
             bool staged = false;
             ColdExchange exchange = ColdExchange::Legacy;
         } pending{};
         auto finish_pending = [&]() {
             if (!pending.active) return;
+            pf_mark(pf_ev_cw_start);
             const int g = pending.mb;
-            const size_t pb = g ? max_pairs : 0;
+            const size_t pb = pending.pair_base;
             const int32_t* d_meta_p = S.moe_meta + pending.mgen * meta_stride;
             const int32_t* p_hdr  = d_meta_p + lay_meta.o_hdr();
             const int32_t* p_off  = d_meta_p + lay_meta.o_off();
@@ -4914,14 +4959,15 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             }
             pf_mark(pf_ev_cw);
             float* f_sh_out = b_sh_out + size_t(pending.off) * H;
+            const float* hot_out = S.exl3_perm_out + (use_cascade ? pb * H : 0);
             const float* cold_out = pending.p2p ? S.exl3_perm_out + pb * H
                                                : to_d0(sh_perm_out + pb * H);
             if (pending.exchange == ColdExchange::LocalSum)
-                cold_out = pending.has_cold ? to_d0(sh_moe_out + exchange_row[g] * H)
+                cold_out = pending.has_cold ? to_d0(sh_moe_out + exchange_row_at(g) * H)
                                             : nullptr;
             if (pending.staged)
-                cold_out = S.exl3_perm_out;
-            launch_exl3_moe_scatter(cold_out, S.exl3_perm_out, p_hdr, p_off, p_list,
+                cold_out = hot_out;
+            launch_exl3_moe_scatter(cold_out, hot_out, p_hdr, p_off, p_list,
                                     p_w, pending.T, H, b_hot_out, ps,
                                     pending.exchange == ColdExchange::LocalSum,
                                     ordered_combine);
@@ -4934,6 +4980,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             // Scatter-done stamp: dev1's next same-generation cold dispatch
             // waits on this before rewriting the pinned out region.
             if (pf_ev_scat_[g]) hipEventRecord(pf_ev_scat_[g], ps);
+            pf_mark(pf_ev_scat_done);
             if (b_dflash_cap) {
                 const int dslot = DFlash2Drafter::tap_slot_for_layer(pending.layer);
                 if (dslot >= 0) {
@@ -5096,8 +5143,9 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             kernels::launch_gr_pre_gated_batch(b_xn, b_gate_hc, b_mixed, fT, H, hc, ps);
 
             kernels::launch_gemm(lw.ffn_gate_inp.type, lw.ffn_gate_inp.ptr, b_mixed, b_rlogits, fT, n_exp, H, ps);
-            kernels::launch_router_top10_batch(b_rlogits, to_d0(sh_rids + mb * max_pairs),
-                                               to_d0(sh_rw + mb * max_pairs), fT, n_exp, k_used, ps);
+            const size_t router_base = router_base_at(mb);
+            kernels::launch_router_top10_batch(b_rlogits, to_d0(sh_rids + router_base),
+                                               to_d0(sh_rw + router_base), fT, n_exp, k_used, ps);
             if (pf_p2p_ok_) {
                 // dev1's P2P gather reads this mb's b_xfp16 rows lazily; wait
                 // for last layer's cold dispatch before overwriting them.
@@ -5149,8 +5197,8 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             else if (!gpu_moe_enabled)        hipStreamSynchronize(ps);
             if (prof) { pf_rt_ts.push_back(now_ms()); pf_host_wait += pf_rt_ts.back() - pf_t_bucket; pf_t_bucket = pf_rt_ts.back(); }
 
-            const int32_t* mb_rids = sh_rids + mb * max_pairs;
-            const float*   mb_rw   = sh_rw   + mb * max_pairs;
+            const int32_t* mb_rids = sh_rids + router_base;
+            const float*   mb_rw   = sh_rw   + router_base;
             int pc = 0, ph = 0, P = 0, cold_p0_2 = 0;
             hot_slices.clear();
             cold_slices.clear();
@@ -5393,15 +5441,15 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     ? cold_exchange : ColdExchange::Legacy;
                 const bool cold_local = exchange != ColdExchange::Legacy;
                 const int g0 = p2p_ok ? pc : 0;
-                const size_t pb = mb ? max_pairs : 0; // this mb's pinned generation base
+                const size_t pb = pair_base_at(mb); // this mb's pinned generation base
                 if (!p2p_ok) {
                     // dev1 may still be reading this generation's gathered
                     // rows for the previous layer's cold dispatch.
                     hipStreamWaitEvent(ps, pf_ev_cold_[mb], 0);
                     hipStreamWaitEvent(ps, pf_ev_cold2_[mb], 0);
                 }
-                const int pair_capacity = int(mb ? cap_pairs : max_pairs);
-                __half* exchange_x = sh_x_fp16 + exchange_row[mb] * H;
+                const int pair_capacity = int(pair_cap_at(mb));
+                __half* exchange_x = sh_x_fp16 + exchange_row_at(mb) * H;
                 if (cold_local && (pc > 0 || gpu_meta)) {
                     if (!exl3_status(hipMemcpyAsync(exchange_x, f_xfp16,
                             size_t(fT) * H * sizeof(__half), hipMemcpyDeviceToHost, ps), err))
@@ -5421,7 +5469,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     launch_exl3_moe_gather(reinterpret_cast<const _Float16*>(f_xfp16), d_src,
                                            reinterpret_cast<_Float16*>(to_d0(sh_perm_x + pb * H)),
                                            reinterpret_cast<_Float16*>(S.exl3_perm_x), d_hdr, g0,
-                                           gpu_meta ? int(mb ? cap_pairs : max_pairs) : P - g0, H, ps);
+                                           gpu_meta ? pair_capacity : P - g0, H, ps);
                 if (!p2p_ok) hipEventRecord(pf_ev_gather_[mb], ps);
                 pf_mark(pf_ev_gat);
 
@@ -5616,7 +5664,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     if (exchange == ColdExchange::LocalSum) {
                         if (cold_two) hipStreamWaitEvent(hs, pf_ev_cold2_[mb], 0);
                         launch_exl3_moe_cold_reduce(co, to_d1(sh_meta_g), lay, fT, H,
-                                                    to_d1(sh_moe_out + exchange_row[mb] * H), hs);
+                                                    to_d1(sh_moe_out + exchange_row_at(mb) * H), hs);
                     }
                     hipEventRecord(pf_ev_cold_[mb], hs);
                     // Stamp this generation's consumers so the host's next
@@ -5632,13 +5680,16 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     pf_mark(pf_ev_ce);
                 }
 
-                // Defer the pending micro-batch's cold-wait + scatter to here:
-                // dev1 already owns this mb's dispatch, and the pending mb's
-                // pinned generation + exl3_perm_out are still intact until the
-                // hot stage below overwrites them.
-                finish_pending();
+                // Legacy ASAP flushes the pending micro-batch here because its
+                // single hot-output generation is about to be overwritten.
+                // CASCADE gives every mb a generation-local output region, so
+                // the flush is delayed until after this mb's hot launches:
+                // dev1's cold tail then overlaps R9700 hot work instead of
+                // exposing a wait bubble in front of it.
+                if (!use_cascade) finish_pending();
 
                 const bool staged = use_cold_copy && has_cold && !p2p_ok;
+                float* hot_out_base = S.exl3_perm_out + (use_cascade ? pb * H : 0);
                 if (staged) {
                     // The previous combine is queued ahead of this event. The
                     // transfer and this batch's hot GEMM use disjoint slots.
@@ -5647,11 +5698,11 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     hipStreamWaitEvent(copy_stream, pf_ev_copy_ready_[mb], 0);
                     hipStreamWaitEvent(copy_stream, pf_ev_cold_[mb], 0);
                     const float* from = to_d0(sh_perm_out + pb * H);
-                    launch_exl3_moe_stage_cold_rows(from, d_hdr, H, 0, S.exl3_perm_out,
+                    launch_exl3_moe_stage_cold_rows(from, d_hdr, H, 0, hot_out_base,
                                                    copy_stream);
                     if (cold_two) {
                         hipStreamWaitEvent(copy_stream, pf_ev_cold2_[mb], 0);
-                        launch_exl3_moe_stage_cold_rows(from, d_hdr, H, 1, S.exl3_perm_out,
+                        launch_exl3_moe_stage_cold_rows(from, d_hdr, H, 1, hot_out_base,
                                                        copy_stream);
                     }
                     hipEventRecord(pf_ev_copy_done_[mb], copy_stream);
@@ -5663,7 +5714,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     float* hg = b_hot_inter;
                     float* hu = e_hu;
                     __half* hh = e_hh;
-                    float* ho = S.exl3_perm_out;
+                    float* ho = hot_out_base;
                     // Grouped batched dispatch (gfx1201 fp8 tiled path required);
                     // per-slice launch loop kept for other arches.
                     static const bool grouped_moe =
@@ -5680,7 +5731,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     if (grouped_moe) {
                         // Hot stage mode -1: kernels read pc/P/counts from hdr
                         // and self-prune, so the host needs no routing data.
-                        const int mcap = int(mb ? cap_pairs : max_pairs);
+                        const int mcap = pair_capacity;
                         hipError_t st;
                         if (gu_fuse) {
                             st = launch_exl3_pf_moe_stage_gu(
@@ -5745,11 +5796,17 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                 }
 
                 pf_mark(pf_ev_hot);
+                // CASCADE: only now gate the previous generation's scatter.
+                // The wait is stream-ordered after this mb's hot launches, so
+                // the helper's cold tail-wave overlaps primary hot GEMMs.  In
+                // legacy mode the same pre-hot flush as before has already run.
+                if (use_cascade) finish_pending();
                 // Defer this mb's cold wait + weighted scatter: under ASAP the
                 // pending record is flushed at the other mb's post-dispatch /
                 // pre-hot point, so dev1's cold chain overlaps that mb's work.
                 // Single-batch flushes immediately (same order as before).
                 pending.mb = mb; pending.mgen = mgen; pending.layer = l;
+                pending.pair_base = pb;
                 pending.off = f_off; pending.T = fT;
                 pending.has_cold = has_cold; pending.cold_two = cold_two;
                 pending.p2p = p2p_ok;
@@ -5973,7 +6030,26 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                      seg(pf_ev_cgu, pf_ev_csw, 0), seg(pf_ev_csw, pf_ev_ce, 0));
         std::fprintf(stderr, "[pf-prof] scat+tail=%.2f\n",
                      seg(pf_ev_cw, pf_ev_moe, 0));
+        auto flush_seg = [](const std::vector<hipEvent_t>& a,
+                            const std::vector<hipEvent_t>& b) {
+            double sum = 0;
+            int n = 0;
+            for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
+                float ms = 0;
+                if (hipEventElapsedTime(&ms, a[i], b[i]) == hipSuccess) {
+                    sum += ms;
+                    ++n;
+                }
+            }
+            return n ? sum / n : 0.0;
+        };
+        std::fprintf(stderr,
+                     "[pf-prof] pending-flush ms: exposed-cold-wait=%.3f scatter+write=%.3f flushes=%zu\n",
+                     flush_seg(pf_ev_cw_start, pf_ev_cw),
+                     flush_seg(pf_ev_cw, pf_ev_scat_done), pf_ev_cw.size());
+        for (auto e : pf_ev_cw_start) hipEventDestroy(e);
         for (auto e : pf_ev_cw) hipEventDestroy(e);
+        for (auto e : pf_ev_scat_done) hipEventDestroy(e);
         for (auto e : pf_ev_h1) hipEventDestroy(e);
         for (auto e : pf_ev_rt) hipEventDestroy(e);
         for (auto e : pf_ev_moe) hipEventDestroy(e);
