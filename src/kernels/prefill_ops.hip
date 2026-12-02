@@ -1,4 +1,5 @@
 #include "qsa_topk.cuh"
+#include "uka/prefill_gemm_policy.hpp"
 #include "uka/prefill_kernels.hpp"
 #include "uka/qwen4_kernels.hpp"
 #include "uka/quant.hpp"
@@ -138,6 +139,17 @@ __global__ void gemm_wmma_64x64x32_kernel(
                 const int8_t* qp = reinterpret_cast<const int8_t*>(&raw);
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) s_B[load_r][load_c + i] = (_Float16)(d * float(qp[i]));
+            } else if constexpr (WMode == 3) {
+                const uint4 raw = *reinterpret_cast<const uint4*>(
+                    static_cast<const uint16_t*>(W) + static_cast<size_t>(gn) * K + k0 + load_c);
+                const uint16_t* bp = reinterpret_cast<const uint16_t*>(&raw);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    uint32_t u = static_cast<uint32_t>(bp[i]) << 16;
+                    float fv;
+                    __builtin_memcpy(&fv, &u, sizeof(float));
+                    s_B[load_r][load_c + i] = (_Float16)fv;
+                }
             } else {
                 const float* wp = static_cast<const float*>(W) + static_cast<size_t>(gn) * K + k0 + load_c;
                 const float4 w0 = load_f4(wp, 0);
@@ -339,6 +351,198 @@ __global__ void gemm_wmma_64x128x32_kernel(
     }
 }
 
+// Dense-tile payload for the opt-in pipelined WMMA GEMM.  Only the fields
+// selected by WMode are live after constant folding.
+struct WmmaV5Tile {
+    float4 x0, x1;
+    uint4 b0, b1;
+    float4 w00, w01, w10, w11;
+};
+
+__device__ __forceinline__ float4 zero_f4() {
+    return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+}
+
+__device__ __forceinline__ uint4 zero_u4() {
+    return make_uint4(0, 0, 0, 0);
+}
+
+template <int WMode>
+__device__ __forceinline__ void load_wmma_v5_tile(
+    const void* __restrict__ W,
+    const float* __restrict__ X,
+    int T, int N, int K,
+    int m0, int n0, int load_r, int load_c, int k0,
+    WmmaV5Tile& t) {
+    const int gm = m0 + load_r;
+    if (gm < T) {
+        const float* xp = X + static_cast<size_t>(gm) * K + k0 + load_c;
+        t.x0 = load_f4(xp, 0);
+        t.x1 = load_f4(xp, 4);
+    } else {
+        t.x0 = zero_f4();
+        t.x1 = zero_f4();
+    }
+
+    #pragma unroll
+    for (int half_b = 0; half_b < 2; ++half_b) {
+        const int gn = n0 + load_r + half_b * 64;
+        const bool valid = gn < N;
+        if constexpr (WMode == 3) {
+            uint4 raw = zero_u4();
+            if (valid) {
+                raw = *reinterpret_cast<const uint4*>(
+                    static_cast<const uint16_t*>(W) + static_cast<size_t>(gn) * K + k0 + load_c);
+            }
+            if (half_b == 0) t.b0 = raw; else t.b1 = raw;
+        } else {
+            float4 w0 = zero_f4(), w1 = zero_f4();
+            if (valid) {
+                const float* wp = static_cast<const float*>(W) + static_cast<size_t>(gn) * K + k0 + load_c;
+                w0 = load_f4(wp, 0);
+                w1 = load_f4(wp, 4);
+            }
+            if (half_b == 0) { t.w00 = w0; t.w01 = w1; }
+            else             { t.w10 = w0; t.w11 = w1; }
+        }
+    }
+}
+
+__device__ __forceinline__ void store_h8_from_f32x8(
+    _Float16* __restrict__ dst, float4 v0, float4 v1) {
+    dst[0] = (_Float16)v0.x; dst[1] = (_Float16)v0.y;
+    dst[2] = (_Float16)v0.z; dst[3] = (_Float16)v0.w;
+    dst[4] = (_Float16)v1.x; dst[5] = (_Float16)v1.y;
+    dst[6] = (_Float16)v1.z; dst[7] = (_Float16)v1.w;
+}
+
+__device__ __forceinline__ void store_h8_from_bf16x8(
+    _Float16* __restrict__ dst, uint4 raw) {
+    const uint16_t* bp = reinterpret_cast<const uint16_t*>(&raw);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        uint32_t u = static_cast<uint32_t>(bp[i]) << 16;
+        float fv;
+        __builtin_memcpy(&fv, &u, sizeof(float));
+        dst[i] = (_Float16)fv;
+    }
+}
+
+template <int WMode>
+__device__ __forceinline__ void store_wmma_v5_tile(
+    const WmmaV5Tile& t,
+    _Float16 s_A[64][40], _Float16 s_B[128][40],
+    int load_r, int load_c) {
+    store_h8_from_f32x8(&s_A[load_r][load_c], t.x0, t.x1);
+    if constexpr (WMode == 3) {
+        store_h8_from_bf16x8(&s_B[load_r][load_c], t.b0);
+        store_h8_from_bf16x8(&s_B[load_r + 64][load_c], t.b1);
+    } else {
+        store_h8_from_f32x8(&s_B[load_r][load_c], t.w00, t.w01);
+        store_h8_from_f32x8(&s_B[load_r + 64][load_c], t.w10, t.w11);
+    }
+}
+
+// Opt-in dense 64x128x32 WMMA GEMM.  The arithmetic sequence is identical to
+// gemm_wmma_64x128x32_kernel: each output still consumes contiguous K as two
+// ordered 16-K WMMA steps per 32-K tile.  The difference is only scheduling:
+// the next tile's global loads are issued before the current tile's WMMAs so
+// their latency overlaps tensor-core work instead of sitting between barriers.
+template <int WMode>
+__global__ void gemm_wmma_64x128x32_v5_kernel(
+    const void* __restrict__ W,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    int T, int N, int K) {
+    static_assert(WMode == 0 || WMode == 3);
+    __shared__ _Float16 s_A[64][40];
+    __shared__ _Float16 s_B[128][40];
+
+    const int tid    = threadIdx.x;
+    const int wave   = tid >> 5;
+    const int lane   = tid & 31;
+    const int wave_m = wave >> 2;
+    const int wave_n = wave & 3;
+
+    const int m0 = blockIdx.y * 64;
+    const int n0 = blockIdx.x * 128;
+
+    float8 c00 = {0, 0, 0, 0, 0, 0, 0, 0};
+    float8 c01 = {0, 0, 0, 0, 0, 0, 0, 0};
+    float8 c10 = {0, 0, 0, 0, 0, 0, 0, 0};
+    float8 c11 = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    const int load_r = tid >> 2;
+    const int load_c = (tid & 3) << 3;
+
+    WmmaV5Tile cur{};
+    load_wmma_v5_tile<WMode>(W, X, T, N, K, m0, n0, load_r, load_c, 0, cur);
+    store_wmma_v5_tile<WMode>(cur, s_A, s_B, load_r, load_c);
+    __syncthreads();
+
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        WmmaV5Tile next{};
+        const bool have_next = (k0 + 32) < K;
+        if (have_next) {
+            load_wmma_v5_tile<WMode>(W, X, T, N, K, m0, n0, load_r, load_c, k0 + 32, next);
+        }
+
+        [[maybe_unused]] const int wm0 = wave_m * 32 + (lane & 15);
+        [[maybe_unused]] const int wm1 = wm0 + 16;
+        [[maybe_unused]] const int wn0 = wave_n * 32 + (lane & 15);
+        [[maybe_unused]] const int wn1 = wn0 + 16;
+
+        #pragma unroll
+        for (int ks = 0; ks < 32; ks += 16) {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+            const int kh = ks + ((lane >> 4) << 3);
+            const half8 a0 = *reinterpret_cast<const half8*>(&s_A[wm0][kh]);
+            const half8 a1 = *reinterpret_cast<const half8*>(&s_A[wm1][kh]);
+            const half8 b0 = *reinterpret_cast<const half8*>(&s_B[wn0][kh]);
+            const half8 b1 = *reinterpret_cast<const half8*>(&s_B[wn1][kh]);
+            c00 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b0, c00);
+            c01 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b1, c01);
+            c10 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b0, c10);
+            c11 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b1, c11);
+#elif defined(__gfx1151__) || defined(__gfx1100__)
+            const half16 a0 = load_h16(&s_A[wm0][ks]);
+            const half16 a1 = load_h16(&s_A[wm1][ks]);
+            const half16 b0 = load_h16(&s_B[wn0][ks]);
+            const half16 b1 = load_h16(&s_B[wn1][ks]);
+            c00 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, c00);
+            c01 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b1, c01);
+            c10 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, c10);
+            c11 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, c11);
+#endif
+        }
+        __syncthreads();
+        if (have_next) {
+            store_wmma_v5_tile<WMode>(next, s_A, s_B, load_r, load_c);
+            __syncthreads();
+        }
+    }
+
+    const int col0 = n0 + wave_n * 32 + (lane & 15);
+    const int col1 = col0 + 16;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+        const int r0 = m0 + wave_m * 32 + ((lane >> 4) << 3) + i;
+#else
+        const int r0 = m0 + wave_m * 32 + i * 2 + (lane >> 4);
+#endif
+        const int r1 = r0 + 16;
+        if (r0 < T) {
+            if (col0 < N) Y[static_cast<size_t>(r0) * N + col0] = c00[i];
+            if (col1 < N) Y[static_cast<size_t>(r0) * N + col1] = c01[i];
+        }
+        if (r1 < T) {
+            if (col0 < N) Y[static_cast<size_t>(r1) * N + col0] = c10[i];
+            if (col1 < N) Y[static_cast<size_t>(r1) * N + col1] = c11[i];
+        }
+    }
+}
+
 // ---- 8-Token Register-Tiled Quantized GEMM: Y[T, N] = X[T, K] * W[N, K]^T ----
 
 __global__ void gemm_q8_0_tile8_kernel(
@@ -428,6 +632,71 @@ __global__ void gemm_f32_tile8_kernel(
         if (ti < nt) {
             float v = wave32_sum(acc[ti]);
             if (lane == 0) Y[static_cast<size_t>(t0 + ti) * N + row] = v;
+        }
+    }
+}
+
+// Opt-in FP32 tile8 variant.  Each wave owns four rows and loads each X
+// float4 once instead of once per row.  For any one output element the FMA
+// sequence is unchanged from gemm_f32_tile8_kernel: k lanes keep the same
+// stride-32 ownership, x/y/z/w stay in order, and the final wave32 reduction
+// is bit-identical.  Only independent rows are interleaved in time.
+__global__ void gemm_f32_tile8_v5_kernel(
+    const float* __restrict__ W,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    int T, int N, int K) {
+    constexpr int kRows = 4;
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row0 = blockIdx.x * (kWaves * kRows) + wave;
+    const int t0   = blockIdx.y * kTileT;
+    if (row0 >= N || t0 >= T) return;
+
+    const int nt = min(kTileT, T - t0);
+    const int K4 = K >> 2;
+
+    float acc[kRows][kTileT] = {};
+    for (int k = lane; k < K4; k += 32) {
+        float4 wv[kRows];
+        #pragma unroll
+        for (int rr = 0; rr < kRows; ++rr) {
+            const int row = row0 + rr * kWaves;
+            wv[rr] = zero_f4();
+            if (row < N) {
+                wv[rr] = reinterpret_cast<const float4*>(W + static_cast<size_t>(row) * K)[k];
+            }
+        }
+
+        #pragma unroll
+        for (int ti = 0; ti < kTileT; ++ti) {
+            if (ti < nt) {
+                const float4 xv = reinterpret_cast<const float4*>(X + static_cast<size_t>(t0 + ti) * K)[k];
+                #pragma unroll
+                for (int rr = 0; rr < kRows; ++rr) {
+                    const int row = row0 + rr * kWaves;
+                    if (row < N) {
+                        float s = acc[rr][ti];
+                        s = fmaf(wv[rr].x, xv.x, s); s = fmaf(wv[rr].y, xv.y, s);
+                        s = fmaf(wv[rr].z, xv.z, s); s = fmaf(wv[rr].w, xv.w, s);
+                        acc[rr][ti] = s;
+                    }
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int rr = 0; rr < kRows; ++rr) {
+        const int row = row0 + rr * kWaves;
+        if (row < N) {
+            #pragma unroll
+            for (int ti = 0; ti < kTileT; ++ti) {
+                if (ti < nt) {
+                    float v = wave32_sum(acc[rr][ti]);
+                    if (lane == 0) Y[static_cast<size_t>(t0 + ti) * N + row] = v;
+                }
+            }
         }
     }
 }
@@ -2642,11 +2911,24 @@ static void dispatch_exact_t_gemm(TensorType type, const void* W, const float* X
 }
 
 void launch_gemm(TensorType type, const void* W, const float* X, float* Y, int T, int N, int K, hipStream_t stream) {
-    if (T >= 16 && N >= 64 && (K & 31) == 0 && (type == TensorType::Q8_0 || type == TensorType::UKA_Q8 || type == TensorType::F32 || (type == TensorType::BF16 && N >= 128))) {
+    static const bool v5_enabled = prefill_gemm_v5_env_enabled(std::getenv("UKA_PF_GEMM_V5"));
+    const PrefillGemmPath base_path = select_prefill_gemm(type, T, N, K);
+    const PrefillGemmV5Path v5_path = v5_enabled
+        ? select_prefill_gemm_v5(type, T, N, K)
+        : PrefillGemmV5Path::Baseline;
+
+    if (base_path == PrefillGemmPath::Wmma128 || base_path == PrefillGemmPath::Wmma64) {
         dim3 block(256);
-        if (N >= 128) {
+        const bool force_narrow = v5_path == PrefillGemmV5Path::Wmma64;
+        if (base_path == PrefillGemmPath::Wmma128 && !force_narrow) {
             dim3 grid((N + 127) / 128, (T + 63) / 64);
-            if (type == TensorType::Q8_0) {
+            if (v5_path == PrefillGemmV5Path::Wmma128Pipeline) {
+                if (type == TensorType::BF16) {
+                    hipLaunchKernelGGL((gemm_wmma_64x128x32_v5_kernel<3>), grid, block, 0, stream, W, X, Y, T, N, K);
+                } else {
+                    hipLaunchKernelGGL((gemm_wmma_64x128x32_v5_kernel<0>), grid, block, 0, stream, W, X, Y, T, N, K);
+                }
+            } else if (type == TensorType::Q8_0) {
                 hipLaunchKernelGGL((gemm_wmma_64x128x32_kernel<1>), grid, block, 0, stream, W, X, Y, T, N, K);
             } else if (type == TensorType::UKA_Q8) {
                 hipLaunchKernelGGL((gemm_wmma_64x128x32_kernel<2>), grid, block, 0, stream, W, X, Y, T, N, K);
@@ -2661,13 +2943,15 @@ void launch_gemm(TensorType type, const void* W, const float* X, float* Y, int T
                 hipLaunchKernelGGL((gemm_wmma_64x64x32_kernel<1>), grid, block, 0, stream, W, X, Y, T, N, K);
             } else if (type == TensorType::UKA_Q8) {
                 hipLaunchKernelGGL((gemm_wmma_64x64x32_kernel<2>), grid, block, 0, stream, W, X, Y, T, N, K);
+            } else if (type == TensorType::BF16) {
+                hipLaunchKernelGGL((gemm_wmma_64x64x32_kernel<3>), grid, block, 0, stream, W, X, Y, T, N, K);
             } else {
                 hipLaunchKernelGGL((gemm_wmma_64x64x32_kernel<0>), grid, block, 0, stream, W, X, Y, T, N, K);
             }
         }
         return;
     }
-    if ((type == TensorType::UKA_Q8 || (type == TensorType::F32 && N <= 512)) && (T == 4 || T == 5 || T == 6)) {
+    if (base_path == PrefillGemmPath::ExactT) {
         if (T == 4) dispatch_exact_t_gemm<4>(type, W, X, Y, N, K, stream);
         else if (T == 5) dispatch_exact_t_gemm<5>(type, W, X, Y, N, K, stream);
         else dispatch_exact_t_gemm<6>(type, W, X, Y, N, K, stream);
@@ -2683,8 +2967,16 @@ void launch_gemm(TensorType type, const void* W, const float* X, float* Y, int T
         hipLaunchKernelGGL(gemm_q8_0_tile8_kernel, grid, block, 0, stream,
                            static_cast<const BlockQ8_0*>(W), X, Y, T, N, K);
     } else if (type == TensorType::F32) {
-        hipLaunchKernelGGL(gemm_f32_tile8_kernel, grid, block, 0, stream,
-                           static_cast<const float*>(W), X, Y, T, N, K);
+        if (v5_path == PrefillGemmV5Path::Tile8Rows4) {
+            constexpr int rows_v5 = 4;
+            dim3 grid_v5((N + kWaves * rows_v5 - 1) / (kWaves * rows_v5),
+                         (T + kTileT - 1) / kTileT);
+            hipLaunchKernelGGL(gemm_f32_tile8_v5_kernel, grid_v5, block, 0, stream,
+                               static_cast<const float*>(W), X, Y, T, N, K);
+        } else {
+            hipLaunchKernelGGL(gemm_f32_tile8_kernel, grid, block, 0, stream,
+                               static_cast<const float*>(W), X, Y, T, N, K);
+        }
     } else {
         for (int t = 0; t < T; ++t) {
             launch_gemv(type, W, X + static_cast<size_t>(t) * K, Y + static_cast<size_t>(t) * N, N, K, stream);

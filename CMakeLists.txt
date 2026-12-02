@@ -135,6 +135,11 @@ add_executable(uka-bandit-test src/bandit_spec_test.cpp)
 target_include_directories(uka-bandit-test PRIVATE include)
 target_compile_options(uka-bandit-test PRIVATE -O3 -Wall -Wextra)
 
+# Prefill dense-GEMM v5 dispatch policy boundary test (header-only, CPU-only)
+add_executable(uka-prefill-gemm-policy-test src/prefill_gemm_policy_test.cpp)
+target_include_directories(uka-prefill-gemm-policy-test PRIVATE include)
+target_compile_options(uka-prefill-gemm-policy-test PRIVATE -O3 -Wall -Wextra -Werror)
+
 # DForkTree core (TreeSpec + fork-aware builder + suffix PMI) CPU oracle test
 add_executable(uka-dforktree-test src/dforktree_test.cpp src/dforktree.cpp src/tree_spec.cpp)
 target_include_directories(uka-dforktree-test PRIVATE include)
