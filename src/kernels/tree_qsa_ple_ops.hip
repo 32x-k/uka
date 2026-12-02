@@ -1,4 +1,5 @@
 #include "uka/tree_qsa_ple.hpp"
+#include "uka/rdna4_cache_hint.hpp"
 
 #include <cmath>
 
@@ -408,10 +409,10 @@ __global__ void tree_qsa_attn_kernel(
             const int c     = v_idx & 31;
             if (is_v == 0) {
                 reinterpret_cast<uint4*>(s_k[ti])[c] =
-                    reinterpret_cast<const uint4*>(k_base + static_cast<size_t>(s0 + ti) * hd)[c];
+                    UKA_RDNA4_QSA_KV_LOAD(reinterpret_cast<const uint4*>(k_base + static_cast<size_t>(s0 + ti) * hd) + c);
             } else {
                 reinterpret_cast<uint4*>(s_v[ti])[c] =
-                    reinterpret_cast<const uint4*>(v_base + static_cast<size_t>(s0 + ti) * hd)[c];
+                    UKA_RDNA4_QSA_KV_LOAD(reinterpret_cast<const uint4*>(v_base + static_cast<size_t>(s0 + ti) * hd) + c);
             }
         }
         __syncthreads();
@@ -539,14 +540,14 @@ __global__ void tree_qsa_attn_q8_kernel(
             const int ti  = idx >> 4;
             const int c16 = (idx & 15) << 4;
             const size_t pos = static_cast<size_t>(s0 + ti);
-            *reinterpret_cast<uint4*>(&s_k[ti][c16]) = *reinterpret_cast<const uint4*>(kq_base + pos * hd + c16);
+            *reinterpret_cast<uint4*>(&s_k[ti][c16]) = UKA_RDNA4_QSA_KV_LOAD(reinterpret_cast<const uint4*>(kq_base + pos * hd + c16));
             if ((c16 & 31) == 0) s_ks[ti][c16 >> 5] = __half2float(ks_base[pos * 8 + (c16 >> 5)]);
         }
         for (int idx = tid; idx < n_kv_tile * 16; idx += blockDim.x) {
             const int ti  = idx >> 4;
             const int c16 = (idx & 15) << 4;
             const size_t pos = static_cast<size_t>(s0 + ti);
-            *reinterpret_cast<uint4*>(&s_v[ti][c16]) = *reinterpret_cast<const uint4*>(vq_base + pos * hd + c16);
+            *reinterpret_cast<uint4*>(&s_v[ti][c16]) = UKA_RDNA4_QSA_KV_LOAD(reinterpret_cast<const uint4*>(vq_base + pos * hd + c16));
             if ((c16 & 31) == 0) s_vs[ti][c16 >> 5] = __half2float(vs_base[pos * 8 + (c16 >> 5)]);
         }
         __syncthreads();

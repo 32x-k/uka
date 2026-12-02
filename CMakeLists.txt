@@ -15,6 +15,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 #   Device 1: AMD Radeon 8060S (Strix Halo / RDNA 3.5, gfx1151, 96 GiB UMA)
 #   Host CPU: AMD Ryzen AI Max+ 395 (Zen 5, AVX-512)
 set(UKA_HIP_ARCHS "gfx1201;gfx1151" CACHE STRING "HIP target architectures")
+option(UKA_RDNA4_NT_WEIGHTS "Use gfx1201 non-temporal loads for EXL3 weight tiles" OFF)
+option(UKA_RDNA4_NT_QSA_KV "Use gfx1201 non-temporal loads for long QSA KV scans" OFF)
+option(UKA_DISABLE_MACHINE_SINK "Disable LLVM machine sinking in EXL3/prefill HIP kernels" OFF)
 
 set(HIP_ARCH_FLAGS "")
 foreach(arch ${UKA_HIP_ARCHS})
@@ -76,7 +79,17 @@ add_library(uka_core STATIC
 )
 target_include_directories(uka_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(uka_core PRIVATE ${UKA_COMMON_FLAGS})
+if(UKA_RDNA4_NT_WEIGHTS)
+    target_compile_definitions(uka_core PRIVATE UKA_RDNA4_NT_WEIGHTS=1)
+endif()
+if(UKA_RDNA4_NT_QSA_KV)
+    target_compile_definitions(uka_core PRIVATE UKA_RDNA4_NT_QSA_KV=1)
+endif()
 set_source_files_properties(${UKA_HIP_SOURCES} PROPERTIES COMPILE_OPTIONS "-x;hip")
+if(UKA_DISABLE_MACHINE_SINK)
+    set_property(SOURCE src/kernels/exl3_ops.hip src/kernels/prefill_ops.hip
+        APPEND PROPERTY COMPILE_OPTIONS "-mllvm" "-disable-machine-sink")
+endif()
 target_link_libraries(uka_core PUBLIC pthread)
 
 # Main inference CLI

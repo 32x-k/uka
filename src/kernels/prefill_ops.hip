@@ -3,6 +3,7 @@
 #include "uka/prefill_kernels.hpp"
 #include "uka/qwen4_kernels.hpp"
 #include "uka/quant.hpp"
+#include "uka/rdna4_cache_hint.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -1522,10 +1523,10 @@ __global__ void qsa_prefill_attn_gated_kernel(
             const int c  = v_idx & 31;   // 0..31 (uint4 index)
             if (is_v == 0) {
                 reinterpret_cast<uint4*>(s_k[ti])[c] =
-                    reinterpret_cast<const uint4*>(k_base + static_cast<size_t>(s0 + ti) * hd)[c];
+                    UKA_RDNA4_QSA_KV_LOAD(reinterpret_cast<const uint4*>(k_base + static_cast<size_t>(s0 + ti) * hd) + c);
             } else {
                 reinterpret_cast<uint4*>(s_v[ti])[c] =
-                    reinterpret_cast<const uint4*>(v_base + static_cast<size_t>(s0 + ti) * hd)[c];
+                    UKA_RDNA4_QSA_KV_LOAD(reinterpret_cast<const uint4*>(v_base + static_cast<size_t>(s0 + ti) * hd) + c);
             }
         }
         __syncthreads();
@@ -3526,7 +3527,7 @@ __global__ void qsa_prefill_flash_wmma_kernel(
             const int ks = kv0 + r;
             if (ks < max_kv) {
                 *reinterpret_cast<uint4*>(&s_KV[r][c8]) =
-                    *reinterpret_cast<const uint4*>(k_base + static_cast<size_t>(ks) * hd + c8);
+                    UKA_RDNA4_QSA_KV_LOAD(reinterpret_cast<const uint4*>(k_base + static_cast<size_t>(ks) * hd + c8));
             } else {
                 *reinterpret_cast<uint4*>(&s_KV[r][c8]) = make_uint4(0u, 0u, 0u, 0u);
             }
@@ -3610,7 +3611,7 @@ __global__ void qsa_prefill_flash_wmma_kernel(
             const int ks = kv0 + r;
             if (ks < max_kv) {
                 *reinterpret_cast<uint4*>(&s_KV[r][c8]) =
-                    *reinterpret_cast<const uint4*>(v_base + static_cast<size_t>(ks) * hd + c8);
+                    UKA_RDNA4_QSA_KV_LOAD(reinterpret_cast<const uint4*>(v_base + static_cast<size_t>(ks) * hd + c8));
             } else {
                 *reinterpret_cast<uint4*>(&s_KV[r][c8]) = make_uint4(0u, 0u, 0u, 0u);
             }
@@ -3796,10 +3797,10 @@ __global__ void qsa_verify_splitk_devpos_kernel(
             const int c     = v_idx & 31;
             if (is_v == 0) {
                 reinterpret_cast<uint4*>(s_k[ti])[c] =
-                    reinterpret_cast<const uint4*>(k_base + static_cast<size_t>(s0 + ti) * hd)[c];
+                    UKA_RDNA4_QSA_KV_LOAD(reinterpret_cast<const uint4*>(k_base + static_cast<size_t>(s0 + ti) * hd) + c);
             } else {
                 reinterpret_cast<uint4*>(s_v[ti])[c] =
-                    reinterpret_cast<const uint4*>(v_base + static_cast<size_t>(s0 + ti) * hd)[c];
+                    UKA_RDNA4_QSA_KV_LOAD(reinterpret_cast<const uint4*>(v_base + static_cast<size_t>(s0 + ti) * hd) + c);
             }
         }
         __syncthreads();
@@ -3905,14 +3906,14 @@ __global__ void qsa_verify_splitk_tN_devpos_kernel(
                 const int ti = v_idx >> 5;
                 const int c  = v_idx & 31;
                 reinterpret_cast<uint4*>(s_k[ti])[c] =
-                    reinterpret_cast<const uint4*>(k_base + static_cast<size_t>(s0 + ti) * hd)[c];
+                    UKA_RDNA4_QSA_KV_LOAD(reinterpret_cast<const uint4*>(k_base + static_cast<size_t>(s0 + ti) * hd) + c);
             }
         } else {
             for (int v_idx = tid - 192; v_idx < n_kv_tile * 32; v_idx += 192) {
                 const int ti = v_idx >> 5;
                 const int c  = v_idx & 31;
                 reinterpret_cast<uint4*>(s_v[ti])[c] =
-                    reinterpret_cast<const uint4*>(v_base + static_cast<size_t>(s0 + ti) * hd)[c];
+                    UKA_RDNA4_QSA_KV_LOAD(reinterpret_cast<const uint4*>(v_base + static_cast<size_t>(s0 + ti) * hd) + c);
             }
         }
         __syncthreads();
@@ -4839,7 +4840,7 @@ __global__ void qsa_prefill_flash_wmma_q8_kernel(
             const int ks  = kv0 + r;
             if (ks < max_kv) {
                 const float d = __half2float(ks_base[static_cast<size_t>(ks) * 8 + (c16 >> 5)]);
-                const uint4 raw = *reinterpret_cast<const uint4*>(kq_base + static_cast<size_t>(ks) * hd + c16);
+                const uint4 raw = UKA_RDNA4_QSA_KV_LOAD(reinterpret_cast<const uint4*>(kq_base + static_cast<size_t>(ks) * hd + c16));
                 const int8_t* qp = reinterpret_cast<const int8_t*>(&raw);
                 half8 h0, h1;
                 #pragma unroll
@@ -4939,7 +4940,7 @@ __global__ void qsa_prefill_flash_wmma_q8_kernel(
             const int ks  = kv0 + r;
             if (ks < max_kv) {
                 const float d = __half2float(vs_base[static_cast<size_t>(ks) * 8 + (c16 >> 5)]);
-                const uint4 raw = *reinterpret_cast<const uint4*>(vq_base + static_cast<size_t>(ks) * hd + c16);
+                const uint4 raw = UKA_RDNA4_QSA_KV_LOAD(reinterpret_cast<const uint4*>(vq_base + static_cast<size_t>(ks) * hd + c16));
                 const int8_t* qp = reinterpret_cast<const int8_t*>(&raw);
                 half8 h0, h1;
                 #pragma unroll
@@ -5107,7 +5108,7 @@ __global__ void qsa_verify_splitk_tN_devpos_q8_kernel(
                 const int ti = tid >> 4;
                 const int c16 = (tid & 15) << 4;
                 const size_t pos = static_cast<size_t>(s0 + ti);
-                *reinterpret_cast<uint4*>(&s_k[ti][c16]) = *reinterpret_cast<const uint4*>(kq_base + pos * hd + c16);
+                *reinterpret_cast<uint4*>(&s_k[ti][c16]) = UKA_RDNA4_QSA_KV_LOAD(reinterpret_cast<const uint4*>(kq_base + pos * hd + c16));
                 if ((c16 & 31) == 0) s_ks[ti][c16 >> 5] = __half2float(ks_base[pos * 8 + (c16 >> 5)]);
             }
         } else {
@@ -5116,7 +5117,7 @@ __global__ void qsa_verify_splitk_tN_devpos_q8_kernel(
                 const int ti = vtid >> 4;
                 const int c16 = (vtid & 15) << 4;
                 const size_t pos = static_cast<size_t>(s0 + ti);
-                *reinterpret_cast<uint4*>(&s_v[ti][c16]) = *reinterpret_cast<const uint4*>(vq_base + pos * hd + c16);
+                *reinterpret_cast<uint4*>(&s_v[ti][c16]) = UKA_RDNA4_QSA_KV_LOAD(reinterpret_cast<const uint4*>(vq_base + pos * hd + c16));
                 if ((c16 & 31) == 0) s_vs[ti][c16 >> 5] = __half2float(vs_base[pos * 8 + (c16 >> 5)]);
             }
         }
@@ -5238,7 +5239,7 @@ __global__ void qsa_verify_splitk_devpos_q8_kernel(
                 const int ti = tid >> 4;
                 const int c16 = (tid & 15) << 4;
                 const size_t pos = static_cast<size_t>(s0 + ti);
-                *reinterpret_cast<uint4*>(&s_k[ti][c16]) = *reinterpret_cast<const uint4*>(kq_base + pos * hd + c16);
+                *reinterpret_cast<uint4*>(&s_k[ti][c16]) = UKA_RDNA4_QSA_KV_LOAD(reinterpret_cast<const uint4*>(kq_base + pos * hd + c16));
                 if ((c16 & 31) == 0) s_ks[ti][c16 >> 5] = __half2float(ks_base[pos * 8 + (c16 >> 5)]);
             }
         } else {
@@ -5247,7 +5248,7 @@ __global__ void qsa_verify_splitk_devpos_q8_kernel(
                 const int ti = vtid >> 4;
                 const int c16 = (vtid & 15) << 4;
                 const size_t pos = static_cast<size_t>(s0 + ti);
-                *reinterpret_cast<uint4*>(&s_v[ti][c16]) = *reinterpret_cast<const uint4*>(vq_base + pos * hd + c16);
+                *reinterpret_cast<uint4*>(&s_v[ti][c16]) = UKA_RDNA4_QSA_KV_LOAD(reinterpret_cast<const uint4*>(vq_base + pos * hd + c16));
                 if ((c16 & 31) == 0) s_vs[ti][c16 >> 5] = __half2float(vs_base[pos * 8 + (c16 >> 5)]);
             }
         }
