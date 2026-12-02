@@ -31,7 +31,7 @@ bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& ids, int32_t& 
     cache_hit = 2;
     return true;
 }
-bool UkaEngine::forward_token(int32_t, int32_t& next, std::string&) {
+bool UkaEngine::forward_token(int32_t, int32_t& next, std::string&, bool) {
     next = tok_.eos_id();
     return true;
 }

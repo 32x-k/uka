@@ -11,6 +11,7 @@
 #include "uka/spec_sampling.hpp"
 #include "uka/sequoia_tree.hpp"
 #include "uka/tree_evict_lut.hpp"
+#include "uka/tree_evict_select.hpp"
 #include "uka/tree_qsa_ple.hpp"
 #include "uka/treewy_gdn.hpp"
 #include "uka/zh_filter_tables.hpp"
@@ -999,6 +1000,15 @@ void UkaEngine::record_m1_combine() {
     const auto& cfg = model_.config();
     kernels::launch_moe_combine_and_gr_write_batch(d_sh_out_, d_hot_out_, dev0_ptr(s_cold_out_),
         d_m1_hot_count_ + 1, d_inject_, d_R_, 1, cfg.embedding_length, cfg.hc_count, rt_.primary_stream());
+}
+
+void UkaEngine::record_dflash_hidden_tap(int layer, hipStream_t ps) {
+    if (!d_dflash_cap_) return;
+    const int dslot = DFlash2Drafter::tap_slot_for_layer(layer);
+    if (dslot >= 0) {
+        kernels::launch_dflash2_stream_mean(d_R_, d_dflash_cap_, 1,
+            static_cast<int>(model_.config().embedding_length), dslot, 5, ps);
+    }
 }
 
 bool UkaEngine::run_exl3_m1_gpu(int layer, std::string& err) {
@@ -2405,25 +2415,31 @@ void UkaEngine::record_lm_head(hipStream_t ps) {
     lm_head_record_fused_ = false;
 }
 
-void UkaEngine::destroy_m1_decode_graphs() {
-    m1_decode_capture_attempted_ = false;
-    if (m1_primary_decode_graph_) {
-        hipGraphExecDestroy(m1_primary_decode_graph_);
-        m1_primary_decode_graph_ = nullptr;
+void UkaEngine::destroy_m1_decode_graph_slot(int parity) {
+    m1_decode_capture_attempted_[parity] = false;
+    m1_decode_graph_dflash_[parity] = false;
+    if (m1_primary_decode_graph_[parity]) {
+        hipGraphExecDestroy(m1_primary_decode_graph_[parity]);
+        m1_primary_decode_graph_[parity] = nullptr;
     }
-    for (auto event : m1_primary_publish_) if (event) hipEventDestroy(event);
-    m1_primary_publish_.clear();
-    if (m1_helper_decode_graph_ || !m1_helper_publish_.empty()) {
+    for (auto event : m1_primary_publish_[parity]) if (event) hipEventDestroy(event);
+    m1_primary_publish_[parity].clear();
+    if (m1_helper_decode_graph_[parity] || !m1_helper_publish_[parity].empty()) {
         hipSetDevice(rt_.helper().id);
-        if (m1_helper_decode_graph_) hipGraphExecDestroy(m1_helper_decode_graph_);
-        m1_helper_decode_graph_ = nullptr;
-        for (auto event : m1_helper_publish_) if (event) hipEventDestroy(event);
-        m1_helper_publish_.clear();
+        if (m1_helper_decode_graph_[parity]) hipGraphExecDestroy(m1_helper_decode_graph_[parity]);
+        m1_helper_decode_graph_[parity] = nullptr;
+        for (auto event : m1_helper_publish_[parity]) if (event) hipEventDestroy(event);
+        m1_helper_publish_[parity].clear();
         hipSetDevice(rt_.primary().id);
     }
 }
 
-hipError_t UkaEngine::record_m1_decode_helper() {
+void UkaEngine::destroy_m1_decode_graphs() {
+    destroy_m1_decode_graph_slot(0);
+    destroy_m1_decode_graph_slot(1);
+}
+
+hipError_t UkaEngine::record_m1_decode_helper(int parity) {
     const auto hs = rt_.helper_stream();
     auto* phase = dev1_ptr(s_m1_graph_phase_);
     for (size_t l = 0; l < layers_.size(); ++l) {
@@ -2431,7 +2447,7 @@ hipError_t UkaEngine::record_m1_decode_helper() {
         const uint32_t ready = 2 * l + 1;
         auto st = hipStreamWaitValue32(hs, phase, ready, hipStreamWaitValueEq);
         if (st == hipSuccess) st = record_exl3_m1_experts(true);
-        if (st == hipSuccess) st = hipEventRecordWithFlags(m1_helper_publish_[l], hs, hipEventRecordExternal);
+        if (st == hipSuccess) st = hipEventRecordWithFlags(m1_helper_publish_[parity][l], hs, hipEventRecordExternal);
         if (st == hipSuccess) st = hipStreamWriteValue32(hs, phase, ready + 1, 0);
         if (st != hipSuccess) return st;
     }
@@ -2439,7 +2455,8 @@ hipError_t UkaEngine::record_m1_decode_helper() {
 }
 
 void UkaEngine::build_m1_decode_graphs(bool sparse) {
-    destroy_m1_decode_graphs();
+    const int parity = gdn_parity_ ? 1 : 0;
+    destroy_m1_decode_graph_slot(parity);
     // Capture each device independently. Each cold layer has two distinct
     // phases: its route and input are ready, then its helper output is ready.
     // A phase cannot repeat before both graphs complete a token.
@@ -2465,8 +2482,8 @@ void UkaEngine::build_m1_decode_graphs(bool sparse) {
         return hipSuccess;
     };
     const auto ps = rt_.primary_stream();
-    auto st = create_publish_events(m1_primary_publish_);
-    if (st == hipSuccess) st = capture(ps, m1_primary_decode_graph_, [&] {
+    auto st = create_publish_events(m1_primary_publish_[parity]);
+    if (st == hipSuccess) st = capture(ps, m1_primary_decode_graph_[parity], [&] {
         auto* phase = dev0_ptr(s_m1_graph_phase_);
         for (int l = 0; l < static_cast<int>(layers_.size()); ++l) {
             const bool cold = layers_[l].m1_has_cold;
@@ -2474,7 +2491,7 @@ void UkaEngine::build_m1_decode_graphs(bool sparse) {
             record_layer_pre(l, ps, sparse, /*fused_m1=*/true);
             auto step = record_m1_route(l);
             if (step == hipSuccess && cold) {
-                step = hipEventRecordWithFlags(m1_primary_publish_[l], ps, hipEventRecordExternal);
+                step = hipEventRecordWithFlags(m1_primary_publish_[parity][l], ps, hipEventRecordExternal);
             }
             if (step == hipSuccess && cold) step = hipStreamWriteValue32(ps, phase, ready, 0);
             if (step != hipSuccess) return step;
@@ -2483,6 +2500,7 @@ void UkaEngine::build_m1_decode_graphs(bool sparse) {
             if (step == hipSuccess && cold) step = hipStreamWaitValue32(ps, phase, ready + 1, hipStreamWaitValueEq);
             if (step != hipSuccess) return step;
             record_m1_combine();
+            record_dflash_hidden_tap(l, ps);
         }
         record_lm_head(ps);
         return hipGetLastError();
@@ -2490,21 +2508,23 @@ void UkaEngine::build_m1_decode_graphs(bool sparse) {
     if (st == hipSuccess && std::any_of(layers_.begin(), layers_.end(),
                                       [](const auto& lw) { return lw.m1_has_cold; })) {
         hipSetDevice(rt_.helper().id);
-        st = create_publish_events(m1_helper_publish_);
+        st = create_publish_events(m1_helper_publish_[parity]);
         if (st == hipSuccess) {
-            st = capture(rt_.helper_stream(), m1_helper_decode_graph_, [this] { return record_m1_decode_helper(); });
+            st = capture(rt_.helper_stream(), m1_helper_decode_graph_[parity],
+                         [this, parity] { return record_m1_decode_helper(parity); });
         }
         hipSetDevice(rt_.primary().id);
     }
     if (st != hipSuccess) {
         std::fprintf(stderr, "[uka] EXL3 M=1 decode graph capture failed: %s\n", hipGetErrorString(st));
-        destroy_m1_decode_graphs();
+        destroy_m1_decode_graph_slot(parity);
     } else {
         std::fprintf(stderr, "[uka] EXL3 M=1 decode graphs enabled (%d launches/token)\n",
-                     m1_helper_decode_graph_ ? 2 : 1);
+                     m1_helper_decode_graph_[parity] ? 2 : 1);
     }
-    m1_decode_capture_attempted_ = true;
-    m1_decode_graph_sparse_ = sparse;
+    m1_decode_capture_attempted_[parity] = true;
+    m1_decode_graph_sparse_[parity] = sparse;
+    m1_decode_graph_dflash_[parity] = d_dflash_cap_ != nullptr;
 }
 
 void UkaEngine::build_graphs() {
@@ -3479,7 +3499,7 @@ void UkaEngine::compute_ple_host(int32_t token_id, float* out_2560) {
     ple_prev_[1] = token_id;
 }
 
-bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string& err) {
+bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string& err, bool force_m1) {
     if (cur_pos_ >= max_seq_) {
         err = "Context limit reached (" + std::to_string(max_seq_) + ")";
         return false;
@@ -3519,16 +3539,19 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
     const bool prof = (std::getenv("UKA_PROF") != nullptr);
     const bool use_graphs = graphs_ready_;
     const bool gpu_m1 = exl3_ && s_m1_router_history_ && !prof && !expert_aware_ &&
-                        !has_speculator() && !dfly2_exporter_ && !state_dump_enabled();
+                        (!has_speculator() || force_m1) && !dfly2_exporter_ && !state_dump_enabled();
     const char* m1_graph_env = std::getenv("UKA_M1_DECODE_GRAPH");
     const bool sparse_decode = decode_index_enabled_ && decode_index_valid_ &&
         unsigned(cur_pos_ + 1) > cfg.indexer_top_k;
-    const bool m1_graph_eligible = gpu_m1 && use_graphs && gdn_parity_ == decode_graphs_parity_ &&
+    const int m1_parity = gdn_parity_ ? 1 : 0;
+    const bool m1_graph_eligible = gpu_m1 && use_graphs &&
         (!m1_graph_env || std::strcmp(m1_graph_env, "0") != 0);
-    if (m1_graph_eligible && (!m1_decode_capture_attempted_ || m1_decode_graph_sparse_ != sparse_decode)) {
+    if (m1_graph_eligible && (!m1_decode_capture_attempted_[m1_parity] ||
+                              m1_decode_graph_sparse_[m1_parity] != sparse_decode ||
+                              m1_decode_graph_dflash_[m1_parity] != (d_dflash_cap_ != nullptr))) {
         build_m1_decode_graphs(sparse_decode);
     }
-    const bool m1_graph = m1_graph_eligible && m1_primary_decode_graph_;
+    const bool m1_graph = m1_graph_eligible && m1_primary_decode_graph_[m1_parity];
     auto now_ms = []() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     double t_pre = 0, t_moe_wait = 0, t_lm = 0;
     int total_hot = 0, total_cold = 0;
@@ -3562,6 +3585,7 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
         }
         if (gpu_m1) {
             if (!run_exl3_m1_gpu(l, err)) return false;
+            record_dflash_hidden_tap(l, ps);
             continue;
         }
         spin_wait(ps, ev_primary_);
@@ -3591,12 +3615,7 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
                 spin_wait(ps, ev_primary_);
                 state_dump_line("R", cur_pos_, l, d_R_, size_t(hc) * H * sizeof(float));
             }
-            if (d_dflash_cap_) {
-                const int dslot = DFlash2Drafter::tap_slot_for_layer(l);
-                if (dslot >= 0) {
-                    kernels::launch_dflash2_stream_mean(d_R_, d_dflash_cap_, 1, H, dslot, 5, ps);
-                }
-            }
+            record_dflash_hidden_tap(l, ps);
             continue;
         }
         // Partition Top-10 into Hot (R9700 VRAM) vs Cold (8060S UMA) using by-value kernarg structs
@@ -3702,13 +3721,13 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
         hist_flush(ps);
     }
     if (m1_graph) {
-        if (!exl3_status(hipGraphLaunch(m1_primary_decode_graph_, ps), err)) return false;
-        if (m1_helper_decode_graph_) {
+        if (!exl3_status(hipGraphLaunch(m1_primary_decode_graph_[m1_parity], ps), err)) return false;
+        if (m1_helper_decode_graph_[m1_parity]) {
             hipSetDevice(rt_.helper().id);
-            auto st = hipGraphLaunch(m1_helper_decode_graph_, hs);
+            auto st = hipGraphLaunch(m1_helper_decode_graph_[m1_parity], hs);
             // Keep the primary's phase waits serviced if the helper graph
             // cannot be submitted but its stream can still accept work.
-            if (st != hipSuccess) st = record_m1_decode_helper();
+            if (st != hipSuccess) st = record_m1_decode_helper(m1_parity);
             hipSetDevice(rt_.primary().id);
             if (!exl3_status(st, err)) return false;
         }
@@ -7611,7 +7630,7 @@ bool UkaEngine::set_tree_spec(int nodes, std::string& err) {
     const char* pre_capture = std::getenv("UKA_TREE_PRECAPTURE");
     if (evict || (pre_capture && std::string_view(pre_capture) == "1")) {
         hipSetDevice(rt_.primary().id);
-        if (!dflash2_.pre_capture_per_N(0, rt_.primary_stream(), err, tree_evict_nodes(set),
+        if (!dflash2_.pre_capture_per_N(0, rt_.primary_stream(), err, tree_evict_verify_nodes(set),
                                         set != TreeEvictSet::Legacy)) return false;
     }
     tree_evict_ = evict;
@@ -8591,7 +8610,7 @@ void UkaEngine::commit_tree_state(const TreeSpec& spec, int n_keep, int pos0, hi
 
 bool UkaEngine::calibrate_tree_evict(const std::vector<int32_t>& context, std::string& err) {
     const auto set = tree_evict_set();
-    const auto budgets = tree_evict_nodes(set);
+    const auto budgets = tree_evict_verify_nodes(set);
     const int draft_depth = budgets.back() - 1;
     const bool short_grid = context.size() == 8192;
     const bool long_grid = set == TreeEvictSet::Compact &&
@@ -8732,52 +8751,32 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
     TreeSpec spec;
     const bool sequoia_on = sequoia_tree_requested();
     SequoiaTreeBuilder sequoia;
+    int selected_nodes = 0;
     if (tree_evict_) {
-        double best_score = -1.0;
-        auto& params = dfork_.params_mut();
-        const int original_budget = params.max_nodes;
-        for (size_t i = 0; i < evict_nodes.size(); ++i) {
-            const int nodes = evict_nodes[i];
-            if (nodes > draft_nodes) break;
-            params.max_nodes = nodes - 1;
-            TreeSpec candidate;
-            double expected = 1.0;
-            if (sequoia_on) {
-                sequoia.params_mut().max_nodes = params.max_nodes;
-                double seq_expected = 0.0;
-                sequoia.build(cur_tok, pos0, cands, params.max_nodes, candidate,
-                              &seq_expected);
-                expected += seq_expected;
-            } else {
-                dfork_.build(cur_tok, pos0, cands, params.max_nodes, candidate);
-                // The diffusion marginals model each child given its drafted
-                // prefix. Sum the resulting node reach probabilities, plus the
-                // target token returned at the terminal node.
-                double reach[kMaxTreeNodes] = {1.0};
-                for (int node = 1; node < candidate.n_nodes; ++node) {
-                    const auto& row = cands[candidate.depth[node] - 1];
-                    for (int j = 0; j < row.n; ++j) {
-                        if (row.toks[j] == candidate.tokens[node]) {
-                            reach[node] = reach[candidate.parent[node]] * row.probs[j];
-                            break;
-                        }
-                    }
-                    expected += reach[node];
-                }
-            }
-            const double cost = tree_evict_round_cost(tree_evict_set_, i, pos0);
-            const double score = expected / cost;
-            if (score > best_score) {
-                best_score = score;
-                spec = candidate;
-            }
-        }
-        params.max_nodes = original_budget;
+        const auto choice = tree_evict_select(cur_tok, pos0, draft_nodes, cands, dfork_,
+                                              sequoia_on, tree_evict_set_);
+        spec = choice.spec;
+        selected_nodes = choice.nodes;
+        tree_last_nodes_ = choice.nodes;
     } else if (sequoia_on) {
         sequoia.params_mut().max_nodes = dfork_.params().max_nodes;
         sequoia.build(cur_tok, pos0, cands, limit, spec);
     } else {
         dfork_.build(cur_tok, pos0, cands, limit, spec);
+    }
+
+    if (tree_evict_ && selected_nodes == 1) {
+        int32_t next = 0;
+        if (!forward_token(cur_tok, next, err, true)) return false;
+        out_tokens.push_back(next);
+        dfork_.pmi().add_tokens(&cur_tok, 1);
+        if (uni_on) {
+            unispec_.note_committed(&cur_tok, 1);
+            unispec_.note_round(0, 0);
+        }
+        if (expert_aware_) expert_step_union_.clear();
+        tr_pending_row_.n = 0;
+        return true;
     }
 
     // 3. Verify every tree node through the 48-layer target.

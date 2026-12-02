@@ -334,8 +334,9 @@ int main(int argc, char** argv) {
             total_drafts += nd;
             total_accepted += na;
             ++spec_steps;
-            if (evict_stats && nd > 0 && size_t(nd + 1) < evict_rounds.size()) {
-                ++evict_rounds[nd + 1];
+            const int selected_nodes = engine.tree_last_nodes();
+            if (evict_stats && selected_nodes > 0 && size_t(selected_nodes) < evict_rounds.size()) {
+                ++evict_rounds[selected_nodes];
             }
 
             // Emit all accepted draft tokens (batch_out[0 .. size-2]); last token becomes next_tok!
