@@ -4142,6 +4142,192 @@ __global__ void qsa_tree_attn_q8_kernel(
     }
 }
 
+// INT8 KV sparse tree attention: grid (n_kv, N, kQsaDecodeSplits).
+// The logical position stream exactly matches the single-token sparse decode
+// kernel (tile-list order, tile-boundary chunks, ascending positions). Only the
+// physical KV source is tree-aware: committed rows below base_pos come from the
+// ring, while rows on the node's ancestor path come from the per-node table.
+__global__ void qsa_tree_attn_q8_sparse_kernel(
+    const __half* __restrict__ q_fp16,
+    const int8_t* __restrict__ k_q8,
+    const __half* __restrict__ k_sc,
+    const int8_t* __restrict__ v_q8,
+    const __half* __restrict__ v_sc,
+    const int8_t* __restrict__ anc_k,
+    const __half* __restrict__ anc_ks,
+    const int8_t* __restrict__ anc_v,
+    const __half* __restrict__ anc_vs,
+    const int32_t* __restrict__ anc_map,
+    int anc_stride, int base_pos,
+    const int32_t* __restrict__ tile_ids,  // [N][kMaxSparseTiles]
+    int tile_stride, int top_k_tiles, int sparse_threshold,
+    float* __restrict__ part_o,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    int n_head, int n_kv, int hd,
+    const int32_t* __restrict__ pos_arr,
+    int max_seq, float scale) {
+    constexpr int kTileKV = 8;
+    const int node    = blockIdx.y;
+    const int kvh     = blockIdx.x;
+    const int split   = blockIdx.z;
+    const int wave    = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int gqa     = n_head / n_kv;
+    const int qh      = kvh * gqa + wave;
+    const int seq_len = pos_arr[node] + 1;
+    const int n_tiles = pos_arr[node] / 32 + 1;
+    const bool sparse = seq_len > sparse_threshold;
+    const int active  = min(n_tiles, 40 + top_k_tiles);
+
+    const int length = sparse ? active * 32 : seq_len;
+    const int chunk = (length + kQsaDecodeSplits - 1) / kQsaDecodeSplits;
+    const int s_beg = split * chunk;
+    const int s_end = min(length, s_beg + chunk);
+
+    const size_t ml_idx = (static_cast<size_t>(node) * kQsaDecodeSplits + split) * n_head + qh;
+    if (s_beg >= s_end) {
+        if (lane == 0) {
+            part_m[ml_idx] = -1e30f;
+            part_l[ml_idx] = 0.0f;
+        }
+        return;
+    }
+
+    __shared__ int8_t s_k[kTileKV][256];
+    __shared__ int8_t s_v[kTileKV][256];
+    __shared__ float  s_ks[kTileKV][8];
+    __shared__ float  s_vs[kTileKV][8];
+
+    const __half* q_ptr  = q_fp16 + (static_cast<size_t>(node) * n_head + qh) * hd;
+    const int8_t* kq_base = k_q8 + static_cast<size_t>(kvh) * max_seq * hd;
+    const __half* ks_base = k_sc + static_cast<size_t>(kvh) * max_seq * 8;
+    const int8_t* vq_base = v_q8 + static_cast<size_t>(kvh) * max_seq * hd;
+    const __half* vs_base = v_sc + static_cast<size_t>(kvh) * max_seq * 8;
+    const int32_t* anc_row = anc_map + static_cast<size_t>(node) * anc_stride;
+    const int32_t* tiles = tile_ids + static_cast<size_t>(node) * tile_stride;
+
+    float qf[8], o_reg[8];
+    const int vec_off = lane * 8;
+    const int blk     = lane >> 2;
+    const uint4 q_raw = *reinterpret_cast<const uint4*>(q_ptr + vec_off);
+    const __half* q_h = reinterpret_cast<const __half*>(&q_raw);
+    float q_amax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        qf[i] = __half2float(q_h[i]) * scale;
+        q_amax = fmaxf(q_amax, fabsf(qf[i]));
+        o_reg[i] = 0.0f;
+    }
+    q_amax = fmaxf(q_amax, __shfl_xor(q_amax, 1, 32));
+    q_amax = fmaxf(q_amax, __shfl_xor(q_amax, 2, 32));
+    const float q_d   = q_amax * (1.0f / 127.0f);
+    const float q_inv = (q_amax > 0.0f) ? (127.0f / q_amax) : 0.0f;
+    auto pack4_i8 = [&](float a, float b, float c, float d) -> int32_t {
+        uint32_t b0 = static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(a * q_inv)))));
+        uint32_t b1 = static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(b * q_inv)))));
+        uint32_t b2 = static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(c * q_inv)))));
+        uint32_t b3 = static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(d * q_inv)))));
+        return static_cast<int32_t>(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+    };
+    const int32_t q_i0 = pack4_i8(qf[0], qf[1], qf[2], qf[3]);
+    const int32_t q_i1 = pack4_i8(qf[4], qf[5], qf[6], qf[7]);
+
+    float m = -1e30f, l = 0.0f;
+    const int tid = threadIdx.x;
+
+    for (int s0 = s_beg; s0 < s_end;) {
+        const int pos0 = sparse ? tiles[s0 >> 5] * 32 + (s0 & 31) : s0;
+        int step = min(kTileKV, s_end - s0);
+        if (sparse) step = min(step, 32 - (s0 & 31));
+        s0 += step;
+        const int n_kv_tile = min(step, seq_len - pos0);
+        if (n_kv_tile <= 0) continue;
+        if (tid < 192) {
+            if (tid < n_kv_tile * 16) {
+                const int ti = tid >> 4;
+                const int c16 = (tid & 15) << 4;
+                const size_t p = static_cast<size_t>(pos0 + ti);
+                const int8_t* src;
+                const __half* srcs;
+                if (p < static_cast<size_t>(base_pos)) {
+                    src  = kq_base + p * hd;
+                    srcs = ks_base + p * 8;
+                } else {
+                    const size_t arow = static_cast<size_t>(anc_row[p - base_pos]) * n_kv + kvh;
+                    src  = anc_k  + arow * hd;
+                    srcs = anc_ks + arow * 8;
+                }
+                *reinterpret_cast<uint4*>(&s_k[ti][c16]) = *reinterpret_cast<const uint4*>(src + c16);
+                if ((c16 & 31) == 0) s_ks[ti][c16 >> 5] = __half2float(srcs[c16 >> 5]);
+            }
+        } else {
+            const int vtid = tid - 192;
+            if (vtid < n_kv_tile * 16) {
+                const int ti = vtid >> 4;
+                const int c16 = (vtid & 15) << 4;
+                const size_t p = static_cast<size_t>(pos0 + ti);
+                const int8_t* src;
+                const __half* srcs;
+                if (p < static_cast<size_t>(base_pos)) {
+                    src  = vq_base + p * hd;
+                    srcs = vs_base + p * 8;
+                } else {
+                    const size_t arow = static_cast<size_t>(anc_row[p - base_pos]) * n_kv + kvh;
+                    src  = anc_v  + arow * hd;
+                    srcs = anc_vs + arow * 8;
+                }
+                *reinterpret_cast<uint4*>(&s_v[ti][c16]) = *reinterpret_cast<const uint4*>(src + c16);
+                if ((c16 & 31) == 0) s_vs[ti][c16 >> 5] = __half2float(srcs[c16 >> 5]);
+            }
+        }
+        __syncthreads();
+
+        for (int ti = 0; ti < n_kv_tile; ++ti) {
+            const uint2 k_u2 = *reinterpret_cast<const uint2*>(&s_k[ti][vec_off]);
+            const uint2 v_u2 = *reinterpret_cast<const uint2*>(&s_v[ti][vec_off]);
+            int32_t dot_i = __builtin_amdgcn_sudot4(true, q_i0, true, static_cast<int32_t>(k_u2.x), 0, false);
+            dot_i = __builtin_amdgcn_sudot4(true, q_i1, true, static_cast<int32_t>(k_u2.y), dot_i, false);
+            const float score = wave32_sum(float(dot_i) * (q_d * s_ks[ti][blk]));
+            const float m_new = fmaxf(m, score);
+            const float alpha = __expf(m - m_new);
+            const float p     = __expf(score - m_new);
+            l = l * alpha + p;
+            m = m_new;
+            const float pv = p * s_vs[ti][blk];
+            const int8_t* v_i8 = reinterpret_cast<const int8_t*>(&v_u2);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) o_reg[i] = fmaf(pv, float(v_i8[i]), o_reg[i] * alpha);
+        }
+        __syncthreads();
+    }
+
+    float* po_ptr = part_o + ml_idx * hd + vec_off;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) po_ptr[i] = o_reg[i];
+    if (lane == 0) {
+        part_m[ml_idx] = m;
+        part_l[ml_idx] = l;
+    }
+}
+
+// Indexer fused rows in the tree layout [N][5,128]; the first four are query
+// rows and the fifth is the K row consumed only by pool commits.
+__global__ void qsa_tree_idx_q_norm_rope_kernel(
+    const float* __restrict__ qk_raw,
+    const float* __restrict__ q_norm,
+    __half* __restrict__ q_out_fp16,
+    int n_rot, const int32_t* __restrict__ pos_arr,
+    float freq_base, float eps) {
+    const int node = blockIdx.y;
+    const int h    = blockIdx.x;
+    const int lane = threadIdx.x;
+    const int pos  = pos_arr[node];
+    const float* in_row = qk_raw + (static_cast<size_t>(node) * 5 + h) * 128;
+    __half* out_row = q_out_fp16 + (static_cast<size_t>(node) * 4 + h) * 128;
+    rms_norm_and_neox_rope_row(in_row, q_norm, out_row, 128, n_rot, pos, freq_base, eps, lane);
+}
+
 __global__ void qsa_tree_merge_gated_kernel(
     const float* __restrict__ part_o,   // [N][splits, n_head, hd]
     const float* __restrict__ part_m,
@@ -4301,6 +4487,34 @@ void launch_qsa_tree_attn_q8(const __half* q_fp16, const float* q_full,
         part_o, part_m, part_l, n_head, n_kv, head_dim, pos_arr, max_seq, scale);
     qsa_tree_merge_gated_kernel<<<dim3(n_head, N), dim3(32), 0, stream>>>(
         part_o, part_m, part_l, q_full, out_f32, n_head, head_dim);
+}
+
+void launch_qsa_tree_attn_q8_sparse(
+    const __half* q_fp16, const float* q_full,
+    const int8_t* k_q8, const __half* k_sc,
+    const int8_t* v_q8, const __half* v_sc,
+    const int8_t* anc_k, const __half* anc_ks,
+    const int8_t* anc_v, const __half* anc_vs,
+    const int32_t* anc_map, int anc_stride, int base_pos,
+    const int32_t* tile_ids, int tile_stride, int top_k_tiles, int sparse_threshold,
+    float* part_o, float* part_m, float* part_l, float* out_f32,
+    int n_head, int n_kv, int head_dim, const int32_t* pos_arr,
+    int max_seq, float scale, int N, hipStream_t stream) {
+    const int gqa = n_head / n_kv;
+    qsa_tree_attn_q8_sparse_kernel<<<dim3(n_kv, N, kQsaDecodeSplits), dim3(gqa * 32), 0, stream>>>(
+        q_fp16, k_q8, k_sc, v_q8, v_sc, anc_k, anc_ks, anc_v, anc_vs, anc_map, anc_stride, base_pos,
+        tile_ids, tile_stride, top_k_tiles, sparse_threshold,
+        part_o, part_m, part_l, n_head, n_kv, head_dim, pos_arr, max_seq, scale);
+    qsa_tree_merge_gated_kernel<<<dim3(n_head, N), dim3(32), 0, stream>>>(
+        part_o, part_m, part_l, q_full, out_f32, n_head, head_dim);
+}
+
+void launch_qsa_tree_idx_q_norm_rope(
+    const float* qk_raw, const float* q_norm, __half* q_out_fp16,
+    int n_rot, const int32_t* pos_arr, float freq_base, float eps,
+    int N, hipStream_t stream) {
+    qsa_tree_idx_q_norm_rope_kernel<<<dim3(4, N), dim3(32), 0, stream>>>(
+        qk_raw, q_norm, q_out_fp16, n_rot, pos_arr, freq_base, eps);
 }
 
 void launch_qsa_decode_select(const __half* query, const __half* cache, float* scores,

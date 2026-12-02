@@ -6045,6 +6045,9 @@ void UkaEngine::free_verify_scratch() {
     v_qsa_anc_ks_ = v_qsa_anc_vs_ = nullptr;
     v_qsa_rk_.clear();
     v_qsa_rv_.clear();
+    v_idx_qk_.clear();
+    v_idx_q16_ = nullptr;
+    v_idx_tiles_ = nullptr;
     v_tree_gather_ = nullptr;
     vs_path_ = nullptr;
     vs_posids_ = nullptr;
@@ -6089,6 +6092,7 @@ bool UkaEngine::init_verify_scratch(int graph_T, std::string& err) {
     v_gdn_exp_.assign(n_layers, nullptr);
     v_qsa_rk_.assign(n_layers, nullptr);
     v_qsa_rv_.assign(n_layers, nullptr);
+    v_idx_qk_.assign(n_layers, nullptr);
 
     for (int l = 0; l < n_layers; ++l) {
         if (!layers_[l].is_qsa) {
@@ -6106,7 +6110,9 @@ bool UkaEngine::init_verify_scratch(int graph_T, std::string& err) {
             // Raw per-layer K/V for the tree commit's re-append: vb_kraw_/vb_vraw_
             // are layer-shared, so persisting per layer is required.
             if (!alloc_v(v_qsa_rk_[l], size_t(max_T) * cfg.head_count_kv * cfg.key_length) ||
-                !alloc_v(v_qsa_rv_[l], size_t(max_T) * cfg.head_count_kv * cfg.key_length)) {
+                !alloc_v(v_qsa_rv_[l], size_t(max_T) * cfg.head_count_kv * cfg.key_length) ||
+                (layers_[l].has_indexer &&
+                 !alloc_v(v_idx_qk_[l], size_t(max_T) * (cfg.indexer_head_count + 1) * cfg.indexer_key_length))) {
                 free_verify_scratch();
                 return false;
             }
@@ -7831,6 +7837,12 @@ bool UkaEngine::ensure_tree_scratch(std::string& err) {
             return false;
         }
     }
+    if (decode_index_enabled_ &&
+        (!alloc_v(v_idx_q16_, size_t(kMaxVerifyT) * 4 * 128) ||
+         !alloc_v(v_idx_tiles_, size_t(kMaxVerifyT) * kernels::kMaxSparseTiles))) {
+        free_verify_scratch();
+        return false;
+    }
     if (!alloc_v(v_ple_hist_, size_t(kMaxVerifyT) * hc_dim * 9)) { free_verify_scratch(); return false; }
     if (!alloc_v(v_tree_gather_, size_t(kMaxVerifyT) * 5 * H)) { free_verify_scratch(); return false; }
     tree_ready_ = true;
@@ -7944,8 +7956,8 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         hipEventRecord(ev, st);
         while (hipEventQuery(ev) == hipErrorNotReady) _mm_pause();
     };
-    // Tree verify never writes the committed KV ring directly.
-    decode_index_valid_ = false;
+    // Tree verify never writes the committed KV ring directly; the accepted
+    // path (including indexer pooled keys) is replayed by commit_tree_state.
 
     // Per-node PLE contexts resolved along ancestor paths (root falls back to
     // committed ple_prev_ exactly like the linear path).
@@ -8071,6 +8083,22 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
             // is shared across layers and would only hold the last layer's rows.
             if (!exl3_mm(lw.attn_k, e_x, v_qsa_rk_[l], N) || !exl3_mm(lw.attn_v, e_x, v_qsa_rv_[l], N)) return false;
             if (!exl3_mm(lw.attn_q, e_x, vb_qfull_, N)) return false;
+            const bool tree_index = kv_int8_ && decode_index_enabled_ && decode_index_valid_ && lw.has_indexer &&
+                                    idx_k_cache_[l] && v_idx_qk_[l] && v_idx_q16_ && v_idx_tiles_;
+            const int idx_top_k = std::min(64, int(cfg.indexer_top_k / 32));
+            if (tree_index) {
+                if (!exl3_mm(lw.idx_q_proj, e_x, v_idx_qk_[l], N)) return false;
+                kernels::launch_qsa_tree_idx_q_norm_rope(
+                    v_idx_qk_[l], static_cast<const float*>(lw.idx_q_norm.ptr), v_idx_q16_,
+                    static_cast<int>(cfg.rope_dim), d_posids, cfg.rope_freq_base, eps, N, ps);
+                for (int n = 0; n < N; ++n) {
+                    const int n_tiles = spec.position_ids[n] / 32 + 1;
+                    kernels::launch_qsa_decode_select(
+                        v_idx_q16_ + size_t(n) * 4 * 128, idx_k_cache_[l], d_idx_scores_,
+                        v_idx_tiles_ + size_t(n) * kernels::kMaxSparseTiles,
+                        n_tiles, idx_top_k, ps, nullptr);
+                }
+            }
             // Single-pass tree attention: one batched append fills the
             // per-node ancestor table, then one attention launch gathers
             // committed ring rows (pos < base_pos) + each node's ancestors —
@@ -8124,13 +8152,25 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                                                    vb_qfp16_, n_head, hd, static_cast<int>(cfg.rope_dim),
                                                    d_posids, cfg.rope_freq_base, eps, N, ps);
             if (kv_int8_ && !tree_qsa_seq) {
-                kernels::launch_qsa_tree_attn_q8(vb_qfp16_, vb_qfull_,
-                                                   k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
-                                                   v_qsa_anc_k8_, v_qsa_anc_ks_, v_qsa_anc_v8_, v_qsa_anc_vs_,
-                                                   d_ancmap, kMaxTreeNodes, spec.base_pos,
-                                                   vb_qsa_part_o_, vb_qsa_part_m_, vb_qsa_part_l_,
-                                                   vb_attn_, n_head, n_kv, hd, d_posids, max_seq_,
-                                                   1.0f / std::sqrt(float(hd)), N, ps);
+                if (tree_index) {
+                    kernels::launch_qsa_tree_attn_q8_sparse(
+                        vb_qfp16_, vb_qfull_,
+                        k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
+                        v_qsa_anc_k8_, v_qsa_anc_ks_, v_qsa_anc_v8_, v_qsa_anc_vs_,
+                        d_ancmap, kMaxTreeNodes, spec.base_pos,
+                        v_idx_tiles_, kernels::kMaxSparseTiles, idx_top_k, static_cast<int>(cfg.indexer_top_k),
+                        vb_qsa_part_o_, vb_qsa_part_m_, vb_qsa_part_l_,
+                        vb_attn_, n_head, n_kv, hd, d_posids, max_seq_,
+                        1.0f / std::sqrt(float(hd)), N, ps);
+                } else {
+                    kernels::launch_qsa_tree_attn_q8(vb_qfp16_, vb_qfull_,
+                                                       k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
+                                                       v_qsa_anc_k8_, v_qsa_anc_ks_, v_qsa_anc_v8_, v_qsa_anc_vs_,
+                                                       d_ancmap, kMaxTreeNodes, spec.base_pos,
+                                                       vb_qsa_part_o_, vb_qsa_part_m_, vb_qsa_part_l_,
+                                                       vb_attn_, n_head, n_kv, hd, d_posids, max_seq_,
+                                                       1.0f / std::sqrt(float(hd)), N, ps);
+                }
             } else if (!kv_int8_) {
                 kernels::launch_qsa_tree_attn(vb_qfp16_, vb_qfull_,
                                                 k_cache_[l], v_cache_[l],
@@ -8677,6 +8717,13 @@ void UkaEngine::commit_tree_state(const TreeSpec& spec, int n_keep, int pos0, hi
                                                               v_cache_q8_[l], v_scale_q8_[l],
                                                               n_kv, hd, static_cast<int>(cfg.rope_dim),
                                                               d_posids + r, max_seq_, cfg.rope_freq_base, eps, cs);
+                    if (decode_index_enabled_ && lw.has_indexer && idx_k_cache_[l] && v_idx_qk_[l]) {
+                        const size_t idx_row = size_t(node) * (cfg.indexer_head_count + 1) * cfg.indexer_key_length;
+                        kernels::launch_qsa_decode_pool_key(
+                            v_idx_qk_[l] + idx_row + size_t(cfg.indexer_head_count) * cfg.indexer_key_length,
+                            static_cast<const float*>(lw.idx_k_norm.ptr), idx_k_cache_[l],
+                            d_posids + r, static_cast<int>(cfg.rope_dim), cfg.rope_freq_base, eps, cs);
+                    }
                 } else {
                     kernels::launch_qsa_k_norm_rope_append(v_qsa_rk_[l] + o_kv, v_qsa_rv_[l] + o_kv,
                                                            static_cast<const float*>(lw.attn_k_norm.ptr),
