@@ -1395,7 +1395,7 @@ __device__ float8 wmma(fragment a, fragment b, float8 c) {
 
 // Each wave owns a disjoint K slice and reuses its decoded tile for all
 // 16-row WMMA fragments. Reduce the slices after the last matrix operation.
-template <int Groups, int BitsX2, Exl3Codebook CB>
+template <int Groups, int BitsX2, Exl3Codebook CB, bool WaveLocal = false>
 __global__ void tiled_gemm(Exl3Matrix w, const half *x, float *y, int m) {
 #if defined(__gfx1201__) || defined(__gfx1151__)
 #if defined(__gfx1201__)
@@ -1427,7 +1427,10 @@ __global__ void tiled_gemm(Exl3Matrix w, const half *x, float *y, int m) {
 #endif
         v = decode<CB>(state);
     }
-    __syncthreads();
+    if constexpr (WaveLocal)
+      __syncwarp();
+    else
+      __syncthreads();
 #if defined(__gfx1201__)
     if constexpr (fp8) {
       int2_frag b;
@@ -1458,8 +1461,14 @@ __global__ void tiled_gemm(Exl3Matrix w, const half *x, float *y, int m) {
         acc[g] = wmma(a, b, acc[g]);
       }
     }
-    __syncthreads();
+    if constexpr (WaveLocal)
+      __syncwarp();
+    else
+      __syncthreads();
   }
+  // The partial sums alias the decoded tiles, including other waves' tiles.
+  if constexpr (WaveLocal)
+    __syncthreads();
   for (int g = 0; g < Groups; ++g) {
     for (int i = 0; i < 8; ++i)
       lds.partial[wave][fragment_row(lane, i) * 16 + col] = acc[g][i];
@@ -1552,6 +1561,15 @@ hipError_t launch(bool multi, Exl3Matrix w, const half *x, float *y,
     auto dispatch = [&]<Exl3Codebook CB>() {
       auto grid = w.rows / 16;
       dispatch_rate(w.bits_x2(), [&]<int Rate>() {
+        if constexpr (CB == Exl3Codebook::MUL1) {
+          const char *reuse = getenv("UKA_EXL3_DENSE_PREFILL_REUSE");
+          if (fp8 && m > 64 && (!reuse || strcmp(reuse, "0") != 0)) {
+            tiled_gemm<4, Rate, CB, true>
+                <<<dim3(grid, (unsigned(m) + 63) / 64), 256, 0, s>>>(
+                    w, scratch, y, m);
+            return;
+          }
+        }
         if (m == 32)
           tiled_gemm<2, Rate, CB><<<grid, 256, 0, s>>>(w, scratch, y, m);
         else if (m != 64)

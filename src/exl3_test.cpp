@@ -32,13 +32,14 @@ bool run_matrix(Exl3Matrix w, std::mt19937 &rng, bool bench,
                 std::initializer_list<int> batches, bool wmma8,
                 bool checkpoint) {
   int k = w.cols, n = w.rows;
-  std::vector<_Float16> x(64 * k);
+  const int max_m = *std::max_element(batches.begin(), batches.end());
+  const int capacity = std::max(64, max_m);
+  std::vector<_Float16> x(capacity * k);
   for (auto &v : x)
     v = (int(rng() % 2049) - 1024) / (1024.f * std::sqrt(float(k)));
   auto dense = exl3_dequantize(w);
   if (dense.size() != size_t(n) * k)
     return false;
-  int max_m = *std::max_element(batches.begin(), batches.end());
   std::vector<float> ref(max_m * n);
   std::vector<float> xf(x.begin(), x.end());
   for (int m = 0; m < max_m; ++m)
@@ -49,8 +50,8 @@ bool run_matrix(Exl3Matrix w, std::mt19937 &rng, bool bench,
       ref[m * n + i] = dot;
     }
   Device<uint16_t> dw(w.trellis, w.trellis_bytes / 2);
-  Device<_Float16> du(w.suh, k), dv(w.svh, n), dx(x), scratch(64 * k);
-  Device<float> dy(64 * n);
+  Device<_Float16> du(w.suh, k), dv(w.svh, n), dx(x), scratch(capacity * k);
+  Device<float> dy(capacity * n);
   w.trellis = dw.p;
   w.suh = du.p;
   w.svh = dv.p;
@@ -82,15 +83,17 @@ bool run_matrix(Exl3Matrix w, std::mt19937 &rng, bool bench,
       std::fprintf(stderr, "Shared GEMV differs from single rows: bits_x2=%d M=%d\n", w.bits_x2(), m);
       ok = false;
     }
-    if (m == 32) {
-      // The two 16-row WMMA accumulators consume the same B fragment.
-      for (int row : {0, 16})
+    if (m == 32 || (m > 64 && rdna4 && w.cb == Exl3Codebook::MUL1)) {
+      // Overlap the final tile if needed so every reference launch uses M16.
+      for (int offset = 0; offset < m; offset += 16) {
+        const int row = std::min(offset, m - 16);
         check(launch_exl3_gemm_wmma(w, dx.p + size_t(row) * k,
-                                    dy.p + size_t(row) * n, scratch.p, 16, nullptr));
-      std::vector<float> halves(out.size());
-      check(hipMemcpy(halves.data(), dy.p, halves.size() * sizeof(float), hipMemcpyDeviceToHost));
-      if (std::memcmp(out.data(), halves.data(), out.size() * sizeof(float))) {
-        std::fprintf(stderr, "M32 differs from two M16 tiles: bits_x2=%d\n", w.bits_x2());
+                                   dy.p + size_t(row) * n, scratch.p, 16, nullptr));
+      }
+      std::vector<float> tiled(out.size());
+      check(hipMemcpy(tiled.data(), dy.p, out.size() * sizeof(float), hipMemcpyDeviceToHost));
+      if (std::memcmp(out.data(), tiled.data(), out.size() * sizeof(float))) {
+        std::fprintf(stderr, "M%d differs from M16 tiles: bits_x2=%d\n", m, w.bits_x2());
         ok = false;
       }
     }
@@ -604,6 +607,8 @@ int main() {
                 true);
     if (primary) {
       found_primary = true;
+      for (int rate : {3, 4, 5, 6, 7, 8, 12})
+        ok &= run(256, 384, rate, Exl3Codebook::MUL1, false, {65, 128, 129});
       for (auto cb : {Exl3Codebook::MCG, Exl3Codebook::ThreeInst})
         ok &= run(128, 128, 6, cb, false);
       for (int n : {2560, 640})
