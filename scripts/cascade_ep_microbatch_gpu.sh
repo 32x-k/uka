@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
 # GPU validation for the opt-in EXL3 CASCADE_EP prefill microbatch pipeline.
-# Runs only when the GPU lane is free.  The strict phase compares generated
-# text byte-exactly (default linear/ASAP vs UKA_PF_CASCADE_CHUNKS=2/4) while
-# measuring 16K plain-prefill speed.  The profile phase then repeats one run
-# per cell with UKA_PROF=1 because uka_strict_bench.py intentionally forbids
-# profiling noise in benchmark cells.
+# The host side acquires the GPU lease, submits ONE detached gpu-run job, and
+# waits with --wait-job.  Inside that job the benchmark binaries run directly
+# (--gpu-run none), avoiding nested gpu-run calls.  Strict rounds are
+# round-robin: linear/cascade2/cascade4 for round 0, then round 1, and so on.
+#
+# The strict phase compares generated text byte-exactly while measuring 16K
+# plain-prefill speed.  The profile phase writes UKA_PROF=1 breakdowns and
+# per-config token-id files, then scripts/cascade_ep_aggregate.py checks the
+# token IDs byte-exactly and writes aggregate-report.md / aggregate.json.
 #
 # This script never updates baselines and never passes --write-baseline or
 # --i-am-human.  Artifacts default to /path/to/work/cascade-ep-microbatch.
-#
-# Required model paths have repository-machine defaults; override MODEL,
-# EXL3, UKA_BIN, OUT_ROOT, REPS, HOT_EXPERTS, or CHUNKS as needed.
-# Example CPU-side check (does not touch the GPU):
+# CPU-side syntax/plan check (does not touch the GPU):
 #   DRY_RUN=1 ./scripts/cascade_ep_microbatch_gpu.sh
 
 set -euo pipefail
@@ -24,17 +25,21 @@ UKA_BIN=${UKA_BIN:-$BUILD_DIR/uka}
 OUT_ROOT=${OUT_ROOT:-/path/to/work/cascade-ep-microbatch/cascade-gpu-validation}
 MODEL=${MODEL:-/path/to/docs/Strata-data/models/UD-Q4_K_XL}
 EXL3=${EXL3:-/path/to/models/Qwen3.8-Flash-Next-exl3}
-REPS=${REPS:-2}
+REPS=${REPS:-3}
 N_TOKENS=${N_TOKENS:-32}
 HOT_EXPERTS=${HOT_EXPERTS:-400}
 PREFILL_TOKENS=${PREFILL_TOKENS:-16384}
 MAX_SEQ=${MAX_SEQ:-16448}
 RUN_TIMEOUT=${RUN_TIMEOUT:-1800}
+JOB_TIMEOUT=${JOB_TIMEOUT:-3600}
 LEASE_MINUTES=${LEASE_MINUTES:-60}
 MANAGE_LEASE=${MANAGE_LEASE:-1}
 GPU_RUN_MODE=${GPU_RUN_MODE:-all}
 CHUNKS=${CHUNKS:-2 4}
 DRY_RUN=${DRY_RUN:-0}
+PROMPT=${PROMPT:-日本の神話における稲荷神について簡潔に説明してください。}
+STAMP=${STAMP:-$(date -u +%Y%m%dT%H%M%SZ)}
+OUT_DIR=${OUT_DIR:-$OUT_ROOT/$STAMP}
 
 if [[ ! -x $UKA_BIN ]]; then
     echo "missing uka binary: $UKA_BIN" >&2
@@ -47,14 +52,10 @@ if [[ ! -d $MODEL || ! -d $EXL3 ]]; then
     echo "  EXL3=$EXL3" >&2
     exit 2
 fi
-if (( LEASE_MINUTES < 1 || LEASE_MINUTES > 180 )); then
-    echo "LEASE_MINUTES must be in [1,180]" >&2
+if (( REPS < 1 || LEASE_MINUTES < 1 || LEASE_MINUTES > 180 )); then
+    echo "REPS must be positive and LEASE_MINUTES must be in [1,180]" >&2
     exit 2
 fi
-
-STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-OUT_DIR=$OUT_ROOT/$STAMP
-mkdir -p "$OUT_DIR"
 
 common_args=(
     --exl3 "$EXL3"
@@ -66,7 +67,7 @@ common_args=(
     --no-save-profile
 )
 
-cmd=(
+strict_cmd=(
     python3 scripts/uka_strict_bench.py
     --bin "$UKA_BIN"
     --model "$MODEL"
@@ -74,61 +75,67 @@ cmd=(
     --baseline linear
     --prompts P1
     --n-tokens "$N_TOKENS"
-    --reps "$REPS"
     --temp 0
     --seed 42
     --common-args "${common_args[*]}"
     --env HSA_USERPTR_FOR_PAGED_MEM=0
-    --gpu-run "$GPU_RUN_MODE"
+    --gpu-run none
     --run-timeout "$RUN_TIMEOUT"
-    --out "$OUT_DIR"
 )
 for n in $CHUNKS; do
-    cmd+=(--config "cascade${n} | UKA_PF_CASCADE_CHUNKS=${n} |")
+    strict_cmd+=(--config "cascade${n} | UKA_PF_CASCADE_CHUNKS=${n} |")
 done
-if [[ $DRY_RUN == 1 ]]; then
-    cmd+=(--dry-run)
-fi
 
-profile_cmd() {
+run_profile() {
     local name=$1
     local cascade_env=$2
-    local log=$OUT_DIR/profile-${name}.log
-    local env_prefix=(env UKA_PROF=1 HSA_USERPTR_FOR_PAGED_MEM=0)
+    local extra=()
     if [[ -n $cascade_env ]]; then
-        env_prefix+=(UKA_PF_CASCADE_CHUNKS="$cascade_env")
+        extra+=(UKA_PF_CASCADE_CHUNKS="$cascade_env")
     fi
-    local run=(
-        gpu-run "$GPU_RUN_MODE" --timeout "$RUN_TIMEOUT" --
-        "${env_prefix[@]}"
-        "$UKA_BIN"
-        -m "$MODEL"
-        "${common_args[@]}"
-        -p "日本の神話における稲荷神について簡潔に説明してください。"
-        -n 1
-        --temp 0
-        --seed 42
-    )
-    if [[ $DRY_RUN == 1 ]]; then
-        printf '[dry-run] profile %s: ' "$name"
-        printf '%q ' "${run[@]}"
-        printf '> %q 2>&1\n' "$log"
-    else
-        echo "[cascade] profiling $name -> $log"
-        "${run[@]}" >"$log" 2>&1
-    fi
+    echo "[cascade-profile] $name start"
+    env UKA_PROF=1 HSA_USERPTR_FOR_PAGED_MEM=0 "${extra[@]}" \
+        "$UKA_BIN" -m "$MODEL" "${common_args[@]}" \
+        -p "$PROMPT" -n "$N_TOKENS" --temp 0 --seed 42 \
+        --token-ids-out "$OUT_DIR/token-ids-$name.txt" \
+        >"$OUT_DIR/profile-$name.log" 2>&1
+    echo "[cascade-profile] $name done"
 }
 
-if [[ $DRY_RUN == 1 ]]; then
-    echo "[dry-run] strict output directory: $OUT_DIR"
-    "${cmd[@]}"
-    profile_cmd legacy ""
-    for n in $CHUNKS; do
-        profile_cmd "cascade${n}" "$n"
+run_inside_gpu_job() {
+    mkdir -p "$OUT_DIR"
+    for ((round = 0; round < REPS; ++round)); do
+        echo "[cascade-round] $round start"
+        "${strict_cmd[@]}" --reps 1 --out "$OUT_DIR/round$round"
+        echo "[cascade-round] $round done"
     done
+
+    run_profile linear ""
+    for n in $CHUNKS; do
+        run_profile "cascade${n}" "$n"
+    done
+
+    python3 scripts/cascade_ep_aggregate.py "$OUT_DIR" "$CHUNKS"
+    echo "[cascade-validation] complete"
+}
+
+if [[ ${CASCADE_INNER:-0} == 1 ]]; then
+    run_inside_gpu_job
     exit 0
 fi
 
+if [[ $DRY_RUN == 1 ]]; then
+    echo "[dry-run] strict output directory: $OUT_DIR"
+    echo "[dry-run] one outer detached job would run this inner strict round command:"
+    printf '%q ' "${strict_cmd[@]}" --reps 1 --out "$OUT_DIR/round0"
+    printf '\n'
+    echo "[dry-run] profile/token-id commands: linear plus cascade chunks: $CHUNKS"
+    echo "[dry-run] aggregate: python3 scripts/cascade_ep_aggregate.py '$OUT_DIR' '$CHUNKS'"
+    echo "[dry-run] outer job: gpu-run $GPU_RUN_MODE --detach --timeout $JOB_TIMEOUT --idle-max 14400 -- env CASCADE_INNER=1 ... bash $ROOT/scripts/cascade_ep_microbatch_gpu.sh"
+    exit 0
+fi
+
+mkdir -p "$OUT_DIR"
 lease_acquired=0
 if [[ $MANAGE_LEASE == 1 ]]; then
     echo "[cascade] acquiring GPU lease: $GPU_RUN_MODE for ${LEASE_MINUTES} min"
@@ -157,14 +164,45 @@ if [[ $MANAGE_LEASE == 1 ]]; then
     trap 'if [[ $lease_acquired == 1 ]]; then gpu-run --release >/dev/null 2>&1 || true; fi' EXIT
 fi
 
-echo "[cascade] strict A/B output: $OUT_DIR"
-"${cmd[@]}"
+job_env=(
+    env CASCADE_INNER=1
+    OUT_DIR="$OUT_DIR"
+    UKA_BIN="$UKA_BIN"
+    MODEL="$MODEL"
+    EXL3="$EXL3"
+    REPS="$REPS"
+    N_TOKENS="$N_TOKENS"
+    HOT_EXPERTS="$HOT_EXPERTS"
+    PREFILL_TOKENS="$PREFILL_TOKENS"
+    MAX_SEQ="$MAX_SEQ"
+    RUN_TIMEOUT="$RUN_TIMEOUT"
+    CHUNKS="$CHUNKS"
+    PROMPT="$PROMPT"
+)
 
-profile_cmd legacy ""
-for n in $CHUNKS; do
-    profile_cmd "cascade${n}" "$n"
+echo "[cascade] submitting detached validation job; output: $OUT_DIR"
+if ! job=$(gpu-run "$GPU_RUN_MODE" --detach --timeout "$JOB_TIMEOUT" --idle-max 14400 -- \
+        "${job_env[@]}" bash "$ROOT/scripts/cascade_ep_microbatch_gpu.sh"); then
+    echo "[cascade] gpu-run submission failed" >&2
+    exit 75
+fi
+echo "$job" >"$OUT_DIR/job.id"
+echo "[cascade] job ID: $job"
+
+while true; do
+    wait_rc=0
+    gpu-run --wait-job "$job" --max 240 || wait_rc=$?
+    if (( wait_rc == 0 )); then
+        break
+    fi
+    if (( wait_rc != 3 )); then
+        echo "[cascade] validation job failed rc=$wait_rc" >&2
+        exit "$wait_rc"
+    fi
 done
 
-echo "[cascade] strict report: $OUT_DIR/report.md"
-echo "[cascade] machine rows: $OUT_DIR/runs.jsonl"
+echo "[cascade] strict rounds: $OUT_DIR/round*/report.md"
+echo "[cascade] aggregate: $OUT_DIR/aggregate-report.md"
+echo "[cascade] machine rows: $OUT_DIR/aggregate.json"
 echo "[cascade] UKA_PROF logs: $OUT_DIR/profile-*.log"
+echo "[cascade] gpu-run log: $ROOT/.gpu-run/$job.log"

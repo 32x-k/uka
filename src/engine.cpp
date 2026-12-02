@@ -4813,7 +4813,9 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
     std::vector<hipEvent_t> pf_ev_cs, pf_ev_ce;   // cold start/end on hs
     std::vector<hipEvent_t> pf_ev_cgu, pf_ev_csw; // cold: gate+up done, swiglu done
     std::vector<hipEvent_t> pf_ev_gu, pf_ev_sw; // hot: gate+up done, swiglu done
+    std::vector<hipEvent_t> pf_ev_cw_start;     // flush point before cold wait
     std::vector<hipEvent_t> pf_ev_cw;           // cold wait done, scatter starts
+    std::vector<hipEvent_t> pf_ev_scat_done;    // scatter + residual write done
     auto pf_mark = [&](std::vector<hipEvent_t>& v, hipStream_t st = nullptr) {
         if (!prof) return;
         v.push_back(nullptr);
@@ -4939,6 +4941,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
         } pending{};
         auto finish_pending = [&]() {
             if (!pending.active) return;
+            pf_mark(pf_ev_cw_start);
             const int g = pending.mb;
             const size_t pb = pending.pair_base;
             const int32_t* d_meta_p = S.moe_meta + pending.mgen * meta_stride;
@@ -4977,6 +4980,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             // Scatter-done stamp: dev1's next same-generation cold dispatch
             // waits on this before rewriting the pinned out region.
             if (pf_ev_scat_[g]) hipEventRecord(pf_ev_scat_[g], ps);
+            pf_mark(pf_ev_scat_done);
             if (b_dflash_cap) {
                 const int dslot = DFlash2Drafter::tap_slot_for_layer(pending.layer);
                 if (dslot >= 0) {
@@ -6026,7 +6030,26 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                      seg(pf_ev_cgu, pf_ev_csw, 0), seg(pf_ev_csw, pf_ev_ce, 0));
         std::fprintf(stderr, "[pf-prof] scat+tail=%.2f\n",
                      seg(pf_ev_cw, pf_ev_moe, 0));
+        auto flush_seg = [](const std::vector<hipEvent_t>& a,
+                            const std::vector<hipEvent_t>& b) {
+            double sum = 0;
+            int n = 0;
+            for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
+                float ms = 0;
+                if (hipEventElapsedTime(&ms, a[i], b[i]) == hipSuccess) {
+                    sum += ms;
+                    ++n;
+                }
+            }
+            return n ? sum / n : 0.0;
+        };
+        std::fprintf(stderr,
+                     "[pf-prof] pending-flush ms: exposed-cold-wait=%.3f scatter+write=%.3f flushes=%zu\n",
+                     flush_seg(pf_ev_cw_start, pf_ev_cw),
+                     flush_seg(pf_ev_cw, pf_ev_scat_done), pf_ev_cw.size());
+        for (auto e : pf_ev_cw_start) hipEventDestroy(e);
         for (auto e : pf_ev_cw) hipEventDestroy(e);
+        for (auto e : pf_ev_scat_done) hipEventDestroy(e);
         for (auto e : pf_ev_h1) hipEventDestroy(e);
         for (auto e : pf_ev_rt) hipEventDestroy(e);
         for (auto e : pf_ev_moe) hipEventDestroy(e);
