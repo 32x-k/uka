@@ -140,7 +140,8 @@ public:
                                const std::vector<VisionInjection>* vis_injs = nullptr);
 
     // Single-Sequence Checkpoint Cache: snapshot the full committed recurrent state
-    // (QSA KV + GDN state/conv + PLE history + token prefix + metadata) to RAM so a
+    // (QSA KV/indexer + GDN state/conv + PLE history + DFlash2 hidden/ring-KV +
+    // token prefix/absolute position metadata) to RAM so a
     // later prompt sharing the prefix can restore via H2D instead of re-prefilling.
     // An empty `key` derives a content-addressed "auto:<hash>" key from the token
     // prefix. `next_token_hint` preserves the post-prefill prediction so an exact

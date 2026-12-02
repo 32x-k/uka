@@ -172,6 +172,73 @@ void test_lru_eviction() {
     check(!noslots.put(make_ckpt("n", {1})), "slot cap 0 rejects puts");
 }
 
+void test_radix_copy_on_write_and_branch_isolation() {
+    CheckpointStore store;
+    SequenceCheckpoint with_dflash = make_ckpt("dflash-meta", {7, 7, 7}, 32);
+    with_dflash.dflash_ctx_next = 123;
+    check(store.put(with_dflash), "put DFlash2 metadata checkpoint");
+    const SequenceCheckpoint* meta = store.find("dflash-meta");
+    check(meta != nullptr && meta->dflash_ctx_next == 123, "DFlash2 ctx_next metadata roundtrips");
+    store.clear();
+
+    store.put(make_ckpt("base", {1, 2, 3, 4, 5}, 32));
+    const size_t one_edges = store.radix_edge_count();
+    store.put(make_ckpt("ext", {1, 2, 3, 4, 5, 6}, 32));
+    store.put(make_ckpt("fork", {1, 2, 9}, 32));
+
+    // Shared prefixes are represented as shared compressed radix edges rather
+    // than by re-walking every checkpoint payload.
+    check(store.radix_edge_count() >= one_edges && store.radix_node_count() >= 3,
+          "radix index expands on shared-prefix branches");
+
+    size_t hit = 0;
+    const SequenceCheckpoint* best = store.best_prefix_match({1, 2, 3, 4, 5, 6, 7}, hit);
+    check(best != nullptr && best->key == "ext" && hit == 6, "radix deepest extension wins");
+    best = store.best_prefix_match({1, 2, 9, 10}, hit);
+    check(best != nullptr && best->key == "fork" && hit == 3, "radix divergent branch stays exact");
+    check(store.best_prefix_match(std::vector<int32_t>{1, 2, 8}, hit) == nullptr && hit == 0,
+          "radix mismatch does not fall back to substring reuse");
+
+    // Restore is copy-on-write by construction: a consumer-owned copy can be
+    // dirtied for the live branch without writing back into the immutable
+    // checkpoint payload or into a sibling branch.
+    best = store.best_prefix_match(std::vector<int32_t>{1, 2, 3, 4, 5, 6, 7}, hit);
+    check(best != nullptr, "copy source present");
+    SequenceCheckpoint live_copy = *best;
+    live_copy.blobs[0].bytes[0] ^= 0xFF;
+    const SequenceCheckpoint* again = store.find("ext");
+    check(again != nullptr && again->blobs[0].bytes[0] == 0xAB,
+          "copy-on-write mutation leaves immutable checkpoint intact");
+    check(store.find("fork") != nullptr && store.find("fork")->tokens[2] == 9,
+          "sibling branch not contaminated by copy-on-write restore");
+
+    check(store.erase("fork"), "erase fork");
+    check(store.best_prefix_match(std::vector<int32_t>{1, 2, 9, 10}, hit) == nullptr && hit == 0,
+          "erased fork terminal no longer matches");
+    best = store.best_prefix_match(std::vector<int32_t>{1, 2, 3, 4, 5, 6, 7}, hit);
+    check(best != nullptr && best->key == "ext" && hit == 6,
+          "shared radix prefix survives sibling erase");
+
+    // Evicting the deeper terminal leaves only an inert skeleton edge; lookup
+    // falls back to the shallower exact checkpoint rather than approximating.
+    CheckpointStore shallow(1u << 30, 2);
+    shallow.put(make_ckpt("base", {1, 2, 3, 4, 5}));
+    shallow.put(make_ckpt("ext", {1, 2, 3, 4, 5, 6}));
+    check(shallow.find("base") != nullptr, "touch shallow checkpoint");
+    shallow.put(make_ckpt("other", {9, 9}));
+    check(shallow.find("ext") == nullptr, "deeper checkpoint evicted by slot cap");
+    best = shallow.best_prefix_match(std::vector<int32_t>{1, 2, 3, 4, 5, 6, 7}, hit);
+    check(best != nullptr && best->key == "base" && hit == 5,
+          "evicted deep radix terminal falls back to exact shallow prefix");
+
+    // Feature-off invariance at the store boundary: zero slots is a hard-off
+    // store, not a lossy approximate cache.
+    CheckpointStore off(1u << 30, 0);
+    check(!off.put(make_ckpt("off", {1, 2, 3})), "off store rejects checkpoint insertion");
+    check(off.best_prefix_match(std::vector<int32_t>{1, 2, 3, 4}, hit) == nullptr && hit == 0,
+          "off store never changes prefix behavior");
+}
+
 void test_hash() {
     const std::vector<int32_t> a{1, 2, 3};
     const std::vector<int32_t> b{1, 2, 4};
@@ -188,6 +255,7 @@ int main() {
     test_roundtrip_and_metadata();
     test_prefix_match();
     test_lru_eviction();
+    test_radix_copy_on_write_and_branch_isolation();
     test_hash();
     std::printf("checkpoint_cache_test: all tests passed\n");
     return 0;

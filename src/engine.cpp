@@ -2949,6 +2949,26 @@ bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int
               size_t(cfg.embedding_length) * cfg.hc_count * 9 * sizeof(float))) {
         return false;
     }
+    if (dflash2_.is_loaded()) {
+        // DFlash2 acceptance parity depends on the persistent ring-KV context
+        // and its contiguous commit high-water mark. The canonical capture taps
+        // are the last committed token's hidden-state input, not disposable
+        // weights or batch scratch, so snapshot them as well when present.
+        ck.dflash_ctx_next = dflash2_.committed_hi();
+        for (int l = 0; l < DFlash2Drafter::kNumLayers; ++l) {
+            if (!dflash2_.ring_k(l) || !dflash2_.ring_v(l) ||
+                !snap("dflash2_ring_k[%d]", l, dflash2_.ring_k(l), DFlash2Drafter::kRingBytesPerTensor) ||
+                !snap("dflash2_ring_v[%d]", l, dflash2_.ring_v(l), DFlash2Drafter::kRingBytesPerTensor)) {
+                err = "save_checkpoint: DFlash2 ring state incomplete";
+                return false;
+            }
+        }
+        if (d_dflash_cap_ &&
+            !snap("dflash2_hidden", -1, d_dflash_cap_,
+                  size_t(5) * cfg.embedding_length * sizeof(float))) {
+            return false;
+        }
+    }
     hipStreamSynchronize(ps);
 
     const size_t bytes = ck.tokens.size() * sizeof(int32_t) +
@@ -3054,6 +3074,25 @@ bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::str
               size_t(cfg.embedding_length) * cfg.hc_count * 9 * sizeof(float))) {
         return false;
     }
+    if (dflash2_.is_loaded()) {
+        if (ck.dflash_ctx_next < 0) {
+            err = "checkpoint missing DFlash2 committed-context metadata";
+            return false;
+        }
+        for (int l = 0; l < DFlash2Drafter::kNumLayers; ++l) {
+            if (!dflash2_.ring_k(l) || !dflash2_.ring_v(l) ||
+                !load("dflash2_ring_k[%d]", l, dflash2_.ring_k(l), DFlash2Drafter::kRingBytesPerTensor) ||
+                !load("dflash2_ring_v[%d]", l, dflash2_.ring_v(l), DFlash2Drafter::kRingBytesPerTensor)) {
+                return false;
+            }
+        }
+        if (d_dflash_cap_ &&
+            !load("dflash2_hidden", -1, d_dflash_cap_,
+                  size_t(5) * cfg.embedding_length * sizeof(float))) {
+            return false;
+        }
+        dflash2_.set_committed_hi(ck.dflash_ctx_next);
+    }
 
     // Logical state + host-side derived state
     cur_pos_ = ck.cur_pos;
@@ -3078,7 +3117,6 @@ bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::str
     }
     hipStreamSynchronize(ps);
     mtp_.reset();
-    dflash2_.reset();
     target_rows_.reset();
     unispec_.reset();
     if (!cached_tokens_.empty()) {
@@ -3770,7 +3808,7 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
         hist_note_appended(cached_tokens_.size() - 1, 1);
     }
     if (suffix_drafter_) suffix_drafter_->append_tokens(&token_id, 1);
-    if (exl3_ && d_dflash_cap_ && dflash2_.is_loaded()) {
+    if (d_dflash_cap_ && dflash2_.is_loaded()) {
         if (!dflash2_.commit_context(d_dflash_cap_, 1, cur_pos_, ps, err)) return false;
     }
     if (!lm_head_record_fused_ && use_host_sampling()) {
@@ -4551,6 +4589,13 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
             if (remaining_after < DFlash2Drafter::kSlidingWindow) {
                 if (!dflash2_.commit_window(b_dflash_cap, T, pos0, dflash_win_floor, ps, err)) {
                     return false;
+                }
+                if (d_dflash_cap_) {
+                    // Preserve the last committed token's 5-tap hidden capture in
+                    // the canonical decode buffer; the batched prefill buffer is
+                    // scratch and is overwritten by the next chunk/request.
+                    hipMemcpyAsync(d_dflash_cap_, b_dflash_cap + size_t(T - 1) * 5 * H,
+                                   size_t(5) * H * sizeof(float), hipMemcpyDeviceToDevice, ps);
                 }
             }
         }
@@ -5878,6 +5923,13 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                 if (!dflash2_.commit_window(b_dflash_cap, T, pos0, dflash_win_floor, ps, err)) {
                     return false;
                 }
+                if (d_dflash_cap_) {
+                    // Preserve the last committed token's 5-tap hidden capture in
+                    // the canonical decode buffer; the batched prefill buffer is
+                    // scratch and is overwritten by the next chunk/request.
+                    hipMemcpyAsync(d_dflash_cap_, b_dflash_cap + size_t(T - 1) * 5 * H,
+                                   size_t(5) * H * sizeof(float), hipMemcpyDeviceToDevice, ps);
+                }
             }
         }
 
@@ -6377,14 +6429,16 @@ bool UkaEngine::load_dflash2(const std::string& dflash2_dir, int n_draft, std::s
     if (d_ban_mask_) dflash2_.set_ban_mask(d_ban_mask_, ban_penalty_);
     if (exl3_) {
         // Rebind the drafter's embedding gather + shared LM head to the EXL3
-        // BF16 table and Trellis matrix, and allocate the single-token capture
-        // buffer used by forward_token's hidden-state tap.
+        // BF16 table and Trellis matrix.
         if (!dflash2_.bind_exl3_main(static_cast<const uint16_t*>(w_token_embd_.ptr), w_output_.matrix, err)) {
             return false;
         }
-        if (!d_dflash_cap_ && !alloc_vram(d_dflash_cap_, size_t(5) * model_.config().embedding_length, vram_allocs_, err)) {
-            return false;
-        }
+    }
+    // Canonical single-token hidden-tap buffer. Prefill/verify copy the last
+    // committed row here as well, making it persistent DFlash2 state rather
+    // than per-path scratch; checkpoints snapshot and restore it.
+    if (!d_dflash_cap_ && !alloc_vram(d_dflash_cap_, size_t(5) * model_.config().embedding_length, vram_allocs_, err)) {
+        return false;
     }
 
     // Build cjk64k gathered draft vocabulary (65,536 rows: ASCII/English/code + Kana + JIS X 0213 + control tokens)!
@@ -9028,6 +9082,11 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
                                    5 * static_cast<int>(model_.config().embedding_length),
                                    v_tree_gather_, ps);
     if (!dflash2_.commit_context(v_tree_gather_, n_keep, pos0, ps, err)) return false;
+    if (d_dflash_cap_) {
+        const size_t row_elems = size_t(5) * model_.config().embedding_length;
+        hipMemcpyAsync(d_dflash_cap_, v_tree_gather_ + size_t(n_keep - 1) * row_elems,
+                       row_elems * sizeof(float), hipMemcpyDeviceToDevice, ps);
+    }
 
     if (prof) {
         hipStreamSynchronize(ps);
@@ -9286,6 +9345,11 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
 
         if (dflash2_.is_loaded() && !dflash2_.commit_context(v_dflash_cap_, n_keep, pos0, ps, err)) {
             return false;
+        }
+        if (dflash2_.is_loaded() && d_dflash_cap_) {
+            const size_t row_elems = size_t(5) * model_.config().embedding_length;
+            hipMemcpyAsync(d_dflash_cap_, v_dflash_cap_ + size_t(n_keep - 1) * row_elems,
+                           row_elems * sizeof(float), hipMemcpyDeviceToDevice, ps);
         }
         if (prof) {
             hipStreamSynchronize(ps);
