@@ -1,4 +1,5 @@
 #include "uka/kernels.hpp"
+#include "uka/rdna4_cache_hint.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -78,11 +79,11 @@ __global__ void uma_splitk_flash_decode_gqa_stage1(
         // First 32 threads load K[t] (512 B), next 32 threads load V[t] (512 B) in parallel
         if (tid < n_vec) {
             const uint4* k_src = reinterpret_cast<const uint4*>(k_base + static_cast<size_t>(t) * head_dim);
-            reinterpret_cast<uint4*>(s_k)[tid] = k_src[tid];
+            reinterpret_cast<uint4*>(s_k)[tid] = UKA_RDNA4_QSA_KV_LOAD(k_src + tid);
         } else if (tid >= 32 && tid < 32 + n_vec) {
             const int v_idx = tid - 32;
             const uint4* v_src = reinterpret_cast<const uint4*>(v_base + static_cast<size_t>(t) * head_dim);
-            reinterpret_cast<uint4*>(s_v)[v_idx] = v_src[v_idx];
+            reinterpret_cast<uint4*>(s_v)[v_idx] = UKA_RDNA4_QSA_KV_LOAD(v_src + v_idx);
         }
         __syncthreads();
 

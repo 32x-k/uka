@@ -3,6 +3,7 @@
 #include "uka/kernels.hpp"
 #include "uka/prefill_kernels.hpp"
 #include "uka/quant.hpp"
+#include "uka/rdna4_cache_hint.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -1413,10 +1414,10 @@ __global__ void qsa_decode_splitk_kernel(
             const int c     = v_idx & 31;
             if (is_v == 0) {
                 reinterpret_cast<uint4*>(s_k[ti])[c] =
-                    reinterpret_cast<const uint4*>(k_base + static_cast<size_t>(s0 + ti) * head_dim)[c];
+                    UKA_RDNA4_QSA_KV_LOAD(reinterpret_cast<const uint4*>(k_base + static_cast<size_t>(s0 + ti) * head_dim) + c);
             } else {
                 reinterpret_cast<uint4*>(s_v[ti])[c] =
-                    reinterpret_cast<const uint4*>(v_base + static_cast<size_t>(s0 + ti) * head_dim)[c];
+                    UKA_RDNA4_QSA_KV_LOAD(reinterpret_cast<const uint4*>(v_base + static_cast<size_t>(s0 + ti) * head_dim) + c);
             }
         }
         __syncthreads();
@@ -3711,7 +3712,7 @@ __global__ void qsa_decode_splitk_q8_kernel(
                 const int ti = tid >> 4;
                 const int c16 = (tid & 15) << 4;
                 const size_t pos = static_cast<size_t>(pos0 + ti);
-                *reinterpret_cast<uint4*>(&s_k[ti][c16]) = *reinterpret_cast<const uint4*>(kq_base + pos * hd + c16);
+                *reinterpret_cast<uint4*>(&s_k[ti][c16]) = UKA_RDNA4_QSA_KV_LOAD(reinterpret_cast<const uint4*>(kq_base + pos * hd + c16));
                 if ((c16 & 31) == 0) s_ks[ti][c16 >> 5] = __half2float(ks_base[pos * 8 + (c16 >> 5)]);
             }
         } else {
@@ -3720,7 +3721,7 @@ __global__ void qsa_decode_splitk_q8_kernel(
                 const int ti = vtid >> 4;
                 const int c16 = (vtid & 15) << 4;
                 const size_t pos = static_cast<size_t>(pos0 + ti);
-                *reinterpret_cast<uint4*>(&s_v[ti][c16]) = *reinterpret_cast<const uint4*>(vq_base + pos * hd + c16);
+                *reinterpret_cast<uint4*>(&s_v[ti][c16]) = UKA_RDNA4_QSA_KV_LOAD(reinterpret_cast<const uint4*>(vq_base + pos * hd + c16));
                 if ((c16 & 31) == 0) s_vs[ti][c16 >> 5] = __half2float(vs_base[pos * 8 + (c16 >> 5)]);
             }
         }
@@ -3947,13 +3948,13 @@ __global__ void qsa_tree_attn_kernel(
                     ? k_base + static_cast<size_t>(p) * head_dim
                     : anc_k + (static_cast<size_t>(anc_row[p - base_pos]) * n_kv + kvh) * head_dim;
                 reinterpret_cast<uint4*>(s_k[ti])[c] =
-                    reinterpret_cast<const uint4*>(src)[c];
+                    UKA_RDNA4_QSA_KV_LOAD(reinterpret_cast<const uint4*>(src) + c);
             } else {
                 const __half* src = (p < base_pos)
                     ? v_base + static_cast<size_t>(p) * head_dim
                     : anc_v + (static_cast<size_t>(anc_row[p - base_pos]) * n_kv + kvh) * head_dim;
                 reinterpret_cast<uint4*>(s_v[ti])[c] =
-                    reinterpret_cast<const uint4*>(src)[c];
+                    UKA_RDNA4_QSA_KV_LOAD(reinterpret_cast<const uint4*>(src) + c);
             }
         }
         __syncthreads();
@@ -4089,7 +4090,7 @@ __global__ void qsa_tree_attn_q8_kernel(
                     src  = anc_k  + arow * hd;
                     srcs = anc_ks + arow * 8;
                 }
-                *reinterpret_cast<uint4*>(&s_k[ti][c16]) = *reinterpret_cast<const uint4*>(src + c16);
+                *reinterpret_cast<uint4*>(&s_k[ti][c16]) = UKA_RDNA4_QSA_KV_LOAD(reinterpret_cast<const uint4*>(src + c16));
                 if ((c16 & 31) == 0) s_ks[ti][c16 >> 5] = __half2float(srcs[c16 >> 5]);
             }
         } else {
@@ -4108,7 +4109,7 @@ __global__ void qsa_tree_attn_q8_kernel(
                     src  = anc_v  + arow * hd;
                     srcs = anc_vs + arow * 8;
                 }
-                *reinterpret_cast<uint4*>(&s_v[ti][c16]) = *reinterpret_cast<const uint4*>(src + c16);
+                *reinterpret_cast<uint4*>(&s_v[ti][c16]) = UKA_RDNA4_QSA_KV_LOAD(reinterpret_cast<const uint4*>(src + c16));
                 if ((c16 & 31) == 0) s_vs[ti][c16 >> 5] = __half2float(srcs[c16 >> 5]);
             }
         }

@@ -9,6 +9,12 @@
 namespace uka {
 namespace {
 using half = _Float16;
+
+#if defined(__gfx1201__) && defined(UKA_RDNA4_NT_WEIGHTS) && UKA_RDNA4_NT_WEIGHTS
+#define UKA_EXL3_NT_STREAMING true
+#else
+#define UKA_EXL3_NT_STREAMING false
+#endif
 using half8 = half __attribute__((ext_vector_type(8)));
 using float8 = float __attribute__((ext_vector_type(8)));
 
@@ -32,7 +38,13 @@ __device__ inline half weight(Exl3Matrix w, int k, int n) {
   int end = (pos + 1) * w.bits_x2() / 2 - 1;
   int word = end / 16;
   int prev = word ? word - 1 : words - 1;
+#if defined(__gfx1201__) && defined(UKA_RDNA4_NT_WEIGHTS) && UKA_RDNA4_NT_WEIGHTS
+  uint32_t window =
+      (uint32_t(__builtin_nontemporal_load(p + (prev ^ 1))) << 16) |
+      __builtin_nontemporal_load(p + (word ^ 1));
+#else
   uint32_t window = (uint32_t(p[prev ^ 1]) << 16) | p[word ^ 1];
+#endif
   uint32_t x = uint16_t(window >> (15 - end % 16));
   if (w.cb == Exl3Codebook::MUL1)
     return mul1(x);
@@ -188,7 +200,7 @@ __global__ void prepare_fp8(const half *x, const half *suh, half *scratch,
 #endif
 }
 
-template <int BitsX2, bool Streaming = false>
+template <int BitsX2, bool Streaming = UKA_EXL3_NT_STREAMING>
 __device__ uint32_t tile_tail(const uint32_t *tile, int lane) {
   int end = (lane + 1) * BitsX2 * 4;
   int word = (end - 1) / 32, shift = (32 - end % 32) % 32;
@@ -204,7 +216,7 @@ __device__ uint32_t tile_tail(const uint32_t *tile, int lane) {
 
 // Each lane decodes eight successive states. At six bits per weight a
 // four-code group spans more than one 32-bit window, including its history.
-template <int Rate, bool Streaming = false> struct LaneCodes {
+template <int Rate, bool Streaming = UKA_EXL3_NT_STREAMING> struct LaneCodes {
   const uint32_t *tile;
   int lane;
   uint32_t head, tail;
@@ -232,6 +244,12 @@ template <int Rate, bool Streaming = false> struct LaneCodes {
     if constexpr (Rate > 8) {
       int end = (lane * 8 + j + 1) * Rate / 2;
       int word = (end - 1) / 32;
+#if defined(__gfx1201__) && defined(UKA_RDNA4_NT_WEIGHTS) && UKA_RDNA4_NT_WEIGHTS
+      if constexpr (Streaming)
+        return __builtin_amdgcn_alignbit(
+            __builtin_nontemporal_load(tile + (word ? word - 1 : Rate * 4 - 1)),
+            __builtin_nontemporal_load(tile + word), (32 - end % 32) % 32);
+#endif
       return __builtin_amdgcn_alignbit(tile[word ? word - 1 : Rate * 4 - 1],
                                        tile[word], (32 - end % 32) % 32);
     } else {
@@ -248,7 +266,7 @@ template <int Rate, bool Streaming = false> struct LaneCodes {
 // or wave syncs. Ring entry layout per tile (all word indices per-lane const):
 //   BitsX2<=8: {cur, prev} — the two words of the tail window (alignbit later)
 //   BitsX2>8 : {w0-1, w0, w0+1} — the three words spanning the lane's 8 states
-template <int BitsX2, bool Streaming = false, int Depth = (BitsX2 <= 8 ? 4 : 6),
+template <int BitsX2, bool Streaming = UKA_EXL3_NT_STREAMING, int Depth = (BitsX2 <= 8 ? 4 : 6),
           bool Repacked = false>
 struct KPipe {
   static constexpr int words = BitsX2 * 4;
@@ -375,7 +393,7 @@ template <int BitsX2, class Pipe = KPipe<BitsX2>> struct WinCodes {
 // (four outputs per lane over the block's 128 rows). Callers apply the output
 // Hadamard and svh, both linear, so K-split partials sum correctly.
 template <int BitsX2, Exl3Codebook CB, bool Rotated = false,
-          bool Streaming = false, bool Repacked = false>
+          bool Streaming = UKA_EXL3_NT_STREAMING, bool Repacked = false>
 __device__ float4 project(Exl3Matrix w, const half *x, int k0, int k1,
                           int bx = -1) {
   constexpr int waves = 32, chunk = waves * 128;
@@ -404,7 +422,7 @@ __device__ float4 project(Exl3Matrix w, const half *x, int k0, int k1,
     int limit = min(chunk, k1 - base);
     // Eight waves cover 128 outputs. Each group of eight takes a K slice.
     int k = (wave / 8) * 16;
-    using Pipe = KPipe<BitsX2, false, (BitsX2 <= 8 ? 4 : 6), Repacked>;
+    using Pipe = KPipe<BitsX2, UKA_EXL3_NT_STREAMING, (BitsX2 <= 8 ? 4 : 6), Repacked>;
     Pipe pipe;
     pipe.init(w, base, n, wave, lane, limit, k);
     for (; k < limit; k += 64) {
@@ -480,7 +498,7 @@ bool tuned_exl3_rows() {
 // callback runs on wave 0 once per row with that row's raw 128-output
 // partial, before the output Hadamard/svh (callers apply it, both linear).
 template <int BitsX2, Exl3Codebook CB, int MaxRows, bool Rotated = false,
-          bool Streaming = false, bool Tuned = false, bool FullRows = false,
+          bool Streaming = UKA_EXL3_NT_STREAMING, bool Tuned = false, bool FullRows = false,
           class Rows, class Emit>
 __device__ void project_rows(Exl3Matrix w, Rows x, int m, int k0,
                              int k1, Emit emit) {
@@ -519,7 +537,7 @@ __device__ void project_rows(Exl3Matrix w, Rows x, int m, int k0,
     // Down projections and full eight-row tiles have short K chunks.
     // Four in-flight tiles leave registers for the independent row sums.
     constexpr bool short_pipe = Rotated || (Tuned && FullRows && MaxRows == 8);
-    using Pipe = std::conditional_t<short_pipe, KPipe<BitsX2, false, 4>,
+    using Pipe = std::conditional_t<short_pipe, KPipe<BitsX2, UKA_EXL3_NT_STREAMING, 4>,
                                     KPipe<BitsX2>>;
     Pipe pipe;
     pipe.init(w, base, n, wave, lane, limit, k);
@@ -598,7 +616,7 @@ template <int MaxRows, bool Rotated, bool Tuned, class Emit>
 __device__ void expert_project_rows(Exl3Matrix w, RoutedRows x, int m,
                                     int k0, int k1, Emit emit) {
   auto run = [&]<int Bits, int Rows>(RoutedRows xr, int mm, auto em) {
-    project_rows<Bits, Exl3Codebook::MUL1, Rows, Rotated, false, Tuned,
+    project_rows<Bits, Exl3Codebook::MUL1, Rows, Rotated, UKA_EXL3_NT_STREAMING, Tuned,
                  Tuned && Rows <= 2>(
         w, xr, Rows == 1 ? 1 : mm, k0, k1, em);
   };
@@ -723,7 +741,7 @@ __global__ void fused(Exl3Matrix w, const half *x, float *y, int kslice = 0) {
     k0 = blockIdx.z * kslice;
     k1 = min(w.cols, k0 + kslice);
   }
-  float4 v = project<BitsX2, CB, false, false>(
+  float4 v = project<BitsX2, CB, false, UKA_EXL3_NT_STREAMING>(
       w, x + size_t(blockIdx.y) * w.cols, k0, k1);
   emit<Split>(v, w.svh, blockIdx.x * 128 + threadIdx.x * 4,
               y + size_t(blockIdx.y) * w.rows, 1.f);
@@ -735,7 +753,7 @@ __global__ void fused(Exl3Matrix w, const half *x, float *y, int kslice = 0) {
 template <int BitsX2, Exl3Codebook CB>
 __global__ void fused_wave32_repack_probe(Exl3Matrix w, const half *x,
                                          float *y, int kslice) {
-  float4 v = project<BitsX2, CB, false, false, true>(
+  float4 v = project<BitsX2, CB, false, UKA_EXL3_NT_STREAMING, true>(
       w, x + size_t(blockIdx.y) * w.cols, 0, w.cols);
   emit<false>(v, w.svh, blockIdx.x * 128 + threadIdx.x * 4,
               y + size_t(blockIdx.y) * w.rows, 1.f);
@@ -751,7 +769,7 @@ __global__ void fused_part_rows(Exl3Matrix w, const half *x, float *part,
   int row = blockIdx.y * Rows;
   int k0 = blockIdx.z * kslice;
   RoutedRows input{x + size_t(row) * w.cols, nullptr, w.cols};
-  project_rows<Bits, Exl3Codebook::MUL1, Rows, false, false, Tuned, FullRows>(
+  project_rows<Bits, Exl3Codebook::MUL1, Rows, false, UKA_EXL3_NT_STREAMING, Tuned, FullRows>(
       w, input, min(Rows, m - row), k0, min(w.cols, k0 + kslice),
       [&](int p, float4 v) {
         emit<false>(v, w.svh, blockIdx.x * 128 + threadIdx.x * 4,
@@ -764,7 +782,7 @@ __global__ void fused_part(Exl3Matrix w, const half *x, float *part,
                            int kslice, int m) {
   int k0 = blockIdx.z * kslice;
   int k1 = min(w.cols, k0 + kslice);
-  float4 v = project<BitsX2, CB, false, false>(
+  float4 v = project<BitsX2, CB, false, UKA_EXL3_NT_STREAMING>(
       w, x + size_t(blockIdx.y) * w.cols, k0, k1);
   if (threadIdx.x >= 32)
     return;
@@ -790,7 +808,7 @@ __global__ void fused_part_pair(Exl3Matrix w0, Exl3Matrix w1, const half *x,
   int bx = second ? blockIdx.x - hx : blockIdx.x;
   int k0 = blockIdx.z * kslice;
   int k1 = min(w.cols, k0 + kslice);
-  float4 v = project<BitsX2, CB, false, false>(
+  float4 v = project<BitsX2, CB, false, UKA_EXL3_NT_STREAMING>(
       w, x + size_t(blockIdx.y) * w.cols, k0, k1, bx);
   if (threadIdx.x >= 32)
     return;
@@ -834,7 +852,7 @@ __global__ void fused_reduce_pair(const float *part0, const float *part1,
   y[i] = acc;
 }
 
-template <bool Rotated = false, bool Streaming = false>
+template <bool Rotated = false, bool Streaming = UKA_EXL3_NT_STREAMING>
 __device__ float4 expert_project(Exl3Matrix w, const half *x, int k0, int k1) {
   if (w.half_k)
     return project<5, Exl3Codebook::MUL1, Rotated, Streaming>(w, x, k0, k1);
@@ -904,7 +922,7 @@ __global__ void moe_prep(const Exl3Expert *experts, int count, int ffn,
   int k0 = (projection >> 1) * moe_kslice(w.cols, splits);
   if (k0 >= w.cols)
     return;
-  float4 v = expert_project<false, false>(
+  float4 v = expert_project<false, UKA_EXL3_NT_STREAMING>(
       w, x, k0, min(w.cols, k0 + moe_kslice(w.cols, splits)));
   if (threadIdx.x < 32) {
     float *dst = gu + (size_t(projection) * count + expert) * ffn +
@@ -968,7 +986,7 @@ __global__ void moe_down(const Exl3Expert *experts, int count,
   int k0 = blockIdx.z * kslice;
   if (k0 >= w.cols)
     return;
-  float4 v = expert_project<true, false>(w, scratch + size_t(blockIdx.y) * w.cols,
+  float4 v = expert_project<true, UKA_EXL3_NT_STREAMING>(w, scratch + size_t(blockIdx.y) * w.cols,
                                         k0, min(w.cols, k0 + kslice));
   if (count * splits > 1)
     emit<true>(v, w.svh, blockIdx.x * 128 + threadIdx.x * 4, y,
@@ -1007,7 +1025,7 @@ __global__ void moe_down_part(const Exl3Expert *experts, int count,
         dst[i] = 0.f;
     return;
   }
-  float4 v = expert_project<true, false>(w, scratch + size_t(expert) * w.cols,
+  float4 v = expert_project<true, UKA_EXL3_NT_STREAMING>(w, scratch + size_t(expert) * w.cols,
                                         k0, min(w.cols, k0 + kslice));
   if (threadIdx.x >= 32)
     return;
@@ -2488,7 +2506,7 @@ __global__ void gmoe_fused_rows(const Exl3Expert *experts, const int32_t *tasks,
   for (int p = 0; p < m; ++p)
     xrows[p] = x + size_t(p0 + p) * w.cols;
   const int col0 = blockIdx.x * 128;
-  project_rows<BitsX2, Exl3Codebook::MUL1, 8, false, false>(
+  project_rows<BitsX2, Exl3Codebook::MUL1, 8, false, UKA_EXL3_NT_STREAMING>(
       w, xrows, m, k0, k1, [&](int p, float4 v) {
         v = rotate128(v, threadIdx.x);
         const int col = col0 + threadIdx.x * 4;
@@ -2959,7 +2977,7 @@ __global__ void gmoe_fused_rows_gu(const Exl3Expert *experts,
       xrows[p] = x + size_t(p0 + p) * w.cols;
     const int col0 = blockIdx.x * 128;
     float *part = wq ? part_u : part_g;
-    project_rows<BitsX2, Exl3Codebook::MUL1, 8, false, false>(
+    project_rows<BitsX2, Exl3Codebook::MUL1, 8, false, UKA_EXL3_NT_STREAMING>(
         w, xrows, m, k0, k1, [&](int p, float4 v) {
           v = rotate128(v, threadIdx.x);
           const int col = col0 + threadIdx.x * 4;
@@ -3402,3 +3420,5 @@ hipError_t launch_exl3_lmhead_argmax(Exl3Matrix w, const _Float16 *x, int m,
   return hipGetLastError();
 }
 } // namespace uka
+
+#undef UKA_EXL3_NT_STREAMING
