@@ -275,7 +275,7 @@ int main(int argc, char **argv) {
     return 2;
   }
   std::mt19937 rng(173);
-  for (int n : {1, 4, 8, 16, 32})
+  for (int n : {1, 2, 4, 6, 8, 10, 12, 16, 32})
     for (int shape = 0; shape < (n == 1 ? 1 : 3); ++shape)
       run(n, shape, !cpu, rng);
   std::puts("ALL PASS");

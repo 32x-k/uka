@@ -271,7 +271,8 @@ int main(int argc, char** argv) {
     int generated = 0;
     int total_drafts = 0, total_accepted = 0, spec_steps = 0;
     const bool evict_stats = uka::tree_evict_requested() && engine.tree_spec_enabled();
-    std::array<int, uka::kTreeEvictNodes.size()> evict_rounds{};
+    const auto evict_nodes = uka::tree_evict_nodes(uka::tree_evict_set());
+    std::array<int, uka::kTreeEvictWideNodes.back() + 1> evict_rounds{};
     if (engine.has_speculator()) {
         while (generated < max_tokens) {
             if (next_tok == engine.tokenizer().eos_id()) break;
@@ -290,10 +291,8 @@ int main(int argc, char** argv) {
             total_drafts += nd;
             total_accepted += na;
             ++spec_steps;
-            if (evict_stats) {
-                for (size_t i = 0; i < evict_rounds.size(); ++i) {
-                    if (nd + 1 == uka::kTreeEvictNodes[i]) ++evict_rounds[i];
-                }
+            if (evict_stats && nd > 0 && size_t(nd + 1) < evict_rounds.size()) {
+                ++evict_rounds[nd + 1];
             }
 
             // Emit all accepted draft tokens (batch_out[0 .. size-2]); last token becomes next_tok!
@@ -334,8 +333,13 @@ int main(int argc, char** argv) {
     std::printf("Decode : %d tok in %.3f s (%.2f tok/s)\n",
                 generated, dec_s, generated / std::max(1e-6, dec_s));
     if (evict_stats) {
-        std::printf("EVICT rounds: N=4 %d, N=6 %d, N=8 %d\n",
-                    evict_rounds[0], evict_rounds[1], evict_rounds[2]);
+        std::printf("EVICT rounds:");
+        const char* separator = " ";
+        for (int n : evict_nodes) {
+            std::printf("%sN=%d %d", separator, n, evict_rounds[n]);
+            separator = ", ";
+        }
+        std::printf("\n");
     }
     if (spec_steps > 0) {
         const char* tag = engine.has_dflash2() ? "DFlash2" : "MTP    ";

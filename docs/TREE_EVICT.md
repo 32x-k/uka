@@ -2,7 +2,9 @@
 
 Set `UKA_TREE_EVICT=1` with EXL3, DFlash2, and greedy decoding. The engine
 draws one block of draft marginals per round, builds the existing DForkTree
-proposals for budgets 4, 6, and 8, and chooses the greatest estimated
+proposals for budgets 4, 6, and 8 by default. Add `UKA_TREE_EVICT_WIDE=1`
+to use budgets 2, 4, 6, 8, 10, and 12, or `UKA_TREE_EVICT_COMPACT=1` to use
+budgets 2, 4, 6, and 8. The engine chooses the greatest estimated
 `(1 + sum of non-root reach probabilities) / round_ms`. Each reach estimate
 multiplies the parent's reach by the current DFlash2 marginal for the child
 token, using a conditional-independence approximation. The estimator ignores
@@ -19,23 +21,25 @@ and the frozen profile shipped in this repository. Calibration and ablation
 use the same configuration. The 400-expert configuration exhausted VRAM
 during prefill at the first nonzero context length.
 
-Use `--calibrate-tree-evict --max-seq 8448` with `--kv-int8 --temp 0
---hot-uniform --hot-experts 360` and the target and DFlash2 model paths.
+Use `UKA_TREE_EVICT_WIDE=1` with `--calibrate-tree-evict --max-seq 8448`,
+`--kv-int8 --temp 0 --hot-uniform --hot-experts 360`, and the target and DFlash2
+model paths.
 The calibration prefill repeats the first ablation prompt to build an 8K
 sequence, extends it in 1K chunks, and times the same context and anchor
-for all three budgets at each point. It rotates the order of the budgets,
+for all six budgets at each point. It rotates the order of the budgets,
 discards five warmup rounds per budget and context, and records 20 measured
 rounds per budget and context. The 0-token point uses the first prompt token
 as the anchor. The verify measurement covers the synchronous target verifier.
-The round cost used in selection covers a seven-position draft, one tree
-build, and target verify. The accepted-path commit cost and the CPU work of
-comparing the three proposals are excluded from the calibration and included
-in the end-to-end decode timings.
+The wide LUT round cost covers a shared eleven-position draft, one tree build,
+and target verify. The original and compact LUTs cover a seven-position
+draft. The calibration excludes accepted-path commit and the CPU work of comparing the
+proposals. The end-to-end decode timings include both.
 
 Aggregate the saved output with
-`python3 scripts/tree_evict_results.py calibration CALIBRATION_STDOUT`.
-The executable uses the round-cost columns from the resulting JSON via
-`include/uka/tree_evict_lut.hpp`.
+`python3 scripts/tree_evict_results.py calibration --wide CALIBRATION_STDOUT`.
+Set `UKA_TREE_EVICT_COMPACT=1` instead and pass `--compact` to collect and
+aggregate the four-budget LUT. The executable uses the round-cost columns
+in `include/uka/tree_evict_lut.hpp`.
 
 ## Ablation
 
@@ -50,7 +54,16 @@ Save each CLI stdout to `RUN_DIR/{fixed4,fixed6,fixed8,evict}/PROMPT.txt`.
 generated sections byte for byte and divides the total emitted tokens by the
 sum of the measured decode wall times for each arm.
 
-## GPU results
+For the three-arm comparison, run fixed `--tree-spec 8` with
+`UKA_TREE_EVICT=0`, legacy adaptive with `UKA_TREE_EVICT=1`, and wide
+adaptive with both `UKA_TREE_EVICT=1` and `UKA_TREE_EVICT_WIDE=1`. Use
+`UKA_TREE_PRECAPTURE=1` on the fixed arm. Save stdout to
+`RUN_DIR/{fixed8,evict,evict_wide}/PROMPT.txt` and pass `--wide` to the
+ablation summarizer. For the compact comparison, save that arm under
+`evict_compact` and pass `--compact`. Both reports include the selection
+ratios by budget.
+
+## Original GPU results
 
 Calibration job `5af3f998c9a03a94791ef8e5c0c894a8`. Ablation job
 `a261e5fb2c0b6ca40eaf62b4bdd39c97`. All 32 runs generated 256 tokens.
@@ -69,3 +82,44 @@ Calibration job `5af3f998c9a03a94791ef8e5c0c894a8`. Ablation job
 
 EVICT selected N=4 in 330 rounds, N=6 in 106 rounds, and N=8 in 163 rounds.
 Its combined throughput was 4.68% higher than fixed N=8.
+
+## Six-budget GPU results
+
+Calibration job `9a42423d45112fe8644bf4b543428705`. Ablation job
+`377f45f4da985fb77fe7986e29476feb`. Every run generated 256 tokens.
+
+| Prompt | Fixed N=8 | EVICT {4,6,8} | EVICT {2,4,6,8,10,12} | Byte parity |
+|---|---:|---:|---:|---|
+| `p1_code_explain` | 65.62 | 67.80 | 63.67 | PASS |
+| `p2_code_refactor` | 90.52 | 91.10 | 83.93 | PASS |
+| `p3_code_bugfind` | 72.62 | 76.58 | 71.01 | PASS |
+| `p4_code_extend` | 71.55 | 72.21 | 64.88 | PASS |
+| `p5_ja_chat` | 53.61 | 55.64 | 52.95 | PASS |
+| `p6_ja_chat` | 43.14 | 49.00 | 45.98 | PASS |
+| `p7_en_reason` | 85.42 | 84.49 | 74.77 | PASS |
+| `p8_en_reason` | 83.41 | 91.46 | 77.06 | PASS |
+| **Combined tok/s** | 66.91 | 70.31 | 64.46 | PASS (8/8) |
+
+The six-budget mode was 8.32% slower than the original adaptive mode. It
+selected N=2 in 46 rounds (7.82%), N=4 in 239 (40.65%), N=6 in 93 (15.82%),
+and N=8 in 210 (35.71%). N=10 and N=12 were never selected. Their calibrated
+round medians were about twice the N=8 medians at every measured context.
+
+Fixed N=2, N=10, and N=12 also matched fixed N=8 at 256 tokens on
+`p1_code_explain`. They completed 144, 61, and 60 full-width verification
+rounds, respectively. The GDN and QSA/PLE kernel oracle tests included
+N=2, 6, 10, and 12.
+
+## Four-budget GPU results
+
+Calibration job `4b6e13132b1d448f3f827c4e53290f5b`. Ablation job
+`b380117c1a991112ca0731f32e1c6a66`. The four-budget and original modes
+alternated execution order across the eight prompts and each produced 256
+tokens that matched the existing fixed N=8 output byte for byte.
+
+The four-budget mode reached 70.56 tok/s versus 70.16 tok/s for the original
+mode in the paired run (+0.57%). It selected N=2 in 46 rounds (7.69%), N=4 in
+279 (46.66%), N=6 in 94 (15.72%), and N=8 in 179 (29.93%). On the two Japanese
+chat prompts, throughput rose from 54.91 to 56.98 tok/s and from 48.97 to
+50.20 tok/s. The four-budget set was the fastest in this ablation. Enable it
+with `UKA_TREE_EVICT=1 UKA_TREE_EVICT_COMPACT=1`.
