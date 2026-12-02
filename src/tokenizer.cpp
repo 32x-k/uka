@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <queue>
 #include <sstream>
 
 namespace fs = std::filesystem;
@@ -213,33 +214,83 @@ std::vector<int32_t> BpeTokenizer::encode(const std::string& text, bool recogniz
     auto encode_plain = [&](const std::string& chunk) {
         if (chunk.empty()) return;
         // Split into single-character GPT-2 unicode symbols and run BPE merges
-        std::vector<std::string> syms;
-        const auto& bt = byte_table();
-        syms.reserve(chunk.size());
-        for (unsigned char c : chunk) {
-            syms.push_back(bt.byte_to_utf8[c]);
-        }
-
-        while (syms.size() >= 2) {
-            int32_t best_rank = std::numeric_limits<int32_t>::max();
-            size_t best_idx = std::string::npos;
-            for (size_t i = 0; i + 1 < syms.size(); ++i) {
-                auto it = merge_ranks_.find(syms[i] + " " + syms[i + 1]);
-                if (it != merge_ranks_.end() && it->second < best_rank) {
-                    best_rank = it->second;
-                    best_idx = i;
-                }
+        constexpr size_t npos = std::numeric_limits<size_t>::max();
+        struct Node {
+            std::string piece;
+            size_t prev = npos;
+            size_t next = npos;
+            size_t start = 0;
+            uint32_t version = 0;
+            bool alive = true;
+        };
+        struct QueueEntry {
+            int32_t rank;
+            size_t start;
+            size_t left;
+            size_t right;
+            uint32_t left_version;
+            uint32_t right_version;
+        };
+        struct EarlierEntry {
+            bool operator()(const QueueEntry& a, const QueueEntry& b) const {
+                if (a.rank != b.rank) return a.rank > b.rank;
+                return a.start > b.start;
             }
-            if (best_idx == std::string::npos) break;
-            syms[best_idx] += syms[best_idx + 1];
-            syms.erase(syms.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
+        };
+
+        const auto& bt = byte_table();
+        std::vector<Node> nodes(chunk.size());
+        for (size_t i = 0; i < chunk.size(); ++i) {
+            Node& node = nodes[i];
+            node.piece = bt.byte_to_utf8[static_cast<unsigned char>(chunk[i])];
+            node.prev = i == 0 ? npos : i - 1;
+            node.next = i + 1 == chunk.size() ? npos : i + 1;
+            node.start = i;
         }
 
-        for (const auto& s : syms) {
-            auto it = piece_to_id_.find(s);
+        std::priority_queue<QueueEntry, std::vector<QueueEntry>, EarlierEntry> queue;
+        auto push_pair = [&](size_t left, size_t right) {
+            const Node& l = nodes[left];
+            const Node& r = nodes[right];
+            std::string key;
+            key.reserve(l.piece.size() + r.piece.size() + 1);
+            key += l.piece;
+            key.push_back(' ');
+            key += r.piece;
+            auto it = merge_ranks_.find(key);
+            if (it == merge_ranks_.end()) return;
+            queue.push({it->second, l.start, left, right, l.version, r.version});
+        };
+        for (size_t i = 0; i + 1 < chunk.size(); ++i) push_pair(i, i + 1);
+
+        while (!queue.empty()) {
+            const QueueEntry entry = queue.top();
+            queue.pop();
+            Node& left = nodes[entry.left];
+            Node& right = nodes[entry.right];
+            if (!left.alive || !right.alive || left.next != entry.right ||
+                left.version != entry.left_version || right.version != entry.right_version) {
+                continue;
+            }
+
+            const size_t right_next = right.next;
+            left.piece += right.piece;
+            ++left.version;
+            right.alive = false;
+            ++right.version;
+            left.next = right_next;
+            if (right_next != npos) nodes[right_next].prev = entry.left;
+
+            if (left.prev != npos) push_pair(left.prev, entry.left);
+            if (right_next != npos) push_pair(entry.left, right_next);
+        }
+
+        for (size_t i = 0; i != npos; i = nodes[i].next) {
+            auto it = piece_to_id_.find(nodes[i].piece);
             if (it != piece_to_id_.end()) {
                 ids.push_back(it->second);
             }
+            if (nodes[i].next == npos) break;
         }
     };
 
