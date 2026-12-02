@@ -9,6 +9,7 @@
 #include "uka/qwen4_kernels.hpp"
 #include "uka/quant.hpp"
 #include "uka/spec_sampling.hpp"
+#include "uka/sequoia_tree.hpp"
 #include "uka/tree_evict_lut.hpp"
 #include "uka/tree_qsa_ple.hpp"
 #include "uka/treewy_gdn.hpp"
@@ -8729,6 +8730,8 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
                                    tn, cur_tok, cands[0].toks, cands[0].probs, cands[0].n);
     }
     TreeSpec spec;
+    const bool sequoia_on = sequoia_tree_requested();
+    SequoiaTreeBuilder sequoia;
     if (tree_evict_) {
         double best_score = -1.0;
         auto& params = dfork_.params_mut();
@@ -8738,21 +8741,29 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
             if (nodes > draft_nodes) break;
             params.max_nodes = nodes - 1;
             TreeSpec candidate;
-            dfork_.build(cur_tok, pos0, cands, params.max_nodes, candidate);
-            // The diffusion marginals model each child given its drafted
-            // prefix. Sum the resulting node reach probabilities, plus the
-            // target token returned at the terminal node.
             double expected = 1.0;
-            double reach[kMaxTreeNodes] = {1.0};
-            for (int node = 1; node < candidate.n_nodes; ++node) {
-                const auto& row = cands[candidate.depth[node] - 1];
-                for (int j = 0; j < row.n; ++j) {
-                    if (row.toks[j] == candidate.tokens[node]) {
-                        reach[node] = reach[candidate.parent[node]] * row.probs[j];
-                        break;
+            if (sequoia_on) {
+                sequoia.params_mut().max_nodes = params.max_nodes;
+                double seq_expected = 0.0;
+                sequoia.build(cur_tok, pos0, cands, params.max_nodes, candidate,
+                              &seq_expected);
+                expected += seq_expected;
+            } else {
+                dfork_.build(cur_tok, pos0, cands, params.max_nodes, candidate);
+                // The diffusion marginals model each child given its drafted
+                // prefix. Sum the resulting node reach probabilities, plus the
+                // target token returned at the terminal node.
+                double reach[kMaxTreeNodes] = {1.0};
+                for (int node = 1; node < candidate.n_nodes; ++node) {
+                    const auto& row = cands[candidate.depth[node] - 1];
+                    for (int j = 0; j < row.n; ++j) {
+                        if (row.toks[j] == candidate.tokens[node]) {
+                            reach[node] = reach[candidate.parent[node]] * row.probs[j];
+                            break;
+                        }
                     }
+                    expected += reach[node];
                 }
-                expected += reach[node];
             }
             const double cost = tree_evict_round_cost(tree_evict_set_, i, pos0);
             const double score = expected / cost;
@@ -8762,6 +8773,9 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
             }
         }
         params.max_nodes = original_budget;
+    } else if (sequoia_on) {
+        sequoia.params_mut().max_nodes = dfork_.params().max_nodes;
+        sequoia.build(cur_tok, pos0, cands, limit, spec);
     } else {
         dfork_.build(cur_tok, pos0, cands, limit, spec);
     }
