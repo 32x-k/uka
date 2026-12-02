@@ -674,10 +674,13 @@ __global__ void gemm_f32_tile8_v5_kernel(
                 const float4 xv = reinterpret_cast<const float4*>(X + static_cast<size_t>(t0 + ti) * K)[k];
                 #pragma unroll
                 for (int rr = 0; rr < kRows; ++rr) {
-                    float s = acc[rr][ti];
-                    s = fmaf(wv[rr].x, xv.x, s); s = fmaf(wv[rr].y, xv.y, s);
-                    s = fmaf(wv[rr].z, xv.z, s); s = fmaf(wv[rr].w, xv.w, s);
-                    acc[rr][ti] = s;
+                    const int row = row0 + rr * kWaves;
+                    if (row < N) {
+                        float s = acc[rr][ti];
+                        s = fmaf(wv[rr].x, xv.x, s); s = fmaf(wv[rr].y, xv.y, s);
+                        s = fmaf(wv[rr].z, xv.z, s); s = fmaf(wv[rr].w, xv.w, s);
+                        acc[rr][ti] = s;
+                    }
                 }
             }
         }

@@ -53,8 +53,9 @@ inline constexpr bool prefill_gemm_v5_dense_type(TensorType type) {
 //     reduction order is unchanged);
 //   * a software-pipelined 64x128 WMMA tile for wide or exactly-divisible
 //     dense matrices;
-//   * a four-row register tile for FP32 tile8 so one activation float4 is
-//     reused by four output rows (again with unchanged per-output FMA order).
+//   * a four-row register tile for full 16-row FP32 tile8 groups so one
+//     activation float4 is reused by four output rows (again with unchanged
+//     per-output FMA order).
 inline constexpr PrefillGemmV5Path select_prefill_gemm_v5(
     TensorType type, int T, int N, int K) {
     const PrefillGemmPath base = select_prefill_gemm(type, T, N, K);
@@ -62,7 +63,8 @@ inline constexpr PrefillGemmV5Path select_prefill_gemm_v5(
         if (T >= 128 && N <= 512 && (N & 127) != 0) return PrefillGemmV5Path::Wmma64;
         return PrefillGemmV5Path::Wmma128Pipeline;
     }
-    if (base == PrefillGemmPath::Tile8 && type == TensorType::F32 && (K & 3) == 0) {
+    if (base == PrefillGemmPath::Tile8 && type == TensorType::F32 &&
+        N >= 16 && (N & 15) == 0 && (K & 3) == 0) {
         return PrefillGemmV5Path::Tile8Rows4;
     }
     return PrefillGemmV5Path::Baseline;

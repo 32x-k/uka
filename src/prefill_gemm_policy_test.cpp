@@ -72,8 +72,12 @@ int main() {
     // v5 FP32 tile8 row reuse; exact-T and malformed-K cases stay unchanged.
     check(select_prefill_gemm_v5(TensorType::F32, 256, 48, 2560) == PrefillGemmV5Path::Tile8Rows4,
           "v5 F32 alpha/beta tile8 selects four-row kernel");
-    check(select_prefill_gemm_v5(TensorType::F32, 256, 4, 10240) == PrefillGemmV5Path::Tile8Rows4,
-          "v5 F32 inject tile8 selects four-row kernel");
+    check(select_prefill_gemm_v5(TensorType::F32, 256, 16, 10240) == PrefillGemmV5Path::Tile8Rows4,
+          "v5 F32 tile8 selects four-row kernel at N=16 boundary");
+    check(select_prefill_gemm_v5(TensorType::F32, 256, 4, 10240) == PrefillGemmV5Path::Baseline,
+          "v5 F32 inject tiny-N tile8 remains baseline");
+    check(select_prefill_gemm_v5(TensorType::F32, 256, 20, 10240) == PrefillGemmV5Path::Baseline,
+          "v5 F32 tile8 partial row group remains baseline");
     check(select_prefill_gemm_v5(TensorType::F32, 4, 48, 2560) == PrefillGemmV5Path::Baseline,
           "v5 exact-T small-T path remains exact-T baseline");
     check(select_prefill_gemm_v5(TensorType::F32, 256, 48, 2558) == PrefillGemmV5Path::Baseline,
