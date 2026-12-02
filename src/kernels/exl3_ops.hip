@@ -1979,6 +1979,50 @@ static __global__ void moe_scatter_rows(const float *__restrict__ cold_out,
   out[size_t(t) * width + col] = acc;
 }
 
+// Cold rows occupy a contiguous prefix that hot GEMMs leave unwritten.
+static __global__ void moe_stage_cold_rows(
+    const float4 *__restrict__ cold_out, const int32_t *__restrict__ hdr,
+    int width, int chunk, float4 *__restrict__ slots) {
+  int lo, hi;
+  moe_slot_range(hdr, chunk, lo, hi);
+  for (int i = lo * width + blockIdx.x * blockDim.x + threadIdx.x; i < hi * width;
+       i += gridDim.x * blockDim.x)
+    __builtin_nontemporal_store(__builtin_nontemporal_load(cold_out + i), slots + i);
+}
+
+// GEMMs write each expert result to a unique slot. tok_list maps each
+// token back to those slots in the original (expert-ascending) order.
+// Read two slots independently to overlap UMA loads, then consume them in
+// order. Each lane owns four adjacent hidden elements for vector loads.
+static __global__ void moe_ordered_combine(
+    const float4 *__restrict__ cold_out,
+    const float4 *__restrict__ hot_out,
+    const int32_t *__restrict__ hdr, const int32_t *__restrict__ tok_off,
+    const int32_t *__restrict__ tok_list, const float *__restrict__ pair_w,
+    int width, float4 *__restrict__ out) {
+  const int t = blockIdx.y;
+  const int col = blockIdx.x * blockDim.x + threadIdx.x;
+  if (col >= width)
+    return;
+  const int pc = hdr[kMoePc];
+  const int end = tok_off[t + 1];
+  float4 acc{};
+  int j = tok_off[t];
+  for (; j + 1 < end; j += 2) {
+    const int p0 = tok_list[j];
+    const int p1 = tok_list[j + 1];
+    const float4 a = (p0 < pc ? cold_out : hot_out)[size_t(p0) * width + col];
+    const float4 b = (p1 < pc ? cold_out : hot_out)[size_t(p1) * width + col];
+    acc += pair_w[p0] * a;
+    acc += pair_w[p1] * b;
+  }
+  if (j < end) {
+    const int p = tok_list[j];
+    acc += pair_w[p] * (p < pc ? cold_out : hot_out)[size_t(p) * width + col];
+  }
+  out[size_t(t) * width + col] = acc;
+}
+
 void launch_exl3_moe_gather(const _Float16 *x, const int32_t *pair_src,
                             _Float16 *cold_x, _Float16 *hot_x,
                             const int32_t *hdr, int p0,
@@ -1990,16 +2034,34 @@ void launch_exl3_moe_gather(const _Float16 *x, const int32_t *pair_src,
       p0, pairs, width, hot_only);
 }
 
+void launch_exl3_moe_stage_cold_rows(const float *cold_out, const int32_t *hdr,
+                                    int width, int chunk, float *slots,
+                                    hipStream_t stream) {
+  // Limit transfer occupancy so the primary stream can run its GEMMs.
+  constexpr int blocks = 2;
+  moe_stage_cold_rows<<<blocks, 256, 0, stream>>>(
+      reinterpret_cast<const float4 *>(cold_out), hdr, width / 4, chunk,
+      reinterpret_cast<float4 *>(slots));
+}
+
 void launch_exl3_moe_scatter(const float *cold_out, const float *hot_out,
                              const int32_t *hdr, const int32_t *tok_off,
                              const int32_t *tok_list, const float *pair_w,
                              int T, int width, float *out, hipStream_t stream,
-                             bool cold_partial) {
+                             bool cold_partial, bool ordered_combine) {
   const dim3 grid((unsigned(width) + 255) / 256, T);
   if (cold_partial)
     moe_scatter_rows<MoeScatter::AddHot><<<grid, 256, 0, stream>>>(
         cold_out, hot_out, hdr, tok_off, tok_list, pair_w, width, out);
-  else
+  else if (ordered_combine && width % 4 == 0) {
+    constexpr int threads = 128;
+    const int vector_width = width / 4;
+    const dim3 tiled_grid((vector_width + threads - 1) / threads, T);
+    moe_ordered_combine<<<tiled_grid, threads, 0, stream>>>(
+        reinterpret_cast<const float4 *>(cold_out),
+        reinterpret_cast<const float4 *>(hot_out), hdr, tok_off, tok_list,
+        pair_w, vector_width, reinterpret_cast<float4 *>(out));
+  } else
     moe_scatter_rows<MoeScatter::ExpertOrder><<<grid, 256, 0, stream>>>(
         cold_out, hot_out, hdr, tok_off, tok_list, pair_w, width, out);
 }

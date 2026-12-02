@@ -3793,10 +3793,23 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
     return true;
 }
 
+void UkaEngine::free_prefill_cold_copy() {
+    if (!pf_cold_copy_stream_) return;
+    hipStreamSynchronize(pf_cold_copy_stream_);
+    hipStreamDestroy(pf_cold_copy_stream_);
+    pf_cold_copy_stream_ = nullptr;
+    for (int g = 0; g < 2; ++g) {
+        hipEventDestroy(pf_ev_copy_ready_[g]);
+        hipEventDestroy(pf_ev_copy_done_[g]);
+        pf_ev_copy_ready_[g] = pf_ev_copy_done_[g] = nullptr;
+    }
+}
+
 void UkaEngine::free_prefill_scratch() {
     PfScratch& S = pf_scr_;
     if (rt_.primary().id >= 0) {
         hipSetDevice(rt_.primary().id);
+        free_prefill_cold_copy();
         for (void* p : S.vram) hipFree(p);
     }
     if (rt_.has_helper() && rt_.helper().id >= 0) {
@@ -4698,6 +4711,33 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
         if (e && e[0] == '1') return ColdExchange::LocalSum;
         return ColdExchange::Ordered;
     }();
+    // On dual GPU, EVICT decode measured faster after the scalar combine.
+    // UKA_EXL3_PF_ORDERED_COMBINE=0/1 overrides the mode-specific default.
+    static const char* combine_env = std::getenv("UKA_EXL3_PF_ORDERED_COMBINE");
+    const bool ordered_combine = combine_env ? combine_env[0] != '0'
+                                             : !(tree_evict_ && rt_.has_helper());
+    const bool use_cold_copy = ordered_combine && gpu_moe_enabled &&
+        cold_exchange == ColdExchange::Ordered && H % 4 == 0 && rt_.has_helper() &&
+        rt_.primary().arch.rfind("gfx1201", 0) == 0;
+    if (use_cold_copy && !pf_cold_copy_stream_) {
+        hipStream_t stream = nullptr;
+        hipError_t status = hipStreamCreateWithFlags(&stream, hipStreamNonBlocking);
+        for (int g = 0; g < 2 && status == hipSuccess; ++g) {
+            status = hipEventCreateWithFlags(&pf_ev_copy_ready_[g], hipEventDisableTiming);
+            if (status == hipSuccess)
+                status = hipEventCreateWithFlags(&pf_ev_copy_done_[g], hipEventDisableTiming);
+        }
+        if (!exl3_status(status, err)) {
+            for (int g = 0; g < 2; ++g) {
+                if (pf_ev_copy_ready_[g]) hipEventDestroy(pf_ev_copy_ready_[g]);
+                if (pf_ev_copy_done_[g]) hipEventDestroy(pf_ev_copy_done_[g]);
+                pf_ev_copy_ready_[g] = pf_ev_copy_done_[g] = nullptr;
+            }
+            if (stream) hipStreamDestroy(stream);
+            return false;
+        }
+        pf_cold_copy_stream_ = stream;
+    }
     if (gpu_moe_enabled && !pf_ev_router_[0]) {
         for (int g = 0; g < 2; ++g) {
             hipEventCreateWithFlags(&pf_ev_router_[g], hipEventDisableTiming);
@@ -4844,6 +4884,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
         struct PfPending {
             int mb = 0, mgen = 0, layer = -1, off = 0, T = 0;
             bool active = false, has_cold = false, cold_two = false, p2p = false;
+            bool staged = false;
             ColdExchange exchange = ColdExchange::Legacy;
         } pending{};
         auto finish_pending = [&]() {
@@ -4856,7 +4897,9 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             const int32_t* p_list = d_meta_p + lay_meta.o_list();
             const float*   p_w    = reinterpret_cast<const float*>(
                                         d_meta_p + lay_meta.o_w());
-            if (pending.has_cold) {
+            if (pending.staged) {
+                hipStreamWaitEvent(ps, pf_ev_copy_done_[g], 0);
+            } else if (pending.has_cold) {
                 hipStreamWaitEvent(ps, pf_ev_cold_[g], 0);
                 if (pending.cold_two && pending.exchange != ColdExchange::LocalSum)
                     hipStreamWaitEvent(ps, pf_ev_cold2_[g], 0);
@@ -4868,9 +4911,12 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             if (pending.exchange == ColdExchange::LocalSum)
                 cold_out = pending.has_cold ? to_d0(sh_moe_out + exchange_row[g] * H)
                                             : nullptr;
+            if (pending.staged)
+                cold_out = S.exl3_perm_out;
             launch_exl3_moe_scatter(cold_out, S.exl3_perm_out, p_hdr, p_off, p_list,
                                     p_w, pending.T, H, b_hot_out, ps,
-                                    pending.exchange == ColdExchange::LocalSum);
+                                    pending.exchange == ColdExchange::LocalSum,
+                                    ordered_combine);
             kernels::launch_add_fp32_to_fp32(f_sh_out, b_hot_out,
                                              size_t(pending.T) * H, ps);
             kernels::launch_gr_write_batch(b_R + size_t(pending.off) * hc_dim,
@@ -5584,6 +5630,25 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                 // hot stage below overwrites them.
                 finish_pending();
 
+                const bool staged = use_cold_copy && has_cold && !p2p_ok;
+                if (staged) {
+                    // The previous combine is queued ahead of this event. The
+                    // transfer and this batch's hot GEMM use disjoint slots.
+                    const hipStream_t copy_stream = pf_cold_copy_stream_;
+                    hipEventRecord(pf_ev_copy_ready_[mb], ps);
+                    hipStreamWaitEvent(copy_stream, pf_ev_copy_ready_[mb], 0);
+                    hipStreamWaitEvent(copy_stream, pf_ev_cold_[mb], 0);
+                    const float* from = to_d0(sh_perm_out + pb * H);
+                    launch_exl3_moe_stage_cold_rows(from, d_hdr, H, 0, S.exl3_perm_out,
+                                                   copy_stream);
+                    if (cold_two) {
+                        hipStreamWaitEvent(copy_stream, pf_ev_cold2_[mb], 0);
+                        launch_exl3_moe_stage_cold_rows(from, d_hdr, H, 1, S.exl3_perm_out,
+                                                       copy_stream);
+                    }
+                    hipEventRecord(pf_ev_copy_done_[mb], copy_stream);
+                }
+
                 // R9700 Hot Experts: gathered rows + outputs stay in VRAM.
                 if (ph > 0 || gpu_meta) {
                     const __half* hx = S.exl3_perm_x;
@@ -5680,6 +5745,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                 pending.off = f_off; pending.T = fT;
                 pending.has_cold = has_cold; pending.cold_two = cold_two;
                 pending.p2p = p2p_ok;
+                pending.staged = staged;
                 pending.exchange = exchange;
                 pending.active = true;
                 if (!use_asap) finish_pending();
@@ -5846,6 +5912,10 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             }
         }
     }
+
+    // All pending combines have completed. Decode only needs the primary
+    // and helper inference streams.
+    free_prefill_cold_copy();
 
     if (prof) {
         std::vector<double> d;

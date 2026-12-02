@@ -28,6 +28,64 @@ template <class T> struct Device {
   ~Device() { hipFree(p); }
 };
 
+bool ordered_moe_combine_exact() {
+  constexpr int width = 2560, pairs = 10, tokens = 4;
+  // Empty, odd and even lists. The slot numbers are deliberately not sorted:
+  // cold slots precede hot slots in memory, while the inverse map interleaves them.
+  Device<int32_t> off(std::vector<int32_t>{0, 0, 3, 9, 10});
+  Device<int32_t> list(std::vector<int32_t>{6, 1, 7, 0, 8, 5, 2, 9, 3, 4});
+  Device<float> weights(std::vector<float>{
+      0.18731f, 0.2917f, 0.126f, 0.073f, 0.191f,
+      0.08f, 0.355f, 0.12f, 0.011f, 0.28f});
+  std::mt19937 gen(171);
+  std::uniform_real_distribution<float> random(-20.f, 20.f);
+  std::vector<float> rows(pairs * width);
+  for (float& x : rows)
+    x = random(gen);
+  Device<float> hot(rows), staged(rows);
+  float *host_cold = nullptr, *cold = nullptr;
+  check(hipHostMalloc(&host_cold, rows.size() * sizeof(float), hipHostMallocMapped));
+  check(hipHostGetDevicePointer(reinterpret_cast<void **>(&cold), host_cold, 0));
+  for (size_t i = 0; i < rows.size(); ++i)
+    host_cold[i] = -rows[i];
+
+  Device<float> reference(tokens * width), tiled(tokens * width);
+  std::vector<float> a(tokens * width), b(tokens * width);
+  bool ok = true;
+  for (int pc : {0, 5, pairs}) {
+    std::vector<int32_t> header(32);
+    header[kMoePc] = pc;
+    header[kMoeSp] = pc / 2;
+    Device<int32_t> hdr(header);
+    launch_exl3_moe_scatter(cold, hot.p, hdr.p, off.p, list.p, weights.p,
+                            tokens, width, reference.p, nullptr, false, false);
+    launch_exl3_moe_scatter(cold, hot.p, hdr.p, off.p, list.p, weights.p,
+                            tokens, width, tiled.p, nullptr, false, true);
+    check(hipGetLastError());
+    check(hipMemcpy(a.data(), reference.p, a.size() * sizeof(float), hipMemcpyDeviceToHost));
+    check(hipMemcpy(b.data(), tiled.p, b.size() * sizeof(float), hipMemcpyDeviceToHost));
+    if (std::memcmp(a.data(), b.data(), a.size() * sizeof(float))) {
+      fprintf(stderr, "Ordered MoE combine differs bitwise (cold slots=%d)\n", pc);
+      ok = false;
+    }
+
+    launch_exl3_moe_stage_cold_rows(cold, hdr.p, width, 0, staged.p, nullptr);
+    launch_exl3_moe_stage_cold_rows(cold, hdr.p, width, 1, staged.p, nullptr);
+    launch_exl3_moe_scatter(staged.p, staged.p, hdr.p, off.p, list.p, weights.p,
+                            tokens, width, tiled.p, nullptr, false, true);
+    check(hipGetLastError());
+    check(hipMemcpy(b.data(), tiled.p, b.size() * sizeof(float), hipMemcpyDeviceToHost));
+    if (std::memcmp(a.data(), b.data(), a.size() * sizeof(float))) {
+      fprintf(stderr, "Staged MoE combine differs bitwise (cold slots=%d)\n", pc);
+      ok = false;
+    }
+  }
+  check(hipHostFree(host_cold));
+  if (ok)
+    puts("Ordered MoE combine bitwise PASS");
+  return ok;
+}
+
 bool prefill_moe_exact(Exl3Matrix w, const _Float16 *x, _Float16 *scratch,
                        float *y, const std::vector<float> &dense, int m) {
   const int n = w.rows, k = w.cols;
@@ -670,6 +728,7 @@ int main() {
                 true);
     if (primary) {
       found_primary = true;
+      ok &= ordered_moe_combine_exact();
       for (int rate : {3, 4, 5, 6, 7, 8, 12})
         ok &= run(256, 384, rate, Exl3Codebook::MUL1, false, {65, 128, 129});
       // Enough full tiles to select 128-row shared prefill, with a tail row.
