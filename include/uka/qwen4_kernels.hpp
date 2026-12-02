@@ -260,6 +260,26 @@ void launch_qsa_tree_attn_q8(
     int n_head, int n_kv, int head_dim, const int32_t* pos_arr,
     int max_seq, float scale, int N, hipStream_t stream);
 
+// Sparse-indexer tree attention. tile_ids is [N][tile_stride] and follows the
+// same sink/top-K/local ordering as single-token sparse decode.
+void launch_qsa_tree_attn_q8_sparse(
+    const __half* q_fp16, const float* q_full,
+    const int8_t* k_q8, const __half* k_sc,
+    const int8_t* v_q8, const __half* v_sc,
+    const int8_t* anc_k, const __half* anc_ks,
+    const int8_t* anc_v, const __half* anc_vs,
+    const int32_t* anc_map, int anc_stride, int base_pos,
+    const int32_t* tile_ids, int tile_stride, int top_k_tiles, int sparse_threshold,
+    float* part_o, float* part_m, float* part_l, float* out_f32,
+    int n_head, int n_kv, int head_dim, const int32_t* pos_arr,
+    int max_seq, float scale, int N, hipStream_t stream);
+
+// Tree indexer Q normalization for fused qk rows [N][5,128]; writes [N][4,128].
+void launch_qsa_tree_idx_q_norm_rope(
+    const float* qk_raw, const float* q_norm, __half* q_out_fp16,
+    int n_rot, const int32_t* pos_arr, float freq_base, float eps,
+    int N, hipStream_t stream);
+
 // MoE ops
 void launch_router_top10(
     const float* logits,   // [512]

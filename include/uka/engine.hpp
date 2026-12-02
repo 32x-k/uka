@@ -876,6 +876,9 @@ private:
     __half* v_qsa_anc_vs_ = nullptr;
     std::vector<float*> v_qsa_rk_;        // [n_layers] QSA only: raw K rows [N, n_kv*hd] for commit re-append
     std::vector<float*> v_qsa_rv_;        // [n_layers] QSA only: raw V rows [N, n_kv*hd]
+    std::vector<float*> v_idx_qk_;        // [n_layers] indexer rows [N, 5*128] for select + commit
+    __half* v_idx_q16_ = nullptr;         // [N, 4*128] normalized indexer queries
+    int32_t* v_idx_tiles_ = nullptr;      // [N, kMaxSparseTiles] per-node sparse tile lists
     int32_t* vs_commit_pos_ = nullptr;    // commit-only pinned positions (vs_posids_ is rewritten by verify)
     float* v_tree_gather_ = nullptr;    // [kMaxVerifyT, 5*H] accepted-path capture gather
 
