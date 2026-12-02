@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 
@@ -92,6 +93,43 @@ double SuffixPmi::pmi(int32_t a, int32_t b, int32_t c) const {
     if (c < 0 || uint32_t(c) >= kTokenSpace) return 0.0;
     const double t = std::log(trigram(a, b, c)) - std::log(unigram(c));
     return std::clamp(t, -kClip, kClip);
+}
+
+int32_t SuffixPmi::top_trigram_continuations(int32_t a, int32_t b,
+                                             int32_t* out_toks, uint32_t* out_counts,
+                                             int32_t max_n, uint32_t min_count) const {
+    if (!out_toks || max_n <= 0 || a < 0 || b < 0 ||
+        uint32_t(a) >= kTokenSpace || uint32_t(b) >= kTokenSpace) return 0;
+    const auto it = tri_.find(key_ctx(a, b));
+    if (it == tri_.end()) return 0;
+    int32_t n = 0;
+    auto count_of = [&](int32_t tok) {
+        for (const auto& e : it->second.next)
+            if (e.first == tok) return e.second;
+        return 0u;
+    };
+    for (const auto& e : it->second.next) {
+        if (e.second < min_count || e.first < 0 || uint32_t(e.first) >= kTokenSpace)
+            continue;
+        int32_t pos = 0;
+        while (pos < n) {
+            const uint32_t at_pos = out_counts ? out_counts[pos] : count_of(out_toks[pos]);
+            const bool better = e.second > at_pos ||
+                                (e.second == at_pos && e.first < out_toks[pos]);
+            if (better) break;
+            ++pos;
+        }
+        if (pos >= max_n) continue;
+        const int32_t lim = std::min(n, max_n - 1);
+        for (int32_t i = lim; i > pos; --i) {
+            out_toks[i] = out_toks[i - 1];
+            if (out_counts) out_counts[i] = out_counts[i - 1];
+        }
+        out_toks[pos] = e.first;
+        if (out_counts) out_counts[pos] = e.second;
+        if (n < max_n) ++n;
+    }
+    return n;
 }
 
 std::size_t SuffixPmi::trigram_entries() const {
@@ -188,9 +226,71 @@ bool SuffixPmi::load(const char* path) {
 
 // --------------------------- DForkTreeBuilder ------------------------------
 
+namespace {
+
+bool env_truthy(const char* v, bool fallback) {
+    if (!v) return fallback;
+    return std::strcmp(v, "0") != 0 && std::strcmp(v, "off") != 0 &&
+           std::strcmp(v, "false") != 0;
+}
+
+int32_t env_int(const char* name, int32_t fallback) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return fallback;
+    char* end = nullptr;
+    const long x = std::strtol(v, &end, 10);
+    return end == v ? fallback : static_cast<int32_t>(x);
+}
+
+float env_float(const char* name, float fallback) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return fallback;
+    char* end = nullptr;
+    const float x = std::strtof(v, &end);
+    return end == v ? fallback : x;
+}
+
+} // namespace
+
+JpGraftParams JpGraftParams::from_env() {
+    JpGraftParams p;
+    p.enabled = env_truthy(std::getenv("UKA_TREE_JP_GRAFT"), false);
+    p.dynamic_trigram = env_truthy(std::getenv("UKA_TREE_JP_GRAFT_DYNAMIC"), true);
+    p.static_suffix = env_truthy(std::getenv("UKA_TREE_JP_GRAFT_STATIC"), true);
+    p.width = std::clamp(env_int("UKA_TREE_JP_GRAFT_WIDTH", p.width), 0, 4);
+    p.max_per_tree = std::clamp(env_int("UKA_TREE_JP_GRAFT_MAX_NODES", p.max_per_tree), 0, 16);
+    p.min_count = static_cast<uint32_t>(
+        std::clamp(env_int("UKA_TREE_JP_GRAFT_MIN_COUNT", static_cast<int32_t>(p.min_count)),
+                   1, 1000000));
+    p.qscale = std::clamp(env_float("UKA_TREE_JP_GRAFT_QSCALE", p.qscale), 0.0f, 1.0f);
+    p.static_qscale = std::clamp(env_float("UKA_TREE_JP_GRAFT_STATIC_QSCALE", p.static_qscale),
+                                 0.0f, 1.0f);
+    p.static_trigger = std::clamp(env_float("UKA_TREE_JP_GRAFT_STATIC_TRIGGER", p.static_trigger),
+                                  0.0f, 1.0f);
+    p.max_table = std::clamp(env_int("UKA_TREE_JP_GRAFT_TABLE_SIZE", p.max_table), 0, 512);
+    if (const char* ids = std::getenv("UKA_TREE_JP_GRAFT_SUFFIX_IDS")) {
+        const char* s = ids;
+        while (*s && static_cast<int32_t>(p.suffix_tokens.size()) < p.max_table) {
+            char* end = nullptr;
+            const long tok = std::strtol(s, &end, 10);
+            if (end == s) break;
+            if (tok >= 0 && tok < static_cast<long>(SuffixPmi::kTokenSpace))
+                p.suffix_tokens.push_back(static_cast<int32_t>(tok));
+            s = *end == ',' || *end == ':' ? end + 1 : end;
+            if (end == s) break;
+        }
+    }
+    return p;
+}
+
 DForkTreeBuilder::DForkTreeBuilder(DForkTreeParams params) : params_(params) {
     params_.max_nodes  = std::clamp(params_.max_nodes, 0, kMaxTreeNodes - 1);
     params_.beam_width = std::clamp(params_.beam_width, 1, kMaxTreeNodes - 1);
+    params_.jp_graft.width = std::clamp(params_.jp_graft.width, 0, 4);
+    params_.jp_graft.max_per_tree = std::clamp(params_.jp_graft.max_per_tree, 0, 16);
+    params_.jp_graft.qscale = std::clamp(params_.jp_graft.qscale, 0.0f, 1.0f);
+    params_.jp_graft.static_qscale = std::clamp(params_.jp_graft.static_qscale, 0.0f, 1.0f);
+    params_.jp_graft.static_trigger = std::clamp(params_.jp_graft.static_trigger, 0.0f, 1.0f);
 }
 
 double DForkTreeBuilder::corrected_prob(const DForkCands& cl, int32_t idx,
@@ -227,6 +327,8 @@ int32_t DForkTreeBuilder::build(int32_t anchor_id, int32_t base_pos,
 
     nodes_.clear();
     nodes_.push_back({anchor_id, -1, 0, 0, 0.0f, true});
+    jp_stats_ = JpGraftStats{};
+    const bool jp = params_.jp_graft.active();
     const bool ea = params_.lambda_expert > 0.0f;
     ea_union_.clear();
     if (ea) ea_union_.push_back(expert_base_);
@@ -277,12 +379,14 @@ int32_t DForkTreeBuilder::build(int32_t anchor_id, int32_t base_pos,
             if (ea) p_union = ea_union_[p];
 
             double lq[kMaxBranch];
+            double min_lq = 0.0;
             int32_t jtop = -1;
             if (d == 0) {
                 for (int32_t jj = 0; jj < m; ++jj) {
                     const int32_t j = ord[jj];
                     lq[j] = std::log(double(cl.probs[j])); // first pos: q~ = q
                     if (jtop < 0 || lq[j] > lq[jtop]) jtop = j;
+                    if (jj == 0 || lq[j] < min_lq) min_lq = lq[j];
                 }
             } else {
                 double den = rho;
@@ -298,6 +402,7 @@ int32_t DForkTreeBuilder::build(int32_t anchor_id, int32_t base_pos,
                     const int32_t j = ord[jj];
                     lq[j] = std::log(double(cl.probs[j])) + std::log(w[j]) - log_den;
                     if (jtop < 0 || lq[j] > lq[jtop]) jtop = j;
+                    if (jj == 0 || lq[j] < min_lq) min_lq = lq[j];
                 }
             }
 
@@ -318,6 +423,73 @@ int32_t DForkTreeBuilder::build(int32_t anchor_id, int32_t base_pos,
                                   p_score + float(lq[j]) - params_.lambda_expert * ea_cost,
                                   p_spine && jj == 0, ea_cost});
                 next_beam.push_back(idx);
+            }
+
+            if (jp && !p_spine && a >= 0 &&
+                jp_stats_.injected < uint64_t(params_.jp_graft.max_per_tree)) {
+                ++jp_stats_.parents_considered;
+                constexpr int32_t kMaxGraftWidth = 4;
+                int32_t inj_toks[kMaxGraftWidth] = {};
+                bool    inj_static[kMaxGraftWidth] = {};
+                int32_t n_inj = 0;
+                const int32_t remaining =
+                    params_.jp_graft.max_per_tree - static_cast<int32_t>(jp_stats_.injected);
+                const int32_t width = std::min({params_.jp_graft.width, kMaxGraftWidth, remaining});
+                auto listed = [&](int32_t tok) {
+                    for (int32_t j = 0; j < cl.n && j < kMaxBranch; ++j)
+                        if (cl.toks[j] == tok) return true;
+                    for (int32_t j = 0; j < n_inj; ++j)
+                        if (inj_toks[j] == tok) return true;
+                    return false;
+                };
+                auto append_novel = [&](int32_t tok, bool is_static) {
+                    if (n_inj >= width || tok < 0 || uint32_t(tok) >= SuffixPmi::kTokenSpace)
+                        return;
+                    if (listed(tok)) {
+                        ++jp_stats_.deduped;
+                        return;
+                    }
+                    inj_toks[n_inj] = tok;
+                    inj_static[n_inj] = is_static;
+                    ++n_inj;
+                    if (is_static) ++jp_stats_.static_hits;
+                    else ++jp_stats_.dynamic_hits;
+                };
+
+                if (params_.jp_graft.dynamic_trigram) {
+                    int32_t tt[kMaxGraftWidth] = {};
+                    uint32_t tc[kMaxGraftWidth] = {};
+                    const int32_t nt = pmi_.top_trigram_continuations(
+                        a, b, tt, tc, kMaxGraftWidth, params_.jp_graft.min_count);
+                    for (int32_t i = 0; i < nt; ++i) append_novel(tt[i], false);
+                }
+                const float top_q = cl.probs[ord[0]];
+                if (params_.jp_graft.static_suffix && params_.jp_graft.static_qscale > 0.0f &&
+                    n_inj < width && top_q < params_.jp_graft.static_trigger) {
+                    for (const int32_t tok : params_.jp_graft.suffix_tokens) {
+                        if (n_inj >= width) break;
+                        append_novel(tok, true);
+                    }
+                }
+
+                if (n_inj > 0) {
+                    // Use the weakest corrected listed child as the ceiling, not the
+                    // raw marginal: PMI renormalization can otherwise let a graft
+                    // outrank an existing model candidate under the same parent.
+                    const float weakest_q = std::max(float(std::exp(min_lq)), 1e-12f);
+                    const float dyn_q = std::min(0.999999f, weakest_q * params_.jp_graft.qscale);
+                    const float stat_q = std::min(dyn_q, dyn_q * params_.jp_graft.static_qscale);
+                    for (int32_t i = 0; i < n_inj; ++i) {
+                        if (p_forks + 1 > lmax) break;
+                        if (ea) ea_union_.push_back(p_union);
+                        const float q = inj_static[i] ? stat_q : dyn_q;
+                        const int32_t idx = int32_t(nodes_.size());
+                        nodes_.push_back({inj_toks[i], p, d + 1, p_forks + 1,
+                                          p_score + float(std::log(double(q))), false, 0.0f});
+                        next_beam.push_back(idx);
+                        ++jp_stats_.injected;
+                    }
+                }
             }
         }
         std::sort(next_beam.begin(), next_beam.end(), [&](int32_t x, int32_t y) {
