@@ -2213,6 +2213,7 @@ __device__ inline void gmoe_stage_mul1(const Exl3Matrix &w, int k, int nblk,
 // gemm path: one task per <=64-row chunk {g,row0,m}; each block computes 16
 // n-columns x up to 4 stacked 16-row tiles, sharing one decoded weight tile
 // per k-step. Per-row math is identical to emitting one 16-row task per tile.
+template <bool TuneGfx1151 = false>
 __global__ void gmoe_gemm(const Exl3Expert *experts, const int32_t *tasks,
                           const int32_t *hdr, int chunk, int which,
                           const half *x, float *y) {
@@ -2224,7 +2225,13 @@ __global__ void gmoe_gemm(const Exl3Expert *experts, const int32_t *tasks,
     continue;
   const Exl3Matrix w = gmoe_w(experts, t[0], which);
   const int r0 = t[1], m_end = t[1] + t[2];
-  __shared__ half tile[16][16];
+#if defined(__gfx1151__)
+  constexpr bool tuned = TuneGfx1151;
+#else
+  constexpr bool tuned = false;
+#endif
+  // On gfx1151, a nine-dword stride spreads the 16 columns across LDS banks.
+  __shared__ half tile[16][tuned ? 18 : 16];
   int lane = threadIdx.x, col = lane % 16,
       halfbase = lane / 16 * (16 - fragment_size);
   int n = blockIdx.x * 16 + col;
@@ -2260,19 +2267,33 @@ __global__ void gmoe_gemm(const Exl3Expert *experts, const int32_t *tasks,
     for (int i = lane; i < 256; i += 32)
       tile[i % 16][i / 16] = weight(w, k + i / 16, blockIdx.x * 16 + i % 16);
 #endif
-    __syncthreads();
+    // This block consists of one wave. Its wavefront fence orders LDS
+    // accesses without the workgroup barrier in the original path.
+    if constexpr (tuned)
+      __syncwarp();
+    else
+      __syncthreads();
     fragment b;
     for (int i = 0; i < fragment_size; ++i)
       b[i] = tile[col][halfbase + i];
     for (int rt = 0; rt < 4 && r0 + 16 * rt < m_end; ++rt) {
       const int token = r0 + 16 * rt + col;
       fragment a;
-      for (int i = 0; i < fragment_size; ++i)
-        a[i] = token < m_end ? x[size_t(token) * w.cols + k + halfbase + i]
-                             : half(0);
+      if constexpr (tuned) {
+        a = {};
+        if (token < m_end)
+          __builtin_memcpy(&a, x + size_t(token) * w.cols + k + halfbase, sizeof(a));
+      } else {
+        for (int i = 0; i < fragment_size; ++i)
+          a[i] = token < m_end ? x[size_t(token) * w.cols + k + halfbase + i]
+                               : half(0);
+      }
       acc[rt] = wmma(a, b, acc[rt]);
     }
-    __syncthreads();
+    if constexpr (tuned)
+      __syncwarp();
+    else
+      __syncthreads();
   }
   for (int rt = 0; rt < 4; ++rt)
     for (int i = 0; i < 8; ++i) {
@@ -2399,9 +2420,29 @@ hipError_t launch_exl3_pf_moe_stage(
                                                               hdr, mode,
                                                               which, xrh, y);
   }
-  if (bta)
-    gmoe_gemm<<<dim3(rows / 16, gt), 32, 0, stream>>>(experts, bta, hdr, mode,
-                                                     which, xrh, y);
+  if (bta) {
+    static const bool tune_cold_gemm = [] {
+      const char *value = getenv("UKA_EXL3_GFX1151_COLD_GEMM");
+      return !value || atoi(value) != 0;
+    }();
+    bool tuned = false;
+    if (mode >= 0 && tune_cold_gemm) {
+      int device;
+      hipDeviceProp_t props;
+      auto err = hipGetDevice(&device);
+      if (err != hipSuccess)
+        return err;
+      err = hipGetDeviceProperties(&props, device);
+      if (err != hipSuccess)
+        return err;
+      tuned = !strncmp(props.gcnArchName, "gfx1151", 7);
+    }
+    const dim3 grid(rows / 16, gt);
+    if (tuned)
+      gmoe_gemm<true><<<grid, 32, 0, stream>>>(experts, bta, hdr, mode, which, xrh, y);
+    else
+      gmoe_gemm<><<<grid, 32, 0, stream>>>(experts, bta, hdr, mode, which, xrh, y);
+  }
   auto err = hipGetLastError();
   if (err != hipSuccess)
     return err;
