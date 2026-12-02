@@ -13,6 +13,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <set>
 
 namespace {
 
@@ -303,6 +304,128 @@ void expect_same(const uka::BpeTokenizer& tokenizer, const LegacyVocab& vocab,
     std::exit(1);
 }
 
+std::vector<int32_t> ordered_set_encode_plain(const LegacyVocab& vocab, const std::string& chunk) {
+    if (chunk.empty()) return {};
+    constexpr size_t npos = std::numeric_limits<size_t>::max();
+    struct Node {
+        std::string piece;
+        size_t prev = npos;
+        size_t next = npos;
+        size_t start = 0;
+    };
+    struct PairKey {
+        int32_t rank;
+        size_t start;
+        size_t left;
+        size_t right;
+        bool operator<(const PairKey& other) const {
+            if (rank != other.rank) return rank < other.rank;
+            if (start != other.start) return start < other.start;
+            if (left != other.left) return left < other.left;
+            return right < other.right;
+        }
+    };
+
+    std::vector<Node> nodes(chunk.size());
+    const auto& bt = byte_table();
+    for (size_t i = 0; i < chunk.size(); ++i) {
+        nodes[i].piece = bt.byte_to_utf8[static_cast<unsigned char>(chunk[i])];
+        nodes[i].prev = i == 0 ? npos : i - 1;
+        nodes[i].next = i + 1 == chunk.size() ? npos : i + 1;
+        nodes[i].start = i;
+    }
+
+    std::set<PairKey> active;
+    auto rank_of = [&](size_t left, size_t right, int32_t& rank) {
+        std::string key;
+        key.reserve(nodes[left].piece.size() + nodes[right].piece.size() + 1);
+        key += nodes[left].piece;
+        key.push_back(' ');
+        key += nodes[right].piece;
+        const auto it = vocab.merge_ranks.find(key);
+        if (it == vocab.merge_ranks.end()) return false;
+        rank = it->second;
+        return true;
+    };
+    auto insert_pair = [&](size_t left, size_t right) {
+        int32_t rank = 0;
+        if (rank_of(left, right, rank)) active.insert({rank, nodes[left].start, left, right});
+    };
+    auto erase_pair = [&](size_t left, size_t right) {
+        int32_t rank = 0;
+        if (rank_of(left, right, rank)) active.erase({rank, nodes[left].start, left, right});
+    };
+    for (size_t i = 0; i + 1 < chunk.size(); ++i) insert_pair(i, i + 1);
+
+    while (!active.empty()) {
+        const PairKey pair = *active.begin();
+        active.erase(active.begin());
+        Node& left = nodes[pair.left];
+        Node& right = nodes[pair.right];
+        const size_t left_prev = left.prev;
+        const size_t right_next = right.next;
+        if (left_prev != npos) erase_pair(left_prev, pair.left);
+        if (right_next != npos) erase_pair(pair.right, right_next);
+
+        left.piece += right.piece;
+        left.next = right_next;
+        if (right_next != npos) nodes[right_next].prev = pair.left;
+        if (left_prev != npos) insert_pair(left_prev, pair.left);
+        if (right_next != npos) insert_pair(pair.left, right_next);
+    }
+
+    std::vector<int32_t> ids;
+    for (size_t i = 0; i != npos; i = nodes[i].next) {
+        const auto it = vocab.piece_to_id.find(nodes[i].piece);
+        if (it != vocab.piece_to_id.end()) ids.push_back(it->second);
+        if (nodes[i].next == npos) break;
+    }
+    return ids;
+}
+
+std::vector<int32_t> ordered_set_encode(const LegacyVocab& vocab, const std::string& text,
+                                        bool recognize_thinking_tags) {
+    std::vector<int32_t> ids;
+    size_t pos = 0;
+    std::string buf;
+    auto flush = [&] {
+        auto encoded = ordered_set_encode_plain(vocab, buf);
+        ids.insert(ids.end(), encoded.begin(), encoded.end());
+        buf.clear();
+    };
+    while (pos < text.size()) {
+        bool matched = false;
+        if (text[pos] == '<' && pos + 1 < text.size() && text[pos + 1] == '|') {
+            for (const auto& sp : vocab.special_tokens) {
+                if (text.compare(pos, sp.size(), sp) == 0) {
+                    flush();
+                    const auto it = vocab.piece_to_id.find(sp);
+                    if (it != vocab.piece_to_id.end()) ids.push_back(it->second);
+                    pos += sp.size();
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if (!matched && recognize_thinking_tags && text[pos] == '<') {
+            static const std::string tags[] = {"<think>", "</think>"};
+            for (const auto& tag : tags) {
+                if (text.compare(pos, tag.size(), tag) != 0) continue;
+                const auto it = vocab.piece_to_id.find(tag);
+                if (it == vocab.piece_to_id.end()) continue;
+                flush();
+                ids.push_back(it->second);
+                pos += tag.size();
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) buf.push_back(text[pos++]);
+    }
+    flush();
+    return ids;
+}
+
 std::string all_bytes(bool reverse = false) {
     std::string s;
     for (int round = 0; round < 2; ++round) {
@@ -397,8 +520,18 @@ int main(int argc, char** argv) {
     if (argc >= 3) {
         std::ifstream in(argv[2], std::ios::binary);
         std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        if (text.size() > 16384) text.resize(16384);
-        expect_same(tokenizer, legacy, text, true, "16KiB corpus prefix");
+        std::string prefix = text.substr(0, 16384);
+        expect_same(tokenizer, legacy, prefix, true, "16KiB corpus prefix");
+
+        const auto fast = tokenizer.encode(text, true);
+        const auto ordered = ordered_set_encode(legacy, text, true);
+        if (fast != ordered) {
+            std::fprintf(stderr, "FAIL full corpus ordered-set cross-check: fast=%zu ordered=%zu tokens\n",
+                         fast.size(), ordered.size());
+            return 1;
+        }
+        std::printf("PASS full corpus ordered-set cross-check (%zu bytes, %zu tokens)\n",
+                    text.size(), fast.size());
     }
 
     std::puts("All tokenizer exactness tests passed.");
