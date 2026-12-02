@@ -1,3 +1,4 @@
+#include "qsa_topk.cuh"
 #include "uka/prefill_kernels.hpp"
 #include "uka/qwen4_kernels.hpp"
 #include "uka/quant.hpp"
@@ -5093,6 +5094,7 @@ __device__ __forceinline__ void bitonic_sort_i32_asc(int32_t* s, int n, int tid)
 }
 
 // QSA Indexer Tile Selector: WMMA 64x32 scoring over 4-token compressed keys + parallel Top-K 32-token tile selection
+template<bool WaveTopK>
 __global__ void qsa_idx_select_tiles_kernel(
     const __half* __restrict__ idx_q_fp16,
     const __half* __restrict__ idx_k_cache,
@@ -5219,7 +5221,8 @@ __global__ void qsa_idx_select_tiles_kernel(
         if (tid < 4 && (t0 + tid) < score_end) {
             s_tile_scores[t0 + tid] = fmaxf(s_wmax[tid * 2], s_wmax[tid * 2 + 1]);
         }
-        __syncthreads();
+        // The next iteration's key-load barrier also protects s_wmax reuse.
+        if (!WaveTopK || t0 + 4 >= score_end) __syncthreads();
     }
 
     // 3. Emit sink tiles [0 .. sink_tiles)
@@ -5228,32 +5231,37 @@ __global__ void qsa_idx_select_tiles_kernel(
 
     // 4. Parallel Top-K selection over [sink_tiles .. score_end)
     const int k_sel = min(top_k_tiles, max(0, max_tiles_per_q - sink_tiles - (n_tiles - local_start)));
-    for (int k = 0; k < k_sel; ++k) {
-        float best_v = -1e30f;
-        int32_t best_i = -1;
-        for (int i = sink_tiles + tid; i < score_end; i += 256) {
-            const float v = s_tile_scores[i];
-            if (v > best_v) { best_v = v; best_i = i; }
-        }
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_xor(best_v, off, 32);
-            const int32_t oi = __shfl_xor(best_i, off, 32);
-            if (ov > best_v) { best_v = ov; best_i = oi; }
-        }
-        if (lane == 0) { s_wmax[wave] = best_v; s_widx[wave] = best_i; }
-        __syncthreads();
-        if (tid == 0) {
-            float gv = s_wmax[0];
-            int32_t gi = s_widx[0];
-            for (int w = 1; w < 8; ++w) {
-                if (s_wmax[w] > gv) { gv = s_wmax[w]; gi = s_widx[w]; }
+    if constexpr (WaveTopK) {
+        qsa_select_tiles_wave32(s_tile_scores, sink_tiles, score_end, k_sel, -1e30f, s_sel);
+        out_cnt += k_sel;
+    } else {
+        for (int k = 0; k < k_sel; ++k) {
+            float best_v = -1e30f;
+            int32_t best_i = -1;
+            for (int i = sink_tiles + tid; i < score_end; i += 256) {
+                const float v = s_tile_scores[i];
+                if (v > best_v) { best_v = v; best_i = i; }
             }
-            s_sel[k] = (gi >= 0) ? gi : 0;
-            if (gi >= 0) s_tile_scores[gi] = -1e30f;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_xor(best_v, off, 32);
+                const int32_t oi = __shfl_xor(best_i, off, 32);
+                if (ov > best_v) { best_v = ov; best_i = oi; }
+            }
+            if (lane == 0) { s_wmax[wave] = best_v; s_widx[wave] = best_i; }
+            __syncthreads();
+            if (tid == 0) {
+                float gv = s_wmax[0];
+                int32_t gi = s_widx[0];
+                for (int w = 1; w < 8; ++w) {
+                    if (s_wmax[w] > gv) { gv = s_wmax[w]; gi = s_widx[w]; }
+                }
+                s_sel[k] = (gi >= 0) ? gi : 0;
+                if (gi >= 0) s_tile_scores[gi] = -1e30f;
+            }
+            out_cnt++;
+            __syncthreads();
         }
-        out_cnt++;
-        __syncthreads();
     }
 
     // Sinks (< sink_tiles), selected tiles (>= sink_tiles), and local tiles
@@ -5261,6 +5269,7 @@ __global__ void qsa_idx_select_tiles_kernel(
     // selected segment makes the whole emitted list ascending -> monotonic KV
     // cache reads in the tile-sparse attention kernel.
     if (sort_asc) bitonic_sort_i32_asc(s_sel, k_sel, tid);
+    else if constexpr (WaveTopK) __syncthreads();
     for (int i = tid; i < k_sel; i += 256) my_tiles[sink_tiles + i] = s_sel[i];
 
     // 5. Emit local window tiles [local_start .. n_tiles)
@@ -5295,9 +5304,14 @@ void launch_qsa_idx_select_tiles(
     int max_tiles_per_q, hipStream_t stream) {
     // UKA_NO_SPARSE_REORDER=1 disables the ascending tile-id reorder for A/B.
     static const int sort_asc = (std::getenv("UKA_NO_SPARSE_REORDER") == nullptr);
-    hipLaunchKernelGGL(qsa_idx_select_tiles_kernel, dim3((T + 15) / 16), dim3(256), 0, stream,
-                       idx_q_fp16, idx_k_cache, tile_ids, tile_cnt,
-                       T, pos0, top_k_tiles, sink_tiles, local_tiles, max_tiles_per_q, sort_asc);
+    static const bool wave_topk = std::getenv("UKA_QSA_LEGACY_TOPK") == nullptr;
+    auto launch = [&]<bool WaveTopK>() {
+        hipLaunchKernelGGL(qsa_idx_select_tiles_kernel<WaveTopK>, dim3((T + 15) / 16), dim3(256), 0, stream,
+                           idx_q_fp16, idx_k_cache, tile_ids, tile_cnt,
+                           T, pos0, top_k_tiles, sink_tiles, local_tiles, max_tiles_per_q, sort_asc);
+    };
+    if (wave_topk) launch.template operator()<true>();
+    else launch.template operator()<false>();
 }
 
 void launch_qsa_prefill_attn_gated_q8_sparse(
