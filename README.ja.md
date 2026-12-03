@@ -66,7 +66,7 @@ uka はデュアル AMD GPU ワークステーション向けに設計した外�
 
 ## 導入方法
 
-ROCm（`/opt/rocm/bin/hipcc`）、CMake、Ninja を備えた環境で次のコマンドを実行してビルドします。
+ROCm（`/opt/rocm/bin/hipcc`）、CMake、Ninja、OpenSSL の開発ライブラリを備えた環境で次のコマンドを実行してビルドします。
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=/opt/rocm/bin/hipcc
@@ -115,3 +115,18 @@ UKA_TREE_SPEC=1 UKA_TREE_NODES=8 UKA_TREE_EVICT=1 UKA_TREE_EVICT_COMPACT=1 \
   --expert-trace trace.csv --prompt "日本の四季について教えてください。"
 python3 tools/expert_oracle.py --trace trace.csv --overlap 0.0
 ```
+
+### 5. プレフィックスチェックポイントの永続化
+
+HTTP サーバーの起動時に `UKA_PREFIX_DISK_DIR` を設定すると、NVMe に
+チェックポイントを保存できます。同時に動くサーバーごとに専用の
+ディレクトリを指定してください。容量は `UKA_PREFIX_DISK_MAX_GB` で
+GiB 単位で指定します。既定値は 32 で、0 にすると無効になります。
+整列済みチェックポイントは RAM からの退避時に、リクエストに
+`checkpoint_key` を指定した場合は prefill の直後に保存します。
+ディスクからの復元は、既定の繰り返しペナルティを使う貪欲デコードの
+テキストリクエストに対応します。
+
+サーバーの起動時にモデルとトークナイザの識別情報を計算し、保存済みの
+ファイルを索引に登録します。復元前にファイル全体を SHA-256 で照合し、
+不一致があればほかのキャッシュまたはコールド prefill に切り替えます。

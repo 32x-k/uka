@@ -214,6 +214,7 @@ int main(int argc, char** argv) {
     engine.set_sampling(sampling);
 
     if (!serve_addr.empty()) {
+        engine.init_prefix_disk();
         uka::ServerConfig scfg{};
         const size_t colon = serve_addr.rfind(':');
         if (colon != std::string::npos) {

@@ -99,7 +99,11 @@ def test(fixture, model, baseline=None):
             final = chunks[-1]
             assert final["choices"][0]["finish_reason"] == "length"
             timings = final["timings"]
-            assert set(timings) == {"prefill_ms", "decode_ms", "tok_per_sec", "cache_hit_tokens"}
+            spec_counters = {"spec_steps", "spec_drafts", "spec_accepted"}
+            assert set(timings) == {
+                "prefill_ms", "decode_ms", "tok_per_sec", "cache_hit_tokens", *spec_counters,
+            }
+            assert all(timings[key] == 0 for key in spec_counters)
             assert all(isinstance(value, (int, float)) and value >= 0 for value in timings.values())
             assert timings["cache_hit_tokens"] == 2
             assert ("usage" in final) == expect_usage

@@ -17,6 +17,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -57,6 +58,9 @@ struct SequenceCheckpoint {
     bool continuation_safe = true;
     std::vector<CheckpointBlob> blobs;
 
+    bool disk_eligible = false;
+    bool disk_origin = false;
+
     // Bookkeeping maintained by CheckpointStore.
     size_t total_bytes = 0;
     uint64_t last_used = 0;
@@ -70,6 +74,10 @@ public:
     explicit CheckpointStore(size_t max_bytes = kDefaultMaxBytes,
                              size_t max_slots = kDefaultMaxSlots)
         : max_bytes_(max_bytes), max_slots_(max_slots) {}
+
+    void on_evict(std::function<void(const SequenceCheckpoint&)> callback) {
+        on_evict_ = std::move(callback);
+    }
 
     size_t max_bytes() const { return max_bytes_; }
     size_t max_slots() const { return max_slots_; }
@@ -132,14 +140,15 @@ public:
 
     const SequenceCheckpoint* best_prefix_match_aligned(const std::vector<int32_t>& prompt,
                                                         size_t& out_hit,
-                                                        int continuation_alignment) {
+                                                        int continuation_alignment,
+                                                        bool allow_disk_origin = true) {
         out_hit = 0;
         const auto keys = radix_terminal_keys(prompt);
         for (auto kit = keys.rbegin(); kit != keys.rend(); ++kit) {
             auto it = slots_.find(*kit);
             if (it == slots_.end()) continue; // evicted skeleton edge (defensive)
             SequenceCheckpoint& ck = it->second;
-            if (ck.had_vision) continue;
+            if (ck.had_vision || (ck.disk_origin && !allow_disk_origin)) continue;
             const size_t n = ck.tokens.size();
             if (n == 0 || n > prompt.size()) continue;
             const bool exact = (n == prompt.size());
@@ -310,6 +319,7 @@ private:
             for (auto it = slots_.begin(); it != slots_.end(); ++it) {
                 if (it->second.last_used < victim->second.last_used) victim = it;
             }
+            if (on_evict_) on_evict_(victim->second);
             radix_remove(victim->second.tokens, victim->second.key);
             total_bytes_ -= victim->second.total_bytes;
             slots_.erase(victim);
@@ -322,6 +332,7 @@ private:
     size_t max_bytes_;
     size_t max_slots_;
     uint64_t tick_ = 0;
+    std::function<void(const SequenceCheckpoint&)> on_evict_;
 };
 
 } // namespace uka
