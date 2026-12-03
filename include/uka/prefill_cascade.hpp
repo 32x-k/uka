@@ -1,21 +1,23 @@
 #pragma once
 
 #include <cstdlib>
+#include <string_view>
 
 namespace uka {
 
-// Opt-in CASCADE_EP micro-batch scheduling for EXL3 prefill.  The env is
-// deliberately tri-state: unset means "use the legacy default pipeline"
-// (so existing launches remain bit-for-bit unchanged), while a numeric value
-// selects the requested number of cascade chunks.  Four is the implementation
-// maximum because each chunk owns pinned exchange generations and sync events.
+// CASCADE_EP uses two prefill chunks by default. The legacy pipeline is
+// selected explicitly by 0, 1, off, or false. Each
+// chunk owns pinned exchange generations and sync events, limiting the count.
 inline constexpr int kMaxPrefillCascadeChunks = 4;
 
 inline int prefill_cascade_env_chunks(const char* value) {
-    if (!value || !*value) return 0; // unset/empty: legacy default pipeline
+    if (!value || !*value) return 2; // unset/empty: two chunks
+    const std::string_view setting(value);
+    if (setting == "off" || setting == "false") return 0;
     char* end = nullptr;
     const long v = std::strtol(value, &end, 10);
-    if (end == value || *end != '\0' || v < 1) return 1;
+    if (end == value || *end != '\0' || v < 0) return 1;
+    if (v <= 1) return 0; // legacy A/B pipeline
     return v > kMaxPrefillCascadeChunks ? kMaxPrefillCascadeChunks : int(v);
 }
 

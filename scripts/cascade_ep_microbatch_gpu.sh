@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# GPU validation for the opt-in EXL3 CASCADE_EP prefill microbatch pipeline.
+# GPU validation for the EXL3 CASCADE_EP prefill microbatch pipeline.
 # The host side acquires the GPU lease, submits ONE detached gpu-run job, and
 # waits with --wait-job.  Inside that job the benchmark binaries run directly
 # (--gpu-run none), avoiding nested gpu-run calls.  Strict rounds are
@@ -72,6 +72,7 @@ strict_cmd=(
     --bin "$UKA_BIN"
     --model "$MODEL"
     --configs linear
+    --config "linear | UKA_PF_CASCADE_CHUNKS=0 |"
     --baseline linear
     --prompts P1
     --n-tokens "$N_TOKENS"
@@ -110,7 +111,7 @@ run_inside_gpu_job() {
         echo "[cascade-round] $round done"
     done
 
-    run_profile linear ""
+    run_profile linear 0
     for n in $CHUNKS; do
         run_profile "cascade${n}" "$n"
     done

@@ -15,8 +15,10 @@ uka はデュアル AMD GPU ワークステーション向けに設計した外�
 - Dual-GPU 全層 HIP Graph（Plain M=1）: ホスト同期を 49 回から 1 回/tok へ、GraphLaunch を 193 回から 2 回/tok へ削減し、Plain Decode で 45+ tok/s を達成します。
 - DForkTree + EVICT 適応ツリー（`UKA_TREE_SPEC=1 UKA_TREE_NODES=8 UKA_TREE_EVICT=1 UKA_TREE_EVICT_COMPACT=1`）: EMA なしの 0〜128K 静的 LUT と現在の confidence から `N ∈ {2,4,6,8}` を動的に選択する厳密ロスレス投機デコードで、8 プロンプト平均 70.6〜72.5 tok/s、コードリファクタ 93 tok/s、64K Decode +3.73% を記録し、opt-in の `UKA_TREE_SEQUOIA=1` にも対応します。
 - MTP（`--mtp`）と日本語/CJK 向け DFlash2（`--dflash2`）: 100% R9700 常駐・HIP Graph 化の厳密ロスレス MTP と、`cjk64k` 語彙（170 MiB）・75 カーネル HIP Graph・適応 Burst-15 検証（`T ∈ {2,3,4,6,8,12,16}`）を備えた DFlash2 を利用できます。
-- 16K Prefill 高速化と RDNA 4 / RDNA 3.5 最適化カーネル: 2-Stage WMMA Chunkwise WY GDN、`64×64` Grouped MoE WMMA、ベクトル化 FlashAttention-2 に加え、gfx1151 8060S cold MoE 最適化（+28.1%）、UMA 1 回転送（+4.35%）、R9700 FP8 Dense 64 行重み再利用（+13.9%）、R9700 MoE 重み再利用（+0.9%）により EXL3 16K Prefill で 1,029.2 tok/s（15.92 秒）を達成します。
+- 16K Prefill 高速化と RDNA 4 / RDNA 3.5 最適化カーネル: 2-Stage WMMA Chunkwise WY GDN、`64×64` Grouped MoE WMMA、ベクトル化 FlashAttention-2 に加え、gfx1151 8060S cold MoE 最適化（+28.1%）、UMA 1 回転送（+4.35%）、R9700 FP8 Dense 64 行重み再利用（+13.9%）、R9700 MoE 重み再利用（+0.9%）により EXL3 16K Plain Prefill で 1,130.1 tok/s を記録しました（CASCADE_EP 2 チャンク）。
 - QSA Indexer Wave32 Shuffle と GDN Decode Fuse: QSA Indexer Wave32 Shuffle により Decode Top-K を -40.8%、32K Plain Decode を +3.6% 高速化し、`UKA_GDN_DECODE_FUSE=1 UKA_GDN_DECODE_FUSE_IO=1` による GDN Decode Fuse にも対応します。
+- EXL3 の既定の最適化には、`UKA_PF_GEMM_V5`、`UKA_GDN_DECODE_FUSE_IO`、`UKA_TREE_EVICT`、`UKA_TREE_EVICT_COMPACT`、`UKA_TREE_EVICT_ALLOW_N1`、`UKA_TREE_SELECTOR`、`UKA_RDNA4_NT_WEIGHTS`、`UKA_RDNA4_NT_QSA_KV`、`UKA_PF_CASCADE_CHUNKS=2` が含まれます。CASCADE_EP を無効にするには `UKA_PF_CASCADE_CHUNKS` に `0`、`1`、`off`、`false` のいずれかを指定します。
+- 16K Tree Mode では、QSA 疎インデクサーがノードごとにタイルを選択し、tree commit 時にインデクサーのプール済みキーを更新するよう修正しました。
 - O(N log N) 高速 BPE トークナイザ: 16K を 12.7 ms（2,680 倍）、32K を 38.9 ms（4,793 倍）、128K を 218.7 ms（0.22 秒、約 14,000 倍）でトークナイズします。
 - INT8 KV キャッシュ（`--kv-int8`）: 32 要素ブロックごとの対称 INT8 KV と raw INT8 LDS および `__builtin_amdgcn_sudot4` FlashDecoding により、128K KV の VRAM 使用量を 3.00 GiB から 1.59 GiB へ半減します。
 - Native HIP Vision エンコーダ（`--mmproj` / `--image`）: 27 層 Qwen3-VL ViT、2D Vision RoPE、2×2 Spatial Patch Merger（`450.5 MiB UKA_Q8`）を備え、PPM にネイティブ対応し、PNG/JPEG/WebP は `ffmpeg` 経由、OpenAI `image_url`（base64）にも対応します。
@@ -31,10 +33,20 @@ uka はデュアル AMD GPU ワークステーション向けに設計した外�
 | :--- | :--- |
 | **Dual-GPU 全層 HIP Graph**（Plain M=1） | Plain Decode **45+ tok/s**（ホスト同期 49 → 1 回/tok、GraphLaunch 193 → 2 回/tok） |
 | **DForkTree + EVICT 適応ツリー**（厳密ロスレス） | 8 プロンプト平均 **70.6〜72.5 tok/s**、コードリファクタ **93 tok/s**、64K Decode **+3.73%** |
-| **16K Prefill**（EXL3、4 段階最適化後） | **1,029.2 tok/s**（15.92 秒） |
+| **16K Plain Prefill**（`UKA_PF_CASCADE_CHUNKS=2`、3 回の中央値） | **1,130.1 tok/s** |
 | **O(N log N) BPE トークナイザ**（16K / 32K / 128K） | **12.7 ms**（2,680×） / **38.9 ms**（4,793×） / **218.7 ms**（0.22 秒、約 14,000×） |
 | **O_DIRECT モデルローダ**（`UKA_DIRECT_LOAD=1`、コールド） | **29.4 秒**（93.2 秒から **3.17×** 高速化） |
 | **QSA Indexer Wave32 Shuffle** | Decode Top-K **-40.8%**、32K Plain Decode **+3.6%** |
+
+`main@35da359` の `strata-bench` 生成ベンチマークは、`--tree-spec 8`、`UKA_PF_CASCADE_CHUNKS=2`、`--hot-experts 320` で実行しました。
+
+| コンテキスト | TTFT | Prefill（エンジン計測） | Decode（クライアント計測） |
+| :--- | ---: | ---: | ---: |
+| 32K | 37.00 s | 853.2 tok/s | 80.64 tok/s |
+| 64K | 74.45 s | 861.1 tok/s | 75.70 tok/s |
+| 128K | 148.70 s | 864.2 tok/s | 66.14 tok/s |
+
+`UKA_PREFIX_CHECKPOINT=1` による完全一致プレフィックスのリカレント状態復元は厳密ロスレスです。2 ターン目のウォーム TTFT は、16K で **601.9 ms**（コールド比 **33.01×**）、64K で **1,276.8 ms**（**63.22×**）でした。
 
 ### GGUF（`Qwen3.8-Flash-Next-UD-Q4_K_XL`、`--kv-int8`）
 

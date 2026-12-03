@@ -39,17 +39,18 @@ int main() {
     using uka::prefill_cascade_shape_safe;
     using uka::prefill_cascade_token_stride;
 
-    check(prefill_cascade_env_chunks(nullptr) == 0,
-          "env unset selects the legacy default pipeline");
-    check(prefill_cascade_env_chunks("") == 0,
-          "env empty also selects the legacy default pipeline");
-    check(prefill_cascade_env_chunks("1") == 1, "env 1 requests one chunk");
+    check(prefill_cascade_env_chunks(nullptr) == 2,
+          "env unset selects two cascade chunks");
+    check(prefill_cascade_env_chunks("") == 2,
+          "env empty also selects two cascade chunks");
+    check(prefill_cascade_env_chunks("1") == 0, "env 1 selects legacy");
     check(prefill_cascade_env_chunks("2") == 2, "env 2 requests two chunks");
     check(prefill_cascade_env_chunks("4") == 4, "env 4 requests four chunks");
     check(prefill_cascade_env_chunks("99") == kMaxPrefillCascadeChunks,
           "env values clamp at the generation maximum");
-    check(prefill_cascade_env_chunks("0") == 1,
-          "non-positive env values degrade to one chunk");
+    check(prefill_cascade_env_chunks("0") == 0, "env 0 selects legacy");
+    check(prefill_cascade_env_chunks("off") == 0, "env off selects legacy");
+    check(prefill_cascade_env_chunks("false") == 0, "env false selects legacy");
     check(prefill_cascade_env_chunks("junk") == 1,
           "malformed env values degrade to one chunk");
     check(prefill_cascade_env_chunks("3x") == 1,

@@ -4950,11 +4950,9 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             const char* e = std::getenv("UKA_NO_EXL3_PF_ASAP");
             return !(e && e[0] == '1');
         }();
-        // Opt-in CASCADE_EP chunk count.  Unset preserves the legacy A/B
-        // pipeline exactly; a numeric value selects the cascade layout (and
-        // value 1 deliberately disables microbatching).  Chunk rows remain
-        // contiguous and in original token order, so routing pairs and the
-        // FP32 combine see the same per-token expert sequence.
+        // CASCADE_EP defaults to two chunks. Explicit opt-outs retain the
+        // legacy A/B layout. Chunk rows remain contiguous and in token order,
+        // preserving the per-token expert sequence for routing and FP32 combine.
         static const int cascade_env = []() {
             return prefill_cascade_env_chunks(std::getenv("UKA_PF_CASCADE_CHUNKS"));
         }();
@@ -4976,7 +4974,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
         // Fixed offsets keep the exchange generations disjoint even if the
         // final chunk has a different size.  Cascade uses compact equal
         // strides; the legacy two-generation layout is retained bit-for-bit
-        // when the env is unset.
+        // when CASCADE_EP is disabled.
         const int cascade_tstride = use_cascade ? prefill_cascade_token_stride(max_T, n_mb) : 0;
         const size_t cascade_pstride = size_t(cascade_tstride) * k_used;
         auto pair_base_at = [&](int mb) -> size_t {
