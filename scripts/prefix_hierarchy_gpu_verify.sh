@@ -2,6 +2,11 @@
 set -euo pipefail
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# A caller that already holds the lease can submit this entry point as its job.
+if [[ ${1:-} == --inside-job ]]; then
+    shift
+    exec python3 -B "$script_dir/prefix_hierarchy_gpu_verify.py" "$@"
+fi
 if [[ ${DRY_RUN:-0} == 1 || ${1:-} == --help ]]; then
     exec python3 -B "$script_dir/prefix_hierarchy_gpu_verify.py" "$@"
 fi
@@ -23,7 +28,7 @@ else
 fi
 trap 'gpu-run --release' EXIT
 job=$(gpu-run r9700 --timeout 14400 --idle-max 3600 --detach -- \
-    python3 -B "$script_dir/prefix_hierarchy_gpu_verify.py" "$@")
+    bash "$script_dir/prefix_hierarchy_gpu_verify.sh" --inside-job "$@")
 printf 'Verification job %s (.gpu-run/%s.log)\n' "$job" "$job"
 while true; do
     if gpu-run --wait-job "$job" --max 240; then break
