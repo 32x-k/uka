@@ -1,0 +1,127 @@
+#include "uka/checkpoint_disk.hpp"
+
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+
+namespace fs = std::filesystem;
+using namespace uka;
+
+static void check(bool condition, const char* message) {
+    if (condition) return;
+    std::cerr << message << '\n';
+    std::exit(1);
+}
+
+static SequenceCheckpoint checkpoint(int tag) {
+    SequenceCheckpoint ck;
+    ck.key = std::to_string(tag);
+    ck.tokens = {tag, 2, 3, 4};
+    ck.cur_pos = 4;
+    ck.next_token_hint = 17;
+    ck.ple_prev[0] = 10;
+    ck.ple_prev[1] = 20;
+    ck.kv_int8 = true;
+    ck.decode_index_valid = false;
+    ck.dflash_ctx_next = 4;
+    ck.blobs = {{"kv", {1, 2, 0xff}}, {"gdn", {5, 6, 7, 8}}};
+    return ck;
+}
+
+int main(int argc, char** argv) {
+    check(argc <= 2, "usage: uka-ckpt-disk-test [WORK_DIRECTORY]");
+    auto dir_string = (fs::path(argc == 2 ? argv[1] : ".") / "prefix-test-XXXXXX").string();
+    check(mkdtemp(dir_string.data()) != nullptr, "create test directory");
+    const fs::path dir(dir_string);
+    const auto root = dir / "disk";
+    const auto model = (dir / "test-model.gguf").string();
+    std::ofstream(model, std::ios::binary) << "weights and tokenizer";
+    const auto identity = checkpoint_identity({model}, "layout");
+    std::ofstream(model, std::ios::binary | std::ios::app) << 'x';
+    const auto other_identity = checkpoint_identity({model}, "layout");
+    check(!identity.empty() && !other_identity.empty() && identity != other_identity,
+          "model/tokenizer identity covers file contents");
+    const auto a = checkpoint(1);
+    const auto b = checkpoint(11);
+    CheckpointStore ram(1024, 1);
+    check(ram.put(a) && ram.put(b), "RAM-only put");
+    size_t hit = 99;
+    check(!ram.best_prefix_match(a.tokens, hit) && hit == 0 && !fs::exists(root),
+          "disk off retains RAM-only eviction");
+    ram.clear();
+
+    CheckpointDisk disk;
+    check(disk.open(root, 4096, identity, 64), "open disk");
+    {
+        CheckpointDisk concurrent;
+        check(!concurrent.open(root, 4096, identity, 64), "reject concurrent writer");
+    }
+    ram.on_evict([&](const auto& victim) { check(disk.save(victim, true), "spill RAM victim"); });
+    check(ram.put(a) && ram.put(b) && !ram.find(a.key), "RAM eviction spills a");
+    ram.on_evict({});
+    auto restored = disk.best_prefix(a.tokens, 0, 4, true);
+    check(restored && restored->tokens == a.tokens && restored->next_token_hint == a.next_token_hint,
+          "disk exact match");
+    check(!disk.best_prefix({1, 2, 9, 4}, 0, 4, true), "divergent prefix");
+    check(!disk.best_prefix(a.tokens, 4, 4, true), "RAM/live wins a tie");
+    check(!disk.best_prefix(a.tokens, 0, 4, false), "exact match requires eligible hint");
+    check(!disk.best_prefix({1, 2, 3, 4, 5}, 0, 8, true), "alignment enforced");
+    check(disk.best_prefix({1, 2, 3, 4, 5}, 0, 4, false).has_value(), "strict continuation");
+
+    disk.close();
+    const auto incomplete = root / ".uka-prefix-tmp-test";
+    std::ofstream(incomplete) << "interrupted write";
+    check(disk.open(root, 4096, identity, 64), "rebuild after process restart");
+    check(!fs::exists(incomplete), "discard incomplete write on restart");
+    restored = disk.best_prefix(a.tokens, 0, 4, true);
+    check(restored && restored->cur_pos == a.cur_pos && restored->kv_int8 &&
+          !restored->decode_index_valid && restored->dflash_ctx_next == a.dflash_ctx_next &&
+          restored->ple_prev[0] == a.ple_prev[0] && restored->ple_prev[1] == a.ple_prev[1] &&
+          restored->blobs.size() == a.blobs.size(), "metadata survives restart");
+    for (size_t i = 0; i < a.blobs.size(); ++i)
+        check(restored->blobs[i].name == a.blobs[i].name &&
+              restored->blobs[i].bytes == a.blobs[i].bytes, "opaque GPU state byte parity");
+    const auto promoted_key = restored->key;
+    check(ram.put(std::move(*restored)) && ram.find(promoted_key), "disk to RAM promotion");
+
+    fs::path file;
+    for (const auto& entry : fs::directory_iterator(root))
+        if (entry.path().extension() == ".uckp") file = entry.path();
+    std::ifstream in(file, std::ios::binary);
+    const std::string original{std::istreambuf_iterator<char>(in), {}};
+    check(!original.empty(), "find saved checkpoint");
+    auto write = [&](const std::string& bytes) {
+        std::ofstream out(file, std::ios::binary | std::ios::trunc);
+        out.write(bytes.data(), bytes.size());
+        out.close();
+        check(out.good(), "write test mutation");
+    };
+    auto reject = [&](const char* why) {
+        disk.close();
+        check(disk.open(root, 4096, identity, 64), "reopen mutated checkpoint");
+        check(!disk.best_prefix(a.tokens, 0, 4, true), why);
+        check(!disk.best_prefix({1, 2, 3, 4, 5}, 0, 4, true), why);
+    };
+    for (size_t i = 0; i < original.size(); ++i) {
+        auto corrupt = original;
+        corrupt[i] ^= 1;
+        write(corrupt);
+        reject(i == 8 ? "reject mismatched format version" : "reject flipped byte");
+        write(original.substr(0, i));
+        reject("reject truncation");
+    }
+    write(original + 'x');
+    reject("reject trailing data");
+    write(original);
+    disk.close();
+    check(disk.open(root, 4096, other_identity, 64) &&
+          !disk.best_prefix(a.tokens, 0, 4, true), "reject incompatible model/tokenizer identity");
+    disk.close();
+    check(disk.open(root, original.size(), identity, 64), "open one-file budget");
+    check(disk.save(b, true) && !disk.best_prefix(a.tokens, 0, 4, true) &&
+          disk.best_prefix(b.tokens, 0, 4, true).has_value(), "disk budget evicts old entry");
+    disk.close();
+    fs::remove_all(dir);
+    std::cout << "PASS: prefix disk hierarchy, restart, corruption, budget and opt-in\n";
+}

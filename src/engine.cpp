@@ -23,6 +23,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -332,7 +333,11 @@ void UkaEngine::unload() {
     exl3_direct_use_.clear();
     gguf_readers_.clear();
     gguf_direct_use_.clear();
+    ckpt_store_.on_evict({});
     ckpt_store_.clear();
+    ckpt_disk_.close();
+    ckpt_disk_enabled_ = false;
+    ckpt_dflash_file_.clear();
     if (ckpt_stage_) {
         hipHostFree(ckpt_stage_);
         ckpt_stage_ = nullptr;
@@ -1820,6 +1825,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
                 fp = (fp ^ uint32_t(s)) * 1099511628211ULL;
             }
         }
+        ckpt_placement_ = fp;
         std::fprintf(stderr, "[uka] hot placement fingerprint=%016llx (profile=%s)\n",
                      (unsigned long long)fp, profile_path_.c_str());
     }
@@ -2751,6 +2757,7 @@ void UkaEngine::update_sparse_graph_nodes(int l) {
 }
 
 void UkaEngine::reset_state() {
+    ckpt_live_had_vision_ = false;
     hipSetDevice(rt_.primary().id);
     const auto& cfg = model_.config();
     const int n_layers = static_cast<int>(cfg.block_count);
@@ -2846,6 +2853,81 @@ bool UkaEngine::ckpt_h2d(void* dst_dev, const uint8_t* src_host, size_t bytes, h
     return true;
 }
 
+void UkaEngine::init_prefix_disk() {
+    const char* dir = std::getenv("UKA_PREFIX_DISK_DIR");
+    if (!dir || !*dir) return;
+    size_t gb = 32;
+    if (const char* value = std::getenv("UKA_PREFIX_DISK_MAX_GB")) {
+        const char* end = value + std::strlen(value);
+        const auto parsed = std::from_chars(value, end, gb);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || gb > (SIZE_MAX >> 30)) {
+            std::fprintf(stderr, "[uka] Invalid UKA_PREFIX_DISK_MAX_GB\n");
+            return;
+        }
+    }
+    if (gb == 0) return;
+    // These modes carry additional state outside SequenceCheckpoint.
+    if (mtp_.is_loaded() || dfly2_ckpt_.loaded || dfly2_exporter_) {
+        std::fprintf(stderr, "[uka] Disk checkpoints unavailable with MTP or DFly2\n");
+        return;
+    }
+
+    std::vector<std::string> files{"/proc/self/exe"};
+    for (const auto& shard : model_.shards()) files.push_back(shard.path);
+    if (exl3_) {
+        std::error_code ec;
+        std::vector<std::string> shards;
+        for (std::filesystem::directory_iterator it(exl3_dir_, ec), end;
+             !ec && it != end; it.increment(ec)) {
+            if (it->path().extension() == ".safetensors" || it->path().extension() == ".json")
+                shards.push_back(it->path().string());
+        }
+        if (ec || shards.empty()) {
+            std::fprintf(stderr, "[uka] Could not identify EXL3 files for disk checkpoints\n");
+            return;
+        }
+        std::sort(shards.begin(), shards.end());
+        files.insert(files.end(), shards.begin(), shards.end());
+    }
+    if (!ckpt_dflash_file_.empty()) files.push_back(ckpt_dflash_file_);
+    int runtime_version = 0;
+    if (hipRuntimeGetVersion(&runtime_version) != hipSuccess) return;
+    std::string config = std::to_string(runtime_version) + "/" +
+        rt_.primary().arch + "/" + (rt_.has_helper() ? rt_.helper().arch : "") + "/" +
+        std::to_string(max_seq_) + "/" + std::to_string(kv_int8_) + "/" +
+        std::to_string(ckpt_placement_) + "/" + std::to_string(bool(exl3_)) + "/" +
+        std::to_string(dflash2_.is_loaded()) + "/" + std::to_string(ban_penalty_);
+    if (!h_ban_mask_.empty())
+        config.append(reinterpret_cast<const char*>(h_ban_mask_.data()), h_ban_mask_.size());
+    std::vector<std::string_view> settings;
+    for (char** env = ::environ; *env; ++env) {
+        std::string_view setting(*env);
+        if ((setting.starts_with("UKA_") && !setting.starts_with("UKA_CKPT_") &&
+             !setting.starts_with("UKA_PREFIX_")) || setting.starts_with("HSA_") ||
+            setting.starts_with("HIP_") || setting.starts_with("ROCR_")) {
+            settings.push_back(setting);
+        }
+    }
+    std::sort(settings.begin(), settings.end());
+    for (auto setting : settings) {
+        config.push_back('\0');
+        config.append(setting);
+    }
+    ckpt_disk_enabled_ = ckpt_disk_.open(dir, gb << 30, checkpoint_identity(files, config), max_seq_);
+    if (!ckpt_disk_enabled_) {
+        std::fprintf(stderr, "[uka] Could not initialize disk checkpoints at %s\n", dir);
+        return;
+    }
+    ckpt_store_.on_evict([this](const SequenceCheckpoint& ck) {
+        if (ck.disk_eligible && !ckpt_disk_.save(ck, true))
+            std::fprintf(stderr, "[uka] Disk checkpoint eviction save failed\n");
+    });
+}
+
+bool UkaEngine::disk_sampling_compatible() const {
+    return sampling_.temperature == 0.0f && sampling_.repeat_penalty == 1.0f;
+}
+
 int UkaEngine::prefill_checkpoint_alignment() const {
     if (exl3_) return 512;
     return (max_seq_ <= 65536) ? 4096 : 1024;
@@ -2857,7 +2939,7 @@ void UkaEngine::maybe_save_aligned_prefill_checkpoint(int abs_end_pos, bool had_
         const char* p = std::getenv("UKA_PREFIX_CHECKPOINT");
         return (e && e[0] == '1') || (p && p[0] == '1');
     }();
-    if (!enabled) return;
+    if (!enabled && !ckpt_disk_enabled_) return;
     const int alignment = prefill_checkpoint_alignment();
     if (alignment <= 0 || abs_end_pos <= 0 || (abs_end_pos % alignment) == 0) return;
     const int target = (abs_end_pos / alignment) * alignment;
@@ -2900,7 +2982,7 @@ bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int
     ck.ple_prev[0] = ple_prev_[0];
     ck.ple_prev[1] = ple_prev_[1];
     ck.decode_index_valid = decode_index_valid_;
-    ck.had_vision = had_vision;
+    ck.had_vision = had_vision || (ckpt_disk_enabled_ && ckpt_live_had_vision_);
     ck.kv_int8 = kv_int8_;
     ck.next_token_hint = next_token_hint;
     ck.continuation_safe = continuation_safe;
@@ -2998,7 +3080,19 @@ bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int
     const size_t bytes = ck.tokens.size() * sizeof(int32_t) +
         [&]() { size_t s = 0; for (const auto& b : ck.blobs) s += b.bytes.size(); return s; }();
     const std::string key = ck.key;
+    bool disk_saved = false;
+    if (ckpt_disk_enabled_ && !ck.had_vision && ck.continuation_safe && disk_sampling_compatible()) {
+        const bool aligned = cur_pos_ > 0 && cur_pos_ % prefill_checkpoint_alignment() == 0;
+        const bool ram_fits = bytes <= ckpt_store_.max_bytes() && ckpt_store_.max_slots() > 0;
+        const bool explicit_save = !key_in.empty();
+        if (explicit_save || (aligned && !ram_fits)) {
+            disk_saved = ckpt_disk_.save(ck, true);
+            if (!disk_saved) std::fprintf(stderr, "[uka] Disk checkpoint save failed\n");
+        }
+        ck.disk_eligible = aligned && !disk_saved;
+    }
     if (!ckpt_store_.put(std::move(ck))) {
+        if (disk_saved) return true;
         err = "save_checkpoint: snapshot (" + std::to_string(bytes >> 20) +
               " MiB) exceeds the UKA_CKPT_MAX_MB budget";
         return false;
@@ -3008,6 +3102,58 @@ bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int
                  ckpt_store_.size(), double(ckpt_store_.total_bytes()) / (1 << 20));
     return true;
 }
+
+namespace {
+
+// Two pinned staging slices let the CPU fill one slice while HIP uploads
+// the other. Each slice is reusable only after its transfer has completed.
+class DiskCheckpointUpload {
+public:
+    DiskCheckpointUpload(uint8_t* stage, size_t stage_bytes, hipStream_t stream)
+        : stage_(stage), slice_bytes_(stage_bytes / 2), stream_(stream) {}
+    ~DiskCheckpointUpload() {
+        if (submitted_) hipStreamSynchronize(stream_);
+        for (auto event : ready_) {
+            if (event) hipEventDestroy(event);
+        }
+    }
+
+    hipError_t copy(void* dst, const uint8_t* src, size_t bytes) {
+        for (size_t offset = 0; offset < bytes; offset += slice_bytes_) {
+            auto& event = ready_[next_];
+            auto status = event ? hipEventSynchronize(event)
+                                : hipEventCreateWithFlags(&event, hipEventDisableTiming);
+            if (status != hipSuccess) return status;
+            auto* staging = stage_ + next_ * slice_bytes_;
+            const size_t count = std::min(slice_bytes_, bytes - offset);
+            std::memcpy(staging, src + offset, count);
+            status = hipMemcpyAsync(static_cast<uint8_t*>(dst) + offset, staging, count,
+                                    hipMemcpyHostToDevice, stream_);
+            if (status != hipSuccess) return status;
+            submitted_ = true;
+            status = hipEventRecord(event, stream_);
+            if (status != hipSuccess) return status;
+            next_ ^= 1;
+        }
+        return hipSuccess;
+    }
+
+    hipError_t finish() {
+        if (!submitted_) return hipSuccess;
+        submitted_ = false;
+        return hipStreamSynchronize(stream_);
+    }
+
+private:
+    uint8_t* stage_;
+    size_t slice_bytes_;
+    hipStream_t stream_;
+    hipEvent_t ready_[2]{};
+    size_t next_ = 0;
+    bool submitted_ = false;
+};
+
+} // namespace
 
 // H2D-restore every committed tensor + rebuild all host-derived state so the
 // engine resumes exactly at ck.cur_pos with zero drift.
@@ -3036,6 +3182,15 @@ bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::str
     std::unordered_map<std::string, const CheckpointBlob*> blobs;
     for (const auto& b : ck.blobs) blobs[b.name] = &b;
 
+    DiskCheckpointUpload upload(ckpt_stage_, kCkptStageBytes, ps);
+    auto copy = [&](void* dst, const uint8_t* src, size_t bytes) {
+        if (!ck.disk_origin) return ckpt_h2d(dst, src, bytes, ps, err);
+        const auto status = upload.copy(dst, src, bytes);
+        if (status == hipSuccess) return true;
+        err = std::string("disk checkpoint H2D failed: ") + hipGetErrorString(status);
+        return false;
+    };
+
     char name[64];
     auto load = [&](const char* fmt, int l, void* dev, size_t bytes) -> bool {
         std::snprintf(name, sizeof(name), fmt, l);
@@ -3044,7 +3199,7 @@ bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::str
             err = std::string("checkpoint blob '") + name + "' missing or wrong size";
             return false;
         }
-        return ckpt_h2d(dev, it->second->bytes.data(), bytes, ps, err);
+        return copy(dev, it->second->bytes.data(), bytes);
     };
     auto load_kv = [&](const char* fmt, int l, void* dev, size_t head_stride_elems,
                        size_t head_bytes, size_t elem_size) -> bool {
@@ -3057,7 +3212,7 @@ bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::str
         const uint8_t* src = it->second->bytes.data();
         for (size_t h = 0; h < n_kv; ++h) {
             uint8_t* dst = static_cast<uint8_t*>(dev) + h * head_stride_elems * elem_size;
-            if (!ckpt_h2d(dst, src + h * head_bytes, head_bytes, ps, err)) return false;
+            if (!copy(dst, src + h * head_bytes, head_bytes)) return false;
         }
         return true;
     };
@@ -3118,7 +3273,12 @@ bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::str
         dflash2_.set_committed_hi(ck.dflash_ctx_next);
     }
 
+    if (const auto status = upload.finish(); status != hipSuccess) {
+        err = std::string("disk checkpoint H2D synchronization failed: ") + hipGetErrorString(status);
+        return false;
+    }
     // Logical state + host-side derived state
+    ckpt_live_had_vision_ = ck.had_vision;
     cur_pos_ = ck.cur_pos;
     ple_prev_[0] = ck.ple_prev[0];
     ple_prev_[1] = ck.ple_prev[1];
@@ -3476,7 +3636,7 @@ bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& full_prompt_id
     const bool has_vis = (vis_injs && !vis_injs->empty());
     const size_t cached_n = cached_tokens_.size();
     size_t live_hit = 0;
-    if (!has_vis && cached_n > 0 && cached_n == static_cast<size_t>(cur_pos_) &&
+    if (!has_vis && (!ckpt_disk_enabled_ || !ckpt_live_had_vision_) && cached_n > 0 && cached_n == static_cast<size_t>(cur_pos_) &&
         cached_n < full_prompt_ids.size() &&
         std::equal(cached_tokens_.begin(), cached_tokens_.end(), full_prompt_ids.begin())) {
         live_hit = cached_n;
@@ -3486,8 +3646,32 @@ bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& full_prompt_id
     // exact prompt match with a recorded next-token hint needs no prefill at all.
     if (!has_vis) {
         size_t ck_hit = 0;
+        const bool disk_compatible = ckpt_disk_enabled_ && disk_sampling_compatible();
         const SequenceCheckpoint* ck = ckpt_store_.best_prefix_match_aligned(
-            full_prompt_ids, ck_hit, prefill_checkpoint_alignment());
+            full_prompt_ids, ck_hit, prefill_checkpoint_alignment(), disk_compatible);
+        if (disk_compatible) {
+            auto disk = ckpt_disk_.best_prefix(full_prompt_ids, std::max(live_hit, ck_hit),
+                                               prefill_checkpoint_alignment(), true);
+            if (disk) {
+                const size_t hit = disk->tokens.size();
+                const int32_t hint = disk->next_token_hint;
+                disk->disk_origin = true;
+                if (restore_checkpoint_state_(*disk, err)) {
+                    ckpt_store_.put(std::move(*disk));
+                    out_cache_hit_tokens = static_cast<int>(hit);
+                    std::fprintf(stderr, "[uka] Restored disk checkpoint: pos=%zu\n", hit);
+                    if (hit == full_prompt_ids.size()) {
+                        next_token = hint;
+                        return true;
+                    }
+                    std::vector<int32_t> suffix(full_prompt_ids.begin() + hit, full_prompt_ids.end());
+                    return prefill_tokens(suffix, next_token, err, nullptr);
+                }
+                std::fprintf(stderr, "[uka] Disk checkpoint restore failed: %s\n", err.c_str());
+                err.clear();
+                live_hit = 0; // A failed restore may have overwritten live tensors.
+            }
+        }
         if (ck && ck_hit > live_hit) {
             const int32_t hint = ck->next_token_hint;
             if (!restore_checkpoint_state_(*ck, err)) return false;
@@ -4066,6 +4250,7 @@ bool UkaEngine::warm_prefill_scratch(std::string& err) {
 
 bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& next_token, std::string& err,
                                const std::vector<VisionInjection>* vis_injs) {
+    if (ckpt_disk_enabled_ && vis_injs && !vis_injs->empty()) ckpt_live_had_vision_ = true;
     if (token_ids.empty()) {
         err = "Empty prompt";
         return false;
@@ -6528,6 +6713,10 @@ bool UkaEngine::load_dflash2(const std::string& dflash2_dir, int n_draft, std::s
                        w_token_embd_.ptr, w_output_.type, w_output_.ptr,
                        static_cast<int>(tok_.vocab_size()), rt_.primary().id, err)) {
         return false;
+    }
+    if (const char* dir = std::getenv("UKA_PREFIX_DISK_DIR"); dir && *dir) {
+        ckpt_dflash_file_ = dflash2_dir.ends_with(".safetensors") ? dflash2_dir :
+            (std::filesystem::path(dflash2_dir) / "model.safetensors").string();
     }
     if (d_ban_mask_) dflash2_.set_ban_mask(d_ban_mask_, ban_penalty_);
     if (exl3_) {

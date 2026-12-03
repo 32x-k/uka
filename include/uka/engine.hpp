@@ -1,6 +1,6 @@
 #pragma once
 #include "uka/bandit_spec.hpp"
-#include "uka/checkpoint_cache.hpp"
+#include "uka/checkpoint_disk.hpp"
 #include "uka/dflash2.hpp"
 #include "uka/dfly2_export.hpp"
 #include "uka/dfly2_gpu.hpp"
@@ -150,6 +150,8 @@ public:
     // 8192) / UKA_CKPT_MAX_SLOTS (default 8); exceeding entries are LRU-evicted.
     bool save_checkpoint(const std::string& key, std::string& err, int32_t next_token_hint = -1,
                          bool had_vision = false, bool continuation_safe = true);
+
+    void init_prefix_disk();
 
     // Optional Vision Encoder (Qwen3-VL / Qwen3.8-Flash-Next mmproj GGUF -> UKA_Q8 on R9700 VRAM!)
     bool load_vision(const std::string& mmproj_gguf_path, std::string& err);
@@ -310,6 +312,13 @@ private:
     // Single-Sequence Checkpoint Cache: RAM-resident state snapshots. The store is
     // pure host logic (uka/checkpoint_cache.hpp); D2H/H2D moves through ckpt_stage_.
     CheckpointStore ckpt_store_;
+    CheckpointDisk ckpt_disk_;
+    bool ckpt_disk_enabled_ = false;
+    bool ckpt_live_had_vision_ = false;
+    uint64_t ckpt_placement_ = 0;
+    std::string ckpt_dflash_file_;
+    bool disk_sampling_compatible() const;
+
     uint8_t* ckpt_stage_ = nullptr;                   // pinned DMA staging (lazy)
     static constexpr size_t kCkptStageBytes = 16u << 20;
     bool ensure_ckpt_stage(std::string& err);

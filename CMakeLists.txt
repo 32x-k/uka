@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.24)
 project(uka LANGUAGES CXX)
 
+find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+
 # Standalone CPU exporter: the same host dequantization used for shared heads.
 add_executable(uka-dfly2-target-init tools/dfly2_target_init.cpp src/gguf.cpp src/dfly2_export.cpp)
 target_include_directories(uka-dfly2-target-init PRIVATE include)
@@ -73,6 +75,7 @@ add_library(uka_core STATIC
     src/dfly2_draft_gpu.cpp
     src/hybridspec.cpp
     src/vision.cpp
+    src/checkpoint_disk.cpp
     src/engine.cpp
     src/server.cpp
     ${UKA_HIP_SOURCES}
@@ -90,7 +93,7 @@ if(UKA_DISABLE_MACHINE_SINK)
     set_property(SOURCE src/kernels/exl3_ops.hip src/kernels/prefill_ops.hip
         APPEND PROPERTY COMPILE_OPTIONS "-mllvm" "-disable-machine-sink")
 endif()
-target_link_libraries(uka_core PUBLIC pthread)
+target_link_libraries(uka_core PUBLIC pthread PRIVATE OpenSSL::Crypto)
 
 # Main inference CLI
 add_executable(uka src/main.cpp)
@@ -276,8 +279,13 @@ target_compile_options(uka-tokenizer-bench PRIVATE -O3 -march=native -Wall -Wext
 
 # CPU-only HTTP test fixture with real tokenization and stubbed model execution.
 add_executable(uka-server-cpu-fixture
-    src/server_cpu_fixture.cpp src/server.cpp src/tokenizer.cpp src/direct_reader.cpp
+    src/server_cpu_fixture.cpp src/server.cpp src/tokenizer.cpp src/direct_reader.cpp src/checkpoint_disk.cpp
     src/hybridspec.cpp src/targetrows_unispec.cpp src/dforktree.cpp src/tree_spec.cpp)
 target_compile_options(uka-server-cpu-fixture PRIVATE ${UKA_COMMON_FLAGS})
 target_include_directories(uka-server-cpu-fixture PRIVATE include)
-target_link_libraries(uka-server-cpu-fixture PRIVATE pthread)
+target_link_libraries(uka-server-cpu-fixture PRIVATE pthread OpenSSL::Crypto)
+
+add_executable(uka-ckpt-disk-test src/checkpoint_disk_test.cpp src/checkpoint_disk.cpp)
+target_include_directories(uka-ckpt-disk-test PRIVATE include)
+target_compile_options(uka-ckpt-disk-test PRIVATE -O3 -Wall -Wextra -Werror)
+target_link_libraries(uka-ckpt-disk-test PRIVATE OpenSSL::Crypto)

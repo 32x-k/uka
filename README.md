@@ -75,6 +75,9 @@ With `UKA_PREFIX_CHECKPOINT=1`, exact-prefix recurrent checkpoint reuse was stri
 ---
 
 ## Build
+
+The build requires the OpenSSL Crypto development library in addition to ROCm.
+
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=/opt/rocm/bin/hipcc
 cmake --build build -j16
@@ -119,4 +122,24 @@ UKA_TREE_SPEC=1 UKA_TREE_NODES=8 UKA_TREE_EVICT=1 UKA_TREE_EVICT_COMPACT=1 \
 ./build/uka --no-save-profile --kv-int8 --hot-experts 155 --max-tokens 256 \
   --expert-trace trace.csv --prompt "日本の四季について教えてください。"
 python3 tools/expert_oracle.py --trace trace.csv --overlap 0.0
+```
+
+### 5. Persistent Prefix Checkpoints
+
+Set `UKA_PREFIX_DISK_DIR` when starting the HTTP server to enable the disk tier.
+Use a dedicated directory per running server. `UKA_PREFIX_DISK_MAX_GB` sets the
+capacity in GiB (default 32, zero disables the disk tier). Aligned RAM
+checkpoints spill on eviction. A request with a nonempty `checkpoint_key`
+persists its post-prefill snapshot immediately. Disk reuse is available for
+greedy text requests with the default repeat penalty.
+
+At startup the server fingerprints the model files, including the tokenizer,
+and indexes the directory. It verifies the full file with SHA-256 before
+restoring a match. A rejected file falls back to the remaining cache tiers or
+cold prefill. The GPU verifier checks target token IDs after a restart and
+reports warm streaming TTFT for 16K and 64K contexts.
+
+```bash
+DRY_RUN=1 scripts/prefix_hierarchy_gpu_verify.sh \
+  --bin /path/to/uka --model /path/to/model --out /path/to/new-output-directory
 ```
