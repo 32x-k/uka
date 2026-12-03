@@ -3,16 +3,22 @@
 // Single-Sequence Checkpoint Cache — CPU-only storage core.
 //
 // Holds opaque per-tensor RAM snapshots of a single sequence's recurrent state
-// (QSA KV, GDN state + conv state, PLE history, token prefix + metadata). The
+// (QSA KV + indexer pooled keys, GDN state + conv state, PLE history, DFlash2
+// hidden/ring-KV state, token prefix + absolute-position metadata). The
 // GPU-side D2H/H2D plumbing lives in UkaEngine; this header is intentionally
 // free of HIP types so the store can be unit-tested on the CPU.
 //
 // Restore semantics: a checkpoint is usable for a prompt iff its token list is
 // a prefix of the prompt (strict prefix, or exact match when next_token_hint is
-// set). After an H2D restore the engine only needs to prefill the suffix.
+// set). Checkpoints are indexed by a compressed exact-prefix radix tree: shared
+// prompt prefixes share radix edges, while every checkpoint payload itself is
+// immutable. Restore copies bytes into the live device state (copy-on-write),
+// so a divergent branch can never mutate the checkpoint it was forked from.
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -47,6 +53,8 @@ struct SequenceCheckpoint {
     bool had_vision = false;         // state was built with vision injections
     bool kv_int8 = false;            // KV blobs were dumped from --kv-int8 layout
     int32_t next_token_hint = -1;    // prediction after the last token (-1 = unknown)
+    int dflash_ctx_next = -1;        // DFlash2 committed high-water mark (-1 = no drafter state)
+    bool continuation_safe = true;
     std::vector<CheckpointBlob> blobs;
 
     // Bookkeeping maintained by CheckpointStore.
@@ -90,13 +98,16 @@ public:
         if (max_slots_ == 0 || ck.total_bytes > max_bytes_) return false;
         auto it = slots_.find(ck.key);
         if (it != slots_.end()) {
+            radix_remove(it->second.tokens, it->second.key);
             total_bytes_ -= it->second.total_bytes;
             slots_.erase(it);
         }
         evict_until_fits(ck.total_bytes);
         ck.last_used = ++tick_;
         total_bytes_ += ck.total_bytes;
-        slots_.emplace(ck.key, std::move(ck));
+        const std::string key = ck.key;
+        auto ins = slots_.emplace(key, std::move(ck));
+        radix_insert(ins.first->second.tokens, key);
         return true;
     }
 
@@ -116,27 +127,29 @@ public:
     // Touches the winner for LRU. Returns nullptr when nothing matches.
     const SequenceCheckpoint* best_prefix_match(const std::vector<int32_t>& prompt,
                                                 size_t& out_hit) {
-        const SequenceCheckpoint* best = nullptr;
-        size_t best_len = 0;
-        for (auto& [key, ck] : slots_) {
+        return best_prefix_match_aligned(prompt, out_hit, 0);
+    }
+
+    const SequenceCheckpoint* best_prefix_match_aligned(const std::vector<int32_t>& prompt,
+                                                        size_t& out_hit,
+                                                        int continuation_alignment) {
+        out_hit = 0;
+        const auto keys = radix_terminal_keys(prompt);
+        for (auto kit = keys.rbegin(); kit != keys.rend(); ++kit) {
+            auto it = slots_.find(*kit);
+            if (it == slots_.end()) continue; // evicted skeleton edge (defensive)
+            SequenceCheckpoint& ck = it->second;
             if (ck.had_vision) continue;
             const size_t n = ck.tokens.size();
-            if (n > prompt.size()) continue;
-            if (n == prompt.size() && ck.next_token_hint < 0) continue;
-            if (n <= best_len) continue;
-            bool prefix = true;
-            for (size_t i = 0; i < n; ++i) {
-                if (ck.tokens[i] != prompt[i]) { prefix = false; break; }
-            }
-            if (!prefix) continue;
-            best = &ck;
-            best_len = n;
-        }
-        out_hit = best_len;
-        if (best) {
-            auto it = slots_.find(best->key);
-            it->second.last_used = ++tick_;
-            return &it->second;
+            if (n == 0 || n > prompt.size()) continue;
+            const bool exact = (n == prompt.size());
+            if (!ck.continuation_safe) continue;
+            if (exact && ck.next_token_hint < 0) continue;
+            if (!exact && continuation_alignment > 0 &&
+                (ck.cur_pos % continuation_alignment) != 0) continue;
+            ck.last_used = ++tick_;
+            out_hit = n;
+            return &ck;
         }
         return nullptr;
     }
@@ -144,6 +157,7 @@ public:
     bool erase(const std::string& key) {
         auto it = slots_.find(key);
         if (it == slots_.end()) return false;
+        radix_remove(it->second.tokens, it->second.key);
         total_bytes_ -= it->second.total_bytes;
         slots_.erase(it);
         return true;
@@ -151,10 +165,143 @@ public:
 
     void clear() {
         slots_.clear();
+        radix_root_ = RadixNode{};
         total_bytes_ = 0;
     }
 
+    // Test/diagnostic introspection for the compressed radix index.
+    size_t radix_node_count() const { return radix_count_nodes(radix_root_); }
+    size_t radix_edge_count() const { return radix_count_edges(radix_root_); }
+
 private:
+    struct RadixNode;
+    struct RadixEdge {
+        std::vector<int32_t> label;
+        std::unique_ptr<RadixNode> child;
+    };
+    struct RadixNode {
+        std::map<int32_t, RadixEdge> edges; // keyed by the edge's first token
+        std::string terminal_key;
+    };
+
+    static size_t radix_count_nodes(const RadixNode& node) {
+        size_t n = 1;
+        for (const auto& [first, edge] : node.edges) n += radix_count_nodes(*edge.child);
+        return n;
+    }
+    static size_t radix_count_edges(const RadixNode& node) {
+        size_t n = node.edges.size();
+        for (const auto& [first, edge] : node.edges) n += radix_count_edges(*edge.child);
+        return n;
+    }
+
+    void radix_insert(const std::vector<int32_t>& tokens, const std::string& key) {
+        if (tokens.empty()) return; // empty checkpoints are stored but never match
+        RadixNode* node = &radix_root_;
+        size_t depth = 0;
+        while (depth < tokens.size()) {
+            const int32_t first = tokens[depth];
+            auto it = node->edges.find(first);
+            if (it == node->edges.end()) {
+                RadixEdge edge;
+                edge.label.assign(tokens.begin() + depth, tokens.end());
+                edge.child = std::make_unique<RadixNode>();
+                edge.child->terminal_key = key;
+                node->edges.emplace(first, std::move(edge));
+                return;
+            }
+
+            RadixEdge& edge = it->second;
+            size_t match = 0;
+            while (match < edge.label.size() && depth + match < tokens.size() &&
+                   edge.label[match] == tokens[depth + match]) {
+                ++match;
+            }
+            if (match < edge.label.size()) {
+                // Split the existing compressed edge. The middle node keeps the
+                // shared prefix immutable; the old suffix and the new branch
+                // become independent copy-on-write children.
+                auto middle = std::make_unique<RadixNode>();
+                RadixEdge suffix;
+                suffix.label.assign(edge.label.begin() + match, edge.label.end());
+                suffix.child = std::move(edge.child);
+                const int32_t suffix_first = suffix.label.front();
+                middle->edges.emplace(suffix_first, std::move(suffix));
+                edge.label.resize(match);
+                RadixNode* middle_raw = middle.get();
+                edge.child = std::move(middle);
+                depth += match;
+                if (depth == tokens.size()) {
+                    middle_raw->terminal_key = key;
+                    return;
+                }
+                node = middle_raw;
+                continue;
+            }
+
+            depth += match;
+            node = edge.child.get();
+            if (depth == tokens.size()) {
+                node->terminal_key = key;
+                return;
+            }
+        }
+    }
+
+    // Remove one terminal and prune childless skeleton branches. Returns true
+    // from each recursion frame when that node became completely inert; `found`
+    // distinguishes a real terminal removal from a mismatched path so parents
+    // do not prune a different live branch.
+    static bool radix_remove_rec(RadixNode& node, const std::vector<int32_t>& tokens,
+                                 size_t depth, const std::string& key, bool& found) {
+        if (depth == tokens.size()) {
+            if (node.terminal_key == key) {
+                node.terminal_key.clear();
+                found = true;
+            }
+            return node.terminal_key.empty() && node.edges.empty();
+        }
+        auto it = node.edges.find(tokens[depth]);
+        if (it == node.edges.end()) return false;
+        RadixEdge& edge = it->second;
+        if (edge.label.size() > tokens.size() - depth) return false;
+        for (size_t i = 0; i < edge.label.size(); ++i) {
+            if (edge.label[i] != tokens[depth + i]) return false;
+        }
+        const bool child_inert = radix_remove_rec(*edge.child, tokens, depth + edge.label.size(), key, found);
+        if (found && child_inert) node.edges.erase(it);
+        return node.terminal_key.empty() && node.edges.empty();
+    }
+
+    void radix_remove(const std::vector<int32_t>& tokens, const std::string& key) {
+        if (tokens.empty()) return;
+        bool found = false;
+        radix_remove_rec(radix_root_, tokens, 0, key, found);
+    }
+
+    // Terminal checkpoint keys along `prompt`, ordered shallowest -> deepest.
+    // Structural nodes without terminals are harmless: they carry no key.
+    std::vector<std::string> radix_terminal_keys(const std::vector<int32_t>& prompt) const {
+        std::vector<std::string> keys;
+        const RadixNode* node = &radix_root_;
+        size_t depth = 0;
+        while (depth < prompt.size()) {
+            auto it = node->edges.find(prompt[depth]);
+            if (it == node->edges.end()) break;
+            const RadixEdge& edge = it->second;
+            size_t match = 0;
+            while (match < edge.label.size() && depth + match < prompt.size() &&
+                   edge.label[match] == prompt[depth + match]) {
+                ++match;
+            }
+            if (match < edge.label.size()) break;
+            depth += match;
+            node = edge.child.get();
+            if (!node->terminal_key.empty()) keys.push_back(node->terminal_key);
+        }
+        return keys;
+    }
+
     void evict_until_fits(size_t incoming) {
         while (!slots_.empty() &&
                (total_bytes_ + incoming > max_bytes_ ||
@@ -163,12 +310,14 @@ private:
             for (auto it = slots_.begin(); it != slots_.end(); ++it) {
                 if (it->second.last_used < victim->second.last_used) victim = it;
             }
+            radix_remove(victim->second.tokens, victim->second.key);
             total_bytes_ -= victim->second.total_bytes;
             slots_.erase(victim);
         }
     }
 
     std::unordered_map<std::string, SequenceCheckpoint> slots_;
+    RadixNode radix_root_;
     size_t total_bytes_ = 0;
     size_t max_bytes_;
     size_t max_slots_;

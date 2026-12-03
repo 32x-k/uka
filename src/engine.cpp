@@ -2846,7 +2846,30 @@ bool UkaEngine::ckpt_h2d(void* dst_dev, const uint8_t* src_host, size_t bytes, h
     return true;
 }
 
-bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int32_t next_token_hint, bool had_vision) {
+int UkaEngine::prefill_checkpoint_alignment() const {
+    if (exl3_) return 512;
+    return (max_seq_ <= 65536) ? 4096 : 1024;
+}
+
+void UkaEngine::maybe_save_aligned_prefill_checkpoint(int abs_end_pos, bool had_vision) {
+    static const bool enabled = []() {
+        const char* e = std::getenv("UKA_CKPT_AUTOSAVE");
+        const char* p = std::getenv("UKA_PREFIX_CHECKPOINT");
+        return (e && e[0] == '1') || (p && p[0] == '1');
+    }();
+    if (!enabled) return;
+    const int alignment = prefill_checkpoint_alignment();
+    if (alignment <= 0 || abs_end_pos <= 0 || (abs_end_pos % alignment) == 0) return;
+    const int target = (abs_end_pos / alignment) * alignment;
+    if (target <= 0 || cur_pos_ != target) return;
+    std::string ck_err;
+    if (!save_checkpoint("", ck_err, -1, had_vision)) {
+        std::fprintf(stderr, "[uka] aligned prefill checkpoint save failed: %s\n", ck_err.c_str());
+    }
+}
+
+bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int32_t next_token_hint,
+                                bool had_vision, bool continuation_safe) {
     if (layers_.empty()) {
         err = "save_checkpoint requires a loaded model";
         return false;
@@ -2880,6 +2903,7 @@ bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int
     ck.had_vision = had_vision;
     ck.kv_int8 = kv_int8_;
     ck.next_token_hint = next_token_hint;
+    ck.continuation_safe = continuation_safe;
 
     char name[64];
     // Contiguous single-tensor dump
@@ -2948,6 +2972,26 @@ bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int
         !snap("ple_hist", -1, ple_hist_dev_,
               size_t(cfg.embedding_length) * cfg.hc_count * 9 * sizeof(float))) {
         return false;
+    }
+    if (dflash2_.is_loaded()) {
+        // DFlash2 acceptance parity depends on the persistent ring-KV context
+        // and its contiguous commit high-water mark. The canonical capture taps
+        // are the last committed token's hidden-state input, not disposable
+        // weights or batch scratch, so snapshot them as well when present.
+        ck.dflash_ctx_next = dflash2_.committed_hi();
+        for (int l = 0; l < DFlash2Drafter::kNumLayers; ++l) {
+            if (!dflash2_.ring_k(l) || !dflash2_.ring_v(l) ||
+                !snap("dflash2_ring_k[%d]", l, dflash2_.ring_k(l), DFlash2Drafter::kRingBytesPerTensor) ||
+                !snap("dflash2_ring_v[%d]", l, dflash2_.ring_v(l), DFlash2Drafter::kRingBytesPerTensor)) {
+                err = "save_checkpoint: DFlash2 ring state incomplete";
+                return false;
+            }
+        }
+        if (d_dflash_cap_ &&
+            !snap("dflash2_hidden", -1, d_dflash_cap_,
+                  size_t(5) * cfg.embedding_length * sizeof(float))) {
+            return false;
+        }
     }
     hipStreamSynchronize(ps);
 
@@ -3054,6 +3098,25 @@ bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::str
               size_t(cfg.embedding_length) * cfg.hc_count * 9 * sizeof(float))) {
         return false;
     }
+    if (dflash2_.is_loaded()) {
+        if (ck.dflash_ctx_next < 0) {
+            err = "checkpoint missing DFlash2 committed-context metadata";
+            return false;
+        }
+        for (int l = 0; l < DFlash2Drafter::kNumLayers; ++l) {
+            if (!dflash2_.ring_k(l) || !dflash2_.ring_v(l) ||
+                !load("dflash2_ring_k[%d]", l, dflash2_.ring_k(l), DFlash2Drafter::kRingBytesPerTensor) ||
+                !load("dflash2_ring_v[%d]", l, dflash2_.ring_v(l), DFlash2Drafter::kRingBytesPerTensor)) {
+                return false;
+            }
+        }
+        if (d_dflash_cap_ &&
+            !load("dflash2_hidden", -1, d_dflash_cap_,
+                  size_t(5) * cfg.embedding_length * sizeof(float))) {
+            return false;
+        }
+        dflash2_.set_committed_hi(ck.dflash_ctx_next);
+    }
 
     // Logical state + host-side derived state
     cur_pos_ = ck.cur_pos;
@@ -3078,7 +3141,6 @@ bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::str
     }
     hipStreamSynchronize(ps);
     mtp_.reset();
-    dflash2_.reset();
     target_rows_.reset();
     unispec_.reset();
     if (!cached_tokens_.empty()) {
@@ -3424,7 +3486,8 @@ bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& full_prompt_id
     // exact prompt match with a recorded next-token hint needs no prefill at all.
     if (!has_vis) {
         size_t ck_hit = 0;
-        const SequenceCheckpoint* ck = ckpt_store_.best_prefix_match(full_prompt_ids, ck_hit);
+        const SequenceCheckpoint* ck = ckpt_store_.best_prefix_match_aligned(
+            full_prompt_ids, ck_hit, prefill_checkpoint_alignment());
         if (ck && ck_hit > live_hit) {
             const int32_t hint = ck->next_token_hint;
             if (!restore_checkpoint_state_(*ck, err)) return false;
@@ -3770,7 +3833,7 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
         hist_note_appended(cached_tokens_.size() - 1, 1);
     }
     if (suffix_drafter_) suffix_drafter_->append_tokens(&token_id, 1);
-    if (exl3_ && d_dflash_cap_ && dflash2_.is_loaded()) {
+    if (d_dflash_cap_ && dflash2_.is_loaded()) {
         if (!dflash2_.commit_context(d_dflash_cap_, 1, cur_pos_, ps, err)) return false;
     }
     if (!lm_head_record_fused_ && use_host_sampling()) {
@@ -4036,6 +4099,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
 
     const int n_tot = static_cast<int>(token_ids.size());
     const int max_T = std::min(kMaxChunk, n_tot);
+    const int abs_end_pos = cur_pos_ + n_tot;
 
     hipSetDevice(rt_.primary().id);
     hipStream_t ps = rt_.primary_stream();
@@ -4551,6 +4615,13 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                 if (!dflash2_.commit_window(b_dflash_cap, T, pos0, dflash_win_floor, ps, err)) {
                     return false;
                 }
+                if (d_dflash_cap_) {
+                    // Preserve the last committed token's 5-tap hidden capture in
+                    // the canonical decode buffer; the batched prefill buffer is
+                    // scratch and is overwritten by the next chunk/request.
+                    hipMemcpyAsync(d_dflash_cap_, b_dflash_cap + size_t(T - 1) * 5 * H,
+                                   size_t(5) * H * sizeof(float), hipMemcpyDeviceToDevice, ps);
+                }
             }
         }
 
@@ -4573,6 +4644,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
             dfork_.pmi().add_tokens(token_ids.data() + offset, T);
 
         if (suffix_drafter_) suffix_drafter_->append_tokens(token_ids.data() + offset, T);
+        maybe_save_aligned_prefill_checkpoint(abs_end_pos, vis_injs && !vis_injs->empty());
 
         // On the final chunk, copy the last token's R[4, H] into d_R_ and run LM Head -> Argmax/Sample!
         if (offset + T >= n_tot) {
@@ -4626,6 +4698,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
     constexpr int kMaxChunk = 512;
     const int n_tot    = static_cast<int>(token_ids.size());
     const int max_T    = std::min(kMaxChunk, n_tot);
+    const int abs_end_pos = cur_pos_ + n_tot;
     const int qk       = Sd * h_k;
     const int Cexp     = 3 * V; // expanded per-token GDN layout [q(h_v) | k(h_v) | v(h_v)]
 
@@ -5935,6 +6008,13 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                 if (!dflash2_.commit_window(b_dflash_cap, T, pos0, dflash_win_floor, ps, err)) {
                     return false;
                 }
+                if (d_dflash_cap_) {
+                    // Preserve the last committed token's 5-tap hidden capture in
+                    // the canonical decode buffer; the batched prefill buffer is
+                    // scratch and is overwritten by the next chunk/request.
+                    hipMemcpyAsync(d_dflash_cap_, b_dflash_cap + size_t(T - 1) * 5 * H,
+                                   size_t(5) * H * sizeof(float), hipMemcpyDeviceToDevice, ps);
+                }
             }
         }
 
@@ -5956,6 +6036,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             dfork_.pmi().add_tokens(token_ids.data() + offset, T);
 
         if (suffix_drafter_) suffix_drafter_->append_tokens(token_ids.data() + offset, T);
+        maybe_save_aligned_prefill_checkpoint(abs_end_pos, false);
 
         // On the final chunk, copy the last token's R[4, H] into d_R_ and run LM Head -> Argmax/Sample!
         if (offset + T >= n_tot) {
@@ -6453,14 +6534,16 @@ bool UkaEngine::load_dflash2(const std::string& dflash2_dir, int n_draft, std::s
     if (d_ban_mask_) dflash2_.set_ban_mask(d_ban_mask_, ban_penalty_);
     if (exl3_) {
         // Rebind the drafter's embedding gather + shared LM head to the EXL3
-        // BF16 table and Trellis matrix, and allocate the single-token capture
-        // buffer used by forward_token's hidden-state tap.
+        // BF16 table and Trellis matrix.
         if (!dflash2_.bind_exl3_main(static_cast<const uint16_t*>(w_token_embd_.ptr), w_output_.matrix, err)) {
             return false;
         }
-        if (!d_dflash_cap_ && !alloc_vram(d_dflash_cap_, size_t(5) * model_.config().embedding_length, vram_allocs_, err)) {
-            return false;
-        }
+    }
+    // Canonical single-token hidden-tap buffer. Prefill/verify copy the last
+    // committed row here as well, making it persistent DFlash2 state rather
+    // than per-path scratch; checkpoints snapshot and restore it.
+    if (!d_dflash_cap_ && !alloc_vram(d_dflash_cap_, size_t(5) * model_.config().embedding_length, vram_allocs_, err)) {
+        return false;
     }
 
     // Build cjk64k gathered draft vocabulary (65,536 rows: ASCII/English/code + Kana + JIS X 0213 + control tokens)!
@@ -9104,6 +9187,11 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
                                    5 * static_cast<int>(model_.config().embedding_length),
                                    v_tree_gather_, ps);
     if (!dflash2_.commit_context(v_tree_gather_, n_keep, pos0, ps, err)) return false;
+    if (d_dflash_cap_) {
+        const size_t row_elems = size_t(5) * model_.config().embedding_length;
+        hipMemcpyAsync(d_dflash_cap_, v_tree_gather_ + size_t(n_keep - 1) * row_elems,
+                       row_elems * sizeof(float), hipMemcpyDeviceToDevice, ps);
+    }
 
     if (prof) {
         hipStreamSynchronize(ps);
@@ -9362,6 +9450,11 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
 
         if (dflash2_.is_loaded() && !dflash2_.commit_context(v_dflash_cap_, n_keep, pos0, ps, err)) {
             return false;
+        }
+        if (dflash2_.is_loaded() && d_dflash_cap_) {
+            const size_t row_elems = size_t(5) * model_.config().embedding_length;
+            hipMemcpyAsync(d_dflash_cap_, v_dflash_cap_ + size_t(n_keep - 1) * row_elems,
+                           row_elems * sizeof(float), hipMemcpyDeviceToDevice, ps);
         }
         if (prof) {
             hipStreamSynchronize(ps);

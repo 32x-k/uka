@@ -5,6 +5,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <random>
 #include <span>
@@ -166,6 +167,26 @@ public:
     bool opt_enabled() const { return opt_enabled_; }
     void set_opt_enabled(bool v) { opt_enabled_ = v; }
     int  committed_hi() const { return ctx_next_; }
+    void set_committed_hi(int v) { ctx_next_ = v; }
+
+    // Persistent context-state accessors used by the exact-prefix checkpoint.
+    // The ring contents are immutable checkpoint inputs/outputs only; callers
+    // must not mutate them during normal drafting.
+    static constexpr size_t kRingElemsPerTensor =
+        static_cast<size_t>(kNumKVHeads) * kSlidingWindow * kHeadDim;
+    static constexpr size_t kRingBytesPerTensor = kRingElemsPerTensor * sizeof(__half);
+    const __half* ring_k(int layer) const {
+        return (layer >= 0 && layer < kNumLayers) ? layers_[layer].ring_k : nullptr;
+    }
+    const __half* ring_v(int layer) const {
+        return (layer >= 0 && layer < kNumLayers) ? layers_[layer].ring_v : nullptr;
+    }
+    __half* ring_k(int layer) {
+        return (layer >= 0 && layer < kNumLayers) ? layers_[layer].ring_k : nullptr;
+    }
+    __half* ring_v(int layer) {
+        return (layer >= 0 && layer < kNumLayers) ? layers_[layer].ring_v : nullptr;
+    }
 
     // Leading-row skip for a capture/commit range: rows[0..rows) at absolute
     // positions [start_pos, start_pos+rows); rows below win_floor are dead work.

@@ -574,6 +574,10 @@ int run_http_server(UkaEngine& engine, const ServerConfig& cfg) {
         if (const JsonVal* v = root.get("stream"); v && v->type == JsonVal::Bool) {
             stream = v->bval;
         }
+        bool return_token_ids = false;
+        if (const JsonVal* v = root.get("return_token_ids"); v && v->type == JsonVal::Bool) {
+            return_token_ids = v->bval;
+        }
         const JsonVal* stream_options = root.get("stream_options");
         const JsonVal* include_usage = stream_options ? stream_options->get("include_usage") : nullptr;
         const bool stream_include_usage = include_usage && include_usage->type == JsonVal::Bool && include_usage->bval;
@@ -623,11 +627,14 @@ int run_http_server(UkaEngine& engine, const ServerConfig& cfg) {
         auto t_pf1 = std::chrono::steady_clock::now();
         const double pf_ms = std::chrono::duration<double, std::milli>(t_pf1 - t_pf0).count();
 
-        // Explicit ("checkpoint_key") or env-gated (UKA_CKPT_AUTOSAVE=1) RAM snapshot
-        // of the post-prefill state. next_tok is stored as the exact-match hint.
+        // Explicit ("checkpoint_key") or env-gated RAM snapshot of the
+        // post-prefill state. UKA_PREFIX_CHECKPOINT=1 is the feature-level
+        // opt-in; UKA_CKPT_AUTOSAVE=1 remains as the narrower legacy alias.
+        // next_tok is stored as the exact-match hint.
         static const bool ckpt_autosave = []() {
             const char* e = std::getenv("UKA_CKPT_AUTOSAVE");
-            return e && e[0] == '1';
+            const char* p = std::getenv("UKA_PREFIX_CHECKPOINT");
+            return (e && e[0] == '1') || (p && p[0] == '1');
         }();
         if (!ckpt_key.empty() || ckpt_autosave) {
             std::string ck_err;
@@ -651,6 +658,8 @@ int run_http_server(UkaEngine& engine, const ServerConfig& cfg) {
 
         auto t_dec0 = std::chrono::steady_clock::now();
         int generated = 0;
+        int spec_steps = 0, spec_drafts = 0, spec_accepted = 0;
+        std::vector<int32_t> generated_ids;
         std::string full_text;
         std::string pending_utf8;
         std::string finish_reason = "length";
@@ -692,17 +701,22 @@ int run_http_server(UkaEngine& engine, const ServerConfig& cfg) {
             while (generated < max_tokens && client_alive) {
                 if (next_tok == eos_id) { finish_reason = "stop"; break; }
                 ++generated;
+                generated_ids.push_back(next_tok);
                 if (!emit_piece(engine.tokenizer().decode(next_tok))) break;
                 if (generated >= max_tokens) break;
 
                 std::vector<int32_t> batch_out;
                 int nd = 0, na = 0;
                 if (!engine.speculative_step(next_tok, batch_out, nd, na, err)) break;
+                ++spec_steps;
+                spec_drafts += nd;
+                spec_accepted += na;
 
                 bool stop_now = false;
                 for (size_t j = 0; j + 1 < batch_out.size() && generated < max_tokens; ++j) {
                     if (batch_out[j] == eos_id) { finish_reason = "stop"; stop_now = true; break; }
                     ++generated;
+                    generated_ids.push_back(batch_out[j]);
                     if (!emit_piece(engine.tokenizer().decode(batch_out[j]))) { stop_now = true; break; }
                 }
                 if (stop_now) break;
@@ -712,6 +726,7 @@ int run_http_server(UkaEngine& engine, const ServerConfig& cfg) {
             for (int step = 0; step < max_tokens && client_alive; ++step) {
                 if (next_tok == eos_id) { finish_reason = "stop"; break; }
                 ++generated;
+                generated_ids.push_back(next_tok);
                 if (!emit_piece(engine.tokenizer().decode(next_tok))) break;
                 if (step + 1 < max_tokens) {
                     int32_t cur = next_tok;
@@ -726,12 +741,21 @@ int run_http_server(UkaEngine& engine, const ServerConfig& cfg) {
 
         char tbuf[256];
         std::snprintf(tbuf, sizeof(tbuf),
-                      "{\"prefill_ms\":%.1f,\"decode_ms\":%.1f,\"tok_per_sec\":%.2f,\"cache_hit_tokens\":%d}",
-                      pf_ms, dec_ms, tok_s, cache_hit);
+                      "{\"prefill_ms\":%.1f,\"decode_ms\":%.1f,\"tok_per_sec\":%.2f,\"cache_hit_tokens\":%d,\"spec_steps\":%d,\"spec_drafts\":%d,\"spec_accepted\":%d}",
+                      pf_ms, dec_ms, tok_s, cache_hit, spec_steps, spec_drafts, spec_accepted);
         const std::string usage =
             "{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
             ",\"completion_tokens\":" + std::to_string(generated) +
             ",\"total_tokens\":" + std::to_string(prompt_tokens + generated) + "}";
+        std::string token_ids_json;
+        if (return_token_ids) {
+            token_ids_json = ",\"token_ids\":[";
+            for (size_t i = 0; i < generated_ids.size(); ++i) {
+                if (i) token_ids_json += ',';
+                token_ids_json += std::to_string(generated_ids[i]);
+            }
+            token_ids_json += ']';
+        }
 
         if (stream && client_alive) {
             if (!pending_utf8.empty()) {
@@ -757,18 +781,10 @@ int run_http_server(UkaEngine& engine, const ServerConfig& cfg) {
                 ",\"model\":\"" + json_escape(cfg.model_id) +
                 "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" +
                 json_escape(full_text) + "\"},\"finish_reason\":\"" + finish_reason +
-                "\"}],\"usage\":" + usage + ",\"timings\":" + tbuf + "}";
+                "\"}],\"usage\":" + usage + ",\"timings\":" + tbuf + token_ids_json + "}";
             send_http_json(cfd, 200, "OK", resp);
         }
 
-        // UKA_CKPT_AUTOSAVE=1: also snapshot prompt+generated state so the next
-        // multi-turn request prefix-matches (committed tokens = prompt + reply).
-        if (ckpt_autosave && client_alive) {
-            std::string ck_err;
-            if (!engine.save_checkpoint("", ck_err, next_tok, !vis_injs.empty())) {
-                std::fprintf(stderr, "[uka-server] checkpoint save failed: %s\n", ck_err.c_str());
-            }
-        }
 
         std::fprintf(stderr, "[uka-server] #%llu POST /v1/chat/completions | prompt=%d (cache_hit=%d) | gen=%d | pf=%.0fms | dec=%.2f tok/s | stream=%d\n",
                      static_cast<unsigned long long>(req_seq), prompt_tokens, cache_hit, generated, pf_ms, tok_s, stream ? 1 : 0);
