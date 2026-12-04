@@ -46,6 +46,8 @@ int main(int argc, char** argv) {
     std::string token_ids_out;
     std::string dfly2_dir;
     std::string dfly2_load_dir;
+    const char* max_batch_env = std::getenv("UKA_HTTP_MAX_BATCH");
+    int max_batch_size = max_batch_env ? std::atoi(max_batch_env) : 1;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -93,11 +95,16 @@ int main(int argc, char** argv) {
         else if (a == "--repeat-penalty" && i + 1 < argc) sampling.repeat_penalty = static_cast<float>(std::atof(argv[++i]));
         else if (a == "--seed" && i + 1 < argc) sampling.seed = static_cast<uint64_t>(std::strtoull(argv[++i], nullptr, 10));
         else if (a == "--serve" && i + 1 < argc) serve_addr = argv[++i];
+        else if (a == "--max-batch-size" && i + 1 < argc) max_batch_size = std::atoi(argv[++i]);
         else if (a == "--token-ids-out" && i + 1 < argc) token_ids_out = argv[++i];
         else if (a == "--export-dfly2" && i + 1 < argc) dfly2_dir = argv[++i];
         else if (a == "--dfly2" && i + 1 < argc) dfly2_load_dir = argv[++i];
     }
 
+    if (max_batch_size < 1 || max_batch_size > 4) {
+        std::fprintf(stderr, "--max-batch-size / UKA_HTTP_MAX_BATCH must be in the range 1..4\n");
+        return 1;
+    }
     if (calibrate_tree_evict) {
         if (bench_prefill == 0) bench_prefill = 8192;
         if (tree_nodes == 0) tree_nodes = 8;
@@ -225,6 +232,7 @@ int main(int argc, char** argv) {
         }
         scfg.default_sampling = sampling;
         scfg.default_max_tokens = std::max(max_tokens, 512);
+        scfg.max_batch_size = max_batch_size;
         return uka::run_http_server(engine, scfg);
     }
 

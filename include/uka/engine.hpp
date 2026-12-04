@@ -134,6 +134,7 @@ public:
     bool forward_batch_plain(const std::vector<BatchReq>& requests,
                              std::vector<int32_t>& next_tokens, std::string& err);
     bool reset_batch_slot(std::size_t slot, std::string& err);
+    bool plain_batch_capable() const;
     // Copy the current legacy sequence state into a slot, replacing its contents.
     bool seed_batch_slot(std::size_t slot, std::string& err);
 

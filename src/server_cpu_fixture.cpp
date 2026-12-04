@@ -1,7 +1,11 @@
 #include "uka/server.hpp"
 
 #include <cstdio>
+#include <array>
 #include <cstdlib>
+#include <chrono>
+#include <fstream>
+#include <thread>
 
 namespace uka {
 
@@ -23,16 +27,61 @@ static void print_ids(const std::vector<int32_t>& ids) {
     std::fflush(stdout);
 }
 
+namespace {
+int single_steps = 0;
+std::array<int, kPlainBatchSlots> batch_steps{};
+
+void decode_delay() {
+    if (const char* value = std::getenv("UKA_FIXTURE_DECODE_DELAY_MS")) {
+        const int ms = std::atoi(value);
+        if (ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    }
+}
+
+void record_batch_width(std::size_t width) {
+    if (const char* path = std::getenv("UKA_FIXTURE_BATCH_STATS")) {
+        std::ofstream out(path, std::ios::app);
+        out << width << '\n';
+    }
+}
+} // namespace
+
 void UkaEngine::set_sampling(const SamplingParams&) {}
 bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& ids, int32_t& next,
                                      int& cache_hit, std::string&, const std::vector<VisionInjection>*) {
     print_ids(ids);
+    single_steps = 0;
+    batch_steps.fill(0);
     next = tok_.encode("A").at(0);
     cache_hit = 2;
     return true;
 }
-bool UkaEngine::forward_token(int32_t, int32_t& next, std::string&, bool) {
-    next = tok_.eos_id();
+bool UkaEngine::forward_token(int32_t token, int32_t& next, std::string&, bool) {
+    decode_delay();
+    ++single_steps;
+    next = single_steps >= 4 ? tok_.eos_id() : token + 1;
+    return true;
+}
+bool UkaEngine::plain_batch_capable() const { return true; }
+bool UkaEngine::seed_batch_slot(std::size_t slot, std::string&) {
+    if (slot < batch_steps.size()) batch_steps[slot] = 0;
+    return true;
+}
+bool UkaEngine::reset_batch_slot(std::size_t slot, std::string&) {
+    if (slot < batch_steps.size()) batch_steps[slot] = 0;
+    return true;
+}
+bool UkaEngine::forward_batch_plain(const std::vector<BatchReq>& requests,
+                                    std::vector<int32_t>& next_tokens, std::string&) {
+    decode_delay();
+    record_batch_width(requests.size());
+    next_tokens.clear();
+    next_tokens.reserve(requests.size());
+    for (const BatchReq& req : requests) {
+        if (req.slot >= batch_steps.size()) return false;
+        const int steps = ++batch_steps[req.slot];
+        next_tokens.push_back(steps >= 4 ? tok_.eos_id() : req.token_id + 1);
+    }
     return true;
 }
 bool UkaEngine::save_checkpoint(const std::string&, std::string&, int32_t, bool, bool) { std::abort(); }
@@ -77,5 +126,6 @@ int main(int argc, char** argv) {
     uka::ServerConfig cfg;
     cfg.host = "127.0.0.1";
     cfg.port = std::atoi(argv[2]);
+    if (const char* mb = std::getenv("UKA_HTTP_MAX_BATCH")) cfg.max_batch_size = std::atoi(mb);
     return uka::run_http_server(engine, cfg);
 }

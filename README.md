@@ -28,7 +28,7 @@ No external inference, BLAS, HTTP, JSON, or SYCL libraries required.
 - **Native HIP Vision Encoder (`--mmproj` / `--image`)**: 27-layer Qwen3-VL ViT + 2D Vision RoPE + 2×2 Spatial Patch Merger (`450.5 MiB UKA_Q8`), supporting PPM natively and PNG/JPEG/WebP via `ffmpeg`, plus OpenAI `image_url` (base64).
 - **Chinese Token Filter**: `--ban-zh` (soft `-8.0`), `--ban-zh-hard` (`-inf`), `--ban-zh-jis2013` (JIS X 0213:2004).
 - **Sampling & Multi-turn Prefix Cache**: `--temp`, `--top-p`, `--top-k`, `--repeat-penalty`, `--seed`, automatic KV+GDN+PLE prefix reuse.
-- **OpenAI-Compatible HTTP/SSE Server (`--serve`)**: Raw POSIX sockets (`GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, SSE streaming, CORS, graceful `SIGINT`/`SIGTERM` shutdown), thinking-off via `chat_template_kwargs.enable_thinking=false` or `reasoning_effort="none"`, and final `stream=true` SSE chunk output with `timings` (always) + `usage` (when `stream_options.include_usage=true`).
+- **OpenAI-Compatible HTTP/SSE Server (`--serve`)**: Raw POSIX sockets (`GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`, SSE streaming, CORS, graceful `SIGINT`/`SIGTERM` shutdown), optional 2–4 way continuous batching, thinking-off via `chat_template_kwargs.enable_thinking=false` or `reasoning_effort="none"`, and final `stream=true` SSE chunk output with `timings` (always) + `usage` (when `stream_options.include_usage=true`).
 - **Offline Expert Placement Evaluator**: `--expert-trace <csv>` (zero overhead when disabled) + `tools/expert_oracle.py`.
 
 ---
@@ -96,6 +96,8 @@ cmake --build build -j16
   --ban-zh --kv-int8 --hot-experts 150 --max-seq 131072 \
   --serve 0.0.0.0:8080
 ```
+
+HTTP batching is opt-in with `--max-batch-size 4` (or `UKA_HTTP_MAX_BATCH=4`; valid range 1–4, default 1). A value of 1 preserves the serialized single-request server. With batching enabled, an isolated request still uses the normal single-request decode path (including speculative decoding when configured). Concurrent greedy EXL3/INT8-KV requests are prefilled into independent slots and decoded together with `forward_batch_plain`; sampling requests that need host sampling are serialized rather than batched, so their parameters remain independent and exact.
 
 ### 2. EXL3 + DForkTree + EVICT Adaptive Tree Inference
 ```bash

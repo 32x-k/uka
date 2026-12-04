@@ -11,10 +11,11 @@ struct ServerConfig {
     std::string model_id = "qwen3.8-flash-next";
     SamplingParams default_sampling{};
     int default_max_tokens = 2048;
+    int max_batch_size = 1;
 };
 
 // Zero-dependency POSIX-socket OpenAI-compatible HTTP server
-// Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions (SSE stream + JSON + Multi-turn Prefix Cache)
+// Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions and /v1/completions (SSE stream + JSON + Multi-turn Prefix Cache)
 int run_http_server(UkaEngine& engine, const ServerConfig& cfg);
 
 } // namespace uka

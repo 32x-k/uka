@@ -4118,10 +4118,14 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
     return true;
 }
 
-bool UkaEngine::supports_plain_batch() const {
+bool UkaEngine::plain_batch_capable() const {
     return exl3_ && kv_int8_ && s_m1_router_history_ && w_output_.matrix.valid() &&
-           !use_host_sampling() && !has_speculator() && !dfly2_exporter_ &&
-           !expert_aware_ && !state_dump_enabled() && !std::getenv("UKA_PROF");
+           !dfly2_exporter_ && !expert_aware_ &&
+           !state_dump_enabled() && !std::getenv("UKA_PROF");
+}
+
+bool UkaEngine::supports_plain_batch() const {
+    return plain_batch_capable() && !use_host_sampling();
 }
 
 void UkaEngine::free_plain_batch() {

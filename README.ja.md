@@ -22,7 +22,7 @@ uka はデュアル AMD GPU ワークステーション向けに設計した外�
 - O(N log N) 高速 BPE トークナイザ: 16K を 12.7 ms（2,680 倍）、32K を 38.9 ms（4,793 倍）、128K を 218.7 ms（0.22 秒、約 14,000 倍）でトークナイズします。
 - INT8 KV キャッシュ（`--kv-int8`）: 32 要素ブロックごとの対称 INT8 KV と raw INT8 LDS および `__builtin_amdgcn_sudot4` FlashDecoding により、128K KV の VRAM 使用量を 3.00 GiB から 1.59 GiB へ半減します。
 - Native HIP Vision エンコーダ（`--mmproj` / `--image`）: 27 層 Qwen3-VL ViT、2D Vision RoPE、2×2 Spatial Patch Merger（`450.5 MiB UKA_Q8`）を備え、PPM にネイティブ対応し、PNG/JPEG/WebP は `ffmpeg` 経由、OpenAI `image_url`（base64）にも対応します。
-- OpenAI 互換 HTTP/SSE サーバー（`--serve`）と生成制御: Raw POSIX ソケットで `GET /health`、`GET /v1/models`、`POST /v1/chat/completions`、SSE ストリーミング、CORS、`SIGINT`/`SIGTERM` による安全な終了に対応し、`chat_template_kwargs.enable_thinking=false` や `reasoning_effort="none"` による thinking-off、`stream=true` 最終 SSE チャンクへの `timings`（常時）と `usage`（`stream_options.include_usage=true` 時）の出力、中国語フィルタ（`--ban-zh` / `--ban-zh-hard` / `--ban-zh-jis2013`）、サンプリング制御（`--temp`, `--top-p`, `--top-k`, `--repeat-penalty`, `--seed`）、マルチターン Prefix Cache を備えます。
+- OpenAI 互換 HTTP/SSE サーバー（`--serve`）と生成制御: Raw POSIX ソケットで `GET /health`、`GET /v1/models`、`POST /v1/chat/completions` と `POST /v1/completions`、SSE ストリーミング、CORS、`SIGINT`/`SIGTERM` による安全な終了に対応し、`chat_template_kwargs.enable_thinking=false` や `reasoning_effort="none"` による thinking-off、`stream=true` 最終 SSE チャンクへの `timings`（常時）と `usage`（`stream_options.include_usage=true` 時）の出力、中国語フィルタ（`--ban-zh` / `--ban-zh-hard` / `--ban-zh-jis2013`）、サンプリング制御（`--temp`, `--top-p`, `--top-k`, `--repeat-penalty`, `--seed`）、マルチターン Prefix Cache を備えます。
 - オフライン Expert 配置評価: 無効時オーバーヘッドゼロの `--expert-trace <csv>` と `tools/expert_oracle.py` により、ルーティング傾向をオフラインで評価できます。
 
 ## 実測ベンチマーク
@@ -85,6 +85,8 @@ cmake --build build -j16
   --ban-zh --kv-int8 --hot-experts 150 --max-seq 131072 \
   --serve 0.0.0.0:8080
 ```
+
+HTTP バッチングは `--max-batch-size 4`（または `UKA_HTTP_MAX_BATCH=4`。1〜4、既定 1）で有効化します。1 では従来どおり直列の単一リクエストサーバーです。バッチング有効時も、同時実行が 1 件だけのリクエストは従来の単一リクエスト decode 経路（speculative decoding 有効時も同じ）を使います。同時実行される greedy な EXL3/INT8-KV リクエストは独立スロットへ prefill され、`forward_batch_plain` でまとめて decode されます。host sampling が必要なリクエストはバッチせず直列化するため、sampling パラメータはリクエストごとに独立して正確に保たれます。
 
 ### 2. EXL3 + DForkTree + EVICT 適応ツリー推論
 
