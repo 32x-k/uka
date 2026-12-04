@@ -645,6 +645,10 @@ private:
     // Speculative Decoding state (MTP and/or DFlash2, allocated only when load_mtp()/load_dflash2() is called)
     MtpDrafter mtp_;
     DFlash2Drafter dflash2_;
+    // Hidden-tap rows use the loaded DFlash2 checkpoint's configured tap count.
+    // The DFly2-only fallback keeps the legacy five-slot 125B layout.
+    int spec_tap_count() const { return dflash2_.is_loaded() ? dflash2_.tap_count() : 5; }
+    int spec_tap_width(int target_hidden) const { return spec_tap_count() * target_hidden; }
     std::unique_ptr<SuffixDrafter> suffix_drafter_;
     static constexpr int kSuffixDraftLimit = 7;
     // BanditSpec online (drafter, draft_len) controller for the DFlash2/Suffix

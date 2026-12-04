@@ -1012,10 +1012,10 @@ void UkaEngine::record_m1_combine(float* residual) {
 
 void UkaEngine::record_dflash_hidden_tap(int layer, hipStream_t ps) {
     if (!d_dflash_cap_) return;
-    const int dslot = DFlash2Drafter::tap_slot_for_layer(layer);
+    const int dslot = dflash2_.tap_slot_for_layer(layer);
     if (dslot >= 0) {
         kernels::launch_dflash2_stream_mean(d_R_, d_dflash_cap_, 1,
-            static_cast<int>(model_.config().embedding_length), dslot, 5, ps);
+            static_cast<int>(model_.config().embedding_length), dslot, spec_tap_count(), ps);
     }
 }
 
@@ -3137,17 +3137,17 @@ bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int
         // are the last committed token's hidden-state input, not disposable
         // weights or batch scratch, so snapshot them as well when present.
         ck.dflash_ctx_next = dflash2_.committed_hi();
-        for (int l = 0; l < DFlash2Drafter::kNumLayers; ++l) {
+        for (int l = 0; l < dflash2_.num_layers(); ++l) {
             if (!dflash2_.ring_k(l) || !dflash2_.ring_v(l) ||
-                !snap("dflash2_ring_k[%d]", l, dflash2_.ring_k(l), DFlash2Drafter::kRingBytesPerTensor) ||
-                !snap("dflash2_ring_v[%d]", l, dflash2_.ring_v(l), DFlash2Drafter::kRingBytesPerTensor)) {
+                !snap("dflash2_ring_k[%d]", l, dflash2_.ring_k(l), dflash2_.ring_bytes_per_tensor()) ||
+                !snap("dflash2_ring_v[%d]", l, dflash2_.ring_v(l), dflash2_.ring_bytes_per_tensor())) {
                 err = "save_checkpoint: DFlash2 ring state incomplete";
                 return false;
             }
         }
         if (d_dflash_cap_ &&
             !snap("dflash2_hidden", -1, d_dflash_cap_,
-                  size_t(5) * cfg.embedding_length * sizeof(float))) {
+                  size_t(spec_tap_width(static_cast<int>(cfg.embedding_length))) * sizeof(float))) {
             return false;
         }
     }
@@ -3334,16 +3334,16 @@ bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::str
             err = "checkpoint missing DFlash2 committed-context metadata";
             return false;
         }
-        for (int l = 0; l < DFlash2Drafter::kNumLayers; ++l) {
+        for (int l = 0; l < dflash2_.num_layers(); ++l) {
             if (!dflash2_.ring_k(l) || !dflash2_.ring_v(l) ||
-                !load("dflash2_ring_k[%d]", l, dflash2_.ring_k(l), DFlash2Drafter::kRingBytesPerTensor) ||
-                !load("dflash2_ring_v[%d]", l, dflash2_.ring_v(l), DFlash2Drafter::kRingBytesPerTensor)) {
+                !load("dflash2_ring_k[%d]", l, dflash2_.ring_k(l), dflash2_.ring_bytes_per_tensor()) ||
+                !load("dflash2_ring_v[%d]", l, dflash2_.ring_v(l), dflash2_.ring_bytes_per_tensor())) {
                 return false;
             }
         }
         if (d_dflash_cap_ &&
             !load("dflash2_hidden", -1, d_dflash_cap_,
-                  size_t(5) * cfg.embedding_length * sizeof(float))) {
+                  size_t(spec_tap_width(static_cast<int>(cfg.embedding_length))) * sizeof(float))) {
             return false;
         }
         dflash2_.set_committed_hi(ck.dflash_ctx_next);
@@ -4035,9 +4035,9 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
         if (d_dflash_cap_) {
             // Same 5-tap stream-mean capture as the EXL3 branch above — feeds
             // the DFly2 student's tap fusion on non-EXL3 targets.
-            const int dslot = DFlash2Drafter::tap_slot_for_layer(l);
+            const int dslot = dflash2_.tap_slot_for_layer(l);
             if (dslot >= 0) {
-                kernels::launch_dflash2_stream_mean(d_R_, d_dflash_cap_, 1, H, dslot, 5, ps);
+                kernels::launch_dflash2_stream_mean(d_R_, d_dflash_cap_, 1, H, dslot, spec_tap_count(), ps);
             }
         }
         if (prof) { spin_wait(ps, ev_primary_); t_moe_wait += now_ms() - tp1; }
@@ -4722,7 +4722,7 @@ bool UkaEngine::ensure_prefill_scratch(int max_T, std::string& err) {
         !alloc_tmp(S.htok, max_pairs) ||
         !alloc_tmp(S.hw, max_pairs) ||
         !alloc_tmp(S.htasks, max_tasks) ||
-        (want_dflash && !alloc_tmp(S.dflash_cap, size_t(max_T) * 5 * H)) ||
+        (want_dflash && !alloc_tmp(S.dflash_cap, size_t(max_T) * size_t(spec_tap_width(H)))) ||
         (exl3_ && (!alloc_tmp(S.exl3_x, size_t(max_T) * cfg.ssm_inner_size) ||
                    !alloc_tmp(S.exl3_xr, max_pairs * cfg.embedding_length) ||
                    // Second rotated-x scratch for the fused gate+up stage.
@@ -4983,13 +4983,13 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
             }
             kernels::launch_gr_write_batch(p_R, p_sh_out, p_inj, pT, H, hc, ps);
             if (b_dflash_cap) {
-                const int dslot = DFlash2Drafter::tap_slot_for_layer(pl);
+                const int dslot = dflash2_.tap_slot_for_layer(pl);
                 if (dslot >= 0) {
                     const int rskip = DFlash2Drafter::window_tail_skip(pT, pos0 + poff, dflash_win_floor);
                     if (rskip < pT) {
                         kernels::launch_dflash2_stream_mean(p_R + size_t(rskip) * hc_dim,
-                                                            b_dflash_cap + size_t(poff + rskip) * 5 * H,
-                                                            pT - rskip, H, dslot, 5, ps);
+                                                            b_dflash_cap + size_t(poff + rskip) * size_t(spec_tap_width(H)),
+                                                            pT - rskip, H, dslot, spec_tap_count(), ps);
                     }
                 }
             }
@@ -5336,8 +5336,8 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                     // Preserve the last committed token's 5-tap hidden capture in
                     // the canonical decode buffer; the batched prefill buffer is
                     // scratch and is overwritten by the next chunk/request.
-                    hipMemcpyAsync(d_dflash_cap_, b_dflash_cap + size_t(T - 1) * 5 * H,
-                                   size_t(5) * H * sizeof(float), hipMemcpyDeviceToDevice, ps);
+                    hipMemcpyAsync(d_dflash_cap_, b_dflash_cap + size_t(T - 1) * size_t(spec_tap_width(H)),
+                                   size_t(spec_tap_width(H)) * sizeof(float), hipMemcpyDeviceToDevice, ps);
                 }
             }
         }
@@ -5770,15 +5770,15 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             if (pf_ev_scat_[g]) hipEventRecord(pf_ev_scat_[g], ps);
             pf_mark(pf_ev_scat_done);
             if (b_dflash_cap) {
-                const int dslot = DFlash2Drafter::tap_slot_for_layer(pending.layer);
+                const int dslot = dflash2_.tap_slot_for_layer(pending.layer);
                 if (dslot >= 0) {
                     const int rskip = DFlash2Drafter::window_tail_skip(pending.T, pos0 + pending.off,
                                                                      dflash_win_floor);
                     if (rskip < pending.T) {
                         kernels::launch_dflash2_stream_mean(
                             b_R + size_t(pending.off + rskip) * hc_dim,
-                            b_dflash_cap + size_t(pending.off + rskip) * 5 * H,
-                            pending.T - rskip, H, dslot, 5, ps);
+                            b_dflash_cap + size_t(pending.off + rskip) * size_t(spec_tap_width(H)),
+                            pending.T - rskip, H, dslot, spec_tap_count(), ps);
                     }
                 }
             }
@@ -6690,13 +6690,13 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             kernels::launch_add_fp32_to_fp32(f_sh_out, b_hot_out, fT * H, ps);
             kernels::launch_gr_write_batch(f_R, f_sh_out, f_inj, fT, H, hc, ps);
             if (b_dflash_cap) {
-                const int dslot = DFlash2Drafter::tap_slot_for_layer(l);
+                const int dslot = dflash2_.tap_slot_for_layer(l);
                 if (dslot >= 0) {
                     const int rskip = DFlash2Drafter::window_tail_skip(mT, m_pos0, dflash_win_floor);
                     if (rskip < mT) {
                         kernels::launch_dflash2_stream_mean(m_R + size_t(rskip) * hc_dim,
-                                                            b_dflash_cap + size_t(m0 + rskip) * 5 * H,
-                                                            mT - rskip, H, dslot, 5, ps);
+                                                            b_dflash_cap + size_t(m0 + rskip) * size_t(spec_tap_width(H)),
+                                                            mT - rskip, H, dslot, spec_tap_count(), ps);
                     }
                 }
             }
@@ -6727,8 +6727,8 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     // Preserve the last committed token's 5-tap hidden capture in
                     // the canonical decode buffer; the batched prefill buffer is
                     // scratch and is overwritten by the next chunk/request.
-                    hipMemcpyAsync(d_dflash_cap_, b_dflash_cap + size_t(T - 1) * 5 * H,
-                                   size_t(5) * H * sizeof(float), hipMemcpyDeviceToDevice, ps);
+                    hipMemcpyAsync(d_dflash_cap_, b_dflash_cap + size_t(T - 1) * size_t(spec_tap_width(H)),
+                                   size_t(spec_tap_width(H)) * sizeof(float), hipMemcpyDeviceToDevice, ps);
                 }
             }
         }
@@ -6974,11 +6974,11 @@ bool UkaEngine::init_verify_scratch(int graph_T, std::string& err) {
                 !alloc_v(v_gdn_h_[l],        size_t(max_T) * gdn_width_) ||
                 !alloc_v(v_gdn_gate_[l],     size_t(max_T) * cfg.ssm_time_step_rank) ||
                 !alloc_v(v_gdn_beta_[l],     size_t(max_T) * cfg.ssm_time_step_rank) ||
-                (exl3_ && !alloc_v(v_gdn_exp_[l], size_t(max_T) * 3 * cfg.ssm_inner_size))) {
+                !alloc_v(v_gdn_exp_[l], size_t(max_T) * 3 * cfg.ssm_inner_size)) {
                 free_verify_scratch();
                 return false;
             }
-        } else if (exl3_) {
+        } else {
             // Raw per-layer K/V for the tree commit's re-append: vb_kraw_/vb_vraw_
             // are layer-shared, so persisting per layer is required.
             if (!alloc_v(v_qsa_rk_[l], size_t(max_T) * cfg.head_count_kv * cfg.key_length) ||
@@ -6994,7 +6994,7 @@ bool UkaEngine::init_verify_scratch(int graph_T, std::string& err) {
     if (!alloc_v(ple_hist_snap_, size_t(hc_dim) * 9) ||
         !alloc_v(v_ple_norm_,    size_t(max_T) * hc_dim) ||
         !alloc_v(v_R_out_,       size_t(max_T) * hc_dim) ||
-        !alloc_v(v_dflash_cap_,  size_t(max_T) * 5 * H) ||
+        !alloc_v(v_dflash_cap_,  size_t(max_T) * size_t(spec_tap_width(H))) ||
         !alloc_v(mtp_R_chain_,   size_t(hc_dim)) ||
         !alloc_v(v_logits_,      size_t(max_T) * tok_.vocab_size()) ||
         !alloc_v(vb_toks_,       max_T) ||
@@ -7242,8 +7242,14 @@ bool UkaEngine::load_dflash2(const std::string& dflash2_dir, int n_draft, std::s
     dflash2_n_draft_ = std::max(1, std::min(15, n_draft));
     dflash2_burst_streak_ = 0;
     if (!dflash2_.load(dflash2_dir,
-                       w_token_embd_.ptr, w_output_.type, w_output_.ptr,
-                       static_cast<int>(tok_.vocab_size()), rt_.primary().id, err)) {
+                       w_token_embd_.ptr, w_token_embd_.type, w_output_.type, w_output_.ptr,
+                       static_cast<int>(tok_.vocab_size()), rt_.primary().id, err,
+                       static_cast<int>(model_.config().embedding_length))) {
+        return false;
+    }
+    dflash2_n_draft_ = std::min(dflash2_n_draft_, dflash2_.max_draft_tokens());
+    if (!exl3_ && w_token_embd_.type != TensorType::Q8_0 && w_token_embd_.type != TensorType::Q5_K) {
+        err = "DFlash2 GGUF embedding supports Q8_0 or Q5_K token_embd.weight";
         return false;
     }
     if (const char* dir = std::getenv("UKA_PREFIX_DISK_DIR"); dir && *dir) {
@@ -7261,7 +7267,7 @@ bool UkaEngine::load_dflash2(const std::string& dflash2_dir, int n_draft, std::s
     // Canonical single-token hidden-tap buffer. Prefill/verify copy the last
     // committed row here as well, making it persistent DFlash2 state rather
     // than per-path scratch; checkpoints snapshot and restore it.
-    if (!d_dflash_cap_ && !alloc_vram(d_dflash_cap_, size_t(5) * model_.config().embedding_length, vram_allocs_, err)) {
+    if (!d_dflash_cap_ && !alloc_vram(d_dflash_cap_, size_t(spec_tap_width(static_cast<int>(model_.config().embedding_length))), vram_allocs_, err)) {
         return false;
     }
 
@@ -7810,9 +7816,9 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
         kernels::launch_gr_write_batch(vb_R_, vb_sh_out_, vb_inj_, T, H, hc, ps);
         if (dflash2_.is_loaded() ||
             (dfly2_ckpt_.loaded && dfly2_ckpt_.cfg.has_tap_fusion)) {
-            const int dslot = DFlash2Drafter::tap_slot_for_layer(l);
+            const int dslot = dflash2_.tap_slot_for_layer(l);
             if (dslot >= 0) {
-                kernels::launch_dflash2_stream_mean(vb_R_, v_dflash_cap_, T, H, dslot, 5, ps);
+                kernels::launch_dflash2_stream_mean(vb_R_, v_dflash_cap_, T, H, dslot, spec_tap_count(), ps);
             }
         }
     }
@@ -8399,9 +8405,9 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
         dbg_dump_r("lin", l, "ffn", vb_R_, T, hc_dim, ps);
         if (dflash2_.is_loaded() ||
             (dfly2_ckpt_.loaded && dfly2_ckpt_.cfg.has_tap_fusion)) {
-            const int dslot = DFlash2Drafter::tap_slot_for_layer(l);
+            const int dslot = dflash2_.tap_slot_for_layer(l);
             if (dslot >= 0) {
-                kernels::launch_dflash2_stream_mean(vb_R_, v_dflash_cap_, T, H, dslot, 5, ps);
+                kernels::launch_dflash2_stream_mean(vb_R_, v_dflash_cap_, T, H, dslot, spec_tap_count(), ps);
             }
         }
     }
@@ -8595,8 +8601,11 @@ void UkaEngine::expert_note_accepted_idx(const int32_t* rows, const int32_t* tok
 }
 
 bool UkaEngine::set_tree_spec(int nodes, std::string& err) {
-    if (!exl3_)                { err = "--tree-spec requires an EXL3 model"; return false; }
-    if (!dflash2_.is_loaded()) { err = "--tree-spec requires --dflash2";     return false; }
+    if (!dflash2_.is_loaded()) { err = "--tree-spec requires --dflash2"; return false; }
+    if (!exl3_ && w_token_embd_.type != TensorType::Q8_0 && w_token_embd_.type != TensorType::Q5_K) {
+        err = "--tree-spec on GGUF requires a Q8_0 or Q5_K token embedding";
+        return false;
+    }
     const bool evict = tree_evict_requested();
     const auto set = evict ? tree_evict_set() : TreeEvictSet::Legacy;
     const char* pre_capture = std::getenv("UKA_TREE_PRECAPTURE");
@@ -8722,7 +8731,7 @@ bool UkaEngine::ensure_tree_scratch(std::string& err) {
         return false;
     }
     if (!alloc_v(v_ple_hist_, size_t(kMaxVerifyT) * hc_dim * 9)) { free_verify_scratch(); return false; }
-    if (!alloc_v(v_tree_gather_, size_t(kMaxVerifyT) * 5 * H)) { free_verify_scratch(); return false; }
+    if (!alloc_v(v_tree_gather_, size_t(kMaxVerifyT) * size_t(spec_tap_width(H)))) { free_verify_scratch(); return false; }
     tree_ready_ = true;
     return true;
 }
@@ -8830,6 +8839,14 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
     auto dense_mm = [&](const DeviceTensor& w, const float* x, float* y, int rows, int cols) {
         kernels::launch_gemv_batch(w.type, w.ptr, x, y, rows, cols, N, ps);
     };
+    // Projection dispatch shared by the tree body: EXL3 keeps the decode-identical
+    // fp16 Trellis GEMV path; GGUF uses the quantized dense kernels on the f32 row.
+    auto proj_mm = [&](const DeviceTensor& w, const float* x32, const __half* x16,
+                       float* y, int rows, int cols) -> bool {
+        if (exl3_) return exl3_mm(w, x16, y, N);
+        dense_mm(w, x32, y, rows, cols);
+        return true;
+    };
     auto spin_wait = [](hipStream_t st, hipEvent_t ev) {
         hipEventRecord(ev, st);
         while (hipEventQuery(ev) == hipErrorNotReady) _mm_pause();
@@ -8863,8 +8880,14 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
     const int32_t* d_posids = v_to_d0(vs_posids_);
     const int32_t* d_parent = v_to_d0(vs_parent_);
     const int32_t* d_ancmap = v_to_d0(vs_anc_path_);
-    launch_exl3_embed_batch_hc(static_cast<const uint16_t*>(w_token_embd_.ptr),
-                               to_d0(sh_toks), vb_R_, N, H, hc, ps);
+    if (exl3_) {
+        launch_exl3_embed_batch_hc(static_cast<const uint16_t*>(w_token_embd_.ptr),
+                                   to_d0(sh_toks), vb_R_, N, H, hc, ps);
+    } else if (w_token_embd_.type == TensorType::Q5_K) {
+        kernels::launch_embed_q5_k_to_hc_batch(w_token_embd_.ptr, to_d0(sh_toks), vb_R_, N, H, hc, ps);
+    } else {
+        kernels::launch_embed_q8_0_to_hc_batch(w_token_embd_.ptr, to_d0(sh_toks), vb_R_, N, H, hc, ps);
+    }
 
     const bool moe_grouped = !std::getenv("UKA_EXL3_MOE_PERTOKEN");
     std::vector<int32_t> b_head_vec(size_t(n_exp) * 32, -1);
@@ -8959,13 +8982,13 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
             // Raw K/V persist into per-layer buffers (v_qsa_rk_/v_qsa_rv_) so the
             // commit can re-append the accepted path for this layer — vb_kraw_
             // is shared across layers and would only hold the last layer's rows.
-            if (!exl3_mm(lw.attn_k, e_x, v_qsa_rk_[l], N) || !exl3_mm(lw.attn_v, e_x, v_qsa_rv_[l], N)) return false;
-            if (!exl3_mm(lw.attn_q, e_x, vb_qfull_, N)) return false;
+            if (!proj_mm(lw.attn_k, vb_mixed_, e_x, v_qsa_rk_[l], n_kv * hd, H) || !proj_mm(lw.attn_v, vb_mixed_, e_x, v_qsa_rv_[l], n_kv * hd, H)) return false;
+            if (!proj_mm(lw.attn_q, vb_mixed_, e_x, vb_qfull_, n_head * 2 * hd, H)) return false;
             const bool tree_index = kv_int8_ && decode_index_enabled_ && decode_index_valid_ && lw.has_indexer &&
                                     idx_k_cache_[l] && v_idx_qk_[l] && v_idx_q16_ && v_idx_tiles_;
             const int idx_top_k = std::min(64, int(cfg.indexer_top_k / 32));
             if (tree_index) {
-                if (!exl3_mm(lw.idx_q_proj, e_x, v_idx_qk_[l], N)) return false;
+                if (!proj_mm(lw.idx_q_proj, vb_mixed_, e_x, v_idx_qk_[l], static_cast<int>((cfg.indexer_head_count + 1) * cfg.indexer_key_length), H)) return false;
                 kernels::launch_qsa_tree_idx_q_norm_rope(
                     v_idx_qk_[l], static_cast<const float*>(lw.idx_q_norm.ptr), v_idx_q16_,
                     static_cast<int>(cfg.rope_dim), d_posids, cfg.rope_freq_base, eps, N, ps);
@@ -9107,7 +9130,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                 }
                 std::fprintf(stderr, "\n");
             }
-            if (!exl3_mm(lw.attn_output, e_x, vb_bout_, N)) return false;
+            if (!proj_mm(lw.attn_output, vb_attn_, e_x, vb_bout_, H, n_head * hd)) return false;
         } else {
             // Single-pass tree GDN: each kernel launch covers all N nodes in
             // topological (node) order; node n reads its parent's staged
@@ -9121,12 +9144,29 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
             float* cv_stag = st_stag + size_t(kMaxVerifyT) * st_elems;
             static const bool tree_gdn_seq  = std::getenv("UKA_TREE_GDN_SEQ") != nullptr;
             static const bool tree_gdn_fuse = std::getenv("UKA_GDN_DECODE_FUSE") != nullptr;
-            const bool fuse_ok = tree_gdn_fuse && !tree_gdn_seq && Sd_l == 128 &&
+            // GGUF TreeWy: closed-form triangular tree recurrence. It avoids
+            // materializing every node's [h_v,S,S] state while preserving the
+            // exact accepted-path commit contract. EXL3 keeps the legacy
+            // bit-identical topological scan below.
+            const bool use_treewy = !exl3_ && Sd_l == 128 && (h_v == 32 || h_v == 48) &&
+                                    gdn_width_ == (2 * h_k + h_v) * Sd_l;
+            const bool fuse_ok = !use_treewy && tree_gdn_fuse && !tree_gdn_seq && Sd_l == 128 &&
                                  (h_v % h_k) == 0 && gdn_width_ == (2 * h_k + h_v) * Sd_l &&
                                  vb_gdn_ctr_ != nullptr;
             const bool fuse_output = fuse_ok && gdn_decode_fuse_io() &&
                                      !std::getenv("UKA_TREE_ADUMP");
-            if (!fuse_ok) {
+            if (use_treewy) {
+                // GGUF alpha/beta projections are quantized tensors, unlike the
+                // F32 EXL3 fused projection. Transform them with the same
+                // softplus/sigmoid kernel as the linear GGUF verify path.
+                dense_mm(lw.ssm_alpha, vb_mixed_, vb_alpha_, h_v, H);
+                dense_mm(lw.ssm_beta,  vb_mixed_, vb_beta_,  h_v, H);
+                kernels::launch_gdn_chunk_alpha_beta_gate(vb_alpha_, static_cast<const float*>(lw.ssm_dt_bias.ptr),
+                                                          static_cast<const float*>(lw.ssm_a.ptr), vb_beta_, vb_ggate_,
+                                                          N, h_v, ps);
+                hipMemcpyAsync(v_gdn_gate_[l], vb_ggate_, size_t(N) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps);
+                hipMemcpyAsync(v_gdn_beta_[l], vb_beta_,  size_t(N) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps);
+            } else if (!fuse_ok) {
                 kernels::launch_gdn_fused_ab_gate_batch(static_cast<const float*>(lw.ssm_alpha.ptr),
                                                         static_cast<const float*>(lw.ssm_beta.ptr),
                                                         static_cast<const float*>(lw.ssm_dt_bias.ptr),
@@ -9137,11 +9177,11 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                 hipMemcpyAsync(v_gdn_gate_[l], vb_ggate_, size_t(N) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps);
                 hipMemcpyAsync(v_gdn_beta_[l], vb_beta_,  size_t(N) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps);
             }
-            if (!exl3_mm(lw.attn_gate, e_x, vb_z_, N)) return false;
+            if (!proj_mm(lw.attn_gate, vb_mixed_, e_x, vb_z_, V, H)) return false;
             // The QKV GEMV writes the conv-input rows directly: the old
             // vb_qkv_ -> v_gdn_qkv_ copy is unnecessary since nothing else
             // consumes vb_qkv_.
-            if (!exl3_mm(lw.attn_qkv, e_x, v_gdn_qkv_[l], N)) return false;
+            if (!proj_mm(lw.attn_qkv, vb_mixed_, e_x, v_gdn_qkv_[l], gdn_width_, H)) return false;
             if (fuse_ok) {
                 // Fused: conv+silu+L2 + expanded-layout writes + fused
                 // alpha/beta GEMV + gate/beta persist + done_ctr reset in a
@@ -9158,6 +9198,13 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                     static_cast<const float*>(lw.ssm_a.ptr),
                     v_gdn_gate_[l], v_gdn_beta_[l], vb_gdn_ctr_,
                     N, gdn_width_, h_k, h_v, eps, ps);
+            } else if (use_treewy) {
+                float* tw_u = v_gdn_exp_[l];
+                float* tw_scratch = tw_u + size_t(N) * V;
+                kernels::launch_treewy_gdn_verify(spec, v_gdn_h_[l], v_gdn_gate_[l], v_gdn_beta_[l],
+                    parity_pool_ ? gdn_state_base(l) : gdn_state_[l], vb_z_,
+                    static_cast<const float*>(lw.ssm_norm.ptr), tw_scratch, tw_u, vb_y_,
+                    eps, ps, h_v);
             } else if (tree_gdn_seq) {
                 for (int n = 0; n < N; ++n) {
                     const int par = spec.parent[n];
@@ -9168,6 +9215,11 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                                                      static_cast<const float*>(lw.ssm_conv1d.ptr),
                                                      vb_h_ + size_t(n) * gdn_width_, gdn_width_, h_k, Sd_l, eps, ps);
                 }
+            } else if (use_treewy) {
+                kernels::launch_treewy_conv(spec,
+                    parity_pool_ ? gdn_conv_base(l) : gdn_conv_state_[l],
+                    v_gdn_qkv_[l], static_cast<const float*>(lw.ssm_conv1d.ptr),
+                    v_gdn_h_[l], eps, ps, h_v);
             } else {
                 kernels::launch_gdn_conv_silu_l2_tree(
                     parity_pool_ ? gdn_conv_base(l) : gdn_conv_state_[l],
@@ -9175,7 +9227,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                     static_cast<const float*>(lw.ssm_conv1d.ptr),
                     vb_h_, d_parent, gdn_width_, h_k, Sd_l, eps, N, ps);
             }
-            if (!fuse_ok) {
+            if (!fuse_ok && !use_treewy) {
                 launch_exl3_expand_qk_batch(vb_h_, v_gdn_exp_[l], h_k, h_v, Sd_l, N, gdn_width_, size_t(Cexp), ps);
                 hipMemcpy2DAsync(v_gdn_exp_[l] + 2 * V, size_t(Cexp) * sizeof(float), vb_h_ + 2 * qk,
                                  size_t(gdn_width_) * sizeof(float), size_t(V) * sizeof(float), N, hipMemcpyDeviceToDevice, ps);
@@ -9264,7 +9316,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                 std::fprintf(stderr, "]\n");
             }
             if (!fuse_output) kernels::launch_f32_to_fp16_batch(vb_y_, e_x, N * V, ps);
-            if (!exl3_mm(lw.ssm_out, e_x, vb_bout_, N)) return false;
+            if (!proj_mm(lw.ssm_out, vb_y_, e_x, vb_bout_, H, V)) return false;
         }
         kernels::launch_gr_write_batch(vb_R_, vb_bout_, vb_inj_, N, H, hc, ps);
 
@@ -9279,18 +9331,123 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         kernels::launch_router_top10_batch(vb_rlogits_, v_to_d0(vs_rids_), v_to_d0(vs_rw_),
                                            N, n_exp, k_used, ps);
 
+        if (!exl3_) {
+            // GGUF grouped experts consume the same quantized row batch as the
+            // linear verify path. Stage it before ev_primary_ so the host sync
+            // below also covers these tiny D2H copies.
+            kernels::launch_quantize_q8_1(vb_mixed_, vb_xq8_1_, N * H, ps);
+            hipMemcpyAsync(vs_x_q8_1_, vb_xq8_1_, size_t(N) * (H / 32) * sizeof(BlockQ8_1), hipMemcpyDeviceToHost, ps);
+            // Keep the fp16 fallback input valid for every mixed-quantization
+            // combination; the grouped fast path still uses q8_1 when eligible.
+            hipMemcpyAsync(vs_x_fp16_, vb_xfp16_, size_t(N) * H * sizeof(__half), hipMemcpyDeviceToHost, ps);
+        }
         // ev_primary_ covers rids/rw *and* the vb_xfp16_ rows, so after the
         // host sync below a cold-side D2H on hs may pull x directly.
         hipEventRecord(ev_primary_, ps);
         dense_mm(lw.hc_ffn_inject, vb_xn_, vb_inj_, hc, hc_dim);
-        if (!exl3_mm(lw.ffn_gate_shexp, vb_xfp16_, vb_sh_g_, N) || !exl3_mm(lw.ffn_up_shexp, vb_xfp16_, vb_sh_u_, N)) return false;
+        if (!proj_mm(lw.ffn_gate_shexp, vb_mixed_, vb_xfp16_, vb_sh_g_, FFN, H) || !proj_mm(lw.ffn_up_shexp, vb_mixed_, vb_xfp16_, vb_sh_u_, FFN, H)) return false;
         // The fused swiglu_fp16 is NOT bit-identical to swiglu+f32_to_fp16 in
         // practice — use the same unfused pair as the linear path.
         kernels::launch_swiglu(vb_sh_g_, vb_sh_u_, vb_sh_g_, N * FFN, ps);
         kernels::launch_f32_to_fp16_batch(vb_sh_g_, e_x, N * FFN, ps);
-        if (!exl3_mm(lw.ffn_down_shexp, e_x, vb_sh_out_, N)) return false;
+        if (!proj_mm(lw.ffn_down_shexp, vb_sh_g_, e_x, vb_sh_out_, H, FFN)) return false;
         kernels::launch_shared_gate_scale_batch(vb_mixed_, static_cast<const float*>(lw.ffn_gate_inp_shexp.ptr), vb_sh_out_, N, H, ps);
         hipEventSynchronize(ev_primary_);
+
+        if (!exl3_) {
+            // GGUF tree MoE: same grouped Q4_K/Q6_K/IQ4_XS expert kernels and
+            // hot/cold split as verify_tokens_batch, but node rows are tree nodes.
+            if (n_exp > 512 || max_pairs > 160) { err = "tree verify: unsupported GGUF expert geometry"; return false; }
+            int32_t gg_head[512];
+            int32_t gg_active[160], gg_next[160], gg_tok[160];
+            float gg_wt[160];
+            std::fill_n(gg_head, n_exp, -1);
+            int n_act = 0, n_pair = 0;
+            for (int t = 0; t < N; ++t) {
+                for (int j = 0; j < k_used; ++j) {
+                    const int eid = vs_rids_[t * k_used + j];
+                    const float w = vs_rw_[t * k_used + j];
+                    if (eid < 0 || eid >= n_exp) continue;
+                    ++expert_counts_[size_t(l) * n_exp + eid];
+                    if (expert_aware_) ea_node_sets_[t].set(eid);
+                    if (gg_head[eid] < 0) gg_active[n_act++] = eid;
+                    gg_tok[n_pair] = t;
+                    gg_wt[n_pair] = w;
+                    gg_next[n_pair] = gg_head[eid];
+                    gg_head[eid] = n_pair++;
+                }
+            }
+
+            int n_hot_g = 0, hot_p = 0, n_cold_g = 0, cold_p = 0;
+            vs_hot_meta_->hoff[0] = 0;
+            vs_coff_[0] = 0;
+            for (int ai = 0; ai < n_act; ++ai) {
+                const int eid = gg_active[ai];
+                const int slot = lw.hot_slot[eid];
+                if (slot >= 0) {
+                    vs_hot_meta_->hgate[n_hot_g] = static_cast<const uint8_t*>(lw.hot_gate_vram) + size_t(slot) * lw.exp_gate_stride;
+                    vs_hot_meta_->hup[n_hot_g]   = static_cast<const uint8_t*>(lw.hot_up_vram)   + size_t(slot) * lw.exp_up_stride;
+                    vs_hot_meta_->hdown[n_hot_g] = static_cast<const uint8_t*>(lw.hot_down_vram) + size_t(slot) * lw.exp_down_stride;
+                    for (int idx = gg_head[eid]; idx >= 0; idx = gg_next[idx]) {
+                        vs_hot_meta_->htok[hot_p] = gg_tok[idx];
+                        vs_hot_meta_->hw[hot_p]   = gg_wt[idx];
+                        ++hot_p;
+                    }
+                    vs_hot_meta_->hoff[++n_hot_g] = hot_p;
+                } else {
+                    vs_cgate_[n_cold_g] = static_cast<const uint8_t*>(lw.cold_gate_base) + size_t(eid) * lw.exp_gate_stride;
+                    vs_cup_[n_cold_g]   = static_cast<const uint8_t*>(lw.cold_up_base)   + size_t(eid) * lw.exp_up_stride;
+                    vs_cdown_[n_cold_g] = static_cast<const uint8_t*>(lw.cold_down_base) + size_t(eid) * lw.exp_down_stride;
+                    for (int idx = gg_head[eid]; idx >= 0; idx = gg_next[idx]) {
+                        vs_ctok_[cold_p] = gg_tok[idx];
+                        vs_cw_[cold_p]   = gg_wt[idx];
+                        ++cold_p;
+                    }
+                    vs_coff_[++n_cold_g] = cold_p;
+                }
+            }
+
+            if (n_cold_g > 0 && !rt_.has_helper()) {
+                err = "GGUF tree verify: cold experts require the helper device";
+                return false;
+            }
+            if (n_cold_g > 0) {
+                hipSetDevice(rt_.helper().id);
+                hipMemsetAsync(vc_out_f32_, 0, size_t(N) * H * sizeof(float), hs);
+                kernels::launch_grouped_moe_experts_t4_q8_1(
+                    lw.exp_gate_type, to_d1(vs_cgate_),
+                    lw.exp_up_type,   to_d1(vs_cup_),
+                    lw.exp_down_type, to_d1(vs_cdown_),
+                    to_d1(vs_coff_), to_d1(vs_ctok_), to_d1(vs_cw_),
+                    to_d1(vs_x_q8_1_), to_d1(vs_x_fp16_), vc_inter_, vc_out_f32_,
+                    n_cold_g, H, FFN, hs);
+                int8_t* vs_cold_q8 = reinterpret_cast<int8_t*>(vs_cold_fp16_);
+                __half* vs_cold_sc = reinterpret_cast<__half*>(vs_cold_q8 + size_t(N) * H);
+                kernels::launch_f32_to_q8_32_batch(vc_out_f32_, to_d1(vs_cold_q8), to_d1(vs_cold_sc), N * H, hs);
+                const uint32_t sync_seq = ++helper_sync_seq_;
+                hipStreamWriteValue32(hs, dev1_ptr(s_sync_flag_), sync_seq, 0);
+                hipSetDevice(rt_.primary().id);
+            }
+            if (n_hot_g > 0) {
+                hipMemcpyAsync(vb_hot_meta_, vs_hot_meta_, sizeof(VerifyHotMeta), hipMemcpyHostToDevice, ps);
+                hipMemsetAsync(vb_hot_out_, 0, size_t(N) * H * sizeof(float), ps);
+                kernels::launch_grouped_moe_experts_t4_q8_1(
+                    lw.exp_gate_type, vb_hot_meta_->hgate,
+                    lw.exp_up_type,   vb_hot_meta_->hup,
+                    lw.exp_down_type, vb_hot_meta_->hdown,
+                    vb_hot_meta_->hoff, vb_hot_meta_->htok, vb_hot_meta_->hw,
+                    vb_xq8_1_, vb_xfp16_, vb_hot_inter_, vb_hot_out_,
+                    n_hot_g, H, FFN, ps);
+                kernels::launch_add_fp32_to_fp32(vb_sh_out_, vb_hot_out_, N * H, ps);
+            }
+            if (n_cold_g > 0) {
+                hipStreamWaitValue32(ps, dev0_ptr(s_sync_flag_), helper_sync_seq_, hipStreamWaitValueGte);
+                int8_t* vs_cold_q8 = reinterpret_cast<int8_t*>(vs_cold_fp16_);
+                __half* vs_cold_sc = reinterpret_cast<__half*>(vs_cold_q8 + size_t(N) * H);
+                kernels::launch_q8_32_add_to_fp32(vb_sh_out_, to_d0(vs_cold_q8), to_d0(vs_cold_sc), N * H, ps);
+            }
+            kernels::launch_gr_write_batch(vb_R_, vb_sh_out_, vb_inj_, N, H, hc, ps);
+        } else {
 
         int tok_khot[kMaxVerifyT], tok_kcold[kMaxVerifyT];
         int n_hot_t = 0, n_cold_t = 0;
@@ -9474,12 +9631,13 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
             sh_flags[t] = (tok_khot[t] > 0 ? 1 : 0) | (tok_kcold[t] > 0 ? 2 : 0);
         kernels::launch_moe_combine_and_gr_write_batch(vb_sh_out_, hot16, cold16,
                                                        to_d0(sh_flags), vb_inj_, vb_R_, N, H, hc, ps);
+        }
         dbg_dump_r("tree", l, "ffn", vb_R_, N, hc_dim, ps);
         if (dflash2_.is_loaded() ||
             (dfly2_ckpt_.loaded && dfly2_ckpt_.cfg.has_tap_fusion)) {
-            const int dslot = DFlash2Drafter::tap_slot_for_layer(l);
+            const int dslot = dflash2_.tap_slot_for_layer(l);
             if (dslot >= 0) {
-                kernels::launch_dflash2_stream_mean(vb_R_, v_dflash_cap_, N, H, dslot, 5, ps);
+                kernels::launch_dflash2_stream_mean(vb_R_, v_dflash_cap_, N, H, dslot, spec_tap_count(), ps);
             }
         }
     }
@@ -9493,31 +9651,46 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
     dense_mm(w_out_hc_up_,   vb_lo_, vb_gate_hc_, hc_dim, hc_lr);
     kernels::launch_gr_pre_gated_batch_fp16(vb_xn_, vb_gate_hc_, vb_mixed_, e_x, N, H, hc, ps);
     bool fused_ok = false;
-    if (lmhead_verify_fused()) {
-        hist_flush(ps);
-        fused_ok = true;
-        for (int off = 0; off < N; off += 8) {
-            const int mm = std::min(8, N - off);
-            hipError_t st = launch_exl3_lmhead_argmax(
-                w_output_.matrix,
-                reinterpret_cast<const _Float16*>(e_x + size_t(off) * H), mm,
+    if (exl3_) {
+        if (lmhead_verify_fused()) {
+            hist_flush(ps);
+            fused_ok = true;
+            for (int off = 0; off < N; off += 8) {
+                const int mm = std::min(8, N - off);
+                hipError_t st = launch_exl3_lmhead_argmax(
+                    w_output_.matrix,
+                    reinterpret_cast<const _Float16*>(e_x + size_t(off) * H), mm,
+                    d_ban_mask_, ban_penalty_,
+                    (sampling_.repeat_penalty > 1.0f) ? d_tok_hist_ : nullptr,
+                    sampling_.repeat_penalty, v_to_d0(vs_preds_) + off, ps);
+                if (st == hipErrorNotSupported) { fused_ok = false; break; }
+                if (!exl3_status(st, err)) return false;
+            }
+        }
+        if (!fused_ok) {
+            for (int off = 0; off < N; off += 8) {
+                const int mm = std::min(8, N - off);
+                hipError_t st = launch_exl3_gemv_f16(w_output_.matrix,
+                                                     reinterpret_cast<const _Float16*>(e_x + size_t(off) * H),
+                                                     v_logits_ + size_t(off) * vocab,
+                                                     reinterpret_cast<_Float16*>(e_xr), mm, ps);
+                if (!exl3_status(st, err)) return false;
+            }
+            kernels::launch_argmax_f32_batch(v_logits_, N, vocab, v_to_d0(vs_preds_), ps, d_ban_mask_, ban_penalty_);
+        }
+    } else {
+        if (lmhead_verify_fused()) {
+            hist_flush(ps);
+            fused_ok = kernels::launch_lmhead_argmax(
+                w_output_.type, w_output_.ptr, vb_mixed_, N, vocab, H,
                 d_ban_mask_, ban_penalty_,
                 (sampling_.repeat_penalty > 1.0f) ? d_tok_hist_ : nullptr,
-                sampling_.repeat_penalty, v_to_d0(vs_preds_) + off, ps);
-            if (st == hipErrorNotSupported) { fused_ok = false; break; }
-            if (!exl3_status(st, err)) return false;
+                sampling_.repeat_penalty, v_to_d0(vs_preds_), ps);
         }
-    }
-    if (!fused_ok) {
-        for (int off = 0; off < N; off += 8) {
-            const int mm = std::min(8, N - off);
-            hipError_t st = launch_exl3_gemv_f16(w_output_.matrix,
-                                                 reinterpret_cast<const _Float16*>(e_x + size_t(off) * H),
-                                                 v_logits_ + size_t(off) * vocab,
-                                                 reinterpret_cast<_Float16*>(e_xr), mm, ps);
-            if (!exl3_status(st, err)) return false;
+        if (!fused_ok) {
+            kernels::launch_gemm(w_output_.type, w_output_.ptr, vb_mixed_, v_logits_, N, vocab, H, ps);
+            kernels::launch_argmax_f32_batch(v_logits_, N, vocab, v_to_d0(vs_preds_), ps, d_ban_mask_, ban_penalty_);
         }
-        kernels::launch_argmax_f32_batch(v_logits_, N, vocab, v_to_d0(vs_preds_), ps, d_ban_mask_, ban_penalty_);
     }
     last_verify_fused_ = fused_ok;
     spin_wait(ps, ev_primary_);
@@ -9626,20 +9799,45 @@ void UkaEngine::commit_tree_state(const TreeSpec& spec, int n_keep, int pos0, hi
                 st_in = st_out = gdn_state_[l];
                 cv_in = cv_out = gdn_conv_state_[l];
             }
-            for (int r = 0; r < n_keep; ++r) {
-                const int node = spec.path_indices[r];
-                kernels::launch_gdn_conv_silu_l2(r ? cv_out : cv_in, cv_out,
-                                                 v_gdn_qkv_[l] + size_t(node) * gdn_width_,
-                                                 static_cast<const float*>(lw.ssm_conv1d.ptr),
-                                                 vb_h_, gdn_width_, h_k, Sd, eps, cs);
-                kernels::launch_gdn_step_out_norm(r ? st_out : st_in, st_out,
-                                                  v_gdn_exp_[l] + size_t(node) * Cexp,
-                                                  v_gdn_exp_[l] + size_t(node) * Cexp + size_t(Sd) * h_v,
-                                                  v_gdn_exp_[l] + size_t(node) * Cexp + size_t(2) * Sd * h_v,
-                                                  v_gdn_gate_[l] + size_t(node) * h_v,
-                                                  v_gdn_beta_[l] + size_t(node) * h_v,
-                                                  vb_z_, static_cast<const float*>(lw.ssm_norm.ptr),
-                                                  vb_y_, h_v, h_v, Sd, eps, cs);
+            const bool use_treewy = !exl3_ && Sd == 128 && (h_v == 32 || h_v == 48) &&
+                                    gdn_width_ == (2 * h_k + h_v) * Sd;
+            if (use_treewy) {
+                // TreeWy retains the packed rows, innovations, and triangular
+                // coefficients for every layer. One closed-form commit installs
+                // the whole accepted root->terminal path; unlike the EXL3 replay
+                // this does not recompute each node's full recurrent state.
+                const int terminal = spec.path_indices[n_keep - 1];
+                const int V = h_v * Sd;
+                const float* packed = v_gdn_h_[l];
+                const float* tw_u = v_gdn_exp_[l];
+                const float* tw_scratch = tw_u + size_t(spec.n_nodes) * V;
+                if (pooled) {
+                    kernels::launch_treewy_commit_conv_ooc(spec, terminal, cv_in, cv_out,
+                                                           v_gdn_qkv_[l], cs, h_v);
+                    kernels::launch_treewy_gdn_commit_state_ooc(spec, terminal, packed, tw_scratch, tw_u,
+                                                                st_in, st_out, cs, h_v);
+                } else {
+                    kernels::launch_treewy_commit_conv(spec, terminal, cv_out,
+                                                       v_gdn_qkv_[l], cs, h_v);
+                    kernels::launch_treewy_gdn_commit_state(spec, terminal, packed, tw_scratch, tw_u,
+                                                            st_out, cs, h_v);
+                }
+            } else {
+                for (int r = 0; r < n_keep; ++r) {
+                    const int node = spec.path_indices[r];
+                    kernels::launch_gdn_conv_silu_l2(r ? cv_out : cv_in, cv_out,
+                                                     v_gdn_qkv_[l] + size_t(node) * gdn_width_,
+                                                     static_cast<const float*>(lw.ssm_conv1d.ptr),
+                                                     vb_h_, gdn_width_, h_k, Sd, eps, cs);
+                    kernels::launch_gdn_step_out_norm(r ? st_out : st_in, st_out,
+                                                      v_gdn_exp_[l] + size_t(node) * Cexp,
+                                                      v_gdn_exp_[l] + size_t(node) * Cexp + size_t(Sd) * h_v,
+                                                      v_gdn_exp_[l] + size_t(node) * Cexp + size_t(2) * Sd * h_v,
+                                                      v_gdn_gate_[l] + size_t(node) * h_v,
+                                                      v_gdn_beta_[l] + size_t(node) * h_v,
+                                                      vb_z_, static_cast<const float*>(lw.ssm_norm.ptr),
+                                                      vb_y_, h_v, h_v, Sd, eps, cs);
+                }
             }
         }
     }
@@ -9744,7 +9942,7 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
         const auto end = std::upper_bound(evict_nodes.begin(), evict_nodes.end(), avail);
         draft_nodes = end == evict_nodes.begin() ? 1 : *(end - 1);
     }
-    const int limit = std::min({draft_nodes - 1, DFlash2Drafter::kMaxBlockRows - 1, avail - 1});
+    const int limit = std::min({draft_nodes - 1, dflash2_.max_draft_tokens(), avail - 1});
     if (limit < 1) {
         int32_t next = 0;
         if (!forward_token(cur_tok, next, err)) return false;
@@ -9903,11 +10101,11 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
         static_cast<uint8_t*>(vs_d0_) + (reinterpret_cast<uintptr_t>(vs_path_) -
                                          reinterpret_cast<uintptr_t>(v_shared_.host_ptr)));
     kernels::launch_dflash2_gather(v_dflash_cap_, path_dev, n_keep,
-                                   5 * static_cast<int>(model_.config().embedding_length),
+                                   spec_tap_width(static_cast<int>(model_.config().embedding_length)),
                                    v_tree_gather_, ps);
     if (!dflash2_.commit_context(v_tree_gather_, n_keep, pos0, ps, err)) return false;
     if (d_dflash_cap_) {
-        const size_t row_elems = size_t(5) * model_.config().embedding_length;
+        const size_t row_elems = size_t(spec_tap_width(static_cast<int>(model_.config().embedding_length)));
         hipMemcpyAsync(d_dflash_cap_, v_tree_gather_ + size_t(n_keep - 1) * row_elems,
                        row_elems * sizeof(float), hipMemcpyDeviceToDevice, ps);
     }
@@ -9952,8 +10150,9 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
     const int avail = max_seq_ - cur_pos_;
     if (!has_speculator() || !verify_ready_ || avail <= 1) return decode_one();
 
-    // DForkTree speculative path (EXL3 + DFlash2, greedy fused-argmax only).
-    if (tree_spec_ && exl3_ && dflash2_.is_loaded() && !use_host_sampling()) {
+    // DForkTree speculative path (DFlash2, greedy fused-argmax only). EXL3 uses
+    // Trellis expert/LM kernels; GGUF uses the quantized dense/grouped-MoE path.
+    if (tree_spec_ && dflash2_.is_loaded() && !use_host_sampling()) {
         return speculative_step_tree(cur_tok, out_tokens, out_n_draft, out_n_acc, err);
     }
 
@@ -10171,7 +10370,7 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
             return false;
         }
         if (dflash2_.is_loaded() && d_dflash_cap_) {
-            const size_t row_elems = size_t(5) * model_.config().embedding_length;
+            const size_t row_elems = size_t(spec_tap_width(static_cast<int>(model_.config().embedding_length)));
             hipMemcpyAsync(d_dflash_cap_, v_dflash_cap_ + size_t(n_keep - 1) * row_elems,
                            row_elems * sizeof(float), hipMemcpyDeviceToDevice, ps);
         }
@@ -10412,7 +10611,7 @@ bool UkaEngine::speculative_step_dfly2(int32_t cur_tok, std::vector<int32_t>& ou
         if (taps_dev) {
             dfly2_h_anchor_taps_.resize(size_t(5) * H);
             if (hipMemcpy(dfly2_h_anchor_taps_.data(), taps_dev,
-                          size_t(5) * H * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) {
+                          size_t(spec_tap_width(H)) * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) {
                 err = "DFly2 anchor-taps D2H failed";
                 return false;
             }
@@ -10559,8 +10758,8 @@ bool UkaEngine::speculative_step_dfly2(int32_t cur_tok, std::vector<int32_t>& ou
         hipMemcpyAsync(dfly2_d_anchor_hid_, vb_mixed_ + size_t(n_acc) * H,
                        size_t(H) * sizeof(float), hipMemcpyDeviceToDevice, ps);
         if (dc.has_tap_fusion && dfly2_d_anchor_taps_ && v_dflash_cap_) {
-            hipMemcpyAsync(dfly2_d_anchor_taps_, v_dflash_cap_ + size_t(n_acc) * 5 * H,
-                           size_t(5) * H * sizeof(float), hipMemcpyDeviceToDevice, ps);
+            hipMemcpyAsync(dfly2_d_anchor_taps_, v_dflash_cap_ + size_t(n_acc) * size_t(spec_tap_width(H)),
+                           size_t(spec_tap_width(H)) * sizeof(float), hipMemcpyDeviceToDevice, ps);
         }
         dfly2_anchor_valid_ = true;
     }
