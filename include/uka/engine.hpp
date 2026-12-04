@@ -631,6 +631,8 @@ private:
     void record_layer_shared(int l, hipStream_t ps, bool reuse_m1_input = false);
     hipError_t record_m1_route(int layer);
     void record_m1_combine(float* residual = nullptr);
+    bool forward_token_impl(int32_t token_id, int32_t& next_token, std::string& err,
+                            bool force_m1, bool commit_dflash);
     void record_dflash_hidden_tap(int layer, hipStream_t ps);
     hipError_t record_m1_decode_helper(int parity);
     void destroy_m1_decode_graph_slot(int parity);
@@ -652,6 +654,7 @@ private:
     // Speculative Decoding state (MTP and/or DFlash2, allocated only when load_mtp()/load_dflash2() is called)
     MtpDrafter mtp_;
     DFlash2Drafter dflash2_;
+    hipStream_t tree_draft_stream_ = nullptr;
     // Hidden-tap rows use the loaded DFlash2 checkpoint's configured tap count.
     // The DFly2-only fallback keeps the legacy five-slot 125B layout.
     int spec_tap_count() const { return dflash2_.is_loaded() ? dflash2_.tap_count() : 5; }
@@ -716,6 +719,8 @@ private:
     BlockQ8_1* vs_x_q8_1_    = nullptr;
     __half*    vs_cold_fp16_ = nullptr;
     int32_t* vs_rids_      = nullptr;
+    int32_t* vs_verify_router_ids_ = nullptr;
+    float* vs_verify_router_weights_ = nullptr;
     float*   vs_rw_        = nullptr;
     const void** vs_cgate_ = nullptr;
     const void** vs_cup_   = nullptr;
@@ -826,8 +831,6 @@ private:
                !use_host_sampling() && !expert_trace_fp_;
     }
     void record_verify_layer_decode_order(int layer, int rows, hipStream_t stream, int parity);
-    bool combine_verify_all_hot(int layer, int rows, const int32_t* router_ids,
-                                const float* router_weights, hipStream_t stream, std::string& err);
     void record_verify_layer_shared(int l, int T, hipStream_t ps);
     void record_verify_lm(int T, hipStream_t ps);
     void free_verify_scratch();

@@ -264,6 +264,13 @@ public:
                          std::string& err,
                          const float** out_edges = nullptr);
 
+    // Submit and collect a full-vocabulary draft on a caller-owned stream.
+    // The caller must collect before reusing the drafter or writing its context.
+    bool begin_draft_marginals(int k, int base_pos, int32_t anchor_id,
+                               hipStream_t stream, std::string& err);
+    bool finish_draft_marginals(int k, int32_t* out_toks, float* out_probs,
+                                std::string& err, const float** out_edges);
+
     int tap_slot_for_layer(int layer_idx) const {
         return dflash2_tap_slot_for_layer(cfg_, layer_idx);
     }
@@ -375,6 +382,8 @@ private:
     hipGraphExec_t draft_graphs_[16] = {}; // cached HIP Graphs per draft length k (1..15)
     // Shared draft forward (block embed -> 5-layer transformer -> LM head +
     // selector + LSE); leaves cands/unary/edges/lse in h_sel_.
+    bool submit_draft_(int k, int base_pos, int32_t anchor_id, hipStream_t stream, std::string& err);
+    bool wait_draft_(int k, std::string& err);
     bool run_draft_forward_(int k, int base_pos, int32_t anchor_id,
                             hipStream_t ps, std::string& err);
 

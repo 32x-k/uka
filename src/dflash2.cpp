@@ -577,8 +577,8 @@ bool DFlash2Drafter::commit_window(const float* captured_dev, int rows, int star
 // block-diffusion pass over k positions (anchor + mask rows). Both
 // draft_block (greedy lattice walk) and draft_marginals (true per-position
 // marginals for DForkTree) consume the same selector output.
-bool DFlash2Drafter::run_draft_forward_(int k, int base_pos, int32_t anchor_id,
-                                        hipStream_t ps, std::string& err) {
+bool DFlash2Drafter::submit_draft_(int k, int base_pos, int32_t anchor_id,
+                                hipStream_t ps, std::string& err) {
     if (anchor_id < 0 || anchor_id >= vocab_size_) {
         err = "DFlash2 anchor is outside the target vocabulary";
         return false;
@@ -678,21 +678,25 @@ bool DFlash2Drafter::run_draft_forward_(int k, int base_pos, int32_t anchor_id,
     }
 
     if (draft_graphs_[k]) {
-        hipGraphLaunch(draft_graphs_[k], ps);
+        lm_st = hipGraphLaunch(draft_graphs_[k], ps);
     } else {
         record_draft(ps);
     }
 
-    hipError_t st = hipEventRecord(ev_done_, ps);
-    if (st == hipSuccess) {
-        while ((st = hipEventQuery(ev_done_)) == hipErrorNotReady) _mm_pause();
-    }
-    if (st != hipSuccess) {
-        err = std::string("DFlash2 draft forward failed: ") + hipGetErrorString(st);
+    const auto status = lm_st == hipSuccess ? hipEventRecord(ev_done_, ps) : lm_st;
+    if (status != hipSuccess) {
+        hipStreamSynchronize(ps);
+        err = std::string("DFlash2 draft submission failed: ") + hipGetErrorString(status);
         return false;
     }
-    if (lm_st != hipSuccess) {
-        err = std::string("DFlash2 EXL3 LM head failed: ") + hipGetErrorString(lm_st);
+    return true;
+}
+
+bool DFlash2Drafter::wait_draft_(int k, std::string& err) {
+    hipError_t status;
+    while ((status = hipEventQuery(ev_done_)) == hipErrorNotReady) _mm_pause();
+    if (status != hipSuccess) {
+        err = std::string("DFlash2 draft forward failed: ") + hipGetErrorString(status);
         return false;
     }
     if (std::any_of(h_sel_->cands, h_sel_->cands + k * 16, [this](uint32_t token) {
@@ -702,6 +706,11 @@ bool DFlash2Drafter::run_draft_forward_(int k, int base_pos, int32_t anchor_id,
         return false;
     }
     return true;
+}
+
+bool DFlash2Drafter::run_draft_forward_(int k, int base_pos, int32_t anchor_id,
+                                        hipStream_t ps, std::string& err) {
+    return submit_draft_(k, base_pos, anchor_id, ps, err) && wait_draft_(k, err);
 }
 
 bool DFlash2Drafter::draft_block(
@@ -798,10 +807,21 @@ bool DFlash2Drafter::draft_marginals(
     hipStream_t ps,
     std::string& err,
     const float** out_edges) {
+    return begin_draft_marginals(k, base_pos, anchor_id, ps, err) &&
+           finish_draft_marginals(k, out_toks, out_probs, err, out_edges);
+}
+
+bool DFlash2Drafter::begin_draft_marginals(int k, int base_pos, int32_t anchor_id,
+                                         hipStream_t stream, std::string& err) {
     if (!loaded_) { err = "DFlash2 not loaded"; return false; }
     if (k < 1 || k > max_draft_tokens()) { err = "Invalid DFlash2 draft count"; return false; }
     if (d_row_to_tok_) { err = "draft_marginals requires the full-vocab head"; return false; }
-    if (!run_draft_forward_(k, base_pos, anchor_id, ps, err)) return false;
+    return submit_draft_(k, base_pos, anchor_id, stream, err);
+}
+
+bool DFlash2Drafter::finish_draft_marginals(int k, int32_t* out_toks, float* out_probs,
+                                          std::string& err, const float** out_edges) {
+    if (!wait_draft_(k, err)) return false;
     if (out_edges) *out_edges = h_sel_->edges;
 
     // unary[j] is the ban-adjusted logit of candidate j; lse is the normalizer

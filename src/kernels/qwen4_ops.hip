@@ -2846,7 +2846,7 @@ __global__ void moe_combine_and_gr_write_batch_kernel(
     const int d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= H) return;
     const int t = blockIdx.y;
-    const int fl = flags[t];
+    const int fl = flags ? flags[t] : 1;
     float v = sh[size_t(t) * H + d];
     if (fl & 1) v += __half2float(hot[size_t(t) * H + d]);
     if (fl & 2) v += __half2float(cold[size_t(t) * H + d]);
@@ -3318,15 +3318,18 @@ __global__ void hot_moe_device_stage1_kernel(
     float* __restrict__ inter,
     int H,
     int FFN,
-    int k_hot) {
+    int k_hot, int expert_count) {
     const int row = blockIdx.x * kMoEWaves + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     const int e = blockIdx.y;
     if (row >= FFN || e >= k_hot) return;
 
-    const int eid = router_ids[e];
+    const size_t token = blockIdx.z;
+    const int eid = router_ids[token * k_hot + e];
+    if (expert_count && static_cast<unsigned>(eid) >= static_cast<unsigned>(expert_count)) return;
     const int slot = hot_slot ? hot_slot[eid] : eid;
     const int nb = H >> 8;
+    x_fp16 += token * H;
     auto lx  = [x_fp16](int i) { return __half2float(x_fp16[i]); };
     auto lx4 = [x_fp16](int i) { return load_x4_fp16_op(x_fp16, i); };
     const uint8_t* gp = moe_row_ptr<GateT>(W_gate, gate_stride, slot, row, H);
@@ -3350,7 +3353,7 @@ __global__ void hot_moe_device_stage1_kernel(
     } else {
         u = wave32_sum(dot_q6_k_lane(up, lx, nb, lane));
     }
-    if (lane == 0) inter[static_cast<size_t>(e) * FFN + row] = silu_f(g) * u;
+    if (lane == 0) inter[(token * k_hot + e) * FFN + row] = silu_f(g) * u;
 }
 
 __global__ void hot_moe_device_stage1_q4k_q8_1_kernel(
@@ -3364,19 +3367,22 @@ __global__ void hot_moe_device_stage1_q4k_q8_1_kernel(
     float* __restrict__ inter,
     int H,
     int FFN,
-    int k_hot) {
+    int k_hot, int expert_count) {
     const int row  = blockIdx.x * kMoEWaves + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     const int e    = blockIdx.y;
     if (row >= FFN || e >= k_hot) return;
-    const int eid = router_ids[e];
+    const size_t token = blockIdx.z;
+    const int eid = router_ids[token * k_hot + e];
+    if (expert_count && static_cast<unsigned>(eid) >= static_cast<unsigned>(expert_count)) return;
     const int slot = hot_slot ? hot_slot[eid] : eid;
     const int nb = H >> 8;
     const uint8_t* gp = moe_row_ptr<TensorType::Q4_K>(reinterpret_cast<const uint8_t*>(W_gate), gate_stride, slot, row, H);
     const uint8_t* up = moe_row_ptr<TensorType::Q4_K>(reinterpret_cast<const uint8_t*>(W_up), up_stride, slot, row, H);
+    x_q8 += token * (H / 32);
     float g = dot_q4_k_q8_1_w32(reinterpret_cast<const BlockQ4_K*>(gp), x_q8, nb, lane);
     float u = dot_q4_k_q8_1_w32(reinterpret_cast<const BlockQ4_K*>(up), x_q8, nb, lane);
-    if (lane == 0) inter[static_cast<size_t>(e) * FFN + row] = silu_f(g) * u;
+    if (lane == 0) inter[(token * k_hot + e) * FFN + row] = silu_f(g) * u;
 }
 
 template <TensorType DownT>
@@ -3390,14 +3396,19 @@ __global__ void hot_moe_device_stage2_kernel(
     __half* __restrict__ out_fp16,
     int H,
     int FFN,
-    int k_hot) {
+    int k_hot, int expert_count) {
     const int row = blockIdx.x * kMoEWaves + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (row >= H) return;
 
+    const size_t token = blockIdx.z;
+    router_ids += token * k_hot;
+    router_w += token * k_hot;
+    inter += token * k_hot * FFN;
     float total = 0.0f;
     for (int e = 0; e < k_hot; ++e) {
         const int eid = router_ids[e];
+        if (expert_count && static_cast<unsigned>(eid) >= static_cast<unsigned>(expert_count)) continue;
         const int slot = hot_slot ? hot_slot[eid] : eid;
         const float* inp = inter + static_cast<size_t>(e) * FFN;
         auto lx  = [inp](int i) { return inp[i]; };
@@ -3417,7 +3428,7 @@ __global__ void hot_moe_device_stage2_kernel(
         }
         total = fmaf(router_w[e], d, total);
     }
-    if (lane == 0) out_fp16[row] = __float2half(total);
+    if (lane == 0) out_fp16[token * H + row] = __float2half(total);
 }
 
 __global__ void cold_moe_stage1_q4k_q8_1_kernel(
@@ -3488,11 +3499,11 @@ inline bool try_launch_hot_moe_device_stage1(
     TensorType gate_type, TensorType up_type,
     const void* W_gate, const void* W_up, size_t gate_stride, size_t up_stride,
     const int32_t* hot_slot, const int32_t* router_ids, const __half* x_fp16,
-    float* inter, dim3 grid, dim3 block, int H, int FFN, int k_hot, hipStream_t stream) {
+    float* inter, dim3 grid, dim3 block, int H, int FFN, int k_hot, hipStream_t stream, int expert_count) {
     if (gate_type != GateT || up_type != UpT) return false;
     hipLaunchKernelGGL((hot_moe_device_stage1_kernel<GateT, UpT>), grid, block, 0, stream,
                        static_cast<const uint8_t*>(W_gate), static_cast<const uint8_t*>(W_up),
-                       gate_stride, up_stride, hot_slot, router_ids, x_fp16, inter, H, FFN, k_hot);
+                       gate_stride, up_stride, hot_slot, router_ids, x_fp16, inter, H, FFN, k_hot, expert_count);
     return true;
 }
 
@@ -3501,11 +3512,11 @@ inline bool try_launch_hot_moe_device_stage2(
     TensorType down_type, const void* W_down, size_t down_stride,
     const int32_t* hot_slot, const int32_t* router_ids, const float* router_w,
     const float* inter, __half* out_fp16, dim3 grid, dim3 block,
-    int H, int FFN, int k_hot, hipStream_t stream) {
+    int H, int FFN, int k_hot, hipStream_t stream, int expert_count) {
     if (down_type != DownT) return false;
     hipLaunchKernelGGL((hot_moe_device_stage2_kernel<DownT>), grid, block, 0, stream,
                        static_cast<const uint8_t*>(W_down), down_stride,
-                       hot_slot, router_ids, router_w, inter, out_fp16, H, FFN, k_hot);
+                       hot_slot, router_ids, router_w, inter, out_fp16, H, FFN, k_hot, expert_count);
     return true;
 }
 
@@ -3518,28 +3529,28 @@ void launch_fused_experts_r9700_device(
     const int32_t* hot_slot, const int32_t* router_ids, const float* router_w,
     const BlockQ8_1* x_q8_vram, const __half* x_fp16_vram,
     float* inter_buf, __half* out_fp16,
-    int H, int FFN, int k_hot, hipStream_t stream) {
+    int H, int FFN, int k_hot, hipStream_t stream, int rows, int expert_count) {
     if (k_hot <= 0) return;
     dim3 block(kMoEWaves * 32);
-    dim3 grid1((FFN + kMoEWaves - 1) / kMoEWaves, k_hot);
+    dim3 grid1((FFN + kMoEWaves - 1) / kMoEWaves, k_hot, rows);
     if (gate_type == TensorType::Q4_K && up_type == TensorType::Q4_K) {
         hipLaunchKernelGGL(hot_moe_device_stage1_q4k_q8_1_kernel, grid1, block, 0, stream,
                            static_cast<const BlockQ4_K*>(hot_gate_base), static_cast<const BlockQ4_K*>(hot_up_base),
-                           gate_stride, up_stride, hot_slot, router_ids, x_q8_vram, inter_buf, H, FFN, k_hot);
+                           gate_stride, up_stride, hot_slot, router_ids, x_q8_vram, inter_buf, H, FFN, k_hot, expert_count);
     } else {
         const bool launched =
-            try_launch_hot_moe_device_stage1<TensorType::IQ4_XS, TensorType::IQ4_XS>(gate_type, up_type, hot_gate_base, hot_up_base, gate_stride, up_stride, hot_slot, router_ids, x_fp16_vram, inter_buf, grid1, block, H, FFN, k_hot, stream) ||
-            try_launch_hot_moe_device_stage1<TensorType::Q5_K, TensorType::Q5_K>(gate_type, up_type, hot_gate_base, hot_up_base, gate_stride, up_stride, hot_slot, router_ids, x_fp16_vram, inter_buf, grid1, block, H, FFN, k_hot, stream);
+            try_launch_hot_moe_device_stage1<TensorType::IQ4_XS, TensorType::IQ4_XS>(gate_type, up_type, hot_gate_base, hot_up_base, gate_stride, up_stride, hot_slot, router_ids, x_fp16_vram, inter_buf, grid1, block, H, FFN, k_hot, stream, expert_count) ||
+            try_launch_hot_moe_device_stage1<TensorType::Q5_K, TensorType::Q5_K>(gate_type, up_type, hot_gate_base, hot_up_base, gate_stride, up_stride, hot_slot, router_ids, x_fp16_vram, inter_buf, grid1, block, H, FFN, k_hot, stream, expert_count);
         (void)launched;
     }
 
-    dim3 grid2((H + kMoEWaves - 1) / kMoEWaves);
+    dim3 grid2((H + kMoEWaves - 1) / kMoEWaves, 1, rows);
     const bool launched2 =
-        try_launch_hot_moe_device_stage2<TensorType::Q5_K>(down_type, hot_down_base, down_stride, hot_slot, router_ids, router_w, inter_buf, out_fp16, grid2, block, H, FFN, k_hot, stream) ||
-        try_launch_hot_moe_device_stage2<TensorType::Q6_K>(down_type, hot_down_base, down_stride, hot_slot, router_ids, router_w, inter_buf, out_fp16, grid2, block, H, FFN, k_hot, stream) ||
-        try_launch_hot_moe_device_stage2<TensorType::Q5_1>(down_type, hot_down_base, down_stride, hot_slot, router_ids, router_w, inter_buf, out_fp16, grid2, block, H, FFN, k_hot, stream) ||
-        try_launch_hot_moe_device_stage2<TensorType::Q8_0>(down_type, hot_down_base, down_stride, hot_slot, router_ids, router_w, inter_buf, out_fp16, grid2, block, H, FFN, k_hot, stream) ||
-        try_launch_hot_moe_device_stage2<TensorType::Q4_K>(down_type, hot_down_base, down_stride, hot_slot, router_ids, router_w, inter_buf, out_fp16, grid2, block, H, FFN, k_hot, stream);
+        try_launch_hot_moe_device_stage2<TensorType::Q5_K>(down_type, hot_down_base, down_stride, hot_slot, router_ids, router_w, inter_buf, out_fp16, grid2, block, H, FFN, k_hot, stream, expert_count) ||
+        try_launch_hot_moe_device_stage2<TensorType::Q6_K>(down_type, hot_down_base, down_stride, hot_slot, router_ids, router_w, inter_buf, out_fp16, grid2, block, H, FFN, k_hot, stream, expert_count) ||
+        try_launch_hot_moe_device_stage2<TensorType::Q5_1>(down_type, hot_down_base, down_stride, hot_slot, router_ids, router_w, inter_buf, out_fp16, grid2, block, H, FFN, k_hot, stream, expert_count) ||
+        try_launch_hot_moe_device_stage2<TensorType::Q8_0>(down_type, hot_down_base, down_stride, hot_slot, router_ids, router_w, inter_buf, out_fp16, grid2, block, H, FFN, k_hot, stream, expert_count) ||
+        try_launch_hot_moe_device_stage2<TensorType::Q4_K>(down_type, hot_down_base, down_stride, hot_slot, router_ids, router_w, inter_buf, out_fp16, grid2, block, H, FFN, k_hot, stream, expert_count);
     (void)launched2;
 }
 

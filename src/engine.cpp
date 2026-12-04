@@ -277,6 +277,10 @@ void UkaEngine::unload() {
     free_verify_scratch();
     free_prefill_scratch();
     mtp_.unload();
+    if (tree_draft_stream_) {
+        hipStreamDestroy(tree_draft_stream_);
+        tree_draft_stream_ = nullptr;
+    }
     dflash2_.unload();
     suffix_drafter_.reset();
     vision_.unload();
@@ -3920,6 +3924,11 @@ void UkaEngine::compute_ple_host(int32_t token_id, float* out_hidden, int32_t (&
 }
 
 bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string& err, bool force_m1) {
+    return forward_token_impl(token_id, next_token, err, force_m1, true);
+}
+
+bool UkaEngine::forward_token_impl(int32_t token_id, int32_t& next_token, std::string& err,
+                                   bool force_m1, bool commit_dflash) {
     if (cur_pos_ >= max_seq_) {
         err = "Context limit reached (" + std::to_string(max_seq_) + ")";
         return false;
@@ -4250,7 +4259,7 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
         hist_note_appended(cached_tokens_.size() - 1, 1);
     }
     if (suffix_drafter_) suffix_drafter_->append_tokens(&token_id, 1);
-    if (d_dflash_cap_ && dflash2_.is_loaded()) {
+    if (commit_dflash && d_dflash_cap_ && dflash2_.is_loaded()) {
         if (!dflash2_.commit_context(d_dflash_cap_, 1, cur_pos_, ps, err)) return false;
     }
     if (!lm_head_record_fused_ && use_host_sampling()) {
@@ -7236,6 +7245,11 @@ bool UkaEngine::init_verify_scratch(int graph_T, std::string& err) {
     vs_cold_fp16_ = static_cast<__half*>(ptake(size_t(kMaxVerifyT) * H * sizeof(__half)));
     vs_rids_      = static_cast<int32_t*>(ptake(max_pairs * sizeof(int32_t)));
     vs_rw_        = static_cast<float*>(ptake(max_pairs * sizeof(float)));
+    if (device_moe_decode_) {
+        const size_t routes = size_t(n_layers) * max_pairs;
+        vs_verify_router_ids_ = static_cast<int32_t*>(ptake(routes * sizeof(int32_t)));
+        vs_verify_router_weights_ = static_cast<float*>(ptake(routes * sizeof(float)));
+    }
     vs_cgate_     = static_cast<const void**>(ptake(size_t(n_exp) * sizeof(void*)));
     vs_cup_       = static_cast<const void**>(ptake(size_t(n_exp) * sizeof(void*)));
     vs_cdown_     = static_cast<const void**>(ptake(size_t(n_exp) * sizeof(void*)));
@@ -7534,6 +7548,9 @@ void UkaEngine::record_verify_layer_decode_order(int l, int T, hipStream_t ps, i
                  conv_size);
         }
     }
+    const size_t route_base = size_t(l) * kMaxVerifyT * k;
+    auto* router_ids = vs_verify_router_ids_ + route_base;
+    auto* router_weights = vs_verify_router_weights_ + route_base;
     for (int t = 0; t < T; ++t) {
         const size_t off = size_t(t) * H;
         record_layer_pre(l, ps, false, false, &slot, mapped(vs_posids_) + t,
@@ -7552,10 +7569,26 @@ void UkaEngine::record_verify_layer_decode_order(int l, int T, hipStream_t ps, i
         if (lw.exp_gate_type != TensorType::Q4_K || lw.exp_up_type != TensorType::Q4_K) {
             copy(vb_xfp16_ + off, d_x_fp16_, H);
         }
-        hipMemcpyAsync(vs_rids_ + size_t(t) * k, d_router_ids_, size_t(k) * sizeof(int32_t),
+        hipMemcpyAsync(router_ids + size_t(t) * k, d_router_ids_, size_t(k) * sizeof(int32_t),
                        hipMemcpyDeviceToHost, ps);
-        hipMemcpyAsync(vs_rw_ + size_t(t) * k, d_router_w_, size_t(k) * sizeof(float),
+        hipMemcpyAsync(router_weights + size_t(t) * k, d_router_w_, size_t(k) * sizeof(float),
                        hipMemcpyDeviceToHost, ps);
+    }
+    auto* hot_out = reinterpret_cast<__half*>(vb_hot_out_);
+    kernels::launch_fused_experts_r9700_device(
+        lw.exp_gate_type, lw.exp_up_type, lw.exp_down_type,
+        lw.hot_gate_vram, lw.hot_up_vram, lw.hot_down_vram,
+        lw.exp_gate_stride, lw.exp_up_stride, lw.exp_down_stride,
+        nullptr, mapped(router_ids), mapped(router_weights),
+        vb_xq8_1_, vb_xfp16_, vb_hot_inter_, hot_out,
+        H, cfg.expert_ffn_length, k, ps, T, cfg.expert_count);
+    kernels::launch_moe_combine_and_gr_write_batch(
+        vb_sh_out_, hot_out, nullptr, nullptr, vb_inj_, vb_R_, T, H, hc, ps);
+    if (dflash2_.is_loaded() || (dfly2_ckpt_.loaded && dfly2_ckpt_.cfg.has_tap_fusion)) {
+        const int tap = dflash2_.tap_slot_for_layer(l);
+        if (tap >= 0) {
+            kernels::launch_dflash2_stream_mean(vb_R_, v_dflash_cap_, T, H, tap, spec_tap_count(), ps);
+        }
     }
 }
 
@@ -7724,38 +7757,6 @@ void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps, int parity
     }
 }
 
-bool UkaEngine::combine_verify_all_hot(int layer, int rows, const int32_t* router_ids,
-                                      const float* router_weights, hipStream_t stream, std::string& err) {
-    const auto& cfg = model_.config();
-    const auto& lw = layers_[layer];
-    const int H = cfg.embedding_length;
-    const int FFN = cfg.expert_ffn_length;
-    const int hc = cfg.hc_count;
-    const int k = cfg.expert_used_count;
-    for (int i = 0; i < rows * k; ++i) {
-        if (static_cast<uint32_t>(vs_rids_[i]) >= cfg.expert_count || !std::isfinite(vs_rw_[i])) {
-            err = "Invalid verify router output at layer " + std::to_string(layer);
-            return false;
-        }
-        ++expert_counts_[size_t(layer) * cfg.expert_count + vs_rids_[i]];
-    }
-    // Preserve decode's FP16 output and router-slot accumulation order.
-    for (int t = 0; t < rows; ++t) {
-        const size_t off = size_t(t) * H;
-        const size_t route = size_t(t) * k;
-        kernels::launch_fused_experts_r9700_device(
-            lw.exp_gate_type, lw.exp_up_type, lw.exp_down_type,
-            lw.hot_gate_vram, lw.hot_up_vram, lw.hot_down_vram,
-            lw.exp_gate_stride, lw.exp_up_stride, lw.exp_down_stride,
-            nullptr, router_ids + route, router_weights + route,
-            vb_xq8_1_ + off / 32, vb_xfp16_ + off, vb_hot_inter_, d_hot_out_, H, FFN, k, stream);
-        kernels::launch_moe_combine_and_gr_write(
-            vb_sh_out_ + off, d_hot_out_, nullptr, true, false,
-            vb_inj_ + size_t(t) * hc, vb_R_ + off * hc, H, hc, stream);
-    }
-    return true;
-}
-
 void UkaEngine::record_verify_layer_shared(int l, int T, hipStream_t ps) {
     const auto& cfg = model_.config();
     const auto& lw  = layers_[l];
@@ -7845,9 +7846,11 @@ void UkaEngine::build_verify_graphs(int T) {
     // slots, so capture both pointer variants; otherwise a single in-place
     // variant indexed by parity 0.
     const int n_par = parity_pool_ ? 2 : 1;
+    const bool decode_order = use_gguf_decode_order();
+    const int pre_graph_count = decode_order ? 1 : n_layers;
     for (int p = 0; p < n_par; ++p) {
-        gs.pre[p].assign(n_layers, nullptr);
-        gs.sh[p].assign(n_layers, nullptr);
+        gs.pre[p].assign(pre_graph_count, nullptr);
+        if (!decode_order) gs.sh[p].assign(n_layers, nullptr);
     }
     auto fail_cleanup = [&]() {
         for (int p = 0; p < 2; ++p) {
@@ -7861,10 +7864,16 @@ void UkaEngine::build_verify_graphs(int T) {
     };
     for (int p = 0; p < n_par; ++p) {
         const int cap_par = parity_pool_ ? p : -1;
-        for (int l = 0; l < n_layers; ++l) {
+        for (int l = 0; l < pre_graph_count; ++l) {
             hipGraph_t g = nullptr;
             if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) != hipSuccess) { fail_cleanup(); return; }
-            record_verify_layer_pre(l, T, ps, cap_par);
+            if (decode_order) {
+                for (int layer = 0; layer < n_layers; ++layer) {
+                    record_verify_layer_decode_order(layer, T, ps, cap_par);
+                }
+            } else {
+                record_verify_layer_pre(l, T, ps, cap_par);
+            }
             if (hipStreamEndCapture(ps, &g) != hipSuccess || !g) { fail_cleanup(); return; }
             if (hipGraphInstantiate(&gs.pre[p][l], g, nullptr, nullptr, 0) != hipSuccess) {
                 hipGraphDestroy(g); fail_cleanup(); return;
@@ -7872,7 +7881,7 @@ void UkaEngine::build_verify_graphs(int T) {
             upload_graph_exec(gs.pre[p][l], ps);
             hipGraphDestroy(g);
 
-            if (use_gguf_decode_order()) continue; // shared experts are in the pre graph
+            if (decode_order) continue;
             hipGraph_t sg = nullptr;
             if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) != hipSuccess) { fail_cleanup(); return; }
             record_verify_layer_shared(l, T, ps);
@@ -7913,7 +7922,9 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
     const int k_used   = static_cast<int>(cfg.expert_used_count);
     const int n_exp    = static_cast<int>(cfg.expert_count);
     const int n_layers = static_cast<int>(cfg.block_count);
-    const bool use_vg  = v_graphs_[T].ready;
+    const bool decode_order = use_gguf_decode_order();
+    const bool use_vg = v_graphs_[T].ready &&
+        (v_graphs_[T].sh[0].empty() == decode_order);
     const int vpar     = parity_pool_ ? gdn_parity_ : 0;
 
     hipSetDevice(rt_.primary().id);
@@ -7926,7 +7937,6 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
     // Batched verification writes KV without maintaining pooled index keys.
     decode_index_valid_ = false;
     *vs_pos0_ = cur_pos_;
-    const bool decode_order = use_gguf_decode_order();
     if (decode_order) {
         for (int t = 0; t < T; ++t) vs_posids_[t] = cur_pos_ + t;
     }
@@ -7975,8 +7985,10 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
     std::memset(b_head, -1, sizeof(b_head));
 
     auto spin_wait = [](hipStream_t st, hipEvent_t ev) {
-        hipEventRecord(ev, st);
-        while (hipEventQuery(ev) == hipErrorNotReady) _mm_pause();
+        if (const auto status = hipEventRecord(ev, st); status != hipSuccess) return status;
+        hipError_t status;
+        while ((status = hipEventQuery(ev)) == hipErrorNotReady) _mm_pause();
+        return status;
     };
 
     auto capture_tap = [&](int l) {
@@ -7988,20 +8000,20 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
             }
         }
     };
-    for (int l = 0; l < n_layers; ++l) {
+    if (decode_order && use_vg &&
+        !exl3_status(hipGraphLaunch(v_graphs_[T].pre[vpar][0], ps), err)) return false;
+    for (int l = 0; l < n_layers && !(decode_order && use_vg); ++l) {
+        if (decode_order) {
+            record_verify_layer_decode_order(l, T, ps, parity_pool_ ? gdn_parity_ : -1);
+            continue;
+        }
         const auto& lw = layers_[l];
         if (use_vg) {
             hipGraphLaunch(v_graphs_[T].pre[vpar][l], ps);
         } else {
             record_verify_layer_pre(l, T, ps, parity_pool_ ? gdn_parity_ : -1);
         }
-        spin_wait(ps, ev_primary_);
-
-        if (decode_order) {
-            if (!combine_verify_all_hot(l, T, to_d0(vs_rids_), to_d0(vs_rw_), ps, err)) return false;
-            capture_tap(l);
-            continue;
-        }
+        if (!exl3_status(spin_wait(ps, ev_primary_), err)) return false;
 
         int n_act = 0;
         int n_p = 0;
@@ -8113,7 +8125,22 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
         record_verify_lm(T, ps);
     }
     last_verify_fused_ = use_vg ? v_graphs_[T].lm_fused : verify_lm_record_fused_;
-    spin_wait(ps, ev_primary_);
+    if (!exl3_status(spin_wait(ps, ev_primary_), err)) return false;
+
+    if (decode_order) {
+        for (int l = 0; l < n_layers; ++l) {
+            const size_t base = size_t(l) * kMaxVerifyT * k_used;
+            for (int i = 0; i < T * k_used; ++i) {
+                const int eid = vs_verify_router_ids_[base + i];
+                const float weight = vs_verify_router_weights_[base + i];
+                if (static_cast<unsigned>(eid) >= cfg.expert_count || !std::isfinite(weight)) {
+                    err = "Invalid verify router output at layer " + std::to_string(l);
+                    return false;
+                }
+                ++expert_counts_[size_t(l) * n_exp + eid];
+            }
+        }
+    }
 
     out_preds.resize(T);
     for (int t = 0; t < T; ++t) out_preds[t] = vs_preds_[t];
@@ -10260,9 +10287,31 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
     // 1. One DFlash2 block-diffusion forward -> per-position TRUE marginals.
     int32_t cand_toks[kMaxVerifyT - 1][kMaxBranch];
     float   cand_probs[kMaxVerifyT - 1][kMaxBranch];
-    if (!dflash2_.draft_marginals(limit, pos0, cur_tok, &cand_toks[0][0],
-                                  &cand_probs[0][0], ps, err,
-                                  selector ? &selector_edges : nullptr)) return false;
+    // The root is always verified. Run it while the drafter reads the prior
+    // context, and publish the root tap only after that read completes.
+    const bool overlap_requested = decode_order && !tree_evict_ && !prof && d_dflash_cap_ &&
+        !std::getenv("UKA_TARGETROWS");
+    if (overlap_requested && !tree_draft_stream_) {
+        hipStreamCreateWithFlags(&tree_draft_stream_, hipStreamNonBlocking);
+    }
+    const bool overlap_root = overlap_requested && tree_draft_stream_;
+    int32_t root_prediction = 0;
+    if (overlap_root) {
+        if (!exl3_status(hipEventRecord(ev_primary_, ps), err) ||
+            !exl3_status(hipStreamWaitEvent(tree_draft_stream_, ev_primary_, 0), err)) return false;
+        if (!dflash2_.begin_draft_marginals(limit, pos0, cur_tok, tree_draft_stream_, err)) return false;
+        const bool root_ok = forward_token_impl(cur_tok, root_prediction, err, false, false);
+        std::string draft_err;
+        const bool draft_ok = dflash2_.finish_draft_marginals(
+            limit, &cand_toks[0][0], &cand_probs[0][0], draft_err, selector ? &selector_edges : nullptr);
+        if (!root_ok) return false;
+        if (!draft_ok) { err = std::move(draft_err); return false; }
+        if (!dflash2_.commit_context(d_dflash_cap_, 1, pos0, ps, err)) return false;
+    } else if (!dflash2_.draft_marginals(limit, pos0, cur_tok, &cand_toks[0][0],
+                                        &cand_probs[0][0], ps, err,
+                                        selector ? &selector_edges : nullptr)) {
+        return false;
+    }
     double t1 = prof ? now_ms() : 0.0;
 
     // 2. DForkTree build (beam expand + global top-B ancestor-closed select).
@@ -10346,7 +10395,11 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
     int32_t prediction = 0;
     for (;;) {
         if (decode_order) {
-            if (!forward_token(spec.tokens[node], prediction, err)) return false;
+            if (overlap_root && node == 0) {
+                prediction = root_prediction;
+            } else if (!forward_token(spec.tokens[node], prediction, err)) {
+                return false;
+            }
         } else {
             prediction = preds[node];
         }

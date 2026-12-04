@@ -548,7 +548,7 @@ void launch_fused_experts_r9700_device(
     int H,
     int FFN,
     int k_hot,
-    hipStream_t stream);
+    hipStream_t stream, int rows = 1, int expert_count = 0);
 
 void launch_fused_cold_moe_generic_q8_1(
     TensorType gate_type, const void* W_gate_exps,
