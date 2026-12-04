@@ -6,7 +6,7 @@ find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 # Standalone CPU exporter: the same host dequantization used for shared heads.
 add_executable(uka-dfly2-target-init tools/dfly2_target_init.cpp src/gguf.cpp src/dfly2_export.cpp)
 target_include_directories(uka-dfly2-target-init PRIVATE include)
-target_link_libraries(uka-dfly2-target-init PRIVATE json-c)
+target_link_libraries(uka-dfly2-target-init PRIVATE json-c OpenSSL::Crypto)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -297,3 +297,12 @@ target_compile_options(uka-batch-decode-test PRIVATE -O3 -Wall -Wextra -Werror -
 add_executable(uka-batch-bench src/batch_bench.cpp)
 target_compile_options(uka-batch-bench PRIVATE ${UKA_COMMON_FLAGS})
 target_link_libraries(uka-batch-bench PRIVATE uka_core)
+
+# CPU-only qwen4exp GGUF geometry, split-shard, placement, and router oracle test.
+add_executable(uka-gguf-qwen4-test
+    src/gguf_qwen4_test.cpp
+    src/gguf.cpp
+)
+target_include_directories(uka-gguf-qwen4-test PRIVATE include)
+target_compile_options(uka-gguf-qwen4-test PRIVATE -Wall -Wextra -Werror -fexceptions)
+target_link_libraries(uka-gguf-qwen4-test PRIVATE OpenSSL::Crypto)

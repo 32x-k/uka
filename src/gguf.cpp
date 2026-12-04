@@ -1,9 +1,13 @@
 #include "uka/gguf.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <fcntl.h>
+#include <openssl/evp.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -149,6 +153,122 @@ uint64_t align_up(uint64_t v, uint64_t a) {
     return (v + a - 1) & ~(a - 1);
 }
 
+struct SplitName {
+    std::string prefix;
+    int index = 0;
+    int count = 0;
+};
+
+bool parse_split_name(const std::string& filename, SplitName& out) {
+    const std::string name = fs::path(filename).filename().string();
+    const size_t of = name.rfind("-of-");
+    if (of == std::string::npos || of < 6) return false;
+    if (name.size() != of + 4 + 5 + 5) return false; // -of- + 00000 + .gguf
+    if (name.substr(of + 9) != ".gguf") return false;
+    const std::string idx = name.substr(of - 5, 5);
+    const std::string cnt = name.substr(of + 4, 5);
+    auto digits = [](const std::string& s) {
+        return std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c) != 0; });
+    };
+    if (!digits(idx) || !digits(cnt) || name[of - 6] != '-') return false;
+    out.prefix = name.substr(0, of - 6);
+    out.index = std::atoi(idx.c_str());
+    out.count = std::atoi(cnt.c_str());
+    return out.index >= 1 && out.count >= 1 && out.index <= out.count;
+}
+
+std::string split_file_name(const SplitName& s, int index) {
+    char tail[64];
+    std::snprintf(tail, sizeof(tail), "-%05d-of-%05d.gguf", index, s.count);
+    return s.prefix + tail;
+}
+
+bool sha256_file(const std::string& path, std::array<uint8_t, 32>& digest) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    if (!ctx) return false;
+    bool ok = EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) == 1;
+    std::array<char, 1 << 20> buf{};
+    while (ok && in) {
+        in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+        const std::streamsize n = in.gcount();
+        if (n > 0 && EVP_DigestUpdate(ctx, buf.data(), static_cast<size_t>(n)) != 1) ok = false;
+    }
+    unsigned int len = 0;
+    if (ok && EVP_DigestFinal_ex(ctx, digest.data(), &len) != 1) ok = false;
+    EVP_MD_CTX_free(ctx);
+    return ok && len == digest.size() && in.eof();
+}
+
+std::string hex_lower(const uint8_t* p, size_t n) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(2 * n, '0');
+    for (size_t i = 0; i < n; ++i) {
+        out[2 * i] = kHex[p[i] >> 4];
+        out[2 * i + 1] = kHex[p[i] & 15];
+    }
+    return out;
+}
+
+bool read_hash_token(std::istream& in, const std::string& want_basename, std::string& hash) {
+    std::string line;
+    while (std::getline(in, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+        if (line.size() < 64) continue;
+        const std::string candidate = line.substr(0, 64);
+        if (!std::all_of(candidate.begin(), candidate.end(), [](unsigned char c) { return std::isxdigit(c) != 0; })) continue;
+        size_t pos = 64;
+        while (pos < line.size() && std::isspace(static_cast<unsigned char>(line[pos]))) ++pos;
+        std::string file;
+        if (pos < line.size()) {
+            file = line.substr(pos);
+            if (!file.empty() && file.front() == '*') file.erase(file.begin());
+            file = fs::path(file).filename().string();
+        }
+        if (file.empty() || file == want_basename) {
+            hash = candidate;
+            for (char& c : hash) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            return true;
+        }
+    }
+    return false;
+}
+
+bool expected_sha256_for(const std::string& path, std::string& hash) {
+    const fs::path p(path);
+    const std::string base = p.filename().string();
+    for (const std::string suffix : {".sha256", ".sha256sum"}) {
+        std::ifstream in(p.string() + suffix);
+        if (in && read_hash_token(in, base, hash)) return true;
+    }
+    for (const char* sums_name : {"SHA256SUMS", "sha256sums", "SHA256SUMS.txt", "sha256sums.txt"}) {
+        std::ifstream in((p.parent_path() / sums_name).string());
+        if (in && read_hash_token(in, base, hash)) return true;
+    }
+    return false;
+}
+
+bool verify_sha256(const std::string& path, std::string& err) {
+    std::string expected;
+    if (!expected_sha256_for(path, expected)) {
+        err = "SHA-256 verification requested but no checksum for " + path +
+              " (<file>.sha256 or SHA256SUMS)";
+        return false;
+    }
+    std::array<uint8_t, 32> digest{};
+    if (!sha256_file(path, digest)) {
+        err = "Failed to hash GGUF shard " + path;
+        return false;
+    }
+    const std::string actual = hex_lower(digest.data(), digest.size());
+    if (actual != expected) {
+        err = "SHA-256 mismatch for " + path + ": expected " + expected + ", got " + actual;
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 GgufModel::~GgufModel() {
@@ -170,19 +290,62 @@ void GgufModel::close() {
     total_tensor_bytes_ = 0;
 }
 
-bool GgufModel::open(const std::string& path, std::string& err) {
+bool GgufModel::open(const std::string& path, std::string& err,
+                     const GgufOpenOptions& options) {
     close();
 
     std::vector<std::string> files;
-    if (fs::is_directory(path)) {
+    std::error_code ec;
+    if (fs::is_directory(path, ec)) {
+        std::vector<std::string> all;
         for (const auto& entry : fs::directory_iterator(path)) {
             if (entry.is_regular_file() && entry.path().extension() == ".gguf") {
-                files.push_back(entry.path().string());
+                all.push_back(entry.path().string());
             }
         }
-        std::sort(files.begin(), files.end());
-    } else if (fs::is_regular_file(path)) {
-        files.push_back(path);
+        std::sort(all.begin(), all.end());
+
+        SplitName first{};
+        bool have_split = false;
+        for (const auto& f : all) {
+            SplitName s{};
+            if (!parse_split_name(f, s)) continue;
+            if (!have_split) {
+                first = s;
+                have_split = true;
+            } else if (s.prefix != first.prefix || s.count != first.count) {
+                err = "Ambiguous multiple split-GGUF families in: " + path;
+                return false;
+            }
+        }
+        if (have_split) {
+            const fs::path dir(path);
+            for (int i = 1; i <= first.count; ++i) {
+                const fs::path p = dir / split_file_name(first, i);
+                if (!fs::is_regular_file(p, ec)) {
+                    err = "Missing split-GGUF shard: " + p.string();
+                    return false;
+                }
+                files.push_back(p.string());
+            }
+        } else {
+            files = std::move(all);
+        }
+    } else if (fs::is_regular_file(path, ec)) {
+        SplitName s{};
+        if (parse_split_name(path, s)) {
+            const fs::path dir = fs::path(path).parent_path();
+            for (int i = 1; i <= s.count; ++i) {
+                const fs::path p = dir / split_file_name(s, i);
+                if (!fs::is_regular_file(p, ec)) {
+                    err = "Missing split-GGUF shard: " + p.string();
+                    return false;
+                }
+                files.push_back(p.string());
+            }
+        } else {
+            files.push_back(path);
+        }
     } else {
         err = "Path not found: " + path;
         return false;
@@ -191,6 +354,15 @@ bool GgufModel::open(const std::string& path, std::string& err) {
     if (files.empty()) {
         err = "No .gguf files found in: " + path;
         return false;
+    }
+
+    if (options.verify_sha256) {
+        for (const auto& f : files) {
+            if (!verify_sha256(f, err)) {
+                close();
+                return false;
+            }
+        }
     }
 
     shards_.resize(files.size());
@@ -227,6 +399,10 @@ bool GgufModel::open(const std::string& path, std::string& err) {
     }
 
     extract_config();
+    if (!validate_and_derive_views(err)) {
+        close();
+        return false;
+    }
     return true;
 }
 
@@ -310,7 +486,11 @@ bool GgufModel::parse_shard(uint32_t shard_idx, std::string& err) {
         }
         t.ptr = base + t.data_offset;
         total_tensor_bytes_ += t.nbytes;
-        tensors_[t.name] = std::move(t);
+        const std::string name = t.name;
+        if (!tensors_.emplace(name, std::move(t)).second) {
+            err = "Duplicate tensor across GGUF shards: " + name;
+            return false;
+        }
     }
 
     return true;
@@ -331,9 +511,19 @@ void GgufModel::extract_config() {
         return def;
     };
 
-    cfg_.block_count            = get_u32("qwen4exp.block_count", 48);
+    if (auto it = meta_.find("general.architecture"); it != meta_.end()) {
+        if (auto* s = std::get_if<std::string>(&it->second)) cfg_.architecture = *s;
+    }
+
+    cfg_.raw_block_count        = get_u32("qwen4exp.block_count", 48);
+    cfg_.nextn_predict_layers   = get_u32("qwen4exp.nextn_predict_layers", 0);
+    cfg_.block_count            = cfg_.raw_block_count;
+    if (cfg_.nextn_predict_layers > 0 && cfg_.nextn_predict_layers < cfg_.raw_block_count) {
+        cfg_.block_count = cfg_.raw_block_count - cfg_.nextn_predict_layers;
+    }
     cfg_.context_length         = get_u32("qwen4exp.context_length", 262144);
     cfg_.embedding_length       = get_u32("qwen4exp.embedding_length", 2560);
+    cfg_.vocab_size             = 248320;
     cfg_.head_count             = get_u32("qwen4exp.attention.head_count", 24);
     cfg_.head_count_kv          = get_u32("qwen4exp.attention.head_count_kv", 2);
     cfg_.key_length             = get_u32("qwen4exp.attention.key_length", 256);
@@ -372,6 +562,9 @@ void GgufModel::extract_config() {
 
     if (auto it = meta_.find("qwen4exp.ple.layers"); it != meta_.end()) {
         if (auto* v = std::get_if<std::vector<int64_t>>(&it->second)) cfg_.ple_layers = *v;
+        else if (auto* u = std::get_if<std::vector<uint64_t>>(&it->second)) {
+            for (auto x : *u) cfg_.ple_layers.push_back(static_cast<int64_t>(x));
+        }
     }
     if (auto it = meta_.find("qwen4exp.ple.layer_multipliers"); it != meta_.end()) {
         if (auto* v = std::get_if<std::vector<uint64_t>>(&it->second)) cfg_.ple_layer_multipliers = *v;
@@ -391,6 +584,110 @@ void GgufModel::extract_config() {
             for (auto x : *s) cfg_.ple_head_vocab_sizes.push_back(static_cast<uint64_t>(x));
         }
     }
+    if (auto it = meta_.find("qwen4exp.attention.compress_ratios"); it != meta_.end()) {
+        auto read_ratio = [&](auto arr) {
+            for (auto x : *arr) {
+                if (x > 0) {
+                    cfg_.indexer_kpool = static_cast<uint32_t>(x);
+                    break;
+                }
+            }
+        };
+        if (auto* v = std::get_if<std::vector<uint64_t>>(&it->second)) read_ratio(v);
+        else if (auto* s = std::get_if<std::vector<int64_t>>(&it->second)) read_ratio(s);
+    }
+    if (const GgufTensor* emb = find("token_embd.weight"); emb && emb->ndims >= 2 && emb->dims[1] > 0) {
+        cfg_.vocab_size = static_cast<uint32_t>(emb->dims[1]);
+    }
+}
+
+bool GgufModel::validate_and_derive_views(std::string& err) {
+    if (cfg_.architecture != "qwen4exp") {
+        err = "Unsupported GGUF architecture: " + cfg_.architecture;
+        return false;
+    }
+    if (cfg_.block_count == 0 || cfg_.embedding_length == 0 || cfg_.hc_count == 0 ||
+        cfg_.ssm_state_size == 0 || cfg_.ssm_group_count == 0 || cfg_.ssm_time_step_rank == 0 ||
+        cfg_.ssm_inner_size != cfg_.ssm_state_size * cfg_.ssm_time_step_rank) {
+        err = "Invalid qwen4exp geometry metadata";
+        return false;
+    }
+
+    auto add_row_view = [&](const std::string& fused_name, const std::string& view_name,
+                            uint64_t row0, uint64_t rows, bool& missing_required) -> bool {
+        if (tensors_.find(view_name) != tensors_.end()) return true;
+        auto fit = tensors_.find(fused_name);
+        if (fit == tensors_.end()) {
+            missing_required = true;
+            return true;
+        }
+        const GgufTensor& src = fit->second;
+        if (src.ndims < 2 || row0 + rows > src.dims[1]) {
+            err = "Fused tensor has incompatible row count for " + view_name + ": " + fused_name;
+            return false;
+        }
+        const uint64_t row_bytes = tensor_nbytes(src.type, src.dims[0], 1);
+        if (row_bytes == 0) {
+            err = "Cannot derive row view for unsupported tensor type in " + fused_name;
+            return false;
+        }
+        GgufTensor out{};
+        out.name = view_name;
+        out.type = src.type;
+        out.ndims = 2;
+        out.dims[0] = src.dims[0];
+        out.dims[1] = rows;
+        out.dims[2] = out.dims[3] = 1;
+        out.nbytes = tensor_nbytes(src.type, src.dims[0], rows);
+        out.shard_idx = src.shard_idx;
+        out.data_offset = src.data_offset + row_bytes * row0;
+        out.ptr = src.ptr + row_bytes * row0;
+        out.row_view = true;
+        if (out.data_offset + out.nbytes > shards_[src.shard_idx].size) {
+            err = "Derived row view out of bounds: " + view_name;
+            return false;
+        }
+        cfg_.fused_tensor_layout = true;
+        tensors_.emplace(view_name, std::move(out));
+        return true;
+    };
+
+    const uint64_t qkv_rows = cfg_.gdn_qkv_width();
+    const uint64_t gate_rows = cfg_.ssm_inner_size;
+    const uint64_t hc_lr = cfg_.hc_low_rank;
+    const uint64_t hc = cfg_.hc_count;
+    for (uint32_t l = 0; l < cfg_.raw_block_count; ++l) {
+        const std::string pfx = "blk." + std::to_string(l) + ".";
+        bool missing = false;
+        const bool has_qkv = tensors_.find(pfx + "attn_qkv.weight") != tensors_.end();
+        const bool has_gate = tensors_.find(pfx + "attn_gate.weight") != tensors_.end();
+        const bool has_fused_qkv = tensors_.find(pfx + "attn_qkv_gate.weight") != tensors_.end();
+        if (has_fused_qkv && (!has_qkv || !has_gate)) {
+            if (!add_row_view(pfx + "attn_qkv_gate.weight", pfx + "attn_qkv.weight", 0, qkv_rows, missing) ||
+                !add_row_view(pfx + "attn_qkv_gate.weight", pfx + "attn_gate.weight", qkv_rows, gate_rows, missing)) return false;
+        }
+        missing = false;
+        const bool has_beta = tensors_.find(pfx + "ssm_beta.weight") != tensors_.end();
+        const bool has_alpha = tensors_.find(pfx + "ssm_alpha.weight") != tensors_.end();
+        const bool has_ba = tensors_.find(pfx + "ssm_beta_alpha.weight") != tensors_.end();
+        if (has_ba && (!has_beta || !has_alpha)) {
+            const uint64_t hv = cfg_.ssm_time_step_rank;
+            // llama.cpp's concatenated layout is [ssm_beta | ssm_alpha].
+            if (!add_row_view(pfx + "ssm_beta_alpha.weight", pfx + "ssm_beta.weight", 0, hv, missing) ||
+                !add_row_view(pfx + "ssm_beta_alpha.weight", pfx + "ssm_alpha.weight", hv, hv, missing)) return false;
+        }
+        for (const char* tag : {"hc_attn", "hc_ffn"}) {
+            const std::string fused = pfx + tag + "_down_inject.weight";
+            const std::string down = pfx + tag + "_down.weight";
+            const std::string inject = pfx + tag + "_inject.weight";
+            if (tensors_.find(fused) == tensors_.end()) continue;
+            missing = false;
+            // llama.cpp's concatenated layout is [down | inject].
+            if (!add_row_view(fused, down, 0, hc_lr, missing) ||
+                !add_row_view(fused, inject, hc_lr, hc, missing)) return false;
+        }
+    }
+    return true;
 }
 
 const GgufTensor* GgufModel::find(const std::string& name) const {

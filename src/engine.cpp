@@ -1188,6 +1188,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     const int hc = static_cast<int>(cfg.hc_count);
     const int hc_dim = H * hc;
     const int n_layers = static_cast<int>(cfg.block_count);
+    gdn_width_ = static_cast<int>(cfg.gdn_qkv_width());
 
     if (!exl3_dir.empty()) {
         exl3_ = std::make_unique<Exl3Checkpoint>();
@@ -1640,7 +1641,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
                 return false;
             }
             const size_t st_elems = size_t(cfg.ssm_state_size) * cfg.ssm_time_step_rank * cfg.ssm_state_size;
-            const size_t cv_elems = size_t(10240) * (cfg.ssm_conv_kernel - 1);
+            const size_t cv_elems = size_t(gdn_width_) * (cfg.ssm_conv_kernel - 1);
             if (!alloc_vram(gdn_state_[l], st_elems, vram_allocs_, err) ||
                 !alloc_vram(gdn_conv_state_[l], cv_elems, vram_allocs_, err)) {
                 for (auto& th : uma_threads) if (th.joinable()) th.join();
@@ -1649,7 +1650,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
             }
         }
 
-        if (l == 1) {
+        if (cfg.is_ple_layer(static_cast<uint32_t>(l))) {
             lw.has_ple = true;
             if (!upload_tensor(pfx + "ple_key.weight", lw.ple_key, err) ||
                 !upload_tensor(pfx + "ple_value.weight", lw.ple_value, err) ||
@@ -1940,8 +1941,8 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
          !alloc_vram(d_idx_tiles_, kernels::kMaxSparseTiles, vram_allocs_, err))) return false;
 
     // 3. Allocate R9700 scratch buffers
-    if (!alloc_vram(d_x_q8_, 10240, vram_allocs_, err) ||
-        !alloc_vram(d_x_d_,  10240 / 32, vram_allocs_, err) ||
+    if (!alloc_vram(d_x_q8_, gdn_width_, vram_allocs_, err) ||
+        !alloc_vram(d_x_d_,  gdn_width_ / 32, vram_allocs_, err) ||
         !alloc_vram(d_R_, hc_dim, vram_allocs_, err) ||
         !alloc_vram(d_xn_, hc_dim, vram_allocs_, err) ||
         !alloc_vram(d_lo_, cfg.hc_low_rank, vram_allocs_, err) ||
@@ -1949,8 +1950,8 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         !alloc_vram(d_mixed_, H, vram_allocs_, err) ||
         !alloc_vram(d_block_out_, H, vram_allocs_, err) ||
         !alloc_vram(d_inject_, hc, vram_allocs_, err) ||
-        !alloc_vram(d_qkv_, 10240, vram_allocs_, err) ||
-        !alloc_vram(d_h_, 10240, vram_allocs_, err) ||
+        !alloc_vram(d_qkv_, gdn_width_, vram_allocs_, err) ||
+        !alloc_vram(d_h_, gdn_width_, vram_allocs_, err) ||
         !alloc_vram(d_z_, cfg.ssm_inner_size, vram_allocs_, err) ||
         !alloc_vram(d_y_, cfg.ssm_inner_size, vram_allocs_, err) ||
         !alloc_vram(d_alpha_, cfg.ssm_time_step_rank, vram_allocs_, err) ||
@@ -2294,13 +2295,13 @@ void UkaEngine::record_attention(int l, hipStream_t ps, bool sparse, bool fused_
         const int qk  = S * h_k;
         if (!inputs) {
             if (lw.attn_qkv.type == TensorType::UKA_Q8 && lw.attn_gate.type == TensorType::UKA_Q8) {
-                kernels::launch_gemv_uka_q8_pair(lw.attn_qkv.ptr, qkv, 10240,
+                kernels::launch_gemv_uka_q8_pair(lw.attn_qkv.ptr, qkv, gdn_width_,
                                                  lw.attn_gate.ptr, gate, V, mixed, H, ps);
             } else if (lw.attn_qkv.type == TensorType::Q8_0 && lw.attn_gate.type == TensorType::Q8_0) {
-                kernels::launch_gemv_q8_0_pair(lw.attn_qkv.ptr, qkv, 10240,
+                kernels::launch_gemv_q8_0_pair(lw.attn_qkv.ptr, qkv, gdn_width_,
                                                lw.attn_gate.ptr, gate, V, mixed, H, ps);
             } else {
-                project(lw.attn_qkv,  mixed, qkv, 10240, H, ps);
+                project(lw.attn_qkv,  mixed, qkv, gdn_width_, H, ps);
                 project(lw.attn_gate, mixed, gate,   V,     H, ps);
             }
         }
@@ -2308,24 +2309,24 @@ void UkaEngine::record_attention(int l, hipStream_t ps, bool sparse, bool fused_
         // decode path opt-in; the original launches remain the default.
         const char* fuse_env = std::getenv("UKA_GDN_DECODE_FUSE");
         if (fuse_env && std::strcmp(fuse_env, "1") == 0 && S == 128 &&
-            h_k > 0 && h_v % h_k == 0 && 10240 == (2 * h_k + h_v) * S) {
+            h_k > 0 && h_v % h_k == 0 && gdn_width_ == (2 * h_k + h_v) * S) {
             kernels::launch_gdn_verify_prep(
                 conv, conv, qkv, static_cast<const float*>(lw.ssm_conv1d.ptr),
                 nullptr, d_h_, nullptr, nullptr, nullptr,
                 static_cast<const float*>(lw.ssm_alpha.ptr), static_cast<const float*>(lw.ssm_beta.ptr),
                 mixed, H, static_cast<const float*>(lw.ssm_dt_bias.ptr), static_cast<const float*>(lw.ssm_a.ptr),
-                d_gdn_gate_, d_beta_, d_gdn_decode_ctr_, 1, 10240, h_k, h_v, eps, true, ps);
+                d_gdn_gate_, d_beta_, d_gdn_decode_ctr_, 1, gdn_width_, h_k, h_v, eps, true, ps);
             const bool expand_qk = exl3_ && !gdn_decode_fuse_io();
             if (expand_qk) launch_exl3_expand_qk(d_h_, exl3_qk_, h_k, h_v, S, ps);
             kernels::launch_gdn_verify_step_norm(
                 recurrent, recurrent, expand_qk ? exl3_qk_ : d_h_,
                 expand_qk ? exl3_qk_ + V : d_h_ + qk, d_h_ + 2 * qk,
-                10240, expand_qk ? h_v : h_k, d_gdn_gate_, d_beta_, gate,
+                gdn_width_, expand_qk ? h_v : h_k, d_gdn_gate_, d_beta_, gate,
                 static_cast<const float*>(lw.ssm_norm.ptr), d_y_, d_gdn_decode_ctr_,
                 1, h_v, S, eps, ps, exl3_ && !expand_qk ? h_v / h_k : 0);
         } else {
             kernels::launch_gdn_conv_silu_l2(conv, conv, qkv, static_cast<const float*>(lw.ssm_conv1d.ptr),
-                                             d_h_, 10240, h_k, S, eps, ps);
+                                             d_h_, gdn_width_, h_k, S, eps, ps);
             kernels::launch_gdn_fused_ab_gate(static_cast<const float*>(lw.ssm_alpha.ptr),
                                               static_cast<const float*>(lw.ssm_beta.ptr),
                                               static_cast<const float*>(lw.ssm_dt_bias.ptr),
@@ -2835,7 +2836,7 @@ void UkaEngine::reset_state() {
     for (int l = 0; l < n_layers; ++l) {
         if (gdn_state_[l]) {
             hipMemset(gdn_state_[l], 0, size_t(cfg.ssm_state_size) * cfg.ssm_time_step_rank * cfg.ssm_state_size * sizeof(float));
-            hipMemset(gdn_conv_state_[l], 0, size_t(10240) * (cfg.ssm_conv_kernel - 1) * sizeof(float));
+            hipMemset(gdn_conv_state_[l], 0, size_t(gdn_width_) * (cfg.ssm_conv_kernel - 1) * sizeof(float));
         }
         if (k_cache_[l]) {
             const size_t bytes = size_t(cfg.head_count_kv) * max_seq_ * cfg.key_length * sizeof(__half);
@@ -3089,7 +3090,7 @@ bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int
             if (!snap("gdn_state[%d]", l, gdn_state_base(l),
                       size_t(cfg.ssm_state_size) * cfg.ssm_time_step_rank * cfg.ssm_state_size * sizeof(float)) ||
                 !snap("gdn_conv[%d]", l, gdn_conv_base(l),
-                      size_t(10240) * (cfg.ssm_conv_kernel - 1) * sizeof(float))) {
+                      size_t(gdn_width_) * (cfg.ssm_conv_kernel - 1) * sizeof(float))) {
                 return false;
             }
         }
@@ -3290,7 +3291,7 @@ bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::str
             (!load("gdn_state[%d]", l, gdn_state_[l],
                    size_t(cfg.ssm_state_size) * cfg.ssm_time_step_rank * cfg.ssm_state_size * sizeof(float)) ||
              !load("gdn_conv[%d]", l, gdn_conv_state_[l],
-                   size_t(10240) * (cfg.ssm_conv_kernel - 1) * sizeof(float)))) {
+                   size_t(gdn_width_) * (cfg.ssm_conv_kernel - 1) * sizeof(float)))) {
             return false;
         }
         const size_t kv_stride = size_t(max_seq_) * cfg.key_length;
@@ -3762,11 +3763,11 @@ bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& full_prompt_id
     return prefill_tokens(full_prompt_ids, next_token, err, vis_injs);
 }
 
-void UkaEngine::compute_ple_ctx(const int32_t ctx[3], float* out_2560) {
+void UkaEngine::compute_ple_ctx(const int32_t ctx[3], float* out_hidden) {
     const auto& cfg = model_.config();
-    constexpr int kNgram = 3;
-    constexpr int kHeadsPerNgram = 8;
-    constexpr int kHeadDim = 160;
+    const int kNgram = static_cast<int>(cfg.ple_ngram_size);
+    const int kHeadsPerNgram = static_cast<int>(cfg.ple_heads_per_ngram);
+    const int kHeadDim = static_cast<int>(cfg.ple_embd_len);
     const bool q8 = ple_table_type_ == TensorType::Q8_0;
     const size_t kRowBytes = (kHeadDim / 32) * (q8 ? sizeof(BlockQ8_0) : sizeof(BlockIQ4_NL));
 
@@ -3779,7 +3780,7 @@ void UkaEngine::compute_ple_ctx(const int32_t ctx[3], float* out_2560) {
         for (int g = 0; g < kHeadsPerNgram; ++g, ++head_idx) {
             const uint64_t row = (mixed % cfg.ple_head_vocab_sizes[head_idx]) + cfg.ple_head_offsets[head_idx];
             const uint8_t* src = ple_table_host_ + row * kRowBytes;
-            float* dst = out_2560 + head_idx * kHeadDim;
+            float* dst = out_hidden + head_idx * kHeadDim;
             for (int b = 0; b < kHeadDim / 32; ++b) {
                 const uint8_t* blk = src + b * (q8 ? sizeof(BlockQ8_0) : 18);
                 uint16_t dbits;
@@ -3800,16 +3801,16 @@ void UkaEngine::compute_ple_ctx(const int32_t ctx[3], float* out_2560) {
 
 }
 
-void UkaEngine::compute_ple_host(int32_t token_id, float* out_2560) {
-    compute_ple_host(token_id, out_2560, ple_prev_);
+void UkaEngine::compute_ple_host(int32_t token_id, float* out_hidden) {
+    compute_ple_host(token_id, out_hidden, ple_prev_);
 }
 
-void UkaEngine::compute_ple_host(int32_t token_id, float* out_2560, int32_t (&prev)[2]) {
+void UkaEngine::compute_ple_host(int32_t token_id, float* out_hidden, int32_t (&prev)[2]) {
     const auto& cfg = model_.config();
-    constexpr int kNgram = 3;
+    const int kNgram = static_cast<int>(cfg.ple_ngram_size);
     const int32_t eos = static_cast<int32_t>(cfg.ple_eos_token_id);
 
-    int32_t ctx[kNgram];
+    int32_t ctx[8] = {};
     ctx[0] = token_id;
     bool cut = false;
     for (int s = 1; s < kNgram; ++s) {
@@ -3817,7 +3818,7 @@ void UkaEngine::compute_ple_host(int32_t token_id, float* out_2560, int32_t (&pr
         cut = cut || (t < 0) || (t == eos);
         ctx[s] = cut ? eos : t;
     }
-    compute_ple_ctx(ctx, out_2560);
+    compute_ple_ctx(ctx, out_hidden);
 
     // Advance 2-token history (oldest first)
     prev[0] = prev[1];
@@ -4161,7 +4162,7 @@ bool UkaEngine::ensure_batch_slot(SessionSlot& slot, std::string& err) {
             auto& state = pending.layers[l];
             if (!layers_[l].is_qsa) {
                 if (!alloc(state.gdn_state, rec) ||
-                    !alloc(state.gdn_conv, size_t(10240) * (cfg.ssm_conv_kernel - 1))) return false;
+                    !alloc(state.gdn_conv, size_t(gdn_width_) * (cfg.ssm_conv_kernel - 1))) return false;
                 continue;
             }
             if (!alloc(state.key, kv) || !alloc(state.value, kv) ||
@@ -4218,7 +4219,7 @@ bool UkaEngine::seed_batch_slot(std::size_t slot_id, std::string& err) {
             const auto& state = slot.layers[l];
             if (state.gdn_state) {
                 if (!copy(state.gdn_state, gdn_state_base(l), rec) ||
-                    !copy(state.gdn_conv, gdn_conv_base(l), size_t(10240) * (cfg.ssm_conv_kernel - 1))) return false;
+                    !copy(state.gdn_conv, gdn_conv_base(l), size_t(gdn_width_) * (cfg.ssm_conv_kernel - 1))) return false;
                 continue;
             }
             if (!copy(state.key, k_cache_q8_[l], kv) || !copy(state.value, v_cache_q8_[l], kv) ||
@@ -4333,7 +4334,7 @@ bool UkaEngine::ensure_plain_batch_scratch(std::string& err) {
         alloc(batch_.input, n * std::max({h, f, attn_inner})) &&
         alloc(batch_.hot, n * h) && alloc(batch_.cold, n * h) && alloc(batch_.flags, n) &&
         alloc(batch_.gate, n * f) && alloc(batch_.up, n * f) && alloc(batch_.shared_out, n * h) &&
-        alloc(batch_.attention[0], n * std::max<size_t>(10240, query)) &&
+        alloc(batch_.attention[0], n * std::max<size_t>(gdn_width_, query)) &&
         alloc(batch_.attention[1], n * std::max<size_t>(cfg.ssm_inner_size, kv)) &&
         alloc(batch_.attention[2], n * kv) &&
         alloc(batch_.ple_key, n * h * hc) && alloc(batch_.ple_value, n * h) &&
@@ -4675,8 +4676,8 @@ bool UkaEngine::ensure_prefill_scratch(int max_T, std::string& err) {
         !alloc_tmp(S.mixed, size_t(max_T) * H) ||
         !alloc_tmp(S.bout, size_t(max_T) * H) ||
         !alloc_tmp(S.inj, size_t(max_T) * hc) ||
-        !alloc_tmp(S.qkv, size_t(max_T) * 10240) ||
-        !alloc_tmp(S.h, size_t(max_T) * 10240) ||
+        !alloc_tmp(S.qkv, size_t(max_T) * gdn_width_) ||
+        !alloc_tmp(S.h, size_t(max_T) * gdn_width_) ||
         !alloc_tmp(S.z, size_t(max_T) * cfg.ssm_inner_size) ||
         !alloc_tmp(S.y, size_t(max_T) * cfg.ssm_inner_size) ||
         !alloc_tmp(S.alpha, size_t(max_T) * cfg.ssm_time_step_rank) ||
@@ -5097,9 +5098,9 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                 const int h_k = static_cast<int>(cfg.ssm_group_count);
                 const int h_v = static_cast<int>(cfg.ssm_time_step_rank);
                 const int V   = static_cast<int>(cfg.ssm_inner_size);
-                kernels::launch_gemm(lw.attn_qkv.type,  lw.attn_qkv.ptr,  b_mixed, b_qkv,   mT, 10240, H, ps);
+                kernels::launch_gemm(lw.attn_qkv.type,  lw.attn_qkv.ptr,  b_mixed, b_qkv,   mT, gdn_width_, H, ps);
                 kernels::launch_gdn_chunk_conv_silu_l2(gdn_conv_base(l), gdn_conv_base(l), b_qkv, static_cast<const float*>(lw.ssm_conv1d.ptr),
-                                                       b_h, mT, 10240, h_k, S, eps, ps);
+                                                       b_h, mT, gdn_width_, h_k, S, eps, ps);
                 kernels::launch_gemm(lw.ssm_alpha.type, lw.ssm_alpha.ptr, b_mixed, b_alpha, mT, h_v,   H, ps);
                 kernels::launch_gemm(lw.ssm_beta.type,  lw.ssm_beta.ptr,  b_mixed, b_beta,  mT, h_v,   H, ps);
                 kernels::launch_gdn_chunk_alpha_beta_gate(b_alpha, static_cast<const float*>(lw.ssm_dt_bias.ptr),
@@ -5107,7 +5108,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                 kernels::launch_gemm(lw.attn_gate.type, lw.attn_gate.ptr, b_mixed, b_z,     mT, V,     H, ps);
                 kernels::launch_gdn_chunk_step_out_norm(gdn_state_base(l), gdn_state_base(l), b_h, b_ggate, b_beta, b_z,
                                                         static_cast<const float*>(lw.ssm_norm.ptr), b_y,
-                                                        mT, 10240, h_k, h_v, S, eps, ps);
+                                                        mT, gdn_width_, h_k, h_v, S, eps, ps);
                 kernels::launch_gemm(lw.ssm_out.type,   lw.ssm_out.ptr,   b_y, b_bout,      mT, H,     V, ps);
             }
             kernels::launch_gr_write_batch(m_R, b_bout, m_inj, mT, H, hc, ps);
@@ -5877,7 +5878,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             } else {
                 if (!exl3_mm(lw.attn_qkv, e_x, b_qkv, mT)) return false;
                 kernels::launch_gdn_chunk_conv_silu_l2(gdn_conv_base(l), gdn_conv_base(l), b_qkv, static_cast<const float*>(lw.ssm_conv1d.ptr),
-                                                       b_h, mT, 10240, h_k, Sd, eps, ps);
+                                                       b_h, mT, gdn_width_, h_k, Sd, eps, ps);
                 kernels::launch_gemm(lw.ssm_alpha.type, lw.ssm_alpha.ptr, b_mixed, b_alpha, mT, h_v, H, ps);
                 kernels::launch_gemm(lw.ssm_beta.type,  lw.ssm_beta.ptr,  b_mixed, b_beta,  mT, h_v, H, ps);
                 kernels::launch_gdn_chunk_alpha_beta_gate(b_alpha, static_cast<const float*>(lw.ssm_dt_bias.ptr),
@@ -5885,8 +5886,8 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                 if (!exl3_mm(lw.attn_gate, e_x, b_z, mT)) return false;
                 // The checkpoint stores q/k as h_k grouped heads; expand to the h_v
                 // value-head layout the chunked GDN kernel consumes, then append v.
-                launch_exl3_expand_qk_batch(b_h, e_qkexp, h_k, h_v, Sd, mT, 10240, Cexp, ps);
-                hipMemcpy2DAsync(e_qkexp + 2 * V, size_t(Cexp) * 4, b_h + 2 * qk, size_t(10240) * 4,
+                launch_exl3_expand_qk_batch(b_h, e_qkexp, h_k, h_v, Sd, mT, gdn_width_, Cexp, ps);
+                hipMemcpy2DAsync(e_qkexp + 2 * V, size_t(Cexp) * 4, b_h + 2 * qk, size_t(gdn_width_) * 4,
                                  size_t(V) * 4, mT, hipMemcpyDeviceToDevice, ps);
                 kernels::launch_gdn_chunk_step_out_norm(gdn_state_base(l), gdn_state_base(l), e_qkexp, b_ggate, b_beta, b_z,
                                                         static_cast<const float*>(lw.ssm_norm.ptr), b_y,
@@ -6959,9 +6960,9 @@ bool UkaEngine::init_verify_scratch(int graph_T, std::string& err) {
     for (int l = 0; l < n_layers; ++l) {
         if (!layers_[l].is_qsa) {
             if (!alloc_v(gdn_state_snap_[l], size_t(cfg.ssm_state_size) * cfg.ssm_time_step_rank * cfg.ssm_state_size) ||
-                !alloc_v(gdn_conv_snap_[l],  size_t(10240) * (cfg.ssm_conv_kernel - 1)) ||
-                !alloc_v(v_gdn_qkv_[l],      size_t(max_T) * 10240) ||
-                !alloc_v(v_gdn_h_[l],        size_t(max_T) * 10240) ||
+                !alloc_v(gdn_conv_snap_[l],  size_t(gdn_width_) * (cfg.ssm_conv_kernel - 1)) ||
+                !alloc_v(v_gdn_qkv_[l],      size_t(max_T) * gdn_width_) ||
+                !alloc_v(v_gdn_h_[l],        size_t(max_T) * gdn_width_) ||
                 !alloc_v(v_gdn_gate_[l],     size_t(max_T) * cfg.ssm_time_step_rank) ||
                 !alloc_v(v_gdn_beta_[l],     size_t(max_T) * cfg.ssm_time_step_rank) ||
                 (exl3_ && !alloc_v(v_gdn_exp_[l], size_t(max_T) * 3 * cfg.ssm_inner_size))) {
@@ -6995,8 +6996,8 @@ bool UkaEngine::init_verify_scratch(int graph_T, std::string& err) {
         !alloc_v(vb_mixed_,      size_t(max_T) * H) ||
         !alloc_v(vb_bout_,       size_t(max_T) * H) ||
         !alloc_v(vb_inj_,        size_t(max_T) * hc) ||
-        !alloc_v(vb_qkv_,        size_t(max_T) * 10240) ||
-        !alloc_v(vb_h_,          size_t(max_T) * 10240) ||
+        !alloc_v(vb_qkv_,        size_t(max_T) * gdn_width_) ||
+        !alloc_v(vb_h_,          size_t(max_T) * gdn_width_) ||
         !alloc_v(vb_z_,          size_t(max_T) * cfg.ssm_inner_size) ||
         !alloc_v(vb_y_,          size_t(max_T) * cfg.ssm_inner_size) ||
         !alloc_v(vb_alpha_,      size_t(max_T) * cfg.ssm_time_step_rank) ||
@@ -7426,10 +7427,10 @@ void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps, int parity
         const float* cv_in  = pp ? (parity ? gdn_conv_snap_[l] : gdn_conv_state_[l]) : gdn_conv_state_[l];
         float*       cv_out = pp ? (parity ? gdn_conv_state_[l] : gdn_conv_snap_[l]) : gdn_conv_state_[l];
         if (fused_t && lw.attn_qkv.type == TensorType::UKA_Q8 && lw.attn_gate.type == TensorType::UKA_Q8) {
-            kernels::launch_gemm_uka_q8_pair_tN(lw.attn_qkv.ptr, vb_qkv_, 10240,
+            kernels::launch_gemm_uka_q8_pair_tN(lw.attn_qkv.ptr, vb_qkv_, gdn_width_,
                                                 lw.attn_gate.ptr, vb_z_, V, vb_mixed_, T, H, ps);
         } else {
-            kernels::launch_gemm(lw.attn_qkv.type,  lw.attn_qkv.ptr,  vb_mixed_, vb_qkv_,   T, 10240, H, ps);
+            kernels::launch_gemm(lw.attn_qkv.type,  lw.attn_qkv.ptr,  vb_mixed_, vb_qkv_,   T, gdn_width_, H, ps);
             kernels::launch_gemm(lw.attn_gate.type, lw.attn_gate.ptr, vb_mixed_, vb_z_,     T, V,     H, ps);
         }
         const int qk = S * h_k;
@@ -7444,18 +7445,18 @@ void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps, int parity
                                             static_cast<const float*>(lw.ssm_dt_bias.ptr),
                                             static_cast<const float*>(lw.ssm_a.ptr),
                                             v_gdn_gate_[l], v_gdn_beta_[l], vb_gdn_ctr_,
-                                            T, 10240, h_k, h_v, eps, false, ps);
+                                            T, gdn_width_, h_k, h_v, eps, false, ps);
             kernels::launch_gdn_verify_step_norm(st_in, st_out,
                                                  v_gdn_h_[l], v_gdn_h_[l] + qk, v_gdn_h_[l] + 2 * qk,
-                                                 10240, h_k,
+                                                 gdn_width_, h_k,
                                                  v_gdn_gate_[l], v_gdn_beta_[l], vb_z_,
                                                  static_cast<const float*>(lw.ssm_norm.ptr), vb_y_,
                                                  vb_gdn_ctr_, T, h_v, S, eps, ps);
         } else {
-            hipMemcpyAsync(v_gdn_qkv_[l], vb_qkv_, size_t(T) * 10240 * sizeof(float), hipMemcpyDeviceToDevice, ps);
+            hipMemcpyAsync(v_gdn_qkv_[l], vb_qkv_, size_t(T) * gdn_width_ * sizeof(float), hipMemcpyDeviceToDevice, ps);
             kernels::launch_gdn_chunk_conv_silu_l2(cv_in, cv_out, vb_qkv_, static_cast<const float*>(lw.ssm_conv1d.ptr),
-                                                   vb_h_, T, 10240, h_k, S, eps, ps);
-            hipMemcpyAsync(v_gdn_h_[l], vb_h_, size_t(T) * 10240 * sizeof(float), hipMemcpyDeviceToDevice, ps);
+                                                   vb_h_, T, gdn_width_, h_k, S, eps, ps);
+            hipMemcpyAsync(v_gdn_h_[l], vb_h_, size_t(T) * gdn_width_ * sizeof(float), hipMemcpyDeviceToDevice, ps);
             kernels::launch_gemm(lw.ssm_alpha.type, lw.ssm_alpha.ptr, vb_mixed_, vb_alpha_, T, h_v,   H, ps);
             kernels::launch_gemm(lw.ssm_beta.type,  lw.ssm_beta.ptr,  vb_mixed_, vb_beta_,  T, h_v,   H, ps);
             kernels::launch_gdn_chunk_alpha_beta_gate(vb_alpha_, static_cast<const float*>(lw.ssm_dt_bias.ptr),
@@ -7464,7 +7465,7 @@ void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps, int parity
             hipMemcpyAsync(v_gdn_beta_[l], vb_beta_,  size_t(T) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps);
             kernels::launch_gdn_chunk_step_out_norm(st_in, st_out, vb_h_, vb_ggate_, vb_beta_, vb_z_,
                                                     static_cast<const float*>(lw.ssm_norm.ptr), vb_y_,
-                                                    T, 10240, h_k, h_v, S, eps, ps);
+                                                    T, gdn_width_, h_k, h_v, S, eps, ps);
         }
         kernels::launch_gemm(lw.ssm_out.type,   lw.ssm_out.ptr,   vb_y_, vb_bout_,      T, H,     V, ps);
     }
@@ -7657,7 +7658,7 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
                                size_t(cfg.ssm_state_size) * cfg.ssm_time_step_rank * cfg.ssm_state_size * sizeof(float),
                                hipMemcpyDeviceToDevice, ps);
                 hipMemcpyAsync(gdn_conv_snap_[l], gdn_conv_state_[l],
-                               size_t(10240) * (cfg.ssm_conv_kernel - 1) * sizeof(float),
+                               size_t(gdn_width_) * (cfg.ssm_conv_kernel - 1) * sizeof(float),
                                hipMemcpyDeviceToDevice, ps);
             }
         }
@@ -7973,7 +7974,7 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
                                size_t(cfg.ssm_state_size) * cfg.ssm_time_step_rank * cfg.ssm_state_size * sizeof(float),
                                hipMemcpyDeviceToDevice, ps);
                 hipMemcpyAsync(gdn_conv_snap_[l], gdn_conv_state_[l],
-                               size_t(10240) * (cfg.ssm_conv_kernel - 1) * sizeof(float),
+                               size_t(gdn_width_) * (cfg.ssm_conv_kernel - 1) * sizeof(float),
                                hipMemcpyDeviceToDevice, ps);
             }
         }
@@ -8113,7 +8114,7 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
                                                 static_cast<const float*>(lw.ssm_dt_bias.ptr),
                                                 static_cast<const float*>(lw.ssm_a.ptr),
                                                 v_gdn_gate_[l], v_gdn_beta_[l], vb_gdn_ctr_,
-                                                T, 10240, h_k, h_v, eps, true, ps);
+                                                T, gdn_width_, h_k, h_v, eps, true, ps);
                 kernels::launch_gdn_verify_step_norm(st_in, st_out,
                                                      v_gdn_exp_[l], v_gdn_exp_[l] + V, v_gdn_exp_[l] + 2 * V,
                                                      size_t(Cexp), h_v,
@@ -8121,7 +8122,7 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
                                                      static_cast<const float*>(lw.ssm_norm.ptr), vb_y_,
                                                      vb_gdn_ctr_, T, h_v, Sd, eps, ps);
             } else {
-                hipMemcpyAsync(v_gdn_qkv_[l], vb_qkv_, size_t(T) * 10240 * sizeof(float), hipMemcpyDeviceToDevice, ps);
+                hipMemcpyAsync(v_gdn_qkv_[l], vb_qkv_, size_t(T) * gdn_width_ * sizeof(float), hipMemcpyDeviceToDevice, ps);
                 kernels::launch_gdn_fused_ab_gate_batch(static_cast<const float*>(lw.ssm_alpha.ptr),
                                                         static_cast<const float*>(lw.ssm_beta.ptr),
                                                         static_cast<const float*>(lw.ssm_dt_bias.ptr),
@@ -8130,16 +8131,16 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
                 // Sequential per-token GDN conv + recurrence, exactly like decode.
                 // First token goes base -> scratch; the rest chain in place on scratch.
                 for (int t = 0; t < T; ++t) {
-                    const size_t o_c = size_t(t) * 10240;
+                    const size_t o_c = size_t(t) * gdn_width_;
                     kernels::launch_gdn_conv_silu_l2(t ? cv_out : cv_in, cv_out, vb_qkv_ + o_c, static_cast<const float*>(lw.ssm_conv1d.ptr),
-                                                     vb_h_ + o_c, 10240, h_k, Sd, eps, ps);
+                                                     vb_h_ + o_c, gdn_width_, h_k, Sd, eps, ps);
                 }
                 // Expanded [q|k|v] rows saved for exact state replay on rollback.
-                launch_exl3_expand_qk_batch(vb_h_, v_gdn_exp_[l], h_k, h_v, Sd, T, 10240, size_t(Cexp), ps);
+                launch_exl3_expand_qk_batch(vb_h_, v_gdn_exp_[l], h_k, h_v, Sd, T, gdn_width_, size_t(Cexp), ps);
                 hipMemcpy2DAsync(v_gdn_exp_[l] + 2 * V, size_t(Cexp) * sizeof(float), vb_h_ + 2 * qk,
-                                 size_t(10240) * sizeof(float), size_t(V) * sizeof(float), T, hipMemcpyDeviceToDevice, ps);
+                                 size_t(gdn_width_) * sizeof(float), size_t(V) * sizeof(float), T, hipMemcpyDeviceToDevice, ps);
                 for (int t = 0; t < T; ++t) {
-                    const size_t o_c = size_t(t) * 10240;
+                    const size_t o_c = size_t(t) * gdn_width_;
                     kernels::launch_gdn_step_out_norm(t ? st_out : st_in, st_out,
                                                       v_gdn_exp_[l] + size_t(t) * Cexp,
                                                       v_gdn_exp_[l] + size_t(t) * Cexp + V,
@@ -8504,7 +8505,7 @@ void UkaEngine::rollback_verified_state(int pos0, int n_keep, const int32_t ple_
             cv_in  = gdn_conv_base(l);  cv_out = gdn_conv_stag(l);
         } else {
             hipMemcpyAsync(gdn_conv_state_[l], gdn_conv_snap_[l],
-                           size_t(10240) * (cfg.ssm_conv_kernel - 1) * sizeof(float),
+                           size_t(gdn_width_) * (cfg.ssm_conv_kernel - 1) * sizeof(float),
                            hipMemcpyDeviceToDevice, cs);
             hipMemcpyAsync(gdn_state_[l], gdn_state_snap_[l],
                            size_t(S) * h_v * S * sizeof(float),
@@ -8515,9 +8516,9 @@ void UkaEngine::rollback_verified_state(int pos0, int n_keep, const int32_t ple_
             // layout; replay with the same single-token kernels decode uses.
             // First token goes base -> scratch; the rest chain in place.
             for (int t = 0; t < n_keep; ++t) {
-                kernels::launch_gdn_conv_silu_l2(t ? cv_out : cv_in, cv_out, v_gdn_qkv_[l] + size_t(t) * 10240,
+                kernels::launch_gdn_conv_silu_l2(t ? cv_out : cv_in, cv_out, v_gdn_qkv_[l] + size_t(t) * gdn_width_,
                                                  static_cast<const float*>(layers_[l].ssm_conv1d.ptr),
-                                                 vb_h_, 10240, h_k, S, eps, cs);
+                                                 vb_h_, gdn_width_, h_k, S, eps, cs);
                 kernels::launch_gdn_step_out_norm(t ? st_out : st_in, st_out,
                                                   v_gdn_exp_[l] + size_t(t) * 3 * S * h_v,
                                                   v_gdn_exp_[l] + size_t(t) * 3 * S * h_v + S * h_v,
@@ -8530,10 +8531,10 @@ void UkaEngine::rollback_verified_state(int pos0, int n_keep, const int32_t ple_
         } else {
             kernels::launch_gdn_chunk_conv_silu_l2(cv_in, cv_out, v_gdn_qkv_[l],
                                                    static_cast<const float*>(layers_[l].ssm_conv1d.ptr),
-                                                   vb_h_, n_keep, 10240, h_k, S, eps, cs);
+                                                   vb_h_, n_keep, gdn_width_, h_k, S, eps, cs);
             kernels::launch_gdn_chunk_step_out_norm(st_in, st_out, v_gdn_h_[l], v_gdn_gate_[l], v_gdn_beta_[l],
                                                     vb_z_, static_cast<const float*>(layers_[l].ssm_norm.ptr), vb_y_,
-                                                    n_keep, 10240, h_k, h_v, S, eps, cs);
+                                                    n_keep, gdn_width_, h_k, h_v, S, eps, cs);
         }
     }
     if (pooled) {
@@ -8677,12 +8678,12 @@ bool UkaEngine::ensure_tree_scratch(std::string& err) {
     auto alloc_v = [&](auto*& p, size_t cnt) -> bool {
         return alloc_vram(p, cnt, verify_vram_allocs_, err);
     };
-    // Per-node staged [state Sd*h_v*Sd | conv 10240*(k-1)] shared across all
+    // Per-node staged [state Sd*h_v*Sd | conv gdn_width_*(k-1)] shared across all
     // GDN layers: each layer's pass fully consumes the staged slots and the
     // commit replays the accepted path from the persisted per-layer inputs,
     // so ~26 MB total suffices instead of ~26 MB per GDN layer.
     const size_t st_elems  = size_t(Sd) * h_v * Sd;
-    const size_t cv_elems  = size_t(10240) * (cfg.ssm_conv_kernel - 1);
+    const size_t cv_elems  = size_t(gdn_width_) * (cfg.ssm_conv_kernel - 1);
     if (!alloc_v(v_tree_gdn_, size_t(kMaxVerifyT) * (st_elems + cv_elems))) {
         free_verify_scratch(); return false;
     }
@@ -9106,13 +9107,13 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
             // Identical per-node op order to the linear path → bit-identical.
             const int Sd_l = static_cast<int>(cfg.ssm_state_size);
             const size_t st_elems = size_t(Sd_l) * h_v * Sd_l;
-            const size_t cv_elems = size_t(10240) * (cfg.ssm_conv_kernel - 1);
+            const size_t cv_elems = size_t(gdn_width_) * (cfg.ssm_conv_kernel - 1);
             float* st_stag = v_tree_gdn_;
             float* cv_stag = st_stag + size_t(kMaxVerifyT) * st_elems;
             static const bool tree_gdn_seq  = std::getenv("UKA_TREE_GDN_SEQ") != nullptr;
             static const bool tree_gdn_fuse = std::getenv("UKA_GDN_DECODE_FUSE") != nullptr;
             const bool fuse_ok = tree_gdn_fuse && !tree_gdn_seq && Sd_l == 128 &&
-                                 (h_v % h_k) == 0 && 10240 == (2 * h_k + h_v) * Sd_l &&
+                                 (h_v % h_k) == 0 && gdn_width_ == (2 * h_k + h_v) * Sd_l &&
                                  vb_gdn_ctr_ != nullptr;
             const bool fuse_output = fuse_ok && gdn_decode_fuse_io() &&
                                      !std::getenv("UKA_TREE_ADUMP");
@@ -9147,28 +9148,28 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                     static_cast<const float*>(lw.ssm_dt_bias.ptr),
                     static_cast<const float*>(lw.ssm_a.ptr),
                     v_gdn_gate_[l], v_gdn_beta_[l], vb_gdn_ctr_,
-                    N, 10240, h_k, h_v, eps, ps);
+                    N, gdn_width_, h_k, h_v, eps, ps);
             } else if (tree_gdn_seq) {
                 for (int n = 0; n < N; ++n) {
                     const int par = spec.parent[n];
                     const float* cv_in  = par < 0 ? (parity_pool_ ? gdn_conv_base(l) : gdn_conv_state_[l])
                                                   : cv_stag + size_t(par) * cv_elems;
                     float*       cv_out = cv_stag + size_t(n) * cv_elems;
-                    kernels::launch_gdn_conv_silu_l2(cv_in, cv_out, v_gdn_qkv_[l] + size_t(n) * 10240,
+                    kernels::launch_gdn_conv_silu_l2(cv_in, cv_out, v_gdn_qkv_[l] + size_t(n) * gdn_width_,
                                                      static_cast<const float*>(lw.ssm_conv1d.ptr),
-                                                     vb_h_ + size_t(n) * 10240, 10240, h_k, Sd_l, eps, ps);
+                                                     vb_h_ + size_t(n) * gdn_width_, gdn_width_, h_k, Sd_l, eps, ps);
                 }
             } else {
                 kernels::launch_gdn_conv_silu_l2_tree(
                     parity_pool_ ? gdn_conv_base(l) : gdn_conv_state_[l],
                     cv_stag, v_gdn_qkv_[l],
                     static_cast<const float*>(lw.ssm_conv1d.ptr),
-                    vb_h_, d_parent, 10240, h_k, Sd_l, eps, N, ps);
+                    vb_h_, d_parent, gdn_width_, h_k, Sd_l, eps, N, ps);
             }
             if (!fuse_ok) {
-                launch_exl3_expand_qk_batch(vb_h_, v_gdn_exp_[l], h_k, h_v, Sd_l, N, 10240, size_t(Cexp), ps);
+                launch_exl3_expand_qk_batch(vb_h_, v_gdn_exp_[l], h_k, h_v, Sd_l, N, gdn_width_, size_t(Cexp), ps);
                 hipMemcpy2DAsync(v_gdn_exp_[l] + 2 * V, size_t(Cexp) * sizeof(float), vb_h_ + 2 * qk,
-                                 size_t(10240) * sizeof(float), size_t(V) * sizeof(float), N, hipMemcpyDeviceToDevice, ps);
+                                 size_t(gdn_width_) * sizeof(float), size_t(V) * sizeof(float), N, hipMemcpyDeviceToDevice, ps);
             }
             if (fuse_ok) {
                 // Fused step+norm: staged-state scan + ticket handoff that
@@ -9190,7 +9191,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                     kernels::launch_gdn_step_out_norm(st_in, st_out,
                                                       v_gdn_exp_[l] + size_t(n) * Cexp,
                                                       v_gdn_exp_[l] + size_t(n) * Cexp + V,
-                                                      vb_h_ + size_t(n) * 10240 + 2 * qk,
+                                                      vb_h_ + size_t(n) * gdn_width_ + 2 * qk,
                                                       vb_ggate_ + size_t(n) * h_v,
                                                       vb_beta_  + size_t(n) * h_v,
                                                       vb_z_ + size_t(n) * V,
@@ -9203,7 +9204,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                     parity_pool_ ? gdn_state_base(l) : gdn_state_[l],
                     st_stag,
                     v_gdn_exp_[l], v_gdn_exp_[l] + V, vb_h_ + 2 * qk,
-                    size_t(Cexp), size_t(Cexp), size_t(10240),
+                    size_t(Cexp), size_t(Cexp), size_t(gdn_width_),
                     vb_ggate_, vb_beta_, vb_z_,
                     static_cast<const float*>(lw.ssm_norm.ptr),
                     vb_y_, d_parent, h_v, h_v, Sd_l, eps, N, ps);
@@ -9218,28 +9219,28 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                     }
                     return h;
                 };
-                std::vector<float> qb(size_t(N) * 10240);
+                std::vector<float> qb(size_t(N) * gdn_width_);
                 hipMemcpy(qb.data(), v_gdn_qkv_[l], qb.size() * 4, hipMemcpyDeviceToHost);
                 std::fprintf(stderr, "[GDN-QKV] l=%d ", l);
                 for (int n = 0; n < N; ++n)
-                    std::fprintf(stderr, "%016llx,", (unsigned long long)h64(qb.data() + size_t(n) * 10240, 10240));
-                const size_t cve = size_t(10240) * 3;
+                    std::fprintf(stderr, "%016llx,", (unsigned long long)h64(qb.data() + size_t(n) * gdn_width_, gdn_width_));
+                const size_t cve = size_t(gdn_width_) * 3;
                 std::vector<float> cb(cve * N);
                 hipMemcpy(cb.data(), cv_stag, cb.size() * 4, hipMemcpyDeviceToHost);
                 std::fprintf(stderr, " cvstag=[");
                 for (int n = 0; n < N; ++n)
                     std::fprintf(stderr, "%016llx,", (unsigned long long)h64(cb.data() + size_t(n) * cve, cve));
                 std::fprintf(stderr, "]\n");
-                std::vector<float> hb(size_t(N) * 10240);
+                std::vector<float> hb(size_t(N) * gdn_width_);
                 hipMemcpy(hb.data(), vb_h_, hb.size() * 4, hipMemcpyDeviceToHost);
                 std::fprintf(stderr, "[GDN-CV] l=%d ", l);
                 for (int n = 0; n < N; ++n)
-                    std::fprintf(stderr, "%016llx,", (unsigned long long)h64(hb.data() + size_t(n) * 10240, 10240));
+                    std::fprintf(stderr, "%016llx,", (unsigned long long)h64(hb.data() + size_t(n) * gdn_width_, gdn_width_));
                 // Per-1024-channel-block hashes of node 1 — locates WHERE the
                 // row differs (conv region vs expand region vs v region).
                 std::fprintf(stderr, " n1blk=[");
                 for (int b = 0; b < 10; ++b)
-                    std::fprintf(stderr, "%016llx,", (unsigned long long)h64(hb.data() + 10240 + b * 1024, 1024));
+                    std::fprintf(stderr, "%016llx,", (unsigned long long)h64(hb.data() + gdn_width_ + b * 1024, 1024));
                 std::fprintf(stderr, "]");
                 std::vector<float> yb(size_t(N) * V);
                 hipMemcpy(yb.data(), vb_y_, yb.size() * 4, hipMemcpyDeviceToHost);
@@ -9619,9 +9620,9 @@ void UkaEngine::commit_tree_state(const TreeSpec& spec, int n_keep, int pos0, hi
             for (int r = 0; r < n_keep; ++r) {
                 const int node = spec.path_indices[r];
                 kernels::launch_gdn_conv_silu_l2(r ? cv_out : cv_in, cv_out,
-                                                 v_gdn_qkv_[l] + size_t(node) * 10240,
+                                                 v_gdn_qkv_[l] + size_t(node) * gdn_width_,
                                                  static_cast<const float*>(lw.ssm_conv1d.ptr),
-                                                 vb_h_, 10240, h_k, Sd, eps, cs);
+                                                 vb_h_, gdn_width_, h_k, Sd, eps, cs);
                 kernels::launch_gdn_step_out_norm(r ? st_out : st_in, st_out,
                                                   v_gdn_exp_[l] + size_t(node) * Cexp,
                                                   v_gdn_exp_[l] + size_t(node) * Cexp + size_t(Sd) * h_v,

@@ -139,6 +139,21 @@ int main(int argc, char** argv) {
                          target.c_str());
     }
 
+    // qwen4exp small-expert variants (notably 40-layer/256-expert Qwen4-35B-A3B)
+    // are sized for all-expert R9700 residency. Probe only GGUF metadata here;
+    // explicit --hot-experts always wins and the 125B defaults are unchanged.
+    if (!hot_explicit && exl3_dir.empty()) {
+        uka::GgufModel probe;
+        std::string probe_err;
+        if (probe.open(model_dir, probe_err)) {
+            const auto& pcfg = probe.config();
+            if (pcfg.expert_count <= 256 && hot_experts < static_cast<int>(pcfg.expert_count)) {
+                hot_experts = static_cast<int>(pcfg.expert_count);
+                std::fprintf(stderr, "[uka] Auto all-expert residency: hot_experts/layer=%u\n", pcfg.expert_count);
+            }
+        }
+    }
+
     uka::UkaEngine engine;
     std::string err;
     auto t_load0 = std::chrono::steady_clock::now();

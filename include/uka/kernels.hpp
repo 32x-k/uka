@@ -23,6 +23,14 @@ void launch_gemv_q4_k(
     int K,
     hipStream_t stream);
 
+void launch_gemv_q6_k(
+    const void* W_q6_k,
+    const float* x,
+    float* y,
+    int N,
+    int K,
+    hipStream_t stream);
+
 void launch_gemv_q5_1(
     const void* W_q5_1,
     const float* x,

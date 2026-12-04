@@ -11,7 +11,7 @@ namespace uka::kernels {
 void set_uka_q8_x_scratch(int8_t* x_q, float* x_d);
 
 // Generic quantized GEMV dispatcher: y[N] = W[N, K] * x[K]
-// Supports F32, BF16, Q8_0, Q4_K, Q5_1, Q5_K, UKA_Q8
+// Supports F32, BF16, Q8_0, Q4_K, Q5_1, Q5_K, Q6_K, UKA_Q8
 void launch_gemv(
     TensorType type,
     const void* W,

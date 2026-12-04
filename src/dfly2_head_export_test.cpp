@@ -2,7 +2,7 @@
 //
 //   1. host dequantize (dfly2_dequantize_to_u16) for every weight type the
 //      inference GEMV/GEMM supports (Q8_0, UKA_Q8, F16, BF16, F32, Q4_K,
-//      Q5_1, Q5_K), checked bitwise against independent per-element
+//      Q5_1, Q5_K, Q6_K), checked bitwise against independent per-element
 //      reference decoders — including the UKA_Q8 repack equivalence that
 //      makes the mmap'd Q8_0 tensor the same weight the GPU head uses.
 //   2. safetensors write + parse: u64 header length, JSON entries,
@@ -107,6 +107,27 @@ float ref_q5_k(const uint8_t* src, int64_t /*rows*/, int64_t cols, int64_t r, in
            uka::dfly2_f16_to_f32(b.dmin) * float(mn);
 }
 
+
+float ref_q6_k(const uint8_t* src, int64_t /*rows*/, int64_t cols, int64_t r, int64_t j) {
+    constexpr size_t kBlockBytes = 210;
+    const int nb = int(cols / 256);
+    const uint8_t* row = src + size_t(r) * size_t(nb) * kBlockBytes;
+    const uint8_t* blk = row + size_t(j / 256) * kBlockBytes;
+    const int e = int(j % 256);
+    const int half = e >> 7;
+    const int rem = e & 127;
+    const int part = rem >> 5;
+    const int l = rem & 31;
+    const uint8_t qlo = blk[half * 64 + l + ((part & 1) ? 32 : 0)];
+    const uint8_t qhi = blk[128 + half * 32 + l];
+    const int q6 = ((part < 2) ? int(qlo & 0x0F) : int(qlo >> 4)) |
+                   (int((qhi >> (2 * part)) & 3) << 4);
+    const int is = half * 8 + (l >> 4) + 2 * part;
+    const int8_t sc = int8_t(blk[192 + is]);
+    const uint16_t dbits = uint16_t(blk[208]) | (uint16_t(blk[209]) << 8);
+    return uka::dfly2_f16_to_f32(dbits) * float(sc) * float(q6 - 32);
+}
+
 // ---------------------------------------------------------------------------
 
 struct Lcg {
@@ -187,6 +208,9 @@ bool test_dequant() {
     std::vector<uint8_t> q5k(size_t(rows) * (cols / 256) * sizeof(uka::BlockQ5_K));
     for (auto& b : q5k) b = uint8_t(g.next());
     ok &= dequant_case(TensorType::Q5_K, q5k, rows, cols, ref_q5_k, "q5_k");
+    std::vector<uint8_t> q6k(size_t(rows) * (cols / 256) * 210);
+    for (auto& b : q6k) b = uint8_t(g.next());
+    ok &= dequant_case(TensorType::Q6_K, q6k, rows, cols, ref_q6_k, "q6_k");
 
     // ---- Dense passthrough ----
     {

@@ -189,6 +189,55 @@ __device__ __forceinline__ float dot_q8_0_vec_w32(
     return wave32_sum(acc);
 }
 
+
+// Correctness-first scalar Q6_K dot product (Wave32). The packed layout is
+// ql[128] + qh[64] + int8 scales[16] + fp16 super-scale per 256 values.
+__device__ __forceinline__ float dot_q6_k_scalar_w32(
+    const uint8_t* __restrict__ row,
+    const float* __restrict__ x,
+    int n_blocks,
+    int lane) {
+    constexpr int kBlockBytes = 210;
+    float acc = 0.0f;
+    for (int b = 0; b < n_blocks; ++b) {
+        const uint8_t* blk = row + size_t(b) * kBlockBytes;
+        const uint8_t* ql = blk;
+        const uint8_t* qh = blk + 128;
+        const int8_t* scales = reinterpret_cast<const int8_t*>(blk + 192);
+        const uint16_t dbits = uint16_t(blk[208]) | (uint16_t(blk[209]) << 8);
+        const float d = fp16_bits_to_f32(dbits);
+        for (int j = lane; j < 256; j += 32) {
+            const int half = j >> 7;
+            const int rem = j & 127;
+            const int part = rem >> 5;
+            const int l = rem & 31;
+            const uint8_t qlo = ql[half * 64 + l + ((part & 1) ? 32 : 0)];
+            const uint8_t qhi = qh[half * 32 + l];
+            const int q6 = ((part < 2) ? int(qlo & 0x0F) : int(qlo >> 4)) |
+                           (int((qhi >> (2 * part)) & 3) << 4);
+            const int is = half * 8 + (l >> 4) + 2 * part;
+            acc = fmaf(d * float(scales[is]) * float(q6 - 32), x[b * 256 + j], acc);
+        }
+    }
+    return wave32_sum(acc);
+}
+
+__global__ void gemv_q6_k_kernel(
+    const uint8_t* __restrict__ W,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int N,
+    int K) {
+    const int wave_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int row     = blockIdx.x * 4 + wave_id;
+    if (row >= N) return;
+    const int n_blocks = K >> 8;
+    const uint8_t* row_ptr = W + size_t(row) * size_t(n_blocks) * 210;
+    const float sum = dot_q6_k_scalar_w32(row_ptr, x, n_blocks, lane);
+    if (lane == 0) y[row] = sum;
+}
+
 constexpr int kWavesPerBlock = 4;
 
 __global__ void gemv_q8_0_kernel(
@@ -510,6 +559,14 @@ void launch_gemv_q4_k(const void* W_q4_k, const float* x, float* y, int N, int K
     dim3 grid((N + kWavesPerBlock - 1) / kWavesPerBlock);
     hipLaunchKernelGGL(gemv_q4_k_kernel, grid, block, 0, stream,
                        static_cast<const BlockQ4_K*>(W_q4_k), x, y, N, K);
+}
+
+
+void launch_gemv_q6_k(const void* W_q6_k, const float* x, float* y, int N, int K, hipStream_t stream) {
+    dim3 block(kWavesPerBlock * 32);
+    dim3 grid((N + kWavesPerBlock - 1) / kWavesPerBlock);
+    hipLaunchKernelGGL(gemv_q6_k_kernel, grid, block, 0, stream,
+                       static_cast<const uint8_t*>(W_q6_k), x, y, N, K);
 }
 
 void launch_gemv_q5_1(const void* W_q5_1, const float* x, float* y, int N, int K, hipStream_t stream) {

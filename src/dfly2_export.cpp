@@ -220,6 +220,40 @@ bool dfly2_dequantize_to_u16(TensorType type, const void* src,
             }
         return true;
     }
+    case TensorType::Q6_K: {
+        if (cols % 256) { err = "Q6_K head export: cols not a multiple of 256"; return false; }
+        const int nb = int(cols / 256);
+        constexpr size_t kBlockBytes = 210; // ql[128] + qh[64] + i8 scales[16] + fp16 super-scale
+        const uint8_t* row = static_cast<const uint8_t*>(src);
+        for (int64_t r = 0; r < rows; ++r, row += size_t(nb) * kBlockBytes) {
+            for (int b = 0; b < nb; ++b) {
+                const uint8_t* blk = row + size_t(b) * kBlockBytes;
+                const uint8_t* ql = blk;
+                const uint8_t* qh = blk + 128;
+                const int8_t* scales = reinterpret_cast<const int8_t*>(blk + 192);
+                uint16_t dbits;
+                std::memcpy(&dbits, blk + 208, 2);
+                const float d = dfly2_f16_to_f32(dbits);
+                for (int half = 0; half < 2; ++half) {
+                    const uint8_t* qhl = ql + half * 64;
+                    const uint8_t* qhh = qh + half * 32;
+                    for (int l = 0; l < 32; ++l) {
+                        const int is = l / 16 + half * 8;
+                        const int q1 = int((qhl[l]      & 0x0F) | (((qhh[l] >> 0) & 3) << 4)) - 32;
+                        const int q2 = int((qhl[l + 32] & 0x0F) | (((qhh[l] >> 2) & 3) << 4)) - 32;
+                        const int q3 = int((qhl[l]      >>   4) | (((qhh[l] >> 4) & 3) << 4)) - 32;
+                        const int q4 = int((qhl[l + 32] >>   4) | (((qhh[l] >> 6) & 3) << 4)) - 32;
+                        const size_t base = size_t(r) * cols + size_t(b) * 256 + half * 128 + l;
+                        dst[base]      = f32_to_head_u16(d * float(scales[is + 0]) * float(q1), bf16_out);
+                        dst[base + 32] = f32_to_head_u16(d * float(scales[is + 2]) * float(q2), bf16_out);
+                        dst[base + 64] = f32_to_head_u16(d * float(scales[is + 4]) * float(q3), bf16_out);
+                        dst[base + 96] = f32_to_head_u16(d * float(scales[is + 6]) * float(q4), bf16_out);
+                    }
+                }
+            }
+        }
+        return true;
+    }
     default:
         err = std::string("dfly2_dequantize_to_u16: unsupported type ") + quant_spec(type).name;
         return false;
