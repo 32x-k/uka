@@ -112,6 +112,14 @@ struct BlockQ5_K {
 };
 static_assert(sizeof(BlockQ5_K) == 176);
 
+struct BlockIQ4_XS {
+    uint16_t d;           // super-block scale (fp16)
+    uint8_t  scales_h[2]; // top 2 bits of each 32-element group's 6-bit scale
+    uint8_t  scales_l[4]; // low 4 bits, two groups per byte
+    uint8_t  qs[128];     // 256 4-bit codebook indices
+};
+static_assert(sizeof(BlockIQ4_XS) == 136);
+
 struct BlockIQ4_NL {
     uint16_t d;
     uint8_t  qs[16];

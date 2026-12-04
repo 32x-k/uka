@@ -5,7 +5,7 @@
 namespace uka {
 
 inline constexpr bool moe_stage1_type_supported(TensorType t) {
-    return t == TensorType::Q4_K || t == TensorType::Q5_K || t == TensorType::Q6_K;
+    return t == TensorType::Q4_K || t == TensorType::Q5_K || t == TensorType::Q6_K || t == TensorType::IQ4_XS;
 }
 
 inline constexpr bool moe_down_type_supported(TensorType t) {
@@ -14,7 +14,9 @@ inline constexpr bool moe_down_type_supported(TensorType t) {
 }
 
 inline constexpr bool moe_stage1_types_supported(TensorType gate, TensorType up) {
-    return moe_stage1_type_supported(gate) && moe_stage1_type_supported(up);
+    if (!moe_stage1_type_supported(gate) || !moe_stage1_type_supported(up)) return false;
+    if (gate == TensorType::IQ4_XS || up == TensorType::IQ4_XS) return gate == up;
+    return true;
 }
 
 inline constexpr bool moe_types_supported(TensorType gate, TensorType up, TensorType down) {

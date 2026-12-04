@@ -29,6 +29,15 @@ void launch_embed_q8_0_to_hc_batch(
     int hc,
     hipStream_t stream);
 
+void launch_embed_q5_k_to_hc_batch(
+    const void* token_embd_q5_k,
+    const int32_t* token_ids_dev,
+    float* R_out,
+    int T,
+    int H,
+    int hc,
+    hipStream_t stream);
+
 // Batched Hyper-Connection ops
 void launch_gr_down_silu_batch(float* lo, int T, int hc_lr, int hc, hipStream_t stream);
 void launch_gr_pre_gated_batch(const float* xn, float* gate, float* mixed, int T, int H, int hc, hipStream_t stream);

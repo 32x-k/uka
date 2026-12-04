@@ -44,6 +44,14 @@ void launch_embed_q8_0_to_hc(
     int hc,
     hipStream_t stream);
 
+void launch_embed_q5_k_to_hc(
+    const void* token_embd_q5_k,
+    int32_t token_id,
+    float* R_out,
+    int H,
+    int hc,
+    hipStream_t stream);
+
 // Grouped RMSNorm: for row r in [0..n_rows-1], gamma row is (r % n_groups)
 void launch_rms_norm_grouped(
     const float* x,

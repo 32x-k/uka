@@ -2327,11 +2327,18 @@ void UkaEngine::record_attention(int l, hipStream_t ps, bool sparse, bool fused_
         } else {
             kernels::launch_gdn_conv_silu_l2(conv, conv, qkv, static_cast<const float*>(lw.ssm_conv1d.ptr),
                                              d_h_, gdn_width_, h_k, S, eps, ps);
-            kernels::launch_gdn_fused_ab_gate(static_cast<const float*>(lw.ssm_alpha.ptr),
-                                              static_cast<const float*>(lw.ssm_beta.ptr),
-                                              static_cast<const float*>(lw.ssm_dt_bias.ptr),
-                                              static_cast<const float*>(lw.ssm_a.ptr),
-                                              mixed, d_beta_, d_gdn_gate_, h_v, H, ps);
+            if (lw.ssm_alpha.type == TensorType::F32 && lw.ssm_beta.type == TensorType::F32) {
+                kernels::launch_gdn_fused_ab_gate(static_cast<const float*>(lw.ssm_alpha.ptr),
+                                                  static_cast<const float*>(lw.ssm_beta.ptr),
+                                                  static_cast<const float*>(lw.ssm_dt_bias.ptr),
+                                                  static_cast<const float*>(lw.ssm_a.ptr),
+                                                  mixed, d_beta_, d_gdn_gate_, h_v, H, ps);
+            } else {
+                project(lw.ssm_alpha, mixed, d_alpha_, h_v, H, ps);
+                project(lw.ssm_beta,  mixed, d_beta_,  h_v, H, ps);
+                kernels::launch_gdn_chunk_alpha_beta_gate(d_alpha_, static_cast<const float*>(lw.ssm_dt_bias.ptr),
+                                                          static_cast<const float*>(lw.ssm_a.ptr), d_beta_, d_gdn_gate_, 1, h_v, ps);
+            }
             if (exl3_) launch_exl3_expand_qk(d_h_, exl3_qk_, h_k, h_v, S, ps);
             kernels::launch_gdn_step_out_norm(recurrent, recurrent, exl3_ ? exl3_qk_ : d_h_,
                                               exl3_ ? exl3_qk_ + V : d_h_ + qk, d_h_ + 2 * qk,
@@ -3860,6 +3867,7 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
 
     // 1. Token embedding -> R[4, 2560]
     if (exl3_) launch_exl3_embed(static_cast<const uint16_t*>(w_token_embd_.ptr) + size_t(token_id)*H, d_R_, H, hc, ps);
+    else if (w_token_embd_.type == TensorType::Q5_K) kernels::launch_embed_q5_k_to_hc(w_token_embd_.ptr, token_id, d_R_, H, hc, ps);
     else kernels::launch_embed_q8_0_to_hc(w_token_embd_.ptr, token_id, d_R_, H, hc, ps);
 
     const bool prof = (std::getenv("UKA_PROF") != nullptr);
@@ -4920,7 +4928,8 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
         hipMemcpyAsync(b_toks, token_ids.data() + offset, size_t(T) * sizeof(int32_t), hipMemcpyHostToDevice, ps);
 
         // 1. Batched Embedding -> b_R[T, hc, H]
-        kernels::launch_embed_q8_0_to_hc_batch(w_token_embd_.ptr, b_toks, b_R, T, H, hc, ps);
+        if (w_token_embd_.type == TensorType::Q5_K) kernels::launch_embed_q5_k_to_hc_batch(w_token_embd_.ptr, b_toks, b_R, T, H, hc, ps);
+        else kernels::launch_embed_q8_0_to_hc_batch(w_token_embd_.ptr, b_toks, b_R, T, H, hc, ps);
 
         // 1b. Optional Multimodal Vision Embedding Injection at <|image_pad|> positions
         if (vis_injs && !vis_injs->empty()) {

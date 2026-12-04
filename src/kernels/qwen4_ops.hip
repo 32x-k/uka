@@ -224,6 +224,30 @@ __device__ __forceinline__ float dot_q5_k_w32(const BlockQ5_K* __restrict__ row,
 }
 
 template <typename XLoader>
+__device__ __forceinline__ float dot_iq4_xs_w32(const BlockIQ4_XS* __restrict__ row, XLoader lx, int nb, int lane) {
+    const int j = lane & 15;
+    const bool hi = lane >= 16;
+    float acc = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const BlockIQ4_XS& blk = row[b];
+        const float d = fp16_bits_to_f32(blk.d);
+        const uint32_t sh = uint32_t(blk.scales_h[0]) | (uint32_t(blk.scales_h[1]) << 8);
+        const int base_k = b * 256;
+        #pragma unroll
+        for (int ib = 0; ib < 8; ++ib) {
+            const uint32_t sl = blk.scales_l[ib >> 1];
+            const uint32_t ls = ((sl >> (4 * (ib & 1))) & 0x0Fu) | (((sh >> (2 * ib)) & 3u) << 4);
+            const float dl = d * (float(ls) - 32.0f);
+            const uint8_t qb = blk.qs[ib * 16 + j];
+            const uint32_t code = hi ? (qb >> 4) : (qb & 0x0Fu);
+            const float w = dl * float(kIQ4NLValues[code]);
+            acc = fmaf(w, lx(base_k + ib * 32 + lane), acc);
+        }
+    }
+    return wave32_sum(acc);
+}
+
+template <typename XLoader>
 __device__ __forceinline__ float dot_q8_0_w32(const BlockQ8_0* __restrict__ row, XLoader lx, int nb, int lane) {
     float acc = 0.0f;
     for (int b = 0; b < nb; ++b) {
@@ -498,6 +522,28 @@ __global__ void embed_q8_0_to_hc_kernel(const BlockQ8_0* __restrict__ emb, int32
     const int nb = H >> 5;
     const BlockQ8_0& blk = emb[static_cast<size_t>(tok) * nb + (idx >> 5)];
     const float val = fp16_bits_to_f32(blk.d) * float(blk.qs[idx & 31]);
+    for (int c = 0; c < hc; ++c) {
+        R[static_cast<size_t>(c) * H + idx] = val;
+    }
+}
+
+__device__ __forceinline__ float dequant_q5k_at(const BlockQ5_K& blk, int idx) {
+    const int sub = (idx >> 5) & 7;
+    const int j = idx & 31;
+    uint8_t sc, mn;
+    get_scale_min_k4(sub, blk.scales, sc, mn);
+    const uint8_t qb = blk.qs[(sub >> 1) * 32 + j];
+    const uint32_t code4 = (sub & 1) ? (qb >> 4) : (qb & 0x0Fu);
+    const uint32_t hi = ((blk.qh[j] >> sub) & 1u) << 4;
+    return fp16_bits_to_f32(blk.d) * float(sc) * float(code4 | hi) - fp16_bits_to_f32(blk.dmin) * float(mn);
+}
+
+__global__ void embed_q5_k_to_hc_kernel(const BlockQ5_K* __restrict__ emb, int32_t tok, float* __restrict__ R, int H, int hc) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= H) return;
+    const int nb = H >> 8;
+    const BlockQ5_K& blk = emb[static_cast<size_t>(tok) * nb + (idx >> 8)];
+    const float val = dequant_q5k_at(blk, idx & 255);
     for (int c = 0; c < hc; ++c) {
         R[static_cast<size_t>(c) * H + idx] = val;
     }
@@ -1616,6 +1662,8 @@ __global__ void hot_moe_stage1_kernel(
         g = dot_q4_k_vec_w32(static_cast<const BlockQ4_K*>(args.gate[e]) + static_cast<size_t>(row) * nb, lx4, nb, lane);
     } else if constexpr (GateT == TensorType::Q5_K) {
         g = dot_q5_k_w32(static_cast<const BlockQ5_K*>(args.gate[e]) + static_cast<size_t>(row) * nb, lx, nb, lane);
+    } else if constexpr (GateT == TensorType::IQ4_XS) {
+        g = dot_iq4_xs_w32(static_cast<const BlockIQ4_XS*>(args.gate[e]) + static_cast<size_t>(row) * nb, lx, nb, lane);
     } else {
         const uint8_t* q6 = static_cast<const uint8_t*>(args.gate[e]) + static_cast<size_t>(row) * nb * kQ6KBlockBytes;
         g = wave32_sum(dot_q6_k_lane(q6, lx, nb, lane));
@@ -1624,6 +1672,8 @@ __global__ void hot_moe_stage1_kernel(
         u = dot_q4_k_vec_w32(static_cast<const BlockQ4_K*>(args.up[e]) + static_cast<size_t>(row) * nb, lx4, nb, lane);
     } else if constexpr (UpT == TensorType::Q5_K) {
         u = dot_q5_k_w32(static_cast<const BlockQ5_K*>(args.up[e]) + static_cast<size_t>(row) * nb, lx, nb, lane);
+    } else if constexpr (UpT == TensorType::IQ4_XS) {
+        u = dot_iq4_xs_w32(static_cast<const BlockIQ4_XS*>(args.up[e]) + static_cast<size_t>(row) * nb, lx, nb, lane);
     } else {
         const uint8_t* q6 = static_cast<const uint8_t*>(args.up[e]) + static_cast<size_t>(row) * nb * kQ6KBlockBytes;
         u = wave32_sum(dot_q6_k_lane(q6, lx, nb, lane));
@@ -1697,6 +1747,8 @@ __global__ void cold_moe_generic_stage1_kernel(
         g = dot_q4_k_vec_w32(static_cast<const BlockQ4_K*>(W_gate) + row_off, lx4, nb, lane);
     } else if constexpr (GateT == TensorType::Q5_K) {
         g = dot_q5_k_w32(static_cast<const BlockQ5_K*>(W_gate) + row_off, lx, nb, lane);
+    } else if constexpr (GateT == TensorType::IQ4_XS) {
+        g = dot_iq4_xs_w32(static_cast<const BlockIQ4_XS*>(W_gate) + row_off, lx, nb, lane);
     } else {
         g = wave32_sum(dot_q6_k_lane(static_cast<const uint8_t*>(W_gate) + row_off * kQ6KBlockBytes, lx, nb, lane));
     }
@@ -1704,6 +1756,8 @@ __global__ void cold_moe_generic_stage1_kernel(
         u = dot_q4_k_vec_w32(static_cast<const BlockQ4_K*>(W_up) + row_off, lx4, nb, lane);
     } else if constexpr (UpT == TensorType::Q5_K) {
         u = dot_q5_k_w32(static_cast<const BlockQ5_K*>(W_up) + row_off, lx, nb, lane);
+    } else if constexpr (UpT == TensorType::IQ4_XS) {
+        u = dot_iq4_xs_w32(static_cast<const BlockIQ4_XS*>(W_up) + row_off, lx, nb, lane);
     } else {
         u = wave32_sum(dot_q6_k_lane(static_cast<const uint8_t*>(W_up) + row_off * kQ6KBlockBytes, lx, nb, lane));
     }
@@ -2562,6 +2616,11 @@ void launch_embed_q8_0_to_hc(const void* token_embd_q8_0, int32_t token_id, floa
                        static_cast<const BlockQ8_0*>(token_embd_q8_0), token_id, R_out, H, hc);
 }
 
+void launch_embed_q5_k_to_hc(const void* token_embd_q5_k, int32_t token_id, float* R_out, int H, int hc, hipStream_t stream) {
+    hipLaunchKernelGGL(embed_q5_k_to_hc_kernel, dim3((H + 255) / 256), dim3(256), 0, stream,
+                       static_cast<const BlockQ5_K*>(token_embd_q5_k), token_id, R_out, H, hc);
+}
+
 void launch_rms_norm_grouped(const float* x, const float* gamma, float* y, int n_cols, int n_rows, int n_groups, float eps, hipStream_t stream) {
     hipLaunchKernelGGL(rms_norm_grouped_kernel, dim3(n_rows), dim3(256), 0, stream, x, gamma, y, n_cols, n_groups, eps);
 }
@@ -2852,6 +2911,7 @@ inline void launch_hot_moe_stage1_dispatch(
     TensorType gate_type, TensorType up_type, const HotExpertsArgs& args,
     const __half* x_fp16, float* inter, dim3 grid, dim3 block, int H, int FFN, int k_hot, hipStream_t stream) {
     const bool launched =
+        try_launch_hot_moe_stage1<TensorType::IQ4_XS, TensorType::IQ4_XS>(gate_type, up_type, args, x_fp16, inter, grid, block, H, FFN, k_hot, stream) ||
         try_launch_hot_moe_stage1<TensorType::Q4_K, TensorType::Q4_K>(gate_type, up_type, args, x_fp16, inter, grid, block, H, FFN, k_hot, stream) ||
         try_launch_hot_moe_stage1<TensorType::Q4_K, TensorType::Q5_K>(gate_type, up_type, args, x_fp16, inter, grid, block, H, FFN, k_hot, stream) ||
         try_launch_hot_moe_stage1<TensorType::Q4_K, TensorType::Q6_K>(gate_type, up_type, args, x_fp16, inter, grid, block, H, FFN, k_hot, stream) ||
@@ -2902,6 +2962,7 @@ inline void launch_cold_moe_stage1_dispatch(
     const __half* x_fp16, const ColdExpertsArgs& args, float* inter,
     dim3 grid, dim3 block, int H, int FFN, int k_cold, hipStream_t stream) {
     const bool launched =
+        try_launch_cold_moe_stage1<TensorType::IQ4_XS, TensorType::IQ4_XS>(gate_type, up_type, W_gate, W_up, x_fp16, args, inter, grid, block, H, FFN, k_cold, stream) ||
         try_launch_cold_moe_stage1<TensorType::Q4_K, TensorType::Q4_K>(gate_type, up_type, W_gate, W_up, x_fp16, args, inter, grid, block, H, FFN, k_cold, stream) ||
         try_launch_cold_moe_stage1<TensorType::Q4_K, TensorType::Q5_K>(gate_type, up_type, W_gate, W_up, x_fp16, args, inter, grid, block, H, FFN, k_cold, stream) ||
         try_launch_cold_moe_stage1<TensorType::Q4_K, TensorType::Q6_K>(gate_type, up_type, W_gate, W_up, x_fp16, args, inter, grid, block, H, FFN, k_cold, stream) ||

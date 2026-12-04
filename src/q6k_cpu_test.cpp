@@ -93,6 +93,7 @@ int main() {
     static_assert(moe_stage1_type_supported(TensorType::Q4_K));
     static_assert(moe_stage1_type_supported(TensorType::Q5_K));
     static_assert(moe_stage1_type_supported(TensorType::Q6_K));
+    static_assert(moe_stage1_type_supported(TensorType::IQ4_XS));
     static_assert(!moe_stage1_type_supported(TensorType::Q8_0));
     static_assert(moe_down_type_supported(TensorType::Q5_1));
     static_assert(moe_down_type_supported(TensorType::Q8_0));
