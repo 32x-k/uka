@@ -52,14 +52,24 @@ bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& ids, int32_t& 
     print_ids(ids);
     single_steps = 0;
     batch_steps.fill(0);
-    next = tok_.encode("A").at(0);
+    if (const char* output = std::getenv("UKA_FIXTURE_OUTPUT"); output && *output) {
+        const auto scripted = tok_.encode(output);
+        next = scripted.empty() ? tok_.eos_id() : scripted.at(0);
+    } else {
+        next = tok_.encode("A").at(0);
+    }
     cache_hit = 2;
     return true;
 }
 bool UkaEngine::forward_token(int32_t token, int32_t& next, std::string&, bool) {
     decode_delay();
     ++single_steps;
-    next = single_steps >= 4 ? tok_.eos_id() : token + 1;
+    if (const char* output = std::getenv("UKA_FIXTURE_OUTPUT"); output && *output) {
+        const auto scripted = tok_.encode(output);
+        next = single_steps >= static_cast<int>(scripted.size()) ? tok_.eos_id() : scripted.at(size_t(single_steps));
+    } else {
+        next = single_steps >= 4 ? tok_.eos_id() : token + 1;
+    }
     return true;
 }
 bool UkaEngine::plain_batch_capable() const { return true; }
@@ -80,7 +90,12 @@ bool UkaEngine::forward_batch_plain(const std::vector<BatchReq>& requests,
     for (const BatchReq& req : requests) {
         if (req.slot >= batch_steps.size()) return false;
         const int steps = ++batch_steps[req.slot];
-        next_tokens.push_back(steps >= 4 ? tok_.eos_id() : req.token_id + 1);
+        if (const char* output = std::getenv("UKA_FIXTURE_OUTPUT"); output && *output) {
+            const auto scripted = tok_.encode(output);
+            next_tokens.push_back(steps >= static_cast<int>(scripted.size()) ? tok_.eos_id() : scripted.at(size_t(steps)));
+        } else {
+            next_tokens.push_back(steps >= 4 ? tok_.eos_id() : req.token_id + 1);
+        }
     }
     return true;
 }
@@ -127,5 +142,6 @@ int main(int argc, char** argv) {
     cfg.host = "127.0.0.1";
     cfg.port = std::atoi(argv[2]);
     if (const char* mb = std::getenv("UKA_HTTP_MAX_BATCH")) cfg.max_batch_size = std::atoi(mb);
+    cfg.translate = uka::translate_config_from_env();
     return uka::run_http_server(engine, cfg);
 }

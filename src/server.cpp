@@ -1,4 +1,5 @@
 #include "uka/server.hpp"
+#include "uka/server_json.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -28,224 +29,6 @@
 namespace uka {
 
 namespace {
-
-// ---- Minimal Zero-Dependency JSON Parser & Escaper (-fno-exceptions safe) ----
-
-std::string json_escape(const std::string& s) {
-    std::string out;
-    out.reserve(s.size() + 16);
-    for (unsigned char c : s) {
-        switch (c) {
-            case '\"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b";  break;
-            case '\f': out += "\\f";  break;
-            case '\n': out += "\\n";  break;
-            case '\r': out += "\\r";  break;
-            case '\t': out += "\\t";  break;
-            default:
-                if (c < 0x20) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-                    out += buf;
-                } else {
-                    out.push_back(static_cast<char>(c));
-                }
-        }
-    }
-    return out;
-}
-
-void append_utf8(std::string& out, uint32_t cp) {
-    if (cp <= 0x7Fu) {
-        out.push_back(static_cast<char>(cp));
-    } else if (cp <= 0x7FFu) {
-        out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
-        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-    } else if (cp <= 0xFFFFu) {
-        out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
-        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-    } else if (cp <= 0x10FFFFu) {
-        out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
-        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
-        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-    }
-}
-
-struct JsonVal {
-    enum Type { Null, Bool, Number, String, Array, Object } type = Null;
-    bool bval = false;
-    double nval = 0.0;
-    std::string sval;
-    std::vector<JsonVal> arr;
-    std::vector<std::string> obj_keys;
-    std::vector<JsonVal> obj_vals;
-
-    const JsonVal* get(const char* key) const {
-        if (type != Object) return nullptr;
-        for (size_t i = 0; i < obj_keys.size(); ++i) {
-            if (obj_keys[i] == key) return &obj_vals[i];
-        }
-        return nullptr;
-    }
-};
-
-struct JsonParser {
-    const char* p = nullptr;
-    const char* end = nullptr;
-
-    void skip_ws() {
-        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p;
-    }
-
-    bool parse_hex4(uint32_t& out) {
-        if (end - p < 4) return false;
-        out = 0;
-        for (int i = 0; i < 4; ++i) {
-            char c = p[i];
-            uint32_t v = 0;
-            if (c >= '0' && c <= '9') v = uint32_t(c - '0');
-            else if (c >= 'a' && c <= 'f') v = uint32_t(10 + c - 'a');
-            else if (c >= 'A' && c <= 'F') v = uint32_t(10 + c - 'A');
-            else return false;
-            out = (out << 4) | v;
-        }
-        p += 4;
-        return true;
-    }
-
-    bool parse_string(std::string& out) {
-        skip_ws();
-        if (p >= end || *p != '\"') return false;
-        ++p;
-        out.clear();
-        while (p < end) {
-            char c = *p++;
-            if (c == '\"') return true;
-            if (c == '\\') {
-                if (p >= end) return false;
-                char e = *p++;
-                switch (e) {
-                    case '\"': out.push_back('\"'); break;
-                    case '\\': out.push_back('\\'); break;
-                    case '/':  out.push_back('/');  break;
-                    case 'b':  out.push_back('\b'); break;
-                    case 'f':  out.push_back('\f'); break;
-                    case 'n':  out.push_back('\n'); break;
-                    case 'r':  out.push_back('\r'); break;
-                    case 't':  out.push_back('\t'); break;
-                    case 'u': {
-                        uint32_t cp = 0;
-                        if (!parse_hex4(cp)) return false;
-                        if (cp >= 0xD800u && cp <= 0xDBFFu && end - p >= 6 && p[0] == '\\' && p[1] == 'u') {
-                            p += 2;
-                            uint32_t lo = 0;
-                            if (!parse_hex4(lo)) return false;
-                            if (lo >= 0xDC00u && lo <= 0xDFFFu) {
-                                cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
-                            }
-                        }
-                        append_utf8(out, cp);
-                        break;
-                    }
-                    default: out.push_back(e); break;
-                }
-            } else {
-                out.push_back(c);
-            }
-        }
-        return false;
-    }
-
-    bool parse_value(JsonVal& out) {
-        skip_ws();
-        if (p >= end) return false;
-        char c = *p;
-        if (c == '\"') {
-            out.type = JsonVal::String;
-            return parse_string(out.sval);
-        }
-        if (c == '{') {
-            ++p;
-            out.type = JsonVal::Object;
-            skip_ws();
-            if (p < end && *p == '}') { ++p; return true; }
-            while (p < end) {
-                std::string key;
-                if (!parse_string(key)) return false;
-                skip_ws();
-                if (p >= end || *p != ':') return false;
-                ++p;
-                JsonVal val;
-                if (!parse_value(val)) return false;
-                out.obj_keys.push_back(std::move(key));
-                out.obj_vals.push_back(std::move(val));
-                skip_ws();
-                if (p < end && *p == ',') { ++p; continue; }
-                if (p < end && *p == '}') { ++p; return true; }
-                return false;
-            }
-            return false;
-        }
-        if (c == '[') {
-            ++p;
-            out.type = JsonVal::Array;
-            skip_ws();
-            if (p < end && *p == ']') { ++p; return true; }
-            while (p < end) {
-                JsonVal val;
-                if (!parse_value(val)) return false;
-                out.arr.push_back(std::move(val));
-                skip_ws();
-                if (p < end && *p == ',') { ++p; continue; }
-                if (p < end && *p == ']') { ++p; return true; }
-                return false;
-            }
-            return false;
-        }
-        if (c == 't' && end - p >= 4 && std::memcmp(p, "true", 4) == 0) {
-            p += 4; out.type = JsonVal::Bool; out.bval = true; return true;
-        }
-        if (c == 'f' && end - p >= 5 && std::memcmp(p, "false", 5) == 0) {
-            p += 5; out.type = JsonVal::Bool; out.bval = false; return true;
-        }
-        if (c == 'n' && end - p >= 4 && std::memcmp(p, "null", 4) == 0) {
-            p += 4; out.type = JsonVal::Null; return true;
-        }
-        if (c == '-' || (c >= '0' && c <= '9')) {
-            char* next = nullptr;
-            out.nval = std::strtod(p, &next);
-            if (next == p) return false;
-            p = next;
-            out.type = JsonVal::Number;
-            return true;
-        }
-        return false;
-    }
-};
-
-// Return length of complete valid UTF-8 prefix of s (so incomplete trailing multi-byte char stays buffered)
-size_t utf8_complete_prefix_len(const std::string& s) {
-    const size_t n = s.size();
-    if (n == 0) return 0;
-    size_t i = n;
-    // Walk back at most 3 bytes to find lead byte of trailing sequence
-    while (i > 0 && (static_cast<unsigned char>(s[i - 1]) & 0xC0u) == 0x80u) {
-        --i;
-        if (n - i >= 4) return n;
-    }
-    if (i == 0) return n;
-    const unsigned char lead = static_cast<unsigned char>(s[i - 1]);
-    size_t expected = 1;
-    if ((lead & 0x80u) == 0x00u) expected = 1;
-    else if ((lead & 0xE0u) == 0xC0u) expected = 2;
-    else if ((lead & 0xF0u) == 0xE0u) expected = 3;
-    else if ((lead & 0xF8u) == 0xF0u) expected = 4;
-    const size_t actual = n - (i - 1);
-    return (actual < expected) ? (i - 1) : n;
-}
 
 bool send_all(int fd, const char* data, size_t len) {
     size_t sent = 0;
@@ -407,6 +190,8 @@ struct InferenceJob {
     bool terminal = false;
     bool canceled = false;
     int slot = -1;
+    bool translation_active = false;
+    std::unique_ptr<StreamingTranslator> output_translator;
 
     std::mutex mu;
     std::condition_variable cv;
@@ -782,7 +567,8 @@ private:
             }
         }
         if (job->stream) {
-            job->pending_utf8 += piece;
+            const std::string outbound = job->output_translator ? job->output_translator->feed(piece) : piece;
+            job->pending_utf8 += outbound;
             const size_t ready = utf8_complete_prefix_len(job->pending_utf8);
             if (ready > 0) {
                 std::string chunk_txt = job->pending_utf8.substr(0, ready);
@@ -851,6 +637,7 @@ private:
     void finish_job(const JobPtr& job) {
         if (!job->canceled && job->client_alive && send_stream_header(job)) {
             if (job->stream) {
+                if (job->output_translator) job->pending_utf8 += job->output_translator->finish();
                 if (!job->pending_utf8.empty()) {
                     send_str(job->fd, make_stream_chunk(job, job->pending_utf8, false));
                     job->pending_utf8.clear();
@@ -876,19 +663,32 @@ private:
                     }
                     token_ids_json += ']';
                 }
+                std::string response_text = job->full_text;
+                if (job->translation_active) {
+                    Translator translator(cfg_.translate);
+                    std::string translated;
+                    std::string tr_err;
+                    if (translator.translate_markup(job->full_text, TranslationDirection::EnglishToJapanese,
+                                                    translated, tr_err)) {
+                        response_text = translated;
+                    } else {
+                        std::fprintf(stderr, "[uka-translate] output translation failed: %s; returning source text\n",
+                                     tr_err.c_str());
+                    }
+                }
                 std::string resp;
                 if (job->chat) {
                     resp = "{\"id\":\"" + completion_id(job) +
                         "\",\"object\":\"chat.completion\",\"created\":" + std::to_string(created_ts) +
                         ",\"model\":\"" + json_escape(cfg_.model_id) +
                         "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" +
-                        json_escape(job->full_text) + "\"},\"finish_reason\":\"" + job->finish_reason +
+                        json_escape(response_text) + "\"},\"finish_reason\":\"" + job->finish_reason +
                         "\"}],\"usage\":" + usage_json(job) + ",\"timings\":" + tbuf + token_ids_json + "}";
                 } else {
                     resp = "{\"id\":\"" + completion_id(job) +
                         "\",\"object\":\"text_completion\",\"created\":" + std::to_string(created_ts) +
                         ",\"model\":\"" + json_escape(cfg_.model_id) +
-                        "\",\"choices\":[{\"index\":0,\"text\":\"" + json_escape(job->full_text) +
+                        "\",\"choices\":[{\"index\":0,\"text\":\"" + json_escape(response_text) +
                         "\",\"finish_reason\":\"" + job->finish_reason +
                         "\"}],\"usage\":" + usage_json(job) + ",\"timings\":" + tbuf + token_ids_json + "}";
                 }
@@ -1105,6 +905,61 @@ private:
     }
 };
 
+
+bool translate_input_text(Translator& translator, std::string& text) {
+    if (!text_has_japanese(text)) return false;
+    std::string translated;
+    std::string err;
+    bool used = false;
+    if (!translator.translate_markup(text, TranslationDirection::JapaneseToEnglish,
+                                     translated, err, &used)) {
+        std::fprintf(stderr, "[uka-translate] input translation failed: %s; using original prompt\n",
+                     err.c_str());
+        return false;
+    }
+    if (!used) return false;
+    text = translated;
+    return true;
+}
+
+void prepare_input_translation(InferenceJob& job, const ServerConfig& cfg) {
+    if (!cfg.translate.enabled()) return;
+    Translator translator(cfg.translate);
+    bool any_translated = false;
+
+    if (job.chat) {
+        JsonVal* messages = job.root.get_mut("messages");
+        if (messages && messages->type == JsonVal::Array) {
+            for (JsonVal& message : messages->arr) {
+                const JsonVal* role = message.get("role");
+                if (!role || role->type != JsonVal::String || role->sval != "user") continue;
+                JsonVal* content = message.get_mut("content");
+                if (!content) continue;
+                if (content->type == JsonVal::String) {
+                    any_translated = translate_input_text(translator, content->sval) || any_translated;
+                } else if (content->type == JsonVal::Array) {
+                    for (JsonVal& part : content->arr) {
+                        const JsonVal* type = part.get("type");
+                        if (type && type->type == JsonVal::String && type->sval == "image_url") continue;
+                        JsonVal* text = part.get_mut("text");
+                        if (text && text->type == JsonVal::String) {
+                            any_translated = translate_input_text(translator, text->sval) || any_translated;
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        JsonVal* prompt = job.root.get_mut("prompt");
+        if (prompt && prompt->type == JsonVal::String) {
+            any_translated = translate_input_text(translator, prompt->sval);
+        }
+    }
+
+    job.translation_active = any_translated;
+    if (any_translated) job.output_translator = std::make_unique<StreamingTranslator>(cfg.translate);
+}
+
 void handle_connection(int cfd, EngineScheduler& scheduler, const ServerConfig& cfg, std::atomic<uint64_t>& req_seq) {
     HttpRequest req;
     if (!read_http_request(cfd, req)) {
@@ -1162,6 +1017,7 @@ void handle_connection(int cfd, EngineScheduler& scheduler, const ServerConfig& 
         ::close(cfd);
         return;
     }
+    prepare_input_translation(*job, cfg);
     scheduler.submit(job);
     std::unique_lock<std::mutex> lock(job->mu);
     job->cv.wait(lock, [&] { return job->done; });

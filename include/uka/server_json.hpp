@@ -1,0 +1,238 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace uka {
+
+// ---- Minimal Zero-Dependency JSON Parser & Escaper (-fno-exceptions safe) ----
+inline std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 16);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '\"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b";  break;
+            case '\f': out += "\\f";  break;
+            case '\n': out += "\\n";  break;
+            case '\r': out += "\\r";  break;
+            case '\t': out += "\\t";  break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+        }
+    }
+    return out;
+}
+
+inline void append_utf8(std::string& out, uint32_t cp) {
+    if (cp <= 0x7Fu) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FFu) {
+        out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0xFFFFu) {
+        out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0x10FFFFu) {
+        out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
+}
+
+struct JsonVal {
+    enum Type { Null, Bool, Number, String, Array, Object } type = Null;
+    bool bval = false;
+    double nval = 0.0;
+    std::string sval;
+    std::vector<JsonVal> arr;
+    std::vector<std::string> obj_keys;
+    std::vector<JsonVal> obj_vals;
+
+    const JsonVal* get(const char* key) const {
+        if (type != Object) return nullptr;
+        for (size_t i = 0; i < obj_keys.size(); ++i) {
+            if (obj_keys[i] == key) return &obj_vals[i];
+        }
+        return nullptr;
+    }
+
+    JsonVal* get_mut(const char* key) {
+        if (type != Object) return nullptr;
+        for (size_t i = 0; i < obj_keys.size(); ++i) {
+            if (obj_keys[i] == key) return &obj_vals[i];
+        }
+        return nullptr;
+    }
+};
+
+struct JsonParser {
+    const char* p = nullptr;
+    const char* end = nullptr;
+
+    void skip_ws() {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p;
+    }
+
+    bool parse_hex4(uint32_t& out) {
+        if (end - p < 4) return false;
+        out = 0;
+        for (int i = 0; i < 4; ++i) {
+            char c = p[i];
+            uint32_t v = 0;
+            if (c >= '0' && c <= '9') v = uint32_t(c - '0');
+            else if (c >= 'a' && c <= 'f') v = uint32_t(10 + c - 'a');
+            else if (c >= 'A' && c <= 'F') v = uint32_t(10 + c - 'A');
+            else return false;
+            out = (out << 4) | v;
+        }
+        p += 4;
+        return true;
+    }
+
+    bool parse_string(std::string& out) {
+        skip_ws();
+        if (p >= end || *p != '\"') return false;
+        ++p;
+        out.clear();
+        while (p < end) {
+            char c = *p++;
+            if (c == '\"') return true;
+            if (c == '\\') {
+                if (p >= end) return false;
+                char e = *p++;
+                switch (e) {
+                    case '\"': out.push_back('\"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/':  out.push_back('/');  break;
+                    case 'b':  out.push_back('\b'); break;
+                    case 'f':  out.push_back('\f'); break;
+                    case 'n':  out.push_back('\n'); break;
+                    case 'r':  out.push_back('\r'); break;
+                    case 't':  out.push_back('\t'); break;
+                    case 'u': {
+                        uint32_t cp = 0;
+                        if (!parse_hex4(cp)) return false;
+                        if (cp >= 0xD800u && cp <= 0xDBFFu && end - p >= 6 && p[0] == '\\' && p[1] == 'u') {
+                            p += 2;
+                            uint32_t lo = 0;
+                            if (!parse_hex4(lo)) return false;
+                            if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+                                cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                            }
+                        }
+                        append_utf8(out, cp);
+                        break;
+                    }
+                    default: out.push_back(e); break;
+                }
+            } else {
+                out.push_back(c);
+            }
+        }
+        return false;
+    }
+
+    bool parse_value(JsonVal& out) {
+        skip_ws();
+        if (p >= end) return false;
+        char c = *p;
+        if (c == '\"') {
+            out.type = JsonVal::String;
+            return parse_string(out.sval);
+        }
+        if (c == '{') {
+            ++p;
+            out.type = JsonVal::Object;
+            skip_ws();
+            if (p < end && *p == '}') { ++p; return true; }
+            while (p < end) {
+                std::string key;
+                if (!parse_string(key)) return false;
+                skip_ws();
+                if (p >= end || *p != ':') return false;
+                ++p;
+                JsonVal val;
+                if (!parse_value(val)) return false;
+                out.obj_keys.push_back(std::move(key));
+                out.obj_vals.push_back(std::move(val));
+                skip_ws();
+                if (p < end && *p == ',') { ++p; continue; }
+                if (p < end && *p == '}') { ++p; return true; }
+                return false;
+            }
+            return false;
+        }
+        if (c == '[') {
+            ++p;
+            out.type = JsonVal::Array;
+            skip_ws();
+            if (p < end && *p == ']') { ++p; return true; }
+            while (p < end) {
+                JsonVal val;
+                if (!parse_value(val)) return false;
+                out.arr.push_back(std::move(val));
+                skip_ws();
+                if (p < end && *p == ',') { ++p; continue; }
+                if (p < end && *p == ']') { ++p; return true; }
+                return false;
+            }
+            return false;
+        }
+        if (c == 't' && end - p >= 4 && std::memcmp(p, "true", 4) == 0) {
+            p += 4; out.type = JsonVal::Bool; out.bval = true; return true;
+        }
+        if (c == 'f' && end - p >= 5 && std::memcmp(p, "false", 5) == 0) {
+            p += 5; out.type = JsonVal::Bool; out.bval = false; return true;
+        }
+        if (c == 'n' && end - p >= 4 && std::memcmp(p, "null", 4) == 0) {
+            p += 4; out.type = JsonVal::Null; return true;
+        }
+        if (c == '-' || (c >= '0' && c <= '9')) {
+            char* next = nullptr;
+            out.nval = std::strtod(p, &next);
+            if (next == p) return false;
+            p = next;
+            out.type = JsonVal::Number;
+            return true;
+        }
+        return false;
+    }
+};
+
+// Return length of complete valid UTF-8 prefix of s (so incomplete trailing multi-byte char stays buffered).
+inline size_t utf8_complete_prefix_len(const std::string& s) {
+    const size_t n = s.size();
+    if (n == 0) return 0;
+    size_t i = n;
+    while (i > 0 && (static_cast<unsigned char>(s[i - 1]) & 0xC0u) == 0x80u) {
+        --i;
+        if (n - i >= 4) return n;
+    }
+    if (i == 0) return n;
+    const unsigned char lead = static_cast<unsigned char>(s[i - 1]);
+    size_t expected = 1;
+    if ((lead & 0x80u) == 0x00u) expected = 1;
+    else if ((lead & 0xE0u) == 0xC0u) expected = 2;
+    else if ((lead & 0xF0u) == 0xE0u) expected = 3;
+    else if ((lead & 0xF8u) == 0xF0u) expected = 4;
+    const size_t actual = n - (i - 1);
+    return (actual < expected) ? (i - 1) : n;
+}
+
+} // namespace uka

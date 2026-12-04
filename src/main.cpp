@@ -48,6 +48,7 @@ int main(int argc, char** argv) {
     std::string dfly2_load_dir;
     const char* max_batch_env = std::getenv("UKA_HTTP_MAX_BATCH");
     int max_batch_size = max_batch_env ? std::atoi(max_batch_env) : 1;
+    uka::TranslateConfig translate_cfg = uka::translate_config_from_env();
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -96,6 +97,11 @@ int main(int argc, char** argv) {
         else if (a == "--seed" && i + 1 < argc) sampling.seed = static_cast<uint64_t>(std::strtoull(argv[++i], nullptr, 10));
         else if (a == "--serve" && i + 1 < argc) serve_addr = argv[++i];
         else if (a == "--max-batch-size" && i + 1 < argc) max_batch_size = std::atoi(argv[++i]);
+        else if (a == "--translate-url" && i + 1 < argc) translate_cfg.url = argv[++i];
+        else if (a == "--translate-model" && i + 1 < argc) translate_cfg.model = argv[++i];
+        else if (a == "--translate-endpoint" && i + 1 < argc) translate_cfg.endpoint = argv[++i];
+        else if (a == "--translate-think") translate_cfg.translate_think = true;
+        else if (a == "--translate-timeout-ms" && i + 1 < argc) translate_cfg.timeout_ms = std::atoi(argv[++i]);
         else if (a == "--token-ids-out" && i + 1 < argc) token_ids_out = argv[++i];
         else if (a == "--export-dfly2" && i + 1 < argc) dfly2_dir = argv[++i];
         else if (a == "--dfly2" && i + 1 < argc) dfly2_load_dir = argv[++i];
@@ -233,6 +239,7 @@ int main(int argc, char** argv) {
         scfg.default_sampling = sampling;
         scfg.default_max_tokens = std::max(max_tokens, 512);
         scfg.max_batch_size = max_batch_size;
+        scfg.translate = translate_cfg;
         return uka::run_http_server(engine, scfg);
     }
 

@@ -1,5 +1,6 @@
 #pragma once
 #include "uka/engine.hpp"
+#include "uka/translate.hpp"
 
 #include <string>
 
@@ -12,6 +13,7 @@ struct ServerConfig {
     SamplingParams default_sampling{};
     int default_max_tokens = 2048;
     int max_batch_size = 1;
+    TranslateConfig translate{};
 };
 
 // Zero-dependency POSIX-socket OpenAI-compatible HTTP server

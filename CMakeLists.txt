@@ -78,6 +78,7 @@ add_library(uka_core STATIC
     src/checkpoint_disk.cpp
     src/engine.cpp
     src/server.cpp
+    src/translate.cpp
     ${UKA_HIP_SOURCES}
 )
 target_include_directories(uka_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -279,11 +280,15 @@ target_compile_options(uka-tokenizer-bench PRIVATE -O3 -march=native -Wall -Wext
 
 # CPU-only HTTP test fixture with real tokenization and stubbed model execution.
 add_executable(uka-server-cpu-fixture
-    src/server_cpu_fixture.cpp src/server.cpp src/tokenizer.cpp src/direct_reader.cpp src/checkpoint_disk.cpp
+    src/server_cpu_fixture.cpp src/server.cpp src/translate.cpp src/tokenizer.cpp src/direct_reader.cpp src/checkpoint_disk.cpp
     src/hybridspec.cpp src/targetrows_unispec.cpp src/dforktree.cpp src/tree_spec.cpp)
 target_compile_options(uka-server-cpu-fixture PRIVATE ${UKA_COMMON_FLAGS})
 target_include_directories(uka-server-cpu-fixture PRIVATE include)
 target_link_libraries(uka-server-cpu-fixture PRIVATE pthread OpenSSL::Crypto)
+
+add_executable(uka-translate-test src/translate_test.cpp src/translate.cpp)
+target_include_directories(uka-translate-test PRIVATE include)
+target_compile_options(uka-translate-test PRIVATE -O3 -Wall -Wextra -Werror -fno-exceptions)
 
 add_executable(uka-ckpt-disk-test src/checkpoint_disk_test.cpp src/checkpoint_disk.cpp)
 target_include_directories(uka-ckpt-disk-test PRIVATE include)
