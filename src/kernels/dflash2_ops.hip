@@ -35,6 +35,48 @@ __device__ __forceinline__ float bf16_to_f32(uint16_t b) {
     return __uint_as_float(u);
 }
 
+__device__ __forceinline__ float fp16_bits_to_f32(uint16_t bits) {
+    __half h;
+    *reinterpret_cast<uint16_t*>(&h) = bits;
+    return __half2float(h);
+}
+
+__device__ __forceinline__ void q5k_scale_min(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
+    if (j < 4) {
+        d = q[j] & 63;
+        m = q[j + 4] & 63;
+    } else {
+        d = (q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4);
+        m = (q[j + 4] >> 4)   | ((q[j]     >> 6) << 4);
+    }
+}
+
+__device__ __forceinline__ float dequant_q5k_at(const BlockQ5_K& blk, int idx) {
+    const int sub = (idx >> 5) & 7;
+    const int j = idx & 31;
+    uint8_t sc = 0, mn = 0;
+    q5k_scale_min(sub, blk.scales, sc, mn);
+    const uint8_t qb = blk.qs[(sub >> 1) * 32 + j];
+    const uint32_t code4 = (sub & 1) ? (qb >> 4) : (qb & 0x0Fu);
+    const uint32_t hi = ((blk.qh[j] >> sub) & 1u) << 4;
+    return fp16_bits_to_f32(blk.d) * float(sc) * float(code4 | hi) -
+           fp16_bits_to_f32(blk.dmin) * float(mn);
+}
+
+__global__ void embed_q5_k_batch_kernel(
+    const BlockQ5_K* __restrict__ emb,
+    const int32_t* __restrict__ token_ids,
+    float* __restrict__ out,
+    int T, int H) {
+    const int t = blockIdx.y;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= T || idx >= H) return;
+    const int32_t tok = token_ids[t];
+    const int nb = H >> 8;
+    const BlockQ5_K& blk = emb[static_cast<size_t>(tok) * nb + (idx >> 8)];
+    out[static_cast<size_t>(t) * H + idx] = dequant_q5k_at(blk, idx & 255);
+}
+
 __global__ void dflash2_stream_mean_kernel(
     const float* __restrict__ R_hc,
     float* __restrict__ captured,
@@ -255,7 +297,7 @@ __global__ void dflash2_attn_kernel(
     const __half* __restrict__ blk_k,
     const __half* __restrict__ blk_v,
     float* __restrict__ out_f32,
-    int B, const int32_t* __restrict__ cache_len_ptr, int n_head, int n_kv, int hd, int window) {
+    int B, const int32_t* __restrict__ cache_len_ptr, int n_head, int n_kv, int hd, int window, int causal_block) {
     constexpr int kTileKV = 8;
     constexpr float kScale = 0.08838834765f; // 1 / sqrt(128)
     const int cache_len = *cache_len_ptr;
@@ -265,7 +307,7 @@ __global__ void dflash2_attn_kernel(
     const int wave = tid >> 5;    // 0..3 (GQA = 4)
     const int lane = tid & 31;    // 0..31 (4 elements per lane -> 128)
     const int gqa  = n_head / n_kv;
-    const int qh   = kvh * gqa + wave;
+    const int qh   = kvh * gqa + blockIdx.z * 4 + wave;
 
     __shared__ __half s_k[kTileKV][128];
     __shared__ __half s_v[kTileKV][128];
@@ -355,6 +397,7 @@ __global__ void dflash2_attn_kernel(
         __syncthreads();
 
         for (int ti = 0; ti < n_tile; ++ti) {
+            if (causal_block && b0 + ti > row) continue;
             const uint2 k_raw = *reinterpret_cast<const uint2*>(s_k[ti] + vec_off);
             const uint2 v_raw = *reinterpret_cast<const uint2*>(s_v[ti] + vec_off);
             const __half* k_h = reinterpret_cast<const __half*>(&k_raw);
@@ -578,6 +621,13 @@ void launch_gather_uka_q8_rows(
                        sq, ss, dq, ds, row_to_tok, dst_N, K);
 }
 
+void launch_embed_q5_k_batch(
+    const void* token_embd_q5_k, const int32_t* token_ids,
+    float* out_TH, int T, int H, hipStream_t stream) {
+    hipLaunchKernelGGL(embed_q5_k_batch_kernel, dim3((H + 255) / 256, T), dim3(256), 0, stream,
+                       static_cast<const BlockQ5_K*>(token_embd_q5_k), token_ids, out_TH, T, H);
+}
+
 void launch_dflash2_stream_mean(const float* R_hc, float* captured, int rows, int H, int slot_idx, int n_slots, hipStream_t stream) {
     const int total = rows * (H >> 2);
     hipLaunchKernelGGL(dflash2_stream_mean_kernel, dim3((total + 255) / 256), dim3(256), 0, stream,
@@ -617,9 +667,12 @@ void launch_dflash2_qkv_prepare(
 void launch_dflash2_attn(
     const __half* q_fp16, const __half* ring_k, const __half* ring_v,
     const __half* blk_k, const __half* blk_v, float* out_f32,
-    int B, const int32_t* cache_len_ptr, int n_head, int n_kv, int hd, int window, hipStream_t stream) {
-    hipLaunchKernelGGL(dflash2_attn_kernel, dim3(n_kv, B), dim3(128), 0, stream,
-                       q_fp16, ring_k, ring_v, blk_k, blk_v, out_f32, B, cache_len_ptr, n_head, n_kv, hd, window);
+    int B, const int32_t* cache_len_ptr, int n_head, int n_kv, int hd, int window,
+    bool causal_block, hipStream_t stream) {
+    const int gqa = n_head / n_kv;
+    hipLaunchKernelGGL(dflash2_attn_kernel, dim3(n_kv, B, gqa / 4), dim3(128), 0, stream,
+                       q_fp16, ring_k, ring_v, blk_k, blk_v, out_f32, B, cache_len_ptr, n_head, n_kv, hd, window,
+                       causal_block ? 1 : 0);
 }
 
 void launch_dflash2_select(

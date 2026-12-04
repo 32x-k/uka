@@ -64,6 +64,7 @@ add_library(uka_core STATIC
     src/hip_runtime.cpp
     src/mtp.cpp
     src/dflash2.cpp
+    src/dflash2_config.cpp
     src/dforktree.cpp
     src/sequoia_tree.cpp
     src/tree_spec.cpp
@@ -232,6 +233,11 @@ add_executable(uka-dfly2-gpu-fixture src/dfly2_forward_test.cpp)
 target_compile_definitions(uka-dfly2-gpu-fixture PRIVATE DFLY2_GPU_FIXTURE)
 target_compile_options(uka-dfly2-gpu-fixture PRIVATE ${UKA_COMMON_FLAGS})
 target_link_libraries(uka-dfly2-gpu-fixture PRIVATE uka_core)
+
+# DFlash2 config/safetensors metadata, causal-mask oracle, and dynamic tap mapping (CPU-only)
+add_executable(uka-dflash2-config-test src/dflash2_config_test.cpp src/dflash2_config.cpp)
+target_include_directories(uka-dflash2-config-test PRIVATE include)
+target_compile_options(uka-dflash2-config-test PRIVATE -O3 -Wall -Wextra -Werror)
 
 # Vision on-demand lifecycle + DFlash2 Context-KV window planner test (CPU-only, no HIP calls)
 add_executable(uka-vision-dflash-opt-test src/vision_dflash_opt_test.cpp)

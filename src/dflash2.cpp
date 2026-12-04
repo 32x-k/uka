@@ -264,6 +264,7 @@ void DFlash2Drafter::unload() {
     if (d_row_to_tok_) { hipFree(d_row_to_tok_); d_row_to_tok_ = nullptr; }
     for (void* p : vram_allocs_) hipFree(p);
     vram_allocs_.clear();
+    layers_.clear();
     active_out_ptr_ = nullptr;
     active_vocab_ = vocab_size_;
     loaded_ = false;
@@ -278,9 +279,10 @@ int DFlash2Drafter::window_tail_skip(int rows, int start_pos, int win_floor) {
     return std::min(rows, win_floor - start_pos);
 }
 
-int DFlash2Drafter::commit_skip_rows(int rows, int start_pos, int win_floor, int committed_hi) {
+int DFlash2Drafter::commit_skip_rows(int rows, int start_pos, int win_floor, int committed_hi,
+                                     int sliding_window) {
     int floor = win_floor;
-    const int horizon = start_pos + rows - kSlidingWindow;
+    const int horizon = start_pos + rows - sliding_window;
     if (horizon > floor) floor = horizon;
     if (committed_hi > floor) floor = committed_hi;
     return window_tail_skip(rows, start_pos, floor);
@@ -289,12 +291,27 @@ int DFlash2Drafter::commit_skip_rows(int rows, int start_pos, int win_floor, int
 bool DFlash2Drafter::load(
     const std::string& dir_path,
     const void* main_token_embd_q8_0,
+    TensorType main_embd_type,
     TensorType main_output_type,
     const void* main_output_ptr,
     int vocab_size,
     int primary_dev_id,
-    std::string& err) {
+    std::string& err,
+    int target_hidden_size) {
     unload();
+    if (!load_dflash2_config(dir_path, cfg_, err)) return false;
+    if (cfg_.head_dim != 128 || (cfg_.hidden_size & 15) != 0 ||
+        cfg_.num_attention_heads % cfg_.num_key_value_heads != 0 ||
+        (cfg_.num_attention_heads / cfg_.num_key_value_heads) % 4 != 0 ||
+        (cfg_.block_size != 8 && cfg_.block_size != 16) || cfg_.selector_top_k != 16 ||
+        cfg_.conv_kernel_size != 2 || cfg_.conv_group_size != 16) {
+        err = "Unsupported DFlash2 config: " + dflash2_config_summary(cfg_);
+        return false;
+    }
+    target_hidden_size_ = target_hidden_size > 0 ? target_hidden_size : cfg_.hidden_size;
+    rms_eps_   = cfg_.rms_norm_eps;
+    rope_theta_ = cfg_.rope_theta;
+    layers_.assign(cfg_.num_layers, LayerWeights{});
     primary_dev_id_  = primary_dev_id;
     vocab_size_      = vocab_size;
     ctx_next_        = 0;
@@ -303,6 +320,7 @@ bool DFlash2Drafter::load(
         opt_enabled_ = !(e && e[0] == '1');
     }
     main_embd_q8_0_  = main_token_embd_q8_0;
+    main_embd_type_  = main_embd_type;
     main_out_type_   = main_output_type;
     main_out_ptr_    = main_output_ptr;
     active_out_ptr_  = main_output_ptr;
@@ -396,72 +414,108 @@ bool DFlash2Drafter::load(
         return true;
     };
 
-    // Global tensors
-    if (!upload_uka_q8("fc.weight", w_fc_, kHiddenSize, 5 * kHiddenSize) ||
-        !upload_f32("hidden_norm.weight", w_hidden_norm_, kHiddenSize) ||
-        !upload_f32("norm.weight", w_final_norm_, kHiddenSize) ||
-        !upload_uka_q8("candidate_selector.hidden_projection.weight", w_sel_proj_, kSelectorRank, kHiddenSize) ||
-        !upload_bf16("candidate_selector.predecessor_codebook", w_pred_cb_, static_cast<size_t>(vocab_size_) * kSelectorRank) ||
-        !upload_bf16("candidate_selector.successor_codebook", w_succ_cb_, static_cast<size_t>(vocab_size_) * kSelectorRank)) {
+    // Global tensors. fc.weight is [draft_hidden, tap_count * target_hidden].
+    const int fc_in = tap_width();
+    if (!upload_uka_q8("fc.weight", w_fc_, cfg_.hidden_size, fc_in) ||
+        !upload_f32("hidden_norm.weight", w_hidden_norm_, cfg_.hidden_size) ||
+        !upload_f32("norm.weight", w_final_norm_, cfg_.hidden_size)) {
         unmap_file();
         unload();
         return false;
     }
 
-    // 5 Draft Transformer layers + 2048-slot ring KV caches
-    for (int l = 0; l < kNumLayers; ++l) {
-        const std::string p = "layers." + std::to_string(l) + ".";
-        auto& lw = layers_[l];
-        if (!upload_f32(p + "input_layernorm.weight", lw.input_norm, kHiddenSize) ||
-            !upload_f32(p + "attention_conv.base_kernel", lw.attn_conv_base, 4 * kHiddenSize) ||
-            !upload_uka_q8(p + "attention_conv.kernel_projection.weight", lw.attn_conv_proj, 640, kHiddenSize) ||
-            !upload_uka_q8(p + "self_attn.q_proj.weight", lw.q_proj, kNumQHeads * kHeadDim, kHiddenSize) ||
-            !upload_uka_q8(p + "self_attn.k_proj.weight", lw.k_proj, kNumKVHeads * kHeadDim, kHiddenSize) ||
-            !upload_uka_q8(p + "self_attn.v_proj.weight", lw.v_proj, kNumKVHeads * kHeadDim, kHiddenSize) ||
-            !upload_f32(p + "self_attn.q_norm.weight", lw.q_norm, kHeadDim) ||
-            !upload_f32(p + "self_attn.k_norm.weight", lw.k_norm, kHeadDim) ||
-            !upload_uka_q8(p + "self_attn.o_proj.weight", lw.o_proj, kHiddenSize, kNumQHeads * kHeadDim) ||
-            !upload_f32(p + "post_attention_layernorm.weight", lw.post_attn_norm, kHiddenSize) ||
-            !upload_f32(p + "mlp_conv.base_kernel", lw.mlp_conv_base, 4 * kHiddenSize) ||
-            !upload_uka_q8(p + "mlp_conv.kernel_projection.weight", lw.mlp_conv_proj, 640, kHiddenSize) ||
-            !upload_uka_q8(p + "mlp.gate_proj.weight", lw.gate_proj, kInterSize, kHiddenSize) ||
-            !upload_uka_q8(p + "mlp.up_proj.weight", lw.up_proj, kInterSize, kHiddenSize) ||
-            !upload_uka_q8(p + "mlp.down_proj.weight", lw.down_proj, kHiddenSize, kInterSize) ||
-            !alloc_dev(lw.ring_k, static_cast<size_t>(kNumKVHeads) * kSlidingWindow * kHeadDim, vram_allocs_, err) ||
-            !alloc_dev(lw.ring_v, static_cast<size_t>(kNumKVHeads) * kSlidingWindow * kHeadDim, vram_allocs_, err)) {
+    // Selector weights are optional. When absent, zeroed projection/codebooks make
+    // every pairwise edge exactly zero, cleanly reducing tree expansion to the
+    // per-position top-16 logits while preserving the same downstream interface.
+    const bool has_sel_proj = tensors.count("candidate_selector.hidden_projection.weight") != 0;
+    const bool has_pred_cb  = tensors.count("candidate_selector.predecessor_codebook") != 0;
+    const bool has_succ_cb  = tensors.count("candidate_selector.successor_codebook") != 0;
+    if (has_sel_proj != has_pred_cb || has_sel_proj != has_succ_cb) {
+        err = "Partial DFlash2 candidate_selector weights";
+        unmap_file();
+        unload();
+        return false;
+    }
+    if (has_sel_proj) {
+        if (!upload_uka_q8("candidate_selector.hidden_projection.weight", w_sel_proj_, cfg_.selector_rank, cfg_.hidden_size) ||
+            !upload_bf16("candidate_selector.predecessor_codebook", w_pred_cb_, static_cast<size_t>(vocab_size_) * cfg_.selector_rank) ||
+            !upload_bf16("candidate_selector.successor_codebook", w_succ_cb_, static_cast<size_t>(vocab_size_) * cfg_.selector_rank)) {
             unmap_file();
             unload();
             return false;
         }
-        total_vram += 2 * static_cast<size_t>(kNumKVHeads) * kSlidingWindow * kHeadDim * sizeof(__half);
+    } else {
+        const size_t proj_bytes = static_cast<size_t>(cfg_.selector_rank) * cfg_.hidden_size +
+                                  static_cast<size_t>(cfg_.selector_rank) * (cfg_.hidden_size / 32) * sizeof(uint16_t);
+        uint8_t* zproj = nullptr;
+        if (!alloc_dev(zproj, proj_bytes, vram_allocs_, err) ||
+            !alloc_dev(w_pred_cb_, static_cast<size_t>(vocab_size_) * cfg_.selector_rank, vram_allocs_, err) ||
+            !alloc_dev(w_succ_cb_, static_cast<size_t>(vocab_size_) * cfg_.selector_rank, vram_allocs_, err)) {
+            unmap_file();
+            unload();
+            return false;
+        }
+        hipMemset(zproj, 0, proj_bytes);
+        hipMemset(w_pred_cb_, 0, static_cast<size_t>(vocab_size_) * cfg_.selector_rank * sizeof(uint16_t));
+        hipMemset(w_succ_cb_, 0, static_cast<size_t>(vocab_size_) * cfg_.selector_rank * sizeof(uint16_t));
+        w_sel_proj_ = zproj;
+        total_vram += proj_bytes + 2 * static_cast<size_t>(vocab_size_) * cfg_.selector_rank * sizeof(uint16_t);
+    }
+
+    // 5 Draft Transformer layers + 2048-slot ring KV caches
+    for (int l = 0; l < cfg_.num_layers; ++l) {
+        const std::string p = "layers." + std::to_string(l) + ".";
+        auto& lw = layers_[l];
+        if (!upload_f32(p + "input_layernorm.weight", lw.input_norm, cfg_.hidden_size) ||
+            !upload_f32(p + "attention_conv.base_kernel", lw.attn_conv_base, 4 * cfg_.hidden_size) ||
+            !upload_uka_q8(p + "attention_conv.kernel_projection.weight", lw.attn_conv_proj, cfg_.conv_width(), cfg_.hidden_size) ||
+            !upload_uka_q8(p + "self_attn.q_proj.weight", lw.q_proj, cfg_.num_attention_heads * cfg_.head_dim, cfg_.hidden_size) ||
+            !upload_uka_q8(p + "self_attn.k_proj.weight", lw.k_proj, cfg_.num_key_value_heads * cfg_.head_dim, cfg_.hidden_size) ||
+            !upload_uka_q8(p + "self_attn.v_proj.weight", lw.v_proj, cfg_.num_key_value_heads * cfg_.head_dim, cfg_.hidden_size) ||
+            !upload_f32(p + "self_attn.q_norm.weight", lw.q_norm, cfg_.head_dim) ||
+            !upload_f32(p + "self_attn.k_norm.weight", lw.k_norm, cfg_.head_dim) ||
+            !upload_uka_q8(p + "self_attn.o_proj.weight", lw.o_proj, cfg_.hidden_size, cfg_.num_attention_heads * cfg_.head_dim) ||
+            !upload_f32(p + "post_attention_layernorm.weight", lw.post_attn_norm, cfg_.hidden_size) ||
+            !upload_f32(p + "mlp_conv.base_kernel", lw.mlp_conv_base, 4 * cfg_.hidden_size) ||
+            !upload_uka_q8(p + "mlp_conv.kernel_projection.weight", lw.mlp_conv_proj, cfg_.conv_width(), cfg_.hidden_size) ||
+            !upload_uka_q8(p + "mlp.gate_proj.weight", lw.gate_proj, cfg_.intermediate_size, cfg_.hidden_size) ||
+            !upload_uka_q8(p + "mlp.up_proj.weight", lw.up_proj, cfg_.intermediate_size, cfg_.hidden_size) ||
+            !upload_uka_q8(p + "mlp.down_proj.weight", lw.down_proj, cfg_.hidden_size, cfg_.intermediate_size) ||
+            !alloc_dev(lw.ring_k, static_cast<size_t>(cfg_.num_key_value_heads) * cfg_.sliding_window * cfg_.head_dim, vram_allocs_, err) ||
+            !alloc_dev(lw.ring_v, static_cast<size_t>(cfg_.num_key_value_heads) * cfg_.sliding_window * cfg_.head_dim, vram_allocs_, err)) {
+            unmap_file();
+            unload();
+            return false;
+        }
+        total_vram += 2 * static_cast<size_t>(cfg_.num_key_value_heads) * cfg_.sliding_window * cfg_.head_dim * sizeof(__half);
     }
     unmap_file();
 
     // Scratch buffers
-    if (!alloc_dev(d_c_proj_,    size_t(kCommitChunk) * kHiddenSize, vram_allocs_, err) ||
-        !alloc_dev(d_c_hid_,     size_t(kCommitChunk) * kHiddenSize, vram_allocs_, err) ||
-        !alloc_dev(d_c_k_,       size_t(kCommitChunk) * kNumKVHeads * kHeadDim, vram_allocs_, err) ||
-        !alloc_dev(d_c_v_,       size_t(kCommitChunk) * kNumKVHeads * kHeadDim, vram_allocs_, err) ||
+    if (!alloc_dev(d_c_proj_,    size_t(kCommitChunk) * cfg_.hidden_size, vram_allocs_, err) ||
+        !alloc_dev(d_c_hid_,     size_t(kCommitChunk) * cfg_.hidden_size, vram_allocs_, err) ||
+        !alloc_dev(d_c_k_,       size_t(kCommitChunk) * cfg_.num_key_value_heads * cfg_.head_dim, vram_allocs_, err) ||
+        !alloc_dev(d_c_v_,       size_t(kCommitChunk) * cfg_.num_key_value_heads * cfg_.head_dim, vram_allocs_, err) ||
         !alloc_dev(d_blk_toks_,  kMaxBlockRows, vram_allocs_, err) ||
-        !alloc_dev(d_hid_[0],    size_t(kMaxBlockRows) * kHiddenSize, vram_allocs_, err) ||
-        !alloc_dev(d_hid_[1],    size_t(kMaxBlockRows) * kHiddenSize, vram_allocs_, err) ||
-        !alloc_dev(d_norm_,      size_t(kMaxBlockRows) * kHiddenSize, vram_allocs_, err) ||
-        !alloc_dev(d_dyn_,       size_t(kMaxBlockRows) * 640, vram_allocs_, err) ||
-        !alloc_dev(d_conv_,      size_t(kMaxBlockRows) * kHiddenSize, vram_allocs_, err) ||
-        !alloc_dev(d_q_,         size_t(kMaxBlockRows) * kNumQHeads * kHeadDim, vram_allocs_, err) ||
-        !alloc_dev(d_k_,         size_t(kMaxBlockRows) * kNumKVHeads * kHeadDim, vram_allocs_, err) ||
-        !alloc_dev(d_v_,         size_t(kMaxBlockRows) * kNumKVHeads * kHeadDim, vram_allocs_, err) ||
-        !alloc_dev(d_q_fp16_,    size_t(kMaxBlockRows) * kNumQHeads * kHeadDim, vram_allocs_, err) ||
-        !alloc_dev(d_k_blk_,     size_t(kMaxBlockRows) * kNumKVHeads * kHeadDim, vram_allocs_, err) ||
-        !alloc_dev(d_v_blk_,     size_t(kMaxBlockRows) * kNumKVHeads * kHeadDim, vram_allocs_, err) ||
-        !alloc_dev(d_attn_out_,  size_t(kMaxBlockRows) * kNumQHeads * kHeadDim, vram_allocs_, err) ||
-        !alloc_dev(d_proj_,      size_t(kMaxBlockRows) * kHiddenSize, vram_allocs_, err) ||
-        !alloc_dev(d_res_,       size_t(kMaxBlockRows) * kHiddenSize, vram_allocs_, err) ||
-        !alloc_dev(d_gate_,      size_t(kMaxBlockRows) * kInterSize, vram_allocs_, err) ||
-        !alloc_dev(d_up_,        size_t(kMaxBlockRows) * kInterSize, vram_allocs_, err) ||
-        !alloc_dev(d_final_,     size_t(kMaxBlockRows) * kHiddenSize, vram_allocs_, err) ||
+        !alloc_dev(d_hid_[0],    size_t(kMaxBlockRows) * cfg_.hidden_size, vram_allocs_, err) ||
+        !alloc_dev(d_hid_[1],    size_t(kMaxBlockRows) * cfg_.hidden_size, vram_allocs_, err) ||
+        !alloc_dev(d_norm_,      size_t(kMaxBlockRows) * cfg_.hidden_size, vram_allocs_, err) ||
+        !alloc_dev(d_dyn_,       size_t(kMaxBlockRows) * cfg_.conv_width(), vram_allocs_, err) ||
+        !alloc_dev(d_conv_,      size_t(kMaxBlockRows) * cfg_.hidden_size, vram_allocs_, err) ||
+        !alloc_dev(d_q_,         size_t(kMaxBlockRows) * cfg_.num_attention_heads * cfg_.head_dim, vram_allocs_, err) ||
+        !alloc_dev(d_k_,         size_t(kMaxBlockRows) * cfg_.num_key_value_heads * cfg_.head_dim, vram_allocs_, err) ||
+        !alloc_dev(d_v_,         size_t(kMaxBlockRows) * cfg_.num_key_value_heads * cfg_.head_dim, vram_allocs_, err) ||
+        !alloc_dev(d_q_fp16_,    size_t(kMaxBlockRows) * cfg_.num_attention_heads * cfg_.head_dim, vram_allocs_, err) ||
+        !alloc_dev(d_k_blk_,     size_t(kMaxBlockRows) * cfg_.num_key_value_heads * cfg_.head_dim, vram_allocs_, err) ||
+        !alloc_dev(d_v_blk_,     size_t(kMaxBlockRows) * cfg_.num_key_value_heads * cfg_.head_dim, vram_allocs_, err) ||
+        !alloc_dev(d_attn_out_,  size_t(kMaxBlockRows) * cfg_.num_attention_heads * cfg_.head_dim, vram_allocs_, err) ||
+        !alloc_dev(d_proj_,      size_t(kMaxBlockRows) * cfg_.hidden_size, vram_allocs_, err) ||
+        !alloc_dev(d_res_,       size_t(kMaxBlockRows) * cfg_.hidden_size, vram_allocs_, err) ||
+        !alloc_dev(d_gate_,      size_t(kMaxBlockRows) * cfg_.intermediate_size, vram_allocs_, err) ||
+        !alloc_dev(d_up_,        size_t(kMaxBlockRows) * cfg_.intermediate_size, vram_allocs_, err) ||
+        !alloc_dev(d_final_,     size_t(kMaxBlockRows) * cfg_.hidden_size, vram_allocs_, err) ||
         !alloc_dev(d_logits_,    size_t(15) * vocab_size_, vram_allocs_, err) ||
-        !alloc_dev(d_sel_hid_,   size_t(15) * kSelectorRank, vram_allocs_, err) ||
+        !alloc_dev(d_sel_hid_,   size_t(15) * cfg_.selector_rank, vram_allocs_, err) ||
         !alloc_dev(d_part_ids_,  size_t(15) * 32 * 16, vram_allocs_, err) ||
         !alloc_dev(d_part_vals_, size_t(15) * 32 * 16, vram_allocs_, err)) {
         unload();
@@ -477,8 +531,9 @@ bool DFlash2Drafter::load(
     hipEventCreateWithFlags(&ev_done_, hipEventDisableTiming);
 
     loaded_ = true;
-    std::fprintf(stderr, "[uka-dflash2] Loaded %s (%.1f MiB UKA_Q8+BF16+RingKV on R9700 VRAM, 5 layers, window=%d)\n",
-                 st_path.c_str(), double(total_vram) / (1024.0 * 1024.0), kSlidingWindow);
+    std::fprintf(stderr, "[uka-dflash2] Loaded %s (%.1f MiB UKA_Q8+BF16+RingKV on R9700 VRAM, %d layers, window=%d, %s, taps=%d, rope_theta=%.0f)\n",
+                 st_path.c_str(), double(total_vram) / (1024.0 * 1024.0), cfg_.num_layers,
+                 cfg_.sliding_window, cfg_.causal ? "causal" : "non-causal", cfg_.tap_count(), double(cfg_.rope_theta));
     return true;
 }
 
@@ -494,20 +549,20 @@ bool DFlash2Drafter::commit_window(const float* captured_dev, int rows, int star
     // Skip dead work: rows outside the final sliding window and rows already
     // committed (identical bytes would be re-written anyway).
     const int hi   = opt_enabled_ ? ctx_next_ : INT32_MIN;
-    const int skip = commit_skip_rows(rows, start_pos, win_floor, hi);
-    const int kInDim = 5 * kHiddenSize;
+    const int skip = commit_skip_rows(rows, start_pos, win_floor, hi, cfg_.sliding_window);
+    const int kInDim = tap_width();
 
     for (int off = skip; off < rows; off += kCommitChunk) {
         const int chunk = std::min(kCommitChunk, rows - off);
         const float* in_ptr = captured_dev + static_cast<size_t>(off) * kInDim;
-        kernels::launch_gemm(TensorType::UKA_Q8, w_fc_, in_ptr, d_c_proj_, chunk, kHiddenSize, kInDim, ps);
-        kernels::launch_rms_norm_grouped(d_c_proj_, w_hidden_norm_, d_c_hid_, kHiddenSize, chunk, 1, rms_eps_, ps);
-        for (int l = 0; l < kNumLayers; ++l) {
-            kernels::launch_gemm(TensorType::UKA_Q8, layers_[l].k_proj, d_c_hid_, d_c_k_, chunk, kNumKVHeads * kHeadDim, kHiddenSize, ps);
-            kernels::launch_gemm(TensorType::UKA_Q8, layers_[l].v_proj, d_c_hid_, d_c_v_, chunk, kNumKVHeads * kHeadDim, kHiddenSize, ps);
+        kernels::launch_gemm(TensorType::UKA_Q8, w_fc_, in_ptr, d_c_proj_, chunk, cfg_.hidden_size, kInDim, ps);
+        kernels::launch_rms_norm_grouped(d_c_proj_, w_hidden_norm_, d_c_hid_, cfg_.hidden_size, chunk, 1, rms_eps_, ps);
+        for (int l = 0; l < cfg_.num_layers; ++l) {
+            kernels::launch_gemm(TensorType::UKA_Q8, layers_[l].k_proj, d_c_hid_, d_c_k_, chunk, cfg_.num_key_value_heads * cfg_.head_dim, cfg_.hidden_size, ps);
+            kernels::launch_gemm(TensorType::UKA_Q8, layers_[l].v_proj, d_c_hid_, d_c_v_, chunk, cfg_.num_key_value_heads * cfg_.head_dim, cfg_.hidden_size, ps);
             kernels::launch_dflash2_context_kv_write(
                 d_c_k_, d_c_v_, layers_[l].k_norm, layers_[l].ring_k, layers_[l].ring_v,
-                chunk, start_pos + off, kNumKVHeads, kHeadDim, kSlidingWindow, rope_theta_, rms_eps_, ps);
+                chunk, start_pos + off, cfg_.num_key_value_heads, cfg_.head_dim, cfg_.sliding_window, rope_theta_, rms_eps_, ps);
         }
     }
     // High-water mark only advances on a contiguous frontier extension, so
@@ -526,7 +581,7 @@ bool DFlash2Drafter::run_draft_forward_(int k, int base_pos, int32_t anchor_id,
                                         hipStream_t ps, std::string& err) {
     const int B = (k <= 7) ? 8 : 16;
     h_sel_->blk_toks[0] = anchor_id;
-    for (int i = 1; i < B; ++i) h_sel_->blk_toks[i] = static_cast<int32_t>(kMaskTokenId);
+    for (int i = 1; i < B; ++i) h_sel_->blk_toks[i] = static_cast<int32_t>(cfg_.mask_token_id);
     h_sel_->base_pos  = base_pos;
     h_sel_->anchor_id = static_cast<uint32_t>(anchor_id);
 
@@ -534,50 +589,54 @@ bool DFlash2Drafter::run_draft_forward_(int k, int base_pos, int32_t anchor_id,
     auto record_draft = [&](hipStream_t s) {
         // 1. Embed anchor + (B-1) mask tokens -> initial RMSNorm
         if (main_embd_bf16_) {
-            launch_exl3_embed_batch(main_embd_bf16_, d_sel_->blk_toks, d_hid_[0], B, kHiddenSize, s);
+            launch_exl3_embed_batch(main_embd_bf16_, d_sel_->blk_toks, d_hid_[0], B, cfg_.hidden_size, s);
         } else {
-            kernels::launch_embed_q8_0_batch(main_embd_q8_0_, d_sel_->blk_toks, d_hid_[0], B, kHiddenSize, s);
+            if (main_embd_type_ == TensorType::Q5_K) {
+                kernels::launch_embed_q5_k_batch(main_embd_q8_0_, d_sel_->blk_toks, d_hid_[0], B, cfg_.hidden_size, s);
+            } else {
+                kernels::launch_embed_q8_0_batch(main_embd_q8_0_, d_sel_->blk_toks, d_hid_[0], B, cfg_.hidden_size, s);
+            }
         }
-        kernels::launch_rms_norm_grouped(d_hid_[0], layers_[0].input_norm, d_norm_, kHiddenSize, B, 1, rms_eps_, s);
+        kernels::launch_rms_norm_grouped(d_hid_[0], layers_[0].input_norm, d_norm_, cfg_.hidden_size, B, 1, rms_eps_, s);
 
         // 2. 5-layer Non-causal Sliding-Window Draft Transformer with 2-tap Dynamic Conv
-        for (int l = 0; l < kNumLayers; ++l) {
+        for (int l = 0; l < cfg_.num_layers; ++l) {
             const int cur = l & 1;
             const int nxt = cur ^ 1;
             const auto& lw = layers_[l];
 
             // Attention sublayer
-            kernels::launch_gemm(TensorType::UKA_Q8, lw.attn_conv_proj, d_norm_, d_dyn_, B, 640, kHiddenSize, s);
-            kernels::launch_dflash2_conv_pre(d_norm_, d_dyn_, lw.attn_conv_base, d_conv_, B, kHiddenSize, s);
-            kernels::launch_gemm(TensorType::UKA_Q8, lw.q_proj, d_conv_, d_q_, B, kNumQHeads * kHeadDim, kHiddenSize, s);
-            kernels::launch_gemm(TensorType::UKA_Q8, lw.k_proj, d_conv_, d_k_, B, kNumKVHeads * kHeadDim, kHiddenSize, s);
-            kernels::launch_gemm(TensorType::UKA_Q8, lw.v_proj, d_conv_, d_v_, B, kNumKVHeads * kHeadDim, kHiddenSize, s);
+            kernels::launch_gemm(TensorType::UKA_Q8, lw.attn_conv_proj, d_norm_, d_dyn_, B, cfg_.conv_width(), cfg_.hidden_size, s);
+            kernels::launch_dflash2_conv_pre(d_norm_, d_dyn_, lw.attn_conv_base, d_conv_, B, cfg_.hidden_size, s);
+            kernels::launch_gemm(TensorType::UKA_Q8, lw.q_proj, d_conv_, d_q_, B, cfg_.num_attention_heads * cfg_.head_dim, cfg_.hidden_size, s);
+            kernels::launch_gemm(TensorType::UKA_Q8, lw.k_proj, d_conv_, d_k_, B, cfg_.num_key_value_heads * cfg_.head_dim, cfg_.hidden_size, s);
+            kernels::launch_gemm(TensorType::UKA_Q8, lw.v_proj, d_conv_, d_v_, B, cfg_.num_key_value_heads * cfg_.head_dim, cfg_.hidden_size, s);
             kernels::launch_dflash2_qkv_prepare(d_q_, d_k_, d_v_, lw.q_norm, lw.k_norm,
                                                 d_q_fp16_, d_k_blk_, d_v_blk_,
-                                                B, &d_sel_->base_pos, kNumQHeads, kNumKVHeads, kHeadDim, rope_theta_, rms_eps_, s);
+                                                B, &d_sel_->base_pos, cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim, rope_theta_, rms_eps_, s);
             kernels::launch_dflash2_attn(d_q_fp16_, lw.ring_k, lw.ring_v, d_k_blk_, d_v_blk_, d_attn_out_,
-                                         B, &d_sel_->base_pos, kNumQHeads, kNumKVHeads, kHeadDim, kSlidingWindow, s);
-            kernels::launch_gemm(TensorType::UKA_Q8, lw.o_proj, d_attn_out_, d_proj_, B, kHiddenSize, kNumQHeads * kHeadDim, s);
+                                         B, &d_sel_->base_pos, cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim, cfg_.sliding_window, cfg_.causal, s);
+            kernels::launch_gemm(TensorType::UKA_Q8, lw.o_proj, d_attn_out_, d_proj_, B, cfg_.hidden_size, cfg_.num_attention_heads * cfg_.head_dim, s);
             kernels::launch_dflash2_conv_post_rms(d_proj_, d_dyn_, lw.attn_conv_base, d_hid_[cur], lw.post_attn_norm,
-                                                  d_res_, d_norm_, B, kHiddenSize, rms_eps_, s);
+                                                  d_res_, d_norm_, B, cfg_.hidden_size, rms_eps_, s);
 
             // MLP sublayer
-            kernels::launch_gemm(TensorType::UKA_Q8, lw.mlp_conv_proj, d_norm_, d_dyn_, B, 640, kHiddenSize, s);
-            kernels::launch_dflash2_conv_pre(d_norm_, d_dyn_, lw.mlp_conv_base, d_conv_, B, kHiddenSize, s);
-            kernels::launch_gemm(TensorType::UKA_Q8, lw.gate_proj, d_conv_, d_gate_, B, kInterSize, kHiddenSize, s);
-            kernels::launch_gemm(TensorType::UKA_Q8, lw.up_proj,   d_conv_, d_up_,   B, kInterSize, kHiddenSize, s);
-            kernels::launch_swiglu(d_gate_, d_up_, d_gate_, B * kInterSize, s);
-            kernels::launch_gemm(TensorType::UKA_Q8, lw.down_proj, d_gate_, d_proj_, B, kHiddenSize, kInterSize, s);
-            const float* next_norm_w = (l + 1 < kNumLayers) ? layers_[l + 1].input_norm : w_final_norm_;
-            float* next_norm_out     = (l + 1 < kNumLayers) ? d_norm_ : d_final_;
+            kernels::launch_gemm(TensorType::UKA_Q8, lw.mlp_conv_proj, d_norm_, d_dyn_, B, cfg_.conv_width(), cfg_.hidden_size, s);
+            kernels::launch_dflash2_conv_pre(d_norm_, d_dyn_, lw.mlp_conv_base, d_conv_, B, cfg_.hidden_size, s);
+            kernels::launch_gemm(TensorType::UKA_Q8, lw.gate_proj, d_conv_, d_gate_, B, cfg_.intermediate_size, cfg_.hidden_size, s);
+            kernels::launch_gemm(TensorType::UKA_Q8, lw.up_proj,   d_conv_, d_up_,   B, cfg_.intermediate_size, cfg_.hidden_size, s);
+            kernels::launch_swiglu(d_gate_, d_up_, d_gate_, B * cfg_.intermediate_size, s);
+            kernels::launch_gemm(TensorType::UKA_Q8, lw.down_proj, d_gate_, d_proj_, B, cfg_.hidden_size, cfg_.intermediate_size, s);
+            const float* next_norm_w = (l + 1 < cfg_.num_layers) ? layers_[l + 1].input_norm : w_final_norm_;
+            float* next_norm_out     = (l + 1 < cfg_.num_layers) ? d_norm_ : d_final_;
             kernels::launch_dflash2_conv_post_rms(d_proj_, d_dyn_, lw.mlp_conv_base, d_res_, next_norm_w,
-                                                  d_hid_[nxt], next_norm_out, B, kHiddenSize, rms_eps_, s);
+                                                  d_hid_[nxt], next_norm_out, B, cfg_.hidden_size, rms_eps_, s);
         }
 
         // 3. Shared Main LM Head (or cjk64k Gathered Head!) + Rank-256 Pairwise Candidate Selector on rows [1 .. k]
-        const float* final_k = d_final_ + kHiddenSize;
+        const float* final_k = d_final_ + cfg_.hidden_size;
         if (main_out_exl3_.valid()) {
-            kernels::launch_f32_to_fp16_batch(final_k, d_lm_x_fp16_, k * kHiddenSize, s);
+            kernels::launch_f32_to_fp16_batch(final_k, d_lm_x_fp16_, k * cfg_.hidden_size, s);
             auto xf  = reinterpret_cast<const _Float16*>(d_lm_x_fp16_);
             auto xr  = reinterpret_cast<_Float16*>(d_lm_xr_);
             // K-split=4 quadruples the block count on the giant vocab GEMV —
@@ -587,9 +646,9 @@ bool DFlash2Drafter::run_draft_forward_(int k, int base_pos, int32_t anchor_id,
             lm_st = (k < 8) ? launch_exl3_gemv_f16_sp(main_out_exl3_, xf, d_logits_, xr, k, 4, s)
                             : launch_exl3_gemm_wmma(main_out_exl3_, xf, d_logits_, xr, k, s);
         } else {
-            kernels::launch_gemm(main_out_type_, active_out_ptr_, final_k, d_logits_, k, active_vocab_, kHiddenSize, s);
+            kernels::launch_gemm(main_out_type_, active_out_ptr_, final_k, d_logits_, k, active_vocab_, cfg_.hidden_size, s);
         }
-        kernels::launch_gemm(TensorType::UKA_Q8, w_sel_proj_, final_k, d_sel_hid_, k, kSelectorRank, kHiddenSize, s);
+        kernels::launch_gemm(TensorType::UKA_Q8, w_sel_proj_, final_k, d_sel_hid_, k, cfg_.selector_rank, cfg_.hidden_size, s);
         kernels::launch_dflash2_select(d_logits_, d_sel_hid_, w_pred_cb_, w_succ_cb_,
                                        d_part_ids_, d_part_vals_,
                                        d_sel_->cands, d_sel_->unary, d_sel_->edges,
@@ -642,7 +701,7 @@ bool DFlash2Drafter::draft_block(
     double* out_q_probs,
     int32_t* out_q_toks) {
     if (!loaded_) { err = "DFlash2 not loaded"; return false; }
-    if (k < 1 || k > 15) { err = "Invalid DFlash2 draft count"; return false; }
+    if (k < 1 || k > max_draft_tokens()) { err = "Invalid DFlash2 draft count"; return false; }
     if (!run_draft_forward_(k, base_pos, anchor_id, ps, err)) return false;
 
     // 4. Path Selection over Top-16 Candidate Lattice (10 us on CPU!).
@@ -701,6 +760,10 @@ bool DFlash2Drafter::pre_capture_per_N(int32_t anchor, hipStream_t stream, std::
     if (d_row_to_tok_) { err = "Tree EVICT requires the full-vocab head"; return false; }
     for (int n : nodes) {
         const int k = n - 1;
+        // Node budgets can exceed the checkpoint's block depth (notably the
+        // 35B block_size=8 drafter). Those depths are unreachable after the
+        // speculative-step clamp, so only capture valid draft lengths here.
+        if (k < 1 || k > max_draft_tokens()) continue;
         if (!draft_graphs_[k] && !run_draft_forward_(k, 0, anchor, stream, err)) return false;
         if (require_graphs && !draft_graphs_[k]) {
             err = "DFlash2 failed to pre-capture the draft graph for k=" + std::to_string(k);
@@ -720,7 +783,7 @@ bool DFlash2Drafter::draft_marginals(
     std::string& err,
     const float** out_edges) {
     if (!loaded_) { err = "DFlash2 not loaded"; return false; }
-    if (k < 1 || k > 15) { err = "Invalid DFlash2 draft count"; return false; }
+    if (k < 1 || k > max_draft_tokens()) { err = "Invalid DFlash2 draft count"; return false; }
     if (d_row_to_tok_) { err = "draft_marginals requires the full-vocab head"; return false; }
     if (!run_draft_forward_(k, base_pos, anchor_id, ps, err)) return false;
     if (out_edges) *out_edges = h_sel_->edges;
@@ -741,15 +804,15 @@ bool DFlash2Drafter::draft_marginals(
 
 bool DFlash2Drafter::bind_exl3_main(const uint16_t* embd_bf16, const Exl3Matrix& lm_head, std::string& err) {
     if (!loaded_) { err = "DFlash2 not loaded"; return false; }
-    if (!embd_bf16 || !lm_head.valid() || lm_head.cols != kHiddenSize || lm_head.rows != vocab_size_) {
+    if (!embd_bf16 || !lm_head.valid() || lm_head.cols != cfg_.hidden_size || lm_head.rows != vocab_size_) {
         err = "Invalid EXL3 main-model binding for DFlash2";
         return false;
     }
     hipSetDevice(primary_dev_id_);
     main_embd_bf16_ = embd_bf16;
     main_out_exl3_  = lm_head;
-    if ((!d_lm_x_fp16_ && !alloc_dev(d_lm_x_fp16_, size_t(kMaxBlockRows) * kHiddenSize, vram_allocs_, err)) ||
-        (!d_lm_xr_     && !alloc_dev(d_lm_xr_,     size_t(kMaxBlockRows) * kHiddenSize, vram_allocs_, err))) {
+    if ((!d_lm_x_fp16_ && !alloc_dev(d_lm_x_fp16_, size_t(kMaxBlockRows) * cfg_.hidden_size, vram_allocs_, err)) ||
+        (!d_lm_xr_     && !alloc_dev(d_lm_xr_,     size_t(kMaxBlockRows) * cfg_.hidden_size, vram_allocs_, err))) {
         return false;
     }
     // Pre-grow the fused-GEMV K-split partials buffer: the draft forward is
@@ -775,8 +838,8 @@ bool DFlash2Drafter::configure_vocab_gather(const std::vector<uint32_t>& token_i
     if (gathered_out_) { hipFree(gathered_out_); gathered_out_ = nullptr; }
     if (d_row_to_tok_) { hipFree(d_row_to_tok_); d_row_to_tok_ = nullptr; }
 
-    const size_t qs_bytes = static_cast<size_t>(dst_N) * kHiddenSize;
-    const size_t sc_bytes = static_cast<size_t>(dst_N) * (kHiddenSize / 32) * sizeof(uint16_t);
+    const size_t qs_bytes = static_cast<size_t>(dst_N) * cfg_.hidden_size;
+    const size_t sc_bytes = static_cast<size_t>(dst_N) * (cfg_.hidden_size / 32) * sizeof(uint16_t);
     if (hipMalloc(&gathered_out_, qs_bytes + sc_bytes) != hipSuccess ||
         hipMalloc(&d_row_to_tok_, static_cast<size_t>(dst_N) * sizeof(uint32_t)) != hipSuccess) {
         if (gathered_out_) { hipFree(gathered_out_); gathered_out_ = nullptr; }
@@ -785,7 +848,7 @@ bool DFlash2Drafter::configure_vocab_gather(const std::vector<uint32_t>& token_i
         return false;
     }
     hipMemcpyAsync(d_row_to_tok_, token_ids.data(), static_cast<size_t>(dst_N) * sizeof(uint32_t), hipMemcpyHostToDevice, ps);
-    kernels::launch_gather_uka_q8_rows(main_out_ptr_, vocab_size_, gathered_out_, dst_N, d_row_to_tok_, kHiddenSize, ps);
+    kernels::launch_gather_uka_q8_rows(main_out_ptr_, vocab_size_, gathered_out_, dst_N, d_row_to_tok_, cfg_.hidden_size, ps);
     hipStreamSynchronize(ps);
 
     active_out_ptr_ = gathered_out_;

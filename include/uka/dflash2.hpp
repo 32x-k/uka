@@ -1,9 +1,11 @@
 #pragma once
 #include "uka/quant.hpp"
 #include "uka/exl3.hpp"
+#include "uka/dflash2_config.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -21,6 +23,11 @@ void launch_dflash2_stream_mean(
     const float* R_hc,       // [rows, 4 * H]
     float* captured,         // [rows, n_slots * H]
     int rows, int H, int slot_idx, int n_slots, hipStream_t stream);
+
+// Batched token embedding rows for Q5_K GGUF tables: out[t] = embd[token_ids[t]].
+void launch_embed_q5_k_batch(
+    const void* token_embd_q5_k, const int32_t* token_ids,
+    float* out_TH, int T, int H, hipStream_t stream);
 
 // Write context K (RMSNorm + NeoX RoPE theta=10000) and V into FP16 ring buffer [n_kv, window, hd]
 void launch_dflash2_context_kv_write(
@@ -62,7 +69,8 @@ void launch_dflash2_qkv_prepare(
     __half* v_blk,           // [B, n_kv, hd]
     int B, const int32_t* base_pos_ptr, int n_head, int n_kv, int hd, float rope_theta, float eps, hipStream_t stream);
 
-// Non-causal Sliding Window Attention over [ring_KV (<=2048), block_KV (B)], GQA=4, HD=128
+// Sliding Window Attention over [ring_KV (<=window), block_KV (B)], GQA, HD=128.
+// When causal_block is true, block row r cannot attend to block keys from rows > r.
 void launch_dflash2_attn(
     const __half* q_fp16,    // [B, n_head, hd]
     const __half* ring_k,    // [n_kv, window, hd]
@@ -70,7 +78,8 @@ void launch_dflash2_attn(
     const __half* blk_k,     // [B, n_kv, hd]
     const __half* blk_v,     // [B, n_kv, hd]
     float* out_f32,          // [B, n_head, hd]
-    int B, const int32_t* cache_len_ptr, int n_head, int n_kv, int hd, int window, hipStream_t stream);
+    int B, const int32_t* cache_len_ptr, int n_head, int n_kv, int hd, int window,
+    bool causal_block, hipStream_t stream);
 
 // Gather selected rows from a UKA_Q8 matrix [src_N, K] into a compact UKA_Q8 matrix [dst_N, K]
 void launch_gather_uka_q8_rows(
@@ -114,6 +123,8 @@ void launch_dflash2_gather(
 // Loads safetensors directly, quantizes linear weights to 16B-aligned UKA_Q8 (~780 MB total VRAM!)
 class DFlash2Drafter {
 public:
+    // Legacy 125B checkpoint geometry. New checkpoints are driven by config.json;
+    // these constants remain only as the no-config fallback and for legacy tests.
     static constexpr int kNumLayers      = 5;
     static constexpr int kHiddenSize     = 2560;
     static constexpr int kInterSize      = 7680;
@@ -129,12 +140,25 @@ public:
     ~DFlash2Drafter();
 
     bool load(const std::string& dir_path,
-              const void* main_token_embd_q8_0,
+              const void* main_token_embd,
+              TensorType main_embd_type,
               TensorType main_output_type,
               const void* main_output_ptr,
               int vocab_size,
               int primary_dev_id,
-              std::string& err);
+              std::string& err,
+              int target_hidden_size = 0);
+
+    const DFlash2Config& config() const { return cfg_; }
+    int num_layers() const { return cfg_.num_layers; }
+    int hidden_size() const { return cfg_.hidden_size; }
+    int target_hidden_size() const { return target_hidden_size_; }
+    int tap_count() const { return cfg_.tap_count(); }
+    int tap_width() const { return cfg_.tap_count() * target_hidden_size_; }
+    int max_draft_tokens() const { return std::min(15, cfg_.max_draft_tokens()); }
+    size_t ring_bytes_per_tensor() const {
+        return static_cast<size_t>(cfg_.num_key_value_heads) * cfg_.sliding_window * cfg_.head_dim * sizeof(__half);
+    }
 
     void unload();
     void reset();
@@ -176,16 +200,16 @@ public:
         static_cast<size_t>(kNumKVHeads) * kSlidingWindow * kHeadDim;
     static constexpr size_t kRingBytesPerTensor = kRingElemsPerTensor * sizeof(__half);
     const __half* ring_k(int layer) const {
-        return (layer >= 0 && layer < kNumLayers) ? layers_[layer].ring_k : nullptr;
+        return (layer >= 0 && layer < static_cast<int>(layers_.size())) ? layers_[layer].ring_k : nullptr;
     }
     const __half* ring_v(int layer) const {
-        return (layer >= 0 && layer < kNumLayers) ? layers_[layer].ring_v : nullptr;
+        return (layer >= 0 && layer < static_cast<int>(layers_.size())) ? layers_[layer].ring_v : nullptr;
     }
     __half* ring_k(int layer) {
-        return (layer >= 0 && layer < kNumLayers) ? layers_[layer].ring_k : nullptr;
+        return (layer >= 0 && layer < static_cast<int>(layers_.size())) ? layers_[layer].ring_k : nullptr;
     }
     __half* ring_v(int layer) {
-        return (layer >= 0 && layer < kNumLayers) ? layers_[layer].ring_v : nullptr;
+        return (layer >= 0 && layer < static_cast<int>(layers_.size())) ? layers_[layer].ring_v : nullptr;
     }
 
     // Leading-row skip for a capture/commit range: rows[0..rows) at absolute
@@ -193,7 +217,8 @@ public:
     static int window_tail_skip(int rows, int start_pos, int win_floor);
     // Full commit planner: window floor + ring horizon (last 2048 of the range)
     // + committed high-water mark -> number of leading rows to skip.
-    static int commit_skip_rows(int rows, int start_pos, int win_floor, int committed_hi);
+    static int commit_skip_rows(int rows, int start_pos, int win_floor, int committed_hi,
+                                int sliding_window = kSlidingWindow);
 
     // commit_context with an explicit window floor (dead writes below it are skipped).
     bool commit_window(const float* captured_dev, int rows, int start_pos, int win_floor,
@@ -239,11 +264,12 @@ public:
                          std::string& err,
                          const float** out_edges = nullptr);
 
-    static int tap_slot_for_layer(int layer_idx) {
-        for (int s = 0; s < 5; ++s) {
-            if (kTargetLayers[s] == layer_idx) return s;
-        }
-        return -1;
+    int tap_slot_for_layer(int layer_idx) const {
+        return dflash2_tap_slot_for_layer(cfg_, layer_idx);
+    }
+    static int legacy_tap_slot_for_layer(int layer_idx) {
+        const DFlash2Config legacy;
+        return dflash2_tap_slot_for_layer(legacy, layer_idx);
     }
 
 private:
@@ -267,15 +293,18 @@ private:
         __half* ring_v = nullptr;         // FP16 [8, 2048, 128]
     };
 
+    DFlash2Config cfg_;
     bool loaded_ = false;
     bool opt_enabled_ = true;   // context-KV window/incremental optimization
     int  ctx_next_ = 0;         // high-water mark: positions < ctx_next_ committed
     int primary_dev_id_ = 0;
     int vocab_size_ = 248320;
+    int target_hidden_size_ = kHiddenSize;
     float rms_eps_ = 1e-6f;
     float rope_theta_ = 10000.0f;
 
     const void* main_embd_q8_0_ = nullptr;
+    TensorType  main_embd_type_ = TensorType::Q8_0;
     TensorType  main_out_type_  = TensorType::UKA_Q8;
     const void* main_out_ptr_   = nullptr;
     // EXL3 main-model bindings (set by bind_exl3_main; BF16 embed + Trellis LM head)
@@ -296,7 +325,7 @@ private:
     void*     w_sel_proj_ = nullptr;      // UKA_Q8 [256, 2560]
     uint16_t* w_pred_cb_ = nullptr;       // BF16 [vocab, 256]
     uint16_t* w_succ_cb_ = nullptr;       // BF16 [vocab, 256]
-    LayerWeights layers_[kNumLayers];
+    std::vector<LayerWeights> layers_;
 
     // Context commit scratch (up to 512 rows per chunk)
     static constexpr int kCommitChunk = 512;
