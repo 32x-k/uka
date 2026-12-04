@@ -4044,17 +4044,14 @@ __global__ void qsa_verify_splitk_tN_devpos_kernel(
     const int tid = threadIdx.x;
     for (int s0 = s_beg; s0 < s_end; s0 += kTileKV) {
         const int n_kv_tile = min(kTileKV, s_end - s0);
-        if (tid < 192) {
-            for (int v_idx = tid; v_idx < n_kv_tile * 32; v_idx += 192) {
-                const int ti = v_idx >> 5;
-                const int c  = v_idx & 31;
+        for (int idx = tid; idx < n_kv_tile * 64; idx += blockDim.x) {
+            const int vector = idx >> 1;
+            const int ti = vector >> 5;
+            const int c = vector & 31;
+            if ((idx & 1) == 0) {
                 reinterpret_cast<uint4*>(s_k[ti])[c] =
                     UKA_RDNA4_QSA_KV_LOAD(reinterpret_cast<const uint4*>(k_base + static_cast<size_t>(s0 + ti) * hd) + c);
-            }
-        } else {
-            for (int v_idx = tid - 192; v_idx < n_kv_tile * 32; v_idx += 192) {
-                const int ti = v_idx >> 5;
-                const int c  = v_idx & 31;
+            } else {
                 reinterpret_cast<uint4*>(s_v[ti])[c] =
                     UKA_RDNA4_QSA_KV_LOAD(reinterpret_cast<const uint4*>(v_base + static_cast<size_t>(s0 + ti) * hd) + c);
             }

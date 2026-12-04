@@ -579,6 +579,10 @@ bool DFlash2Drafter::commit_window(const float* captured_dev, int rows, int star
 // marginals for DForkTree) consume the same selector output.
 bool DFlash2Drafter::run_draft_forward_(int k, int base_pos, int32_t anchor_id,
                                         hipStream_t ps, std::string& err) {
+    if (anchor_id < 0 || anchor_id >= vocab_size_) {
+        err = "DFlash2 anchor is outside the target vocabulary";
+        return false;
+    }
     const int B = (k <= 7) ? 8 : 16;
     h_sel_->blk_toks[0] = anchor_id;
     for (int i = 1; i < B; ++i) h_sel_->blk_toks[i] = static_cast<int32_t>(cfg_.mask_token_id);
@@ -679,10 +683,22 @@ bool DFlash2Drafter::run_draft_forward_(int k, int base_pos, int32_t anchor_id,
         record_draft(ps);
     }
 
-    hipEventRecord(ev_done_, ps);
-    while (hipEventQuery(ev_done_) == hipErrorNotReady) _mm_pause();
+    hipError_t st = hipEventRecord(ev_done_, ps);
+    if (st == hipSuccess) {
+        while ((st = hipEventQuery(ev_done_)) == hipErrorNotReady) _mm_pause();
+    }
+    if (st != hipSuccess) {
+        err = std::string("DFlash2 draft forward failed: ") + hipGetErrorString(st);
+        return false;
+    }
     if (lm_st != hipSuccess) {
         err = std::string("DFlash2 EXL3 LM head failed: ") + hipGetErrorString(lm_st);
+        return false;
+    }
+    if (std::any_of(h_sel_->cands, h_sel_->cands + k * 16, [this](uint32_t token) {
+            return token >= static_cast<uint32_t>(vocab_size_);
+        })) {
+        err = "DFlash2 selector returned a candidate outside the target vocabulary";
         return false;
     }
     return true;

@@ -67,8 +67,8 @@ __global__ void coefficients(TreeSpec t, const float *p, const float *ell,
       g[idx] = att[idx] = 0;
     return;
   }
-  const float *q = p + n * treewy_c<HV>() + (h / (HV / HK)) * D;
-  const float *ki = p + i * treewy_c<HV>() + (HK + h / (HV / HK)) * D;
+  const float *q = p + n * treewy_c<HV>() + (h % HK) * D;
+  const float *ki = p + i * treewy_c<HV>() + (HK + h % HK) * D;
   float decay = expf(ell[row] - ell[i * HV + h]);
   float a = decay * dot(q, ki), b = beta[row] * decay * dot(q + HK * D, ki);
   if (threadIdx.x % 32 == 0) {
@@ -81,7 +81,7 @@ __global__ void project(const float *p, const float *s, const float *ell,
                         const float *beta, float *u, float *y) {
   int h = blockIdx.x, n = blockIdx.z, col = blockIdx.y * 4 + threadIdx.x / 32;
   int row = n * HV + h, idx = row * D + col;
-  const float *q = p + n * treewy_c<HV>() + (h / (HV / HK)) * D;
+  const float *q = p + n * treewy_c<HV>() + (h % HK) * D;
   const float *state = s + (h * D + col) * D;
   float decay = expf(ell[row]);
   float r = beta[row] * (p[n * treewy_c<HV>() + (2 * HK + h) * D + col] -
@@ -133,7 +133,7 @@ __global__ void commit(TreeSpec t, int n, const float *p, const float *ell,
   while (mask) {
     int i = __ffs(mask) - 1;
     mask &= mask - 1;
-    x = fmaf(p[i * treewy_c<HV>() + (HK + h / (HV / HK)) * D + k],
+    x = fmaf(p[i * treewy_c<HV>() + (HK + h % HK) * D + k],
              expf(e - ell[i * HV + h]) * u[(i * HV + h) * D + col], x);
   }
   state_out[idx] = x;

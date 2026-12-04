@@ -4035,12 +4035,7 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
             total_hot += k_used;
             kernels::launch_moe_combine_and_gr_write(d_sh_out_, d_hot_out_, dev0_ptr(s_cold_out_),
                                                      true, false, d_inject_, d_R_, H, hc, ps);
-            if (d_dflash_cap_) {
-                const int dslot = DFlash2Drafter::tap_slot_for_layer(l);
-                if (dslot >= 0) {
-                    kernels::launch_dflash2_stream_mean(d_R_, d_dflash_cap_, 1, H, dslot, 5, ps);
-                }
-            }
+            record_dflash_hidden_tap(l, ps);
             if ((dfly2_exporter_ || dfly2_ckpt_.loaded) && sparse) {
                 spin_wait(ps, ev_primary_);
                 const int slot = dfly2_pair_slot(l);
@@ -7507,7 +7502,68 @@ bool UkaEngine::load_dflash2(const std::string& dflash2_dir, int n_draft, std::s
 // parity < 0: legacy in-place GDN updates on slot 0 (UKA_NO_PARITY_POOL).
 // parity 0/1: Parity State Pool — reads the committed base pool[parity] and
 // writes pool[parity ^ 1] (captured pointers differ per parity variant).
+void UkaEngine::record_verify_layer_decode_order(int l, int T, hipStream_t ps, int parity) {
+    const auto& cfg = model_.config();
+    const auto& lw = layers_[l];
+    const int H = cfg.embedding_length;
+    const int hc = cfg.hc_count;
+    const int hc_dim = H * hc;
+    const int k = cfg.expert_used_count;
+    const int h_v = cfg.ssm_time_step_rank;
+    auto copy = [ps](auto* dst, const auto* src, size_t count) {
+        hipMemcpyAsync(dst, src, count * sizeof(*src), hipMemcpyDeviceToDevice, ps);
+    };
+    auto mapped = [&](auto* ptr) {
+        const size_t off = reinterpret_cast<uintptr_t>(ptr) - reinterpret_cast<uintptr_t>(v_shared_.host_ptr);
+        return reinterpret_cast<decltype(ptr)>(static_cast<uint8_t*>(vs_d0_) + off);
+    };
+
+    SessionSlot slot;
+    slot.layers.resize(layers_.size());
+    slot.ple_history = ple_hist_dev_;
+    const size_t state_size = size_t(h_v) * cfg.ssm_state_size * cfg.ssm_state_size;
+    const size_t conv_size = size_t(gdn_width_) * (cfg.ssm_conv_kernel - 1);
+    if (!lw.is_qsa) {
+        auto& state = slot.layers[l];
+        state.gdn_state = parity == 0 ? gdn_state_snap_[l] : gdn_state_[l];
+        state.gdn_conv = parity == 0 ? gdn_conv_snap_[l] : gdn_conv_state_[l];
+        if (parity >= 0) {
+            copy(state.gdn_state, parity ? gdn_state_snap_[l] : gdn_state_[l],
+                 state_size);
+            copy(state.gdn_conv, parity ? gdn_conv_snap_[l] : gdn_conv_state_[l],
+                 conv_size);
+        }
+    }
+    for (int t = 0; t < T; ++t) {
+        const size_t off = size_t(t) * H;
+        record_layer_pre(l, ps, false, false, &slot, mapped(vs_posids_) + t,
+                         vb_R_ + size_t(t) * hc_dim, vb_ple_emb_ + off, nullptr, true);
+        if (lw.has_ple) copy(v_ple_norm_ + size_t(t) * hc_dim, d_ple_norm_, hc_dim);
+        if (!lw.is_qsa) {
+            copy(v_gdn_qkv_[l] + size_t(t) * gdn_width_, d_qkv_, gdn_width_);
+            copy(v_gdn_h_[l] + size_t(t) * gdn_width_, d_h_, gdn_width_);
+            copy(v_gdn_gate_[l] + size_t(t) * h_v, d_gdn_gate_, h_v);
+            copy(v_gdn_beta_[l] + size_t(t) * h_v, d_beta_, h_v);
+        }
+        record_layer_shared(l, ps);
+        copy(vb_sh_out_ + off, d_sh_out_, H);
+        copy(vb_inj_ + size_t(t) * hc, d_inject_, hc);
+        copy(vb_xq8_1_ + off / 32, d_x_q8_1_, H / 32);
+        if (lw.exp_gate_type != TensorType::Q4_K || lw.exp_up_type != TensorType::Q4_K) {
+            copy(vb_xfp16_ + off, d_x_fp16_, H);
+        }
+        hipMemcpyAsync(vs_rids_ + size_t(t) * k, d_router_ids_, size_t(k) * sizeof(int32_t),
+                       hipMemcpyDeviceToHost, ps);
+        hipMemcpyAsync(vs_rw_ + size_t(t) * k, d_router_w_, size_t(k) * sizeof(float),
+                       hipMemcpyDeviceToHost, ps);
+    }
+}
+
 void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps, int parity) {
+    if (use_gguf_decode_order()) {
+        record_verify_layer_decode_order(l, T, ps, parity);
+        return;
+    }
     const auto& cfg = model_.config();
     const auto& lw  = layers_[l];
     const int H      = static_cast<int>(cfg.embedding_length);
@@ -7668,6 +7724,38 @@ void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps, int parity
     }
 }
 
+bool UkaEngine::combine_verify_all_hot(int layer, int rows, const int32_t* router_ids,
+                                      const float* router_weights, hipStream_t stream, std::string& err) {
+    const auto& cfg = model_.config();
+    const auto& lw = layers_[layer];
+    const int H = cfg.embedding_length;
+    const int FFN = cfg.expert_ffn_length;
+    const int hc = cfg.hc_count;
+    const int k = cfg.expert_used_count;
+    for (int i = 0; i < rows * k; ++i) {
+        if (static_cast<uint32_t>(vs_rids_[i]) >= cfg.expert_count || !std::isfinite(vs_rw_[i])) {
+            err = "Invalid verify router output at layer " + std::to_string(layer);
+            return false;
+        }
+        ++expert_counts_[size_t(layer) * cfg.expert_count + vs_rids_[i]];
+    }
+    // Preserve decode's FP16 output and router-slot accumulation order.
+    for (int t = 0; t < rows; ++t) {
+        const size_t off = size_t(t) * H;
+        const size_t route = size_t(t) * k;
+        kernels::launch_fused_experts_r9700_device(
+            lw.exp_gate_type, lw.exp_up_type, lw.exp_down_type,
+            lw.hot_gate_vram, lw.hot_up_vram, lw.hot_down_vram,
+            lw.exp_gate_stride, lw.exp_up_stride, lw.exp_down_stride,
+            nullptr, router_ids + route, router_weights + route,
+            vb_xq8_1_ + off / 32, vb_xfp16_ + off, vb_hot_inter_, d_hot_out_, H, FFN, k, stream);
+        kernels::launch_moe_combine_and_gr_write(
+            vb_sh_out_ + off, d_hot_out_, nullptr, true, false,
+            vb_inj_ + size_t(t) * hc, vb_R_ + off * hc, H, hc, stream);
+    }
+    return true;
+}
+
 void UkaEngine::record_verify_layer_shared(int l, int T, hipStream_t ps) {
     const auto& cfg = model_.config();
     const auto& lw  = layers_[l];
@@ -7701,6 +7789,24 @@ void UkaEngine::record_verify_lm(int T, hipStream_t ps) {
 
     const bool fused_t = (T == 2 || T == 3 || T == 4 || T == 6 || T == 8);
     hipMemcpyAsync(v_R_out_, vb_R_, size_t(T) * hc_dim * sizeof(float), hipMemcpyDeviceToDevice, ps);
+    if (use_gguf_decode_order()) {
+        verify_lm_record_fused_ = lmhead_verify_fused();
+        const int vocab = static_cast<int>(tok_.vocab_size());
+        for (int t = 0; t < T; ++t) {
+            record_final_hc(ps, vb_R_ + size_t(t) * hc_dim);
+            if (verify_lm_record_fused_) {
+                kernels::launch_lmhead_argmax(w_output_.type, w_output_.ptr, d_mixed_, 1, vocab, H,
+                    d_ban_mask_, ban_penalty_, nullptr, 1.0f, to_d0(vs_preds_) + t, ps);
+            } else {
+                project(w_output_, d_mixed_, v_logits_ + size_t(t) * vocab, vocab, H, ps);
+            }
+        }
+        if (!verify_lm_record_fused_) {
+            kernels::launch_argmax_f32_batch(v_logits_, T, vocab, to_d0(vs_preds_), ps, d_ban_mask_, ban_penalty_);
+        }
+        return;
+    }
+
     kernels::launch_rms_norm_grouped(vb_R_, static_cast<const float*>(w_out_hc_norm_.ptr), vb_xn_, H, T * hc, hc, eps, ps);
     if (fused_t && w_out_hc_down_.type == TensorType::UKA_Q8 && w_out_hc_up_.type == TensorType::UKA_Q8) {
         kernels::launch_hc_down_silu_inject_uka_q8_tN(w_out_hc_down_.ptr, nullptr, vb_xn_, vb_lo_, nullptr, T, hc_lr, hc_dim, hc, ps);
@@ -7766,6 +7872,7 @@ void UkaEngine::build_verify_graphs(int T) {
             upload_graph_exec(gs.pre[p][l], ps);
             hipGraphDestroy(g);
 
+            if (use_gguf_decode_order()) continue; // shared experts are in the pre graph
             hipGraph_t sg = nullptr;
             if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) != hipSuccess) { fail_cleanup(); return; }
             record_verify_layer_shared(l, T, ps);
@@ -7819,6 +7926,10 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
     // Batched verification writes KV without maintaining pooled index keys.
     decode_index_valid_ = false;
     *vs_pos0_ = cur_pos_;
+    const bool decode_order = use_gguf_decode_order();
+    if (decode_order) {
+        for (int t = 0; t < T; ++t) vs_posids_[t] = cur_pos_ + t;
+    }
 
     // Snapshot GDN + PLE recurrent states before mutating (D2D at 640 GB/s = ~0.18 ms!)
     // With the Parity State Pool on, verify reads the immutable base slot and
@@ -7849,7 +7960,11 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
     for (int t = 0; t < T; ++t) compute_ple_host(toks[t], vs_ple_host_ + size_t(t) * H);
     hipMemcpyAsync(vb_ple_emb_, vs_ple_host_, size_t(T) * H * sizeof(float), hipMemcpyHostToDevice, ps);
     hipMemcpyAsync(vb_toks_, toks.data(), size_t(T) * sizeof(int32_t), hipMemcpyHostToDevice, ps);
-    kernels::launch_embed_q8_0_to_hc_batch(w_token_embd_.ptr, vb_toks_, vb_R_, T, H, hc, ps);
+    if (w_token_embd_.type == TensorType::Q5_K) {
+        kernels::launch_embed_q5_k_to_hc_batch(w_token_embd_.ptr, vb_toks_, vb_R_, T, H, hc, ps);
+    } else {
+        kernels::launch_embed_q8_0_to_hc_batch(w_token_embd_.ptr, vb_toks_, vb_R_, T, H, hc, ps);
+    }
 
     // Zero-alloc O(T * k_used) flat linked-list bucketer (no heap allocs, no 512-loop clear!)
     int32_t b_head[512];
@@ -7864,6 +7979,15 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
         while (hipEventQuery(ev) == hipErrorNotReady) _mm_pause();
     };
 
+    auto capture_tap = [&](int l) {
+        if (dflash2_.is_loaded() ||
+            (dfly2_ckpt_.loaded && dfly2_ckpt_.cfg.has_tap_fusion)) {
+            const int dslot = dflash2_.tap_slot_for_layer(l);
+            if (dslot >= 0) {
+                kernels::launch_dflash2_stream_mean(vb_R_, v_dflash_cap_, T, H, dslot, spec_tap_count(), ps);
+            }
+        }
+    };
     for (int l = 0; l < n_layers; ++l) {
         const auto& lw = layers_[l];
         if (use_vg) {
@@ -7872,6 +7996,12 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
             record_verify_layer_pre(l, T, ps, parity_pool_ ? gdn_parity_ : -1);
         }
         spin_wait(ps, ev_primary_);
+
+        if (decode_order) {
+            if (!combine_verify_all_hot(l, T, to_d0(vs_rids_), to_d0(vs_rw_), ps, err)) return false;
+            capture_tap(l);
+            continue;
+        }
 
         int n_act = 0;
         int n_p = 0;
@@ -7971,13 +8101,7 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
             kernels::launch_q8_32_add_to_fp32(vb_sh_out_, to_d0(vs_cold_q8), to_d0(vs_cold_sc), T * H, ps);
         }
         kernels::launch_gr_write_batch(vb_R_, vb_sh_out_, vb_inj_, T, H, hc, ps);
-        if (dflash2_.is_loaded() ||
-            (dfly2_ckpt_.loaded && dfly2_ckpt_.cfg.has_tap_fusion)) {
-            const int dslot = dflash2_.tap_slot_for_layer(l);
-            if (dslot >= 0) {
-                kernels::launch_dflash2_stream_mean(vb_R_, v_dflash_cap_, T, H, dslot, spec_tap_count(), ps);
-            }
-        }
+        capture_tap(l);
     }
 
     // The fused lm epilogue consumes d_tok_hist_ inside the (possibly graphed)
@@ -8700,6 +8824,18 @@ void UkaEngine::rollback_verified_state(int pos0, int n_keep, const int32_t ple_
                                                   vb_z_, static_cast<const float*>(layers_[l].ssm_norm.ptr),
                                                   vb_y_, h_v, h_v, S, eps, cs);
             }
+        } else if (use_gguf_decode_order()) {
+            const auto& lw = layers_[l];
+            const int qk = S * h_k;
+            for (int t = 0; t < n_keep; ++t) {
+                const size_t off = size_t(t) * gdn_width_;
+                const float* packed = v_gdn_h_[l] + off;
+                kernels::launch_gdn_conv_silu_l2(t ? cv_out : cv_in, cv_out, v_gdn_qkv_[l] + off,
+                    static_cast<const float*>(lw.ssm_conv1d.ptr), vb_h_, gdn_width_, h_k, S, eps, cs);
+                kernels::launch_gdn_step_out_norm(t ? st_out : st_in, st_out, packed, packed + qk,
+                    packed + 2 * qk, v_gdn_gate_[l] + size_t(t) * h_v, v_gdn_beta_[l] + size_t(t) * h_v,
+                    vb_z_, static_cast<const float*>(lw.ssm_norm.ptr), vb_y_, h_k, h_v, S, eps, cs);
+            }
         } else {
             kernels::launch_gdn_chunk_conv_silu_l2(cv_in, cv_out, v_gdn_qkv_[l],
                                                    static_cast<const float*>(layers_[l].ssm_conv1d.ptr),
@@ -8933,7 +9069,9 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
 
     if (!ensure_prefill_scratch(512, err)) return false;
     PfScratch& S = pf_scr_;
-    __half *e_x = S.exl3_x, *e_xr = S.exl3_xr, *e_hh = S.exl3_hh;
+    __half* e_x = S.exl3_x;
+    __half* e_xr = S.exl3_xr;
+    __half* e_hh = S.exl3_hh;
     SharedBuffer& pf_shared = S.shared;
     void *pfs_d0 = S.pfs_d0, *pfs_d1 = S.pfs_d1;
 
@@ -8981,7 +9119,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
     int32_t*    sh_flags    = static_cast<int32_t*>(ptake(size_t(kMaxVerifyT) * sizeof(int32_t)));
     int32_t*    sh_toks     = static_cast<int32_t*>(ptake(size_t(kMaxVerifyT) * sizeof(int32_t)));
     __half*     hot16       = e_hh;
-    __half*     cold16      = e_hh + size_t(kMaxVerifyT) * H;
+    __half*     cold16      = exl3_ ? e_hh + size_t(kMaxVerifyT) * H : nullptr;
 
     auto exl3_mm = [&](const DeviceTensor& w, const __half* x, float* y, int m) -> bool {
         for (int off = 0; off < m; off += 8) {
@@ -9130,7 +9268,11 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         dense_mm(lw.hc_attn_down,   vb_xn_, vb_lo_,      hc_lr,  hc_dim);
         kernels::launch_gr_down_silu_batch(vb_lo_, N, hc_lr, hc, ps);
         dense_mm(lw.hc_attn_up,     vb_lo_, vb_gate_hc_, hc_dim, hc_lr);
-        kernels::launch_gr_pre_gated_batch_fp16(vb_xn_, vb_gate_hc_, vb_mixed_, e_x, N, H, hc, ps);
+        if (exl3_) {
+            kernels::launch_gr_pre_gated_batch_fp16(vb_xn_, vb_gate_hc_, vb_mixed_, e_x, N, H, hc, ps);
+        } else {
+            kernels::launch_gr_pre_gated_batch(vb_xn_, vb_gate_hc_, vb_mixed_, N, H, hc, ps);
+        }
         dense_mm(lw.hc_attn_inject, vb_xn_, vb_inj_, hc, hc_dim);
         if (lw.is_qsa) {
             const int n_head = static_cast<int>(cfg.head_count);
@@ -9238,7 +9380,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                                                 vb_attn_, n_head, n_kv, hd, d_posids, max_seq_,
                                                 1.0f / std::sqrt(float(hd)), N, ps);
             }
-            kernels::launch_f32_to_fp16_batch(vb_attn_, e_x, N * n_head * hd, ps);
+            if (exl3_) kernels::launch_f32_to_fp16_batch(vb_attn_, e_x, N * n_head * hd, ps);
             if (std::getenv("UKA_TREE_ADUMP")) {
                 hipStreamSynchronize(ps);
                 auto hash_f32 = [](const float* row, int cnt) {
@@ -9399,7 +9541,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                     v_gdn_gate_[l], v_gdn_beta_[l], vb_z_,
                     static_cast<const float*>(lw.ssm_norm.ptr), vb_y_, vb_gdn_ctr_,
                     d_parent, h_v, h_v, Sd_l, eps, N, ps, fuse_output ? e_x : nullptr);
-            } else if (tree_gdn_seq) {
+            } else if (!use_treewy && tree_gdn_seq) {
                 for (int n = 0; n < N; ++n) {
                     const int par = spec.parent[n];
                     const float* st_in  = par < 0 ? (parity_pool_ ? gdn_state_base(l) : gdn_state_[l])
@@ -9416,7 +9558,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                                                       vb_y_ + size_t(n) * V,
                                                       h_v, h_v, Sd_l, eps, ps);
                 }
-            } else {
+            } else if (!use_treewy) {
                 kernels::launch_gdn_step_out_norm_tree(
                     parity_pool_ ? gdn_state_base(l) : gdn_state_[l],
                     st_stag,
@@ -9471,7 +9613,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                     std::fprintf(stderr, "%016llx,", (unsigned long long)h64(sb.data() + size_t(n) * st_elems, st_elems));
                 std::fprintf(stderr, "]\n");
             }
-            if (!fuse_output) kernels::launch_f32_to_fp16_batch(vb_y_, e_x, N * V, ps);
+            if (exl3_ && !fuse_output) kernels::launch_f32_to_fp16_batch(vb_y_, e_x, N * V, ps);
             if (!proj_mm(lw.ssm_out, vb_y_, e_x, vb_bout_, H, V)) return false;
         }
         kernels::launch_gr_write_batch(vb_R_, vb_bout_, vb_inj_, N, H, hc, ps);
@@ -9505,7 +9647,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         // The fused swiglu_fp16 is NOT bit-identical to swiglu+f32_to_fp16 in
         // practice — use the same unfused pair as the linear path.
         kernels::launch_swiglu(vb_sh_g_, vb_sh_u_, vb_sh_g_, N * FFN, ps);
-        kernels::launch_f32_to_fp16_batch(vb_sh_g_, e_x, N * FFN, ps);
+        if (exl3_) kernels::launch_f32_to_fp16_batch(vb_sh_g_, e_x, N * FFN, ps);
         if (!proj_mm(lw.ffn_down_shexp, vb_sh_g_, e_x, vb_sh_out_, H, FFN)) return false;
         kernels::launch_shared_gate_scale_batch(vb_mixed_, static_cast<const float*>(lw.ffn_gate_inp_shexp.ptr), vb_sh_out_, N, H, ps);
         hipEventSynchronize(ev_primary_);
@@ -9805,7 +9947,11 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
     dense_mm(w_out_hc_down_, vb_xn_, vb_lo_,     hc_lr,  hc_dim);
     kernels::launch_gr_down_silu_batch(vb_lo_, N, hc_lr, hc, ps);
     dense_mm(w_out_hc_up_,   vb_lo_, vb_gate_hc_, hc_dim, hc_lr);
-    kernels::launch_gr_pre_gated_batch_fp16(vb_xn_, vb_gate_hc_, vb_mixed_, e_x, N, H, hc, ps);
+    if (exl3_) {
+        kernels::launch_gr_pre_gated_batch_fp16(vb_xn_, vb_gate_hc_, vb_mixed_, e_x, N, H, hc, ps);
+    } else {
+        kernels::launch_gr_pre_gated_batch(vb_xn_, vb_gate_hc_, vb_mixed_, N, H, hc, ps);
+    }
     bool fused_ok = false;
     if (exl3_) {
         if (lmhead_verify_fused()) {
@@ -10091,7 +10237,8 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
     auto now_ms = []() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     double t0 = prof ? now_ms() : 0.0;
 
-    if (!ensure_tree_scratch(err)) return false;
+    const bool decode_order = use_gguf_decode_order() && !expert_aware_;
+    if (!decode_order && !ensure_tree_scratch(err)) return false;
 
     const auto evict_nodes = tree_evict_nodes(tree_evict_set_);
     int draft_nodes = tree_nodes_;
@@ -10184,27 +10331,34 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
         return true;
     }
 
-    // 3. Verify every tree node through the 48-layer target.
+    // The GGUF correctness path evaluates only the reachable greedy branch.
+    // Decode advances the canonical state as each node is checked. In the
+    // batched path every node has a prediction before the accepted path commits.
     std::vector<int32_t> preds;
-    if (!verify_tree_exl3(spec, preds, err)) return false;
-    double t2 = 0.0;
-    if (prof) { hipStreamSynchronize(ps); t2 = now_ms(); }
+    if (!decode_order && !verify_tree_exl3(spec, preds, err)) return false;
 
-    // 4. Greedy tree walk: from the root, repeatedly descend to the child whose
-    //    token matches the target argmax at the current node.
+    // Descend to the child whose token matches the target's prediction.
     int32_t path[kMaxTreeNodes];
     int32_t path_toks[kMaxTreeNodes];
     int n_keep = 0;
     int node = 0;
     path[n_keep++] = 0;
+    int32_t prediction = 0;
     for (;;) {
+        if (decode_order) {
+            if (!forward_token(spec.tokens[node], prediction, err)) return false;
+        } else {
+            prediction = preds[node];
+        }
         int next = -1;
         for (int c = 1; c < spec.n_nodes; ++c)
-            if (spec.parent[c] == node && spec.tokens[c] == preds[node]) { next = c; break; }
+            if (spec.parent[c] == node && spec.tokens[c] == prediction) { next = c; break; }
         if (next < 0) break;
         path[n_keep++] = next;
         node = next;
     }
+    double t2 = 0.0;
+    if (prof) { hipStreamSynchronize(ps); t2 = now_ms(); }
     for (int r = 0; r < n_keep; ++r) path_toks[r] = spec.tokens[path[r]];
     // Off-spine accounting: once the greedy walk descends to any child that
     // is not the first-listed child of its parent, every later accepted token
@@ -10220,16 +10374,16 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
         }
     }
     for (int r = 1; r < n_keep; ++r) out_tokens.push_back(path_toks[r]);
-    out_tokens.push_back(preds[node]); // bonus token at the terminal node
+    out_tokens.push_back(prediction); // bonus token at the terminal node
 
-    // 5. Atomic commit of the accepted path.
-    std::memcpy(spec.path_indices, path, size_t(n_keep) * sizeof(int32_t));
-    commit_tree_state(spec, n_keep, pos0, ps);
-
-    const size_t hist_base = cached_tokens_.size();
-    cached_tokens_.insert(cached_tokens_.end(), path_toks, path_toks + n_keep);
-    hist_note_appended(hist_base, n_keep);
-    if (suffix_drafter_) suffix_drafter_->append_tokens(path_toks, n_keep);
+    if (!decode_order) {
+        std::memcpy(spec.path_indices, path, size_t(n_keep) * sizeof(int32_t));
+        commit_tree_state(spec, n_keep, pos0, ps);
+        const size_t hist_base = cached_tokens_.size();
+        cached_tokens_.insert(cached_tokens_.end(), path_toks, path_toks + n_keep);
+        hist_note_appended(hist_base, n_keep);
+        if (suffix_drafter_) suffix_drafter_->append_tokens(path_toks, n_keep);
+    }
     dfork_.pmi().add_tokens(path_toks, n_keep);
     if (uni_on) {
         unispec_.note_committed(path_toks, n_keep);
@@ -10251,20 +10405,22 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
     // back into the routing tracker + token predictor.
     if (expert_aware_) expert_note_accepted_idx(path, path_toks, n_keep);
 
-    // 6. Gather the accepted path's captured hidden states (path order) and
-    //    feed the DFlash2 context ring.
-    for (int r = 0; r < n_keep; ++r) vs_path_[r] = path[r];
-    const auto path_dev = reinterpret_cast<const int32_t*>(
-        static_cast<uint8_t*>(vs_d0_) + (reinterpret_cast<uintptr_t>(vs_path_) -
-                                         reinterpret_cast<uintptr_t>(v_shared_.host_ptr)));
-    kernels::launch_dflash2_gather(v_dflash_cap_, path_dev, n_keep,
-                                   spec_tap_width(static_cast<int>(model_.config().embedding_length)),
-                                   v_tree_gather_, ps);
-    if (!dflash2_.commit_context(v_tree_gather_, n_keep, pos0, ps, err)) return false;
-    if (d_dflash_cap_) {
-        const size_t row_elems = size_t(spec_tap_width(static_cast<int>(model_.config().embedding_length)));
-        hipMemcpyAsync(d_dflash_cap_, v_tree_gather_ + size_t(n_keep - 1) * row_elems,
-                       row_elems * sizeof(float), hipMemcpyDeviceToDevice, ps);
+    if (!decode_order) {
+        // 6. Gather the accepted path's captured hidden states (path order) and
+        //    feed the DFlash2 context ring.
+        for (int r = 0; r < n_keep; ++r) vs_path_[r] = path[r];
+        const auto path_dev = reinterpret_cast<const int32_t*>(
+            static_cast<uint8_t*>(vs_d0_) + (reinterpret_cast<uintptr_t>(vs_path_) -
+                                             reinterpret_cast<uintptr_t>(v_shared_.host_ptr)));
+        kernels::launch_dflash2_gather(v_dflash_cap_, path_dev, n_keep,
+                                       spec_tap_width(static_cast<int>(model_.config().embedding_length)),
+                                       v_tree_gather_, ps);
+        if (!dflash2_.commit_context(v_tree_gather_, n_keep, pos0, ps, err)) return false;
+        if (d_dflash_cap_) {
+            const size_t row_elems = size_t(spec_tap_width(static_cast<int>(model_.config().embedding_length)));
+            hipMemcpyAsync(d_dflash_cap_, v_tree_gather_ + size_t(n_keep - 1) * row_elems,
+                           row_elems * sizeof(float), hipMemcpyDeviceToDevice, ps);
+        }
     }
 
     if (prof) {

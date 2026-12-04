@@ -821,6 +821,13 @@ private:
     void build_verify_graphs(int T);
     void destroy_verify_graphs();
     void record_verify_layer_pre(int l, int T, hipStream_t ps, int parity);
+    bool use_gguf_decode_order() const {
+        return device_moe_decode_ && !kv_int8_ && w_token_embd_.type == TensorType::Q5_K &&
+               !use_host_sampling() && !expert_trace_fp_;
+    }
+    void record_verify_layer_decode_order(int layer, int rows, hipStream_t stream, int parity);
+    bool combine_verify_all_hot(int layer, int rows, const int32_t* router_ids,
+                                const float* router_weights, hipStream_t stream, std::string& err);
     void record_verify_layer_shared(int l, int T, hipStream_t ps);
     void record_verify_lm(int T, hipStream_t ps);
     void free_verify_scratch();

@@ -136,7 +136,7 @@ Vec serial(const Input &a, const TreeSpec &t, int end, const Vec &packed,
   for (int i : path(t, end))
     for (int h = 0; h < HV; ++h) {
       int row = i * HV + h;
-      const float *q = &packed[i * C + (h / (HV / HK)) * D];
+      const float *q = &packed[i * C + (h % HK) * D];
       const float *k = q + HK * D;
       float decay = std::exp(a.loga[row]);
       for (int c = 0; c < D; ++c) {
@@ -163,7 +163,7 @@ void solve_row(const Input &a, const TreeSpec &t, int n, const Vec &p, Vec &ell,
   for (int h = 0; h < HV; ++h) {
     int row = n * HV + h;
     ell[row] = a.loga[row] + (n ? ell[t.parent[n] * HV + h] : 0);
-    const float *k = &p[n * C + (HK + h / (HV / HK)) * D];
+    const float *k = &p[n * C + (HK + h % HK) * D];
     float *delta = &innovations[row * D];
     for (int c = 0; c < D; ++c)
       delta[c] =
@@ -173,7 +173,7 @@ void solve_row(const Input &a, const TreeSpec &t, int n, const Vec &p, Vec &ell,
       if (!(t.ancestor_mask[n] & (1u << i)))
         continue;
       float g = a.beta[row] * std::exp(ell[row] - ell[i * HV + h]) *
-                dot(k, &p[i * C + (HK + h / (HV / HK)) * D]);
+                dot(k, &p[i * C + (HK + h % HK) * D]);
       for (int c = 0; c < D; ++c)
         delta[c] -= g * innovations[(i * HV + h) * D + c];
     }
@@ -201,11 +201,11 @@ Vec closed(const Input &a, const TreeSpec &t, int end, const Vec &p,
       for (size_t j = 0; j < nodes.size(); ++j) {
         int i = nodes[j];
         float delta = weights[j] * u[(i * HV + h) * D + c];
-        const float *k = &p[i * C + (HK + h / (HV / HK)) * D];
+        const float *k = &p[i * C + (HK + h % HK) * D];
         for (int d = 0; d < D; ++d)
           col[d] += delta * k[d];
       }
-      y[h * D + c] = dot(col, &p[end * C + (h / (HV / HK)) * D]) / std::sqrt(float(D));
+      y[h * D + c] = dot(col, &p[end * C + (h % HK) * D]) / std::sqrt(float(D));
     }
     normalize(&y[h * D], &a.z[(end * HV + h) * D], a.gamma);
   }
