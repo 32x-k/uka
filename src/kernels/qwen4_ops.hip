@@ -3,6 +3,8 @@
 #include "uka/kernels.hpp"
 #include "uka/prefill_kernels.hpp"
 #include "uka/quant.hpp"
+#include "uka/q6k.hpp"
+#include "uka/moe_quant.hpp"
 #include "uka/rdna4_cache_hint.hpp"
 
 #include <hip/hip_fp16.h>
@@ -1612,13 +1614,19 @@ __global__ void hot_moe_stage1_kernel(
     float g = 0.0f, u = 0.0f;
     if constexpr (GateT == TensorType::Q4_K) {
         g = dot_q4_k_vec_w32(static_cast<const BlockQ4_K*>(args.gate[e]) + static_cast<size_t>(row) * nb, lx4, nb, lane);
-    } else {
+    } else if constexpr (GateT == TensorType::Q5_K) {
         g = dot_q5_k_w32(static_cast<const BlockQ5_K*>(args.gate[e]) + static_cast<size_t>(row) * nb, lx, nb, lane);
+    } else {
+        const uint8_t* q6 = static_cast<const uint8_t*>(args.gate[e]) + static_cast<size_t>(row) * nb * kQ6KBlockBytes;
+        g = wave32_sum(dot_q6_k_lane(q6, lx, nb, lane));
     }
     if constexpr (UpT == TensorType::Q4_K) {
         u = dot_q4_k_vec_w32(static_cast<const BlockQ4_K*>(args.up[e]) + static_cast<size_t>(row) * nb, lx4, nb, lane);
-    } else {
+    } else if constexpr (UpT == TensorType::Q5_K) {
         u = dot_q5_k_w32(static_cast<const BlockQ5_K*>(args.up[e]) + static_cast<size_t>(row) * nb, lx, nb, lane);
+    } else {
+        const uint8_t* q6 = static_cast<const uint8_t*>(args.up[e]) + static_cast<size_t>(row) * nb * kQ6KBlockBytes;
+        u = wave32_sum(dot_q6_k_lane(q6, lx, nb, lane));
     }
     if (lane == 0) inter[static_cast<size_t>(e) * FFN + row] = silu_f(g) * u;
 }
@@ -1650,9 +1658,13 @@ __global__ void hot_moe_stage2_kernel(
         } else if constexpr (DownT == TensorType::Q4_K) {
             const int nb = FFN >> 8;
             d = dot_q4_k_vec_w32(static_cast<const BlockQ4_K*>(args.down[e]) + static_cast<size_t>(row) * nb, lx4, nb, lane);
-        } else {
+        } else if constexpr (DownT == TensorType::Q5_K) {
             const int nb = FFN >> 8;
             d = dot_q5_k_w32(static_cast<const BlockQ5_K*>(args.down[e]) + static_cast<size_t>(row) * nb, lx, nb, lane);
+        } else {
+            const int nb = FFN >> 8;
+            const uint8_t* q6 = static_cast<const uint8_t*>(args.down[e]) + static_cast<size_t>(row) * nb * kQ6KBlockBytes;
+            d = wave32_sum(dot_q6_k_lane(q6, lx, nb, lane));
         }
         total = fmaf(args.w[e], d, total);
     }
@@ -1681,10 +1693,20 @@ __global__ void cold_moe_generic_stage1_kernel(
     auto lx  = [x_fp16](int i) { return __half2float(x_fp16[i]); };
     auto lx4 = [x_fp16](int i) { return load_x4_fp16_op(x_fp16, i); };
     float g = 0.0f, u = 0.0f;
-    if constexpr (GateT == TensorType::Q4_K) g = dot_q4_k_vec_w32(static_cast<const BlockQ4_K*>(W_gate) + row_off, lx4, nb, lane);
-    else                                     g = dot_q5_k_w32(static_cast<const BlockQ5_K*>(W_gate) + row_off, lx, nb, lane);
-    if constexpr (UpT == TensorType::Q4_K)   u = dot_q4_k_vec_w32(static_cast<const BlockQ4_K*>(W_up)   + row_off, lx4, nb, lane);
-    else                                     u = dot_q5_k_w32(static_cast<const BlockQ5_K*>(W_up)   + row_off, lx, nb, lane);
+    if constexpr (GateT == TensorType::Q4_K) {
+        g = dot_q4_k_vec_w32(static_cast<const BlockQ4_K*>(W_gate) + row_off, lx4, nb, lane);
+    } else if constexpr (GateT == TensorType::Q5_K) {
+        g = dot_q5_k_w32(static_cast<const BlockQ5_K*>(W_gate) + row_off, lx, nb, lane);
+    } else {
+        g = wave32_sum(dot_q6_k_lane(static_cast<const uint8_t*>(W_gate) + row_off * kQ6KBlockBytes, lx, nb, lane));
+    }
+    if constexpr (UpT == TensorType::Q4_K) {
+        u = dot_q4_k_vec_w32(static_cast<const BlockQ4_K*>(W_up) + row_off, lx4, nb, lane);
+    } else if constexpr (UpT == TensorType::Q5_K) {
+        u = dot_q5_k_w32(static_cast<const BlockQ5_K*>(W_up) + row_off, lx, nb, lane);
+    } else {
+        u = wave32_sum(dot_q6_k_lane(static_cast<const uint8_t*>(W_up) + row_off * kQ6KBlockBytes, lx, nb, lane));
+    }
     if (lane == 0) inter[static_cast<size_t>(e) * FFN + row] = silu_f(g) * u;
 }
 
@@ -1717,9 +1739,13 @@ __global__ void cold_moe_generic_stage2_kernel(
         } else if constexpr (DownT == TensorType::Q4_K) {
             const int nb = FFN >> 8;
             d = dot_q4_k_vec_w32(static_cast<const BlockQ4_K*>(W_down) + (static_cast<size_t>(eid) * H + row) * nb, lx4, nb, lane);
-        } else {
+        } else if constexpr (DownT == TensorType::Q5_K) {
             const int nb = FFN >> 8;
             d = dot_q5_k_w32(static_cast<const BlockQ5_K*>(W_down) + (static_cast<size_t>(eid) * H + row) * nb, lx, nb, lane);
+        } else {
+            const int nb = FFN >> 8;
+            const uint8_t* q6 = static_cast<const uint8_t*>(W_down) + (static_cast<size_t>(eid) * H + row) * nb * kQ6KBlockBytes;
+            d = wave32_sum(dot_q6_k_lane(q6, lx, nb, lane));
         }
         total = fmaf(args.w[e], d, total);
     }
@@ -2812,6 +2838,104 @@ void launch_gpu_sample_top_kp(const float* logits, int32_t* out_token, int vocab
     hipLaunchKernelGGL(gpu_sample_finalize_kernel, dim3(1), dim3(32), 0, stream, ws, vocab, out_token);
 }
 
+template <TensorType GateT, TensorType UpT>
+inline bool try_launch_hot_moe_stage1(
+    TensorType gate_type, TensorType up_type, const HotExpertsArgs& args,
+    const __half* x_fp16, float* inter, dim3 grid, dim3 block, int H, int FFN, int k_hot, hipStream_t stream) {
+    if (gate_type != GateT || up_type != UpT) return false;
+    hipLaunchKernelGGL((hot_moe_stage1_kernel<GateT, UpT>), grid, block, 0, stream,
+                       args, x_fp16, inter, H, FFN, k_hot);
+    return true;
+}
+
+inline void launch_hot_moe_stage1_dispatch(
+    TensorType gate_type, TensorType up_type, const HotExpertsArgs& args,
+    const __half* x_fp16, float* inter, dim3 grid, dim3 block, int H, int FFN, int k_hot, hipStream_t stream) {
+    const bool launched =
+        try_launch_hot_moe_stage1<TensorType::Q4_K, TensorType::Q4_K>(gate_type, up_type, args, x_fp16, inter, grid, block, H, FFN, k_hot, stream) ||
+        try_launch_hot_moe_stage1<TensorType::Q4_K, TensorType::Q5_K>(gate_type, up_type, args, x_fp16, inter, grid, block, H, FFN, k_hot, stream) ||
+        try_launch_hot_moe_stage1<TensorType::Q4_K, TensorType::Q6_K>(gate_type, up_type, args, x_fp16, inter, grid, block, H, FFN, k_hot, stream) ||
+        try_launch_hot_moe_stage1<TensorType::Q5_K, TensorType::Q4_K>(gate_type, up_type, args, x_fp16, inter, grid, block, H, FFN, k_hot, stream) ||
+        try_launch_hot_moe_stage1<TensorType::Q5_K, TensorType::Q5_K>(gate_type, up_type, args, x_fp16, inter, grid, block, H, FFN, k_hot, stream) ||
+        try_launch_hot_moe_stage1<TensorType::Q5_K, TensorType::Q6_K>(gate_type, up_type, args, x_fp16, inter, grid, block, H, FFN, k_hot, stream) ||
+        try_launch_hot_moe_stage1<TensorType::Q6_K, TensorType::Q4_K>(gate_type, up_type, args, x_fp16, inter, grid, block, H, FFN, k_hot, stream) ||
+        try_launch_hot_moe_stage1<TensorType::Q6_K, TensorType::Q5_K>(gate_type, up_type, args, x_fp16, inter, grid, block, H, FFN, k_hot, stream) ||
+        try_launch_hot_moe_stage1<TensorType::Q6_K, TensorType::Q6_K>(gate_type, up_type, args, x_fp16, inter, grid, block, H, FFN, k_hot, stream);
+    (void)launched;
+}
+
+template <TensorType DownT>
+inline bool try_launch_hot_moe_stage2(
+    TensorType down_type, const HotExpertsArgs& args, const float* inter,
+    __half* out_fp16, dim3 grid, dim3 block, int H, int FFN, int k_hot, hipStream_t stream) {
+    if (down_type != DownT) return false;
+    hipLaunchKernelGGL((hot_moe_stage2_kernel<DownT>), grid, block, 0, stream,
+                       args, inter, out_fp16, H, FFN, k_hot);
+    return true;
+}
+
+inline void launch_hot_moe_stage2_dispatch(
+    TensorType down_type, const HotExpertsArgs& args, const float* inter,
+    __half* out_fp16, dim3 grid, dim3 block, int H, int FFN, int k_hot, hipStream_t stream) {
+    const bool launched =
+        try_launch_hot_moe_stage2<TensorType::Q5_1>(down_type, args, inter, out_fp16, grid, block, H, FFN, k_hot, stream) ||
+        try_launch_hot_moe_stage2<TensorType::Q8_0>(down_type, args, inter, out_fp16, grid, block, H, FFN, k_hot, stream) ||
+        try_launch_hot_moe_stage2<TensorType::Q4_K>(down_type, args, inter, out_fp16, grid, block, H, FFN, k_hot, stream) ||
+        try_launch_hot_moe_stage2<TensorType::Q5_K>(down_type, args, inter, out_fp16, grid, block, H, FFN, k_hot, stream) ||
+        try_launch_hot_moe_stage2<TensorType::Q6_K>(down_type, args, inter, out_fp16, grid, block, H, FFN, k_hot, stream);
+    (void)launched;
+}
+
+template <TensorType GateT, TensorType UpT>
+inline bool try_launch_cold_moe_stage1(
+    TensorType gate_type, TensorType up_type, const void* W_gate, const void* W_up,
+    const __half* x_fp16, const ColdExpertsArgs& args, float* inter,
+    dim3 grid, dim3 block, int H, int FFN, int k_cold, hipStream_t stream) {
+    if (gate_type != GateT || up_type != UpT) return false;
+    hipLaunchKernelGGL((cold_moe_generic_stage1_kernel<GateT, UpT>), grid, block, 0, stream,
+                       W_gate, W_up, x_fp16, args, inter, H, FFN, k_cold);
+    return true;
+}
+
+inline void launch_cold_moe_stage1_dispatch(
+    TensorType gate_type, TensorType up_type, const void* W_gate, const void* W_up,
+    const __half* x_fp16, const ColdExpertsArgs& args, float* inter,
+    dim3 grid, dim3 block, int H, int FFN, int k_cold, hipStream_t stream) {
+    const bool launched =
+        try_launch_cold_moe_stage1<TensorType::Q4_K, TensorType::Q4_K>(gate_type, up_type, W_gate, W_up, x_fp16, args, inter, grid, block, H, FFN, k_cold, stream) ||
+        try_launch_cold_moe_stage1<TensorType::Q4_K, TensorType::Q5_K>(gate_type, up_type, W_gate, W_up, x_fp16, args, inter, grid, block, H, FFN, k_cold, stream) ||
+        try_launch_cold_moe_stage1<TensorType::Q4_K, TensorType::Q6_K>(gate_type, up_type, W_gate, W_up, x_fp16, args, inter, grid, block, H, FFN, k_cold, stream) ||
+        try_launch_cold_moe_stage1<TensorType::Q5_K, TensorType::Q4_K>(gate_type, up_type, W_gate, W_up, x_fp16, args, inter, grid, block, H, FFN, k_cold, stream) ||
+        try_launch_cold_moe_stage1<TensorType::Q5_K, TensorType::Q5_K>(gate_type, up_type, W_gate, W_up, x_fp16, args, inter, grid, block, H, FFN, k_cold, stream) ||
+        try_launch_cold_moe_stage1<TensorType::Q5_K, TensorType::Q6_K>(gate_type, up_type, W_gate, W_up, x_fp16, args, inter, grid, block, H, FFN, k_cold, stream) ||
+        try_launch_cold_moe_stage1<TensorType::Q6_K, TensorType::Q4_K>(gate_type, up_type, W_gate, W_up, x_fp16, args, inter, grid, block, H, FFN, k_cold, stream) ||
+        try_launch_cold_moe_stage1<TensorType::Q6_K, TensorType::Q5_K>(gate_type, up_type, W_gate, W_up, x_fp16, args, inter, grid, block, H, FFN, k_cold, stream) ||
+        try_launch_cold_moe_stage1<TensorType::Q6_K, TensorType::Q6_K>(gate_type, up_type, W_gate, W_up, x_fp16, args, inter, grid, block, H, FFN, k_cold, stream);
+    (void)launched;
+}
+
+template <TensorType DownT>
+inline bool try_launch_cold_moe_stage2(
+    TensorType down_type, const void* W_down, const float* inter, const ColdExpertsArgs& args,
+    __half* out_fp16, dim3 grid, dim3 block, int H, int FFN, int k_cold, hipStream_t stream) {
+    if (down_type != DownT) return false;
+    hipLaunchKernelGGL((cold_moe_generic_stage2_kernel<DownT>), grid, block, 0, stream,
+                       W_down, inter, args, out_fp16, H, FFN, k_cold);
+    return true;
+}
+
+inline void launch_cold_moe_stage2_dispatch(
+    TensorType down_type, const void* W_down, const float* inter, const ColdExpertsArgs& args,
+    __half* out_fp16, dim3 grid, dim3 block, int H, int FFN, int k_cold, hipStream_t stream) {
+    const bool launched =
+        try_launch_cold_moe_stage2<TensorType::Q5_1>(down_type, W_down, inter, args, out_fp16, grid, block, H, FFN, k_cold, stream) ||
+        try_launch_cold_moe_stage2<TensorType::Q8_0>(down_type, W_down, inter, args, out_fp16, grid, block, H, FFN, k_cold, stream) ||
+        try_launch_cold_moe_stage2<TensorType::Q4_K>(down_type, W_down, inter, args, out_fp16, grid, block, H, FFN, k_cold, stream) ||
+        try_launch_cold_moe_stage2<TensorType::Q5_K>(down_type, W_down, inter, args, out_fp16, grid, block, H, FFN, k_cold, stream) ||
+        try_launch_cold_moe_stage2<TensorType::Q6_K>(down_type, W_down, inter, args, out_fp16, grid, block, H, FFN, k_cold, stream);
+    (void)launched;
+}
+
 void launch_fused_experts_r9700(
     TensorType gate_type,
     TensorType up_type,
@@ -2824,34 +2948,10 @@ void launch_fused_experts_r9700(
     if (k_hot <= 0) return;
     dim3 block(kMoEWaves * 32);
     dim3 grid1((FFN + kMoEWaves - 1) / kMoEWaves, k_hot);
-    if (gate_type == TensorType::Q4_K && up_type == TensorType::Q4_K) {
-        hipLaunchKernelGGL((hot_moe_stage1_kernel<TensorType::Q4_K, TensorType::Q4_K>), grid1, block, 0, stream,
-                           args, x_fp16_vram, inter_buf, H, FFN, k_hot);
-    } else if (gate_type == TensorType::Q5_K && up_type == TensorType::Q5_K) {
-        hipLaunchKernelGGL((hot_moe_stage1_kernel<TensorType::Q5_K, TensorType::Q5_K>), grid1, block, 0, stream,
-                           args, x_fp16_vram, inter_buf, H, FFN, k_hot);
-    } else if (gate_type == TensorType::Q5_K) {
-        hipLaunchKernelGGL((hot_moe_stage1_kernel<TensorType::Q5_K, TensorType::Q4_K>), grid1, block, 0, stream,
-                           args, x_fp16_vram, inter_buf, H, FFN, k_hot);
-    } else {
-        hipLaunchKernelGGL((hot_moe_stage1_kernel<TensorType::Q4_K, TensorType::Q5_K>), grid1, block, 0, stream,
-                           args, x_fp16_vram, inter_buf, H, FFN, k_hot);
-    }
+    launch_hot_moe_stage1_dispatch(gate_type, up_type, args, x_fp16_vram, inter_buf, grid1, block, H, FFN, k_hot, stream);
 
     dim3 grid2((H + kMoEWaves - 1) / kMoEWaves);
-    if (down_type == TensorType::Q5_1) {
-        hipLaunchKernelGGL((hot_moe_stage2_kernel<TensorType::Q5_1>), grid2, block, 0, stream,
-                           args, inter_buf, out_fp16, H, FFN, k_hot);
-    } else if (down_type == TensorType::Q8_0) {
-        hipLaunchKernelGGL((hot_moe_stage2_kernel<TensorType::Q8_0>), grid2, block, 0, stream,
-                           args, inter_buf, out_fp16, H, FFN, k_hot);
-    } else if (down_type == TensorType::Q4_K) {
-        hipLaunchKernelGGL((hot_moe_stage2_kernel<TensorType::Q4_K>), grid2, block, 0, stream,
-                           args, inter_buf, out_fp16, H, FFN, k_hot);
-    } else {
-        hipLaunchKernelGGL((hot_moe_stage2_kernel<TensorType::Q5_K>), grid2, block, 0, stream,
-                           args, inter_buf, out_fp16, H, FFN, k_hot);
-    }
+    launch_hot_moe_stage2_dispatch(down_type, args, inter_buf, out_fp16, grid2, block, H, FFN, k_hot, stream);
 }
 
 void launch_fused_cold_moe_generic(
@@ -2863,34 +2963,10 @@ void launch_fused_cold_moe_generic(
     if (k_cold <= 0) return;
     dim3 block(kMoEWaves * 32);
     dim3 grid1((FFN + kMoEWaves - 1) / kMoEWaves, k_cold);
-    if (gate_type == TensorType::Q4_K && up_type == TensorType::Q4_K) {
-        hipLaunchKernelGGL((cold_moe_generic_stage1_kernel<TensorType::Q4_K, TensorType::Q4_K>), grid1, block, 0, stream,
-                           W_gate_exps, W_up_exps, x_fp16, args, inter_buf, H, FFN, k_cold);
-    } else if (gate_type == TensorType::Q5_K && up_type == TensorType::Q5_K) {
-        hipLaunchKernelGGL((cold_moe_generic_stage1_kernel<TensorType::Q5_K, TensorType::Q5_K>), grid1, block, 0, stream,
-                           W_gate_exps, W_up_exps, x_fp16, args, inter_buf, H, FFN, k_cold);
-    } else if (gate_type == TensorType::Q5_K) {
-        hipLaunchKernelGGL((cold_moe_generic_stage1_kernel<TensorType::Q5_K, TensorType::Q4_K>), grid1, block, 0, stream,
-                           W_gate_exps, W_up_exps, x_fp16, args, inter_buf, H, FFN, k_cold);
-    } else {
-        hipLaunchKernelGGL((cold_moe_generic_stage1_kernel<TensorType::Q4_K, TensorType::Q5_K>), grid1, block, 0, stream,
-                           W_gate_exps, W_up_exps, x_fp16, args, inter_buf, H, FFN, k_cold);
-    }
+    launch_cold_moe_stage1_dispatch(gate_type, up_type, W_gate_exps, W_up_exps, x_fp16, args, inter_buf, grid1, block, H, FFN, k_cold, stream);
 
     dim3 grid2((H + kMoEWaves - 1) / kMoEWaves);
-    if (down_type == TensorType::Q5_1) {
-        hipLaunchKernelGGL((cold_moe_generic_stage2_kernel<TensorType::Q5_1>), grid2, block, 0, stream,
-                           W_down_exps, inter_buf, args, out_fp16, H, FFN, k_cold);
-    } else if (down_type == TensorType::Q8_0) {
-        hipLaunchKernelGGL((cold_moe_generic_stage2_kernel<TensorType::Q8_0>), grid2, block, 0, stream,
-                           W_down_exps, inter_buf, args, out_fp16, H, FFN, k_cold);
-    } else if (down_type == TensorType::Q4_K) {
-        hipLaunchKernelGGL((cold_moe_generic_stage2_kernel<TensorType::Q4_K>), grid2, block, 0, stream,
-                           W_down_exps, inter_buf, args, out_fp16, H, FFN, k_cold);
-    } else {
-        hipLaunchKernelGGL((cold_moe_generic_stage2_kernel<TensorType::Q5_K>), grid2, block, 0, stream,
-                           W_down_exps, inter_buf, args, out_fp16, H, FFN, k_cold);
-    }
+    launch_cold_moe_stage2_dispatch(down_type, W_down_exps, inter_buf, args, out_fp16, grid2, block, H, FFN, k_cold, stream);
 }
 
 // ============================================================================
@@ -3140,15 +3216,7 @@ void launch_fused_experts_r9700_q8_1(
                        args, x_q8_vram, inter_buf, H, FFN, k_hot);
 
     dim3 grid2((H + kMoEWaves - 1) / kMoEWaves);
-    if (down_type == TensorType::Q5_1) {
-        hipLaunchKernelGGL((hot_moe_stage2_kernel<TensorType::Q5_1>), grid2, block, 0, stream, args, inter_buf, out_fp16, H, FFN, k_hot);
-    } else if (down_type == TensorType::Q8_0) {
-        hipLaunchKernelGGL((hot_moe_stage2_kernel<TensorType::Q8_0>), grid2, block, 0, stream, args, inter_buf, out_fp16, H, FFN, k_hot);
-    } else if (down_type == TensorType::Q4_K) {
-        hipLaunchKernelGGL((hot_moe_stage2_kernel<TensorType::Q4_K>), grid2, block, 0, stream, args, inter_buf, out_fp16, H, FFN, k_hot);
-    } else {
-        hipLaunchKernelGGL((hot_moe_stage2_kernel<TensorType::Q5_K>), grid2, block, 0, stream, args, inter_buf, out_fp16, H, FFN, k_hot);
-    }
+    launch_hot_moe_stage2_dispatch(down_type, args, inter_buf, out_fp16, grid2, block, H, FFN, k_hot, stream);
 }
 
 void launch_fused_cold_moe_generic_q8_1(
@@ -3171,19 +3239,7 @@ void launch_fused_cold_moe_generic_q8_1(
                        x_q8, args, inter_buf, H, FFN, k_cold);
 
     dim3 grid2((H + kMoEWaves - 1) / kMoEWaves);
-    if (down_type == TensorType::Q5_1) {
-        hipLaunchKernelGGL((cold_moe_generic_stage2_kernel<TensorType::Q5_1>), grid2, block, 0, stream,
-                           W_down_exps, inter_buf, args, out_fp16, H, FFN, k_cold);
-    } else if (down_type == TensorType::Q8_0) {
-        hipLaunchKernelGGL((cold_moe_generic_stage2_kernel<TensorType::Q8_0>), grid2, block, 0, stream,
-                           W_down_exps, inter_buf, args, out_fp16, H, FFN, k_cold);
-    } else if (down_type == TensorType::Q4_K) {
-        hipLaunchKernelGGL((cold_moe_generic_stage2_kernel<TensorType::Q4_K>), grid2, block, 0, stream,
-                           W_down_exps, inter_buf, args, out_fp16, H, FFN, k_cold);
-    } else {
-        hipLaunchKernelGGL((cold_moe_generic_stage2_kernel<TensorType::Q5_K>), grid2, block, 0, stream,
-                           W_down_exps, inter_buf, args, out_fp16, H, FFN, k_cold);
-    }
+    launch_cold_moe_stage2_dispatch(down_type, W_down_exps, inter_buf, args, out_fp16, grid2, block, H, FFN, k_cold, stream);
 }
 
 // ============================================================================

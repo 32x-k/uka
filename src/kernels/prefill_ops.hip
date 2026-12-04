@@ -3,6 +3,8 @@
 #include "uka/prefill_kernels.hpp"
 #include "uka/qwen4_kernels.hpp"
 #include "uka/quant.hpp"
+#include "uka/q6k.hpp"
+#include "uka/moe_quant.hpp"
 #include "uka/rdna4_cache_hint.hpp"
 
 #include <hip/hip_fp16.h>
@@ -10,6 +12,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 
 namespace uka::kernels {
 
@@ -1691,7 +1694,7 @@ __device__ __forceinline__ void tile_dot_q_fp16(
                 acc[ti] = fmaf(d1, s1, fmaf(-mn1, sx1, acc[ti]));
             }
         }
-    } else { // Q5_K
+    } else if constexpr (TType == TensorType::Q5_K) {
         const int nb = K >> 8;
         const auto* row = static_cast<const BlockQ5_K*>(row_ptr);
         for (int b = 0; b < nb; ++b) {
@@ -1717,7 +1720,30 @@ __device__ __forceinline__ void tile_dot_q_fp16(
                 }
             }
         }
+    } else { // Q6_K correctness-first scalar path
+        const int nb = K >> 8;
+        const auto* row = static_cast<const uint8_t*>(row_ptr);
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + size_t(b) * kQ6KBlockBytes;
+            const int base_k = b << 8;
+            for (int j = lane; j < kQ6KBlockElems; j += 32) {
+                const float w = q6k_weight_at(blk, j);
+                #pragma unroll
+                for (int ti = 0; ti < kTileT; ++ti) {
+                    if (ti >= m) break;
+                    const __half* xt = X_fp16 + static_cast<size_t>(tok_ids[ti]) * K;
+                    acc[ti] = fmaf(w, __half2float(xt[base_k + j]), acc[ti]);
+                }
+            }
+        }
     }
+}
+
+template <TensorType TType>
+__device__ __forceinline__ const void* moe_k_row_ptr(const void* base, size_t row, int nb) {
+    constexpr size_t block_bytes = (TType == TensorType::Q4_K) ? sizeof(BlockQ4_K) :
+                                   (TType == TensorType::Q5_K) ? sizeof(BlockQ5_K) : size_t(kQ6KBlockBytes);
+    return static_cast<const uint8_t*>(base) + row * size_t(nb) * block_bytes;
 }
 
 __device__ __forceinline__ void dequant_q4k_8(
@@ -2507,12 +2533,8 @@ __global__ void grouped_moe_stage1_kernel(
     const int end = group_offsets[g + 1];
     if (end - beg >= max_m_exclusive) return;
     const int nb  = H >> 8;
-    const void* g_row = (GateT == TensorType::Q4_K)
-        ? static_cast<const void*>(static_cast<const BlockQ4_K*>(gate_ptrs[g]) + static_cast<size_t>(row) * nb)
-        : static_cast<const void*>(static_cast<const BlockQ5_K*>(gate_ptrs[g]) + static_cast<size_t>(row) * nb);
-    const void* u_row = (UpT == TensorType::Q4_K)
-        ? static_cast<const void*>(static_cast<const BlockQ4_K*>(up_ptrs[g]) + static_cast<size_t>(row) * nb)
-        : static_cast<const void*>(static_cast<const BlockQ5_K*>(up_ptrs[g]) + static_cast<size_t>(row) * nb);
+    const void* g_row = moe_k_row_ptr<GateT>(gate_ptrs[g], static_cast<size_t>(row), nb);
+    const void* u_row = moe_k_row_ptr<UpT>(up_ptrs[g], static_cast<size_t>(row), nb);
 
     for (int p0 = beg; p0 < end; p0 += kTileT) {
         const int m = min(kTileT, end - p0);
@@ -2607,7 +2629,23 @@ __global__ void grouped_moe_stage2_kernel(
                     acc[ti] = s;
                 }
             }
-        } else { // Q4_K fallback
+        } else if constexpr (DownT == TensorType::Q6_K) {
+            const int nb = FFN >> 8;
+            const auto* rptr = static_cast<const uint8_t*>(down_ptrs[g]) + static_cast<size_t>(row) * nb * kQ6KBlockBytes;
+            for (int b = 0; b < nb; ++b) {
+                const uint8_t* blk = rptr + size_t(b) * kQ6KBlockBytes;
+                const int base_k = b << 8;
+                for (int j = lane; j < kQ6KBlockElems; j += 32) {
+                    const float w = q6k_weight_at(blk, j);
+                    #pragma unroll
+                    for (int ti = 0; ti < kTileT; ++ti) {
+                        if (ti >= m) break;
+                        const float* inp = inter_buf + static_cast<size_t>(p0 + ti) * FFN;
+                        acc[ti] = fmaf(w, inp[base_k + j], acc[ti]);
+                    }
+                }
+            }
+        } else if constexpr (DownT == TensorType::Q4_K) {
             const int nb = FFN >> 8;
             const auto* rptr = static_cast<const BlockQ4_K*>(down_ptrs[g]) + static_cast<size_t>(row) * nb;
             for (int b = 0; b < nb; ++b) {
@@ -2622,6 +2660,31 @@ __global__ void grouped_moe_stage2_kernel(
                     const uint8_t qb = blk.qs[p * 32 + lane];
                     const float w0 = d * float(sc0) * float(qb & 0x0F) - dmin * float(m0);
                     const float w1 = d * float(sc1) * float(qb >> 4)   - dmin * float(m1);
+                    #pragma unroll
+                    for (int ti = 0; ti < kTileT; ++ti) {
+                        if (ti >= m) break;
+                        const float* inp = inter_buf + static_cast<size_t>(p0 + ti) * FFN;
+                        acc[ti] = fmaf(w0, inp[base_k + p * 64 + lane], acc[ti]);
+                        acc[ti] = fmaf(w1, inp[base_k + p * 64 + 32 + lane], acc[ti]);
+                    }
+                }
+            }
+        } else { // Q5_K
+            const int nb = FFN >> 8;
+            const auto* rptr = static_cast<const BlockQ5_K*>(down_ptrs[g]) + static_cast<size_t>(row) * nb;
+            for (int b = 0; b < nb; ++b) {
+                const BlockQ5_K& blk = rptr[b];
+                const float d = fp16_to_f32(blk.d), dmin = fp16_to_f32(blk.dmin);
+                const int base_k = b << 8;
+                const uint8_t qh_b = blk.qh[lane];
+                #pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    uint8_t sc0, m0, sc1, m1;
+                    get_scale_min_k4(2 * p, blk.scales, sc0, m0);
+                    get_scale_min_k4(2 * p + 1, blk.scales, sc1, m1);
+                    const uint8_t qb = blk.qs[p * 32 + lane];
+                    const float w0 = d * float(sc0) * float((qb & 0x0Fu) | (((qh_b >> (2 * p)) & 1u) << 4)) - dmin * float(m0);
+                    const float w1 = d * float(sc1) * float((qb >> 4)    | (((qh_b >> (2 * p + 1)) & 1u) << 4)) - dmin * float(m1);
                     #pragma unroll
                     for (int ti = 0; ti < kTileT; ++ti) {
                         if (ti >= m) break;
@@ -4058,6 +4121,28 @@ void launch_shared_gate_scale_batch(const float* x, const float* w_ginp, float* 
     hipLaunchKernelGGL(shared_gate_scale_batch_kernel, dim3(T), dim3(256), 0, stream, x, w_ginp, shared_inout, T, H);
 }
 
+template <typename F>
+inline void dispatch_moe_stage1_types(TensorType gate, TensorType up, F&& f) {
+    if (gate == TensorType::Q4_K && up == TensorType::Q4_K) f(std::integral_constant<TensorType, TensorType::Q4_K>{}, std::integral_constant<TensorType, TensorType::Q4_K>{});
+    if (gate == TensorType::Q4_K && up == TensorType::Q5_K) f(std::integral_constant<TensorType, TensorType::Q4_K>{}, std::integral_constant<TensorType, TensorType::Q5_K>{});
+    if (gate == TensorType::Q4_K && up == TensorType::Q6_K) f(std::integral_constant<TensorType, TensorType::Q4_K>{}, std::integral_constant<TensorType, TensorType::Q6_K>{});
+    if (gate == TensorType::Q5_K && up == TensorType::Q4_K) f(std::integral_constant<TensorType, TensorType::Q5_K>{}, std::integral_constant<TensorType, TensorType::Q4_K>{});
+    if (gate == TensorType::Q5_K && up == TensorType::Q5_K) f(std::integral_constant<TensorType, TensorType::Q5_K>{}, std::integral_constant<TensorType, TensorType::Q5_K>{});
+    if (gate == TensorType::Q5_K && up == TensorType::Q6_K) f(std::integral_constant<TensorType, TensorType::Q5_K>{}, std::integral_constant<TensorType, TensorType::Q6_K>{});
+    if (gate == TensorType::Q6_K && up == TensorType::Q4_K) f(std::integral_constant<TensorType, TensorType::Q6_K>{}, std::integral_constant<TensorType, TensorType::Q4_K>{});
+    if (gate == TensorType::Q6_K && up == TensorType::Q5_K) f(std::integral_constant<TensorType, TensorType::Q6_K>{}, std::integral_constant<TensorType, TensorType::Q5_K>{});
+    if (gate == TensorType::Q6_K && up == TensorType::Q6_K) f(std::integral_constant<TensorType, TensorType::Q6_K>{}, std::integral_constant<TensorType, TensorType::Q6_K>{});
+}
+
+template <typename F>
+inline void dispatch_moe_down_type(TensorType down, F&& f) {
+    if (down == TensorType::Q5_1) f(std::integral_constant<TensorType, TensorType::Q5_1>{});
+    if (down == TensorType::Q8_0) f(std::integral_constant<TensorType, TensorType::Q8_0>{});
+    if (down == TensorType::Q4_K) f(std::integral_constant<TensorType, TensorType::Q4_K>{});
+    if (down == TensorType::Q5_K) f(std::integral_constant<TensorType, TensorType::Q5_K>{});
+    if (down == TensorType::Q6_K) f(std::integral_constant<TensorType, TensorType::Q6_K>{});
+}
+
 void launch_grouped_moe_experts(
     TensorType gate_type, const void* const* gate_ptrs,
     TensorType up_type,   const void* const* up_ptrs,
@@ -4072,7 +4157,8 @@ void launch_grouped_moe_experts(
     const bool s1_q45_ok = ((gate_type == TensorType::Q4_K || gate_type == TensorType::Q5_K) &&
                             (up_type   == TensorType::Q4_K || up_type   == TensorType::Q5_K));
     const bool use_wmma_s1 = (n_wmma_tasks > 0 && s1_q45_ok);
-    const int s1_max_m = (use_wmma_s1 || n_pair_tasks > 0) ? wmma_min_m : 1000000;
+    const bool use_packed_s1 = (n_pair_tasks > 0 && s1_q45_ok);
+    const int s1_max_m = (use_wmma_s1 || use_packed_s1) ? wmma_min_m : 1000000;
     if (use_wmma_s1) {
         dim3 block_w(256);
         dim3 grid_w((FFN + 63) / 64, n_wmma_tasks);
@@ -4090,7 +4176,7 @@ void launch_grouped_moe_experts(
                                gate_ptrs, up_ptrs, wmma_tasks, pair_tok_idx, X_fp16, inter_buf, n_wmma_tasks, H, FFN);
         }
     }
-    if (n_pair_tasks > 0 && s1_q45_ok) {
+    if (use_packed_s1) {
         dim3 block_w(256);
         dim3 grid_pw((FFN + 63) / 64, n_pair_tasks);
         if (gate_type == TensorType::Q4_K && up_type == TensorType::Q4_K) {
@@ -4110,22 +4196,16 @@ void launch_grouped_moe_experts(
 
     dim3 block(kWaves * 32);
     dim3 grid1((FFN + kWaves - 1) / kWaves, n_active);
-    if (gate_type == TensorType::Q4_K && up_type == TensorType::Q4_K) {
-        hipLaunchKernelGGL((grouped_moe_stage1_kernel<TensorType::Q4_K, TensorType::Q4_K>), grid1, block, 0, stream,
+    dispatch_moe_stage1_types(gate_type, up_type, [&](auto gt, auto ut) {
+        constexpr TensorType GT = decltype(gt)::value;
+        constexpr TensorType UT = decltype(ut)::value;
+        hipLaunchKernelGGL((grouped_moe_stage1_kernel<GT, UT>), grid1, block, 0, stream,
                            gate_ptrs, up_ptrs, group_offsets, pair_tok_idx, X_fp16, inter_buf, n_active, H, FFN, s1_max_m);
-    } else if (gate_type == TensorType::Q5_K && up_type == TensorType::Q5_K) {
-        hipLaunchKernelGGL((grouped_moe_stage1_kernel<TensorType::Q5_K, TensorType::Q5_K>), grid1, block, 0, stream,
-                           gate_ptrs, up_ptrs, group_offsets, pair_tok_idx, X_fp16, inter_buf, n_active, H, FFN, s1_max_m);
-    } else if (gate_type == TensorType::Q5_K) {
-        hipLaunchKernelGGL((grouped_moe_stage1_kernel<TensorType::Q5_K, TensorType::Q4_K>), grid1, block, 0, stream,
-                           gate_ptrs, up_ptrs, group_offsets, pair_tok_idx, X_fp16, inter_buf, n_active, H, FFN, s1_max_m);
-    } else {
-        hipLaunchKernelGGL((grouped_moe_stage1_kernel<TensorType::Q4_K, TensorType::Q5_K>), grid1, block, 0, stream,
-                           gate_ptrs, up_ptrs, group_offsets, pair_tok_idx, X_fp16, inter_buf, n_active, H, FFN, s1_max_m);
-    }
+    });
 
-    const bool use_wmma_s2 = (n_wmma_tasks > 0 && (down_type == TensorType::Q5_1 || down_type == TensorType::Q8_0));
-    const int s2_max_m = (use_wmma_s2 || n_pair_tasks > 0) ? wmma_min_m : 1000000;
+    const bool use_wmma_s2 = (n_wmma_tasks > 0 && moe_wmma_stage2_type(down_type));
+    const bool use_packed_s2 = (n_pair_tasks > 0 && moe_wmma_stage2_type(down_type));
+    const int s2_max_m = (use_wmma_s2 || use_packed_s2) ? wmma_min_m : 1000000;
     if (use_wmma_s2) {
         dim3 block_w(256);
         dim3 grid_w((H + 63) / 64, n_wmma_tasks);
@@ -4137,7 +4217,7 @@ void launch_grouped_moe_experts(
                                down_ptrs, wmma_tasks, pair_tok_idx, pair_weights, inter_buf, out_accum_f32, n_wmma_tasks, H, FFN);
         }
     }
-    if (n_pair_tasks > 0 && (down_type == TensorType::Q5_1 || down_type == TensorType::Q8_0)) {
+    if (use_packed_s2) {
         dim3 block_w(256);
         dim3 grid_pw((H + 63) / 64, n_pair_tasks);
         if (down_type == TensorType::Q5_1) {
@@ -4150,16 +4230,11 @@ void launch_grouped_moe_experts(
     }
 
     dim3 grid2((H + kWaves - 1) / kWaves, n_active);
-    if (down_type == TensorType::Q5_1) {
-        hipLaunchKernelGGL((grouped_moe_stage2_kernel<TensorType::Q5_1>), grid2, block, 0, stream,
+    dispatch_moe_down_type(down_type, [&](auto dt) {
+        constexpr TensorType DT = decltype(dt)::value;
+        hipLaunchKernelGGL((grouped_moe_stage2_kernel<DT>), grid2, block, 0, stream,
                            down_ptrs, group_offsets, pair_tok_idx, pair_weights, inter_buf, out_accum_f32, n_active, H, FFN, s2_max_m);
-    } else if (down_type == TensorType::Q8_0) {
-        hipLaunchKernelGGL((grouped_moe_stage2_kernel<TensorType::Q8_0>), grid2, block, 0, stream,
-                           down_ptrs, group_offsets, pair_tok_idx, pair_weights, inter_buf, out_accum_f32, n_active, H, FFN, s2_max_m);
-    } else {
-        hipLaunchKernelGGL((grouped_moe_stage2_kernel<TensorType::Q4_K>), grid2, block, 0, stream,
-                           down_ptrs, group_offsets, pair_tok_idx, pair_weights, inter_buf, out_accum_f32, n_active, H, FFN, s2_max_m);
-    }
+    });
 }
 
 void launch_add_fp32_to_fp32(float* dst, const float* src, int n, hipStream_t stream) {

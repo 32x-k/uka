@@ -23,6 +23,8 @@ private:
     std::unordered_map<std::string, int32_t> merge_ranks_;
     std::vector<std::string> special_tokens_;
     int32_t eos_id_ = 248046;
+    bool ignore_merges_ = false;
+    std::string pre_tokenizer_;
 
     std::string gpt2_unicode_to_bytes(const std::string& piece) const;
 };

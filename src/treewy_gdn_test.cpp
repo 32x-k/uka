@@ -13,7 +13,9 @@ using namespace uka;
 using namespace uka::kernels;
 namespace {
 using Vec = std::vector<float>;
-constexpr int D = 128, HK = 16, HV = 48, C = (2 * HK + HV) * D, V = HV * D;
+constexpr int D = 128, HK = 16;
+template <int HV> constexpr int tree_c() { return (2 * HK + HV) * D; }
+template <int HV> constexpr int tree_v() { return HV * D; }
 constexpr float eps = 1e-6f;
 void check(hipError_t e) {
   if (e != hipSuccess) {
@@ -75,7 +77,9 @@ std::vector<int> path(const TreeSpec &t, int n) {
 struct Input {
   Vec raw, w, hist, s0, loga, beta, z, gamma;
 };
+template <int HV>
 Input make(int n, std::mt19937 &rng) {
+  constexpr int C = tree_c<HV>(), V = tree_v<HV>();
   auto gen = [&](int count, float lo, float hi) {
     Vec v(count);
     std::uniform_real_distribution<float> d(lo, hi);
@@ -99,7 +103,9 @@ void normalize(float *y, const float *z, const Vec &gamma) {
     y[j] = y[j] * inv * gamma[j] / (1 + std::exp(-z[j]));
 }
 // Serial convolution at the end of a freshly replayed raw prefix.
+template <int HV>
 Vec conv_ref(const Input &a, const TreeSpec &t, int end, float *packed) {
+  constexpr int C = tree_c<HV>();
   Vec hist = a.hist;
   for (int i : path(t, end))
     for (int c = 0; c < C; ++c) {
@@ -122,8 +128,10 @@ Vec conv_ref(const Input &a, const TreeSpec &t, int end, float *packed) {
   }
   return hist;
 }
+template <int HV>
 Vec serial(const Input &a, const TreeSpec &t, int end, const Vec &packed,
            float *y, float *u) {
+  constexpr int C = tree_c<HV>();
   Vec s = a.s0;
   for (int i : path(t, end))
     for (int h = 0; h < HV; ++h) {
@@ -148,8 +156,10 @@ Vec serial(const Input &a, const TreeSpec &t, int end, const Vec &packed,
   return s;
 }
 // One row of the host triangular solve against the immutable prefix state.
+template <int HV>
 void solve_row(const Input &a, const TreeSpec &t, int n, const Vec &p, Vec &ell,
                Vec &innovations) {
+  constexpr int C = tree_c<HV>();
   for (int h = 0; h < HV; ++h) {
     int row = n * HV + h;
     ell[row] = a.loga[row] + (n ? ell[t.parent[n] * HV + h] : 0);
@@ -170,8 +180,10 @@ void solve_row(const Input &a, const TreeSpec &t, int n, const Vec &p, Vec &ell,
   }
 }
 // Independently accumulate the suffix decay for each accepted innovation.
+template <int HV>
 Vec closed(const Input &a, const TreeSpec &t, int end, const Vec &p,
            const Vec &u, Vec &y) {
+  constexpr int C = tree_c<HV>();
   Vec s = a.s0;
   auto nodes = path(t, end);
   for (int h = 0; h < HV; ++h) {
@@ -199,9 +211,11 @@ Vec closed(const Input &a, const TreeSpec &t, int end, const Vec &p,
   }
   return s;
 }
+template <int HV>
 void run(int n, int shape, bool gpu, std::mt19937 &rng) {
+  constexpr int C = tree_c<HV>(), V = tree_v<HV>();
   auto t = tree(n, shape, rng);
-  auto a = make(n, rng);
+  auto a = make<HV>(n, rng);
   Vec p(n * C), y(n * V), u(n * V), innovations(n * V), ell(n * HV);
   // Keep expected commit states only for the selected acceptance cuts.
   std::vector<int> cuts = {-1, 0, n / 2, n - 1};
@@ -209,11 +223,11 @@ void run(int n, int shape, bool gpu, std::mt19937 &rng) {
   cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
   std::vector<Vec> states = {a.s0}, histories = {a.hist};
   for (int i = 0; i < n; ++i) {
-    Vec hist = conv_ref(a, t, i, &p[i * C]);
-    Vec state = serial(a, t, i, p, &y[i * V], &u[i * V]);
-    solve_row(a, t, i, p, ell, innovations);
+    Vec hist = conv_ref<HV>(a, t, i, &p[i * C]);
+    Vec state = serial<HV>(a, t, i, p, &y[i * V], &u[i * V]);
+    solve_row<HV>(a, t, i, p, ell, innovations);
     Vec out(V);
-    Vec recovered = closed(a, t, i, p, innovations, out);
+    Vec recovered = closed<HV>(a, t, i, p, innovations, out);
     compare("CPU recovered state", recovered, state, 2e-6f);
     compare("CPU gated output", out,
             Vec(y.begin() + i * V, y.begin() + (i + 1) * V), 3e-6f);
@@ -235,8 +249,8 @@ void run(int n, int shape, bool gpu, std::mt19937 &rng) {
     return;
   Device raw(a.raw), w(a.w), hist(a.hist), packed(p.size()), state(a.s0),
       loga(a.loga), beta(a.beta), z(a.z), gamma(a.gamma),
-      scratch(treewy_scratch_floats(n)), du(u.size()), dy(y.size());
-  launch_treewy_conv(t, hist.p, raw.p, w.p, packed.p, eps, nullptr);
+      scratch(treewy_scratch_floats(n, HV)), du(u.size()), dy(y.size());
+  launch_treewy_conv(t, hist.p, raw.p, w.p, packed.p, eps, nullptr, HV);
   Vec got = packed.get();
   compare("GPU packed", got, p, 2e-6f);
   Device rolling(a.hist), single(C);
@@ -252,7 +266,7 @@ void run(int n, int shape, bool gpu, std::mt19937 &rng) {
     }
   }
   launch_treewy_gdn_verify(t, packed.p, loga.p, beta.p, state.p, z.p, gamma.p,
-                           scratch.p, du.p, dy.p, eps, nullptr);
+                           scratch.p, du.p, dy.p, eps, nullptr, HV);
   compare("GPU innovations", du.get(), u, 4e-6f);
   compare("GPU gated output", dy.get(), y, 2e-5f);
   compare("immutable S0", state.get(), a.s0, 0);
@@ -261,8 +275,8 @@ void run(int n, int shape, bool gpu, std::mt19937 &rng) {
     state.put(a.s0);
     hist.put(a.hist);
     launch_treewy_gdn_commit_state(t, cuts[j], packed.p, scratch.p, du.p,
-                                   state.p, nullptr);
-    launch_treewy_commit_conv(t, cuts[j], hist.p, raw.p, nullptr);
+                                   state.p, nullptr, HV);
+    launch_treewy_commit_conv(t, cuts[j], hist.p, raw.p, nullptr, HV);
     compare("committed state", state.get(), states[j], 4e-6f);
     compare("committed history", hist.get(), histories[j], 0);
   }
@@ -277,6 +291,9 @@ int main(int argc, char **argv) {
   std::mt19937 rng(173);
   for (int n : {1, 2, 4, 6, 8, 10, 12, 16, 32})
     for (int shape = 0; shape < (n == 1 ? 1 : 3); ++shape)
-      run(n, shape, !cpu, rng);
+      run<48>(n, shape, !cpu, rng);
+  for (int n : {1, 2, 4, 6, 8, 10, 12, 16, 32})
+    for (int shape = 0; shape < (n == 1 ? 1 : 3); ++shape)
+      run<32>(n, shape, !cpu, rng);
   std::puts("ALL PASS");
 }

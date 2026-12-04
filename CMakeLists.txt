@@ -270,6 +270,16 @@ add_executable(uka-draft-calib-test src/draft_calib_test.cpp)
 target_include_directories(uka-draft-calib-test PRIVATE include)
 target_compile_options(uka-draft-calib-test PRIVATE -O3 -Wall -Wextra -Werror)
 
+# CPU-only Q6_K scalar oracle and fused-expert type coverage test.
+add_executable(uka-q6k-cpu-test src/q6k_cpu_test.cpp)
+target_include_directories(uka-q6k-cpu-test PRIVATE include)
+target_compile_options(uka-q6k-cpu-test PRIVATE -O3 -march=native -Wall -Wextra -Werror)
+
+# CPU-only synthetic qwen4 pre-tokenizer / ignore_merges compatibility test.
+add_executable(uka-tokenizer-qwen4-test src/tokenizer_qwen4_test.cpp src/tokenizer.cpp)
+target_include_directories(uka-tokenizer-qwen4-test PRIVATE include)
+target_compile_options(uka-tokenizer-qwen4-test PRIVATE -O3 -march=native -Wall -Wextra -Werror)
+
 add_executable(uka-tokenizer-test src/tokenizer_test.cpp src/tokenizer.cpp)
 target_include_directories(uka-tokenizer-test PRIVATE include)
 target_compile_options(uka-tokenizer-test PRIVATE -O3 -march=native -Wall -Wextra -Werror)

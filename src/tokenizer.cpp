@@ -1,4 +1,5 @@
 #include "uka/tokenizer.hpp"
+#include "uka/unicode_categories.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -101,6 +102,172 @@ bool skip_val(StreamReader& r, uint32_t vt) {
     return false;
 }
 
+
+bool unicode_in_ranges(const UnicodeRange* ranges, size_t count, uint32_t cp) {
+    size_t lo = 0, hi = count;
+    while (lo < hi) {
+        const size_t mid = (lo + hi) / 2;
+        if (cp < ranges[mid].first) hi = mid;
+        else if (cp > ranges[mid].last) lo = mid + 1;
+        else return true;
+    }
+    return false;
+}
+
+bool unicode_letter_or_mark(uint32_t cp) {
+    return unicode_in_ranges(kUnicodeLRanges, std::size(kUnicodeLRanges), cp) ||
+           unicode_in_ranges(kUnicodeMRanges, std::size(kUnicodeMRanges), cp);
+}
+
+bool unicode_number(uint32_t cp) {
+    return unicode_in_ranges(kUnicodeNRanges, std::size(kUnicodeNRanges), cp);
+}
+
+bool unicode_whitespace(uint32_t cp) {
+    return (cp >= 0x09 && cp <= 0x0D) || cp == 0x20 || cp == 0x85 || cp == 0xA0 ||
+           cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 ||
+           cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000;
+}
+
+struct Utf8Cp {
+    uint32_t cp = 0;
+    size_t pos = 0;
+    size_t len = 1;
+};
+
+std::vector<Utf8Cp> decode_utf8_positions(const std::string& text) {
+    std::vector<Utf8Cp> out;
+    out.reserve(text.size());
+    for (size_t i = 0; i < text.size();) {
+        const uint8_t c = static_cast<uint8_t>(text[i]);
+        uint32_t cp = c;
+        size_t len = 1;
+        if ((c & 0xE0) == 0xC0 && i + 1 < text.size()) {
+            cp = ((c & 0x1Fu) << 6) | (uint32_t(static_cast<uint8_t>(text[i + 1])) & 0x3Fu);
+            len = 2;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < text.size()) {
+            cp = ((c & 0x0Fu) << 12) | ((uint32_t(static_cast<uint8_t>(text[i + 1])) & 0x3Fu) << 6) |
+                 (uint32_t(static_cast<uint8_t>(text[i + 2])) & 0x3Fu);
+            len = 3;
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < text.size()) {
+            cp = ((c & 0x07u) << 18) | ((uint32_t(static_cast<uint8_t>(text[i + 1])) & 0x3Fu) << 12) |
+                 ((uint32_t(static_cast<uint8_t>(text[i + 2])) & 0x3Fu) << 6) |
+                 (uint32_t(static_cast<uint8_t>(text[i + 3])) & 0x3Fu);
+            len = 4;
+        }
+        out.push_back({cp, i, len});
+        i += len;
+    }
+    return out;
+}
+
+size_t qwen4_contraction_len(const std::string& text, size_t pos) {
+    if (pos >= text.size() || text[pos] != '\'') return 0;
+    const auto tail = text.substr(pos + 1, 2);
+    if (tail.size() >= 1) {
+        const char c = static_cast<char>(tail[0] | 0x20);
+        if (c == 's' || c == 't' || c == 'm' || c == 'd') return 2;
+    }
+    if (tail.size() == 2) {
+        const char a = static_cast<char>(tail[0] | 0x20);
+        const char b = static_cast<char>(tail[1] | 0x20);
+        if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l')) return 3;
+    }
+    return 0;
+}
+
+// Qwen4 pre-tokenization pattern, evaluated left-to-right in regex alternation order:
+// contractions | optional-prefix letters/marks | number | punctuation | newline whitespace |
+// non-final whitespace | remaining whitespace.
+std::vector<std::pair<size_t, size_t>> qwen4_pretoken_spans(const std::string& text) {
+    const auto cps = decode_utf8_positions(text);
+    std::vector<std::pair<size_t, size_t>> spans;
+    size_t i = 0;
+    auto byte_end = [&](size_t cp_index) {
+        return cp_index < cps.size() ? cps[cp_index].pos : text.size();
+    };
+    while (i < cps.size()) {
+        const size_t start = cps[i].pos;
+        if (size_t n = qwen4_contraction_len(text, start); n != 0) {
+            spans.push_back({start, start + n});
+            while (i < cps.size() && cps[i].pos < start + n) ++i;
+            continue;
+        }
+
+        const uint32_t cp = cps[i].cp;
+        const bool lm = unicode_letter_or_mark(cp);
+        if (lm) {
+            size_t j = i + 1;
+            while (j < cps.size() && unicode_letter_or_mark(cps[j].cp)) ++j;
+            spans.push_back({start, byte_end(j)});
+            i = j;
+            continue;
+        }
+
+        const bool number = unicode_number(cp);
+        if (!number && cp != '\r' && cp != '\n' && i + 1 < cps.size() &&
+            unicode_letter_or_mark(cps[i + 1].cp)) {
+            size_t j = i + 2;
+            while (j < cps.size() && unicode_letter_or_mark(cps[j].cp)) ++j;
+            spans.push_back({start, byte_end(j)});
+            i = j;
+            continue;
+        }
+
+        if (number) {
+            spans.push_back({start, byte_end(i + 1)});
+            ++i;
+            continue;
+        }
+
+        const auto punctuation_at = [&](uint32_t c) {
+            return !unicode_whitespace(c) && !unicode_letter_or_mark(c) && !unicode_number(c);
+        };
+        size_t j = i;
+        if (cp == ' ' && i + 1 < cps.size() && punctuation_at(cps[i + 1].cp)) {
+            j = i + 1;
+        }
+        if (j < cps.size() && punctuation_at(cps[j].cp)) {
+            while (j < cps.size() && punctuation_at(cps[j].cp)) ++j;
+            while (j < cps.size() && (cps[j].cp == '\r' || cps[j].cp == '\n')) ++j;
+            spans.push_back({start, byte_end(j)});
+            i = j;
+            continue;
+        }
+
+        if (unicode_whitespace(cp)) {
+            j = i;
+            size_t last_newline_end = cps.size();
+            while (j < cps.size() && unicode_whitespace(cps[j].cp)) {
+                if (cps[j].cp == '\r' || cps[j].cp == '\n') last_newline_end = j + 1;
+                ++j;
+            }
+            size_t end_cp = j;
+            if (last_newline_end != cps.size()) {
+                end_cp = last_newline_end;
+            } else if (j < cps.size() && j - i >= 2) {
+                end_cp = j - 1; // leave one whitespace byte sequence to attach to the next token
+            }
+            spans.push_back({start, byte_end(end_cp)});
+            i = end_cp;
+            continue;
+        }
+
+        // Defensive fallback for malformed or unclassified input: emit one codepoint.
+        spans.push_back({start, byte_end(i + 1)});
+        ++i;
+    }
+    return spans;
+}
+
+std::string bytes_to_gpt2_unicode(const std::string& bytes) {
+    const auto& bt = byte_table();
+    std::string out;
+    out.reserve(bytes.size() * 2);
+    for (unsigned char c : bytes) out += bt.byte_to_utf8[c];
+    return out;
+}
+
 } // namespace
 
 bool BpeTokenizer::load_from_gguf(const std::string& path, std::string& err) {
@@ -134,6 +301,8 @@ bool BpeTokenizer::load_from_gguf(const std::string& path, std::string& err) {
     piece_to_id_.clear();
     merge_ranks_.clear();
     special_tokens_.clear();
+    ignore_merges_ = false;
+    pre_tokenizer_.clear();
 
     for (uint64_t i = 0; i < n_kv; ++i) {
         std::string key;
@@ -163,6 +332,12 @@ bool BpeTokenizer::load_from_gguf(const std::string& path, std::string& err) {
                 if (!r.read_str(m)) { err = "Truncated merge string"; return false; }
                 merge_ranks_[m] = static_cast<int32_t>(j);
             }
+        } else if (key == "tokenizer.ggml.pre" && vt == 8) {
+            if (!r.read_str(pre_tokenizer_)) { err = "Truncated tokenizer.ggml.pre"; return false; }
+        } else if (key == "tokenizer.ggml.ignore_merges" && vt == 7) {
+            uint8_t v = 0;
+            if (!r.read(v)) { err = "Truncated tokenizer.ggml.ignore_merges"; return false; }
+            ignore_merges_ = v != 0;
         } else if (key == "tokenizer.ggml.eos_token_id" && (vt == 4 || vt == 5)) {
             uint32_t v = 0; r.read(v); eos_id_ = static_cast<int32_t>(v);
         } else if (key == "tokenizer.ggml.bos_token_id" && (vt == 4 || vt == 5)) {
@@ -211,7 +386,7 @@ std::vector<int32_t> BpeTokenizer::encode(const std::string& text, bool recogniz
     std::vector<int32_t> ids;
     size_t pos = 0;
 
-    auto encode_plain = [&](const std::string& chunk) {
+    auto encode_bpe_segment = [&](const std::string& chunk) {
         if (chunk.empty()) return;
         // Split into single-character GPT-2 unicode symbols and run BPE merges
         constexpr size_t npos = std::numeric_limits<size_t>::max();
@@ -291,6 +466,27 @@ std::vector<int32_t> BpeTokenizer::encode(const std::string& text, bool recogniz
                 ids.push_back(it->second);
             }
             if (nodes[i].next == npos) break;
+        }
+    };
+
+    auto encode_plain = [&](const std::string& chunk) {
+        if (chunk.empty()) return;
+        if (pre_tokenizer_ != "qwen4") {
+            encode_bpe_segment(chunk);
+            return;
+        }
+        for (const auto [begin, end] : qwen4_pretoken_spans(chunk)) {
+            const std::string piece = chunk.substr(begin, end - begin);
+            if (ignore_merges_) {
+                const std::string encoded = bytes_to_gpt2_unicode(piece);
+                auto it = piece_to_id_.find(encoded);
+                if (it == piece_to_id_.end()) it = piece_to_id_.find(piece);
+                if (it != piece_to_id_.end()) {
+                    ids.push_back(it->second);
+                    continue;
+                }
+            }
+            encode_bpe_segment(piece);
         }
     };
 
