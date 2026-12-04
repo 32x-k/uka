@@ -2520,6 +2520,9 @@ void launch_gemv(TensorType type, const void* W, const float* x, float* y, int N
         case TensorType::Q5_1:
             launch_gemv_q5_1(W, x, y, N, K, stream);
             break;
+        case TensorType::Q6_K:
+            launch_gemv_q6_k(W, x, y, N, K, stream);
+            break;
         case TensorType::Q5_K:
             launch_gemv_q5_k(W, x, y, N, K, stream);
             break;

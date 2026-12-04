@@ -18,6 +18,7 @@ struct GgufTensor {
     uint32_t shard_idx = 0;
     uint64_t data_offset = 0;     // byte offset from start of shard file
     const uint8_t* ptr = nullptr; // mmap'd pointer (zero-copy)
+    bool row_view = false;        // zero-copy row-range view derived from a fused tensor
 };
 
 using GgufMetaValue = std::variant<
@@ -39,9 +40,18 @@ struct MmapShard {
 };
 
 struct Qwen4ExpConfig {
+    std::string architecture = "qwen4exp";
+
+    // GGUF qwen4exp.block_count includes the in-file NextN/MTP tail when
+    // qwen4exp.nextn_predict_layers is present. `block_count` is always the
+    // transformer trunk used by the runtime; `raw_block_count` is the file value.
     uint32_t block_count = 48;
+    uint32_t raw_block_count = 48;
+    uint32_t nextn_predict_layers = 0;
+
     uint32_t context_length = 262144;
     uint32_t embedding_length = 2560;
+    uint32_t vocab_size = 248320;
     uint32_t head_count = 24;
     uint32_t head_count_kv = 2;
     uint32_t key_length = 256;
@@ -57,7 +67,7 @@ struct Qwen4ExpConfig {
     uint32_t expert_ffn_length = 640;
     uint32_t shared_ffn_length = 640;
 
-    // GDN (SSM)
+    // GDN (SSM). time_step_rank is the V-head count; group_count is the Q/K-head count.
     uint32_t ssm_conv_kernel = 4;
     uint32_t ssm_state_size = 128;
     uint32_t ssm_group_count = 16;
@@ -72,8 +82,10 @@ struct Qwen4ExpConfig {
     uint32_t indexer_head_count = 4;
     uint32_t indexer_key_length = 128;
     uint32_t indexer_top_k = 2048;
+    uint32_t indexer_kpool = 4;
 
-    // PLE (Per-Layer Embeddings)
+    // PLE (Per-Layer Embeddings). Layer indices are GGUF/HF zero-based block ids;
+    // Qwen4-35B-A3B's user-facing "layer 2" is therefore blk.1.
     std::vector<int64_t> ple_layers;
     uint32_t ple_ngram_size = 3;
     uint32_t ple_heads_per_ngram = 8;
@@ -86,6 +98,39 @@ struct Qwen4ExpConfig {
 
     uint32_t eos_token_id = 248046;
     uint32_t bos_token_id = 248044;
+
+    bool fused_tensor_layout = false;
+
+    uint64_t hc_dim() const { return uint64_t(embedding_length) * hc_count; }
+    uint64_t gdn_qkv_width() const {
+        return uint64_t(2) * ssm_group_count * ssm_state_size + ssm_inner_size;
+    }
+    uint64_t qsa_q_width() const { return uint64_t(head_count) * 2 * key_length; }
+    uint64_t qsa_kv_width() const { return uint64_t(head_count_kv) * key_length; }
+    uint64_t indexer_q_width() const { return uint64_t(indexer_head_count) * indexer_key_length; }
+    uint64_t indexer_qk_width() const { return uint64_t(indexer_head_count + 1) * indexer_key_length; }
+    uint32_t ple_head_count() const {
+        return ple_ngram_size > 0 ? (ple_ngram_size - 1) * ple_heads_per_ngram : 0;
+    }
+    bool is_qsa_layer(uint32_t layer) const {
+        return full_attention_interval != 0 && ((layer + 1) % full_attention_interval) == 0;
+    }
+    bool is_ple_layer(uint32_t layer) const {
+        if (ple_layers.empty()) return layer == 1; // legacy Qwen3.8 files may omit the array
+        for (int64_t v : ple_layers) if (v == int64_t(layer)) return true;
+        return false;
+    }
+    uint32_t qsa_layer_count() const {
+        return full_attention_interval ? block_count / full_attention_interval : 0;
+    }
+    uint32_t gdn_layer_count() const { return block_count - qsa_layer_count(); }
+};
+
+struct GgufOpenOptions {
+    // Verify each shard against `<shard>.sha256` (first 64 hex digits) or a
+    // SHA256SUMS file in the shard directory. Off by default: verification is
+    // a multi-GB sequential read and is therefore an explicit load-time choice.
+    bool verify_sha256 = false;
 };
 
 class GgufModel {
@@ -95,8 +140,10 @@ public:
     GgufModel(const GgufModel&) = delete;
     GgufModel& operator=(const GgufModel&) = delete;
 
-    // Open a single .gguf file or a directory containing multi-shard .gguf files.
-    bool open(const std::string& path, std::string& err);
+    // Open a single .gguf file, one file of a split GGUF (auto-discovering all
+    // `NNNNN-of-MMMMM` siblings), or a directory containing multi-shard .gguf files.
+    bool open(const std::string& path, std::string& err,
+              const GgufOpenOptions& options = {});
     void close();
 
     const Qwen4ExpConfig& config() const { return cfg_; }
@@ -109,6 +156,7 @@ public:
 private:
     bool parse_shard(uint32_t shard_idx, std::string& err);
     void extract_config();
+    bool validate_and_derive_views(std::string& err);
 
     std::vector<MmapShard> shards_;
     std::unordered_map<std::string, GgufMetaValue> meta_;

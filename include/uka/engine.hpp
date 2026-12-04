@@ -80,7 +80,7 @@ struct LayerWeights {
     bool has_indexer = false;
     DeviceTensor idx_q_proj, idx_k_proj, idx_q_norm, idx_k_norm;
 
-    // PLE (Layer 1 only)
+    // PLE (metadata-selected layer; exactly one in qwen4exp)
     bool has_ple = false;
     DeviceTensor ple_key, ple_value, ple_norm_key, ple_norm_query, ple_norm_conv, ple_conv1d;
 
@@ -277,11 +277,11 @@ private:
     hipError_t record_exl3_m1_experts(bool cold);
     void project(const DeviceTensor& w, const float* x, float* y, int rows, int cols, hipStream_t stream);
     bool upload_tensor(const std::string& name, DeviceTensor& dst, std::string& err);
-    void compute_ple_host(int32_t token_id, float* out_2560);
-    void compute_ple_host(int32_t token_id, float* out_2560, int32_t (&prev)[2]);
+    void compute_ple_host(int32_t token_id, float* out_hidden);
+    void compute_ple_host(int32_t token_id, float* out_hidden, int32_t (&prev)[2]);
     // PLE table lookup for an explicit 3-gram context (no ple_prev_ mutation) —
     // shared by compute_ple_host and the tree verify's per-node contexts.
-    void compute_ple_ctx(const int32_t ctx[3], float* out_2560);
+    void compute_ple_ctx(const int32_t ctx[3], float* out_hidden);
     bool use_host_sampling() const { return sampling_.temperature > 0.0f || sampling_.repeat_penalty > 1.0f; }
     int32_t sample_from_logits(const float* d_logits, int vocab_size, hipStream_t ps);
     // (q_toks, q_probs, q_n): the proposal distribution the drafter sampled
@@ -364,6 +364,7 @@ private:
     bool load_hash_ = false;
     void hash_loaded_weights();
     TensorType   ple_table_type_   = TensorType::IQ4_NL;
+    int gdn_width_ = 10240;       // runtime GDN QKV width (2*QK+V channels)
     uint8_t* ple_table_ram_ = nullptr; // host-RAM copy of the PLE table (UKA_PLE_RAM_COPY != 0)
 
     std::vector<LayerWeights> layers_;

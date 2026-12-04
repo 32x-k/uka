@@ -1,0 +1,320 @@
+#include "uka/gguf.hpp"
+#include "uka/qwen4exp_support.hpp"
+
+#include <openssl/evp.h>
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+constexpr uint32_t GGUF_UINT32 = 4;
+constexpr uint32_t GGUF_STRING = 8;
+constexpr uint32_t GGUF_ARRAY = 9;
+constexpr uint32_t GGUF_UINT64 = 10;
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        std::cerr << "CHECK failed at line " << __LINE__ << ": " #cond "\n"; \
+        return 1; \
+    } \
+} while (0)
+
+void put32(std::vector<uint8_t>& b, uint32_t v) {
+    for (int i = 0; i < 4; ++i) b.push_back(uint8_t(v >> (8 * i)));
+}
+void put64(std::vector<uint8_t>& b, uint64_t v) {
+    for (int i = 0; i < 8; ++i) b.push_back(uint8_t(v >> (8 * i)));
+}
+void putstr(std::vector<uint8_t>& b, const std::string& s) {
+    put64(b, s.size());
+    b.insert(b.end(), s.begin(), s.end());
+}
+void pad32(std::vector<uint8_t>& b) {
+    while (b.size() & 31) b.push_back(0);
+}
+
+struct TestTensor {
+    std::string name;
+    uka::TensorType type;
+    std::vector<uint64_t> dims;
+};
+
+void write_u32_kv(std::vector<uint8_t>& b, const char* key, uint32_t v) {
+    putstr(b, key);
+    put32(b, GGUF_UINT32);
+    put32(b, v);
+}
+void write_u64_array_kv(std::vector<uint8_t>& b, const char* key, const std::vector<uint64_t>& vals) {
+    putstr(b, key);
+    put32(b, GGUF_ARRAY);
+    put32(b, GGUF_UINT64);
+    put64(b, vals.size());
+    for (uint64_t v : vals) put64(b, v);
+}
+void write_string_kv(std::vector<uint8_t>& b, const char* key, const std::string& v) {
+    putstr(b, key);
+    put32(b, GGUF_STRING);
+    putstr(b, v);
+}
+
+std::vector<uint8_t> qwen4_metadata() {
+    std::vector<uint8_t> meta;
+    write_string_kv(meta, "general.architecture", "qwen4exp");
+    write_u32_kv(meta, "qwen4exp.block_count", 41);
+    write_u32_kv(meta, "qwen4exp.nextn_predict_layers", 1);
+    write_u32_kv(meta, "qwen4exp.context_length", 1048576);
+    write_u32_kv(meta, "qwen4exp.embedding_length", 2048);
+    write_u32_kv(meta, "qwen4exp.attention.head_count", 16);
+    write_u32_kv(meta, "qwen4exp.attention.head_count_kv", 2);
+    write_u32_kv(meta, "qwen4exp.attention.key_length", 256);
+    write_u32_kv(meta, "qwen4exp.attention.value_length", 256);
+    write_u32_kv(meta, "qwen4exp.rope.dimension_count", 64);
+    write_u32_kv(meta, "qwen4exp.full_attention_interval", 4);
+    write_u32_kv(meta, "qwen4exp.expert_count", 256);
+    write_u32_kv(meta, "qwen4exp.expert_used_count", 8);
+    write_u32_kv(meta, "qwen4exp.expert_feed_forward_length", 512);
+    write_u32_kv(meta, "qwen4exp.expert_shared_feed_forward_length", 512);
+    write_u32_kv(meta, "qwen4exp.ssm.conv_kernel", 4);
+    write_u32_kv(meta, "qwen4exp.ssm.state_size", 128);
+    write_u32_kv(meta, "qwen4exp.ssm.group_count", 16);
+    write_u32_kv(meta, "qwen4exp.ssm.time_step_rank", 32);
+    write_u32_kv(meta, "qwen4exp.ssm.inner_size", 4096);
+    write_u32_kv(meta, "qwen4exp.hyper_connection.count", 4);
+    write_u32_kv(meta, "qwen4exp.hyper_connection.low_rank", 256);
+    write_u32_kv(meta, "qwen4exp.attention.indexer.head_count", 4);
+    write_u32_kv(meta, "qwen4exp.attention.indexer.key_length", 128);
+    write_u32_kv(meta, "qwen4exp.attention.indexer.top_k", 2048);
+    write_u32_kv(meta, "qwen4exp.embedding_length_per_layer_input", 128);
+    write_u32_kv(meta, "qwen4exp.ple.ngram_size", 3);
+    write_u32_kv(meta, "qwen4exp.ple.heads_per_ngram", 8);
+    write_u64_array_kv(meta, "qwen4exp.ple.layers", {1});
+    write_u64_array_kv(meta, "qwen4exp.ple.layer_multipliers", {23703573157769ULL, 20109073645365ULL, 8052911324071ULL});
+    std::vector<uint64_t> offs(16), sizes(16), ratios(41, 0);
+    for (size_t i = 0; i < 16; ++i) {
+        offs[i] = i * 10000000ULL;
+        sizes[i] = 10000000ULL + i;
+    }
+    for (size_t i = 3; i < ratios.size(); i += 4) ratios[i] = 4;
+    write_u64_array_kv(meta, "qwen4exp.ple.head_offsets", offs);
+    write_u64_array_kv(meta, "qwen4exp.ple.head_vocab_sizes", sizes);
+    write_u64_array_kv(meta, "qwen4exp.attention.compress_ratios", ratios);
+    return meta;
+}
+
+void write_shard(const fs::path& path, const std::vector<TestTensor>& tensors) {
+    const std::vector<uint8_t> meta = qwen4_metadata();
+    std::vector<uint8_t> out;
+    out.insert(out.end(), {'G', 'G', 'U', 'F'});
+    put32(out, 3);
+    put64(out, tensors.size());
+    // architecture plus the qwen4 keys written above; no general.alignment key in this fixture.
+    put64(out, 33);
+    out.insert(out.end(), meta.begin(), meta.end());
+
+    struct Pending { uint64_t rel; uint64_t bytes; };
+    std::vector<Pending> pend;
+    uint64_t rel = 0;
+    for (const auto& t : tensors) {
+        putstr(out, t.name);
+        put32(out, static_cast<uint32_t>(t.dims.size()));
+        for (uint64_t d : t.dims) put64(out, d);
+        put32(out, static_cast<uint32_t>(t.type));
+        uint64_t rows = 1;
+        for (size_t i = 1; i < t.dims.size(); ++i) rows *= t.dims[i];
+        const uint64_t bytes = uka::tensor_nbytes(t.type, t.dims[0], rows);
+        pend.push_back({rel, bytes});
+        put64(out, rel);
+        rel = (rel + bytes + 31) & ~uint64_t(31);
+    }
+    pad32(out);
+    for (const auto& p : pend) {
+        const uint64_t end = out.size() + p.bytes;
+        out.resize(end, 0);
+        pad32(out);
+    }
+    std::ofstream f(path, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+}
+
+bool sha256_hex(const fs::path& path, std::string& hex) {
+    std::ifstream in(path, std::ios::binary);
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    if (!in || !ctx) return false;
+    EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr);
+    char buf[4096];
+    while (in) {
+        in.read(buf, sizeof(buf));
+        if (in.gcount() > 0) EVP_DigestUpdate(ctx, buf, static_cast<size_t>(in.gcount()));
+    }
+    unsigned char digest[32];
+    unsigned int len = 0;
+    EVP_DigestFinal_ex(ctx, digest, &len);
+    EVP_MD_CTX_free(ctx);
+    static constexpr char h[] = "0123456789abcdef";
+    hex.clear();
+    for (unsigned i = 0; i < len; ++i) {
+        hex.push_back(h[digest[i] >> 4]);
+        hex.push_back(h[digest[i] & 15]);
+    }
+    return len == 32;
+}
+
+int test_split_gguf() {
+    const fs::path dir = fs::current_path() / "qwen4-test-shards";
+    fs::create_directories(dir);
+    const fs::path s1 = dir / "qwen4test-00001-of-00002.gguf";
+    const fs::path s2 = dir / "qwen4test-00002-of-00002.gguf";
+    write_shard(s1, {
+        {"blk.0.attn_qkv_gate.weight", uka::TensorType::Q4_K, {2048, 12288}},
+        {"blk.0.ssm_beta_alpha.weight", uka::TensorType::Q4_K, {2048, 64}},
+        {"blk.0.hc_attn_down_inject.weight", uka::TensorType::Q4_K, {8192, 260}},
+    });
+    write_shard(s2, {
+        {"per_layer_token_embd.weight", uka::TensorType::IQ4_NL, {128, 16}},
+        {"blk.1.hc_ffn_down_inject.weight", uka::TensorType::Q4_K, {8192, 260}},
+    });
+
+    uka::GgufModel model;
+    std::string err;
+    CHECK(model.open(s1.string(), err));
+    const auto& cfg = model.config();
+    CHECK(err.empty());
+    CHECK(model.shards().size() == 2);
+    CHECK(cfg.architecture == "qwen4exp");
+    CHECK(cfg.raw_block_count == 41);
+    CHECK(cfg.nextn_predict_layers == 1);
+    CHECK(cfg.block_count == 40);
+    CHECK(cfg.context_length == 1048576);
+    CHECK(cfg.embedding_length == 2048);
+    CHECK(cfg.head_count == 16 && cfg.head_count_kv == 2 && cfg.key_length == 256 && cfg.rope_dim == 64);
+    CHECK(cfg.expert_count == 256 && cfg.expert_used_count == 8 && cfg.expert_ffn_length == 512);
+    CHECK(cfg.ssm_time_step_rank == 32 && cfg.ssm_group_count == 16 && cfg.ssm_state_size == 128);
+    CHECK(cfg.ssm_inner_size == 4096 && cfg.gdn_qkv_width() == 8192);
+    CHECK(cfg.hc_count == 4 && cfg.hc_low_rank == 256 && cfg.hc_dim() == 8192);
+    CHECK(cfg.ple_embd_len == 128 && cfg.ple_layers.size() == 1 && cfg.ple_layers[0] == 1);
+    CHECK(cfg.is_ple_layer(1) && !cfg.is_ple_layer(0));
+    CHECK(cfg.qsa_layer_count() == 10 && cfg.gdn_layer_count() == 30);
+    CHECK(cfg.indexer_kpool == 4);
+    CHECK(uka::validate_qwen4exp_config(cfg, err));
+
+    const uka::GgufTensor* ple = model.find("per_layer_token_embd.weight");
+    CHECK(ple && ple->shard_idx == 1);
+    const uka::GgufTensor* qkv = model.find("blk.0.attn_qkv.weight");
+    const uka::GgufTensor* gate = model.find("blk.0.attn_gate.weight");
+    CHECK(qkv && gate && qkv->row_view && gate->row_view);
+    CHECK(qkv->dims[0] == 2048 && qkv->dims[1] == 8192);
+    CHECK(gate->dims[0] == 2048 && gate->dims[1] == 4096);
+    CHECK(gate->ptr == qkv->ptr + qkv->nbytes);
+    const uka::GgufTensor* beta = model.find("blk.0.ssm_beta.weight");
+    const uka::GgufTensor* alpha = model.find("blk.0.ssm_alpha.weight");
+    CHECK(beta && alpha && beta->dims[1] == 32 && alpha->dims[1] == 32);
+    CHECK(alpha->ptr == beta->ptr + beta->nbytes);
+    const uka::GgufTensor* down = model.find("blk.1.hc_ffn_down.weight");
+    const uka::GgufTensor* inject = model.find("blk.1.hc_ffn_inject.weight");
+    CHECK(down && inject && down->shard_idx == 1 && inject->shard_idx == 1);
+    CHECK(down->dims[1] == 256 && inject->dims[1] == 4);
+
+    // Optional per-shard checksum verification.
+    std::string h1, h2;
+    CHECK(sha256_hex(s1, h1) && sha256_hex(s2, h2));
+    {
+        std::ofstream f(s1.string() + ".sha256"); f << h1 << "  " << s1.filename().string() << "\n";
+        std::ofstream f2(s2.string() + ".sha256"); f2 << h2 << "  " << s2.filename().string() << "\n";
+    }
+    uka::GgufOpenOptions opt;
+    opt.verify_sha256 = true;
+    uka::GgufModel verified;
+    CHECK(verified.open(s1.string(), err, opt));
+    {
+        std::ofstream f(s2.string() + ".sha256"); f << std::string(64, '0') << "  " << s2.filename().string() << "\n";
+    }
+    uka::GgufModel bad;
+    CHECK(!bad.open(s1.string(), err, opt));
+    CHECK(err.find("SHA-256 mismatch") != std::string::npos);
+
+    fs::remove_all(dir);
+    return 0;
+}
+
+int test_placement() {
+    uka::Qwen4ExpConfig cfg;
+    cfg.block_count = 40;
+    cfg.raw_block_count = 41;
+    cfg.nextn_predict_layers = 1;
+    cfg.embedding_length = 2048;
+    cfg.expert_count = 256;
+    cfg.expert_used_count = 8;
+    cfg.expert_ffn_length = 512;
+    cfg.shared_ffn_length = 512;
+    cfg.ssm_time_step_rank = 32;
+    cfg.ssm_inner_size = 4096;
+    cfg.hc_low_rank = 256;
+    cfg.ple_layers = {1};
+    cfg.ple_embd_len = 128;
+    cfg.ple_layer_multipliers = {1, 2, 3};
+    cfg.ple_head_offsets.assign(16, 0);
+    cfg.ple_head_vocab_sizes.assign(16, 10000000);
+    std::string err;
+    CHECK(uka::validate_qwen4exp_config(cfg, err));
+
+    constexpr double gib = 1024.0 * 1024.0 * 1024.0;
+    uka::Qwen4TensorFootprint fp;
+    fp.dense_bytes = static_cast<uint64_t>(8.0 * gib);
+    fp.expert_bytes = static_cast<uint64_t>(12.5 * gib);
+    fp.token_embd_bytes = static_cast<uint64_t>(0.3 * gib);
+    fp.output_bytes = static_cast<uint64_t>(0.9 * gib);
+    fp.ple_bytes = static_cast<uint64_t>(10.7 * gib);
+    auto plan = uka::plan_qwen4exp_placement(cfg, fp);
+    CHECK(plan.all_experts_r9700);
+    CHECK(plan.hot_experts_per_layer == 256);
+    CHECK(plan.ple_in_uma);
+    CHECK(plan.uma_expert_bytes == 0);
+    CHECK(plan.uma_total_bytes == fp.ple_bytes);
+
+    fp.expert_bytes = static_cast<uint64_t>(70.0 * gib);
+    plan = uka::plan_qwen4exp_placement(cfg, fp);
+    CHECK(!plan.all_experts_r9700);
+    CHECK(plan.hot_experts_per_layer < 256);
+    CHECK(plan.uma_expert_bytes > 0);
+    return 0;
+}
+
+int test_router() {
+    std::vector<float> logits(256, -20.0f);
+    for (int i = 0; i < 8; ++i) logits[20 + i * 7] = float(8 - i);
+    auto picks = uka::router_topk_host(logits.data(), 256, 8);
+    CHECK(picks.size() == 8);
+    float sum = 0.0f;
+    int last = -1;
+    for (size_t i = 0; i < picks.size(); ++i) {
+        CHECK(picks[i].id == 20 + int(i) * 7);
+        CHECK(picks[i].id > last);
+        last = picks[i].id;
+        sum += picks[i].weight;
+    }
+    CHECK(std::fabs(sum - 1.0f) < 2e-6f);
+    // Exact ties choose the lower expert index deterministically.
+    std::vector<float> ties(256, 0.0f);
+    picks = uka::router_topk_host(ties.data(), 256, 8);
+    for (int i = 0; i < 8; ++i) CHECK(picks[i].id == i);
+    return 0;
+}
+
+} // namespace
+
+int main() {
+    if (int rc = test_split_gguf()) return rc;
+    if (int rc = test_placement()) return rc;
+    if (int rc = test_router()) return rc;
+    std::puts("uka-gguf-qwen4-test: PASS");
+    return 0;
+}
