@@ -289,3 +289,11 @@ add_executable(uka-ckpt-disk-test src/checkpoint_disk_test.cpp src/checkpoint_di
 target_include_directories(uka-ckpt-disk-test PRIVATE include)
 target_compile_options(uka-ckpt-disk-test PRIVATE -O3 -Wall -Wextra -Werror)
 target_link_libraries(uka-ckpt-disk-test PRIVATE OpenSSL::Crypto)
+
+add_executable(uka-batch-decode-test src/batch_decode_test.cpp)
+target_include_directories(uka-batch-decode-test PRIVATE include)
+target_compile_options(uka-batch-decode-test PRIVATE -O3 -Wall -Wextra -Werror -UNDEBUG)
+
+add_executable(uka-batch-bench src/batch_bench.cpp)
+target_compile_options(uka-batch-bench PRIVATE ${UKA_COMMON_FLAGS})
+target_link_libraries(uka-batch-bench PRIVATE uka_core)

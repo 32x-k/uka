@@ -1,4 +1,6 @@
 #pragma once
+
+#include "uka/batch_decode.hpp"
 #include "uka/bandit_spec.hpp"
 #include "uka/checkpoint_disk.hpp"
 #include "uka/dflash2.hpp"
@@ -125,6 +127,15 @@ public:
 
     // Run one token step and return greedy next token ID
     bool forward_token(int32_t token_id, int32_t& next_token, std::string& err, bool force_m1 = false);
+
+    // Plain greedy EXL3, one token per distinct slot. Outputs are in request order.
+    // Feed prompts through this API or copy committed state after prefill.
+    // Slots start empty. Calls on one engine must be serialized by the caller.
+    bool forward_batch_plain(const std::vector<BatchReq>& requests,
+                             std::vector<int32_t>& next_tokens, std::string& err);
+    bool reset_batch_slot(std::size_t slot, std::string& err);
+    // Copy the current legacy sequence state into a slot, replacing its contents.
+    bool seed_batch_slot(std::size_t slot, std::string& err);
 
     // Batched prefill for prompt tokens (processes in chunks up to 2048 tokens using WMMA GEMM + grouped MoE)
     // Optional vis_injs injects VisionEncoder [N_vis, 2560] embeddings at <|image_pad|> spans!
@@ -261,11 +272,12 @@ private:
     bool src_direct_copy(void* dst, const void* src, size_t n);
     const uint8_t* src_fetch(const void* src, size_t n);
     bool run_exl3_experts(int layer, std::string& err);
-    bool run_exl3_m1_gpu(int layer, std::string& err);
+    bool run_exl3_m1_gpu(int layer, std::string& err, float* residual = nullptr);
     hipError_t record_exl3_m1_experts(bool cold);
     void project(const DeviceTensor& w, const float* x, float* y, int rows, int cols, hipStream_t stream);
     bool upload_tensor(const std::string& name, DeviceTensor& dst, std::string& err);
     void compute_ple_host(int32_t token_id, float* out_2560);
+    void compute_ple_host(int32_t token_id, float* out_2560, int32_t (&prev)[2]);
     // PLE table lookup for an explicit 3-gram context (no ple_prev_ mutation) —
     // shared by compute_ple_host and the tree verify's per-node contexts.
     void compute_ple_ctx(const int32_t ctx[3], float* out_2560);
@@ -521,10 +533,95 @@ private:
     void destroy_graphs();
     bool find_sparse_graph_nodes(int l, hipGraph_t g);
     void update_sparse_graph_nodes(int l);
-    void record_layer_pre(int l, hipStream_t ps, bool sparse = false, bool fused_m1 = false);
+    // Owned sequence buffers. Legacy decode graphs and checkpoint entries
+    // retain their own state, including both GDN commit banks.
+    struct SessionSlot {
+        struct Layer {
+            float* gdn_state = nullptr;
+            float* gdn_conv = nullptr;
+            int8_t* key = nullptr;
+            int8_t* value = nullptr;
+            __half* key_scale = nullptr;
+            __half* value_scale = nullptr;
+            __half* index = nullptr;
+        };
+        std::vector<Layer> layers;
+        std::vector<void*> allocations;
+        float* ple_history = nullptr;
+        int32_t ple_prev[2] = {-1, -1};
+        int position = 0;
+        bool needs_reset = false;
+        bool index_valid = true;
+    };
+    struct PlainBatchScratch {
+        std::vector<void*> allocations;
+        SharedBuffer host;
+        SharedBuffer cold_mapped;
+        struct ColdRow {
+            Exl3Expert* experts = nullptr;
+            float* weights = nullptr;
+            int* count = nullptr;
+            __half* input = nullptr;
+            __half* output = nullptr;
+        };
+        std::array<ColdRow, kPlainBatchSlots> cold_primary;
+        std::array<ColdRow, kPlainBatchSlots> cold_helper;
+        std::array<hipEvent_t, kPlainBatchSlots> route_ready{};
+        int32_t* positions = nullptr;
+        int32_t* predictions = nullptr;
+        float* residual = nullptr;
+        float* ple = nullptr;
+        float* mixed = nullptr;
+        float* inject = nullptr;
+        __half* input = nullptr;
+        __half* hot = nullptr;
+        __half* cold = nullptr;
+        int* flags = nullptr;
+        float* gate = nullptr;
+        float* up = nullptr;
+        float* shared_out = nullptr;
+        float* attention[3]{};
+        float* ple_key = nullptr;
+        float* ple_value = nullptr;
+        float* norm = nullptr;
+        float* low_rank = nullptr;
+        float* gates = nullptr;
+        float* block_out = nullptr;
+        float* router = nullptr;
+    };
+    std::array<SessionSlot, kPlainBatchSlots> batch_slots_;
+    PlainBatchScratch batch_;
+    void free_plain_batch();
+    bool ensure_plain_batch_cold(std::string& err);
+    bool dispatch_batch_experts(int layer, int row, const float* mixed,
+                                const __half* activation, std::string& err);
+    bool ensure_batch_slot(SessionSlot& slot, std::string& err);
+    bool ensure_plain_batch_scratch(std::string& err);
+    bool supports_plain_batch() const;
+    struct AttentionInputs {
+        const float* mixed;
+        float* query;
+        float* key;
+        float* value;
+        const float* inject;
+    };
+    void record_layer_pre(int l, hipStream_t ps, bool sparse = false, bool fused_m1 = false,
+                          const SessionSlot* slot = nullptr, const int32_t* batch_pos = nullptr,
+                          float* residual = nullptr, const float* ple = nullptr, const AttentionInputs* inputs = nullptr);
+    void record_attention_input(int l, hipStream_t ps, float* residual, const float* ple,
+                                float* history, float* precomputed_key = nullptr, const float* precomputed_value = nullptr,
+                                bool ple_only = false);
+    void record_attention(int l, hipStream_t ps, bool sparse, bool fused_m1, const SessionSlot* slot,
+                          const int32_t* position, const AttentionInputs* inputs, bool defer_projection);
+    void record_ffn_input(int l, hipStream_t ps, float* residual, bool fused_m1);
+    void record_router(int l, hipStream_t ps, bool fused_m1, bool published_fp16,
+                       const float* logits = nullptr);
+    void record_hc_batch(const DeviceTensor& norm, const DeviceTensor& down, const DeviceTensor& up,
+                         const DeviceTensor& inject, int rows, hipStream_t ps);
+    void record_final_hc(hipStream_t ps, const float* residual = nullptr);
     void record_layer_shared(int l, hipStream_t ps, bool reuse_m1_input = false);
     hipError_t record_m1_route(int layer);
-    void record_m1_combine();
+    void record_m1_combine(float* residual = nullptr);
     void record_dflash_hidden_tap(int layer, hipStream_t ps);
     hipError_t record_m1_decode_helper(int parity);
     void destroy_m1_decode_graph_slot(int parity);

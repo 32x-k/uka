@@ -240,6 +240,7 @@ void UkaEngine::save_hot_profile() const {
 }
 
 void UkaEngine::unload() {
+    free_plain_batch();
     save_hot_profile();
     dfly2_ckpt_.reset();
     dfly2_exporter_.reset();
@@ -1003,10 +1004,10 @@ hipError_t UkaEngine::record_m1_route(int layer) {
             dev0_ptr(s_m1_router_history_) + size_t(layer) * k, rt_.primary_stream());
 }
 
-void UkaEngine::record_m1_combine() {
+void UkaEngine::record_m1_combine(float* residual) {
     const auto& cfg = model_.config();
     kernels::launch_moe_combine_and_gr_write_batch(d_sh_out_, d_hot_out_, dev0_ptr(s_cold_out_),
-        d_m1_hot_count_ + 1, d_inject_, d_R_, 1, cfg.embedding_length, cfg.hc_count, rt_.primary_stream());
+        d_m1_hot_count_ + 1, d_inject_, residual ? residual : d_R_, 1, cfg.embedding_length, cfg.hc_count, rt_.primary_stream());
 }
 
 void UkaEngine::record_dflash_hidden_tap(int layer, hipStream_t ps) {
@@ -1018,7 +1019,7 @@ void UkaEngine::record_dflash_hidden_tap(int layer, hipStream_t ps) {
     }
 }
 
-bool UkaEngine::run_exl3_m1_gpu(int layer, std::string& err) {
+bool UkaEngine::run_exl3_m1_gpu(int layer, std::string& err, float* residual) {
     const auto& lw = layers_[layer];
     auto ps = rt_.primary_stream(), hs = rt_.helper_stream();
     if (!exl3_status(record_m1_route(layer), err)) return false;
@@ -1045,7 +1046,7 @@ bool UkaEngine::run_exl3_m1_gpu(int layer, std::string& err) {
     if (!exl3_status(hot_status, err)) return false;
 
     if (lw.m1_has_cold && !exl3_status(hipStreamWaitEvent(ps, ev_helper_, 0), err)) return false;
-    record_m1_combine();
+    record_m1_combine(residual);
     return true;
 }
 
@@ -2140,31 +2141,37 @@ static bool gdn_decode_fuse_io() {
     return env_flag_default_on(std::getenv("UKA_GDN_DECODE_FUSE_IO"));
 }
 
-void UkaEngine::record_layer_pre(int l, hipStream_t ps, bool sparse, bool fused_m1) {
+void UkaEngine::record_attention_input(int l, hipStream_t ps, float* residual,
+                                       const float* ple, float* history, float* precomputed_key,
+                                       const float* precomputed_value, bool ple_only) {
     const auto& cfg = model_.config();
     const auto& lw = layers_[l];
     const int H = static_cast<int>(cfg.embedding_length);
     const int hc = static_cast<int>(cfg.hc_count);
     const int hc_dim = H * hc;
     const int hc_lr = static_cast<int>(cfg.hc_low_rank);
-    const int k_used = static_cast<int>(cfg.expert_used_count);
     const float eps = cfg.rms_eps;
-
     if (lw.has_ple) {
-        project(lw.ple_key,   d_ple_emb_, d_ple_key_, hc_dim, H, ps);
-        project(lw.ple_value, d_ple_emb_, d_ple_val_, H,      H, ps);
-        kernels::launch_rms_norm_grouped(d_ple_key_, static_cast<const float*>(lw.ple_norm_key.ptr),   d_ple_key_, H, hc, hc, eps, ps);
-        kernels::launch_rms_norm_grouped(d_R_,       static_cast<const float*>(lw.ple_norm_query.ptr), d_ple_qry_, H, hc, hc, eps, ps);
-        kernels::launch_ple_gate(d_ple_key_, d_ple_qry_, d_ple_g_, H, hc, ps);
-        kernels::launch_ple_mul_gate(d_ple_val_, d_ple_g_, d_ple_gated_, H, hc, ps);
+        if (!precomputed_key) {
+            project(lw.ple_key,   ple, d_ple_key_, hc_dim, H, ps);
+            project(lw.ple_value, ple, d_ple_val_, H,      H, ps);
+        }
+        auto* key = precomputed_key ? precomputed_key : d_ple_key_;
+        const auto* value = precomputed_value ? precomputed_value : d_ple_val_;
+        kernels::launch_rms_norm_grouped(key, static_cast<const float*>(lw.ple_norm_key.ptr),   key, H, hc, hc, eps, ps);
+        kernels::launch_rms_norm_grouped(residual,       static_cast<const float*>(lw.ple_norm_query.ptr), d_ple_qry_, H, hc, hc, eps, ps);
+        kernels::launch_ple_gate(key, d_ple_qry_, d_ple_g_, H, hc, ps);
+        kernels::launch_ple_mul_gate(value, d_ple_g_, d_ple_gated_, H, hc, ps);
         kernels::launch_rms_norm_grouped(d_ple_gated_, static_cast<const float*>(lw.ple_norm_conv.ptr), d_ple_norm_, H, hc, hc, eps, ps);
-        kernels::launch_ple_dilated_conv_residual(d_R_, d_ple_gated_, d_ple_norm_, ple_hist_dev_,
+        kernels::launch_ple_dilated_conv_residual(residual, d_ple_gated_, d_ple_norm_, history,
                                                   static_cast<const float*>(lw.ple_conv1d.ptr), hc_dim, ps);
-        kernels::launch_ple_history_advance(ple_hist_dev_, d_ple_norm_, hc_dim, ps);
+        kernels::launch_ple_history_advance(history, d_ple_norm_, hc_dim, ps);
     }
 
+    if (ple_only) return;
+
     // Half 1: Fused HC read (16B-aligned UKA_Q8 + fused hc_inject!) -> GDN or QSA -> HC write
-    kernels::launch_rms_norm_grouped(d_R_, static_cast<const float*>(lw.hc_attn_norm.ptr), d_xn_, H, hc, hc, eps, ps);
+    kernels::launch_rms_norm_grouped(residual, static_cast<const float*>(lw.hc_attn_norm.ptr), d_xn_, H, hc, hc, eps, ps);
     if (lw.hc_attn_down.type == TensorType::UKA_Q8 && lw.hc_attn_up.type == TensorType::UKA_Q8 &&
         lw.hc_attn_inject.type == TensorType::F32) {
         kernels::launch_hc_down_silu_inject_uka_q8(lw.hc_attn_down.ptr,
@@ -2184,82 +2191,118 @@ void UkaEngine::record_layer_pre(int l, hipStream_t ps, bool sparse, bool fused_
         kernels::launch_gr_pre_gated(d_xn_, d_gate_hc_, d_mixed_, H, hc, ps);
         project(lw.hc_attn_inject, d_xn_, d_inject_, hc, hc_dim, ps);
     }
+}
 
+void UkaEngine::record_layer_pre(int l, hipStream_t ps, bool sparse, bool fused_m1,
+                                 const SessionSlot* slot, const int32_t* batch_pos,
+                                 float* residual, const float* ple, const AttentionInputs* inputs) {
+    if (!residual) residual = d_R_;
+    if (!inputs) record_attention_input(l, ps, residual, ple ? ple : d_ple_emb_,
+                                           slot ? slot->ple_history : ple_hist_dev_);
+    record_attention(l, ps, sparse, fused_m1, slot, slot ? batch_pos : dev0_ptr(s_pos_),
+                     inputs, false);
+    const auto& cfg = model_.config();
+    kernels::launch_gr_write(residual, d_block_out_, inputs ? inputs->inject : d_inject_,
+                             cfg.embedding_length, cfg.hc_count, ps);
+    record_ffn_input(l, ps, residual, fused_m1);
+}
+
+void UkaEngine::record_attention(int l, hipStream_t ps, bool sparse, bool fused_m1,
+                                 const SessionSlot* slot, const int32_t* position,
+                                 const AttentionInputs* inputs, bool defer_projection) {
+    const auto& cfg = model_.config();
+    const auto& lw = layers_[l];
+    const int H = static_cast<int>(cfg.embedding_length);
+    const float eps = cfg.rms_eps;
+    const auto* state = slot ? &slot->layers[l] : nullptr;
+    const auto* mixed = inputs ? inputs->mixed : d_mixed_;
     if (lw.is_qsa) {
+        auto* query = inputs ? inputs->query : d_q_full_;
+        auto* key = inputs ? inputs->key : d_k_raw_;
+        auto* value = inputs ? inputs->value : d_v_raw_;
         const int n_head = static_cast<int>(cfg.head_count);
         const int n_kv   = static_cast<int>(cfg.head_count_kv);
         const int hd     = static_cast<int>(cfg.key_length);
-        if (lw.attn_q.type == TensorType::UKA_Q8 && lw.attn_k.type == TensorType::UKA_Q8 && lw.attn_v.type == TensorType::UKA_Q8) {
-            kernels::launch_gemv_uka_q8_triple(lw.attn_q.ptr, d_q_full_, n_head * 2 * hd,
-                                               lw.attn_k.ptr, d_k_raw_,  n_kv * hd,
-                                               lw.attn_v.ptr, d_v_raw_,  n_kv * hd, d_mixed_, H, ps);
-        } else if (lw.attn_q.type == TensorType::Q8_0 && lw.attn_k.type == TensorType::Q8_0 && lw.attn_v.type == TensorType::Q8_0) {
-            kernels::launch_gemv_q8_0_triple(lw.attn_q.ptr, d_q_full_, n_head * 2 * hd,
-                                             lw.attn_k.ptr, d_k_raw_,  n_kv * hd,
-                                             lw.attn_v.ptr, d_v_raw_,  n_kv * hd, d_mixed_, H, ps);
-        } else {
-            project(lw.attn_k, d_mixed_, d_k_raw_, n_kv * hd, H, ps);
-            project(lw.attn_v, d_mixed_, d_v_raw_, n_kv * hd, H, ps);
-            project(lw.attn_q, d_mixed_, d_q_full_, n_head * 2 * hd, H, ps);
+        if (!inputs) {
+            if (lw.attn_q.type == TensorType::UKA_Q8 && lw.attn_k.type == TensorType::UKA_Q8 && lw.attn_v.type == TensorType::UKA_Q8) {
+                kernels::launch_gemv_uka_q8_triple(lw.attn_q.ptr, query, n_head * 2 * hd,
+                                                   lw.attn_k.ptr, key,  n_kv * hd,
+                                                   lw.attn_v.ptr, value,  n_kv * hd, mixed, H, ps);
+            } else if (lw.attn_q.type == TensorType::Q8_0 && lw.attn_k.type == TensorType::Q8_0 && lw.attn_v.type == TensorType::Q8_0) {
+                kernels::launch_gemv_q8_0_triple(lw.attn_q.ptr, query, n_head * 2 * hd,
+                                                 lw.attn_k.ptr, key,  n_kv * hd,
+                                                 lw.attn_v.ptr, value,  n_kv * hd, mixed, H, ps);
+            } else {
+                project(lw.attn_k, mixed, key, n_kv * hd, H, ps);
+                project(lw.attn_v, mixed, value, n_kv * hd, H, ps);
+                project(lw.attn_q, mixed, query, n_head * 2 * hd, H, ps);
+            }
         }
         if (kv_int8_) {
-            kernels::launch_qsa_k_norm_rope_append_q8(d_k_raw_, d_v_raw_, static_cast<const float*>(lw.attn_k_norm.ptr),
-                                                      k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
+            auto* index = slot ? state->index : idx_k_cache_[l];
+            kernels::launch_qsa_k_norm_rope_append_q8(key, value, static_cast<const float*>(lw.attn_k_norm.ptr),
+                                                      (slot ? state->key : k_cache_q8_[l]), (slot ? state->key_scale : k_scale_q8_[l]), (slot ? state->value : v_cache_q8_[l]), (slot ? state->value_scale : v_scale_q8_[l]),
                                                       n_kv, hd, static_cast<int>(cfg.rope_dim),
-                                                      dev0_ptr(s_pos_), max_seq_, cfg.rope_freq_base, eps, ps);
-            kernels::launch_qsa_q_norm_rope(d_q_full_, static_cast<const float*>(lw.attn_q_norm.ptr), d_q_fp16_,
-                                            n_head, hd, static_cast<int>(cfg.rope_dim), dev0_ptr(s_pos_), cfg.rope_freq_base, eps, ps);
+                                                      position, max_seq_, cfg.rope_freq_base, eps, ps);
+            kernels::launch_qsa_q_norm_rope(query, static_cast<const float*>(lw.attn_q_norm.ptr), d_q_fp16_,
+                                            n_head, hd, static_cast<int>(cfg.rope_dim), position, cfg.rope_freq_base, eps, ps);
             int active_tiles = 0;
             int dynamic_top_k = -1;
-            if (decode_index_enabled_ && lw.has_indexer && idx_k_cache_[l]) {
-                if (exl3_) project(lw.idx_q_proj, d_mixed_, exl3_index_, 640, H, ps);
-                else project(lw.idx_k_proj, d_mixed_, d_idx_raw_, 128, H, ps);
+            if (decode_index_enabled_ && lw.has_indexer && index) {
+                if (exl3_) project(lw.idx_q_proj, mixed, exl3_index_, 640, H, ps);
+                else project(lw.idx_k_proj, mixed, d_idx_raw_, 128, H, ps);
                 kernels::launch_qsa_decode_pool_key(exl3_ ? exl3_index_ + 512 : d_idx_raw_, static_cast<const float*>(lw.idx_k_norm.ptr),
-                    idx_k_cache_[l], dev0_ptr(s_pos_), cfg.rope_dim, cfg.rope_freq_base, eps, ps);
+                    index, position, cfg.rope_dim, cfg.rope_freq_base, eps, ps);
                 if (sparse) {
-                    if (!exl3_) project(lw.idx_q_proj, d_mixed_, d_idx_raw_, 4 * 128, H, ps);
-                    const auto* pos_ptr = fused_m1 ? dev0_ptr(s_pos_) : nullptr;
+                    if (!exl3_) project(lw.idx_q_proj, mixed, d_idx_raw_, 4 * 128, H, ps);
+                    const auto* pos_ptr = fused_m1 ? position : nullptr;
                     kernels::launch_qsa_idx_q_norm_rope_batch(exl3_ ? exl3_index_ : d_idx_raw_, static_cast<const float*>(lw.idx_q_norm.ptr),
                         d_idx_query_, 1, 4, 128, cfg.rope_dim, cur_pos_, cfg.rope_freq_base, eps, ps, pos_ptr);
                     const int tiles = (fused_m1 ? max_seq_ - 1 : cur_pos_) / 32 + 1;
                     const int top_k = std::min(64, int(cfg.indexer_top_k / 32));
-                    kernels::launch_qsa_decode_select(d_idx_query_, idx_k_cache_[l], d_idx_scores_, d_idx_tiles_,
+                    kernels::launch_qsa_decode_select(d_idx_query_, index, d_idx_scores_, d_idx_tiles_,
                                                       tiles, top_k, ps, pos_ptr);
                     active_tiles = std::min(tiles, 40 + top_k);
                     if (fused_m1) dynamic_top_k = top_k;
                 }
             }
-            kernels::launch_qsa_decode_attn_gated_q8(d_q_fp16_, d_q_full_,
-                                                     k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
+            kernels::launch_qsa_decode_attn_gated_q8(d_q_fp16_, query,
+                                                     (slot ? state->key : k_cache_q8_[l]), (slot ? state->key_scale : k_scale_q8_[l]), (slot ? state->value : v_cache_q8_[l]), (slot ? state->value_scale : v_scale_q8_[l]),
                                                      d_qsa_part_o_, d_qsa_part_m_, d_qsa_part_l_, d_attn_out_,
-                                                     n_head, n_kv, hd, dev0_ptr(s_pos_), max_seq_, 1.0f / std::sqrt(float(hd)), ps,
+                                                     n_head, n_kv, hd, position, max_seq_, 1.0f / std::sqrt(float(hd)), ps,
                                                      active_tiles ? d_idx_tiles_ : nullptr, active_tiles, dynamic_top_k);
         } else {
-            kernels::launch_qsa_k_norm_rope_append(d_k_raw_, d_v_raw_, static_cast<const float*>(lw.attn_k_norm.ptr),
+            kernels::launch_qsa_k_norm_rope_append(key, value, static_cast<const float*>(lw.attn_k_norm.ptr),
                                                    k_cache_[l], v_cache_[l], n_kv, hd, static_cast<int>(cfg.rope_dim),
-                                                   dev0_ptr(s_pos_), max_seq_, cfg.rope_freq_base, eps, ps);
-            kernels::launch_qsa_q_norm_rope(d_q_full_, static_cast<const float*>(lw.attn_q_norm.ptr), d_q_fp16_,
-                                            n_head, hd, static_cast<int>(cfg.rope_dim), dev0_ptr(s_pos_), cfg.rope_freq_base, eps, ps);
-            kernels::launch_qsa_decode_attn_gated(d_q_fp16_, d_q_full_, k_cache_[l], v_cache_[l],
+                                                   position, max_seq_, cfg.rope_freq_base, eps, ps);
+            kernels::launch_qsa_q_norm_rope(query, static_cast<const float*>(lw.attn_q_norm.ptr), d_q_fp16_,
+                                            n_head, hd, static_cast<int>(cfg.rope_dim), position, cfg.rope_freq_base, eps, ps);
+            kernels::launch_qsa_decode_attn_gated(d_q_fp16_, query, k_cache_[l], v_cache_[l],
                                                   d_qsa_part_o_, d_qsa_part_m_, d_qsa_part_l_, d_attn_out_,
-                                                  n_head, n_kv, hd, dev0_ptr(s_pos_), max_seq_, 1.0f / std::sqrt(float(hd)), ps);
+                                                  n_head, n_kv, hd, position, max_seq_, 1.0f / std::sqrt(float(hd)), ps);
         }
-        project(lw.attn_output, d_attn_out_, d_block_out_, H, n_head * hd, ps);
+        if (!defer_projection) project(lw.attn_output, d_attn_out_, d_block_out_, H, n_head * hd, ps);
     } else {
+        auto* qkv = inputs ? inputs->query : d_qkv_;
+        auto* gate = inputs ? inputs->key : d_z_;
+        auto* conv = slot ? state->gdn_conv : gdn_conv_base(l);
+        auto* recurrent = slot ? state->gdn_state : gdn_state_base(l);
         const int S   = static_cast<int>(cfg.ssm_state_size);
         const int h_k = static_cast<int>(cfg.ssm_group_count);
         const int h_v = static_cast<int>(cfg.ssm_time_step_rank);
         const int V   = static_cast<int>(cfg.ssm_inner_size);
         const int qk  = S * h_k;
-        if (lw.attn_qkv.type == TensorType::UKA_Q8 && lw.attn_gate.type == TensorType::UKA_Q8) {
-            kernels::launch_gemv_uka_q8_pair(lw.attn_qkv.ptr, d_qkv_, 10240,
-                                             lw.attn_gate.ptr, d_z_, V, d_mixed_, H, ps);
-        } else if (lw.attn_qkv.type == TensorType::Q8_0 && lw.attn_gate.type == TensorType::Q8_0) {
-            kernels::launch_gemv_q8_0_pair(lw.attn_qkv.ptr, d_qkv_, 10240,
-                                           lw.attn_gate.ptr, d_z_, V, d_mixed_, H, ps);
-        } else {
-            project(lw.attn_qkv,  d_mixed_, d_qkv_, 10240, H, ps);
-            project(lw.attn_gate, d_mixed_, d_z_,   V,     H, ps);
+        if (!inputs) {
+            if (lw.attn_qkv.type == TensorType::UKA_Q8 && lw.attn_gate.type == TensorType::UKA_Q8) {
+                kernels::launch_gemv_uka_q8_pair(lw.attn_qkv.ptr, qkv, 10240,
+                                                 lw.attn_gate.ptr, gate, V, mixed, H, ps);
+            } else if (lw.attn_qkv.type == TensorType::Q8_0 && lw.attn_gate.type == TensorType::Q8_0) {
+                kernels::launch_gemv_q8_0_pair(lw.attn_qkv.ptr, qkv, 10240,
+                                               lw.attn_gate.ptr, gate, V, mixed, H, ps);
+            } else {
+                project(lw.attn_qkv,  mixed, qkv, 10240, H, ps);
+                project(lw.attn_gate, mixed, gate,   V,     H, ps);
+            }
         }
         // The verify kernels also support a single token. Keep this experimental
         // decode path opt-in; the original launches remain the default.
@@ -2267,40 +2310,49 @@ void UkaEngine::record_layer_pre(int l, hipStream_t ps, bool sparse, bool fused_
         if (fuse_env && std::strcmp(fuse_env, "1") == 0 && S == 128 &&
             h_k > 0 && h_v % h_k == 0 && 10240 == (2 * h_k + h_v) * S) {
             kernels::launch_gdn_verify_prep(
-                gdn_conv_base(l), gdn_conv_base(l), d_qkv_, static_cast<const float*>(lw.ssm_conv1d.ptr),
+                conv, conv, qkv, static_cast<const float*>(lw.ssm_conv1d.ptr),
                 nullptr, d_h_, nullptr, nullptr, nullptr,
                 static_cast<const float*>(lw.ssm_alpha.ptr), static_cast<const float*>(lw.ssm_beta.ptr),
-                d_mixed_, H, static_cast<const float*>(lw.ssm_dt_bias.ptr), static_cast<const float*>(lw.ssm_a.ptr),
+                mixed, H, static_cast<const float*>(lw.ssm_dt_bias.ptr), static_cast<const float*>(lw.ssm_a.ptr),
                 d_gdn_gate_, d_beta_, d_gdn_decode_ctr_, 1, 10240, h_k, h_v, eps, true, ps);
             const bool expand_qk = exl3_ && !gdn_decode_fuse_io();
             if (expand_qk) launch_exl3_expand_qk(d_h_, exl3_qk_, h_k, h_v, S, ps);
             kernels::launch_gdn_verify_step_norm(
-                gdn_state_base(l), gdn_state_base(l), expand_qk ? exl3_qk_ : d_h_,
+                recurrent, recurrent, expand_qk ? exl3_qk_ : d_h_,
                 expand_qk ? exl3_qk_ + V : d_h_ + qk, d_h_ + 2 * qk,
-                10240, expand_qk ? h_v : h_k, d_gdn_gate_, d_beta_, d_z_,
+                10240, expand_qk ? h_v : h_k, d_gdn_gate_, d_beta_, gate,
                 static_cast<const float*>(lw.ssm_norm.ptr), d_y_, d_gdn_decode_ctr_,
                 1, h_v, S, eps, ps, exl3_ && !expand_qk ? h_v / h_k : 0);
         } else {
-            kernels::launch_gdn_conv_silu_l2(gdn_conv_base(l), gdn_conv_base(l), d_qkv_, static_cast<const float*>(lw.ssm_conv1d.ptr),
+            kernels::launch_gdn_conv_silu_l2(conv, conv, qkv, static_cast<const float*>(lw.ssm_conv1d.ptr),
                                              d_h_, 10240, h_k, S, eps, ps);
             kernels::launch_gdn_fused_ab_gate(static_cast<const float*>(lw.ssm_alpha.ptr),
                                               static_cast<const float*>(lw.ssm_beta.ptr),
                                               static_cast<const float*>(lw.ssm_dt_bias.ptr),
                                               static_cast<const float*>(lw.ssm_a.ptr),
-                                              d_mixed_, d_beta_, d_gdn_gate_, h_v, H, ps);
+                                              mixed, d_beta_, d_gdn_gate_, h_v, H, ps);
             if (exl3_) launch_exl3_expand_qk(d_h_, exl3_qk_, h_k, h_v, S, ps);
-            kernels::launch_gdn_step_out_norm(gdn_state_base(l), gdn_state_base(l), exl3_ ? exl3_qk_ : d_h_,
+            kernels::launch_gdn_step_out_norm(recurrent, recurrent, exl3_ ? exl3_qk_ : d_h_,
                                               exl3_ ? exl3_qk_ + V : d_h_ + qk, d_h_ + 2 * qk,
-                                              d_gdn_gate_, d_beta_, d_z_, static_cast<const float*>(lw.ssm_norm.ptr),
+                                              d_gdn_gate_, d_beta_, gate, static_cast<const float*>(lw.ssm_norm.ptr),
                                               d_y_, exl3_ ? h_v : h_k, h_v, S, eps, ps);
         }
-        project(lw.ssm_out, d_y_, d_block_out_, H, V, ps);
+        if (!defer_projection) project(lw.ssm_out, d_y_, d_block_out_, H, V, ps);
     }
 
-    kernels::launch_gr_write(d_R_, d_block_out_, d_inject_, H, hc, ps);
+}
+
+void UkaEngine::record_ffn_input(int l, hipStream_t ps, float* residual, bool fused_m1) {
+    const auto& cfg = model_.config();
+    const auto& lw = layers_[l];
+    const int H = static_cast<int>(cfg.embedding_length);
+    const int hc = static_cast<int>(cfg.hc_count);
+    const int hc_dim = H * hc;
+    const int hc_lr = static_cast<int>(cfg.hc_low_rank);
+    const float eps = cfg.rms_eps;
 
     // Half 2 pre-MoE: Fused HC read (including hc_ffn_inject!) + Router Top-10 + Q8_1 activation publish
-    kernels::launch_rms_norm_grouped(d_R_, static_cast<const float*>(lw.hc_ffn_norm.ptr), d_xn_, H, hc, hc, eps, ps);
+    kernels::launch_rms_norm_grouped(residual, static_cast<const float*>(lw.hc_ffn_norm.ptr), d_xn_, H, hc, hc, eps, ps);
     const bool fuse_activation = fused_m1;
     bool published_fp16 = false;
     if (lw.hc_ffn_down.type == TensorType::UKA_Q8 && lw.hc_ffn_up.type == TensorType::UKA_Q8 &&
@@ -2325,9 +2377,20 @@ void UkaEngine::record_layer_pre(int l, hipStream_t ps, bool sparse, bool fused_
         project(lw.hc_ffn_inject, d_xn_, d_inject_, hc, hc_dim, ps);
     }
 
-    project(lw.ffn_gate_inp, d_mixed_, d_router_logits_,
-                         static_cast<int>(cfg.expert_count), H, ps);
-    kernels::launch_router_top10(d_router_logits_, dev0_ptr(s_router_ids_), dev0_ptr(s_router_w_),
+    record_router(l, ps, fused_m1, published_fp16);
+}
+
+void UkaEngine::record_router(int l, hipStream_t ps, bool fused_m1, bool published_fp16,
+                              const float* logits) {
+    const auto& cfg = model_.config();
+    const auto& lw = layers_[l];
+    const int H = static_cast<int>(cfg.embedding_length);
+    const int k_used = static_cast<int>(cfg.expert_used_count);
+    if (!logits) {
+        project(lw.ffn_gate_inp, d_mixed_, d_router_logits_, static_cast<int>(cfg.expert_count), H, ps);
+        logits = d_router_logits_;
+    }
+    kernels::launch_router_top10(logits, dev0_ptr(s_router_ids_), dev0_ptr(s_router_w_),
                                  static_cast<int>(cfg.expert_count), k_used, ps);
     if (exl3_) {
         if (!published_fp16) {
@@ -2377,7 +2440,7 @@ void UkaEngine::record_layer_shared(int l, hipStream_t ps, bool reuse_m1_input) 
     kernels::launch_shared_gate_scale(d_mixed_, static_cast<const float*>(lw.ffn_gate_inp_shexp.ptr), d_sh_out_, H, ps);
 }
 
-void UkaEngine::record_lm_head(hipStream_t ps) {
+void UkaEngine::record_final_hc(hipStream_t ps, const float* residual) {
     const auto& cfg = model_.config();
     const int H = static_cast<int>(cfg.embedding_length);
     const int hc = static_cast<int>(cfg.hc_count);
@@ -2385,7 +2448,7 @@ void UkaEngine::record_lm_head(hipStream_t ps) {
     const int hc_lr = static_cast<int>(cfg.hc_low_rank);
     const float eps = cfg.rms_eps;
 
-    kernels::launch_rms_norm_grouped(d_R_, static_cast<const float*>(w_out_hc_norm_.ptr), d_xn_, H, hc, hc, eps, ps);
+    kernels::launch_rms_norm_grouped(residual ? residual : d_R_, static_cast<const float*>(w_out_hc_norm_.ptr), d_xn_, H, hc, hc, eps, ps);
     if (w_out_hc_down_.type == TensorType::UKA_Q8 && w_out_hc_up_.type == TensorType::UKA_Q8) {
         kernels::launch_hc_down_silu_uka_q8(w_out_hc_down_.ptr, d_xn_, d_lo_, hc_lr, hc_dim, hc, ps);
         kernels::launch_hc_up_pre_gated_uka_q8(w_out_hc_up_.ptr, d_lo_, d_xn_, d_mixed_, H, hc, hc_lr, ps);
@@ -2399,6 +2462,11 @@ void UkaEngine::record_lm_head(hipStream_t ps) {
         kernels::launch_gr_pre_gated(d_xn_, d_gate_hc_, d_mixed_, H, hc, ps);
     }
 
+}
+
+void UkaEngine::record_lm_head(hipStream_t ps) {
+    record_final_hc(ps);
+    const int H = static_cast<int>(model_.config().embedding_length);
     if (lmhead_decode_fused()) {
         const uint32_t* hist = (sampling_.repeat_penalty > 1.0f) ? d_tok_hist_ : nullptr;
         if (exl3_) {
@@ -3733,6 +3801,10 @@ void UkaEngine::compute_ple_ctx(const int32_t ctx[3], float* out_2560) {
 }
 
 void UkaEngine::compute_ple_host(int32_t token_id, float* out_2560) {
+    compute_ple_host(token_id, out_2560, ple_prev_);
+}
+
+void UkaEngine::compute_ple_host(int32_t token_id, float* out_2560, int32_t (&prev)[2]) {
     const auto& cfg = model_.config();
     constexpr int kNgram = 3;
     const int32_t eos = static_cast<int32_t>(cfg.ple_eos_token_id);
@@ -3741,15 +3813,15 @@ void UkaEngine::compute_ple_host(int32_t token_id, float* out_2560) {
     ctx[0] = token_id;
     bool cut = false;
     for (int s = 1; s < kNgram; ++s) {
-        int32_t t = cut ? -1 : ple_prev_[kNgram - 1 - s];
+        int32_t t = cut ? -1 : prev[kNgram - 1 - s];
         cut = cut || (t < 0) || (t == eos);
         ctx[s] = cut ? eos : t;
     }
     compute_ple_ctx(ctx, out_2560);
 
     // Advance 2-token history (oldest first)
-    ple_prev_[0] = ple_prev_[1];
-    ple_prev_[1] = token_id;
+    prev[0] = prev[1];
+    prev[1] = token_id;
 }
 
 bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string& err, bool force_m1) {
@@ -4043,6 +4115,452 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
         expert_global_.or_inplace(expert_pending_);
     }
     ++cur_pos_;
+    return true;
+}
+
+bool UkaEngine::supports_plain_batch() const {
+    return exl3_ && kv_int8_ && s_m1_router_history_ && w_output_.matrix.valid() &&
+           !use_host_sampling() && !has_speculator() && !dfly2_exporter_ &&
+           !expert_aware_ && !state_dump_enabled() && !std::getenv("UKA_PROF");
+}
+
+void UkaEngine::free_plain_batch() {
+    if (batch_.allocations.empty() && !batch_.host.host_ptr) return;
+    hipSetDevice(rt_.primary().id);
+    for (auto& slot : batch_slots_) {
+        for (void* ptr : slot.allocations) hipFree(ptr);
+        slot = SessionSlot{};
+    }
+    for (void* ptr : batch_.allocations) hipFree(ptr);
+    batch_.allocations.clear();
+    for (auto& event : batch_.route_ready) {
+        if (event) hipEventDestroy(event);
+        event = nullptr;
+    }
+    batch_.cold_mapped.free();
+    batch_.host.free();
+}
+
+bool UkaEngine::ensure_batch_slot(SessionSlot& slot, std::string& err) {
+    if (!slot.layers.empty()) return true;
+    const auto& cfg = model_.config();
+    const size_t kv = size_t(cfg.head_count_kv) * max_seq_ * cfg.key_length;
+    const size_t rec = size_t(cfg.ssm_time_step_rank) * cfg.ssm_state_size * cfg.ssm_state_size;
+    SessionSlot pending;
+    pending.layers.resize(layers_.size());
+    auto alloc = [&](auto*& ptr, size_t count) {
+        return alloc_vram(ptr, count, pending.allocations, err) &&
+               exl3_status(hipMemsetAsync(ptr, 0, count * sizeof(*ptr), rt_.primary_stream()), err);
+    };
+    auto allocate = [&] {
+        for (size_t l = 0; l < layers_.size(); ++l) {
+            auto& state = pending.layers[l];
+            if (!layers_[l].is_qsa) {
+                if (!alloc(state.gdn_state, rec) ||
+                    !alloc(state.gdn_conv, size_t(10240) * (cfg.ssm_conv_kernel - 1))) return false;
+                continue;
+            }
+            if (!alloc(state.key, kv) || !alloc(state.value, kv) ||
+                !alloc(state.key_scale, kv / 32) || !alloc(state.value_scale, kv / 32)) return false;
+            if (layers_[l].has_indexer &&
+                !alloc(state.index, size_t((max_seq_ + 3) / 4) * cfg.indexer_key_length)) return false;
+        }
+        return !ple_hist_dev_ || alloc(pending.ple_history, size_t(cfg.embedding_length) * cfg.hc_count * 9);
+    };
+    if (!allocate()) {
+        for (void* ptr : pending.allocations) hipFree(ptr);
+        return false;
+    }
+    slot = std::move(pending);
+    return true;
+}
+
+bool UkaEngine::reset_batch_slot(std::size_t slot_id, std::string& err) {
+    if (slot_id >= batch_slots_.size()) {
+        err = "Invalid plain batch slot";
+        return false;
+    }
+    auto& slot = batch_slots_[slot_id];
+    if (slot.allocations.empty()) return true;
+    if (!exl3_status(hipSetDevice(rt_.primary().id), err)) return false;
+    slot.needs_reset = true;
+    for (void*& ptr : slot.allocations) {
+        if (ptr && !exl3_status(hipFree(ptr), err)) return false;
+        ptr = nullptr;
+    }
+    slot = SessionSlot{};
+    return true;
+}
+
+bool UkaEngine::seed_batch_slot(std::size_t slot_id, std::string& err) {
+    if (!supports_plain_batch() || slot_id >= batch_slots_.size() || cur_pos_ <= 0) {
+        err = "Seeding a plain batch slot requires a committed EXL3 sequence and a valid slot";
+        return false;
+    }
+    auto& slot = batch_slots_[slot_id];
+    if (!exl3_status(hipSetDevice(rt_.primary().id), err) ||
+        !ensure_plain_batch_scratch(err) || !ensure_batch_slot(slot, err)) return false;
+
+    const auto ps = rt_.primary_stream();
+    const auto& cfg = model_.config();
+    const size_t kv = size_t(cfg.head_count_kv) * max_seq_ * cfg.key_length;
+    const size_t rec = size_t(cfg.ssm_time_step_rank) * cfg.ssm_state_size * cfg.ssm_state_size;
+    gdn_commit_wait(ps);
+    auto copy = [&](auto* dst, const auto* src, size_t count) {
+        return exl3_status(hipMemcpyAsync(dst, src, count * sizeof(*dst), hipMemcpyDeviceToDevice, ps), err);
+    };
+    auto copy_state = [&] {
+        for (size_t l = 0; l < layers_.size(); ++l) {
+            const auto& state = slot.layers[l];
+            if (state.gdn_state) {
+                if (!copy(state.gdn_state, gdn_state_base(l), rec) ||
+                    !copy(state.gdn_conv, gdn_conv_base(l), size_t(10240) * (cfg.ssm_conv_kernel - 1))) return false;
+                continue;
+            }
+            if (!copy(state.key, k_cache_q8_[l], kv) || !copy(state.value, v_cache_q8_[l], kv) ||
+                !copy(state.key_scale, k_scale_q8_[l], kv / 32) ||
+                !copy(state.value_scale, v_scale_q8_[l], kv / 32)) return false;
+            if (state.index && !copy(state.index, idx_k_cache_[l],
+                                     size_t((max_seq_ + 3) / 4) * cfg.indexer_key_length)) return false;
+        }
+        return !slot.ple_history ||
+               copy(slot.ple_history, ple_hist_dev_, size_t(cfg.embedding_length) * cfg.hc_count * 9);
+    };
+    slot.needs_reset = true;
+    const bool copied = copy_state();
+    if (!exl3_status(hipStreamSynchronize(ps), err) || !copied) return false;
+    slot.position = cur_pos_;
+    slot.ple_prev[0] = ple_prev_[0];
+    slot.ple_prev[1] = ple_prev_[1];
+    slot.index_valid = decode_index_valid_;
+    slot.needs_reset = false;
+    return true;
+}
+
+bool UkaEngine::ensure_plain_batch_cold(std::string& err) {
+    if (std::none_of(layers_.begin(), layers_.end(), [](const auto& lw) { return lw.m1_has_cold; })) return true;
+    const auto& cfg = model_.config();
+    const int h = cfg.embedding_length, k = cfg.expert_used_count;
+    constexpr size_t n = kPlainBatchSlots;
+    auto align = [](size_t bytes) { return (bytes + 63) & ~size_t(63); };
+    const size_t expert_bytes = align(size_t(k) * sizeof(Exl3Expert));
+    const size_t weight_bytes = align(size_t(k) * sizeof(float));
+    const size_t count_bytes = align(sizeof(int));
+    const size_t activation_bytes = align(size_t(h) * sizeof(__half));
+    const size_t stride = expert_bytes + weight_bytes + count_bytes + activation_bytes;
+    // Keep the output slab contiguous for one transfer after the layer's cold work.
+    const size_t output_bytes = n * size_t(h) * sizeof(__half);
+    if (!batch_.cold_mapped.alloc(n * stride + output_bytes, err)) return false;
+    auto map = [&](int device, auto& rows) {
+        void* mapped = nullptr;
+        if (!exl3_status(hipSetDevice(device), err) ||
+            !exl3_status(hipHostGetDevicePointer(&mapped, batch_.cold_mapped.host_ptr, 0), err)) return false;
+        auto* base = static_cast<uint8_t*>(mapped);
+        auto* output = reinterpret_cast<__half*>(base + n * stride);
+        for (size_t row = 0; row < n; ++row) {
+            auto* p = base + row * stride;
+            rows[row] = {
+                reinterpret_cast<Exl3Expert*>(p),
+                reinterpret_cast<float*>(p + expert_bytes),
+                reinterpret_cast<int*>(p + expert_bytes + weight_bytes),
+                reinterpret_cast<__half*>(p + expert_bytes + weight_bytes + count_bytes),
+                output + row * h
+            };
+        }
+        return true;
+    };
+    const bool mapped = map(rt_.primary().id, batch_.cold_primary) &&
+                        map(rt_.helper().id, batch_.cold_helper);
+    if (!exl3_status(hipSetDevice(rt_.primary().id), err) || !mapped) return false;
+    for (auto& event : batch_.route_ready) {
+        if (!exl3_status(hipEventCreateWithFlags(&event, hipEventDisableTiming | hipEventReleaseToSystem), err)) return false;
+    }
+    return true;
+}
+
+bool UkaEngine::dispatch_batch_experts(int layer, int row, const float* mixed,
+                                       const __half* activation, std::string& err) {
+    const auto& cfg = model_.config();
+    const auto& lw = layers_[layer];
+    const int h = cfg.embedding_length, f = cfg.expert_ffn_length, k = cfg.expert_used_count;
+    const auto ps = rt_.primary_stream();
+    auto& primary = batch_.cold_primary[row];
+    if (!exl3_status(launch_exl3_m1_route(dev0_ptr(s_router_ids_), dev0_ptr(s_router_w_), k, cfg.expert_count,
+            lw.m1_hot_slot, lw.m1_experts, d_m1_hot_, d_m1_hot_w_, d_m1_hot_count_,
+            lw.m1_has_cold ? primary.experts : dev0_ptr(exl3_cold_args_),
+            lw.m1_has_cold ? primary.weights : dev0_ptr(s_cold_w_),
+            lw.m1_has_cold ? primary.count : dev0_ptr(s_m1_cold_count_),
+            dev0_ptr(s_m1_router_history_) + size_t(layer) * k, ps), err)) return false;
+    if (lw.m1_has_cold) {
+        const auto hs = rt_.helper_stream();
+        kernels::launch_f32_to_fp16(mixed, primary.input, h, ps);
+        const auto ready = batch_.route_ready[row];
+        if (!exl3_status(hipEventRecord(ready, ps), err)) return false;
+        const auto& helper = batch_.cold_helper[row];
+        hipSetDevice(rt_.helper().id);
+        auto st = hipStreamWaitEvent(hs, ready, 0);
+        if (st == hipSuccess) {
+            st = launch_exl3_m1_experts(helper.experts, helper.weights, helper.count, k, h, f,
+                reinterpret_cast<const _Float16*>(helper.input), reinterpret_cast<_Float16*>(h8060_inter_),
+                reinterpret_cast<_Float16*>(helper.output), hs);
+        }
+        hipSetDevice(rt_.primary().id);
+        if (!exl3_status(st, err)) return false;
+    }
+    if (!exl3_status(launch_exl3_m1_experts(d_m1_hot_, d_m1_hot_w_, d_m1_hot_count_, k, h, f,
+            reinterpret_cast<const _Float16*>(activation), reinterpret_cast<_Float16*>(d_hot_inter_),
+            reinterpret_cast<_Float16*>(batch_.hot + row * h), ps), err)) return false;
+    return exl3_status(hipMemcpyAsync(batch_.flags + row, d_m1_hot_count_ + 1, sizeof(int),
+                                     hipMemcpyDeviceToDevice, ps), err);
+}
+
+bool UkaEngine::ensure_plain_batch_scratch(std::string& err) {
+    if (batch_.host.host_ptr) return true;
+    const auto& cfg = model_.config();
+    constexpr size_t n = kPlainBatchSlots;
+    const size_t h = cfg.embedding_length, f = cfg.expert_ffn_length, hc = cfg.hc_count;
+    const size_t attn_inner = std::max<size_t>(cfg.ssm_inner_size, size_t(cfg.head_count) * cfg.key_length);
+    const size_t query = size_t(cfg.head_count) * 2 * cfg.key_length;
+    const size_t kv = size_t(cfg.head_count_kv) * cfg.key_length;
+    auto alloc = [&](auto*& ptr, size_t count) { return alloc_vram(ptr, count, batch_.allocations, err); };
+    if (alloc(batch_.positions, n) && alloc(batch_.predictions, n) &&
+        alloc(batch_.residual, n * h * hc) && alloc(batch_.ple, n * h) &&
+        alloc(batch_.mixed, n * h) && alloc(batch_.inject, n * hc) &&
+        alloc(batch_.input, n * std::max({h, f, attn_inner})) &&
+        alloc(batch_.hot, n * h) && alloc(batch_.cold, n * h) && alloc(batch_.flags, n) &&
+        alloc(batch_.gate, n * f) && alloc(batch_.up, n * f) && alloc(batch_.shared_out, n * h) &&
+        alloc(batch_.attention[0], n * std::max<size_t>(10240, query)) &&
+        alloc(batch_.attention[1], n * std::max<size_t>(cfg.ssm_inner_size, kv)) &&
+        alloc(batch_.attention[2], n * kv) &&
+        alloc(batch_.ple_key, n * h * hc) && alloc(batch_.ple_value, n * h) &&
+        alloc(batch_.norm, n * hc * h) && alloc(batch_.low_rank, n * cfg.hc_low_rank) &&
+        alloc(batch_.gates, n * hc * h) && alloc(batch_.block_out, n * h) &&
+        alloc(batch_.router, n * cfg.expert_count) &&
+        batch_.host.alloc(n * (sizeof(int32_t) + h * sizeof(float)), err) &&
+        ensure_plain_batch_cold(err)) return true;
+    free_plain_batch();
+    return false;
+}
+
+void UkaEngine::record_hc_batch(const DeviceTensor& norm, const DeviceTensor& down,
+                                const DeviceTensor& up, const DeviceTensor& inject,
+                                int rows, hipStream_t ps) {
+    const auto& cfg = model_.config();
+    const int h = cfg.embedding_length, hc = cfg.hc_count, rank = cfg.hc_low_rank;
+    const int r = h * hc;
+    kernels::launch_rms_norm_grouped(batch_.residual, static_cast<const float*>(norm.ptr),
+                                    batch_.norm, h, rows * hc, hc, cfg.rms_eps, ps);
+    kernels::launch_gemv_batch(down.type, down.ptr, batch_.norm, batch_.low_rank, rank, r, rows, ps);
+    kernels::launch_gr_down_silu_batch(batch_.low_rank, rows, rank, hc, ps);
+    kernels::launch_gemv_batch(up.type, up.ptr, batch_.low_rank, batch_.gates, r, rank, rows, ps);
+    kernels::launch_gr_pre_gated_batch(batch_.norm, batch_.gates, batch_.mixed, rows, h, hc, ps);
+    kernels::launch_gemv_batch(inject.type, inject.ptr, batch_.norm, batch_.inject, hc, r, rows, ps);
+}
+
+bool UkaEngine::forward_batch_plain(const std::vector<BatchReq>& requests,
+                                    std::vector<int32_t>& next_tokens, std::string& err) {
+    if (!supports_plain_batch()) {
+        err = "Plain batch requires EXL3, INT8 KV and unpenalized greedy decode with the GPU router";
+        return false;
+    }
+    std::array<int, kPlainBatchSlots> positions{};
+    for (size_t i = 0; i < positions.size(); ++i) {
+        positions[i] = batch_slots_[i].needs_reset ? max_seq_ : batch_slots_[i].position;
+    }
+    if (!valid_plain_batch(requests, positions, max_seq_, tok_.vocab_size())) {
+        err = "Invalid plain batch request or slot requires reset";
+        return false;
+    }
+
+    const auto ps = rt_.primary_stream();
+    if (!exl3_status(hipSetDevice(rt_.primary().id), err) ||
+        !ensure_plain_batch_scratch(err)) return false;
+    for (const auto& req : requests) {
+        if (!ensure_batch_slot(batch_slots_[req.slot], err)) return false;
+    }
+    const auto& cfg = model_.config();
+    const int h = cfg.embedding_length, hc = cfg.hc_count, f = cfg.expert_ffn_length;
+    const size_t r = size_t(h) * hc;
+    const int n = static_cast<int>(requests.size());
+    auto* host_pos = static_cast<int32_t*>(batch_.host.host_ptr);
+    auto* host_ple = reinterpret_cast<float*>(host_pos + kPlainBatchSlots);
+
+    auto copy = [&](auto* dst, const auto* src, size_t count, hipMemcpyKind kind = hipMemcpyDeviceToDevice) {
+        return exl3_status(hipMemcpyAsync(dst, src, count * sizeof(*dst), kind, ps), err);
+    };
+    for (int row = 0; row < n; ++row) {
+        const auto& req = requests[row];
+        auto& slot = batch_slots_[req.slot];
+        // A failed submission may have partially advanced GPU state.
+        slot.needs_reset = true;
+        host_pos[row] = slot.position;
+        compute_ple_host(req.token_id, host_ple + row * h, slot.ple_prev);
+    }
+    auto run = [&] {
+        if (!copy(batch_.positions, host_pos, n, hipMemcpyHostToDevice) ||
+            !copy(batch_.ple, host_ple, n * h, hipMemcpyHostToDevice)) return false;
+        for (int row = 0; row < n; ++row) {
+            launch_exl3_embed(static_cast<const uint16_t*>(w_token_embd_.ptr) +
+                                  size_t(requests[row].token_id) * h,
+                              batch_.residual + row * r, h, hc, ps);
+        }
+        for (int l = 0; l < static_cast<int>(layers_.size()); ++l) {
+            const auto& lw = layers_[l];
+            const auto& gate = lw.ffn_gate_shexp.matrix;
+            const auto& up = lw.ffn_up_shexp.matrix;
+            const auto& down = lw.ffn_down_shexp.matrix;
+            const bool share = n > 1 && gate.valid() && up.valid() && down.valid();
+            const auto& attn_q = lw.is_qsa ? lw.attn_q.matrix : lw.attn_qkv.matrix;
+            const auto& attn_k = lw.is_qsa ? lw.attn_k.matrix : lw.attn_gate.matrix;
+            const auto& attn_v = lw.attn_v.matrix;
+            const bool share_attn = n > 1 && attn_q.valid() && attn_k.valid() &&
+                                    (!lw.is_qsa || attn_v.valid());
+            const auto& attn_out = lw.is_qsa ? lw.attn_output.matrix : lw.ssm_out.matrix;
+            const bool share_hc = share && share_attn && attn_out.valid() &&
+                lw.hc_attn_down.type == TensorType::BF16 && lw.hc_attn_up.type == TensorType::BF16 &&
+                lw.hc_attn_inject.type == TensorType::F32 &&
+                lw.hc_ffn_down.type == TensorType::BF16 && lw.hc_ffn_up.type == TensorType::BF16 &&
+                lw.hc_ffn_inject.type == TensorType::F32 && lw.ffn_gate_inp.type == TensorType::F32;
+            // Rows share weights but keep their token positions and recurrent state.
+            // Finish this layer for all active slots before advancing any slot.
+            auto* input = reinterpret_cast<_Float16*>(batch_.input);
+            auto project_rows = [&](const Exl3Matrix& weights, float* output) {
+                return exl3_status(launch_exl3_gemv_f16(weights, input, output, input, n, ps), err);
+            };
+            if (share_attn) {
+                const bool share_ple = lw.has_ple && lw.ple_key.type == TensorType::BF16 &&
+                                       lw.ple_value.type == TensorType::BF16;
+                if (share_ple) {
+                    kernels::launch_gemv_batch(lw.ple_key.type, lw.ple_key.ptr, batch_.ple,
+                        batch_.ple_key, static_cast<int>(r), h, n, ps);
+                    kernels::launch_gemv_batch(lw.ple_value.type, lw.ple_value.ptr, batch_.ple,
+                        batch_.ple_value, h, h, n, ps);
+                }
+                for (int row = 0; row < n; ++row) {
+                    const auto& slot = batch_slots_[requests[row].slot];
+                    record_attention_input(l, ps, batch_.residual + row * r, batch_.ple + row * h,
+                        slot.ple_history, share_ple ? batch_.ple_key + row * r : nullptr,
+                        share_ple ? batch_.ple_value + row * h : nullptr, share_hc);
+                    if (!share_hc &&
+                        (!copy(batch_.inject + row * hc, d_inject_, hc) ||
+                         !copy(batch_.mixed + row * h, d_mixed_, h))) return false;
+                }
+                if (share_hc) record_hc_batch(lw.hc_attn_norm, lw.hc_attn_down, lw.hc_attn_up,
+                                               lw.hc_attn_inject, n, ps);
+                kernels::launch_f32_to_fp16(batch_.mixed, batch_.input, n * h, ps);
+                if (!project_rows(attn_q, batch_.attention[0]) ||
+                    !project_rows(attn_k, batch_.attention[1]) ||
+                    (lw.is_qsa && !project_rows(attn_v, batch_.attention[2]))) return false;
+            }
+
+            auto attention = [&](int row, bool defer_projection) {
+                const auto& slot = batch_slots_[requests[row].slot];
+                const bool sparse = decode_index_enabled_ && slot.index_valid && lw.has_indexer &&
+                                    unsigned(slot.position + 1) > cfg.indexer_top_k;
+                const AttentionInputs projected{
+                    batch_.mixed + row * h,
+                    batch_.attention[0] + row * attn_q.rows,
+                    batch_.attention[1] + row * attn_k.rows,
+                    lw.is_qsa ? batch_.attention[2] + row * attn_v.rows : nullptr,
+                    batch_.inject + row * hc
+                };
+                auto* residual = batch_.residual + row * r;
+                if (defer_projection) {
+                    record_attention(l, ps, sparse, true, &slot, batch_.positions + row, &projected, true);
+                    kernels::launch_f32_to_fp16(lw.is_qsa ? d_attn_out_ : d_y_,
+                        batch_.input + row * attn_out.cols, attn_out.cols, ps);
+                } else {
+                    record_layer_pre(l, ps, sparse, true, &slot, batch_.positions + row,
+                                     residual, batch_.ple + row * h, share_attn ? &projected : nullptr);
+                }
+            };
+            if (share_hc) {
+                for (int row = 0; row < n; ++row) {
+                    attention(row, true);
+                }
+                if (!project_rows(attn_out, batch_.block_out)) return false;
+                kernels::launch_gr_write_batch(batch_.residual, batch_.block_out, batch_.inject, n, h, hc, ps);
+                record_hc_batch(lw.hc_ffn_norm, lw.hc_ffn_down, lw.hc_ffn_up, lw.hc_ffn_inject, n, ps);
+                kernels::launch_gemv_batch(lw.ffn_gate_inp.type, lw.ffn_gate_inp.ptr, batch_.mixed,
+                    batch_.router, cfg.expert_count, h, n, ps);
+            }
+
+            if (share_hc) kernels::launch_f32_to_fp16(batch_.mixed, batch_.input, n * h, ps);
+            for (int row = 0; row < n; ++row) {
+                if (share_hc) {
+                    record_router(l, ps, true, true, batch_.router + row * cfg.expert_count);
+                } else {
+                    attention(row, false);
+                }
+                if (!share) {
+                    if (!run_exl3_m1_gpu(l, err, batch_.residual + row * r)) return false;
+                    continue;
+                }
+                if (!share_hc &&
+                    (!copy(batch_.mixed + row * h, d_mixed_, h) ||
+                     !copy(batch_.inject + row * hc, d_inject_, hc) ||
+                     !copy(batch_.input + row * h, d_x_fp16_, h))) return false;
+                if (!dispatch_batch_experts(l, row, batch_.mixed + row * h,
+                                            batch_.input + row * h, err)) return false;
+            }
+            if (!share) continue;
+
+            // Each helper row owns its mailbox until the layer-wide wait.
+            // Shared expert work can run on the primary while the helper drains.
+            if (lw.m1_has_cold) {
+                hipSetDevice(rt_.helper().id);
+                const auto status = hipEventRecord(ev_helper_, rt_.helper_stream());
+                hipSetDevice(rt_.primary().id);
+                if (!exl3_status(status, err)) return false;
+            }
+            // The split count and per-row reductions match single-token EXL3 GEMV.
+            if (!project_rows(gate, batch_.gate) || !project_rows(up, batch_.up)) return false;
+            kernels::launch_swiglu(batch_.gate, batch_.up, batch_.gate, n * f, ps);
+            kernels::launch_f32_to_fp16(batch_.gate, batch_.input, n * f, ps);
+            if (!project_rows(down, batch_.shared_out)) return false;
+            for (int row = 0; row < n; ++row) {
+                kernels::launch_shared_gate_scale(batch_.mixed + row * h,
+                    static_cast<const float*>(lw.ffn_gate_inp_shexp.ptr), batch_.shared_out + row * h, h, ps);
+            }
+            if (lw.m1_has_cold &&
+                (!exl3_status(hipStreamWaitEvent(ps, ev_helper_, 0), err) ||
+                 !copy(batch_.cold, batch_.cold_primary[0].output, n * h))) return false;
+            kernels::launch_moe_combine_and_gr_write_batch(batch_.shared_out, batch_.hot, batch_.cold,
+                batch_.flags, batch_.inject, batch_.residual, n, h, hc, ps);
+        }
+        for (int row = 0; row < n; ++row) {
+            record_final_hc(ps, batch_.residual + row * r);
+            kernels::launch_f32_to_fp16(d_mixed_, batch_.input + row * h, h, ps);
+        }
+        const auto* input = reinterpret_cast<const _Float16*>(batch_.input);
+        const auto status = lmhead_decode_fused()
+            ? launch_exl3_lmhead_argmax(w_output_.matrix, input, n, d_ban_mask_, ban_penalty_,
+                                      nullptr, 1.0f, batch_.predictions, ps)
+            : hipErrorNotSupported;
+        if (status == hipErrorNotSupported) {
+            for (int row = 0; row < n; ++row) {
+                if (!exl3_status(launch_exl3_gemv_f16(w_output_.matrix, input + row * h, d_logits_,
+                        reinterpret_cast<_Float16*>(exl3_input_), 1, ps), err)) return false;
+                kernels::launch_argmax_f32(d_logits_, static_cast<int>(tok_.vocab_size()),
+                    batch_.predictions + row, ps, d_ban_mask_, ban_penalty_);
+            }
+        } else if (!exl3_status(status, err)) {
+            return false;
+        }
+        return copy(host_pos, batch_.predictions, n, hipMemcpyDeviceToHost) &&
+               exl3_status(hipStreamSynchronize(ps), err);
+    };
+    if (!run()) {
+        hipStreamSynchronize(ps);
+        if (rt_.has_helper()) hipStreamSynchronize(rt_.helper_stream());
+        return false;
+    }
+    next_tokens.assign(host_pos, host_pos + n);
+    for (const auto& req : requests) {
+        auto& slot = batch_slots_[req.slot];
+        slot.needs_reset = false;
+        ++slot.position;
+    }
     return true;
 }
 
