@@ -8837,7 +8837,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         return true;
     };
     auto dense_mm = [&](const DeviceTensor& w, const float* x, float* y, int rows, int cols) {
-        kernels::launch_gemv_batch(w.type, w.ptr, x, y, rows, cols, N, ps);
+        kernels::launch_gemm(w.type, w.ptr, x, y, N, rows, cols, ps);
     };
     // Projection dispatch shared by the tree body: EXL3 keeps the decode-identical
     // fp16 Trellis GEMV path; GGUF uses the quantized dense kernels on the f32 row.
@@ -9199,6 +9199,10 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                     v_gdn_gate_[l], v_gdn_beta_[l], vb_gdn_ctr_,
                     N, gdn_width_, h_k, h_v, eps, ps);
             } else if (use_treewy) {
+                kernels::launch_treewy_conv(spec,
+                    parity_pool_ ? gdn_conv_base(l) : gdn_conv_state_[l],
+                    v_gdn_qkv_[l], static_cast<const float*>(lw.ssm_conv1d.ptr),
+                    v_gdn_h_[l], eps, ps, h_v);
                 float* tw_u = v_gdn_exp_[l];
                 float* tw_scratch = tw_u + size_t(N) * V;
                 kernels::launch_treewy_gdn_verify(spec, v_gdn_h_[l], v_gdn_gate_[l], v_gdn_beta_[l],
@@ -9215,11 +9219,6 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                                                      static_cast<const float*>(lw.ssm_conv1d.ptr),
                                                      vb_h_ + size_t(n) * gdn_width_, gdn_width_, h_k, Sd_l, eps, ps);
                 }
-            } else if (use_treewy) {
-                kernels::launch_treewy_conv(spec,
-                    parity_pool_ ? gdn_conv_base(l) : gdn_conv_state_[l],
-                    v_gdn_qkv_[l], static_cast<const float*>(lw.ssm_conv1d.ptr),
-                    v_gdn_h_[l], eps, ps, h_v);
             } else {
                 kernels::launch_gdn_conv_silu_l2_tree(
                     parity_pool_ ? gdn_conv_base(l) : gdn_conv_state_[l],
@@ -9415,15 +9414,15 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                 hipSetDevice(rt_.helper().id);
                 hipMemsetAsync(vc_out_f32_, 0, size_t(N) * H * sizeof(float), hs);
                 kernels::launch_grouped_moe_experts_t4_q8_1(
-                    lw.exp_gate_type, to_d1(vs_cgate_),
-                    lw.exp_up_type,   to_d1(vs_cup_),
-                    lw.exp_down_type, to_d1(vs_cdown_),
-                    to_d1(vs_coff_), to_d1(vs_ctok_), to_d1(vs_cw_),
-                    to_d1(vs_x_q8_1_), to_d1(vs_x_fp16_), vc_inter_, vc_out_f32_,
+                    lw.exp_gate_type, v_to_d1(vs_cgate_),
+                    lw.exp_up_type,   v_to_d1(vs_cup_),
+                    lw.exp_down_type, v_to_d1(vs_cdown_),
+                    v_to_d1(vs_coff_), v_to_d1(vs_ctok_), v_to_d1(vs_cw_),
+                    v_to_d1(vs_x_q8_1_), v_to_d1(vs_x_fp16_), vc_inter_, vc_out_f32_,
                     n_cold_g, H, FFN, hs);
                 int8_t* vs_cold_q8 = reinterpret_cast<int8_t*>(vs_cold_fp16_);
                 __half* vs_cold_sc = reinterpret_cast<__half*>(vs_cold_q8 + size_t(N) * H);
-                kernels::launch_f32_to_q8_32_batch(vc_out_f32_, to_d1(vs_cold_q8), to_d1(vs_cold_sc), N * H, hs);
+                kernels::launch_f32_to_q8_32_batch(vc_out_f32_, v_to_d1(vs_cold_q8), v_to_d1(vs_cold_sc), N * H, hs);
                 const uint32_t sync_seq = ++helper_sync_seq_;
                 hipStreamWriteValue32(hs, dev1_ptr(s_sync_flag_), sync_seq, 0);
                 hipSetDevice(rt_.primary().id);
@@ -9444,7 +9443,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                 hipStreamWaitValue32(ps, dev0_ptr(s_sync_flag_), helper_sync_seq_, hipStreamWaitValueGte);
                 int8_t* vs_cold_q8 = reinterpret_cast<int8_t*>(vs_cold_fp16_);
                 __half* vs_cold_sc = reinterpret_cast<__half*>(vs_cold_q8 + size_t(N) * H);
-                kernels::launch_q8_32_add_to_fp32(vb_sh_out_, to_d0(vs_cold_q8), to_d0(vs_cold_sc), N * H, ps);
+                kernels::launch_q8_32_add_to_fp32(vb_sh_out_, v_to_d0(vs_cold_q8), v_to_d0(vs_cold_sc), N * H, ps);
             }
             kernels::launch_gr_write_batch(vb_R_, vb_sh_out_, vb_inj_, N, H, hc, ps);
         } else {
@@ -9854,7 +9853,7 @@ void UkaEngine::commit_tree_state(const TreeSpec& spec, int n_keep, int pos0, hi
 bool UkaEngine::calibrate_tree_evict(const std::vector<int32_t>& context, std::string& err) {
     const auto set = tree_evict_set();
     const auto budgets = tree_evict_verify_nodes(set);
-    const int draft_depth = budgets.back() - 1;
+    const int draft_depth = std::min(budgets.back() - 1, dflash2_.max_draft_tokens());
     const bool short_grid = context.size() == 8192;
     const bool long_grid = set == TreeEvictSet::Compact &&
         (context.size() == 16384 || context.size() == 32768 ||
@@ -9898,14 +9897,15 @@ bool UkaEngine::calibrate_tree_evict(const std::vector<int32_t>& context, std::s
                 if (!dflash2_.draft_marginals(draft_depth, ctx, anchor, &tokens[0][0], &probs[0][0], stream, err))
                     return false;
                 DForkCands cands[kMaxVerifyT - 1];
-                for (int d = 0; d < nodes - 1; ++d) {
+                const int depth_limit = std::min(nodes - 1, draft_depth);
+                for (int d = 0; d < depth_limit; ++d) {
                     cands[d].n = kMaxBranch;
                     std::copy_n(tokens[d], kMaxBranch, cands[d].toks);
                     std::copy_n(probs[d], kMaxBranch, cands[d].probs);
                 }
                 builder.params_mut().max_nodes = nodes - 1;
                 TreeSpec spec;
-                builder.build(anchor, ctx, cands, nodes - 1, spec);
+                builder.build(anchor, ctx, cands, depth_limit, spec);
                 if (spec.n_nodes != nodes) { err = "Tree calibration did not fill the node budget"; return false; }
                 const auto before_verify = Clock::now();
                 if (!verify_tree_exl3(spec, predictions, err)) return false;
