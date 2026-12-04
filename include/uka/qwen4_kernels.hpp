@@ -526,6 +526,30 @@ void launch_fused_experts_r9700_q8_1(
     int k_hot,
     hipStream_t stream);
 
+// Device-dispatched all-hot MoE: router ids/weights and the hot-slot table stay
+// on device, so decode does not need a per-layer host synchronization.
+void launch_fused_experts_r9700_device(
+    TensorType gate_type,
+    TensorType up_type,
+    TensorType down_type,
+    const void* hot_gate_base,
+    const void* hot_up_base,
+    const void* hot_down_base,
+    size_t gate_stride,
+    size_t up_stride,
+    size_t down_stride,
+    const int32_t* hot_slot,
+    const int32_t* router_ids,
+    const float* router_w,
+    const BlockQ8_1* x_q8_vram,
+    const __half* x_fp16_vram,
+    float* inter_buf,
+    __half* out_fp16,
+    int H,
+    int FFN,
+    int k_hot,
+    hipStream_t stream);
+
 void launch_fused_cold_moe_generic_q8_1(
     TensorType gate_type, const void* W_gate_exps,
     TensorType up_type,   const void* W_up_exps,

@@ -112,7 +112,7 @@ __device__ __forceinline__ float dot_q4_k_vec_w32(const BlockQ4_K* __restrict__ 
         uint8_t sc0, m0, sc1, m1;
         get_scale_min_k4(2 * p,     blk.scales, sc0, m0);
         get_scale_min_k4(2 * p + 1, blk.scales, sc1, m1);
-        const uint4 raw = reinterpret_cast<const uint4*>(blk.qs)[q16];
+        const uint4 raw = UKA_RDNA4_WEIGHT_LOAD(reinterpret_cast<const uint4*>(blk.qs) + q16);
         const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
         const int base_k = b << 8;
         float s0 = 0.0f, s1 = 0.0f, sx0 = 0.0f, sx1 = 0.0f;
@@ -149,7 +149,7 @@ __device__ __forceinline__ float dot_q5_1_vec_w32(const BlockQ5_1* __restrict__ 
         const float d = fp16_bits_to_f32(blk.d);
         const float m = fp16_bits_to_f32(blk.m);
         const uint32_t qh = *reinterpret_cast<const uint32_t*>(blk.qh);
-        const uint32_t qs4 = reinterpret_cast<const uint32_t*>(blk.qs)[q4];
+        const uint32_t qs4 = UKA_RDNA4_WEIGHT_LOAD(reinterpret_cast<const uint32_t*>(blk.qs) + q4);
         const int base_k = b << 5;
         const float4 x0 = lx4(base_k + off);
         const float4 x1 = lx4(base_k + 16 + off);
@@ -178,7 +178,7 @@ __device__ __forceinline__ float dot_q8_0_vec_w32(const BlockQ8_0* __restrict__ 
     for (int b = sub; b < nb; b += 8) {
         const BlockQ8_0& blk = row[b];
         const float d = fp16_bits_to_f32(blk.d);
-        const uint2 raw = *reinterpret_cast<const uint2*>(blk.qs + q8);
+        const uint2 raw = UKA_RDNA4_WEIGHT_LOAD(reinterpret_cast<const uint2*>(blk.qs + q8));
         const int8_t* qp = reinterpret_cast<const int8_t*>(&raw);
         const int base_k = b << 5;
         const float4 x0 = lx4(base_k + q8);
@@ -294,13 +294,28 @@ __global__ void gemv_f32_small_n_kernel(const float* __restrict__ W, const float
     const float4* x4 = reinterpret_cast<const float4*>(x);
 
     float acc = 0.0f;
-    for (int k = tid; k < K4; k += 256) {
-        const float4 wv = r4[k];
-        const float4 xv = x4[k];
-        acc = fmaf(wv.x, xv.x, acc);
-        acc = fmaf(wv.y, xv.y, acc);
-        acc = fmaf(wv.z, xv.z, acc);
-        acc = fmaf(wv.w, xv.w, acc);
+    // Router-scale rows have exactly two 256-thread slices; issue both loads
+    // before the dependent FMA chain while preserving the chain order exactly.
+    for (int k = tid; k < K4; k += 512) {
+        const int k1 = k + 256;
+        const float4 wv0 = UKA_RDNA4_WEIGHT_LOAD(r4 + k);
+        const float4 xv0 = x4[k];
+        const bool has1 = k1 < K4;
+        float4 wv1 = wv0, xv1 = xv0;
+        if (has1) {
+            wv1 = UKA_RDNA4_WEIGHT_LOAD(r4 + k1);
+            xv1 = x4[k1];
+        }
+        acc = fmaf(wv0.x, xv0.x, acc);
+        acc = fmaf(wv0.y, xv0.y, acc);
+        acc = fmaf(wv0.z, xv0.z, acc);
+        acc = fmaf(wv0.w, xv0.w, acc);
+        if (has1) {
+            acc = fmaf(wv1.x, xv1.x, acc);
+            acc = fmaf(wv1.y, xv1.y, acc);
+            acc = fmaf(wv1.z, xv1.z, acc);
+            acc = fmaf(wv1.w, xv1.w, acc);
+        }
     }
     acc = wave32_sum(acc);
     if (lane == 0) s_wave[wave] = acc;
@@ -309,6 +324,54 @@ __global__ void gemv_f32_small_n_kernel(const float* __restrict__ W, const float
         float v = (lane < 8) ? s_wave[lane] : 0.0f;
         v = wave32_sum(v);
         if (lane == 0) y[row] = v;
+    }
+}
+
+// Row-blocked F32 small-N GEMV. Activation vector loads are reused across
+// independent rows; every row keeps the exact k-order and reduction tree of
+// gemv_f32_small_n_kernel.
+template <int RROWS>
+__global__ void gemv_f32_small_n_rows_kernel(const float* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int N, int K) {
+    __shared__ float s_wave[RROWS][8];
+    const int row0 = blockIdx.x * RROWS;
+    const int tid  = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    if (row0 >= N) return;
+    const int K4 = K >> 2;
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    float acc[RROWS];
+    #pragma unroll
+    for (int r = 0; r < RROWS; ++r) acc[r] = 0.0f;
+    for (int k = tid; k < K4; k += 256) {
+        const float4 xv = x4[k];
+        #pragma unroll
+        for (int r = 0; r < RROWS; ++r) {
+            const int row = row0 + r;
+            if (row >= N) continue;
+            const float4* r4 = reinterpret_cast<const float4*>(W + static_cast<size_t>(row) * K);
+            const float4 wv = UKA_RDNA4_WEIGHT_LOAD(r4 + k);
+            acc[r] = fmaf(wv.x, xv.x, acc[r]);
+            acc[r] = fmaf(wv.y, xv.y, acc[r]);
+            acc[r] = fmaf(wv.z, xv.z, acc[r]);
+            acc[r] = fmaf(wv.w, xv.w, acc[r]);
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < RROWS; ++r) acc[r] = wave32_sum(acc[r]);
+    if (lane == 0) {
+        #pragma unroll
+        for (int r = 0; r < RROWS; ++r) s_wave[r][wave] = acc[r];
+    }
+    __syncthreads();
+    if (wave == 0) {
+        #pragma unroll
+        for (int r = 0; r < RROWS; ++r) {
+            float v = (lane < 8) ? s_wave[r][lane] : 0.0f;
+            v = wave32_sum(v);
+            const int row = row0 + r;
+            if (lane == 0 && row < N) y[row] = v;
+        }
     }
 }
 
@@ -359,7 +422,7 @@ __global__ void gemv_f32_kernel(const float* __restrict__ W, const float* __rest
     const float4* x4 = reinterpret_cast<const float4*>(x);
     float acc = 0.0f;
     for (int k = lane; k < K4; k += 32) {
-        const float4 wv = r4[k];
+        const float4 wv = UKA_RDNA4_WEIGHT_LOAD(r4 + k);
         const float4 xv = x4[k];
         acc = fmaf(wv.x, xv.x, acc);
         acc = fmaf(wv.y, xv.y, acc);
@@ -447,7 +510,7 @@ __global__ void gemv_f32_small_n_batch_kernel(const float* __restrict__ W, const
     float acc[Rows ? Rows : 16];
     for (int t = 0; t < T; ++t) acc[t] = 0.0f;
     for (int k = tid; k < K4; k += 256) {
-        const float4 wv = r4[k];
+        const float4 wv = UKA_RDNA4_WEIGHT_LOAD(r4 + k);
         for (int t = 0; t < T; ++t) {
             const float4 xv = x4[size_t(t) * K4 + k];
             acc[t] = fmaf(wv.x, xv.x, acc[t]);
@@ -1970,7 +2033,7 @@ __global__ void hc_down_silu_q8_0_kernel(
     for (int b = wave * 8 + sub; b < nb; b += 64) {
         const BlockQ8_0& blk = row_ptr[b];
         const float d = fp16_bits_to_f32(blk.d);
-        const uint2 raw = *reinterpret_cast<const uint2*>(blk.qs + q8);
+        const uint2 raw = UKA_RDNA4_WEIGHT_LOAD(reinterpret_cast<const uint2*>(blk.qs + q8));
         const int8_t* qp = reinterpret_cast<const int8_t*>(&raw);
         const int base_k = b << 5;
         const float4 x0 = load_x4_f32_op(xn, base_k + q8);
@@ -2569,7 +2632,12 @@ void launch_gemv(TensorType type, const void* W, const float* x, float* y, int N
                 hipLaunchKernelGGL(gemv_f32_router_kernel, dim3(N), dim3(128), 0, stream,
                                    static_cast<const float*>(W), x, y);
             } else if (N <= 512 && (K & 3) == 0) {
-                hipLaunchKernelGGL(gemv_f32_small_n_kernel, dim3(N), dim3(256), 0, stream, static_cast<const float*>(W), x, y, N, K);
+                if (N >= 128) {
+                    hipLaunchKernelGGL(gemv_f32_small_n_rows_kernel<4>, dim3((N + 3) / 4), dim3(256), 0, stream,
+                                       static_cast<const float*>(W), x, y, N, K);
+                } else {
+                    hipLaunchKernelGGL(gemv_f32_small_n_kernel, dim3(N), dim3(256), 0, stream, static_cast<const float*>(W), x, y, N, K);
+                }
             } else {
                 hipLaunchKernelGGL(gemv_f32_kernel, grid, block, 0, stream, static_cast<const float*>(W), x, y, N, K);
             }
@@ -3100,7 +3168,7 @@ __device__ __forceinline__ float dot_q4_k_q8_1_w32(
         const BlockQ8_1& xb0 = x_q8[(b << 3) + (p << 1)];
         const BlockQ8_1& xb1 = x_q8[(b << 3) + (p << 1) + 1];
 
-        const uint4 raw = reinterpret_cast<const uint4*>(blk.qs)[q16];
+        const uint4 raw = UKA_RDNA4_WEIGHT_LOAD(reinterpret_cast<const uint4*>(blk.qs) + q16);
         const uint4 x0  = *reinterpret_cast<const uint4*>(xb0.qs + h);
         const uint4 x1  = *reinterpret_cast<const uint4*>(xb1.qs + h);
 
@@ -3147,7 +3215,7 @@ __global__ void hc_down_silu_inject_q8_0_kernel(
         for (int b = wave * 8 + sub; b < nb; b += 64) {
             const BlockQ8_0& blk = row_ptr[b];
             const float d = fp16_bits_to_f32(blk.d);
-            const uint2 raw = *reinterpret_cast<const uint2*>(blk.qs + q8);
+            const uint2 raw = UKA_RDNA4_WEIGHT_LOAD(reinterpret_cast<const uint2*>(blk.qs + q8));
             const int8_t* qp = reinterpret_cast<const int8_t*>(&raw);
             const int base_k = b << 5;
             const float4 x0 = load_x4_f32_op(xn_f32, base_k + q8);
@@ -3174,7 +3242,7 @@ __global__ void hc_down_silu_inject_q8_0_kernel(
         const float4* x4 = reinterpret_cast<const float4*>(xn_f32);
         float acc = 0.0f;
         for (int k = tid; k < K4; k += 256) {
-            const float4 wv = r4[k];
+            const float4 wv = UKA_RDNA4_WEIGHT_LOAD(r4 + k);
             const float4 xv = x4[k];
             acc = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, acc))));
         }
@@ -3217,6 +3285,139 @@ __global__ void hot_moe_stage1_q4k_q8_1_kernel(
     float g = dot_q4_k_q8_1_w32(static_cast<const BlockQ4_K*>(args.gate[e]) + off, x_q8, nb, lane);
     float u = dot_q4_k_q8_1_w32(static_cast<const BlockQ4_K*>(args.up[e])   + off, x_q8, nb, lane);
     if (lane == 0) inter[static_cast<size_t>(e) * FFN + row] = silu_f(g) * u;
+}
+
+
+// Device-dispatched all-hot MoE. Unlike the host-dispatched kernels above,
+// router selection is read on device and the selected expert is mapped through
+// the resident hot-slot table. Arithmetic order per expert row is unchanged.
+__device__ __forceinline__ size_t moe_row_bytes(TensorType t, int K) {
+    if (t == TensorType::Q4_K)   return size_t(K >> 8) * sizeof(BlockQ4_K);
+    if (t == TensorType::Q5_K)   return size_t(K >> 8) * sizeof(BlockQ5_K);
+    if (t == TensorType::IQ4_XS) return size_t(K >> 8) * sizeof(BlockIQ4_XS);
+    if (t == TensorType::Q5_1)   return size_t(K >> 5) * sizeof(BlockQ5_1);
+    if (t == TensorType::Q8_0)   return size_t(K >> 5) * sizeof(BlockQ8_0);
+    return size_t(K >> 8) * kQ6KBlockBytes;
+}
+
+template <TensorType T>
+__device__ __forceinline__ const uint8_t* moe_row_ptr(
+    const uint8_t* base, size_t expert_stride, int slot, int row, int K) {
+    return base + size_t(slot) * expert_stride + size_t(row) * moe_row_bytes(T, K);
+}
+
+template <TensorType GateT, TensorType UpT>
+__global__ void hot_moe_device_stage1_kernel(
+    const uint8_t* __restrict__ W_gate,
+    const uint8_t* __restrict__ W_up,
+    size_t gate_stride,
+    size_t up_stride,
+    const int32_t* __restrict__ hot_slot,
+    const int32_t* __restrict__ router_ids,
+    const __half* __restrict__ x_fp16,
+    float* __restrict__ inter,
+    int H,
+    int FFN,
+    int k_hot) {
+    const int row = blockIdx.x * kMoEWaves + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int e = blockIdx.y;
+    if (row >= FFN || e >= k_hot) return;
+
+    const int eid = router_ids[e];
+    const int slot = hot_slot ? hot_slot[eid] : eid;
+    const int nb = H >> 8;
+    auto lx  = [x_fp16](int i) { return __half2float(x_fp16[i]); };
+    auto lx4 = [x_fp16](int i) { return load_x4_fp16_op(x_fp16, i); };
+    const uint8_t* gp = moe_row_ptr<GateT>(W_gate, gate_stride, slot, row, H);
+    const uint8_t* up = moe_row_ptr<UpT>(W_up, up_stride, slot, row, H);
+    float g = 0.0f, u = 0.0f;
+    if constexpr (GateT == TensorType::Q4_K) {
+        g = dot_q4_k_vec_w32(reinterpret_cast<const BlockQ4_K*>(gp), lx4, nb, lane);
+    } else if constexpr (GateT == TensorType::Q5_K) {
+        g = dot_q5_k_w32(reinterpret_cast<const BlockQ5_K*>(gp), lx, nb, lane);
+    } else if constexpr (GateT == TensorType::IQ4_XS) {
+        g = dot_iq4_xs_w32(reinterpret_cast<const BlockIQ4_XS*>(gp), lx, nb, lane);
+    } else {
+        g = wave32_sum(dot_q6_k_lane(gp, lx, nb, lane));
+    }
+    if constexpr (UpT == TensorType::Q4_K) {
+        u = dot_q4_k_vec_w32(reinterpret_cast<const BlockQ4_K*>(up), lx4, nb, lane);
+    } else if constexpr (UpT == TensorType::Q5_K) {
+        u = dot_q5_k_w32(reinterpret_cast<const BlockQ5_K*>(up), lx, nb, lane);
+    } else if constexpr (UpT == TensorType::IQ4_XS) {
+        u = dot_iq4_xs_w32(reinterpret_cast<const BlockIQ4_XS*>(up), lx, nb, lane);
+    } else {
+        u = wave32_sum(dot_q6_k_lane(up, lx, nb, lane));
+    }
+    if (lane == 0) inter[static_cast<size_t>(e) * FFN + row] = silu_f(g) * u;
+}
+
+__global__ void hot_moe_device_stage1_q4k_q8_1_kernel(
+    const BlockQ4_K* __restrict__ W_gate,
+    const BlockQ4_K* __restrict__ W_up,
+    size_t gate_stride,
+    size_t up_stride,
+    const int32_t* __restrict__ hot_slot,
+    const int32_t* __restrict__ router_ids,
+    const BlockQ8_1* __restrict__ x_q8,
+    float* __restrict__ inter,
+    int H,
+    int FFN,
+    int k_hot) {
+    const int row  = blockIdx.x * kMoEWaves + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int e    = blockIdx.y;
+    if (row >= FFN || e >= k_hot) return;
+    const int eid = router_ids[e];
+    const int slot = hot_slot ? hot_slot[eid] : eid;
+    const int nb = H >> 8;
+    const uint8_t* gp = moe_row_ptr<TensorType::Q4_K>(reinterpret_cast<const uint8_t*>(W_gate), gate_stride, slot, row, H);
+    const uint8_t* up = moe_row_ptr<TensorType::Q4_K>(reinterpret_cast<const uint8_t*>(W_up), up_stride, slot, row, H);
+    float g = dot_q4_k_q8_1_w32(reinterpret_cast<const BlockQ4_K*>(gp), x_q8, nb, lane);
+    float u = dot_q4_k_q8_1_w32(reinterpret_cast<const BlockQ4_K*>(up), x_q8, nb, lane);
+    if (lane == 0) inter[static_cast<size_t>(e) * FFN + row] = silu_f(g) * u;
+}
+
+template <TensorType DownT>
+__global__ void hot_moe_device_stage2_kernel(
+    const uint8_t* __restrict__ W_down,
+    size_t down_stride,
+    const int32_t* __restrict__ hot_slot,
+    const int32_t* __restrict__ router_ids,
+    const float* __restrict__ router_w,
+    const float* __restrict__ inter,
+    __half* __restrict__ out_fp16,
+    int H,
+    int FFN,
+    int k_hot) {
+    const int row = blockIdx.x * kMoEWaves + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= H) return;
+
+    float total = 0.0f;
+    for (int e = 0; e < k_hot; ++e) {
+        const int eid = router_ids[e];
+        const int slot = hot_slot ? hot_slot[eid] : eid;
+        const float* inp = inter + static_cast<size_t>(e) * FFN;
+        auto lx  = [inp](int i) { return inp[i]; };
+        auto lx4 = [inp](int i) { return load_x4_f32_op(inp, i); };
+        const uint8_t* dp = moe_row_ptr<DownT>(W_down, down_stride, slot, row, FFN);
+        float d = 0.0f;
+        if constexpr (DownT == TensorType::Q5_1) {
+            d = dot_q5_1_vec_w32(reinterpret_cast<const BlockQ5_1*>(dp), lx4, FFN >> 5, lane);
+        } else if constexpr (DownT == TensorType::Q8_0) {
+            d = dot_q8_0_vec_w32(reinterpret_cast<const BlockQ8_0*>(dp), lx4, FFN >> 5, lane);
+        } else if constexpr (DownT == TensorType::Q4_K) {
+            d = dot_q4_k_vec_w32(reinterpret_cast<const BlockQ4_K*>(dp), lx4, FFN >> 8, lane);
+        } else if constexpr (DownT == TensorType::Q5_K) {
+            d = dot_q5_k_w32(reinterpret_cast<const BlockQ5_K*>(dp), lx, FFN >> 8, lane);
+        } else {
+            d = wave32_sum(dot_q6_k_lane(dp, lx, FFN >> 8, lane));
+        }
+        total = fmaf(router_w[e], d, total);
+    }
+    if (lane == 0) out_fp16[row] = __float2half(total);
 }
 
 __global__ void cold_moe_stage1_q4k_q8_1_kernel(
@@ -3280,6 +3481,68 @@ void launch_fused_experts_r9700_q8_1(
     launch_hot_moe_stage2_dispatch(down_type, args, inter_buf, out_fp16, grid2, block, H, FFN, k_hot, stream);
 }
 
+namespace {
+
+template <TensorType GateT, TensorType UpT>
+inline bool try_launch_hot_moe_device_stage1(
+    TensorType gate_type, TensorType up_type,
+    const void* W_gate, const void* W_up, size_t gate_stride, size_t up_stride,
+    const int32_t* hot_slot, const int32_t* router_ids, const __half* x_fp16,
+    float* inter, dim3 grid, dim3 block, int H, int FFN, int k_hot, hipStream_t stream) {
+    if (gate_type != GateT || up_type != UpT) return false;
+    hipLaunchKernelGGL((hot_moe_device_stage1_kernel<GateT, UpT>), grid, block, 0, stream,
+                       static_cast<const uint8_t*>(W_gate), static_cast<const uint8_t*>(W_up),
+                       gate_stride, up_stride, hot_slot, router_ids, x_fp16, inter, H, FFN, k_hot);
+    return true;
+}
+
+template <TensorType DownT>
+inline bool try_launch_hot_moe_device_stage2(
+    TensorType down_type, const void* W_down, size_t down_stride,
+    const int32_t* hot_slot, const int32_t* router_ids, const float* router_w,
+    const float* inter, __half* out_fp16, dim3 grid, dim3 block,
+    int H, int FFN, int k_hot, hipStream_t stream) {
+    if (down_type != DownT) return false;
+    hipLaunchKernelGGL((hot_moe_device_stage2_kernel<DownT>), grid, block, 0, stream,
+                       static_cast<const uint8_t*>(W_down), down_stride,
+                       hot_slot, router_ids, router_w, inter, out_fp16, H, FFN, k_hot);
+    return true;
+}
+
+} // namespace
+
+void launch_fused_experts_r9700_device(
+    TensorType gate_type, TensorType up_type, TensorType down_type,
+    const void* hot_gate_base, const void* hot_up_base, const void* hot_down_base,
+    size_t gate_stride, size_t up_stride, size_t down_stride,
+    const int32_t* hot_slot, const int32_t* router_ids, const float* router_w,
+    const BlockQ8_1* x_q8_vram, const __half* x_fp16_vram,
+    float* inter_buf, __half* out_fp16,
+    int H, int FFN, int k_hot, hipStream_t stream) {
+    if (k_hot <= 0) return;
+    dim3 block(kMoEWaves * 32);
+    dim3 grid1((FFN + kMoEWaves - 1) / kMoEWaves, k_hot);
+    if (gate_type == TensorType::Q4_K && up_type == TensorType::Q4_K) {
+        hipLaunchKernelGGL(hot_moe_device_stage1_q4k_q8_1_kernel, grid1, block, 0, stream,
+                           static_cast<const BlockQ4_K*>(hot_gate_base), static_cast<const BlockQ4_K*>(hot_up_base),
+                           gate_stride, up_stride, hot_slot, router_ids, x_q8_vram, inter_buf, H, FFN, k_hot);
+    } else {
+        const bool launched =
+            try_launch_hot_moe_device_stage1<TensorType::IQ4_XS, TensorType::IQ4_XS>(gate_type, up_type, hot_gate_base, hot_up_base, gate_stride, up_stride, hot_slot, router_ids, x_fp16_vram, inter_buf, grid1, block, H, FFN, k_hot, stream) ||
+            try_launch_hot_moe_device_stage1<TensorType::Q5_K, TensorType::Q5_K>(gate_type, up_type, hot_gate_base, hot_up_base, gate_stride, up_stride, hot_slot, router_ids, x_fp16_vram, inter_buf, grid1, block, H, FFN, k_hot, stream);
+        (void)launched;
+    }
+
+    dim3 grid2((H + kMoEWaves - 1) / kMoEWaves);
+    const bool launched2 =
+        try_launch_hot_moe_device_stage2<TensorType::Q5_K>(down_type, hot_down_base, down_stride, hot_slot, router_ids, router_w, inter_buf, out_fp16, grid2, block, H, FFN, k_hot, stream) ||
+        try_launch_hot_moe_device_stage2<TensorType::Q6_K>(down_type, hot_down_base, down_stride, hot_slot, router_ids, router_w, inter_buf, out_fp16, grid2, block, H, FFN, k_hot, stream) ||
+        try_launch_hot_moe_device_stage2<TensorType::Q5_1>(down_type, hot_down_base, down_stride, hot_slot, router_ids, router_w, inter_buf, out_fp16, grid2, block, H, FFN, k_hot, stream) ||
+        try_launch_hot_moe_device_stage2<TensorType::Q8_0>(down_type, hot_down_base, down_stride, hot_slot, router_ids, router_w, inter_buf, out_fp16, grid2, block, H, FFN, k_hot, stream) ||
+        try_launch_hot_moe_device_stage2<TensorType::Q4_K>(down_type, hot_down_base, down_stride, hot_slot, router_ids, router_w, inter_buf, out_fp16, grid2, block, H, FFN, k_hot, stream);
+    (void)launched2;
+}
+
 void launch_fused_cold_moe_generic_q8_1(
     TensorType gate_type, const void* W_gate_exps,
     TensorType up_type,   const void* W_up_exps,
@@ -3319,7 +3582,7 @@ __device__ __forceinline__ float dot_uka_q8_f32_op(
     float acc = 0.0f;
     for (int b = blk_sub; b < nb; b += 16) {
         const int base_k = (b << 5) + half_b;
-        const uint4 raw = *reinterpret_cast<const uint4*>(w_qs_row + base_k);
+        const uint4 raw = UKA_RDNA4_WEIGHT_LOAD(reinterpret_cast<const uint4*>(w_qs_row + base_k));
         const float d   = fp16_bits_to_f32(w_sc_row[b]);
         const float4 x0 = load_x4_f32_op(x, base_k + 0);
         const float4 x1 = load_x4_f32_op(x, base_k + 4);
@@ -3406,7 +3669,7 @@ __global__ void hc_down_silu_inject_uka_q8_kernel(
         float acc = 0.0f;
         for (int b = wave * 16 + blk_sub; b < nb; b += 128) {
             const int base_k = (b << 5) + half_b;
-            const uint4 raw = *reinterpret_cast<const uint4*>(w_qs_row + base_k);
+            const uint4 raw = UKA_RDNA4_WEIGHT_LOAD(reinterpret_cast<const uint4*>(w_qs_row + base_k));
             const float d   = fp16_bits_to_f32(w_sc_row[b]);
             const float4 x0 = load_x4_f32_op(xn_f32, base_k + 0);
             const float4 x1 = load_x4_f32_op(xn_f32, base_k + 4);
@@ -3439,7 +3702,7 @@ __global__ void hc_down_silu_inject_uka_q8_kernel(
         const float4* x4 = reinterpret_cast<const float4*>(xn_f32);
         float acc = 0.0f;
         for (int k = tid; k < K4; k += 256) {
-            const float4 wv = r4[k];
+            const float4 wv = UKA_RDNA4_WEIGHT_LOAD(r4 + k);
             const float4 xv = x4[k];
             acc = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, acc))));
         }

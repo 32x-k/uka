@@ -1,4 +1,5 @@
 #include "uka/lmhead_fused.hpp"
+#include "uka/rdna4_cache_hint.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -68,8 +69,11 @@ __device__ __forceinline__ void lmh_best(float& best, int32_t& best_i, float v, 
 
 // ------------------------- Stage-1 kernels ----------------------------------
 
-// T = 1 decode: 8 rows/block, one wave per row. Inner loop identical to
-// gemv_uka_q8_f32_kernel (dot_uka_q8_f32_w32).
+// T = 1 decode: row-blocked UKA_Q8 GEMV + fused exact argmax epilogue.
+// Each row keeps the same b-order and same wave reduction as
+// gemv_uka_q8_f32_kernel; row blocking only reuses activation loads across
+// independent rows, so per-row logits remain bit-identical.
+template <int RROWS>
 __global__ void lmh_gemv_uka_q8_argmax_kernel(
     const int8_t* __restrict__ W_qs,
     const uint16_t* __restrict__ W_sc,
@@ -77,26 +81,33 @@ __global__ void lmh_gemv_uka_q8_argmax_kernel(
     const uint8_t* __restrict__ ban_mask, float ban_penalty,
     const uint32_t* __restrict__ tok_hist, float repeat_penalty,
     LmhPart* __restrict__ part, int N, int K) {
-    __shared__ float   s_val[kLmhWaves];
-    __shared__ int32_t s_idx[kLmhWaves];
+    constexpr int kRowsPerBlock = kLmhWaves * RROWS;
+    __shared__ float   s_val[kRowsPerBlock];
+    __shared__ int32_t s_idx[kRowsPerBlock];
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int row  = blockIdx.x * kLmhWaves + wave;
-    if (row < N) {
-        const int nb = K >> 5;
-        const int8_t* w_qs_row = W_qs + static_cast<size_t>(row) * K;
-        const uint16_t* w_sc_row = W_sc + static_cast<size_t>(row) * nb;
-        const int blk_sub = lane >> 1;
-        const int half_b  = (lane & 1) << 4;
-        float acc = 0.0f;
-        for (int b = blk_sub; b < nb; b += 16) {
-            const int base_k = (b << 5) + half_b;
-            const uint4 raw = *reinterpret_cast<const uint4*>(w_qs_row + base_k);
+    const int row0 = (blockIdx.x * kLmhWaves + wave) * RROWS;
+    const int nb = K >> 5;
+    const int blk_sub = lane >> 1;
+    const int half_b  = (lane & 1) << 4;
+    float acc[RROWS];
+    #pragma unroll
+    for (int r = 0; r < RROWS; ++r) acc[r] = 0.0f;
+
+    for (int b = blk_sub; b < nb; b += 16) {
+        const int base_k = (b << 5) + half_b;
+        const float4 x0 = load_f4(x, base_k + 0);
+        const float4 x1 = load_f4(x, base_k + 4);
+        const float4 x2 = load_f4(x, base_k + 8);
+        const float4 x3 = load_f4(x, base_k + 12);
+        #pragma unroll
+        for (int r = 0; r < RROWS; ++r) {
+            const int row = row0 + r;
+            if (row >= N) continue;
+            const int8_t* w_qs_row = W_qs + static_cast<size_t>(row) * K;
+            const uint16_t* w_sc_row = W_sc + static_cast<size_t>(row) * nb;
+            const uint4 raw = UKA_RDNA4_WEIGHT_LOAD(reinterpret_cast<const uint4*>(w_qs_row + base_k));
             const float d   = fp16_to_f32(w_sc_row[b]);
-            const float4 x0 = load_f4(x, base_k + 0);
-            const float4 x1 = load_f4(x, base_k + 4);
-            const float4 x2 = load_f4(x, base_k + 8);
-            const float4 x3 = load_f4(x, base_k + 12);
             const int8_t* q = reinterpret_cast<const int8_t*>(&raw);
             float s = 0.0f;
             s = fmaf(float(q[ 0]), x0.x, s); s = fmaf(float(q[ 1]), x0.y, s);
@@ -107,22 +118,30 @@ __global__ void lmh_gemv_uka_q8_argmax_kernel(
             s = fmaf(float(q[10]), x2.z, s); s = fmaf(float(q[11]), x2.w, s);
             s = fmaf(float(q[12]), x3.x, s); s = fmaf(float(q[13]), x3.y, s);
             s = fmaf(float(q[14]), x3.z, s); s = fmaf(float(q[15]), x3.w, s);
-            acc = fmaf(d, s, acc);
+            acc[r] = fmaf(d, s, acc[r]);
         }
-        acc = wave32_sum(acc);
+    }
+
+    #pragma unroll
+    for (int r = 0; r < RROWS; ++r) {
+        const float red = wave32_sum(acc[r]);
+        const int row = row0 + r;
         if (lane == 0) {
-            s_val[wave] = lmh_penalize(acc, row, ban_mask, ban_penalty, tok_hist, repeat_penalty);
-            s_idx[wave] = row;
+            const int slot = wave * RROWS + r;
+            if (row < N) {
+                s_val[slot] = lmh_penalize(red, row, ban_mask, ban_penalty, tok_hist, repeat_penalty);
+                s_idx[slot] = row;
+            } else {
+                s_val[slot] = __int_as_float(0xFF800000); // -inf: never wins a real slot
+                s_idx[slot] = 0x7FFFFFFF;
+            }
         }
-    } else if (lane == 0) {
-        s_val[wave] = __int_as_float(0xFF800000); // -inf: never wins a real slot
-        s_idx[wave] = 0x7FFFFFFF;
     }
     __syncthreads();
     if (threadIdx.x == 0) {
         float best = s_val[0]; int32_t bi = s_idx[0];
         #pragma unroll
-        for (int w = 1; w < kLmhWaves; ++w) lmh_best(best, bi, s_val[w], s_idx[w]);
+        for (int w = 1; w < kRowsPerBlock; ++w) lmh_best(best, bi, s_val[w], s_idx[w]);
         part[blockIdx.x].v = best;
         part[blockIdx.x].i = bi;
     }
@@ -512,10 +531,11 @@ bool launch_lmhead_argmax(TensorType type, const void* W, const float* X,
     // unfused path (small-N split-K, 64x64 WMMA tile) fall back instead.
     if (T == 1) {
         if (N <= 512 && K >= 2048) return false; // gemv_uka_q8_f32_small_n path
-        const int nbx = (N + kLmhWaves - 1) / kLmhWaves;
+        constexpr int kDecodeRows = 2;
+        const int nbx = (N + kLmhWaves * kDecodeRows - 1) / (kLmhWaves * kDecodeRows);
         LmhPart* part = lmhead_partials(size_t(T) * nbx);
         if (!part) return false;
-        hipLaunchKernelGGL(lmh_gemv_uka_q8_argmax_kernel, dim3(nbx), dim3(kLmhWaves * 32), 0, stream,
+        hipLaunchKernelGGL((lmh_gemv_uka_q8_argmax_kernel<kDecodeRows>), dim3(nbx), dim3(kLmhWaves * 32), 0, stream,
                            wq, ws, X, ban_mask, ban_penalty, tok_hist, repeat_penalty, part, N, K);
         launch_lmhead_argmax_reduce(part, nbx, 1, out_ids, stream);
         return true;

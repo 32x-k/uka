@@ -172,6 +172,10 @@ void UkaEngine::destroy_graphs() {
         if (g) hipGraphExecDestroy(g);
     }
     shared_graphs_.clear();
+    for (auto& g : decode_layer_graphs_) {
+        if (g) hipGraphExecDestroy(g);
+    }
+    decode_layer_graphs_.clear();
     if (lm_graph_) {
         hipGraphExecDestroy(lm_graph_);
         lm_graph_ = nullptr;
@@ -1701,9 +1705,11 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
             std::vector<int> order(cfg.expert_count);
             std::iota(order.begin(), order.end(), 0);
             const uint64_t* lcounts = expert_counts_.data() + size_t(l) * cfg.expert_count;
-            std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
-                return lcounts[a] > lcounts[b];
-            });
+            if (n_hot < static_cast<int>(cfg.expert_count)) {
+                std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+                    return lcounts[a] > lcounts[b];
+                });
+            }
             for (int slot = 0; slot < n_hot; ++slot) {
                 lw.hot_slot[order[slot]] = slot;
             }
@@ -1929,6 +1935,29 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     }
     lt.mark("uma_register", uma_reg_bytes / kMiB);
 
+    // Zero-host-sync decode is only valid when every selected expert is resident.
+    // Keep it opt-out so UKA_DEVICE_MOE=0 can reproduce the old host-partitioned path.
+    {
+        const char* dm_env = std::getenv("UKA_DEVICE_MOE");
+        bool supported = !exl3_ && (!dm_env || dm_env[0] != '0');
+        for (int l = 0; l < n_layers; ++l) {
+            const auto& lw0 = layers_[l];
+            const bool stage1_ok =
+                (lw0.exp_gate_type == TensorType::Q4_K   && lw0.exp_up_type == TensorType::Q4_K) ||
+                (lw0.exp_gate_type == TensorType::IQ4_XS && lw0.exp_up_type == TensorType::IQ4_XS) ||
+                (lw0.exp_gate_type == TensorType::Q5_K   && lw0.exp_up_type == TensorType::Q5_K);
+            const bool down_ok =
+                lw0.exp_down_type == TensorType::Q5_K || lw0.exp_down_type == TensorType::Q6_K ||
+                lw0.exp_down_type == TensorType::Q5_1 || lw0.exp_down_type == TensorType::Q8_0 ||
+                lw0.exp_down_type == TensorType::Q4_K;
+            if (layer_n_hot[l] != n_exp_cfg || !stage1_ok || !down_ok) supported = false;
+        }
+        device_moe_decode_ = supported;
+        if (device_moe_decode_) {
+            std::fprintf(stderr, "[uka] device-dispatched all-hot MoE decode enabled (UKA_DEVICE_MOE=0 disables)\n");
+        }
+    }
+
     const char* sparse_env = std::getenv("UKA_QSA_SPARSE");
     decode_index_enabled_ = kv_int8_ && unsigned(max_seq_) > cfg.indexer_top_k &&
         (!sparse_env || sparse_env[0] != '0') && cfg.indexer_key_length == 128 &&
@@ -1971,6 +2000,8 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         !alloc_vram(d_ple_gated_, hc_dim, vram_allocs_, err) ||
         !alloc_vram(d_ple_norm_, hc_dim, vram_allocs_, err) ||
         !alloc_vram(d_router_logits_, cfg.expert_count, vram_allocs_, err) ||
+        !alloc_vram(d_router_ids_, 16, vram_allocs_, err) ||
+        !alloc_vram(d_router_w_, 16, vram_allocs_, err) ||
         !alloc_vram(d_x_fp16_, H, vram_allocs_, err) ||
         !alloc_vram(d_sh_gate_, FFN, vram_allocs_, err) ||
         !alloc_vram(d_sh_up_, FFN, vram_allocs_, err) ||
@@ -1986,6 +2017,19 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         !alloc_vram(d_pen_logits_, tok_.vocab_size(), vram_allocs_, err) ||
         !alloc_vram(d_hist_ops_, size_t(2) * kHistOpCap, vram_allocs_, err)) {
         return false;
+    }
+
+    if (device_moe_decode_) {
+        if (!alloc_vram(d_hot_slots_all_, size_t(n_layers) * n_exp_cfg, vram_allocs_, err)) return false;
+        for (int l = 0; l < n_layers; ++l) {
+            const hipError_t cst = hipMemcpy(d_hot_slots_all_ + size_t(l) * n_exp_cfg,
+                                             layers_[l].hot_slot.data(),
+                                             size_t(n_exp_cfg) * sizeof(int32_t), hipMemcpyHostToDevice);
+            if (cst != hipSuccess) {
+                err = std::string("hipMemcpy(hot_slot table) failed: ") + hipGetErrorString(cst);
+                return false;
+            }
+        }
     }
 
     // 4. Allocate 8060S scratch
@@ -2031,6 +2075,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     s_cold_out_      = static_cast<__half*>(take(H * sizeof(__half)));
     s_router_ids_    = static_cast<int32_t*>(take(16 * sizeof(int32_t)));
     s_router_w_      = static_cast<float*>(take(16 * sizeof(float)));
+    s_router_history_ = static_cast<int32_t*>(take(size_t(n_layers) * 16 * sizeof(int32_t)));
     s_cold_ids_      = static_cast<int32_t*>(take(16 * sizeof(int32_t)));
     s_cold_w_        = static_cast<float*>(take(16 * sizeof(float)));
     s_hot_gate_ptrs_ = static_cast<const void**>(take(16 * sizeof(void*)));
@@ -2196,7 +2241,8 @@ void UkaEngine::record_attention_input(int l, hipStream_t ps, float* residual,
 
 void UkaEngine::record_layer_pre(int l, hipStream_t ps, bool sparse, bool fused_m1,
                                  const SessionSlot* slot, const int32_t* batch_pos,
-                                 float* residual, const float* ple, const AttentionInputs* inputs) {
+                                 float* residual, const float* ple, const AttentionInputs* inputs,
+                                 bool device_route) {
     if (!residual) residual = d_R_;
     if (!inputs) record_attention_input(l, ps, residual, ple ? ple : d_ple_emb_,
                                            slot ? slot->ple_history : ple_hist_dev_);
@@ -2205,7 +2251,7 @@ void UkaEngine::record_layer_pre(int l, hipStream_t ps, bool sparse, bool fused_
     const auto& cfg = model_.config();
     kernels::launch_gr_write(residual, d_block_out_, inputs ? inputs->inject : d_inject_,
                              cfg.embedding_length, cfg.hc_count, ps);
-    record_ffn_input(l, ps, residual, fused_m1);
+    record_ffn_input(l, ps, residual, fused_m1, device_route);
 }
 
 void UkaEngine::record_attention(int l, hipStream_t ps, bool sparse, bool fused_m1,
@@ -2350,7 +2396,7 @@ void UkaEngine::record_attention(int l, hipStream_t ps, bool sparse, bool fused_
 
 }
 
-void UkaEngine::record_ffn_input(int l, hipStream_t ps, float* residual, bool fused_m1) {
+void UkaEngine::record_ffn_input(int l, hipStream_t ps, float* residual, bool fused_m1, bool device_route) {
     const auto& cfg = model_.config();
     const auto& lw = layers_[l];
     const int H = static_cast<int>(cfg.embedding_length);
@@ -2385,11 +2431,11 @@ void UkaEngine::record_ffn_input(int l, hipStream_t ps, float* residual, bool fu
         project(lw.hc_ffn_inject, d_xn_, d_inject_, hc, hc_dim, ps);
     }
 
-    record_router(l, ps, fused_m1, published_fp16);
+    record_router(l, ps, fused_m1, published_fp16, nullptr, device_route);
 }
 
 void UkaEngine::record_router(int l, hipStream_t ps, bool fused_m1, bool published_fp16,
-                              const float* logits) {
+                              const float* logits, bool device_route) {
     const auto& cfg = model_.config();
     const auto& lw = layers_[l];
     const int H = static_cast<int>(cfg.embedding_length);
@@ -2398,8 +2444,17 @@ void UkaEngine::record_router(int l, hipStream_t ps, bool fused_m1, bool publish
         project(lw.ffn_gate_inp, d_mixed_, d_router_logits_, static_cast<int>(cfg.expert_count), H, ps);
         logits = d_router_logits_;
     }
-    kernels::launch_router_top10(logits, dev0_ptr(s_router_ids_), dev0_ptr(s_router_w_),
-                                 static_cast<int>(cfg.expert_count), k_used, ps);
+    if (device_route && !exl3_) {
+        kernels::launch_router_top10(logits, d_router_ids_, d_router_w_,
+                                     static_cast<int>(cfg.expert_count), k_used, ps);
+        // Preserve exact expert-activation accounting without making decode wait for
+        // router results. The tiny D2H copy is fully asynchronous on the same stream.
+        hipMemcpyAsync(s_router_history_ + size_t(l) * 16, d_router_ids_, size_t(k_used) * sizeof(int32_t),
+                       hipMemcpyDeviceToHost, ps);
+    } else {
+        kernels::launch_router_top10(logits, dev0_ptr(s_router_ids_), dev0_ptr(s_router_w_),
+                                     static_cast<int>(cfg.expert_count), k_used, ps);
+    }
     if (exl3_) {
         if (!published_fp16) {
             kernels::launch_f32_to_fp16(d_mixed_, d_x_fp16_, H, ps);
@@ -2410,10 +2465,12 @@ void UkaEngine::record_router(int l, hipStream_t ps, bool fused_m1, bool publish
         return;
     }
     kernels::launch_quantize_q8_1(d_mixed_, d_x_q8_1_, H, ps);
-    hipMemcpyAsync(s_x_q8_1_, d_x_q8_1_, size_t(H / 32) * sizeof(BlockQ8_1), hipMemcpyDeviceToHost, ps);
+    if (!device_route) {
+        hipMemcpyAsync(s_x_q8_1_, d_x_q8_1_, size_t(H / 32) * sizeof(BlockQ8_1), hipMemcpyDeviceToHost, ps);
+    }
     if (lw.exp_gate_type != TensorType::Q4_K || lw.exp_up_type != TensorType::Q4_K) {
         kernels::launch_f32_to_fp16(d_mixed_, d_x_fp16_, H, ps);
-        hipMemcpyAsync(s_x_fp16_, d_x_fp16_, H * sizeof(__half), hipMemcpyDeviceToHost, ps);
+        if (!device_route) hipMemcpyAsync(s_x_fp16_, d_x_fp16_, H * sizeof(__half), hipMemcpyDeviceToHost, ps);
     }
 }
 
@@ -2643,6 +2700,7 @@ void UkaEngine::build_graphs() {
     const int n_layers = static_cast<int>(layers_.size());
     pre_graphs_.assign(n_layers, nullptr);
     shared_graphs_.assign(n_layers, nullptr);
+    decode_layer_graphs_.assign(n_layers, nullptr);
     // GDN layers bake the active parity pool slot pointers; forward_token only
     // replays these graphs while gdn_parity_ matches this capture parity.
     decode_graphs_parity_ = gdn_parity_;
@@ -2650,7 +2708,7 @@ void UkaEngine::build_graphs() {
     for (int l = 0; l < n_layers; ++l) {
         hipGraph_t g = nullptr;
         if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) != hipSuccess) { destroy_graphs(); return; }
-        record_layer_pre(l, ps);
+        record_layer_pre(l, ps, false, false, nullptr, nullptr, nullptr, nullptr, nullptr, device_moe_decode_);
         if (hipStreamEndCapture(ps, &g) != hipSuccess || !g) { destroy_graphs(); return; }
         if (hipGraphInstantiate(&pre_graphs_[l], g, nullptr, nullptr, 0) != hipSuccess) {
             hipGraphDestroy(g);
@@ -2671,6 +2729,35 @@ void UkaEngine::build_graphs() {
         }
         upload_graph_exec(shared_graphs_[l], ps);
         hipGraphDestroy(sg);
+
+        if (device_moe_decode_) {
+            const auto& cfg = model_.config();
+            const auto& lw = layers_[l];
+            const int H = static_cast<int>(cfg.embedding_length);
+            const int FFN = static_cast<int>(cfg.expert_ffn_length);
+            const int hc = static_cast<int>(cfg.hc_count);
+            const int k_used = static_cast<int>(cfg.expert_used_count);
+            hipGraph_t fg = nullptr;
+            if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) != hipSuccess) { destroy_graphs(); return; }
+            record_layer_pre(l, ps, false, false, nullptr, nullptr, nullptr, nullptr, nullptr, true);
+            record_layer_shared(l, ps);
+            kernels::launch_fused_experts_r9700_device(
+                lw.exp_gate_type, lw.exp_up_type, lw.exp_down_type,
+                lw.hot_gate_vram, lw.hot_up_vram, lw.hot_down_vram,
+                lw.exp_gate_stride, lw.exp_up_stride, lw.exp_down_stride,
+                nullptr, d_router_ids_, d_router_w_, d_x_q8_1_, d_x_fp16_,
+                d_hot_inter_, d_hot_out_, H, FFN, k_used, ps);
+            kernels::launch_moe_combine_and_gr_write(d_sh_out_, d_hot_out_, dev0_ptr(s_cold_out_),
+                                                     true, false, d_inject_, d_R_, H, hc, ps);
+            if (hipStreamEndCapture(ps, &fg) != hipSuccess || !fg) { destroy_graphs(); return; }
+            if (hipGraphInstantiate(&decode_layer_graphs_[l], fg, nullptr, nullptr, 0) != hipSuccess) {
+                hipGraphDestroy(fg);
+                destroy_graphs();
+                return;
+            }
+            upload_graph_exec(decode_layer_graphs_[l], ps);
+            hipGraphDestroy(fg);
+        }
     }
 
     hipGraph_t lg = nullptr;
@@ -2700,7 +2787,7 @@ void UkaEngine::build_graphs() {
             if (!lw.is_qsa || !lw.has_indexer || !idx_k_cache_[l]) continue;
             hipGraph_t sg = nullptr;
             if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) != hipSuccess) break;
-            record_layer_pre(l, ps, /*sparse=*/true);
+            record_layer_pre(l, ps, /*sparse=*/true, false, nullptr, nullptr, nullptr, nullptr, nullptr, device_moe_decode_);
             if (hipStreamEndCapture(ps, &sg) != hipSuccess || !sg) break;
             if (!find_sparse_graph_nodes(l, sg)) {
                 hipGraphDestroy(sg);
@@ -3909,17 +3996,67 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
         // after a parity flip GDN layers fall back to direct launches (QSA
         // layers hold no GDN pointers and stay graph-launched).
         const bool gdn_g = lw.is_qsa || gdn_parity_ == decode_graphs_parity_;
+        if (device_moe_decode_ && use_graphs && !sparse && gdn_g && decode_layer_graphs_[l]) {
+            hipGraphLaunch(decode_layer_graphs_[l], ps);
+            total_hot += k_used;
+            if (d_dflash_cap_) record_dflash_hidden_tap(l, ps);
+            if (prof) { spin_wait(ps, ev_primary_); t_moe_wait += now_ms() - tp0; }
+            continue;
+        }
         if (use_graphs && !sparse && gdn_g) {
             hipGraphLaunch(pre_graphs_[l], ps);
         } else if (use_graphs && sparse && pre_sparse_graphs_[l] && gdn_g) {
             update_sparse_graph_nodes(l);
             hipGraphLaunch(pre_sparse_graphs_[l], ps);
         } else {
-            record_layer_pre(l, ps, sparse);
+            record_layer_pre(l, ps, sparse, false, nullptr, nullptr, nullptr, nullptr, nullptr, device_moe_decode_);
         }
         if (gpu_m1) {
             if (!run_exl3_m1_gpu(l, err)) return false;
             record_dflash_hidden_tap(l, ps);
+            continue;
+        }
+        if (device_moe_decode_) {
+            // Shared expert and routed experts are both stream-ordered after the
+            // layer pre-graph. Router ids/weights never leave the device on the
+            // critical path, so there is no per-layer host synchronization.
+            if (use_graphs) {
+                hipGraphLaunch(shared_graphs_[l], ps);
+            } else {
+                record_layer_shared(l, ps);
+            }
+            kernels::launch_fused_experts_r9700_device(
+                lw.exp_gate_type, lw.exp_up_type, lw.exp_down_type,
+                lw.hot_gate_vram, lw.hot_up_vram, lw.hot_down_vram,
+                lw.exp_gate_stride, lw.exp_up_stride, lw.exp_down_stride,
+                nullptr,
+                d_router_ids_, d_router_w_, d_x_q8_1_, d_x_fp16_,
+                d_hot_inter_, d_hot_out_, H, FFN, k_used, ps);
+            total_hot += k_used;
+            kernels::launch_moe_combine_and_gr_write(d_sh_out_, d_hot_out_, dev0_ptr(s_cold_out_),
+                                                     true, false, d_inject_, d_R_, H, hc, ps);
+            if (d_dflash_cap_) {
+                const int dslot = DFlash2Drafter::tap_slot_for_layer(l);
+                if (dslot >= 0) {
+                    kernels::launch_dflash2_stream_mean(d_R_, d_dflash_cap_, 1, H, dslot, 5, ps);
+                }
+            }
+            if ((dfly2_exporter_ || dfly2_ckpt_.loaded) && sparse) {
+                spin_wait(ps, ev_primary_);
+                const int slot = dfly2_pair_slot(l);
+                if (slot >= 0) {
+                    const int tiles = cur_pos_ / 32 + 1;
+                    const int top_k = std::min(64, int(cfg.indexer_top_k / 32));
+                    const int cnt = std::min(tiles, 40 + top_k);
+                    dfly2_dec_tile_cnt_[slot] = cnt;
+                    if (hipMemcpy(dfly2_dec_tiles_[slot], d_idx_tiles_,
+                                  size_t(cnt) * sizeof(int32_t), hipMemcpyDeviceToHost) != hipSuccess) {
+                        err = "DFly2 sparse-tile D2H failed";
+                        return false;
+                    }
+                }
+            }
+            if (prof) { spin_wait(ps, ev_primary_); t_moe_wait += now_ms() - tp0; }
             continue;
         }
         spin_wait(ps, ev_primary_);
@@ -4078,6 +4215,26 @@ bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string
             for (int i = 0; i < k_used; ++i) {
                 if (ids[i] < 0) {
                     err = "Invalid EXL3 router output at layer " + std::to_string(l);
+                    return false;
+                }
+                ++expert_counts_[size_t(l) * cfg.expert_count + ids[i]];
+            }
+        }
+    }
+    if (device_moe_decode_ && !exl3_) {
+        // Router IDs were mirrored layer-by-layer into pinned memory by the
+        // per-layer graphs. The single LM-head synchronization above is the
+        // only host wait needed for the entire token.
+        for (int l = 0; l < n_layers; ++l) {
+            const auto* ids = s_router_history_ + size_t(l) * 16;
+            if (expert_trace_fp_) {
+                std::fprintf(expert_trace_fp_, "decode,%d,1,%d,%d,0,%d,0,", cur_pos_, l, k_used, k_used);
+                for (int i = 0; i < k_used; ++i) std::fprintf(expert_trace_fp_, "%s%d", (i ? ";" : ""), ids[i]);
+                std::fputc('\n', expert_trace_fp_);
+            }
+            for (int i = 0; i < k_used; ++i) {
+                if (ids[i] < 0 || ids[i] >= static_cast<int>(cfg.expert_count)) {
+                    err = "Invalid device-dispatched router output at layer " + std::to_string(l);
                     return false;
                 }
                 ++expert_counts_[size_t(l) * cfg.expert_count + ids[i]];

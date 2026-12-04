@@ -438,6 +438,10 @@ private:
 
     // MoE scratch (R9700 + Shared Zero-Copy + 8060S)
     float*  d_router_logits_ = nullptr; // [512]
+    int32_t* d_router_ids_ = nullptr;    // [16] device-resident fast-route ids
+    float*  d_router_w_ = nullptr;       // [16] device-resident fast-route weights
+    int32_t* d_hot_slots_all_ = nullptr; // [layers * expert_count] all-hot placement table
+    bool    device_moe_decode_ = false;  // all experts hot; zero-host-sync MoE dispatch
     __half* d_x_fp16_ = nullptr;        // [2560] VRAM-local FP16 copy for R9700 Hot Experts (zero OCuLink stall!)
     float*  d_sh_gate_ = nullptr;       // [640]
     float*  d_sh_up_ = nullptr;         // [640]
@@ -461,6 +465,7 @@ private:
     uint32_t   helper_sync_seq_ = 0;
     int32_t* s_router_ids_ = nullptr;   // [10]
     float*   s_router_w_ = nullptr;     // [10]
+    int32_t* s_router_history_ = nullptr; // [layers * 16] per-layer fast-route ids
     int32_t* s_cold_ids_ = nullptr;     // [10]
     float*   s_cold_w_ = nullptr;       // [10]
     const void** s_hot_gate_ptrs_ = nullptr; // [10]
@@ -482,6 +487,7 @@ private:
     // HIP Graphs for zero-overhead R9700 dispatch (48 pre-MoE + 48 shared-expert + 1 LM head)
     std::vector<hipGraphExec_t> pre_graphs_;
     std::vector<hipGraphExec_t> shared_graphs_;
+    std::vector<hipGraphExec_t> decode_layer_graphs_;
     hipGraphExec_t lm_graph_ = nullptr;
     // Sparse QSA decode graphs (128K context): same layer-pre sequence as pre_graphs_ but with
     // the sparse indexer + tile-sparse split-K attention path captured. Dynamic per-step values
@@ -609,15 +615,16 @@ private:
     };
     void record_layer_pre(int l, hipStream_t ps, bool sparse = false, bool fused_m1 = false,
                           const SessionSlot* slot = nullptr, const int32_t* batch_pos = nullptr,
-                          float* residual = nullptr, const float* ple = nullptr, const AttentionInputs* inputs = nullptr);
+                          float* residual = nullptr, const float* ple = nullptr, const AttentionInputs* inputs = nullptr,
+                          bool device_route = false);
     void record_attention_input(int l, hipStream_t ps, float* residual, const float* ple,
                                 float* history, float* precomputed_key = nullptr, const float* precomputed_value = nullptr,
                                 bool ple_only = false);
     void record_attention(int l, hipStream_t ps, bool sparse, bool fused_m1, const SessionSlot* slot,
                           const int32_t* position, const AttentionInputs* inputs, bool defer_projection);
-    void record_ffn_input(int l, hipStream_t ps, float* residual, bool fused_m1);
+    void record_ffn_input(int l, hipStream_t ps, float* residual, bool fused_m1, bool device_route = false);
     void record_router(int l, hipStream_t ps, bool fused_m1, bool published_fp16,
-                       const float* logits = nullptr);
+                       const float* logits = nullptr, bool device_route = false);
     void record_hc_batch(const DeviceTensor& norm, const DeviceTensor& down, const DeviceTensor& up,
                          const DeviceTensor& inject, int rows, hipStream_t ps);
     void record_final_hc(hipStream_t ps, const float* residual = nullptr);

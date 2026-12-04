@@ -1,5 +1,6 @@
 #include "uka/kernels.hpp"
 #include "uka/quant.hpp"
+#include "uka/rdna4_cache_hint.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -77,7 +78,7 @@ __device__ __forceinline__ float dot_q4_k_vec_w32(
         get_scale_min_k4(2 * p + 1, blk.scales, sc1, m1);
 
         // Single 128-bit load (16 bytes = 32 nibbles)
-        const uint4 raw = reinterpret_cast<const uint4*>(blk.qs)[q16];
+        const uint4 raw = UKA_RDNA4_WEIGHT_LOAD(reinterpret_cast<const uint4*>(blk.qs) + q16);
         const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
 
         const int base_k = b << 8;
@@ -127,7 +128,7 @@ __device__ __forceinline__ float dot_q5_1_vec_w32(
         const float d = fp16_bits_to_f32(blk.d);
         const float m = fp16_bits_to_f32(blk.m);
         const uint32_t qh = *reinterpret_cast<const uint32_t*>(blk.qh);
-        const uint32_t qs4 = reinterpret_cast<const uint32_t*>(blk.qs)[q4];
+        const uint32_t qs4 = UKA_RDNA4_WEIGHT_LOAD(reinterpret_cast<const uint32_t*>(blk.qs) + q4);
 
         const int base_k = b << 5;
         const float4 x0 = load_x4(base_k + off);
@@ -168,7 +169,7 @@ __device__ __forceinline__ float dot_q8_0_vec_w32(
     for (int b = sub; b < n_blocks; b += 8) {
         const BlockQ8_0& blk = row[b];
         const float d = fp16_bits_to_f32(blk.d);
-        const uint2 raw = *reinterpret_cast<const uint2*>(blk.qs + q8);
+        const uint2 raw = UKA_RDNA4_WEIGHT_LOAD(reinterpret_cast<const uint2*>(blk.qs + q8));
         const int8_t* qp = reinterpret_cast<const int8_t*>(&raw);
         const int base_k = b << 5;
         const float4 x0 = load_x4(base_k + q8);
@@ -278,7 +279,7 @@ __global__ void gemv_q8_0_small_n_kernel(
     for (int b = wave * 8 + sub; b < n_blocks; b += 64) {
         const BlockQ8_0& blk = row_ptr[b];
         const float d = fp16_bits_to_f32(blk.d);
-        const uint2 raw = *reinterpret_cast<const uint2*>(blk.qs + q8);
+        const uint2 raw = UKA_RDNA4_WEIGHT_LOAD(reinterpret_cast<const uint2*>(blk.qs + q8));
         const int8_t* qp = reinterpret_cast<const int8_t*>(&raw);
         const int base_k = b << 5;
         const float4 x0 = load_x4_f32(x, base_k + q8);
@@ -432,7 +433,7 @@ __device__ __forceinline__ float dot_uka_q8_f32_w32(
     float acc = 0.0f;
     for (int b = blk_sub; b < nb; b += 16) {
         const int base_k = (b << 5) + half_b;
-        const uint4 raw = *reinterpret_cast<const uint4*>(w_qs_row + base_k);
+        const uint4 raw = UKA_RDNA4_WEIGHT_LOAD(reinterpret_cast<const uint4*>(w_qs_row + base_k));
         const float d   = fp16_bits_to_f32(w_sc_row[b]);
         const float4 x0 = load_x4_f32(x, base_k + 0);
         const float4 x1 = load_x4_f32(x, base_k + 4);
@@ -468,6 +469,61 @@ __global__ void gemv_uka_q8_f32_kernel(
     if (lane == 0) y[row] = s;
 }
 
+// Row-blocked large-N UKA_Q8 GEMV. Each wave still accumulates every row in
+// the same b-order and uses the same wave reduction as gemv_uka_q8_f32_kernel;
+// row blocking only reuses the activation vector loads across independent rows.
+template <int RROWS>
+__global__ void gemv_uka_q8_f32_rows_kernel(
+    const int8_t* __restrict__ W_qs,
+    const uint16_t* __restrict__ W_sc,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int N, int K) {
+    const int lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
+    const int row0 = (blockIdx.x * kWavesPerBlock + wave) * RROWS;
+    if (row0 >= N) return;
+    const int nb = K >> 5;
+    const int blk_sub = lane >> 1;
+    const int half_b  = (lane & 1) << 4;
+    float acc[RROWS];
+    #pragma unroll
+    for (int r = 0; r < RROWS; ++r) acc[r] = 0.0f;
+    for (int b = blk_sub; b < nb; b += 16) {
+        const int base_k = (b << 5) + half_b;
+        const float4 x0 = load_x4_f32(x, base_k + 0);
+        const float4 x1 = load_x4_f32(x, base_k + 4);
+        const float4 x2 = load_x4_f32(x, base_k + 8);
+        const float4 x3 = load_x4_f32(x, base_k + 12);
+        #pragma unroll
+        for (int r = 0; r < RROWS; ++r) {
+            const int row = row0 + r;
+            if (row >= N) continue;
+            const int8_t* w_qs_row = W_qs + static_cast<size_t>(row) * K;
+            const uint16_t* w_sc_row = W_sc + static_cast<size_t>(row) * nb;
+            const uint4 raw = UKA_RDNA4_WEIGHT_LOAD(reinterpret_cast<const uint4*>(w_qs_row + base_k));
+            const float d   = fp16_bits_to_f32(w_sc_row[b]);
+            const int8_t* q = reinterpret_cast<const int8_t*>(&raw);
+            float s = 0.0f;
+            s = fmaf(float(q[ 0]), x0.x, s); s = fmaf(float(q[ 1]), x0.y, s);
+            s = fmaf(float(q[ 2]), x0.z, s); s = fmaf(float(q[ 3]), x0.w, s);
+            s = fmaf(float(q[ 4]), x1.x, s); s = fmaf(float(q[ 5]), x1.y, s);
+            s = fmaf(float(q[ 6]), x1.z, s); s = fmaf(float(q[ 7]), x1.w, s);
+            s = fmaf(float(q[ 8]), x2.x, s); s = fmaf(float(q[ 9]), x2.y, s);
+            s = fmaf(float(q[10]), x2.z, s); s = fmaf(float(q[11]), x2.w, s);
+            s = fmaf(float(q[12]), x3.x, s); s = fmaf(float(q[13]), x3.y, s);
+            s = fmaf(float(q[14]), x3.z, s); s = fmaf(float(q[15]), x3.w, s);
+            acc[r] = fmaf(d, s, acc[r]);
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < RROWS; ++r) {
+        const float v = wave32_sum(acc[r]);
+        const int row = row0 + r;
+        if (lane == 0 && row < N) y[row] = v;
+    }
+}
+
 __global__ void gemv_uka_q8_f32_small_n_kernel(
     const int8_t* __restrict__ W_qs,
     const uint16_t* __restrict__ W_sc,
@@ -487,25 +543,55 @@ __global__ void gemv_uka_q8_f32_small_n_kernel(
     const int blk_sub = lane >> 1;
     const int half_b  = (lane & 1) << 4;
     float acc = 0.0f;
-    for (int b = wave * 16 + blk_sub; b < nb; b += 128) {
-        const int base_k = (b << 5) + half_b;
-        const uint4 raw = *reinterpret_cast<const uint4*>(w_qs_row + base_k);
-        const float d   = fp16_bits_to_f32(w_sc_row[b]);
-        const float4 x0 = load_x4_f32(x, base_k + 0);
-        const float4 x1 = load_x4_f32(x, base_k + 4);
-        const float4 x2 = load_x4_f32(x, base_k + 8);
-        const float4 x3 = load_x4_f32(x, base_k + 12);
-        const int8_t* q = reinterpret_cast<const int8_t*>(&raw);
-        float s = 0.0f;
-        s = fmaf(float(q[ 0]), x0.x, s); s = fmaf(float(q[ 1]), x0.y, s);
-        s = fmaf(float(q[ 2]), x0.z, s); s = fmaf(float(q[ 3]), x0.w, s);
-        s = fmaf(float(q[ 4]), x1.x, s); s = fmaf(float(q[ 5]), x1.y, s);
-        s = fmaf(float(q[ 6]), x1.z, s); s = fmaf(float(q[ 7]), x1.w, s);
-        s = fmaf(float(q[ 8]), x2.x, s); s = fmaf(float(q[ 9]), x2.y, s);
-        s = fmaf(float(q[10]), x2.z, s); s = fmaf(float(q[11]), x2.w, s);
-        s = fmaf(float(q[12]), x3.x, s); s = fmaf(float(q[13]), x3.y, s);
-        s = fmaf(float(q[14]), x3.z, s); s = fmaf(float(q[15]), x3.w, s);
-        acc = fmaf(d, s, acc);
+    // Issue the two 4KiB split-K slices for the common K=8192 case back-to-back.
+    // The FMA chain itself remains in the original order (bit-identical), but
+    // both memory transactions are in flight before the dependent reduction.
+    for (int b = wave * 16 + blk_sub; b < nb; b += 256) {
+        const int b1 = b + 128;
+        const int base0 = (b << 5) + half_b;
+        const uint4 raw0 = UKA_RDNA4_WEIGHT_LOAD(reinterpret_cast<const uint4*>(w_qs_row + base0));
+        const float d0   = fp16_bits_to_f32(w_sc_row[b]);
+        const float4 xa0 = load_x4_f32(x, base0 + 0);
+        const float4 xa1 = load_x4_f32(x, base0 + 4);
+        const float4 xa2 = load_x4_f32(x, base0 + 8);
+        const float4 xa3 = load_x4_f32(x, base0 + 12);
+        const bool has1 = b1 < nb;
+        const int base1 = (b1 << 5) + half_b;
+        uint4 raw1 = raw0;
+        float d1 = 0.0f;
+        float4 xb0 = xa0, xb1 = xa1, xb2 = xa2, xb3 = xa3;
+        if (has1) {
+            raw1 = UKA_RDNA4_WEIGHT_LOAD(reinterpret_cast<const uint4*>(w_qs_row + base1));
+            d1   = fp16_bits_to_f32(w_sc_row[b1]);
+            xb0 = load_x4_f32(x, base1 + 0);
+            xb1 = load_x4_f32(x, base1 + 4);
+            xb2 = load_x4_f32(x, base1 + 8);
+            xb3 = load_x4_f32(x, base1 + 12);
+        }
+        const int8_t* q0 = reinterpret_cast<const int8_t*>(&raw0);
+        float s0 = 0.0f;
+        s0 = fmaf(float(q0[ 0]), xa0.x, s0); s0 = fmaf(float(q0[ 1]), xa0.y, s0);
+        s0 = fmaf(float(q0[ 2]), xa0.z, s0); s0 = fmaf(float(q0[ 3]), xa0.w, s0);
+        s0 = fmaf(float(q0[ 4]), xa1.x, s0); s0 = fmaf(float(q0[ 5]), xa1.y, s0);
+        s0 = fmaf(float(q0[ 6]), xa1.z, s0); s0 = fmaf(float(q0[ 7]), xa1.w, s0);
+        s0 = fmaf(float(q0[ 8]), xa2.x, s0); s0 = fmaf(float(q0[ 9]), xa2.y, s0);
+        s0 = fmaf(float(q0[10]), xa2.z, s0); s0 = fmaf(float(q0[11]), xa2.w, s0);
+        s0 = fmaf(float(q0[12]), xa3.x, s0); s0 = fmaf(float(q0[13]), xa3.y, s0);
+        s0 = fmaf(float(q0[14]), xa3.z, s0); s0 = fmaf(float(q0[15]), xa3.w, s0);
+        acc = fmaf(d0, s0, acc);
+        if (has1) {
+            const int8_t* q1 = reinterpret_cast<const int8_t*>(&raw1);
+            float s1 = 0.0f;
+            s1 = fmaf(float(q1[ 0]), xb0.x, s1); s1 = fmaf(float(q1[ 1]), xb0.y, s1);
+            s1 = fmaf(float(q1[ 2]), xb0.z, s1); s1 = fmaf(float(q1[ 3]), xb0.w, s1);
+            s1 = fmaf(float(q1[ 4]), xb1.x, s1); s1 = fmaf(float(q1[ 5]), xb1.y, s1);
+            s1 = fmaf(float(q1[ 6]), xb1.z, s1); s1 = fmaf(float(q1[ 7]), xb1.w, s1);
+            s1 = fmaf(float(q1[ 8]), xb2.x, s1); s1 = fmaf(float(q1[ 9]), xb2.y, s1);
+            s1 = fmaf(float(q1[10]), xb2.z, s1); s1 = fmaf(float(q1[11]), xb2.w, s1);
+            s1 = fmaf(float(q1[12]), xb3.x, s1); s1 = fmaf(float(q1[13]), xb3.y, s1);
+            s1 = fmaf(float(q1[14]), xb3.z, s1); s1 = fmaf(float(q1[15]), xb3.w, s1);
+            acc = fmaf(d1, s1, acc);
+        }
     }
     acc = wave32_sum(acc);
     if (lane == 0) s_wave[wave] = acc;
@@ -513,6 +599,74 @@ __global__ void gemv_uka_q8_f32_small_n_kernel(
     if (wave == 0) {
         float v = wave32_sum((lane < 8) ? s_wave[lane] : 0.0f);
         if (lane == 0) y[row] = v;
+    }
+}
+
+
+// Two rows per wave reuse every activation vector load for two independent
+// rows. The per-row FMA and reduction order is identical to the one-row
+// kernel above; only independent row work is interleaved.
+template <int RROWS>
+__global__ void gemv_uka_q8_f32_small_n_rows_kernel(
+    const int8_t* __restrict__ W_qs,
+    const uint16_t* __restrict__ W_sc,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int N, int K) {
+    __shared__ float s_wave[RROWS][8];
+    const int row0 = blockIdx.x * RROWS;
+    const int tid  = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    if (row0 >= N) return;
+
+    const int nb = K >> 5;
+    const int blk_sub = lane >> 1;
+    const int half_b  = (lane & 1) << 4;
+    float acc[RROWS];
+    #pragma unroll
+    for (int r = 0; r < RROWS; ++r) acc[r] = 0.0f;
+    for (int b = wave * 16 + blk_sub; b < nb; b += 128) {
+        const int base_k = (b << 5) + half_b;
+        const float4 x0 = load_x4_f32(x, base_k + 0);
+        const float4 x1 = load_x4_f32(x, base_k + 4);
+        const float4 x2 = load_x4_f32(x, base_k + 8);
+        const float4 x3 = load_x4_f32(x, base_k + 12);
+        #pragma unroll
+        for (int r = 0; r < RROWS; ++r) {
+            const int row = row0 + r;
+            if (row >= N) continue;
+            const int8_t* w_qs_row = W_qs + static_cast<size_t>(row) * K;
+            const uint16_t* w_sc_row = W_sc + static_cast<size_t>(row) * nb;
+            const uint4 raw = UKA_RDNA4_WEIGHT_LOAD(reinterpret_cast<const uint4*>(w_qs_row + base_k));
+            const float d   = fp16_bits_to_f32(w_sc_row[b]);
+            const int8_t* q = reinterpret_cast<const int8_t*>(&raw);
+            float s = 0.0f;
+            s = fmaf(float(q[ 0]), x0.x, s); s = fmaf(float(q[ 1]), x0.y, s);
+            s = fmaf(float(q[ 2]), x0.z, s); s = fmaf(float(q[ 3]), x0.w, s);
+            s = fmaf(float(q[ 4]), x1.x, s); s = fmaf(float(q[ 5]), x1.y, s);
+            s = fmaf(float(q[ 6]), x1.z, s); s = fmaf(float(q[ 7]), x1.w, s);
+            s = fmaf(float(q[ 8]), x2.x, s); s = fmaf(float(q[ 9]), x2.y, s);
+            s = fmaf(float(q[10]), x2.z, s); s = fmaf(float(q[11]), x2.w, s);
+            s = fmaf(float(q[12]), x3.x, s); s = fmaf(float(q[13]), x3.y, s);
+            s = fmaf(float(q[14]), x3.z, s); s = fmaf(float(q[15]), x3.w, s);
+            acc[r] = fmaf(d, s, acc[r]);
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < RROWS; ++r) acc[r] = wave32_sum(acc[r]);
+    if (lane == 0) {
+        #pragma unroll
+        for (int r = 0; r < RROWS; ++r) s_wave[r][wave] = acc[r];
+    }
+    __syncthreads();
+    if (wave == 0) {
+        #pragma unroll
+        for (int r = 0; r < RROWS; ++r) {
+            float v = wave32_sum((lane < 8) ? s_wave[r][lane] : 0.0f);
+            const int row = row0 + r;
+            if (lane == 0 && row < N) y[row] = v;
+        }
     }
 }
 
@@ -532,11 +686,23 @@ void launch_gemv_uka_q8(const void* W_uka_q8, const float* x, int8_t* /*x_q_scra
     const int8_t* W_qs = static_cast<const int8_t*>(W_uka_q8);
     const uint16_t* W_sc = reinterpret_cast<const uint16_t*>(W_qs + static_cast<size_t>(N) * K);
     if (N <= 512 && K >= 2048) {
-        hipLaunchKernelGGL(gemv_uka_q8_f32_small_n_kernel, dim3(N), dim3(256), 0, stream,
-                           W_qs, W_sc, x, y, N, K);
+        if (N >= 128) {
+            hipLaunchKernelGGL(gemv_uka_q8_f32_small_n_rows_kernel<4>, dim3((N + 3) / 4), dim3(256), 0, stream,
+                               W_qs, W_sc, x, y, N, K);
+        } else {
+            hipLaunchKernelGGL(gemv_uka_q8_f32_small_n_kernel, dim3(N), dim3(256), 0, stream,
+                               W_qs, W_sc, x, y, N, K);
+        }
         return;
     }
     dim3 block(kWavesPerBlock * 32);
+    if (N >= 512) {
+        constexpr int RROWS = 2;
+        dim3 grid_rows((N + kWavesPerBlock * RROWS - 1) / (kWavesPerBlock * RROWS));
+        hipLaunchKernelGGL(gemv_uka_q8_f32_rows_kernel<RROWS>, grid_rows, block, 0, stream,
+                           W_qs, W_sc, x, y, N, K);
+        return;
+    }
     dim3 grid((N + kWavesPerBlock - 1) / kWavesPerBlock);
     hipLaunchKernelGGL(gemv_uka_q8_f32_kernel, grid, block, 0, stream,
                        W_qs, W_sc, x, y, N, K);
