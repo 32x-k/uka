@@ -10,6 +10,8 @@ namespace {
 using uka::DForkCands;
 using uka::DForkTreeBuilder;
 using uka::TreeEvictChoice;
+using uka::TreeEvictLutStatus;
+using uka::TreeEvictProfile;
 using uka::TreeEvictSet;
 
 [[noreturn]] void fail(const char* what) {
@@ -34,6 +36,47 @@ std::vector<DForkCands> chain_rows(float first, float rest) {
         rows[i].probs[0] = i == 0 ? first : rest;
     }
     return rows;
+}
+
+TreeEvictProfile qwen125_exl3(double bpw = 2.18, int hot = 360, bool uniform = true) {
+    TreeEvictProfile p;
+    p.exl3 = true;
+    p.embedding_length = 2560;
+    p.block_count = 48;
+    p.expert_count = 512;
+    p.expert_used_count = 10;
+    p.expert_ffn_length = 640;
+    p.vocab_size = 248320;
+    p.nominal_bpw = bpw;
+    p.hot_per_layer = hot;
+    p.hot_uniform = uniform;
+    p.placement_fp = hot == 320 ? uka::kTreeEvictFrozenFp320 : uka::kTreeEvictFrozenFp360;
+    p.kv_int8 = true;
+    p.dual_gpu = true;
+    p.primary_arch = "gfx1201";
+    p.helper_arch = "gfx1151";
+    p.draft_max_tokens = 7;
+    return p;
+}
+
+TreeEvictProfile qwen35_all_hot() {
+    TreeEvictProfile p;
+    p.exl3 = false;
+    p.embedding_length = 2048;
+    p.block_count = 40;
+    p.expert_count = 256;
+    p.expert_used_count = 8;
+    p.expert_ffn_length = 768;
+    p.vocab_size = 151936;
+    p.hot_per_layer = 256;
+    p.hot_uniform = true;
+    p.placement_fp = uka::kTreeEvict35BAllHotFp;
+    p.kv_int8 = false;
+    p.primary_arch = "gfx1201";
+    p.draft_max_tokens = 7;
+    p.device_moe_decode = true;
+    p.parallel_gguf_tree = true;
+    return p;
 }
 
 TreeEvictChoice choose(const std::vector<DForkCands>& rows) {
@@ -129,6 +172,43 @@ void test_opt_in_off_invariance() {
     check(choice.nodes == 2, "ALLOW_N1=0 keeps very low confidence on the N=2 tree");
 }
 
+void test_lut_profile_matching() {
+    const auto low = qwen125_exl3();
+    check(uka::tree_evict_assess_lut(TreeEvictSet::Compact, low).status == TreeEvictLutStatus::Exact,
+          "125B EXL3 2.18bpw hot-360 compact LUT remains exact");
+    check(uka::tree_evict_assess_lut(TreeEvictSet::Legacy, low).status == TreeEvictLutStatus::Exact,
+          "125B EXL3 2.18bpw hot-360 legacy LUT remains exact");
+    const auto long_compact = qwen125_exl3(2.18, 320, true);
+    check(uka::tree_evict_assess_lut(TreeEvictSet::Compact, long_compact).status == TreeEvictLutStatus::Exact,
+          "125B EXL3 2.18bpw hot-320 long-context compact LUT remains exact");
+    check(uka::tree_evict_assess_lut(TreeEvictSet::Wide, long_compact).status == TreeEvictLutStatus::Uncalibrated,
+          "hot-320 compact calibration is not silently treated as wide-LUT calibration");
+
+    const auto high = qwen125_exl3(4.05);
+    check(uka::tree_evict_assess_lut(TreeEvictSet::Compact, high).status == TreeEvictLutStatus::Mismatch,
+          "125B EXL3 4.05bpw is rejected as a mismatch for the 2.18bpw LUT");
+    auto unknown = qwen125_exl3(0.0);
+    check(uka::tree_evict_assess_lut(TreeEvictSet::Compact, unknown).status == TreeEvictLutStatus::Uncalibrated,
+          "unknown EXL3 bitrate is explicitly uncalibrated");
+    auto custom_placement = qwen125_exl3(2.18, 400, true);
+    check(uka::tree_evict_assess_lut(TreeEvictSet::Compact, custom_placement).status == TreeEvictLutStatus::Uncalibrated,
+          "unmeasured hot-expert placement is explicitly uncalibrated");
+    auto stale_placement = low;
+    stale_placement.placement_fp ^= 1;
+    check(uka::tree_evict_assess_lut(TreeEvictSet::Compact, stale_placement).status == TreeEvictLutStatus::Uncalibrated,
+          "same-size but different placement fingerprint is detected as stale");
+
+    const auto gguf35 = qwen35_all_hot();
+    check(uka::tree_evict_assess_lut(TreeEvictSet::Qwen35BAllHot, gguf35).status == TreeEvictLutStatus::Exact,
+          "35B-A3B all-hot GGUF exact LUT selection remains exact");
+    check(uka::tree_evict_assess_lut(TreeEvictSet::Compact, gguf35).status == TreeEvictLutStatus::Mismatch,
+          "35B GGUF is not accepted by the 125B EXL3 LUT");
+    auto partial35 = gguf35;
+    partial35.hot_per_layer = 128;
+    check(uka::tree_evict_assess_lut(TreeEvictSet::Qwen35BAllHot, partial35).status == TreeEvictLutStatus::Mismatch,
+          "35B LUT rejects partial rather than all-hot placement");
+}
+
 void test_35b_width_and_depth() {
     unsetenv("UKA_TREE_EVICT_ALLOW_N1");
     constexpr auto set = TreeEvictSet::Qwen35BAllHot;
@@ -162,6 +242,7 @@ int main() {
     test_low_confidence_selects_n1();
     test_medium_high_confidence_selects_tree();
     test_opt_in_off_invariance();
+    test_lut_profile_matching();
     test_35b_width_and_depth();
     std::printf("tree-evict-n1: all tests passed\n");
     return 0;

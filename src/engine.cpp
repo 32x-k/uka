@@ -217,6 +217,9 @@ void UkaEngine::unload() {
     ckpt_disk_.close();
     ckpt_disk_enabled_ = false;
     ckpt_dflash_file_.clear();
+    ckpt_identity_.clear();
+    native_head_path_.clear();
+    hot_uniform_ = false;
     if (ckpt_stage_) {
         hipHostFree(ckpt_stage_);
         ckpt_stage_ = nullptr;

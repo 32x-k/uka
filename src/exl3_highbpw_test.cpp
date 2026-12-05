@@ -181,6 +181,12 @@ void check_checkpoint(const std::filesystem::path &dir, bool gpu) {
   Exl3Checkpoint checkpoint;
   std::string error;
   check(checkpoint.open(dir.string(), error), "open synthetic checkpoint");
+  check(std::abs(checkpoint.nominal_bpw() - 4.05) < 1e-9,
+        "quantization config exposes nominal 4.05 bpw");
+  check(!checkpoint.quant_identity().empty() &&
+        checkpoint.quant_identity().find("codebook=mul1") != std::string::npos &&
+        checkpoint.quant_identity().find("head_bits=8") != std::string::npos,
+        "quantization identity records codebook, bitrate, and head bits");
   for (size_t i = 0; i < matrices.size(); ++i) {
     const auto &[name, rate] = matrices[i];
     Exl3Matrix w;

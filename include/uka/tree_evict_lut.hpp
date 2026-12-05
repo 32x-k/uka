@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <cstdlib>
 #include <span>
 #include <string_view>
@@ -11,6 +12,115 @@
 namespace uka {
 
 enum class TreeEvictSet { Legacy, Compact, Wide, Qwen35BAllHot };
+
+// Runtime profile axes that determine whether a measured round-cost LUT is
+// applicable. The LUTs are performance measurements, not model-independent
+// constants: bitrate, geometry, placement, KV layout, GPU pair, and drafter
+// depth all change the width cost curve.
+struct TreeEvictProfile {
+    bool exl3 = false;
+    uint32_t embedding_length = 0;
+    uint32_t block_count = 0;
+    uint32_t expert_count = 0;
+    uint32_t expert_used_count = 0;
+    uint32_t expert_ffn_length = 0;
+    uint32_t vocab_size = 0;
+    double nominal_bpw = 0.0;       // EXL3 quantization_config bits; 0 = unknown / GGUF
+    int hot_per_layer = 0;
+    bool hot_uniform = false;
+    uint64_t placement_fp = 0;
+    bool kv_int8 = false;
+    bool dual_gpu = false;
+    std::string_view primary_arch;
+    std::string_view helper_arch;
+    int draft_max_tokens = 0;
+    bool device_moe_decode = false;
+    bool parallel_gguf_tree = false;
+    bool treewy = false;
+};
+
+// Frozen-profile placement fingerprints for the documented calibration arms.
+// These are the engine's exact hot_slot FNV-1a fingerprints (not file hashes):
+// uka-check-baseline/hot_profile.frozen with uniform 320/360 slots on the 125B
+// 48x512 geometry, and identity all-hot placement on the 35B 40x256 geometry.
+inline constexpr uint64_t kTreeEvictFrozenFp320 = 0x52dd567b024e4381ULL;
+inline constexpr uint64_t kTreeEvictFrozenFp360 = 0xb9b1c58b03b34909ULL;
+inline constexpr uint64_t kTreeEvict35BAllHotFp = 0x85100e01935ba963ULL;
+
+enum class TreeEvictLutStatus { Exact, Uncalibrated, Mismatch };
+struct TreeEvictLutAssessment {
+    TreeEvictLutStatus status = TreeEvictLutStatus::Mismatch;
+    const char* reason = "unassessed";
+};
+
+inline bool tree_evict_qwen125b_geometry(const TreeEvictProfile& p) {
+    return p.embedding_length == 2560 && p.block_count == 48 &&
+           p.expert_count == 512 && p.expert_used_count == 10 &&
+           p.expert_ffn_length == 640 && p.vocab_size == 248320;
+}
+
+inline bool tree_evict_qwen35b_geometry(const TreeEvictProfile& p) {
+    return p.embedding_length == 2048 && p.block_count == 40 &&
+           p.expert_count == 256;
+}
+
+inline bool tree_evict_gfx1201_1151_pair(const TreeEvictProfile& p) {
+    return p.dual_gpu && p.primary_arch.starts_with("gfx1201") &&
+           p.helper_arch.starts_with("gfx1151");
+}
+
+// Classify the applicability of a compile-time LUT without changing width
+// selection. Exact means the profile matches a documented calibration arm;
+// Uncalibrated means the LUT remains usable but is outside its measured
+// placement/runtime envelope; Mismatch means a core model/backend/quantization
+// assumption differs and silent reuse can invert throughput.
+inline TreeEvictLutAssessment tree_evict_assess_lut(TreeEvictSet set, const TreeEvictProfile& p) {
+    constexpr double kLowBpw = 2.18;
+    const bool low_bpw = p.nominal_bpw >= kLowBpw - 0.15 && p.nominal_bpw <= kLowBpw + 0.15;
+    const bool all_hot = p.expert_count != 0 && p.hot_per_layer >= static_cast<int>(p.expert_count);
+
+    if (set == TreeEvictSet::Qwen35BAllHot) {
+        if (p.exl3 || !tree_evict_qwen35b_geometry(p))
+            return {TreeEvictLutStatus::Mismatch, "35B all-hot GGUF LUT selected for non-35B-GGUF geometry"};
+        if (!all_hot)
+            return {TreeEvictLutStatus::Mismatch, "35B LUT requires all-expert R9700 residency"};
+        if (!p.device_moe_decode || !p.parallel_gguf_tree || p.treewy)
+            return {TreeEvictLutStatus::Mismatch, "35B LUT requires device-dispatched parallel GGUF tree mode"};
+        if (p.kv_int8 || p.draft_max_tokens != 7 || !p.primary_arch.starts_with("gfx1201"))
+            return {TreeEvictLutStatus::Uncalibrated, "35B runtime/KV/drafter profile is outside the measured LUT"};
+        if (p.placement_fp != kTreeEvict35BAllHotFp)
+            return {TreeEvictLutStatus::Uncalibrated, "35B placement fingerprint differs from the all-hot LUT profile"};
+        return {TreeEvictLutStatus::Exact, "measured 35B-A3B all-hot GGUF profile"};
+    }
+
+    if (!p.exl3)
+        return {TreeEvictLutStatus::Mismatch, "125B EXL3 LUT selected for a GGUF backend"};
+    if (!tree_evict_qwen125b_geometry(p))
+        return {TreeEvictLutStatus::Mismatch, "125B EXL3 LUT selected for different model geometry"};
+    if (p.nominal_bpw >= 3.0)
+        return {TreeEvictLutStatus::Mismatch, "EXL3 bitrate is approximately 4bpw-class, not the measured 2.18bpw LUT"};
+    if (p.nominal_bpw <= 0.0)
+        return {TreeEvictLutStatus::Uncalibrated, "EXL3 nominal bitrate is unknown"};
+    if (!low_bpw)
+        return {TreeEvictLutStatus::Uncalibrated, "EXL3 nominal bitrate differs from measured 2.18bpw"};
+    if (!p.kv_int8)
+        return {TreeEvictLutStatus::Uncalibrated, "measured 125B LUT used INT8 KV"};
+    if (!tree_evict_gfx1201_1151_pair(p))
+        return {TreeEvictLutStatus::Uncalibrated, "measured 125B LUT used the R9700+8060S gfx1201/gfx1151 pair"};
+
+    const bool measured_count = p.hot_uniform &&
+        (p.hot_per_layer == 360 || (set == TreeEvictSet::Compact && p.hot_per_layer == 320));
+    if (!measured_count) {
+        return {TreeEvictLutStatus::Uncalibrated,
+                "hot-expert placement is outside the measured 320/360 uniform-profile LUT envelope"};
+    }
+    const uint64_t expected_fp = p.hot_per_layer == 320 ? kTreeEvictFrozenFp320 : kTreeEvictFrozenFp360;
+    if (p.placement_fp != expected_fp) {
+        return {TreeEvictLutStatus::Uncalibrated,
+                "hot-expert placement fingerprint differs from the frozen measured LUT profile"};
+    }
+    return {TreeEvictLutStatus::Exact, "measured 125B EXL3 2.18bpw placement profile"};
+}
 
 inline constexpr std::array kTreeEvictNodes{4, 6, 8};
 inline constexpr std::array kTreeEvictCompactNodes{2, 4, 6, 8};

@@ -279,6 +279,30 @@ void test_aligned_continuation_match() {
           "decode-produced exact checkpoint is not assumed lossless");
 }
 
+void test_cache_identity_matching() {
+    CheckpointStore store;
+    auto wrong = make_ckpt("wrong-head", {1, 2, 3, 4});
+    wrong.cache_identity = "identity-without-native-head";
+    auto right = make_ckpt("right-head", {1, 2});
+    right.cache_identity = "identity-with-native-head-a";
+    store.put(wrong);
+    store.put(right);
+
+    const std::vector<int32_t> prompt{1, 2, 3, 4, 5};
+    size_t hit = 0;
+    const SequenceCheckpoint* best = store.best_prefix_match(prompt, hit);
+    check(best != nullptr && best->key == "wrong-head" && hit == 4,
+          "legacy unfiltered lookup remains longest-prefix");
+
+    best = store.best_prefix_match(prompt, hit, "identity-with-native-head-a");
+    check(best != nullptr && best->key == "right-head" && hit == 2,
+          "identity filter skips a longer mismatched checkpoint");
+    check(store.best_prefix_match(prompt, hit, "identity-with-native-head-b") == nullptr && hit == 0,
+          "different native-head identity has no reusable prefix");
+    check(store.best_prefix_match(prompt, hit, "identity-without-native-head") != nullptr && hit == 4,
+          "matching no-native-head identity remains reusable");
+}
+
 void test_hash() {
     const std::vector<int32_t> a{1, 2, 3};
     const std::vector<int32_t> b{1, 2, 4};
@@ -297,6 +321,7 @@ int main() {
     test_lru_eviction();
     test_radix_copy_on_write_and_branch_isolation();
     test_aligned_continuation_match();
+    test_cache_identity_matching();
     test_hash();
     std::printf("checkpoint_cache_test: all tests passed\n");
     return 0;

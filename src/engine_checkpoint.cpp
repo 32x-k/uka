@@ -63,6 +63,68 @@ bool UkaEngine::ckpt_h2d(void* dst_dev, const uint8_t* src_host, size_t bytes, h
     return true;
 }
 
+bool UkaEngine::ensure_prefix_cache_identity(std::string& err) {
+    if (!ckpt_identity_.empty()) return true;
+
+    std::vector<std::string> files{"/proc/self/exe"};
+    for (const auto& shard : model_.shards()) files.push_back(shard.path);
+    if (!native_head_path_.empty()) files.push_back(native_head_path_);
+    if (exl3_) {
+        std::error_code ec;
+        std::vector<std::string> shards;
+        for (std::filesystem::directory_iterator it(exl3_dir_, ec), end;
+             !ec && it != end; it.increment(ec)) {
+            if (it->path().extension() == ".safetensors" || it->path().extension() == ".json")
+                shards.push_back(it->path().string());
+        }
+        if (ec || shards.empty()) {
+            err = "could not identify EXL3 files for prefix checkpoints";
+            return false;
+        }
+        std::sort(shards.begin(), shards.end());
+        files.insert(files.end(), shards.begin(), shards.end());
+    }
+    if (!ckpt_dflash_file_.empty()) files.push_back(ckpt_dflash_file_);
+    int runtime_version = 0;
+    if (hipRuntimeGetVersion(&runtime_version) != hipSuccess) {
+        err = "could not query HIP runtime version for prefix checkpoints";
+        return false;
+    }
+
+    std::string quant_identity = exl3_ ? exl3_->quant_identity() : "gguf";
+    if (quant_identity.empty()) quant_identity = "unavailable";
+    std::string config = std::to_string(runtime_version) + "/" +
+        rt_.primary().arch + "/" + (rt_.has_helper() ? rt_.helper().arch : "") + "/" +
+        std::to_string(max_seq_) + "/" + std::to_string(kv_int8_) + "/" +
+        std::to_string(ckpt_placement_) + "/" + std::to_string(bool(exl3_)) + "/" +
+        std::to_string(dflash2_.is_loaded()) + "/" + std::to_string(ban_penalty_) +
+        "/native-head:" + std::to_string(!native_head_path_.empty()) +
+        "/exl3-quant:" + std::to_string(quant_identity.size()) + ":" + quant_identity;
+    if (!h_ban_mask_.empty())
+        config.append(reinterpret_cast<const char*>(h_ban_mask_.data()), h_ban_mask_.size());
+    std::vector<std::string_view> settings;
+    for (char** env = ::environ; *env; ++env) {
+        std::string_view setting(*env);
+        if ((setting.starts_with("UKA_") && !setting.starts_with("UKA_CKPT_") &&
+             !setting.starts_with("UKA_PREFIX_")) || setting.starts_with("HSA_") ||
+            setting.starts_with("HIP_") || setting.starts_with("ROCR_")) {
+            settings.push_back(setting);
+        }
+    }
+    std::sort(settings.begin(), settings.end());
+    for (auto setting : settings) {
+        config.push_back('\0');
+        config.append(setting);
+    }
+
+    ckpt_identity_ = checkpoint_identity(files, config);
+    if (ckpt_identity_.empty()) {
+        err = "could not hash model/executable prefix-checkpoint identity inputs";
+        return false;
+    }
+    return true;
+}
+
 void UkaEngine::init_prefix_disk() {
     const char* dir = std::getenv("UKA_PREFIX_DISK_DIR");
     if (!dir || !*dir) return;
@@ -82,48 +144,12 @@ void UkaEngine::init_prefix_disk() {
         return;
     }
 
-    std::vector<std::string> files{"/proc/self/exe"};
-    for (const auto& shard : model_.shards()) files.push_back(shard.path);
-    if (exl3_) {
-        std::error_code ec;
-        std::vector<std::string> shards;
-        for (std::filesystem::directory_iterator it(exl3_dir_, ec), end;
-             !ec && it != end; it.increment(ec)) {
-            if (it->path().extension() == ".safetensors" || it->path().extension() == ".json")
-                shards.push_back(it->path().string());
-        }
-        if (ec || shards.empty()) {
-            std::fprintf(stderr, "[uka] Could not identify EXL3 files for disk checkpoints\n");
-            return;
-        }
-        std::sort(shards.begin(), shards.end());
-        files.insert(files.end(), shards.begin(), shards.end());
+    std::string identity_err;
+    if (!ensure_prefix_cache_identity(identity_err)) {
+        std::fprintf(stderr, "[uka] Disk checkpoints unavailable: %s\n", identity_err.c_str());
+        return;
     }
-    if (!ckpt_dflash_file_.empty()) files.push_back(ckpt_dflash_file_);
-    int runtime_version = 0;
-    if (hipRuntimeGetVersion(&runtime_version) != hipSuccess) return;
-    std::string config = std::to_string(runtime_version) + "/" +
-        rt_.primary().arch + "/" + (rt_.has_helper() ? rt_.helper().arch : "") + "/" +
-        std::to_string(max_seq_) + "/" + std::to_string(kv_int8_) + "/" +
-        std::to_string(ckpt_placement_) + "/" + std::to_string(bool(exl3_)) + "/" +
-        std::to_string(dflash2_.is_loaded()) + "/" + std::to_string(ban_penalty_);
-    if (!h_ban_mask_.empty())
-        config.append(reinterpret_cast<const char*>(h_ban_mask_.data()), h_ban_mask_.size());
-    std::vector<std::string_view> settings;
-    for (char** env = ::environ; *env; ++env) {
-        std::string_view setting(*env);
-        if ((setting.starts_with("UKA_") && !setting.starts_with("UKA_CKPT_") &&
-             !setting.starts_with("UKA_PREFIX_")) || setting.starts_with("HSA_") ||
-            setting.starts_with("HIP_") || setting.starts_with("ROCR_")) {
-            settings.push_back(setting);
-        }
-    }
-    std::sort(settings.begin(), settings.end());
-    for (auto setting : settings) {
-        config.push_back('\0');
-        config.append(setting);
-    }
-    ckpt_disk_enabled_ = ckpt_disk_.open(dir, gb << 30, checkpoint_identity(files, config), max_seq_);
+    ckpt_disk_enabled_ = ckpt_disk_.open(dir, gb << 30, ckpt_identity_, max_seq_);
     if (!ckpt_disk_enabled_) {
         std::fprintf(stderr, "[uka] Could not initialize disk checkpoints at %s\n", dir);
         return;
@@ -170,6 +196,7 @@ bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int
         err = "save_checkpoint: engine state inconsistent (cur_pos != cached tokens)";
         return false;
     }
+    if (!ensure_prefix_cache_identity(err)) return false;
     if (!ensure_ckpt_stage(err)) return false;
     hipSetDevice(rt_.primary().id);
     hipStream_t ps = rt_.primary_stream();
@@ -197,6 +224,7 @@ bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int
     ck.kv_int8 = kv_int8_;
     ck.next_token_hint = next_token_hint;
     ck.continuation_safe = continuation_safe;
+    ck.cache_identity = ckpt_identity_;
 
     char name[64];
     // Contiguous single-tensor dump
@@ -378,6 +406,11 @@ bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::str
         err = "checkpoint metadata inconsistent";
         return false;
     }
+    if (!ensure_prefix_cache_identity(err)) return false;
+    if (ck.cache_identity != ckpt_identity_) {
+        err = "checkpoint model/execution identity mismatch";
+        return false;
+    }
     if (!ensure_ckpt_stage(err)) return false;
     hipSetDevice(rt_.primary().id);
     hipStream_t ps = rt_.primary_stream();
@@ -554,7 +587,7 @@ bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& full_prompt_id
         size_t ck_hit = 0;
         const bool disk_compatible = ckpt_disk_enabled_ && disk_sampling_compatible();
         const SequenceCheckpoint* ck = ckpt_store_.best_prefix_match_aligned(
-            full_prompt_ids, ck_hit, prefill_checkpoint_alignment(), disk_compatible);
+            full_prompt_ids, ck_hit, prefill_checkpoint_alignment(), disk_compatible, ckpt_identity_);
         if (disk_compatible) {
             auto disk = ckpt_disk_.best_prefix(full_prompt_ids, std::max(live_hit, ck_hit),
                                                prefill_checkpoint_alignment(), true);

@@ -717,6 +717,8 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     max_seq_ = max_seq;
     hot_per_layer_ = hot_experts_per_layer;
     kv_int8_ = kv_int8;
+    hot_uniform_ = hot_uniform;
+    native_head_path_.clear();
     // --hot-uniform is the reproducible-placement mode: keep the loaded
     // frequency profile read-only so marginal rank-`hot` experts cannot
     // reshuffle the hot/cold split between runs (a silent bit-level
@@ -739,8 +741,12 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     if (!tok_.load_from_gguf(model_dir, err)) return false;
     lt.mark("tokenizer");
     if (!model_.open(model_dir, err)) return false;
-    if (!native_head_path.empty() &&
-        !native_head_.open_output_head(native_head_path, model_, tok_.vocab_size(), err)) return false;
+    if (!native_head_path.empty()) {
+        std::error_code ec;
+        native_head_path_ = std::filesystem::weakly_canonical(native_head_path, ec).string();
+        if (native_head_path_.empty()) native_head_path_ = native_head_path;
+        if (!native_head_.open_output_head(native_head_path, model_, tok_.vocab_size(), err)) return false;
+    }
     double gguf_mib = 0.0;
     for (const auto& sh : model_.shards()) gguf_mib += sh.size / kMiB;
     lt.mark("gguf_open", gguf_mib);

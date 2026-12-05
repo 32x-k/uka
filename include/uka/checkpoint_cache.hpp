@@ -21,6 +21,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -56,6 +57,9 @@ struct SequenceCheckpoint {
     int32_t next_token_hint = -1;    // prediction after the last token (-1 = unknown)
     int dflash_ctx_next = -1;        // DFlash2 committed high-water mark (-1 = no drafter state)
     bool continuation_safe = true;
+    // Content/configuration identity of the model + execution layout that
+    // produced this state. Prefix reuse must compare this value, not tokens alone.
+    std::string cache_identity;
     std::vector<CheckpointBlob> blobs;
 
     bool disk_eligible = false;
@@ -134,14 +138,16 @@ public:
     // contains image injections a text prompt cannot reproduce).
     // Touches the winner for LRU. Returns nullptr when nothing matches.
     const SequenceCheckpoint* best_prefix_match(const std::vector<int32_t>& prompt,
-                                                size_t& out_hit) {
-        return best_prefix_match_aligned(prompt, out_hit, 0);
+                                                size_t& out_hit,
+                                                std::string_view required_identity = {}) {
+        return best_prefix_match_aligned(prompt, out_hit, 0, true, required_identity);
     }
 
     const SequenceCheckpoint* best_prefix_match_aligned(const std::vector<int32_t>& prompt,
                                                         size_t& out_hit,
                                                         int continuation_alignment,
-                                                        bool allow_disk_origin = true) {
+                                                        bool allow_disk_origin = true,
+                                                        std::string_view required_identity = {}) {
         out_hit = 0;
         const auto keys = radix_terminal_keys(prompt);
         for (auto kit = keys.rbegin(); kit != keys.rend(); ++kit) {
@@ -149,6 +155,7 @@ public:
             if (it == slots_.end()) continue; // evicted skeleton edge (defensive)
             SequenceCheckpoint& ck = it->second;
             if (ck.had_vision || (ck.disk_origin && !allow_disk_origin)) continue;
+            if (!required_identity.empty() && ck.cache_identity != required_identity) continue;
             const size_t n = ck.tokens.size();
             if (n == 0 || n > prompt.size()) continue;
             const bool exact = (n == prompt.size());

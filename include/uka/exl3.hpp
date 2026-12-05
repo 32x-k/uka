@@ -65,6 +65,11 @@ class Exl3Checkpoint {
 
 public:
   bool open(const std::string &directory, std::string &error);
+  // Normalized quantization identity and nominal model bitrate from
+  // quantization_config.json (or the embedded config quantization_config).
+  // They are metadata fingerprints only; tensor bytes remain authoritative.
+  std::string quant_identity() const;
+  double nominal_bpw() const;
   bool dense(const std::string &name, const std::vector<size_t>& shape,
              const void*& data, bool& bf16, std::string& error);
   bool matrix(const std::string &prefix, Exl3Matrix &result,

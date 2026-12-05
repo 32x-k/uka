@@ -52,6 +52,58 @@ bool UkaEngine::set_tree_spec(int nodes, std::string& err) {
         dflash2_.max_draft_tokens() == 7 && !std::getenv("UKA_TREE_EVICT_LEGACY_LUT");
     const auto set = !evict ? TreeEvictSet::Legacy :
         calibrated_35b ? TreeEvictSet::Qwen35BAllHot : tree_evict_set();
+    if (evict) {
+        TreeEvictProfile profile;
+        profile.exl3 = bool(exl3_);
+        profile.embedding_length = cfg.embedding_length;
+        profile.block_count = cfg.block_count;
+        profile.expert_count = cfg.expert_count;
+        profile.expert_used_count = cfg.expert_used_count;
+        profile.expert_ffn_length = cfg.expert_ffn_length;
+        profile.vocab_size = cfg.vocab_size;
+        profile.nominal_bpw = exl3_ ? exl3_->nominal_bpw() : 0.0;
+        profile.hot_per_layer = hot_per_layer_;
+        profile.hot_uniform = hot_uniform_;
+        profile.placement_fp = ckpt_placement_;
+        profile.kv_int8 = kv_int8_;
+        profile.dual_gpu = rt_.has_helper();
+        profile.primary_arch = std::string_view(rt_.primary().arch);
+        profile.helper_arch = rt_.has_helper() ? std::string_view(rt_.helper().arch) : std::string_view();
+        profile.draft_max_tokens = dflash2_.max_draft_tokens();
+        profile.device_moe_decode = device_moe_decode_;
+        profile.parallel_gguf_tree = std::getenv("UKA_GGUF_PARALLEL_TREE") != nullptr;
+        profile.treewy = treewy_enabled();
+        const auto assessment = tree_evict_assess_lut(set, profile);
+        const char* set_name = set == TreeEvictSet::Qwen35BAllHot ? "qwen35b-all-hot" :
+            set == TreeEvictSet::Compact ? "compact" :
+            set == TreeEvictSet::Wide ? "wide" : "legacy";
+        std::fprintf(stderr,
+                     "[uka] EVICT LUT profile: backend=%s geom=%u/%u/%ux%u/%u vocab=%u bpw=%.2f "
+                     "hot=%d uniform=%d placement_fp=%016llx kv=%s gpu=%s+%s draft=%d\n",
+                     profile.exl3 ? "exl3" : "gguf", profile.embedding_length, profile.block_count,
+                     profile.expert_count, profile.expert_used_count, profile.expert_ffn_length,
+                     profile.vocab_size, profile.nominal_bpw, profile.hot_per_layer,
+                     profile.hot_uniform ? 1 : 0, static_cast<unsigned long long>(profile.placement_fp),
+                     profile.kv_int8 ? "int8" : "fp16", rt_.primary().arch.c_str(),
+                     rt_.has_helper() ? rt_.helper().arch.c_str() : "none", profile.draft_max_tokens);
+        if (assessment.status == TreeEvictLutStatus::Exact) {
+            std::fprintf(stderr, "[uka] EVICT LUT %s: exact calibrated profile (%s)\n",
+                         set_name, assessment.reason);
+        } else {
+            std::fprintf(stderr, "[uka] WARNING: EVICT LUT %s is %s: %s%s\n",
+                         set_name,
+                         assessment.status == TreeEvictLutStatus::Mismatch ? "MISMATCHED" : "UNCALIBRATED",
+                         assessment.reason,
+                         assessment.status == TreeEvictLutStatus::Mismatch ?
+                             " (width choices may invert throughput)" :
+                             " (treat width choices as heuristic)");
+            if (const char* strict = std::getenv("UKA_TREE_EVICT_LUT_STRICT");
+                strict && env_flag_default_on(strict)) {
+                err = std::string("EVICT LUT is not exact for the active profile: ") + assessment.reason;
+                return false;
+            }
+        }
+    }
     const char* pre_capture = std::getenv("UKA_TREE_PRECAPTURE");
     if (evict || (pre_capture && std::string_view(pre_capture) == "1")) {
         hipSetDevice(rt_.primary().id);

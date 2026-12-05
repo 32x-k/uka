@@ -353,6 +353,10 @@ private:
     bool ckpt_live_had_vision_ = false;
     uint64_t ckpt_placement_ = 0;
     std::string ckpt_dflash_file_;
+    std::string ckpt_identity_;
+    std::string native_head_path_;
+    bool hot_uniform_ = false;
+    bool ensure_prefix_cache_identity(std::string& err);
     bool disk_sampling_compatible() const;
 
     uint8_t* ckpt_stage_ = nullptr;                   // pinned DMA staging (lazy)

@@ -42,6 +42,16 @@ int main(int argc, char** argv) {
     const auto other_identity = checkpoint_identity({model}, "layout");
     check(!identity.empty() && !other_identity.empty() && identity != other_identity,
           "model/tokenizer identity covers file contents");
+    const auto head_a = (dir / "native-head-a.gguf").string();
+    const auto head_b = (dir / "native-head-b.gguf").string();
+    std::ofstream(head_a, std::ios::binary) << "external output head A";
+    std::ofstream(head_b, std::ios::binary) << "external output head B";
+    const auto no_head_identity = checkpoint_identity({model}, "layout-native-head");
+    const auto head_a_identity = checkpoint_identity({model, head_a}, "layout-native-head");
+    const auto head_b_identity = checkpoint_identity({model, head_b}, "layout-native-head");
+    check(!no_head_identity.empty() && !head_a_identity.empty() && !head_b_identity.empty() &&
+          no_head_identity != head_a_identity && head_a_identity != head_b_identity,
+          "native-head file presence and contents change checkpoint identity");
     const auto a = checkpoint(1);
     const auto b = checkpoint(11);
     CheckpointStore ram(1024, 1);
@@ -78,6 +88,7 @@ int main(int argc, char** argv) {
     check(restored && restored->cur_pos == a.cur_pos && restored->kv_int8 &&
           !restored->decode_index_valid && restored->dflash_ctx_next == a.dflash_ctx_next &&
           restored->ple_prev[0] == a.ple_prev[0] && restored->ple_prev[1] == a.ple_prev[1] &&
+          restored->cache_identity == identity &&
           restored->blobs.size() == a.blobs.size(), "metadata survives restart");
     for (size_t i = 0; i < a.blobs.size(); ++i)
         check(restored->blobs[i].name == a.blobs[i].name &&
@@ -122,6 +133,42 @@ int main(int argc, char** argv) {
     check(disk.save(b, true) && !disk.best_prefix(a.tokens, 0, 4, true) &&
           disk.best_prefix(b.tokens, 0, 4, true).has_value(), "disk budget evicts old entry");
     disk.close();
+
+    CheckpointDisk negative;
+    const auto nohead_root = dir / "disk-nohead";
+    check(negative.open(nohead_root, 4096, no_head_identity, 64), "open no-native-head disk");
+    check(negative.save(a, true), "save no-native-head checkpoint");
+    negative.close();
+    check(negative.open(nohead_root, 4096, head_a_identity, 64) &&
+          !negative.best_prefix(a.tokens, 0, 4, true),
+          "reject no-native-head checkpoint when native head A is active");
+    negative.close();
+    check(negative.open(nohead_root, 4096, head_b_identity, 64) &&
+          !negative.best_prefix(a.tokens, 0, 4, true),
+          "reject no-native-head checkpoint when native head B is active");
+    negative.close();
+    check(negative.open(nohead_root, 4096, no_head_identity, 64) &&
+          negative.best_prefix(a.tokens, 0, 4, true).has_value(),
+          "matching no-native-head checkpoint remains accepted");
+    negative.close();
+
+    const auto headed_root = dir / "disk-headed";
+    check(negative.open(headed_root, 4096, head_a_identity, 64), "open native-head disk");
+    check(negative.save(b, true), "save native-head checkpoint");
+    negative.close();
+    check(negative.open(headed_root, 4096, no_head_identity, 64) &&
+          !negative.best_prefix(b.tokens, 0, 4, true),
+          "reject native-head checkpoint when no native head is active");
+    negative.close();
+    check(negative.open(headed_root, 4096, head_b_identity, 64) &&
+          !negative.best_prefix(b.tokens, 0, 4, true),
+          "reject native-head checkpoint when a different native head is active");
+    negative.close();
+    check(negative.open(headed_root, 4096, head_a_identity, 64) &&
+          negative.best_prefix(b.tokens, 0, 4, true).has_value(),
+          "matching native-head checkpoint remains accepted");
+    negative.close();
+
     fs::remove_all(dir);
-    std::cout << "PASS: prefix disk hierarchy, restart, corruption, budget and opt-in\n";
+    std::cout << "PASS: prefix disk hierarchy, restart, corruption, budget, native-head identity and opt-in\n";
 }

@@ -30,6 +30,18 @@ bool integer(json_object *arr, size_t i, size_t &value) {
   value = json_object_get_uint64(v);
   return true;
 }
+std::string json_repr(json_object *obj) {
+  if (!obj) return "<absent>";
+  const char *text = json_object_to_json_string(obj);
+  return text ? text : "<invalid>";
+}
+bool json_number(json_object *obj, double &value) {
+  if (!json_object_is_type(obj, json_type_double) &&
+      !json_object_is_type(obj, json_type_int))
+    return false;
+  value = json_object_get_double(obj);
+  return true;
+}
 struct Shard {
   void *data = MAP_FAILED;
   size_t size = 0, start = 0;
@@ -77,6 +89,8 @@ struct Exl3Checkpoint::Impl {
   std::filesystem::path dir;
   Json index;
   Exl3Codebook cb = Exl3Codebook::ThreeInst;
+  double nominal_bpw = 0.0;
+  std::string quant_identity;
   std::map<std::string, std::unique_ptr<Shard>> shards;
   std::string location(const std::string &name) const {
     return str(field(field(index.get(), "weight_map"), name));
@@ -144,6 +158,15 @@ bool Exl3Checkpoint::open(const std::string &directory, std::string &error) {
     next->cb = Exl3Codebook::MUL1;
   if (cb == "mcg")
     next->cb = Exl3Codebook::MCG;
+  double bits = 0.0;
+  if (json_number(field(quant, "bits"), bits)) next->nominal_bpw = bits;
+  const char *effective_cb = next->cb == Exl3Codebook::MUL1 ? "mul1" :
+                             next->cb == Exl3Codebook::MCG ? "mcg" : "3inst";
+  next->quant_identity = std::string("codebook=") + effective_cb +
+      ";version=" + json_repr(field(quant, "version")) +
+      ";bits=" + json_repr(field(quant, "bits")) +
+      ";head_bits=" + json_repr(field(quant, "head_bits")) +
+      ";out_scales=" + json_repr(field(quant, "out_scales"));
   next->index = own(json_object_from_file(
       (next->dir / "model.safetensors.index.json").c_str()));
   if (!json_object_is_type(field(next->index.get(), "weight_map"),
@@ -153,6 +176,14 @@ bool Exl3Checkpoint::open(const std::string &directory, std::string &error) {
   }
   impl = std::move(next);
   return true;
+}
+
+std::string Exl3Checkpoint::quant_identity() const {
+  return impl ? impl->quant_identity : std::string();
+}
+
+double Exl3Checkpoint::nominal_bpw() const {
+  return impl ? impl->nominal_bpw : 0.0;
 }
 
 bool Exl3Checkpoint::dense(const std::string& name, const std::vector<size_t>& shape,

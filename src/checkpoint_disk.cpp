@@ -325,6 +325,7 @@ std::optional<SequenceCheckpoint> CheckpointDisk::best_prefix(
             if (read_prefix(in, identity_, max_tokens_, ck) && ck.tokens == best->second.tokens &&
                 (hit < prompt.size() || ck.next_token_hint >= 0) && read_payload(in, ck)) {
                 ck.key = "disk:" + best->first;
+                ck.cache_identity = identity_;
                 return ck;
             }
         }
