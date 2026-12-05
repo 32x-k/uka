@@ -254,6 +254,10 @@ target_compile_options(uka-tree-qsa-ple-test PRIVATE ${UKA_COMMON_FLAGS})
 target_link_libraries(uka-tree-qsa-ple-test PRIVATE uka_core)
 
 # Single-pass tree-verify kernels vs sequential scratch-ring reference
+add_executable(uka-grouped-routed-moe-test src/grouped_routed_moe_test.cpp)
+target_compile_options(uka-grouped-routed-moe-test PRIVATE ${UKA_COMMON_FLAGS})
+target_link_libraries(uka-grouped-routed-moe-test PRIVATE uka_core)
+
 add_executable(uka-tree-singlepass-test src/tree_singlepass_test.cpp)
 target_compile_options(uka-tree-singlepass-test PRIVATE ${UKA_COMMON_FLAGS})
 target_link_libraries(uka-tree-singlepass-test PRIVATE uka_core)

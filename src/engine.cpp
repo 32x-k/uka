@@ -1988,7 +1988,11 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
                 lw0.exp_down_type == TensorType::Q5_K || lw0.exp_down_type == TensorType::Q6_K ||
                 lw0.exp_down_type == TensorType::Q5_1 || lw0.exp_down_type == TensorType::Q8_0 ||
                 lw0.exp_down_type == TensorType::Q4_K;
-            if (layer_n_hot[l] != n_exp_cfg || !stage1_ok || !down_ok) supported = false;
+            const bool grouped_shape = kernels::supports_grouped_routed_moe(
+                lw0.exp_gate_type, lw0.exp_up_type, lw0.exp_down_type, H, FFN, cfg.expert_used_count, n_exp_cfg);
+            if (layer_n_hot[l] != n_exp_cfg || (!grouped_shape && !(stage1_ok && down_ok))) {
+                supported = false;
+            }
         }
         device_moe_decode_ = supported;
         if (device_moe_decode_) {
@@ -7099,6 +7103,9 @@ void UkaEngine::free_verify_scratch() {
         for (void* p : verify_vram_allocs_) hipFree(p);
     }
     verify_vram_allocs_.clear();
+    vb_routed_groups_ = nullptr;
+    vb_routed_ids_ = nullptr;
+    vb_routed_weights_ = vb_routed_down_ = nullptr;
     gdn_state_snap_.clear();
     gdn_conv_snap_.clear();
     v_gdn_qkv_.clear();
@@ -7233,6 +7240,17 @@ bool UkaEngine::init_verify_scratch(int graph_T, std::string& err) {
         !alloc_v(vb_hot_out_,    size_t(max_T) * H) ||
         !alloc_v(vb_hot_meta_,   1) ||
         !alloc_v(vb_gdn_ctr_,    size_t(cfg.ssm_time_step_rank))) {
+        free_verify_scratch();
+        return false;
+    }
+
+    if (!exl3_ && use_gguf_decode_order() && std::getenv("UKA_NO_GROUPED_ROUTED_MOE") == nullptr &&
+        std::any_of(layers_.begin(), layers_.end(), [&](const auto& lw) {
+            return kernels::supports_grouped_routed_moe(
+                lw.exp_gate_type, lw.exp_up_type, lw.exp_down_type, H, FFN, k_used, n_exp);
+        }) &&
+        (!alloc_v(vb_routed_groups_, 1) || !alloc_v(vb_routed_ids_, max_pairs) ||
+         !alloc_v(vb_routed_weights_, max_pairs) || !alloc_v(vb_routed_down_, max_pairs * H))) {
         free_verify_scratch();
         return false;
     }
@@ -7612,13 +7630,25 @@ void UkaEngine::record_verify_layer_decode_order(int l, int T, hipStream_t ps, i
                        hipMemcpyDeviceToHost, ps);
     }
     auto* hot_out = reinterpret_cast<__half*>(vb_hot_out_);
-    kernels::launch_fused_experts_r9700_device(
-        lw.exp_gate_type, lw.exp_up_type, lw.exp_down_type,
-        lw.hot_gate_vram, lw.hot_up_vram, lw.hot_down_vram,
-        lw.exp_gate_stride, lw.exp_up_stride, lw.exp_down_stride,
-        nullptr, mapped(router_ids), mapped(router_weights),
-        vb_xq8_1_, vb_xfp16_, vb_hot_inter_, hot_out,
-        H, cfg.expert_ffn_length, k, ps, T, cfg.expert_count);
+    if (vb_routed_groups_ && T > 1 && T <= kernels::RoutedMoeGroups::max_rows &&
+        kernels::supports_grouped_routed_moe(
+            lw.exp_gate_type, lw.exp_up_type, lw.exp_down_type,
+            H, cfg.expert_ffn_length, k, cfg.expert_count)) {
+        kernels::launch_grouped_routed_moe(
+            lw.exp_gate_type, lw.exp_up_type, lw.exp_down_type,
+            lw.hot_gate_vram, lw.hot_up_vram, lw.hot_down_vram,
+            lw.exp_gate_stride, lw.exp_up_stride, lw.exp_down_stride,
+            mapped(router_ids), mapped(router_weights), vb_xq8_1_, vb_xfp16_,
+            vb_routed_groups_, vb_hot_inter_, vb_routed_down_, hot_out, T, ps);
+    } else {
+        kernels::launch_fused_experts_r9700_device(
+            lw.exp_gate_type, lw.exp_up_type, lw.exp_down_type,
+            lw.hot_gate_vram, lw.hot_up_vram, lw.hot_down_vram,
+            lw.exp_gate_stride, lw.exp_up_stride, lw.exp_down_stride,
+            nullptr, mapped(router_ids), mapped(router_weights),
+            vb_xq8_1_, vb_xfp16_, vb_hot_inter_, hot_out,
+            H, cfg.expert_ffn_length, k, ps, T, cfg.expert_count);
+    }
     kernels::launch_moe_combine_and_gr_write_batch(
         vb_sh_out_, hot_out, nullptr, nullptr, vb_inj_, vb_R_, T, H, hc, ps);
     if (dflash2_.is_loaded() || (dfly2_ckpt_.loaded && dfly2_ckpt_.cfg.has_tap_fusion)) {
@@ -8963,6 +8993,10 @@ bool UkaEngine::set_tree_spec(int nodes, std::string& err) {
         err = "--tree-spec on GGUF requires a Q8_0 or Q5_K token embedding";
         return false;
     }
+    if (dflash2_.has_gathered_vocab()) {
+        err = "tree speculation requires --dflash2-vocab full";
+        return false;
+    }
     const bool evict = tree_evict_requested();
     const auto set = evict ? tree_evict_set() : TreeEvictSet::Legacy;
     const char* pre_capture = std::getenv("UKA_TREE_PRECAPTURE");
@@ -9548,23 +9582,22 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         dense_mm(lw.hc_ffn_up,   vb_lo_, vb_gate_hc_, hc_dim, hc_lr);
         kernels::launch_gr_pre_gated_batch_fp16(vb_xn_, vb_gate_hc_, vb_mixed_, vb_xfp16_, N, H, hc, ps);
 
+        const bool grouped = vb_routed_groups_ && N > 1 && N <= kernels::RoutedMoeGroups::max_rows &&
+            kernels::supports_grouped_routed_moe(
+                lw.exp_gate_type, lw.exp_up_type, lw.exp_down_type, H, FFN, k_used, n_exp);
+        const bool host_routes = !grouped || expert_aware_ || save_profile_;
+        auto* route_ids = grouped ? vb_routed_ids_ : v_to_d0(vs_rids_);
+        auto* route_weights = grouped ? vb_routed_weights_ : v_to_d0(vs_rw_);
         dense_mm(lw.ffn_gate_inp, vb_mixed_, vb_rlogits_, n_exp, H);
-        kernels::launch_router_top10_batch(vb_rlogits_, v_to_d0(vs_rids_), v_to_d0(vs_rw_),
-                                           N, n_exp, k_used, ps);
-
+        kernels::launch_router_top10_batch(vb_rlogits_, route_ids, route_weights, N, n_exp, k_used, ps);
         if (!exl3_) {
-            // GGUF grouped experts consume the same quantized row batch as the
-            // linear verify path. Stage it before ev_primary_ so the host sync
-            // below also covers these tiny D2H copies.
             kernels::launch_quantize_q8_1(vb_mixed_, vb_xq8_1_, N * H, ps);
-            hipMemcpyAsync(vs_x_q8_1_, vb_xq8_1_, size_t(N) * (H / 32) * sizeof(BlockQ8_1), hipMemcpyDeviceToHost, ps);
-            // Keep the fp16 fallback input valid for every mixed-quantization
-            // combination; the grouped fast path still uses q8_1 when eligible.
-            hipMemcpyAsync(vs_x_fp16_, vb_xfp16_, size_t(N) * H * sizeof(__half), hipMemcpyDeviceToHost, ps);
+            if (grouped && host_routes) {
+                hipMemcpyAsync(vs_rids_, route_ids, size_t(N) * k_used * sizeof(int32_t),
+                               hipMemcpyDeviceToHost, ps);
+            }
         }
-        // ev_primary_ covers rids/rw *and* the vb_xfp16_ rows, so after the
-        // host sync below a cold-side D2H on hs may pull x directly.
-        hipEventRecord(ev_primary_, ps);
+        if (host_routes) hipEventRecord(ev_primary_, ps);
         dense_mm(lw.hc_ffn_inject, vb_xn_, vb_inj_, hc, hc_dim);
         const bool sh_gate_uka = !exl3_ && lw.ffn_gate_shexp.type == TensorType::UKA_Q8;
         const bool sh_up_uka   = !exl3_ && lw.ffn_up_shexp.type == TensorType::UKA_Q8;
@@ -9596,25 +9629,36 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         if (exl3_) kernels::launch_f32_to_fp16_batch(vb_sh_g_, e_x, N * FFN, ps);
         if (!proj_mm(lw.ffn_down_shexp, vb_sh_g_, e_x, vb_sh_out_, H, FFN)) return false;
         kernels::launch_shared_gate_scale_batch(vb_mixed_, static_cast<const float*>(lw.ffn_gate_inp_shexp.ptr), vb_sh_out_, N, H, ps);
-        hipEventSynchronize(ev_primary_);
+        if (host_routes) hipEventSynchronize(ev_primary_);
 
         if (!exl3_) {
-            for (int t = 0; t < N; ++t) {
-                for (int j = 0; j < k_used; ++j) {
-                    const int eid = vs_rids_[t * k_used + j];
-                    if (eid < 0 || eid >= n_exp) continue;
-                    ++expert_counts_[size_t(l) * n_exp + eid];
-                    if (expert_aware_) ea_node_sets_[t].set(eid);
+            if (host_routes) {
+                for (int t = 0; t < N; ++t) {
+                    for (int j = 0; j < k_used; ++j) {
+                        const int eid = vs_rids_[t * k_used + j];
+                        if (eid < 0 || eid >= n_exp) continue;
+                        ++expert_counts_[size_t(l) * n_exp + eid];
+                        if (expert_aware_) ea_node_sets_[t].set(eid);
+                    }
                 }
             }
             auto* hot_out = reinterpret_cast<__half*>(vb_hot_out_);
-            kernels::launch_fused_experts_r9700_device(
-                lw.exp_gate_type, lw.exp_up_type, lw.exp_down_type,
-                lw.hot_gate_vram, lw.hot_up_vram, lw.hot_down_vram,
-                lw.exp_gate_stride, lw.exp_up_stride, lw.exp_down_stride,
-                nullptr, v_to_d0(vs_rids_), v_to_d0(vs_rw_),
-                vb_xq8_1_, vb_xfp16_, vb_hot_inter_, hot_out,
-                H, FFN, k_used, ps, N, n_exp);
+            if (grouped) {
+                kernels::launch_grouped_routed_moe(
+                    lw.exp_gate_type, lw.exp_up_type, lw.exp_down_type,
+                    lw.hot_gate_vram, lw.hot_up_vram, lw.hot_down_vram,
+                    lw.exp_gate_stride, lw.exp_up_stride, lw.exp_down_stride,
+                    route_ids, route_weights, vb_xq8_1_, vb_xfp16_,
+                    vb_routed_groups_, vb_hot_inter_, vb_routed_down_, hot_out, N, ps);
+            } else {
+                kernels::launch_fused_experts_r9700_device(
+                    lw.exp_gate_type, lw.exp_up_type, lw.exp_down_type,
+                    lw.hot_gate_vram, lw.hot_up_vram, lw.hot_down_vram,
+                    lw.exp_gate_stride, lw.exp_up_stride, lw.exp_down_stride,
+                    nullptr, v_to_d0(vs_rids_), v_to_d0(vs_rw_),
+                    vb_xq8_1_, vb_xfp16_, vb_hot_inter_, hot_out,
+                    H, FFN, k_used, ps, N, n_exp);
+            }
             kernels::launch_moe_combine_and_gr_write_batch(
                 vb_sh_out_, hot_out, nullptr, nullptr, vb_inj_, vb_R_, N, H, hc, ps);
         } else {

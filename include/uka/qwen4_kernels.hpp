@@ -526,6 +526,30 @@ void launch_fused_experts_r9700_q8_1(
     int k_hot,
     hipStream_t stream);
 
+// Scratch for up to 16 rows, each routing to 8 distinct experts.
+struct RoutedMoeGroups {
+    static constexpr int max_rows = 16;
+    static constexpr int slots = 8;
+    static constexpr int experts = 256;
+    struct Group {
+        int expert;
+        int count;
+        int pairs[max_rows];
+    };
+    int count;
+    Group groups[max_rows * slots];
+};
+
+bool supports_grouped_routed_moe(TensorType gate, TensorType up, TensorType down,
+                                 int H, int FFN, int slots, int experts);
+void launch_grouped_routed_moe(
+    TensorType gate_type, TensorType up_type, TensorType down_type,
+    const void* gate, const void* up, const void* down,
+    size_t gate_stride, size_t up_stride, size_t down_stride,
+    const int32_t* ids, const float* weights, const BlockQ8_1* x_q8,
+    const __half* x_fp16, RoutedMoeGroups* groups, float* inter,
+    float* down_rows, __half* out, int rows, hipStream_t stream);
+
 // Device-dispatched all-hot MoE: router ids/weights and the hot-slot table stay
 // on device, so decode does not need a per-layer host synchronization.
 void launch_fused_experts_r9700_device(

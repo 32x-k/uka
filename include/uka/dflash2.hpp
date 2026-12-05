@@ -169,6 +169,7 @@ public:
         ban_mask_dev_ = ban_mask_dev;
         ban_penalty_  = ban_penalty;
     }
+    bool has_gathered_vocab() const { return d_row_to_tok_ != nullptr; }
     bool configure_vocab_gather(const std::vector<uint32_t>& token_ids, hipStream_t ps, std::string& err);
 
     // EXL3 main-model binding: swaps the GGUF Q8_0 embed table + UKA_Q8 LM head for the

@@ -29,6 +29,7 @@ int main(int argc, char** argv) {
     const char* suffix_env = std::getenv("UKA_SUFFIX_DRAFT");
     bool suffix_draft = suffix_env && std::string_view(suffix_env) == "1";
     bool dflash2_cjk64k = true;
+    bool dflash2_vocab_explicit = false;
     bool calibrate_tree_evict = false;
     int tree_nodes = 0; // >0: DForkTree speculative decoding with N total nodes
     std::string mmproj_path;
@@ -80,6 +81,7 @@ int main(int argc, char** argv) {
         else if (a == "--dflash2-vocab" && i + 1 < argc) {
             std::string v = argv[++i];
             dflash2_cjk64k = (v != "full");
+            dflash2_vocab_explicit = true;
         }
         else if (a == "--tree-spec") {
             // Optional node count: --tree-spec 8|12|16 (default UKA_TREE_NODES or 8)
@@ -196,6 +198,9 @@ int main(int argc, char** argv) {
         }
     }
     if (!dflash2_dir.empty()) {
+        const bool tree_requested = tree_nodes != 0 || std::getenv("UKA_TREE_SPEC") ||
+            (std::getenv("UKA_TREE_EVICT") && uka::tree_evict_requested());
+        if (!dflash2_vocab_explicit && tree_requested) dflash2_cjk64k = false;
         if (!engine.load_dflash2(dflash2_dir, dflash2_drafts, err, dflash2_cjk64k)) {
             std::fprintf(stderr, "[uka] DFlash2 load failed: %s\n", err.c_str());
             return 1;
@@ -367,7 +372,7 @@ int main(int argc, char** argv) {
     auto t_dec0 = std::chrono::steady_clock::now();
     int generated = 0;
     int total_drafts = 0, total_accepted = 0, spec_steps = 0;
-    const bool evict_stats = uka::tree_evict_requested() && engine.tree_spec_enabled();
+    const bool evict_stats = engine.tree_evict_enabled();
     const auto evict_nodes = uka::tree_evict_nodes(uka::tree_evict_set());
     std::array<int, uka::kTreeEvictWideNodes.back() + 1> evict_rounds{};
     if (engine.has_speculator()) {

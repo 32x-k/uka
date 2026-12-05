@@ -96,7 +96,7 @@ __device__ __forceinline__ float4 load_x4_fp16_op(const __half* x, int idx) {
     return make_float4(__half2float(h[0]), __half2float(h[1]), __half2float(h[2]), __half2float(h[3]));
 }
 
-template <typename X4Loader>
+template <bool Streaming = true, typename X4Loader>
 __device__ __forceinline__ float dot_q4_k_vec_w32(const BlockQ4_K* __restrict__ row, X4Loader lx4, int nb, int lane) {
     const int blk_sub = lane >> 3;
     const int q16     = lane & 7;
@@ -112,7 +112,8 @@ __device__ __forceinline__ float dot_q4_k_vec_w32(const BlockQ4_K* __restrict__ 
         uint8_t sc0, m0, sc1, m1;
         get_scale_min_k4(2 * p,     blk.scales, sc0, m0);
         get_scale_min_k4(2 * p + 1, blk.scales, sc1, m1);
-        const uint4 raw = UKA_RDNA4_WEIGHT_LOAD(reinterpret_cast<const uint4*>(blk.qs) + q16);
+        const auto* packed = reinterpret_cast<const uint4*>(blk.qs) + q16;
+        const uint4 raw = Streaming ? UKA_RDNA4_WEIGHT_LOAD(packed) : *packed;
         const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
         const int base_k = b << 8;
         float s0 = 0.0f, s1 = 0.0f, sx0 = 0.0f, sx1 = 0.0f;
@@ -197,6 +198,18 @@ __device__ __forceinline__ float dot_q8_0_vec_w32(const BlockQ8_0* __restrict__ 
     return wave32_sum(acc);
 }
 
+__device__ __forceinline__ float2 q5_k_weight_pair(
+    const BlockQ5_K& blk, int lane, int p, uint8_t qh_byte, float d, float dmin) {
+    uint8_t sc0, m0, sc1, m1;
+    get_scale_min_k4(2 * p,     blk.scales, sc0, m0);
+    get_scale_min_k4(2 * p + 1, blk.scales, sc1, m1);
+    const uint8_t qb = blk.qs[p * 32 + lane];
+    const uint32_t hi0 = ((qh_byte >> (2 * p))     & 1u) << 4;
+    const uint32_t hi1 = ((qh_byte >> (2 * p + 1)) & 1u) << 4;
+    return make_float2(d * float(sc0) * float((qb & 0x0F) | hi0) - dmin * float(m0),
+                       d * float(sc1) * float((qb >> 4)   | hi1) - dmin * float(m1));
+}
+
 template <typename XLoader>
 __device__ __forceinline__ float dot_q5_k_w32(const BlockQ5_K* __restrict__ row, XLoader lx, int nb, int lane) {
     float acc = 0.0f;
@@ -208,16 +221,9 @@ __device__ __forceinline__ float dot_q5_k_w32(const BlockQ5_K* __restrict__ row,
         const uint8_t qh_byte = blk.qh[lane];
         #pragma unroll
         for (int p = 0; p < 4; ++p) {
-            uint8_t sc0, m0, sc1, m1;
-            get_scale_min_k4(2 * p,     blk.scales, sc0, m0);
-            get_scale_min_k4(2 * p + 1, blk.scales, sc1, m1);
-            const uint8_t qb = blk.qs[p * 32 + lane];
-            const uint32_t hi0 = ((qh_byte >> (2 * p))     & 1u) << 4;
-            const uint32_t hi1 = ((qh_byte >> (2 * p + 1)) & 1u) << 4;
-            const float w0 = d * float(sc0) * float((qb & 0x0F) | hi0) - dmin * float(m0);
-            const float w1 = d * float(sc1) * float((qb >> 4)   | hi1) - dmin * float(m1);
-            acc = fmaf(w0, lx(base_k + p * 64 + lane), acc);
-            acc = fmaf(w1, lx(base_k + p * 64 + 32 + lane), acc);
+            const float2 w = q5_k_weight_pair(blk, lane, p, qh_byte, d, dmin);
+            acc = fmaf(w.x, lx(base_k + p * 64 + lane), acc);
+            acc = fmaf(w.y, lx(base_k + p * 64 + 32 + lane), acc);
         }
     }
     return wave32_sum(acc);
@@ -3151,48 +3157,65 @@ __device__ __forceinline__ float dot_q8_0_q8_1_w32(
     return wave32_sum(acc);
 }
 
+struct Q4KQ8DotBlock {
+    uint4 raw;
+    float d, dmin;
+    uint8_t sc0, m0, sc1, m1;
+};
+
+template <bool Streaming>
+__device__ __forceinline__ Q4KQ8DotBlock load_q4_k_q8_dot_block(const BlockQ4_K& blk, int lane) {
+    Q4KQ8DotBlock result;
+    result.d = fp16_bits_to_f32(blk.d);
+    result.dmin = fp16_bits_to_f32(blk.dmin);
+    const int q16 = lane & 7;
+    const int p = q16 >> 1;
+    get_scale_min_k4(2 * p, blk.scales, result.sc0, result.m0);
+    get_scale_min_k4(2 * p + 1, blk.scales, result.sc1, result.m1);
+    const auto* packed = reinterpret_cast<const uint4*>(blk.qs) + q16;
+    result.raw = Streaming ? UKA_RDNA4_WEIGHT_LOAD(packed) : *packed;
+    return result;
+}
+
+__device__ __forceinline__ float accumulate_q4_k_q8_dot_block(
+    const Q4KQ8DotBlock& block, const BlockQ8_1* x, int lane, float acc) {
+    const int q16 = lane & 7;
+    const int p = q16 >> 1;
+    const int h = (q16 & 1) << 4;
+    const BlockQ8_1& xb0 = x[p * 2];
+    const BlockQ8_1& xb1 = x[p * 2 + 1];
+    const uint4 x0  = *reinterpret_cast<const uint4*>(xb0.qs + h);
+    const uint4 x1  = *reinterpret_cast<const uint4*>(xb1.qs + h);
+
+    int32_t is0 = 0, is1 = 0;
+    is0 = __builtin_amdgcn_sudot4(false, block.raw.x & 0x0F0F0F0Fu, true, x0.x, is0, false);
+    is0 = __builtin_amdgcn_sudot4(false, block.raw.y & 0x0F0F0F0Fu, true, x0.y, is0, false);
+    is0 = __builtin_amdgcn_sudot4(false, block.raw.z & 0x0F0F0F0Fu, true, x0.z, is0, false);
+    is0 = __builtin_amdgcn_sudot4(false, block.raw.w & 0x0F0F0F0Fu, true, x0.w, is0, false);
+
+    is1 = __builtin_amdgcn_sudot4(false, (block.raw.x >> 4) & 0x0F0F0F0Fu, true, x1.x, is1, false);
+    is1 = __builtin_amdgcn_sudot4(false, (block.raw.y >> 4) & 0x0F0F0F0Fu, true, x1.y, is1, false);
+    is1 = __builtin_amdgcn_sudot4(false, (block.raw.z >> 4) & 0x0F0F0F0Fu, true, x1.z, is1, false);
+    is1 = __builtin_amdgcn_sudot4(false, (block.raw.w >> 4) & 0x0F0F0F0Fu, true, x1.w, is1, false);
+
+    acc = fmaf(block.d * float(block.sc0) * xb0.d, float(is0), acc);
+    acc = fmaf(block.d * float(block.sc1) * xb1.d, float(is1), acc);
+    if (h == 0) {
+        acc = fmaf(-block.dmin * float(block.m0), xb0.s, acc);
+        acc = fmaf(-block.dmin * float(block.m1), xb1.s, acc);
+    }
+    return acc;
+}
+
 __device__ __forceinline__ float dot_q4_k_q8_1_w32(
     const BlockQ4_K* __restrict__ row,
     const BlockQ8_1* __restrict__ x_q8,
     int nb,
     int lane) {
-    const int blk_sub = lane >> 3;      // 0..3 (4 super-blocks in parallel)
-    const int q16     = lane & 7;       // 0..7
-    const int p       = q16 >> 1;       // 0..3
-    const int h       = (q16 & 1) << 4; // 0 or 16
     float acc = 0.0f;
-    for (int b = blk_sub; b < nb; b += 4) {
-        const BlockQ4_K& blk = row[b];
-        const float d    = fp16_bits_to_f32(blk.d);
-        const float dmin = fp16_bits_to_f32(blk.dmin);
-        uint8_t sc0, m0, sc1, m1;
-        get_scale_min_k4(2 * p,     blk.scales, sc0, m0);
-        get_scale_min_k4(2 * p + 1, blk.scales, sc1, m1);
-
-        const BlockQ8_1& xb0 = x_q8[(b << 3) + (p << 1)];
-        const BlockQ8_1& xb1 = x_q8[(b << 3) + (p << 1) + 1];
-
-        const uint4 raw = UKA_RDNA4_WEIGHT_LOAD(reinterpret_cast<const uint4*>(blk.qs) + q16);
-        const uint4 x0  = *reinterpret_cast<const uint4*>(xb0.qs + h);
-        const uint4 x1  = *reinterpret_cast<const uint4*>(xb1.qs + h);
-
-        int32_t is0 = 0, is1 = 0;
-        is0 = __builtin_amdgcn_sudot4(false, raw.x & 0x0F0F0F0Fu, true, x0.x, is0, false);
-        is0 = __builtin_amdgcn_sudot4(false, raw.y & 0x0F0F0F0Fu, true, x0.y, is0, false);
-        is0 = __builtin_amdgcn_sudot4(false, raw.z & 0x0F0F0F0Fu, true, x0.z, is0, false);
-        is0 = __builtin_amdgcn_sudot4(false, raw.w & 0x0F0F0F0Fu, true, x0.w, is0, false);
-
-        is1 = __builtin_amdgcn_sudot4(false, (raw.x >> 4) & 0x0F0F0F0Fu, true, x1.x, is1, false);
-        is1 = __builtin_amdgcn_sudot4(false, (raw.y >> 4) & 0x0F0F0F0Fu, true, x1.y, is1, false);
-        is1 = __builtin_amdgcn_sudot4(false, (raw.z >> 4) & 0x0F0F0F0Fu, true, x1.z, is1, false);
-        is1 = __builtin_amdgcn_sudot4(false, (raw.w >> 4) & 0x0F0F0F0Fu, true, x1.w, is1, false);
-
-        acc = fmaf(d * float(sc0) * xb0.d, float(is0), acc);
-        acc = fmaf(d * float(sc1) * xb1.d, float(is1), acc);
-        if (h == 0) {
-            acc = fmaf(-dmin * float(m0), xb0.s, acc);
-            acc = fmaf(-dmin * float(m1), xb1.s, acc);
-        }
+    for (int b = lane >> 3; b < nb; b += 4) {
+        const auto block = load_q4_k_q8_dot_block<true>(row[b], lane);
+        acc = accumulate_q4_k_q8_dot_block(block, x_q8 + (b << 3), lane, acc);
     }
     return wave32_sum(acc);
 }
@@ -3427,12 +3450,195 @@ __global__ void hot_moe_device_stage2_kernel(
             d = dot_q4_k_vec_w32(reinterpret_cast<const BlockQ4_K*>(dp), lx4, FFN >> 8, lane);
         } else if constexpr (DownT == TensorType::Q5_K) {
             d = dot_q5_k_w32(reinterpret_cast<const BlockQ5_K*>(dp), lx, FFN >> 8, lane);
+        } else if constexpr (DownT == TensorType::IQ4_XS) {
+            d = dot_iq4_xs_w32(reinterpret_cast<const BlockIQ4_XS*>(dp), lx, FFN >> 8, lane);
         } else {
             d = wave32_sum(dot_q6_k_lane(dp, lx, FFN >> 8, lane));
         }
         total = fmaf(router_w[e], d, total);
     }
     if (lane == 0) out_fp16[token * H + row] = __float2half(total);
+}
+
+constexpr int kGroupedHidden = 2048;
+constexpr int kGroupedFfn = 512;
+constexpr int kGroupedGateWaves = 8;
+constexpr int kGroupedDownWaves = 16;
+constexpr int kGroupedSlots = RoutedMoeGroups::slots;
+
+__global__ void group_routed_moe(const int32_t* ids, RoutedMoeGroups* groups, int pairs) {
+    __shared__ int unique;
+    __shared__ int32_t routes[RoutedMoeGroups::max_rows * kGroupedSlots];
+    const int expert = threadIdx.x;
+    if (expert == 0) unique = 0;
+    if (expert < pairs) routes[expert] = ids[expert];
+    __syncthreads();
+
+    int group = -1;
+    int count = 0;
+    for (int p = 0; p < pairs; ++p) {
+        if (routes[p] == expert) {
+            if (count == 0) {
+                group = atomicAdd(&unique, 1);
+                groups->groups[group].expert = expert;
+            }
+            groups->groups[group].pairs[count++] = p;
+        }
+    }
+    if (count) groups->groups[group].count = count;
+    __syncthreads();
+    if (expert == 0) groups->count = unique;
+}
+
+// Each workgroup owns one output tile of an expert. The packed weights for
+// that tile are fetched once, then used for every routed activation in LDS.
+template <int Columns, int Waves>
+__device__ __forceinline__ void stage_moe_weights(
+    uint8_t* tile, const uint8_t* weights, TensorType type, size_t stride, int expert) {
+    const int bytes = moe_row_bytes(type, Columns);
+    const auto* source = weights + size_t(expert) * stride +
+                         size_t(blockIdx.x) * Waves * bytes;
+    auto* target = reinterpret_cast<uint4*>(tile);
+    const auto* packed = reinterpret_cast<const uint4*>(source);
+    for (int chunk = threadIdx.x; chunk < Waves * bytes / int(sizeof(uint4)); chunk += blockDim.x) {
+        target[chunk] = UKA_RDNA4_WEIGHT_LOAD(packed + chunk);
+    }
+}
+
+template <int Columns, typename XLoader, typename X4Loader>
+__device__ __forceinline__ float grouped_moe_dot(
+    const uint8_t* weights, TensorType type, XLoader lx, X4Loader lx4, int lane) {
+    constexpr int blocks = Columns / 256;
+    if (type == TensorType::Q4_K) {
+        return dot_q4_k_vec_w32<false>(reinterpret_cast<const BlockQ4_K*>(weights), lx4, blocks, lane);
+    }
+    if (type == TensorType::IQ4_XS) {
+        return dot_iq4_xs_w32(reinterpret_cast<const BlockIQ4_XS*>(weights), lx, blocks, lane);
+    }
+    if (type == TensorType::Q5_K) {
+        return dot_q5_k_w32(reinterpret_cast<const BlockQ5_K*>(weights), lx, blocks, lane);
+    }
+    return wave32_sum(dot_q6_k_lane(weights, lx, blocks, lane));
+}
+
+__global__ void grouped_routed_gate_up(
+    const uint8_t* gate, const uint8_t* up, TensorType gate_type, TensorType up_type,
+    size_t gate_stride, size_t up_stride, const BlockQ8_1* x_q8, const __half* x_fp16,
+    const RoutedMoeGroups* groups, float* inter) {
+    if (blockIdx.y >= static_cast<unsigned>(groups->count)) return;
+    const auto& group = groups->groups[blockIdx.y];
+    constexpr int tile_bytes = kGroupedGateWaves * kGroupedHidden / 256 * kQ6KBlockBytes;
+    __shared__ __align__(16) uint8_t gate_tile[tile_bytes];
+    __shared__ __align__(16) uint8_t up_tile[tile_bytes];
+    stage_moe_weights<kGroupedHidden, kGroupedGateWaves>(gate_tile, gate, gate_type, gate_stride, group.expert);
+    stage_moe_weights<kGroupedHidden, kGroupedGateWaves>(up_tile, up, up_type, up_stride, group.expert);
+    __syncthreads();
+
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * kGroupedGateWaves + wave;
+    const auto* gp = gate_tile + wave * moe_row_bytes(gate_type, kGroupedHidden);
+    const auto* uptr = up_tile + wave * moe_row_bytes(up_type, kGroupedHidden);
+    if (gate_type == TensorType::Q4_K && up_type == TensorType::Q4_K) {
+        const int b = lane >> 3;
+        const auto* gblocks = reinterpret_cast<const BlockQ4_K*>(gp) + b;
+        const auto* ublocks = reinterpret_cast<const BlockQ4_K*>(uptr) + b;
+        const auto g0 = load_q4_k_q8_dot_block<false>(gblocks[0], lane);
+        const auto g1 = load_q4_k_q8_dot_block<false>(gblocks[4], lane);
+        const auto u0 = load_q4_k_q8_dot_block<false>(ublocks[0], lane);
+        const auto u1 = load_q4_k_q8_dot_block<false>(ublocks[4], lane);
+        for (int i = 0; i < group.count; ++i) {
+            const int pair = group.pairs[i];
+            const auto* x = x_q8 + (pair / kGroupedSlots) * (kGroupedHidden / 32) + b * 8;
+            float g = accumulate_q4_k_q8_dot_block(g0, x, lane, 0.0f);
+            float u = accumulate_q4_k_q8_dot_block(u0, x, lane, 0.0f);
+            g = wave32_sum(accumulate_q4_k_q8_dot_block(g1, x + 32, lane, g));
+            u = wave32_sum(accumulate_q4_k_q8_dot_block(u1, x + 32, lane, u));
+            if (!lane) inter[pair * kGroupedFfn + row] = silu_f(g) * u;
+        }
+        return;
+    }
+    for (int i = 0; i < group.count; ++i) {
+        const int pair = group.pairs[i];
+        const auto* x = x_fp16 + (pair / kGroupedSlots) * kGroupedHidden;
+        auto lx = [x](int j) { return __half2float(x[j]); };
+        auto lx4 = [x](int j) { return load_x4_fp16_op(x, j); };
+        const float g = grouped_moe_dot<kGroupedHidden>(gp, gate_type, lx, lx4, lane);
+        const float u = grouped_moe_dot<kGroupedHidden>(uptr, up_type, lx, lx4, lane);
+        if (!lane) inter[pair * kGroupedFfn + row] = silu_f(g) * u;
+    }
+}
+
+template <TensorType Type>
+__global__ void grouped_routed_down(
+    const uint8_t* down, size_t stride,
+    const RoutedMoeGroups* groups, const float* inter, float* down_rows) {
+    if (blockIdx.y >= static_cast<unsigned>(groups->count)) return;
+    const auto& group = groups->groups[blockIdx.y];
+    __shared__ __align__(16) uint8_t tile[kGroupedDownWaves * kGroupedFfn / 256 * kQ6KBlockBytes];
+    stage_moe_weights<kGroupedFfn, kGroupedDownWaves>(tile, down, Type, stride, group.expert);
+    __syncthreads();
+
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * kGroupedDownWaves + wave;
+    const auto* dp = tile + wave * moe_row_bytes(Type, kGroupedFfn);
+    // These formats share decode's lane-strided FMA order. Keep the decoded
+    // lane weights in registers so repeated routes also reuse dequantization.
+    float lane_weights[kGroupedFfn / 32];
+    if constexpr (Type == TensorType::Q5_K) {
+        const auto* blocks = reinterpret_cast<const BlockQ5_K*>(dp);
+        #pragma unroll
+        for (int b = 0; b < kGroupedFfn / 256; ++b) {
+            const BlockQ5_K& blk = blocks[b];
+            const float d = fp16_bits_to_f32(blk.d);
+            const float dmin = fp16_bits_to_f32(blk.dmin);
+            const uint8_t high = blk.qh[lane];
+            #pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const float2 w = q5_k_weight_pair(blk, lane, p, high, d, dmin);
+                lane_weights[b * 8 + p * 2] = w.x;
+                lane_weights[b * 8 + p * 2 + 1] = w.y;
+            }
+        }
+    } else if constexpr (Type == TensorType::Q6_K) {
+        #pragma unroll
+        for (int j = 0; j < kGroupedFfn / 32; ++j) {
+            lane_weights[j] = q6k_weight_at(dp + (j / 8) * kQ6KBlockBytes, (j % 8) * 32 + lane);
+        }
+    }
+    for (int i = 0; i < group.count; ++i) {
+        const int pair = group.pairs[i];
+        const auto* x = inter + pair * kGroupedFfn;
+        float value;
+        if constexpr (Type == TensorType::Q5_K || Type == TensorType::Q6_K) {
+            float acc = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < kGroupedFfn / 32; ++j) {
+                acc = fmaf(lane_weights[j], x[j * 32 + lane], acc);
+            }
+            value = wave32_sum(acc);
+        } else {
+            auto lx = [x](int j) { return x[j]; };
+            auto lx4 = [x](int j) { return load_x4_f32_op(x, j); };
+            value = grouped_moe_dot<kGroupedFfn>(dp, Type, lx, lx4, lane);
+        }
+        if (!lane) down_rows[pair * kGroupedHidden + row] = value;
+    }
+}
+
+__global__ void reduce_grouped_routed_moe(
+    const int32_t* ids, const float* weights, const float* down_rows, __half* out) {
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    const int first = blockIdx.y * kGroupedSlots;
+    float total = 0.0f;
+    // Preserve the decode kernel's router-slot FMA order and final FP16 rounding.
+    for (int p = first; p < first + kGroupedSlots; ++p) {
+        if (static_cast<unsigned>(ids[p]) < RoutedMoeGroups::experts) {
+            total = fmaf(weights[p], down_rows[p * kGroupedHidden + row], total);
+        }
+    }
+    out[blockIdx.y * kGroupedHidden + row] = __float2half(total);
 }
 
 __global__ void cold_moe_stage1_q4k_q8_1_kernel(
@@ -3526,6 +3732,48 @@ inline bool try_launch_hot_moe_device_stage2(
 
 } // namespace
 
+bool supports_grouped_routed_moe(TensorType gate, TensorType up, TensorType down,
+                                 int H, int FFN, int slots, int experts) {
+    const auto supported = [](TensorType type) {
+        return type == TensorType::Q4_K || type == TensorType::IQ4_XS || type == TensorType::Q6_K ||
+               type == TensorType::Q5_K;
+    };
+    if ((gate == TensorType::Q5_K || up == TensorType::Q5_K) && gate != up) return false;
+    return H == kGroupedHidden && FFN == kGroupedFfn && slots == kGroupedSlots &&
+           experts == RoutedMoeGroups::experts && supported(gate) && supported(up) && supported(down);
+}
+
+void launch_grouped_routed_moe(
+    TensorType gate_type, TensorType up_type, TensorType down_type,
+    const void* gate, const void* up, const void* down,
+    size_t gate_stride, size_t up_stride, size_t down_stride,
+    const int32_t* ids, const float* weights, const BlockQ8_1* x_q8,
+    const __half* x_fp16, RoutedMoeGroups* groups, float* inter,
+    float* down_rows, __half* out, int rows, hipStream_t stream) {
+    const int pairs = rows * kGroupedSlots;
+    hipLaunchKernelGGL(group_routed_moe, dim3(1), dim3(RoutedMoeGroups::experts), 0, stream,
+                       ids, groups, pairs);
+    hipLaunchKernelGGL(grouped_routed_gate_up, dim3(kGroupedFfn / kGroupedGateWaves, pairs),
+                       dim3(kGroupedGateWaves * 32), 0, stream,
+                       static_cast<const uint8_t*>(gate), static_cast<const uint8_t*>(up),
+                       gate_type, up_type, gate_stride, up_stride, x_q8, x_fp16, groups, inter);
+    const auto launch_down = [&](auto type) {
+        hipLaunchKernelGGL((grouped_routed_down<decltype(type)::value>),
+                           dim3(kGroupedHidden / kGroupedDownWaves, pairs),
+                           dim3(kGroupedDownWaves * 32), 0, stream,
+                           static_cast<const uint8_t*>(down), down_stride, groups, inter, down_rows);
+    };
+    switch (down_type) {
+        case TensorType::Q4_K: launch_down(std::integral_constant<TensorType, TensorType::Q4_K>{}); break;
+        case TensorType::IQ4_XS: launch_down(std::integral_constant<TensorType, TensorType::IQ4_XS>{}); break;
+        case TensorType::Q5_K: launch_down(std::integral_constant<TensorType, TensorType::Q5_K>{}); break;
+        case TensorType::Q6_K: launch_down(std::integral_constant<TensorType, TensorType::Q6_K>{}); break;
+        default: return;
+    }
+    hipLaunchKernelGGL(reduce_grouped_routed_moe, dim3(kGroupedHidden / 256, rows), dim3(256), 0, stream,
+                       ids, weights, down_rows, out);
+}
+
 void launch_fused_experts_r9700_device(
     TensorType gate_type, TensorType up_type, TensorType down_type,
     const void* hot_gate_base, const void* hot_up_base, const void* hot_down_base,
@@ -3544,12 +3792,20 @@ void launch_fused_experts_r9700_device(
     } else {
         const bool launched =
             try_launch_hot_moe_device_stage1<TensorType::IQ4_XS, TensorType::IQ4_XS>(gate_type, up_type, hot_gate_base, hot_up_base, gate_stride, up_stride, hot_slot, router_ids, x_fp16_vram, inter_buf, grid1, block, H, FFN, k_hot, stream, expert_count) ||
+            try_launch_hot_moe_device_stage1<TensorType::Q4_K, TensorType::IQ4_XS>(gate_type, up_type, hot_gate_base, hot_up_base, gate_stride, up_stride, hot_slot, router_ids, x_fp16_vram, inter_buf, grid1, block, H, FFN, k_hot, stream, expert_count) ||
+            try_launch_hot_moe_device_stage1<TensorType::Q4_K, TensorType::Q6_K>(gate_type, up_type, hot_gate_base, hot_up_base, gate_stride, up_stride, hot_slot, router_ids, x_fp16_vram, inter_buf, grid1, block, H, FFN, k_hot, stream, expert_count) ||
+            try_launch_hot_moe_device_stage1<TensorType::IQ4_XS, TensorType::Q4_K>(gate_type, up_type, hot_gate_base, hot_up_base, gate_stride, up_stride, hot_slot, router_ids, x_fp16_vram, inter_buf, grid1, block, H, FFN, k_hot, stream, expert_count) ||
+            try_launch_hot_moe_device_stage1<TensorType::IQ4_XS, TensorType::Q6_K>(gate_type, up_type, hot_gate_base, hot_up_base, gate_stride, up_stride, hot_slot, router_ids, x_fp16_vram, inter_buf, grid1, block, H, FFN, k_hot, stream, expert_count) ||
+            try_launch_hot_moe_device_stage1<TensorType::Q6_K, TensorType::Q4_K>(gate_type, up_type, hot_gate_base, hot_up_base, gate_stride, up_stride, hot_slot, router_ids, x_fp16_vram, inter_buf, grid1, block, H, FFN, k_hot, stream, expert_count) ||
+            try_launch_hot_moe_device_stage1<TensorType::Q6_K, TensorType::IQ4_XS>(gate_type, up_type, hot_gate_base, hot_up_base, gate_stride, up_stride, hot_slot, router_ids, x_fp16_vram, inter_buf, grid1, block, H, FFN, k_hot, stream, expert_count) ||
+            try_launch_hot_moe_device_stage1<TensorType::Q6_K, TensorType::Q6_K>(gate_type, up_type, hot_gate_base, hot_up_base, gate_stride, up_stride, hot_slot, router_ids, x_fp16_vram, inter_buf, grid1, block, H, FFN, k_hot, stream, expert_count) ||
             try_launch_hot_moe_device_stage1<TensorType::Q5_K, TensorType::Q5_K>(gate_type, up_type, hot_gate_base, hot_up_base, gate_stride, up_stride, hot_slot, router_ids, x_fp16_vram, inter_buf, grid1, block, H, FFN, k_hot, stream, expert_count);
         (void)launched;
     }
 
     dim3 grid2((H + kMoEWaves - 1) / kMoEWaves, 1, rows);
     const bool launched2 =
+        try_launch_hot_moe_device_stage2<TensorType::IQ4_XS>(down_type, hot_down_base, down_stride, hot_slot, router_ids, router_w, inter_buf, out_fp16, grid2, block, H, FFN, k_hot, stream, expert_count) ||
         try_launch_hot_moe_device_stage2<TensorType::Q5_K>(down_type, hot_down_base, down_stride, hot_slot, router_ids, router_w, inter_buf, out_fp16, grid2, block, H, FFN, k_hot, stream, expert_count) ||
         try_launch_hot_moe_device_stage2<TensorType::Q6_K>(down_type, hot_down_base, down_stride, hot_slot, router_ids, router_w, inter_buf, out_fp16, grid2, block, H, FFN, k_hot, stream, expert_count) ||
         try_launch_hot_moe_device_stage2<TensorType::Q5_1>(down_type, hot_down_base, down_stride, hot_slot, router_ids, router_w, inter_buf, out_fp16, grid2, block, H, FFN, k_hot, stream, expert_count) ||

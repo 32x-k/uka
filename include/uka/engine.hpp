@@ -38,6 +38,8 @@
 
 namespace uka {
 
+namespace kernels { struct RoutedMoeGroups; }
+
 enum class TreeEvictSet;
 
 struct SamplingParams {
@@ -191,6 +193,7 @@ public:
     bool set_tree_spec(int nodes, std::string& err);
     bool calibrate_tree_evict(const std::vector<int32_t>& context, std::string& err);
     bool tree_spec_enabled() const { return tree_spec_; }
+    bool tree_evict_enabled() const { return tree_evict_; }
     // Accepted draft tokens that reached the path through a non-first-child
     // fork (i.e. tokens a linear chain of first children could not propose).
     int  tree_offspine_accepted() const { return tree_offspine_acc_; }
@@ -715,6 +718,9 @@ private:
     float *vb_ple_emb_ = nullptr, *vb_ple_key_ = nullptr, *vb_ple_qry_ = nullptr, *vb_ple_val_ = nullptr;
     float *vb_ple_g_ = nullptr, *vb_ple_gated_ = nullptr, *vb_ple_norm_ = nullptr;
     float *vb_rlogits_ = nullptr, *vb_sh_g_ = nullptr, *vb_sh_u_ = nullptr, *vb_sh_out_ = nullptr;
+    kernels::RoutedMoeGroups* vb_routed_groups_ = nullptr;
+    int32_t* vb_routed_ids_ = nullptr;
+    float *vb_routed_weights_ = nullptr, *vb_routed_down_ = nullptr;
     float *vb_hot_inter_ = nullptr, *vb_hot_out_ = nullptr;
     unsigned* vb_gdn_ctr_ = nullptr;      // [h_v] done-counters for fused GDN verify step+norm
     bool gdn_vfuse_ = true;               // UKA_NO_GDN_VERIFY_FUSE=1 -> unfused fallback path
