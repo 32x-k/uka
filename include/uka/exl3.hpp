@@ -157,11 +157,12 @@ struct Exl3Expert {
 hipError_t launch_exl3_moe_gate_up_swiglu(const Exl3Expert *experts, int count,
                                           int ffn, const _Float16 *x,
                                           _Float16 *scratch,
-                                          hipStream_t stream = nullptr);
+                                          hipStream_t stream = nullptr, bool low_rates_only = false);
 hipError_t launch_exl3_moe_down_weighted(const Exl3Expert *experts, int count,
                                          int hidden, const _Float16 *scratch,
                                          const float *router, float *y,
-                                         hipStream_t stream = nullptr);
+                                         hipStream_t stream = nullptr, bool low_rates_only = false);
+// low_rates_only requires every matrix in the launch to use 2 or 2.5 bpw.
 // M=1 fixed grids use capacity for scratch strides and read active counts on-device.
 hipError_t launch_exl3_m1_route(const int32_t* ids, const float* weights, int capacity,
                                int n_experts, const int32_t* hot_slot, const Exl3Expert* experts,
@@ -171,7 +172,7 @@ hipError_t launch_exl3_m1_route(const int32_t* ids, const float* weights, int ca
 hipError_t launch_exl3_m1_experts(const Exl3Expert* experts, const float* weights,
                                  const int* count, int capacity, int hidden, int ffn,
                                  const _Float16* input, _Float16* scratch, _Float16* output,
-                                 hipStream_t stream);
+                                 hipStream_t stream, bool low_rates_only = false);
 // Expert-Union Grouped MoE for batched verify: pairs (token, expert) are
 // grouped so all rows in a group share one trellis fetch+decode per tile.
 // Each group must have one expert and identical gate/up and down K splits.
@@ -187,12 +188,12 @@ hipError_t launch_exl3_moe_grouped_gate_up_swiglu(
     const Exl3Expert *experts, const int32_t *off, const int32_t *tok,
     const int32_t *grp, const int32_t *splits, int groups, int pairs,
     int splits_max, int ffn, const _Float16 *x, _Float16 *scratch,
-    hipStream_t stream = nullptr, int max_rows = 32);
+    hipStream_t stream = nullptr, int max_rows = 32, bool low_rates_only = false);
 hipError_t launch_exl3_moe_grouped_down_weighted(
     const Exl3Expert *experts, const int32_t *off, const int32_t *grp,
     const int32_t *splits, int groups, int pairs, int splits_max, int hidden,
     const _Float16 *scratch, const int32_t *tpair, const float *trw, int T,
-    int k_used, float *y, hipStream_t stream = nullptr);
+    int k_used, float *y, hipStream_t stream = nullptr, bool low_rates_only = false);
 // Prefill MoE gather/scatter (slot convention: cold pairs [0,pc) then hot
 // pairs [pc,P); both buffers indexed by slot). gather copies x rows
 // x[pair_src[p]] into cold_x (pinned, 8060S-visible) or hot_x (VRAM);

@@ -177,6 +177,7 @@ void UkaEngine::unload() {
     cold_experts_fallback_.free();
     shared_.free();
     exl3_.reset();
+    exl3_low_rates_only_ = true;
     for (auto p : exl3_pinned_) hipHostFree(p);
     exl3_pinned_.clear();
     layers_.clear();

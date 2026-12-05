@@ -139,9 +139,9 @@ bool UkaEngine::run_exl3_experts(int layer, std::string& err) {
         hipSetDevice(rt_.helper().id);
         auto scratch = reinterpret_cast<_Float16*>(h8060_inter_);
         auto st = launch_exl3_moe_gate_up_swiglu(dev1_ptr(exl3_cold_args_), cold, f,
-                      reinterpret_cast<_Float16*>(dev1_ptr(s_x_fp16_)), scratch, hs);
+                      reinterpret_cast<_Float16*>(dev1_ptr(s_x_fp16_)), scratch, hs, exl3_low_rates_only_);
         if (st == hipSuccess) st = launch_exl3_moe_down_weighted(dev1_ptr(exl3_cold_args_), cold, h,
-                      scratch, dev1_ptr(s_cold_w_), dev1_ptr(exl3_cold_out_), hs);
+                      scratch, dev1_ptr(s_cold_w_), dev1_ptr(exl3_cold_out_), hs, exl3_low_rates_only_);
         if (st == hipSuccess) st = hipStreamWriteValue32(hs, dev1_ptr(s_sync_flag_), ++helper_sync_seq_, 0);
         hipSetDevice(rt_.primary().id);
         if (!exl3_status(st, err)) return false;
@@ -151,9 +151,9 @@ bool UkaEngine::run_exl3_experts(int layer, std::string& err) {
     if (hot) {
         auto scratch = reinterpret_cast<_Float16*>(d_hot_inter_);
         if (!exl3_status(launch_exl3_moe_gate_up_swiglu(dev0_ptr(exl3_hot_args_), hot, f,
-                reinterpret_cast<_Float16*>(d_x_fp16_), scratch, ps), err) ||
+                reinterpret_cast<_Float16*>(d_x_fp16_), scratch, ps, exl3_low_rates_only_), err) ||
             !exl3_status(launch_exl3_moe_down_weighted(dev0_ptr(exl3_hot_args_), hot, h,
-                scratch, dev0_ptr(s_hot_w_), d_block_out_, ps), err)) return false;
+                scratch, dev0_ptr(s_hot_w_), d_block_out_, ps, exl3_low_rates_only_), err)) return false;
         kernels::launch_f32_to_fp16(d_block_out_, d_hot_out_, h, ps);
     }
     if (cold) {
@@ -175,7 +175,7 @@ hipError_t UkaEngine::record_exl3_m1_experts(bool cold) {
         reinterpret_cast<_Float16*>(cold ? dev1_ptr(s_x_fp16_) : d_x_fp16_),
         cold ? reinterpret_cast<_Float16*>(h8060_inter_) : reinterpret_cast<_Float16*>(d_hot_inter_),
         reinterpret_cast<_Float16*>(cold ? dev1_ptr(s_cold_out_) : d_hot_out_),
-        cold ? rt_.helper_stream() : rt_.primary_stream());
+        cold ? rt_.helper_stream() : rt_.primary_stream(), exl3_low_rates_only_);
 }
 
 hipError_t UkaEngine::record_m1_route(int layer) {
@@ -351,14 +351,14 @@ bool UkaEngine::dispatch_batch_experts(int layer, int row, const float* mixed,
         if (st == hipSuccess) {
             st = launch_exl3_m1_experts(helper.experts, helper.weights, helper.count, k, h, f,
                 reinterpret_cast<const _Float16*>(helper.input), reinterpret_cast<_Float16*>(h8060_inter_),
-                reinterpret_cast<_Float16*>(helper.output), hs);
+                reinterpret_cast<_Float16*>(helper.output), hs, exl3_low_rates_only_);
         }
         hipSetDevice(rt_.primary().id);
         if (!exl3_status(st, err)) return false;
     }
     if (!exl3_status(launch_exl3_m1_experts(d_m1_hot_, d_m1_hot_w_, d_m1_hot_count_, k, h, f,
             reinterpret_cast<const _Float16*>(activation), reinterpret_cast<_Float16*>(d_hot_inter_),
-            reinterpret_cast<_Float16*>(batch_.hot + row * h), ps), err)) return false;
+            reinterpret_cast<_Float16*>(batch_.hot + row * h), ps, exl3_low_rates_only_), err)) return false;
     return exl3_status(hipMemcpyAsync(batch_.flags + row, d_m1_hot_count_ + 1, sizeof(int),
                                      hipMemcpyDeviceToDevice, ps), err);
 }

@@ -458,6 +458,7 @@ bool UkaEngine::upload_exl3_experts(int layer, int hot, int next_hot, std::strin
                 err = "Unsupported expert " + prefix + proj;
                 return false;
             }
+            exl3_low_rates_only_ &= m->bits_x2() == 4 || m->bits_x2() == 5;
             expert_bytes[id] += m->packed_bytes();
         }
     }

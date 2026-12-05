@@ -802,13 +802,13 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                     to_d1(sh_cold_e), to_d1(sh_gcold_off), to_d1(sh_gcold_tok),
                     to_d1(sh_gcold_grp), to_d1(sh_gcold_sgu), gc, pc, gc_smax_gu,
                     FFN, reinterpret_cast<const _Float16*>(to_d1(sh_x_fp16)),
-                    cscratch, hs, N);
+                    cscratch, hs, N, exl3_low_rates_only_);
                 if (st == hipSuccess)
                     st = launch_exl3_moe_grouped_down_weighted(
                         to_d1(sh_cold_e), to_d1(sh_gcold_off), to_d1(sh_gcold_grp),
                         to_d1(sh_gcold_sdn), gc, pc, gc_smax_dn, H, cscratch,
                         to_d1(sh_gcold_tpair), v_to_d1(vs_rw_), N, k_used,
-                        to_d1(sh_cold_out), hs);
+                        to_d1(sh_cold_out), hs, exl3_low_rates_only_);
                 if (!exl3_status(st, err)) { hipSetDevice(rt_.primary().id); return false; }
             } else {
                 auto cscratch = reinterpret_cast<_Float16*>(h8060_inter_);
@@ -816,11 +816,11 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                     if (!tok_kcold[t]) continue;
                     hipError_t st = launch_exl3_moe_gate_up_swiglu(
                         to_d1(sh_cold_e + t * k_used), tok_kcold[t], FFN,
-                        reinterpret_cast<const _Float16*>(to_d1(sh_x_fp16) + size_t(t) * H), cscratch, hs);
+                        reinterpret_cast<const _Float16*>(to_d1(sh_x_fp16) + size_t(t) * H), cscratch, hs, exl3_low_rates_only_);
                     if (st == hipSuccess)
                         st = launch_exl3_moe_down_weighted(
                             to_d1(sh_cold_e + t * k_used), tok_kcold[t], H, cscratch,
-                            to_d1(sh_cold_w + t * k_used), to_d1(sh_cold_out) + size_t(t) * H, hs);
+                            to_d1(sh_cold_w + t * k_used), to_d1(sh_cold_out) + size_t(t) * H, hs, exl3_low_rates_only_);
                     if (!exl3_status(st, err)) { hipSetDevice(rt_.primary().id); return false; }
                 }
             }
@@ -834,13 +834,13 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                     to_d0(sh_hot_e), to_d0(sh_ghot_off), to_d0(sh_ghot_tok),
                     to_d0(sh_ghot_grp), to_d0(sh_ghot_sgu), gh, ph, gh_smax_gu,
                     FFN, reinterpret_cast<const _Float16*>(vb_xfp16_),
-                    hscratch, ps, N);
+                    hscratch, ps, N, exl3_low_rates_only_);
                 if (st == hipSuccess)
                     st = launch_exl3_moe_grouped_down_weighted(
                         to_d0(sh_hot_e), to_d0(sh_ghot_off), to_d0(sh_ghot_grp),
                         to_d0(sh_ghot_sdn), gh, ph, gh_smax_dn, H, hscratch,
                         to_d0(sh_ghot_tpair), v_to_d0(vs_rw_), N, k_used,
-                        vb_hot_out_, ps);
+                        vb_hot_out_, ps, exl3_low_rates_only_);
                 if (!exl3_status(st, err)) return false;
             } else {
                 auto hscratch = reinterpret_cast<_Float16*>(d_hot_inter_);
@@ -848,11 +848,11 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                     if (!tok_khot[t]) continue;
                     hipError_t st = launch_exl3_moe_gate_up_swiglu(
                         to_d0(sh_hot_e + t * k_used), tok_khot[t], FFN,
-                        reinterpret_cast<const _Float16*>(vb_xfp16_ + size_t(t) * H), hscratch, ps);
+                        reinterpret_cast<const _Float16*>(vb_xfp16_ + size_t(t) * H), hscratch, ps, exl3_low_rates_only_);
                     if (st == hipSuccess)
                         st = launch_exl3_moe_down_weighted(
                             to_d0(sh_hot_e + t * k_used), tok_khot[t], H, hscratch,
-                            to_d0(sh_hot_w + t * k_used), vb_hot_out_ + size_t(t) * H, ps);
+                            to_d0(sh_hot_w + t * k_used), vb_hot_out_ + size_t(t) * H, ps, exl3_low_rates_only_);
                     if (!exl3_status(st, err)) return false;
                 }
             }

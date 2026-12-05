@@ -249,6 +249,7 @@ public:
 
 private:
     std::unique_ptr<Exl3Checkpoint> exl3_;
+    bool exl3_low_rates_only_ = true;
     std::vector<void*> exl3_pinned_;
     __half* exl3_input_ = nullptr;
     float* exl3_qk_ = nullptr;
