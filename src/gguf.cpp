@@ -288,15 +288,28 @@ void GgufModel::close() {
     }
     shards_.clear();
     total_tensor_bytes_ = 0;
+    token_table_ = nullptr;
+    token_table_bytes_ = 0;
 }
 
 bool GgufModel::open(const std::string& path, std::string& err,
                      const GgufOpenOptions& options) {
+    return open_impl(path, err, options, false);
+}
+
+bool GgufModel::open_impl(const std::string& path, std::string& err,
+                          const GgufOpenOptions& options, bool head_only) {
     close();
 
     std::vector<std::string> files;
     std::error_code ec;
-    if (fs::is_directory(path, ec)) {
+    if (head_only) {
+        if (!fs::is_regular_file(path, ec)) {
+            err = "Expected a standalone output head GGUF file: " + path;
+            return false;
+        }
+        files.push_back(path);
+    } else if (fs::is_directory(path, ec)) {
         std::vector<std::string> all;
         for (const auto& entry : fs::directory_iterator(path)) {
             if (entry.is_regular_file() && entry.path().extension() == ".gguf") {
@@ -398,6 +411,7 @@ bool GgufModel::open(const std::string& path, std::string& err,
         }
     }
 
+    if (head_only) return true;
     extract_config();
     if (!validate_and_derive_views(err)) {
         close();
@@ -437,9 +451,19 @@ bool GgufModel::parse_shard(uint32_t shard_idx, std::string& err) {
             err = "Failed to read KV key in " + sh.path;
             return false;
         }
+        const auto* value_start = c.p;
         if (!read_gguf_value(c, vt, key, meta_)) {
             err = "Failed to read KV value for " + key;
             return false;
+        }
+        if (key == "tokenizer.ggml.tokens" && shard_idx == 0 && vt == GGUF_ARRAY) {
+            Cursor tokens{value_start, c.p};
+            uint32_t token_type = 0;
+            uint64_t count = 0;
+            if (tokens.read(token_type) && token_type == GGUF_STRING && tokens.read(count)) {
+                token_table_ = tokens.p;
+                token_table_bytes_ = static_cast<size_t>(tokens.end - tokens.p);
+            }
         }
         if (key == "general.alignment") {
             if (auto* u = std::get_if<uint64_t>(&meta_[key])) alignment = *u;
@@ -448,6 +472,10 @@ bool GgufModel::parse_shard(uint32_t shard_idx, std::string& err) {
     }
 
     std::vector<GgufTensor> shard_tensors;
+    if (n_tensors > static_cast<uint64_t>(c.end - c.p) / 24) {
+        err = "Invalid tensor count in " + sh.path;
+        return false;
+    }
     shard_tensors.reserve(static_cast<size_t>(n_tensors));
     for (uint64_t i = 0; i < n_tensors; ++i) {
         GgufTensor t{};
@@ -476,14 +504,19 @@ bool GgufModel::parse_shard(uint32_t shard_idx, std::string& err) {
     }
 
     const uint64_t header_end = static_cast<uint64_t>(c.p - base);
+    if (alignment == 0 || (alignment & (alignment - 1)) != 0 || alignment > sh.size) {
+        err = "Invalid GGUF alignment in " + sh.path;
+        return false;
+    }
     const uint64_t data_base = align_up(header_end, alignment);
 
     for (auto& t : shard_tensors) {
-        t.data_offset += data_base;
-        if (t.data_offset + t.nbytes > sh.size) {
+        if (data_base > sh.size || t.data_offset > sh.size - data_base ||
+            t.nbytes > sh.size - data_base - t.data_offset) {
             err = "Tensor out of bounds: " + t.name + " in " + sh.path;
             return false;
         }
+        t.data_offset += data_base;
         t.ptr = base + t.data_offset;
         total_tensor_bytes_ += t.nbytes;
         const std::string name = t.name;
@@ -686,6 +719,66 @@ bool GgufModel::validate_and_derive_views(std::string& err) {
             if (!add_row_view(fused, down, 0, hc_lr, missing) ||
                 !add_row_view(fused, inject, hc_lr, hc, missing)) return false;
         }
+    }
+    return true;
+}
+
+bool GgufModel::open_output_head(const std::string& path, const GgufModel& model,
+                                 uint32_t vocab_size, std::string& err) {
+    if (this == &model) {
+        err = "Output head requires a separate GGUF mapping";
+        return false;
+    }
+    if (!open_impl(path, err, {}, true)) return false;
+    const auto reject = [&](const char* reason) {
+        err = std::string(reason) + ": " + path;
+        close();
+        return false;
+    };
+
+    const auto* head = find("output.weight");
+    const auto* original = model.find("output.weight");
+    if (!head || tensors_.size() != 1)
+        return reject("External head must contain exactly one output.weight tensor");
+    if (!original || original->ndims != 2 || head->ndims != 2 ||
+        head->dims[0] == 0 || head->dims[0] != original->dims[0] ||
+        head->dims[0] != model.config().embedding_length ||
+        head->dims[1] != original->dims[1] || vocab_size == 0 || head->dims[1] != vocab_size)
+        return reject("External head shape does not match model hidden width and tokenizer vocabulary");
+
+    switch (head->type) {
+        // These types are dispatched by the GGUF LM head GEMV path.
+        case TensorType::F32:
+        case TensorType::BF16:
+        case TensorType::Q8_0:
+        case TensorType::Q4_K:
+        case TensorType::Q5_1:
+        case TensorType::Q5_K:
+        case TensorType::Q6_K:
+            break;
+        default:
+            return reject("External head quantization is unsupported by uka");
+    }
+    if (head->nbytes == 0 || head->dims[0] % quant_spec(head->type).block_elems != 0)
+        return reject("External head has an invalid quantization block layout");
+
+    // Locally exported heads include an ordered vocabulary fingerprint.
+    // Third-party head-only GGUFs may carry only tensor geometry.
+    if (const auto it = meta_.find("uka.output_head.tokenizer_sha256"); it != meta_.end()) {
+        const auto* expected = std::get_if<std::string>(&it->second);
+        std::array<unsigned char, 32> digest{};
+        unsigned int len = 0;
+        if (!expected || !model.token_table_ ||
+            EVP_Digest(model.token_table_, model.token_table_bytes_, digest.data(), &len,
+                       EVP_sha256(), nullptr) != 1 || len != digest.size())
+            return reject("External head tokenizer fingerprint could not be verified");
+        std::string actual;
+        for (auto byte : digest) {
+            constexpr char hex[] = "0123456789abcdef";
+            actual += hex[byte >> 4];
+            actual += hex[byte & 15];
+        }
+        if (*expected != actual) return reject("External head tokenizer fingerprint mismatch");
     }
     return true;
 }

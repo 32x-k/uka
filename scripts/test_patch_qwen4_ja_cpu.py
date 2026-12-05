@@ -140,8 +140,8 @@ class PatchTests(unittest.TestCase):
 
     def cli(self, operation, expected_error=None, model=None, extra=()):
         result = subprocess.run(
-            [sys.executable, str(SCRIPT), str(model or self.model), operation,
-             "--backup-file", str(self.backup), *extra], capture_output=True, text=True,
+            [sys.executable, str(SCRIPT), str(model or self.model),
+             "--backup-file", str(self.backup), operation, *extra], capture_output=True, text=True,
         )
         if expected_error:
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
@@ -189,6 +189,38 @@ class PatchTests(unittest.TestCase):
                                  meta["original_file_sha256"])
                 self.assertIn("Verified original", self.cli("--verify"))
                 self.backup.unlink()
+
+    def test_export_head_keeps_source_untouched(self):
+        first = self.root / "export-00001-of-00002.gguf"
+        second = self.root / "export-00002-of-00002.gguf"
+        fixture(first, head=False, split=0)
+        _, row = fixture(second, 14, tokens=None, split=1)
+        original = [file.read_bytes() for file in (first, second)]
+        target = self.root / "output-head-ja.gguf"
+
+        self.cli("--export-head", model=first, extra=(str(target),))
+        with target.open("rb") as file:
+            head = patcher.parse_shard(target, file)
+            self.assertEqual(set(head.tensors), {"output.weight"})
+            self.assertEqual(head.split_count, 1)
+            shape, kind, offset = head.tensors["output.weight"]
+            self.assertEqual((shape, kind), ((512, len(TOKENS)), 14))
+            file.seek(offset)
+            for token_id in range(len(TOKENS)):
+                result = file.read(len(row))
+                if token_id in SELECTED:
+                    self.assertEqual(decoded_block(kind, result[:len(row) // 2]), [0.0] * 256)
+                    self.assertEqual(decoded_block(kind, result[len(row) // 2:]), [0.0] * 256)
+                else:
+                    self.assertEqual(result, row)
+            self.assertEqual(file.read(), b"")
+        self.assertEqual([file.read_bytes() for file in (first, second)], original)
+        self.assertFalse(self.backup.exists())
+        exported = target.read_bytes()
+        self.cli("--export-head", "destination already exists", model=second, extra=(str(target),))
+        self.cli("--export-head", "destination already exists", model=first, extra=(str(second),))
+        self.assertEqual(target.read_bytes(), exported)
+        self.assertEqual(second.read_bytes(), original[1])
 
     def test_rejections(self):
         for kwargs, error in [

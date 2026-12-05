@@ -110,14 +110,13 @@ std::vector<uint8_t> qwen4_metadata() {
     return meta;
 }
 
-void write_shard(const fs::path& path, const std::vector<TestTensor>& tensors) {
-    const std::vector<uint8_t> meta = qwen4_metadata();
+void write_shard(const fs::path& path, const std::vector<TestTensor>& tensors,
+                 const std::vector<uint8_t>& meta = qwen4_metadata(), uint64_t kv_count = 33) {
     std::vector<uint8_t> out;
     out.insert(out.end(), {'G', 'G', 'U', 'F'});
     put32(out, 3);
     put64(out, tensors.size());
-    // architecture plus the qwen4 keys written above; no general.alignment key in this fixture.
-    put64(out, 33);
+    put64(out, kv_count);
     out.insert(out.end(), meta.begin(), meta.end());
 
     struct Pending { uint64_t rel; uint64_t bytes; };
@@ -245,6 +244,71 @@ int test_split_gguf() {
     return 0;
 }
 
+int test_output_head() {
+    using uka::TensorType;
+    const auto dir = fs::current_path() / "qwen4-test-head";
+    fs::create_directories(dir);
+    const auto base_path = dir / "base.gguf";
+    const auto head_path = dir / "head.gguf";
+
+    auto base_meta = qwen4_metadata();
+    putstr(base_meta, "tokenizer.ggml.tokens");
+    put32(base_meta, GGUF_ARRAY);
+    put32(base_meta, GGUF_STRING);
+    put64(base_meta, 2);
+    putstr(base_meta, "a");
+    putstr(base_meta, "b");
+    write_shard(base_path, {
+        {"output.weight", TensorType::Q8_0, {2048, 2}},
+        {"token_embd.weight", TensorType::Q8_0, {2048, 2}},
+    }, base_meta, 34);
+    uka::GgufModel base, head;
+    std::string err;
+    CHECK(base.open(base_path.string(), err));
+    const auto* base_output = base.find("output.weight");
+    const auto* embedding = base.find("token_embd.weight");
+    CHECK(base_output && embedding);
+
+    std::vector<uint8_t> metadata;
+    write_string_kv(metadata, "uka.output_head.tokenizer_sha256",
+                    "cf6ab613e3942391f88ed698557e1680f160bd10e88c6b668c50360c10930e2b");
+    const std::vector<TestTensor> valid = {{"output.weight", TensorType::Q6_K, {2048, 2}}};
+    write_shard(head_path, valid, metadata, 1);
+    CHECK(head.open_output_head(head_path.string(), base, 2, err));
+    CHECK(head.find("output.weight")->type == TensorType::Q6_K);
+    CHECK(head.find("output.weight")->ptr != base_output->ptr);
+    CHECK(base.find("output.weight") == base_output && base.find("token_embd.weight") == embedding);
+    CHECK(!head.find("token_embd.weight"));
+    CHECK(!head.open_output_head(head_path.string(), base, 3, err));
+    CHECK(err.find("vocabulary") != std::string::npos && head.shards().empty());
+
+    write_shard(head_path, valid, {}, 0);
+    CHECK(head.open_output_head(head_path.string(), base, 2, err)); // third-party head
+    head.close();
+    metadata.clear();
+    write_string_kv(metadata, "uka.output_head.tokenizer_sha256", std::string(64, '0'));
+    write_shard(head_path, valid, metadata, 1);
+    CHECK(!head.open_output_head(head_path.string(), base, 2, err));
+    CHECK(err.find("fingerprint mismatch") != std::string::npos);
+
+    write_shard(head_path, {{"output.weight", TensorType::Q6_K, {256, 2}}}, {}, 0);
+    CHECK(!head.open_output_head(head_path.string(), base, 2, err));
+    CHECK(err.find("shape") != std::string::npos);
+    write_shard(head_path, {{"output.weight", TensorType::IQ4_XS, {2048, 2}}}, {}, 0);
+    CHECK(!head.open_output_head(head_path.string(), base, 2, err));
+    CHECK(err.find("quantization") != std::string::npos);
+    CHECK(!head.open_output_head(base_path.string(), base, 2, err));
+    CHECK(err.find("exactly one") != std::string::npos);
+
+    write_shard(head_path, valid, {}, 0);
+    fs::resize_file(head_path, 64);
+    CHECK(!head.open_output_head(head_path.string(), base, 2, err));
+    CHECK(head.shards().empty());
+
+    fs::remove_all(dir);
+    return 0;
+}
+
 int test_placement() {
     uka::Qwen4ExpConfig cfg;
     cfg.block_count = 40;
@@ -313,6 +377,7 @@ int test_router() {
 
 int main() {
     if (int rc = test_split_gguf()) return rc;
+    if (int rc = test_output_head()) return rc;
     if (int rc = test_placement()) return rc;
     if (int rc = test_router()) return rc;
     std::puts("uka-gguf-qwen4-test: PASS");

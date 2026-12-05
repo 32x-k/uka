@@ -144,6 +144,9 @@ public:
     // `NNNNN-of-MMMMM` siblings), or a directory containing multi-shard .gguf files.
     bool open(const std::string& path, std::string& err,
               const GgufOpenOptions& options = {});
+    // Open a standalone output.weight and validate it against the base model.
+    bool open_output_head(const std::string& path, const GgufModel& model,
+                          uint32_t vocab_size, std::string& err);
     void close();
 
     const Qwen4ExpConfig& config() const { return cfg_; }
@@ -154,6 +157,8 @@ public:
     uint64_t total_tensor_bytes() const { return total_tensor_bytes_; }
 
 private:
+    bool open_impl(const std::string& path, std::string& err,
+                   const GgufOpenOptions& options, bool head_only);
     bool parse_shard(uint32_t shard_idx, std::string& err);
     void extract_config();
     bool validate_and_derive_views(std::string& err);
@@ -163,6 +168,8 @@ private:
     std::unordered_map<std::string, GgufTensor> tensors_;
     Qwen4ExpConfig cfg_{};
     uint64_t total_tensor_bytes_ = 0;
+    const uint8_t* token_table_ = nullptr;
+    size_t token_table_bytes_ = 0;
 };
 
 } // namespace uka

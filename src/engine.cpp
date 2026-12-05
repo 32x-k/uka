@@ -220,6 +220,7 @@ void UkaEngine::unload() {
         hipHostFree(ckpt_stage_);
         ckpt_stage_ = nullptr;
     }
+    native_head_.close();
     model_.close();
     rt_.shutdown();
 }

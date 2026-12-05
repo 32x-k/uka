@@ -32,6 +32,7 @@ int main(int argc, char** argv) {
     bool dflash2_vocab_explicit = false;
     bool calibrate_tree_evict = false;
     int tree_nodes = 0; // >0: DForkTree speculative decoding with N total nodes
+    std::string native_head_path;
     std::string mmproj_path;
     std::string image_path;
     bool kv_int8 = false;
@@ -58,6 +59,13 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if ((a == "-m" || a == "--model") && i + 1 < argc) model_dir = argv[++i];
+        else if (a == "--native-head-gguf") {
+            if (++i >= argc || !*argv[i] || std::string_view(argv[i]).starts_with("--")) {
+                std::fprintf(stderr, "--native-head-gguf requires a GGUF path\n");
+                return 1;
+            }
+            native_head_path = argv[i];
+        }
         else if (a == "--exl3") {
             if (++i >= argc || !*argv[i]) { std::fprintf(stderr, "--exl3 requires a checkpoint directory\n"); return 1; }
             exl3_dir = argv[i];
@@ -172,7 +180,7 @@ int main(int argc, char** argv) {
     uka::UkaEngine engine;
     std::string err;
     auto t_load0 = std::chrono::steady_clock::now();
-    if (!engine.load(model_dir, max_seq, hot_experts, err, kv_int8, hot_uniform, exl3_dir)) {
+    if (!engine.load(model_dir, max_seq, hot_experts, err, kv_int8, hot_uniform, exl3_dir, native_head_path)) {
         std::fprintf(stderr, "[uka] Load failed: %s\n", err.c_str());
         return 1;
     }

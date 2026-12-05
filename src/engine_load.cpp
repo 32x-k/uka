@@ -583,7 +583,8 @@ bool UkaEngine::upload_exl3_experts(int layer, int hot, int next_hot, std::strin
 
 bool UkaEngine::upload_tensor(const std::string& name, DeviceTensor& dst, std::string& err) {
     if (exl3_) return upload_exl3_tensor(name, dst, err);
-    const GgufTensor* t = model_.find(name);
+    const GgufTensor* external = name == "output.weight" ? native_head_.find(name) : nullptr;
+    const GgufTensor* t = external ? external : model_.find(name);
     if (!t) {
         err = "Missing required tensor: " + name;
         return false;
@@ -591,7 +592,7 @@ bool UkaEngine::upload_tensor(const std::string& name, DeviceTensor& dst, std::s
     lt_io_bytes_ += t->nbytes;
     // UKA_DIRECT_LOAD: read the shard range with O_DIRECT into pinned staging
     // (skips the page-cache round-trip + mmap fault serialization on ntfs3).
-    const DirectReader* gdr = gguf_reader(t->shard_idx);
+    const DirectReader* gdr = external ? nullptr : gguf_reader(t->shard_idx);
     auto stage_in = [&](void* dev) -> bool {
         auto fill = [&](uint8_t* buf, size_t off, size_t n) {
             if (!src_direct_copy(buf, t->ptr + off, n)) std::memcpy(buf, t->ptr + off, n);
@@ -706,8 +707,13 @@ bool UkaEngine::open_expert_trace(const std::string& path, std::string& err) {
     return true;
 }
 
-bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_per_layer, std::string& err, bool kv_int8, bool hot_uniform, const std::string& exl3_dir) {
+bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_per_layer, std::string& err, bool kv_int8, bool hot_uniform, const std::string& exl3_dir,
+                     const std::string& native_head_path) {
     unload();
+    if (!native_head_path.empty() && !exl3_dir.empty()) {
+        err = "--native-head-gguf is only supported with the GGUF backend";
+        return false;
+    }
     LoadPhaseTimer lt;
     if (const char* e = std::getenv("UKA_DIRECT_LOAD")) direct_load_ = e[0] != '0';
     if (const char* e = std::getenv("UKA_LOAD_HASH")) load_hash_ = e[0] != '0';
@@ -736,6 +742,8 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     if (!tok_.load_from_gguf(model_dir, err)) return false;
     lt.mark("tokenizer");
     if (!model_.open(model_dir, err)) return false;
+    if (!native_head_path.empty() &&
+        !native_head_.open_output_head(native_head_path, model_, tok_.vocab_size(), err)) return false;
     double gguf_mib = 0.0;
     for (const auto& sh : model_.shards()) gguf_mib += sh.size / kMiB;
     lt.mark("gguf_open", gguf_mib);

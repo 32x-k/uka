@@ -326,25 +326,70 @@ def fsync_directory(path):
         os.close(fd)
 
 
+def publish_new_file(path, write):
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".ja-nozhleak-",
+                                     delete=False) as file:
+        temp = Path(file.name)
+        try:
+            write(file)
+            file.flush()
+            os.fsync(file.fileno())
+            # Atomically publish a complete file without replacing an existing one.
+            os.link(temp, path)
+        finally:
+            temp.unlink()
+    fsync_directory(path.parent)
+
+
 def publish_backup(path, metadata, original_bytes):
     header = json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode()
     prefix = BACKUP_MAGIC + struct.pack("<Q", len(header)) + header
     checksum = hashlib.sha256(prefix)
     checksum.update(original_bytes)
-    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".ja-nozhleak-",
-                                     delete=False) as file:
-        temp = Path(file.name)
-        try:
-            file.write(prefix)
-            file.write(original_bytes)
-            file.write(checksum.digest())
-            file.flush()
-            os.fsync(file.fileno())
-            # Atomically publish a complete backup without replacing an existing one.
-            os.link(temp, path)
-        finally:
-            temp.unlink()
-    fsync_directory(path.parent)
+
+    def write(file):
+        file.write(prefix)
+        file.write(original_bytes)
+        file.write(checksum.digest())
+
+    publish_new_file(path, write)
+
+
+def gguf_string(value):
+    raw = value.encode()
+    return struct.pack("<Q", len(raw)) + raw
+
+
+def export_head(path, shard, plan, zero_row):
+    shape, kind, start = shard.tensors[HEAD]
+    metadata = {
+        "general.architecture": "qwen4exp",
+        "uka.output_head.tokenizer_sha256": plan["tokenizer_hash"],
+    }
+    header = b"GGUF" + struct.pack("<IQQ", 3, 1, len(metadata))
+    for key, value in metadata.items():
+        header += gguf_string(key) + struct.pack("<I", 8) + gguf_string(value)
+    header += gguf_string(HEAD) + struct.pack("<IQQIQ", 2, *shape, kind, 0)
+    header += bytes(-len(header) % 32)
+
+    def write(file):
+        file.write(header)
+        source = shard.file
+        source.seek(start)
+
+        def copy_to(end):
+            while source.tell() < end:
+                file.write(read_exact(source, min(CHUNK, end - source.tell())))
+
+        for offset in plan["byte_offsets"]:
+            copy_to(offset)
+            file.write(zero_row)
+            source.seek(len(zero_row), os.SEEK_CUR)
+        copy_to(start + shape[1] * len(zero_row))
+
+    if os.path.lexists(path):
+        raise ValueError(f"export destination already exists: {path}")
+    publish_new_file(path, write)
 
 
 def load_backup(file, plan):
@@ -404,6 +449,11 @@ def run(args, stack):
         }, indent=2))
         return
 
+    if args.export_head is not None:
+        export_head(args.export_head, shard, plan, zero_row)
+        print(f"Exported patched {HEAD} to {args.export_head}")
+        return
+
     path = args.backup_file or shard.path.with_name(shard.path.name + ".ja-nozhleak.bak")
     if args.operation == "backup":
         if os.path.lexists(path):
@@ -459,6 +509,8 @@ def main(argv=None):
     ):
         operations.add_argument("--" + option, action="store_const", dest="operation",
                                 const=option.replace("-", "_"), help=help_text)
+    operations.add_argument("--export-head", type=Path, metavar="GGUF",
+                            help="export only the patched output head to a new GGUF")
     parser.add_argument("--backup-file", type=Path, help="override the sidecar path")
     parser.add_argument("--expected-tokenizer-hash", help="require this ordered token SHA-256")
     args = parser.parse_args(argv)

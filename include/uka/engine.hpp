@@ -116,7 +116,8 @@ public:
     UkaEngine(const UkaEngine&) = delete;
     UkaEngine& operator=(const UkaEngine&) = delete;
 
-    bool load(const std::string& model_dir, int max_seq, int hot_experts_per_layer, std::string& err, bool kv_int8 = false, bool hot_uniform = false, const std::string& exl3_dir = {});
+    bool load(const std::string& model_dir, int max_seq, int hot_experts_per_layer, std::string& err, bool kv_int8 = false, bool hot_uniform = false, const std::string& exl3_dir = {},
+              const std::string& native_head_path = {});
     void unload();
 
     // Optional zero-overhead Expert Routing Profiler (--expert-trace <path>); no GPU syncs
@@ -318,6 +319,7 @@ private:
 
     UkaRuntime rt_;
     GgufModel model_;
+    GgufModel native_head_;
     BpeTokenizer tok_;
 
     int max_seq_ = 4096;
