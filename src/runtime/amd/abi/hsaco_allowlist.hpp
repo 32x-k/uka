@@ -8,6 +8,17 @@ namespace uka::amd::abi {
 
 inline constexpr unsigned cov5_elf_abi_version = 3;
 
+// Newer LLVM spells the metadata triple with the exact AMDGPU subarch.
+constexpr bool allowed_metadata_target(std::string_view gfx, std::string_view target) {
+    if (gfx == "gfx1151")
+        return target == "amdgcn-amd-amdhsa-unknown-gfx1151" ||
+               target == "amdgpu11.51-amd-amdhsa-unknown-gfx1151";
+    if (gfx == "gfx1201")
+        return target == "amdgcn-amd-amdhsa-unknown-gfx1201" ||
+               target == "amdgpu12.01-amd-amdhsa-unknown-gfx1201";
+    return false;
+}
+
 constexpr bool allowed_kernarg_kind(std::string_view kind) {
     return kind == "by_value" || kind == "global_buffer";
 }

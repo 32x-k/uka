@@ -13,6 +13,12 @@ if(UKA_NATIVE_AMD_ONLY)
     target_link_libraries(uka-native-runtime-test PRIVATE uka_native_amd)
     enable_testing()
     add_test(NAME native-runtime COMMAND uka-native-runtime-test)
+    find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+    add_executable(uka-native-kernel-parity tools/native_kernel_parity.cpp)
+    target_link_libraries(uka-native-kernel-parity PRIVATE uka_native_amd OpenSSL::Crypto)
+    add_test(NAME native-kernel-linkage
+             COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:uka-native-kernel-parity>
+                     -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_native_linkage.cmake)
     add_executable(uka-native-smoke tools/native_smoke.cpp)
     target_link_libraries(uka-native-smoke PRIVATE uka_native_amd)
     return()
@@ -54,6 +60,10 @@ set(HIP_ARCH_FLAGS "")
 foreach(arch ${UKA_HIP_ARCHS})
     list(APPEND HIP_ARCH_FLAGS "--offload-arch=${arch}")
 endforeach()
+
+add_executable(uka-hip-kernel-ref tools/hip_kernel_ref.cpp)
+target_link_libraries(uka-hip-kernel-ref PRIVATE amdhip64)
+target_compile_options(uka-hip-kernel-ref PRIVATE -Wall -Wextra -Werror)
 
 set(UKA_COMMON_FLAGS
     -O3

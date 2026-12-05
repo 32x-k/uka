@@ -5,12 +5,26 @@
 #include <mutex>
 #include <vector>
 namespace uka::amd {
-enum class Action { allocate, map, unmap, free, submit, complete, exception };
+enum class Action {
+  allocate,
+  map,
+  unmap,
+  free,
+  submit,
+  complete,
+  exception,
+  dispatch
+};
+struct DispatchRecord {
+  uint64_t kernarg, fence_address;
+  std::array<uint32_t, 3> groups, threads;
+};
 struct Record {
   uint64_t sequence, nanos;
   uint32_t gpu, arch, queue;
   Action action;
   uint64_t address, value, completed;
+  DispatchRecord dispatch;
 };
 class Recorder {
   std::mutex lock;
@@ -19,7 +33,8 @@ class Recorder {
 
 public:
   void add(uint32_t gpu, uint32_t arch, uint32_t queue, Action action,
-           uint64_t address, uint64_t value, uint64_t completed) {
+           uint64_t address, uint64_t value, uint64_t completed,
+           DispatchRecord dispatch = {}) {
     std::lock_guard guard(lock);
     auto now = std::chrono::steady_clock::now().time_since_epoch();
     entries[next % entries.size()] = {
@@ -32,7 +47,8 @@ public:
         action,
         address,
         value,
-        completed};
+        completed,
+        dispatch};
     ++next;
   }
   std::vector<Record> snapshot() {

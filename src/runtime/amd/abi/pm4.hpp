@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <stdexcept>
@@ -8,14 +9,18 @@ constexpr uint32_t end_of_pipe =
     (3u << 25) | (1u << 22) | (1u << 21) | (5u << 8) | 20u;
 constexpr uint32_t glm_writeback_invalidate = (1u << 12) | (1u << 13);
 struct Pm4 {
-  uint32_t gfx, release_event;
+  uint32_t gfx, release_event, acquire_gcr, rsrc1_flags;
 };
+// Whole-cache acquire for a freshly uploaded code image and CPU-written data.
+constexpr uint32_t acquire_gcr =
+    (1u << 0) | (3u << 6) | (1u << 8) | (1u << 9) | (3u << 14);
 constexpr Pm4 pm4(uint32_t gfx) {
   switch (gfx) {
   case 110501:
-    return {110501, end_of_pipe | glm_writeback_invalidate};
+    return {110501, end_of_pipe | glm_writeback_invalidate,
+            acquire_gcr | (3u << 4), 1u << 20};
   case 120001:
-    return {120001, end_of_pipe};
+    return {120001, end_of_pipe, acquire_gcr, 0};
   default:
     throw std::invalid_argument("unsupported compute architecture");
   }
@@ -32,5 +37,87 @@ constexpr std::array<uint32_t, 10> signal_packet(Pm4 arch, uint64_t va,
           value,
           0,
           0};
+}
+using Dimensions = std::array<uint32_t, 3>;
+
+struct ComputeDispatch {
+  uint64_t entry, kernarg;
+  uint32_t rsrc1, rsrc2, rsrc3, lds_bytes;
+  Dimensions groups, threads;
+};
+
+// SH register offsets shared by GC 11.5 and GC 12.0, relative to 0x2c00.
+// Cross-checked against the pinned tinygrad GC tables and ops_amd.py.
+constexpr uint32_t compute_start_x = 0x204;
+constexpr uint32_t compute_pgm_lo = 0x20c;
+constexpr uint32_t compute_pgm_rsrc1 = 0x212;
+constexpr uint32_t compute_resource_limits = 0x215;
+constexpr uint32_t compute_restart_x = 0x21b;
+constexpr uint32_t compute_pgm_rsrc3 = 0x228;
+constexpr uint32_t compute_user_data_0 = 0x240;
+
+constexpr uint32_t packet3(uint32_t opcode, uint32_t payload) {
+  return 0xc0000000 | ((payload - 1) << 16) | (opcode << 8);
+}
+constexpr uint32_t set_sh_reg(uint32_t registers) {
+  return packet3(0x76, registers + 1);
+}
+constexpr auto dispatch_packet(Pm4 arch, const ComputeDispatch &d,
+                               uint64_t fence, uint32_t value) {
+  const auto &g = d.groups;
+  const auto &t = d.threads;
+  const uint32_t lds = (d.lds_bytes + 511) / 512;
+  constexpr uint32_t wave32_force_start_compute = (1u << 15) | (1u << 2) | 1u;
+  const std::array dispatch{packet3(0x58, 7),
+                            0u,
+                            UINT32_MAX,
+                            UINT32_MAX,
+                            0u,
+                            0u,
+                            0u,
+                            arch.acquire_gcr,
+                            set_sh_reg(2),
+                            compute_pgm_lo,
+                            uint32_t(d.entry >> 8),
+                            uint32_t(d.entry >> 40),
+                            set_sh_reg(2),
+                            compute_pgm_rsrc1,
+                            d.rsrc1 | arch.rsrc1_flags,
+                            (d.rsrc2 & ~(0x1ffu << 15)) | (lds << 15),
+                            set_sh_reg(1),
+                            compute_pgm_rsrc3,
+                            d.rsrc3,
+                            set_sh_reg(1),
+                            compute_resource_limits,
+                            0u,
+                            set_sh_reg(3),
+                            compute_restart_x,
+                            0u,
+                            0u,
+                            0u,
+                            set_sh_reg(6),
+                            compute_start_x,
+                            0u,
+                            0u,
+                            0u,
+                            t[0],
+                            t[1],
+                            t[2],
+                            set_sh_reg(2),
+                            compute_user_data_0,
+                            uint32_t(d.kernarg),
+                            uint32_t(d.kernarg >> 32),
+                            packet3(0x15, 4),
+                            g[0],
+                            g[1],
+                            g[2],
+                            wave32_force_start_compute};
+  auto signal = signal_packet(arch, fence, value);
+  // Invalidate vector and per-shader caches as well as writing back GL2.
+  signal[3] |= (1u << 14) | (1u << 15);
+  std::array<uint32_t, dispatch.size() + signal.size()> result{};
+  auto end = std::copy(dispatch.begin(), dispatch.end(), result.begin());
+  std::copy(signal.begin(), signal.end(), end);
+  return result;
 }
 } // namespace uka::amd::abi

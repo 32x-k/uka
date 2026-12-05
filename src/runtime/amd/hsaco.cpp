@@ -154,8 +154,8 @@ KernelImage load_hsaco(Bytes file, std::string_view target,
   auto version = array(field(root, "amdhsa.version"));
   require(version.size() == 2 && number(version[0]) == 1 &&
           number(version[1]) == 2 &&
-          string(field(root, "amdhsa.target")) ==
-              std::string("amdgcn-amd-amdhsa-unknown-") + std::string(target));
+          abi::allowed_metadata_target(target,
+                                       string(field(root, "amdhsa.target"))));
   std::optional<llvm::msgpack::DocNode> selected;
   for (auto k : array(field(root, "amdhsa.kernels")))
     if (string(field(k, ".name")) == kernel) {
@@ -175,6 +175,7 @@ KernelImage load_hsaco(Bytes file, std::string_view target,
     dynamic = it->second.getBool();
   }
   uint32_t last = 0;
+  bool packed_buffer_args = true;
   if (auto it = k.getMap().find(".args"); it != k.getMap().end())
     for (auto a : array(it->second)) {
       auto offset = number(field(a, ".offset")),
@@ -185,6 +186,7 @@ KernelImage load_hsaco(Bytes file, std::string_view target,
       if (kind == "global_buffer")
         require(offset % 8 == 0 && size == 8 && align >= 8 &&
                 string(field(a, ".address_space")) == "global");
+      packed_buffer_args &= kind == "global_buffer" && offset == last;
       last = offset + size;
     }
   require(abi::allowed(
@@ -205,7 +207,19 @@ KernelImage load_hsaco(Bytes file, std::string_view target,
           !(kd.compute_pgm_rsrc2 & 1));
   uint64_t entry = sym.st_value + kd.kernel_code_entry_byte_offset;
   bool descriptor_loaded = false, executable = false;
-  KernelImage result{{}, sym.st_value, entry};
+  KernelImage result{{},
+                     sym.st_value,
+                     entry,
+                     target == "gfx1151" ? 110501u : 120001u,
+                     kd.kernarg_size,
+                     align,
+                     num(".max_flat_workgroup_size"),
+                     kd.group_segment_fixed_size,
+                     kd.compute_pgm_rsrc1,
+                     kd.compute_pgm_rsrc2,
+                     kd.compute_pgm_rsrc3,
+                     kd.kernel_code_properties,
+                     packed_buffer_args && last == block};
   result.image.resize(extent);
   for (auto p : segments) {
     std::memcpy(result.image.data() + p.p_vaddr, file.data() + p.p_offset,
