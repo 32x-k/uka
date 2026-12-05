@@ -135,6 +135,7 @@ void UkaEngine::unload() {
         exl3_hstage_[b] = nullptr; // buffer itself freed via exl3_pinned_
         exl3_hstage_used_[b] = false;
     }
+    ple_ng8_.reset();
     exl3_dir_.clear();
     exl3_shards_total_ = 0;
     exl3_advised_vmas_.clear();

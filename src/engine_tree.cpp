@@ -348,13 +348,24 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
 
     // Per-node PLE contexts resolved along ancestor paths (root falls back to
     // committed ple_prev_ exactly like the linear path).
+    std::future<bool> speculative_candidate_prefetch;
+    auto upload_ple = [&] {
+        hipMemcpyAsync(vb_ple_emb_, vs_ple_host_, size_t(N) * H * sizeof(float), hipMemcpyHostToDevice, ps);
+    };
     {
         int32_t ctx[kMaxTreeNodes][3];
         const int32_t committed[2] = {ple_prev_[1], ple_prev_[0]}; // newest first
         kernels::tree_ple_contexts(spec, committed, static_cast<int32_t>(cfg.ple_eos_token_id), &ctx[0][0]);
-        for (int i = 0; i < N; ++i) compute_ple_ctx(ctx[i], vs_ple_host_ + size_t(i) * H);
+        if (ple_ng8_) {
+            std::vector<PleNg8::Context> contexts;
+            contexts.reserve(N);
+            for (int i = 0; i < N; ++i) contexts.push_back({ctx[i][0], ctx[i][1], ctx[i][2]});
+            speculative_candidate_prefetch = ahead_of_use_lookup(std::move(contexts), vs_ple_host_, err);
+        } else {
+            for (int i = 0; i < N; ++i) compute_ple_ctx(ctx[i], vs_ple_host_ + size_t(i) * H);
+            upload_ple();
+        }
     }
-    hipMemcpyAsync(vb_ple_emb_, vs_ple_host_, size_t(N) * H * sizeof(float), hipMemcpyHostToDevice, ps);
     for (int i = 0; i < N; ++i) {
         sh_toks[i]     = spec.tokens[i];
         vs_posids_[i]  = spec.position_ids[i];
@@ -379,6 +390,11 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         kernels::launch_embed_q5_k_to_hc_batch(w_token_embd_.ptr, to_d0(sh_toks), vb_R_, N, H, hc, ps);
     } else {
         kernels::launch_embed_q8_0_to_hc_batch(w_token_embd_.ptr, to_d0(sh_toks), vb_R_, N, H, hc, ps);
+    }
+
+    if (speculative_candidate_prefetch.valid()) {
+        if (!speculative_candidate_prefetch.get()) return false;
+        upload_ple();
     }
 
     const bool qwen35b_gguf = !exl3_ && cfg.embedding_length == 2048 &&

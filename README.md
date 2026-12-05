@@ -33,6 +33,22 @@ No external inference, BLAS, HTTP, JSON, or SYCL libraries required.
 
 ---
 
+## Native EXL3 NG8 PLE
+
+When the `--exl3` directory contains NG8 `ngram_embedding-*.safetensors` shards,
+UKA automatically uses those rows for PLE. Set `UKA_PLE_SOURCE=gguf` to use the
+GGUF table with the same EXL3 checkpoint.
+
+- `UKA_PLE_BACKEND` accepts `async_io_uring` (default), `buffered_pread`, `mmap`
+  or `resident_RAM`. The default falls back to buffered reads when the ring
+  is unavailable. The startup log reports the active backend.
+- `UKA_PLE_CACHE_GIB` sets the packed-row cache budget. It defaults to 64 MiB and
+  accepts fractional GiB. A value of zero disables the LRU while keeping
+  within-batch row deduplication.
+- `resident_RAM` copies the table into host memory (about 48.3 GiB for Vemloir
+  NG8). The cache budget covers the row cache. The operating system manages
+  the file page cache used by the streaming backends.
+
 ## Verified Benchmarks
 
 ### EXL3 (`Qwen3.8-Flash-Next-exl3`, R9700 + 8060S) & Shared Optimizations

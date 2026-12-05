@@ -706,28 +706,57 @@ void UkaEngine::compute_ple_ctx(const int32_t ctx[3], float* out_hidden) {
 
 }
 
-void UkaEngine::compute_ple_host(int32_t token_id, float* out_hidden) {
-    compute_ple_host(token_id, out_hidden, ple_prev_);
-}
-
-void UkaEngine::compute_ple_host(int32_t token_id, float* out_hidden, int32_t (&prev)[2]) {
+PleNg8::Context UkaEngine::ple_context(int32_t token, const int32_t (&prev)[2]) const {
     const auto& cfg = model_.config();
-    const int kNgram = static_cast<int>(cfg.ple_ngram_size);
-    const int32_t eos = static_cast<int32_t>(cfg.ple_eos_token_id);
-
-    int32_t ctx[8] = {};
-    ctx[0] = token_id;
+    const int ngram = int(cfg.ple_ngram_size);
+    const int32_t eos = int32_t(cfg.ple_eos_token_id);
+    PleNg8::Context ctx{token};
     bool cut = false;
-    for (int s = 1; s < kNgram; ++s) {
-        int32_t t = cut ? -1 : prev[kNgram - 1 - s];
-        cut = cut || (t < 0) || (t == eos);
+    for (int s = 1; s < ngram; ++s) {
+        const int32_t t = prev[ngram - 1 - s];
+        cut = cut || t < 0 || t == eos;
         ctx[s] = cut ? eos : t;
     }
-    compute_ple_ctx(ctx, out_hidden);
+    return ctx;
+}
 
-    // Advance 2-token history (oldest first)
+bool UkaEngine::compute_ple_host(int32_t token, float* output, int32_t (&prev)[2], std::string& err) {
+    const auto ctx = ple_context(token, prev);
+    if (ple_ng8_) {
+        if (!ple_ng8_->lookup(std::span(&ctx, 1), output, err)) return false;
+    } else {
+        compute_ple_ctx(ctx.data(), output);
+    }
     prev[0] = prev[1];
-    prev[1] = token_id;
+    prev[1] = token;
+    return true;
+}
+
+bool UkaEngine::compute_ple_batch(std::span<const int32_t> tokens, float* output, std::string& err) {
+    if (!ple_ng8_) {
+        const size_t hidden = model_.config().embedding_length;
+        for (size_t i = 0; i < tokens.size(); ++i)
+            if (!compute_ple_host(tokens[i], output + i * hidden, ple_prev_, err)) return false;
+        return true;
+    }
+    int32_t prev[2] = {ple_prev_[0], ple_prev_[1]};
+    std::vector<PleNg8::Context> contexts;
+    contexts.reserve(tokens.size());
+    for (int32_t token : tokens) {
+        contexts.push_back(ple_context(token, prev));
+        prev[0] = prev[1];
+        prev[1] = token;
+    }
+    if (!ple_ng8_->lookup(contexts, output, err)) return false;
+    std::copy_n(prev, 2, ple_prev_);
+    return true;
+}
+
+std::future<bool> UkaEngine::ahead_of_use_lookup(std::vector<PleNg8::Context> contexts,
+                                                 float* output, std::string& err) {
+    return std::async(std::launch::async, [this, contexts = std::move(contexts), output, &err] {
+        return ple_ng8_->lookup(contexts, output, err);
+    });
 }
 
 bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string& err, bool force_m1) {
@@ -766,7 +795,7 @@ bool UkaEngine::forward_token_impl(int32_t token_id, int32_t& next_token, std::s
     }
 
     // Precompute PLE embedding on CPU (takes ~5 us) and upload async
-    compute_ple_host(token_id, s_ple_emb_host_);
+    if (!compute_ple_host(token_id, s_ple_emb_host_, ple_prev_, err)) return false;
     hipMemcpyAsync(d_ple_emb_, s_ple_emb_host_, H * sizeof(float), hipMemcpyHostToDevice, ps);
 
     // 1. Token embedding -> R[4, 2560]

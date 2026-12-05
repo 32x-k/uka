@@ -712,7 +712,7 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
         return reinterpret_cast<decltype(hp)>(static_cast<uint8_t*>(vs_d1_) + off);
     };
 
-    for (int t = 0; t < T; ++t) compute_ple_host(toks[t], vs_ple_host_ + size_t(t) * H);
+    if (!compute_ple_batch(std::span(toks).first(T), vs_ple_host_, err)) return false;
     hipMemcpyAsync(vb_ple_emb_, vs_ple_host_, size_t(T) * H * sizeof(float), hipMemcpyHostToDevice, ps);
     hipMemcpyAsync(vb_toks_, toks.data(), size_t(T) * sizeof(int32_t), hipMemcpyHostToDevice, ps);
     if (w_token_embd_.type == TensorType::Q5_K) {
@@ -1026,7 +1026,7 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
     }
     hipMemcpyAsync(ple_hist_snap_, ple_hist_dev_, size_t(hc_dim) * 9 * sizeof(float), hipMemcpyDeviceToDevice, ps);
 
-    for (int t = 0; t < T; ++t) compute_ple_host(toks[t], vs_ple_host_ + size_t(t) * H);
+    if (!compute_ple_batch(std::span(toks).first(T), vs_ple_host_, err)) return false;
     hipMemcpyAsync(vb_ple_emb_, vs_ple_host_, size_t(T) * H * sizeof(float), hipMemcpyHostToDevice, ps);
     for (int t = 0; t < T; ++t) sh_toks[t] = toks[t];
     launch_exl3_embed_batch_hc(static_cast<const uint16_t*>(w_token_embd_.ptr),

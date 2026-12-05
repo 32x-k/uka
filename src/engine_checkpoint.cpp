@@ -74,6 +74,7 @@ bool UkaEngine::ensure_prefix_cache_identity(std::string& err) {
         std::vector<std::string> shards;
         for (std::filesystem::directory_iterator it(exl3_dir_, ec), end;
              !ec && it != end; it.increment(ec)) {
+            if (!ple_ng8_ && PleNg8::is_shard(it->path())) continue;
             if (it->path().extension() == ".safetensors" || it->path().extension() == ".json")
                 shards.push_back(it->path().string());
         }
@@ -99,12 +100,15 @@ bool UkaEngine::ensure_prefix_cache_identity(std::string& err) {
         std::to_string(ckpt_placement_) + "/" + std::to_string(bool(exl3_)) + "/" +
         std::to_string(dflash2_.is_loaded()) + "/" + std::to_string(ban_penalty_) +
         "/native-head:" + std::to_string(!native_head_path_.empty()) +
-        "/exl3-quant:" + std::to_string(quant_identity.size()) + ":" + quant_identity;
+        "/exl3-quant:" + std::to_string(quant_identity.size()) + ":" + quant_identity +
+        ple_checkpoint_tag(ple_ng8_.get(), ple_table_type_ == TensorType::Q8_0);
     if (!h_ban_mask_.empty())
         config.append(reinterpret_cast<const char*>(h_ban_mask_.data()), h_ban_mask_.size());
     std::vector<std::string_view> settings;
     for (char** env = ::environ; *env; ++env) {
         std::string_view setting(*env);
+        if (setting.starts_with("UKA_PLE_BACKEND=") || setting.starts_with("UKA_PLE_CACHE_GIB=") ||
+            setting.starts_with("UKA_PLE_SOURCE=")) continue;
         if ((setting.starts_with("UKA_") && !setting.starts_with("UKA_CKPT_") &&
              !setting.starts_with("UKA_PREFIX_")) || setting.starts_with("HSA_") ||
             setting.starts_with("HIP_") || setting.starts_with("ROCR_")) {

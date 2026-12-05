@@ -1,5 +1,8 @@
 #pragma once
 
+#include "uka/ple_ng8.hpp"
+#include <future>
+
 #include "uka/batch_decode.hpp"
 #include "uka/bandit_spec.hpp"
 #include "uka/checkpoint_disk.hpp"
@@ -299,8 +302,11 @@ private:
     hipError_t record_exl3_m1_experts(bool cold);
     void project(const DeviceTensor& w, const float* x, float* y, int rows, int cols, hipStream_t stream);
     bool upload_tensor(const std::string& name, DeviceTensor& dst, std::string& err);
-    void compute_ple_host(int32_t token_id, float* out_hidden);
-    void compute_ple_host(int32_t token_id, float* out_hidden, int32_t (&prev)[2]);
+    bool compute_ple_host(int32_t token_id, float* out_hidden, int32_t (&prev)[2], std::string& err);
+    bool compute_ple_batch(std::span<const int32_t> tokens, float* output, std::string& err);
+    PleNg8::Context ple_context(int32_t token, const int32_t (&prev)[2]) const;
+    std::future<bool> ahead_of_use_lookup(std::vector<PleNg8::Context> contexts, float* output,
+                                          std::string& err);
     // PLE table lookup for an explicit 3-gram context (no ple_prev_ mutation) —
     // shared by compute_ple_host and the tree verify's per-node contexts.
     void compute_ple_ctx(const int32_t ctx[3], float* out_hidden);
@@ -372,6 +378,7 @@ private:
     DeviceTensor w_token_embd_;
     DeviceTensor w_out_hc_norm_, w_out_hc_down_, w_out_hc_up_;
     DeviceTensor w_output_;
+    std::unique_ptr<PleNg8> ple_ng8_;
     const uint8_t* ple_table_host_ = nullptr; // IQ4_NL or Q8_0 table (RAM-resident copy or mmap)
     bool direct_load_ = false;              // UKA_DIRECT_LOAD=1 (opt-in)
     // Per-safetensors-shard O_DIRECT readers + warm-file policy (keyed by filename).

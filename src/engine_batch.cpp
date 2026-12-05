@@ -268,7 +268,7 @@ bool UkaEngine::forward_batch_plain(const std::vector<BatchReq>& requests,
         // A failed submission may have partially advanced GPU state.
         slot.needs_reset = true;
         host_pos[row] = slot.position;
-        compute_ple_host(req.token_id, host_ple + row * h, slot.ple_prev);
+        if (!compute_ple_host(req.token_id, host_ple + row * h, slot.ple_prev, err)) return false;
     }
     auto run = [&] {
         if (!copy(batch_.positions, host_pos, n, hipMemcpyHostToDevice) ||

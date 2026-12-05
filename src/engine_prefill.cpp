@@ -369,9 +369,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
             : INT32_MIN;
 
         // Precompute PLE embeddings for all T tokens on CPU
-        for (int t = 0; t < T; ++t) {
-            compute_ple_host(token_ids[offset + t], sh_ple_host + size_t(t) * H);
-        }
+        if (!compute_ple_batch(std::span(token_ids).subspan(offset, T), sh_ple_host, err)) return false;
         hipMemcpyAsync(b_ple_emb, sh_ple_host, size_t(T) * H * sizeof(float), hipMemcpyHostToDevice, ps);
         hipMemcpyAsync(b_toks, token_ids.data() + offset, size_t(T) * sizeof(int32_t), hipMemcpyHostToDevice, ps);
 
@@ -1080,15 +1078,34 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             : INT32_MIN;
 
         // Precompute PLE embeddings for all T tokens on CPU
-        for (int t = 0; t < T; ++t) {
-            compute_ple_host(token_ids[offset + t], sh_ple_host + size_t(t) * H);
+        const auto tokens = std::span(token_ids).subspan(offset, T);
+        auto upload_ple = [&] {
+            hipMemcpyAsync(b_ple_emb, sh_ple_host, size_t(T) * H * sizeof(float), hipMemcpyHostToDevice, ps);
+        };
+        std::future<bool> ple_ready;
+        int32_t next_prev[2] = {ple_prev_[0], ple_prev_[1]};
+        if (ple_ng8_) {
+            std::vector<PleNg8::Context> contexts;
+            contexts.reserve(T);
+            for (int32_t token : tokens) {
+                contexts.push_back(ple_context(token, next_prev));
+                next_prev[0] = next_prev[1];
+                next_prev[1] = token;
+            }
+            ple_ready = ahead_of_use_lookup(std::move(contexts), sh_ple_host, err);
+        } else {
+            if (!compute_ple_batch(tokens, sh_ple_host, err)) return false;
+            upload_ple();
         }
-        hipMemcpyAsync(b_ple_emb, sh_ple_host, size_t(T) * H * sizeof(float), hipMemcpyHostToDevice, ps);
-
         // Batched Embedding -> b_R[T, hc, H] (BF16 row -> FP32 replicated across hc streams)
         for (int t = 0; t < T; ++t) {
             launch_exl3_embed(static_cast<const uint16_t*>(w_token_embd_.ptr) + size_t(token_ids[offset + t]) * H,
                               b_R + size_t(t) * hc_dim, H, hc, ps);
+        }
+        if (ple_ready.valid()) {
+            if (!ple_ready.get()) return false;
+            std::copy_n(next_prev, 2, ple_prev_);
+            upload_ple();
         }
 
         const bool last_chunk = (offset + T >= n_tot);

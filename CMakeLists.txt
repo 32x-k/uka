@@ -47,6 +47,11 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+add_library(uka_ple_ng8 STATIC src/ple_ng8.cpp)
+target_include_directories(uka_ple_ng8 PUBLIC include)
+target_compile_options(uka_ple_ng8 PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+target_link_libraries(uka_ple_ng8 PRIVATE json-c pthread)
+
 # Target exclusively this machine:
 #   Device 0: AMD Radeon AI PRO R9700 (Navi 48 / RDNA 4, gfx1201, 32 GiB GDDR6, OCuLink 7.2 GB/s)
 #   Device 1: AMD Radeon 8060S (Strix Halo / RDNA 3.5, gfx1151, 96 GiB UMA)
@@ -145,7 +150,7 @@ if(UKA_DISABLE_MACHINE_SINK)
     set_property(SOURCE src/kernels/exl3_ops.hip src/kernels/prefill_ops.hip
         APPEND PROPERTY COMPILE_OPTIONS "-mllvm" "-disable-machine-sink")
 endif()
-target_link_libraries(uka_core PUBLIC pthread PRIVATE OpenSSL::Crypto)
+target_link_libraries(uka_core PUBLIC pthread PRIVATE OpenSSL::Crypto uka_ple_ng8)
 
 # Main inference CLI
 add_executable(uka src/main.cpp)
@@ -360,7 +365,7 @@ add_executable(uka-server-cpu-fixture
     src/hybridspec.cpp src/targetrows_unispec.cpp src/dforktree.cpp src/tree_spec.cpp)
 target_compile_options(uka-server-cpu-fixture PRIVATE ${UKA_COMMON_FLAGS})
 target_include_directories(uka-server-cpu-fixture PRIVATE include)
-target_link_libraries(uka-server-cpu-fixture PRIVATE pthread OpenSSL::Crypto)
+target_link_libraries(uka-server-cpu-fixture PRIVATE pthread OpenSSL::Crypto uka_ple_ng8)
 
 add_executable(uka-translate-test src/translate_test.cpp src/translate.cpp)
 target_include_directories(uka-translate-test PRIVATE include)
@@ -390,3 +395,8 @@ target_link_libraries(uka-gguf-qwen4-test PRIVATE OpenSSL::Crypto)
 
 add_executable(uka-native-amd-abi-test tools/native_amd_abi_test.cpp)
 target_include_directories(uka-native-amd-abi-test PRIVATE src)
+
+add_executable(uka-ple-ng8-test src/ple_ng8_test.cpp src/checkpoint_disk.cpp)
+target_include_directories(uka-ple-ng8-test PRIVATE include)
+target_compile_options(uka-ple-ng8-test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(uka-ple-ng8-test PRIVATE uka_ple_ng8 json-c OpenSSL::Crypto)

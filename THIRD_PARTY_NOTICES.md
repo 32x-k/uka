@@ -9,3 +9,11 @@ The [file-by-file provenance manifest](docs/third_party/tinygrad.yaml) records t
 The generated bindings have their own provenance. KFD and AMDGPU DRM headers retain their file-specific copyright notices. The ROCK PM4 input `kfd_pm4_headers_ai.h` carries a dual-license SPDX notice, the imported SDMA register header carries the NCSA license, and the LLVM descriptor header carries Apache-2.0 with the LLVM exception. Consult each input record before copying or translating generated material and retain the applicable notices with any future import. Unverified inputs are pending further provenance review.
 
 The AM direct-driver sources were reviewed for P0. Their use is deferred to P6.
+
+## ExLlamaV3
+
+The native NG8 decoder follows the row format and arithmetic in
+[ExLlamaV3 at `1a572759cac402190a9a2b4e0d2cd0bed08c0896`](https://github.com/turboderp-org/exllamav3/tree/1a572759cac402190a9a2b4e0d2cd0bed08c0896),
+specifically `exllamav3/modules/quant/exl3_lib/ngram_codec.py`,
+`exllamav3/modules/ngram_embedding.py` and `exllamav3/exllamav3_ext/ngram.cu`.
+The MIT notice is in [LICENSES/exllamav3-MIT.txt](LICENSES/exllamav3-MIT.txt).

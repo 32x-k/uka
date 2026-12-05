@@ -82,7 +82,7 @@ void pack_matrix(Exl3Matrix& m, uint8_t*& host, uint8_t*& device,
 void UkaEngine::exl3_prefetch_files() {
     std::error_code ec;
     for (const auto& e : std::filesystem::directory_iterator(exl3_dir_, ec)) {
-        if (e.path().extension() != ".safetensors") continue;
+        if (e.path().extension() != ".safetensors" || PleNg8::is_shard(e.path())) continue;
         int fd = ::open(e.path().c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) continue;
         posix_fadvise(fd, 0, 0, POSIX_FADV_WILLNEED);
@@ -98,7 +98,8 @@ void UkaEngine::exl3_advise_shards() {
     std::ifstream maps("/proc/self/maps");
     std::string line;
     while (std::getline(maps, line)) {
-        if (line.find(".safetensors") == std::string::npos ||
+        if (line.find("ngram_embedding-") != std::string::npos ||
+            line.find(".safetensors") == std::string::npos ||
             line.find(exl3_dir_) == std::string::npos) continue;
         unsigned long long beg = 0, end = 0;
         if (std::sscanf(line.c_str(), "%llx-%llx", &beg, &end) != 2 || end <= beg) continue;
@@ -111,7 +112,7 @@ void UkaEngine::exl3_advise_shards() {
 void UkaEngine::init_exl3_direct_readers() {
     std::error_code ec;
     for (const auto& e : std::filesystem::directory_iterator(exl3_dir_, ec)) {
-        if (e.path().extension() != ".safetensors") continue;
+        if (e.path().extension() != ".safetensors" || PleNg8::is_shard(e.path())) continue;
         const std::string fn = e.path().filename().string();
         auto dr = std::make_unique<DirectReader>();
         // >=90% resident -> keep the buffered/mmap path for this file (warm
@@ -774,9 +775,27 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         std::error_code ec;
         exl3_dir_ = std::filesystem::weakly_canonical(exl3_dir, ec).string();
         if (exl3_dir_.empty()) exl3_dir_ = exl3_dir;
+        bool has_ng8 = false;
+        for (const auto& e : std::filesystem::directory_iterator(exl3_dir_, ec))
+            has_ng8 |= PleNg8::is_shard(e.path());
+        if (ec) { err = "Could not list EXL3 directory"; return false; }
+        const char* source = std::getenv("UKA_PLE_SOURCE");
+        if (has_ng8 && (!source || std::string_view(source) != "gguf")) {
+            if (cfg.ple_ngram_size != 3 || cfg.ple_heads_per_ngram != 8 ||
+                cfg.ple_embd_len != PleNg8::dim || cfg.ple_eos_token_id != 248044 ||
+                !geometry.is_ple_layer(1)) {
+                err = "NG8 PLE requires Qwen3.8 Flash Next layer-1 PLE geometry";
+                return false;
+            }
+            PleNg8Options options;
+            if (!PleNg8Options::from_env(options, err)) return false;
+            ple_ng8_ = std::make_unique<PleNg8>();
+            if (!ple_ng8_->open(exl3_dir_, options, err)) return false;
+            std::fprintf(stderr, "[uka] Native EXL3 NG8 PLE (%s)\n", ple_ng8_->backend_name());
+        }
         exl3_shards_total_ = 0;
         for (const auto& e : std::filesystem::directory_iterator(exl3_dir_, ec)) {
-            if (e.path().extension() == ".safetensors") ++exl3_shards_total_;
+            if (e.path().extension() == ".safetensors" && !PleNg8::is_shard(e.path())) ++exl3_shards_total_;
         }
         exl3_advised_vmas_.clear();
         if (direct_load_) init_exl3_direct_readers();
@@ -796,72 +815,74 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     }
     lt.mark("global_upload", (lt_io_bytes_ - lt_b_global) / kMiB);
 
-    const GgufTensor* ple_t = model_.find("per_layer_token_embd.weight");
-    if (!ple_t) { err = "Missing per_layer_token_embd.weight"; return false; }
-    if (ple_t->type != TensorType::IQ4_NL && ple_t->type != TensorType::Q8_0) {
-        err = "Unsupported per_layer_token_embd.weight type"; return false;
-    }
-    ple_table_type_ = ple_t->type;
-    // PLE table is ~27 GiB and decode touches 16 random rows per token; under page-cache
-    // pressure the NTFS mmap degenerates into random page-fault stalls. Copy it once into
-    // anonymous host RAM at load so compute_ple_host never touches the mmap again.
-    // UKA_PLE_RAM_COPY=0 keeps the old mmap'd behavior.
-    const char* ple_ram_env = std::getenv("UKA_PLE_RAM_COPY");
-    const bool ple_ram_copy = !ple_ram_env || ple_ram_env[0] != '0';
-    // UKA_DIRECT_LOAD=1: O_DIRECT the PLE table straight into host RAM, skipping
-    // the page-cache round-trip (~2x on ntfs3). Skipped when the shard is
-    // already >=90% resident so warm loads stay on the mmap path.
-    DirectReader ple_dr;
-    const bool ple_direct = ple_ram_copy && direct_load_ &&
-        ple_t->shard_idx < model_.shards().size() &&
-        ple_dr.open(model_.shards()[ple_t->shard_idx].path) && ple_dr.direct_ok() &&
-        file_resident_fraction(model_.shards()[ple_t->shard_idx].path) < 0.9;
-    if (ple_ram_copy) {
-        void* raw = nullptr;
-        const size_t align = ple_direct ? ple_dr.align() : 0;
-        if (posix_memalign(&raw, 4096, ple_t->nbytes + align) == 0)
-            ple_table_ram_ = static_cast<uint8_t*>(raw);
-    }
-    if (ple_table_ram_) {
-        const auto ple_t0 = std::chrono::steady_clock::now();
-        const int nt = std::min<int>(8, std::max<int>(1, static_cast<int>(std::thread::hardware_concurrency())));
-        // Direct mode shifts the buffer so the tensor's file offset lands on a
-        // device-aligned address; the head slack is covered by the extra bytes.
-        ple_table_host_ = ple_table_ram_ +
-            (ple_direct ? size_t(ple_t->data_offset & (ple_dr.align() - 1)) : 0);
-        bool copied = ple_direct &&
-            ple_dr.read_into_mt(const_cast<uint8_t*>(ple_table_host_),
-                                ple_t->data_offset, ple_t->nbytes, nt);
-        if (!copied) {
-            const size_t slice = (ple_t->nbytes + size_t(nt) - 1) / size_t(nt);
-            std::vector<std::thread> ple_workers;
-            ple_workers.reserve(nt);
-            for (int i = 0; i < nt; ++i) {
-                const size_t off = size_t(i) * slice;
-                const size_t len = std::min(slice, ple_t->nbytes - off);
-                if (len) ple_workers.emplace_back([this, ple_t, off, len] {
-                    std::memcpy(const_cast<uint8_t*>(ple_table_host_) + off, ple_t->ptr + off, len);
-                });
-            }
-            for (auto& w : ple_workers) w.join();
+    if (!ple_ng8_) {
+        const GgufTensor* ple_t = model_.find("per_layer_token_embd.weight");
+        if (!ple_t) { err = "Missing per_layer_token_embd.weight"; return false; }
+        if (ple_t->type != TensorType::IQ4_NL && ple_t->type != TensorType::Q8_0) {
+            err = "Unsupported per_layer_token_embd.weight type"; return false;
         }
-        // Release the page-cache pages the copy just faulted in.
-        ::madvise(const_cast<uint8_t*>(ple_t->ptr), ple_t->nbytes, MADV_DONTNEED);
-        std::fprintf(stderr, "[uka] PLE table resident in host RAM (%.2f GiB, %s in %.1fs; UKA_PLE_RAM_COPY=0 to disable)\n",
-                     ple_t->nbytes / (1024.0 * 1024.0 * 1024.0), copied ? "O_DIRECT" : "copied",
-                     std::chrono::duration<double>(std::chrono::steady_clock::now() - ple_t0).count());
-        std::fflush(stderr);
-        if (load_hash_) load_hash_regions_.push_back({ple_table_host_, ple_t->nbytes, false});
-    } else {
-        ple_table_host_ = ple_t->ptr;
+        ple_table_type_ = ple_t->type;
+        // PLE table is ~27 GiB and decode touches 16 random rows per token; under page-cache
+        // pressure the NTFS mmap degenerates into random page-fault stalls. Copy it once into
+        // anonymous host RAM at load so compute_ple_host never touches the mmap again.
+        // UKA_PLE_RAM_COPY=0 keeps the old mmap'd behavior.
+        const char* ple_ram_env = std::getenv("UKA_PLE_RAM_COPY");
+        const bool ple_ram_copy = !ple_ram_env || ple_ram_env[0] != '0';
+        // UKA_DIRECT_LOAD=1: O_DIRECT the PLE table straight into host RAM, skipping
+        // the page-cache round-trip (~2x on ntfs3). Skipped when the shard is
+        // already >=90% resident so warm loads stay on the mmap path.
+        DirectReader ple_dr;
+        const bool ple_direct = ple_ram_copy && direct_load_ &&
+            ple_t->shard_idx < model_.shards().size() &&
+            ple_dr.open(model_.shards()[ple_t->shard_idx].path) && ple_dr.direct_ok() &&
+            file_resident_fraction(model_.shards()[ple_t->shard_idx].path) < 0.9;
         if (ple_ram_copy) {
-            std::fprintf(stderr, "[uka] WARNING: PLE RAM copy (%.2f GiB) allocation failed; falling back to mmap\n",
-                         ple_t->nbytes / (1024.0 * 1024.0 * 1024.0));
-            std::fflush(stderr);
+            void* raw = nullptr;
+            const size_t align = ple_direct ? ple_dr.align() : 0;
+            if (posix_memalign(&raw, 4096, ple_t->nbytes + align) == 0)
+                ple_table_ram_ = static_cast<uint8_t*>(raw);
         }
-        ::madvise(const_cast<uint8_t*>(ple_t->ptr), ple_t->nbytes, MADV_WILLNEED);
+        if (ple_table_ram_) {
+            const auto ple_t0 = std::chrono::steady_clock::now();
+            const int nt = std::min<int>(8, std::max<int>(1, static_cast<int>(std::thread::hardware_concurrency())));
+            // Direct mode shifts the buffer so the tensor's file offset lands on a
+            // device-aligned address; the head slack is covered by the extra bytes.
+            ple_table_host_ = ple_table_ram_ +
+                (ple_direct ? size_t(ple_t->data_offset & (ple_dr.align() - 1)) : 0);
+            bool copied = ple_direct &&
+                ple_dr.read_into_mt(const_cast<uint8_t*>(ple_table_host_),
+                                    ple_t->data_offset, ple_t->nbytes, nt);
+            if (!copied) {
+                const size_t slice = (ple_t->nbytes + size_t(nt) - 1) / size_t(nt);
+                std::vector<std::thread> ple_workers;
+                ple_workers.reserve(nt);
+                for (int i = 0; i < nt; ++i) {
+                    const size_t off = size_t(i) * slice;
+                    const size_t len = std::min(slice, ple_t->nbytes - off);
+                    if (len) ple_workers.emplace_back([this, ple_t, off, len] {
+                        std::memcpy(const_cast<uint8_t*>(ple_table_host_) + off, ple_t->ptr + off, len);
+                    });
+                }
+                for (auto& w : ple_workers) w.join();
+            }
+            // Release the page-cache pages the copy just faulted in.
+            ::madvise(const_cast<uint8_t*>(ple_t->ptr), ple_t->nbytes, MADV_DONTNEED);
+            std::fprintf(stderr, "[uka] PLE table resident in host RAM (%.2f GiB, %s in %.1fs; UKA_PLE_RAM_COPY=0 to disable)\n",
+                         ple_t->nbytes / (1024.0 * 1024.0 * 1024.0), copied ? "O_DIRECT" : "copied",
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - ple_t0).count());
+            std::fflush(stderr);
+            if (load_hash_) load_hash_regions_.push_back({ple_table_host_, ple_t->nbytes, false});
+        } else {
+            ple_table_host_ = ple_t->ptr;
+            if (ple_ram_copy) {
+                std::fprintf(stderr, "[uka] WARNING: PLE RAM copy (%.2f GiB) allocation failed; falling back to mmap\n",
+                             ple_t->nbytes / (1024.0 * 1024.0 * 1024.0));
+                std::fflush(stderr);
+            }
+            ::madvise(const_cast<uint8_t*>(ple_t->ptr), ple_t->nbytes, MADV_WILLNEED);
+        }
+        lt.mark("ple_copy", ple_t->nbytes / kMiB);
     }
-    lt.mark("ple_copy", ple_t->nbytes / kMiB);
 
     layers_.resize(n_layers);
     gdn_state_.assign(n_layers, nullptr);
@@ -1747,7 +1768,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         if (exl3_) {
             std::error_code ec;
             for (const auto& e : std::filesystem::directory_iterator(exl3_dir_, ec))
-                file_evict(e.path().string());
+                if (!PleNg8::is_shard(e.path())) file_evict(e.path().string());
         }
         lt.mark("post_evict");
     }
