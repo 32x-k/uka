@@ -194,6 +194,7 @@ public:
     bool set_tree_spec(int nodes, std::string& err);
     bool calibrate_tree_evict(const std::vector<int32_t>& context, std::string& err);
     bool tree_spec_enabled() const { return tree_spec_; }
+    TreeEvictSet tree_evict_policy() const { return tree_evict_set_; }
     bool tree_evict_enabled() const { return tree_evict_; }
     // Accepted draft tokens that reached the path through a non-first-child
     // fork (i.e. tokens a linear chain of first children could not propose).

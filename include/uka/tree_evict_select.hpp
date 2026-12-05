@@ -17,7 +17,7 @@ struct TreeEvictChoice {
 inline TreeEvictChoice tree_evict_select(int32_t cur_tok, int pos0, int draft_nodes,
                                          const DForkCands* cands, DForkTreeBuilder& dfork,
                                          bool sequoia_on, TreeEvictSet set,
-                                         bool selector = false) {
+                                         bool selector = false, int draft_depth = kMaxTreeNodes - 1) {
     TreeEvictChoice best;
     SequoiaTreeBuilder sequoia;
     auto& params = dfork.params_mut();
@@ -37,18 +37,19 @@ inline TreeEvictChoice tree_evict_select(int32_t cur_tok, int pos0, int draft_no
             candidate.ancestor_mask[0] = 1;
         } else {
             params.max_nodes = nodes - 1;
+            const int depth = std::min(params.max_nodes, draft_depth);
             if (sequoia_on) {
                 sequoia.params_mut().max_nodes = params.max_nodes;
                 double seq_expected = 0.0;
-                sequoia.build(cur_tok, pos0, cands, params.max_nodes, candidate,
+                sequoia.build(cur_tok, pos0, cands, depth, candidate,
                               &seq_expected);
                 expected += seq_expected;
             } else if (selector) {
                 double reach = 0.0;
-                dfork.build(cur_tok, pos0, cands, params.max_nodes, candidate, &reach);
+                dfork.build(cur_tok, pos0, cands, depth, candidate, &reach);
                 expected += reach;
             } else {
-                dfork.build(cur_tok, pos0, cands, params.max_nodes, candidate);
+                dfork.build(cur_tok, pos0, cands, depth, candidate);
                 // The diffusion marginals model each child given its drafted
                 // prefix. Sum the resulting node reach probabilities, plus the
                 // target token returned at the terminal node.

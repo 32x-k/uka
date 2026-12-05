@@ -129,6 +129,30 @@ void test_opt_in_off_invariance() {
     check(choice.nodes == 2, "ALLOW_N1=0 keeps very low confidence on the N=2 tree");
 }
 
+void test_35b_width_and_depth() {
+    unsetenv("UKA_TREE_EVICT_ALLOW_N1");
+    constexpr auto set = TreeEvictSet::Qwen35BAllHot;
+    const auto budgets = uka::tree_evict_nodes(set);
+    check(budgets.front() == 1 && budgets.back() == 16, "35B covers one to sixteen verify rows");
+
+    // One initialized draft position can provide many siblings, even when a
+    // target budget is wider than the draft checkpoint's entire block.
+    DForkCands row{};
+    row.n = uka::kMaxBranch;
+    for (int i = 0; i < row.n; ++i) {
+        row.toks[i] = 100 + i;
+        row.probs[i] = 0.001f;
+    }
+    DForkTreeBuilder builder;
+    const auto low = uka::tree_evict_select(500, 0, 16, &row, builder, false, set, false, 1);
+    check(low.nodes == 1, "35B low confidence selects serial decode");
+    setenv("UKA_TREE_EVICT_ALLOW_N1", "0", 1);
+    const auto no_fallback = uka::tree_evict_select(500, 0, 16, &row, builder, false, set, false, 1);
+    check(no_fallback.nodes == 2 && no_fallback.spec.n_nodes == 2,
+          "35B N=1 opt-out uses only initialized draft positions");
+    unsetenv("UKA_TREE_EVICT_ALLOW_N1");
+}
+
 } // namespace
 
 int main() {
@@ -138,6 +162,7 @@ int main() {
     test_low_confidence_selects_n1();
     test_medium_high_confidence_selects_tree();
     test_opt_in_off_invariance();
+    test_35b_width_and_depth();
     std::printf("tree-evict-n1: all tests passed\n");
     return 0;
 }
