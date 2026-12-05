@@ -345,7 +345,8 @@ bool run_moe(const Exl3Expert *real = nullptr, bool mixed = false) {
     auto &expert = experts.emplace_back();
     if (real)
       expert = *real;
-    auto g = add(ffn, xf, expert.gate, mixed ? 6 + e % 3 : 4);
+    constexpr int mixed_rates[] = {6, 7, 8, 10, 12, 14, 16};
+    auto g = add(ffn, xf, expert.gate, mixed ? mixed_rates[e % 7] : 4);
     auto u = add(ffn, xf, expert.up, mixed ? 8 : 4);
     for (int i = 0; i < ffn; ++i)
       g[i] = g[i] / (1.f + std::exp(-g[i])) * u[i];
@@ -730,7 +731,7 @@ int main() {
     for (int rate : {8, 12})
       ok &= run(256, 256, rate, Exl3Codebook::MUL1, true, {1, 2, 4, 8, 16, 17, 32, 64},
                 true);
-    for (int rate : {6, 7, 10, 14, 16})
+    for (int rate : {6, 7, 8, 10, 12, 14, 16})
       ok &= run(256, 256, rate, Exl3Codebook::MUL1, false, {1, 2, 4, 8, 16, 17, 32}, true, true);
     if (primary) {
       found_primary = true;

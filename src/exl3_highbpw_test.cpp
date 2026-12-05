@@ -1,12 +1,15 @@
 #include "uka/exl3.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <hip/hip_runtime.h>
 #include <random>
+#include <string_view>
 
 using namespace uka;
 
@@ -73,7 +76,59 @@ void check_matrix(const Exl3Matrix &w, const std::vector<uint32_t> &words) {
   }
 }
 
-void check_checkpoint(const std::filesystem::path &dir) {
+void hip_check(hipError_t status) {
+  check(status == hipSuccess, hipGetErrorString(status));
+}
+
+void check_gpu_projection(Exl3Matrix w, const std::string &name) {
+  constexpr int width = 128, rows = 16;
+  const auto dense = exl3_dequantize(w);
+  std::mt19937 rng(82);
+  std::vector<_Float16> inputs(width * rows);
+  for (auto &x : inputs) x = (int(rng() % 2049) - 1024) / 8192.f;
+  void *trellis;
+  _Float16 *suh, *svh, *x, *scratch;
+  float *y;
+  hip_check(hipMalloc(&trellis, w.trellis_bytes));
+  hip_check(hipMalloc(&suh, width * sizeof(*suh)));
+  hip_check(hipMalloc(&svh, width * sizeof(*svh)));
+  hip_check(hipMalloc(&x, inputs.size() * sizeof(*x)));
+  hip_check(hipMalloc(&scratch, inputs.size() * sizeof(*scratch)));
+  hip_check(hipMalloc(&y, inputs.size() * sizeof(*y)));
+  hip_check(hipMemcpy(trellis, w.trellis, w.trellis_bytes, hipMemcpyHostToDevice));
+  hip_check(hipMemcpy(suh, w.suh, width * sizeof(*suh), hipMemcpyHostToDevice));
+  hip_check(hipMemcpy(svh, w.svh, width * sizeof(*svh), hipMemcpyHostToDevice));
+  hip_check(hipMemcpy(x, inputs.data(), inputs.size() * sizeof(*x), hipMemcpyHostToDevice));
+  w.trellis = trellis;
+  w.suh = suh;
+  w.svh = svh;
+
+  for (int m : {1, 8, rows}) {
+    if (m < rows) hip_check(launch_exl3_gemv_f16(w, x, y, scratch, m));
+    else hip_check(launch_exl3_gemm_wmma(w, x, y, scratch, m, nullptr, true));
+    std::vector<float> actual(m * width);
+    hip_check(hipMemcpy(actual.data(), y, actual.size() * sizeof(*y), hipMemcpyDeviceToHost));
+    double maximum = 0;
+    for (int row = 0; row < m; ++row) {
+      for (int n = 0; n < width; ++n) {
+        double expected = 0;
+        for (int k = 0; k < width; ++k)
+          expected += double(dense[n * width + k]) * double(inputs[row * width + k]);
+        const double error = std::abs(actual[row * width + n] - expected);
+        check(error < 0.001, name + " GPU result against CPU dot product");
+        maximum = std::max(maximum, error);
+      }
+    }
+    std::printf("%s bpw=%.1f M=%d %s max_abs=%.9g\n", name.c_str(),
+                w.bits_x2() / 2., m, m < rows ? "GEMV" : "FP16 WMMA", maximum);
+  }
+
+  for (void *ptr : {trellis, static_cast<void *>(suh), static_cast<void *>(svh),
+                    static_cast<void *>(x), static_cast<void *>(scratch), static_cast<void *>(y)})
+    hip_check(hipFree(ptr));
+}
+
+void check_checkpoint(const std::filesystem::path &dir, bool gpu) {
   const std::vector<std::pair<std::string, int>> matrices = {
       {"layer.expert.gate_proj", 6}, {"layer.expert.up_proj", 7},
       {"layer.expert.down_proj", 10}, {"layer.dense", 8},
@@ -135,6 +190,7 @@ void check_checkpoint(const std::filesystem::path &dir) {
     check(w.packed_bytes() == words[i].size() * sizeof(uint32_t) + 512,
           name + " placement bytes");
     check_matrix(w, words[i]);
+    if (gpu) check_gpu_projection(w, name);
   }
 }
 
@@ -156,10 +212,17 @@ void check_placement() {
 }
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
+  const bool gpu = argc == 2 && std::string_view(argv[1]) == "--gpu";
+  check(argc == 1 || gpu, "usage: uka-exl3-highbpw-test [--gpu]");
+  if (gpu) {
+    hipDeviceProp_t props;
+    hip_check(hipGetDeviceProperties(&props, 0));
+    std::printf("GPU %s (%s)\n", props.name, props.gcnArchName);
+  }
   char path[] = "exl3-highbpw-fixture-XXXXXX";
   check(mkdtemp(path) != nullptr, "create fixture directory");
-  check_checkpoint(path);
+  check_checkpoint(path, gpu);
   std::filesystem::remove_all(path);
   check_placement();
   std::puts("exl3-highbpw-test: PASS (H8, mixed descriptors, bit windows, dequantization, placement)");

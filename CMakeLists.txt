@@ -139,11 +139,11 @@ target_include_directories(uka-exl3-repack-test PRIVATE include)
 target_compile_options(uka-exl3-repack-test PRIVATE -O3 -march=native -Wall -Wextra -Werror)
 target_link_libraries(uka-exl3-repack-test PRIVATE json-c)
 
-# CPU-only mixed-rate safetensors fixture and trellis oracle.
-add_executable(uka-exl3-highbpw-test src/exl3_highbpw_test.cpp src/exl3.cpp)
+# Mixed-rate safetensors fixture and trellis oracle with optional GPU projection checks.
+add_executable(uka-exl3-highbpw-test src/exl3_highbpw_test.cpp)
 target_include_directories(uka-exl3-highbpw-test PRIVATE include)
 target_compile_options(uka-exl3-highbpw-test PRIVATE -O3 -Wall -Wextra -Werror)
-target_link_libraries(uka-exl3-highbpw-test PRIVATE json-c)
+target_link_libraries(uka-exl3-highbpw-test PRIVATE uka_core)
 
 # GPU token-histogram repeat-penalty sampling test (vs CPU reference)
 add_executable(uka-sample-test src/gpu_hist_sample_test.cpp)
