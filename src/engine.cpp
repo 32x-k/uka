@@ -7604,6 +7604,10 @@ void UkaEngine::record_verify_layer_decode_order(int l, int T, hipStream_t ps, i
     const size_t route_base = size_t(l) * kMaxVerifyT * k;
     auto* router_ids = vs_verify_router_ids_ + route_base;
     auto* router_weights = vs_verify_router_weights_ + route_base;
+    const bool grouped = vb_routed_groups_ && T > 1 && T <= kernels::RoutedMoeGroups::max_rows &&
+        kernels::supports_grouped_routed_moe(
+            lw.exp_gate_type, lw.exp_up_type, lw.exp_down_type,
+            H, cfg.expert_ffn_length, k, cfg.expert_count);
     for (int t = 0; t < T; ++t) {
         const size_t off = size_t(t) * H;
         record_layer_pre(l, ps, false, false, &slot, mapped(vs_posids_) + t,
@@ -7624,21 +7628,27 @@ void UkaEngine::record_verify_layer_decode_order(int l, int T, hipStream_t ps, i
         if (lw.exp_gate_type != TensorType::Q4_K || lw.exp_up_type != TensorType::Q4_K) {
             copy(vb_xfp16_ + off, d_x_fp16_, H);
         }
-        hipMemcpyAsync(router_ids + size_t(t) * k, d_router_ids_, size_t(k) * sizeof(int32_t),
-                       hipMemcpyDeviceToHost, ps);
-        hipMemcpyAsync(router_weights + size_t(t) * k, d_router_w_, size_t(k) * sizeof(float),
-                       hipMemcpyDeviceToHost, ps);
+        if (grouped) {
+            copy(vb_routed_ids_ + size_t(t) * k, d_router_ids_, k);
+            copy(vb_routed_weights_ + size_t(t) * k, d_router_w_, k);
+        } else {
+            hipMemcpyAsync(router_ids + size_t(t) * k, d_router_ids_, size_t(k) * sizeof(int32_t),
+                           hipMemcpyDeviceToHost, ps);
+            hipMemcpyAsync(router_weights + size_t(t) * k, d_router_w_, size_t(k) * sizeof(float),
+                           hipMemcpyDeviceToHost, ps);
+        }
     }
     auto* hot_out = reinterpret_cast<__half*>(vb_hot_out_);
-    if (vb_routed_groups_ && T > 1 && T <= kernels::RoutedMoeGroups::max_rows &&
-        kernels::supports_grouped_routed_moe(
-            lw.exp_gate_type, lw.exp_up_type, lw.exp_down_type,
-            H, cfg.expert_ffn_length, k, cfg.expert_count)) {
+    if (grouped) {
+        hipMemcpyAsync(router_ids, vb_routed_ids_, size_t(T) * k * sizeof(int32_t),
+                       hipMemcpyDeviceToHost, ps);
+        hipMemcpyAsync(router_weights, vb_routed_weights_, size_t(T) * k * sizeof(float),
+                       hipMemcpyDeviceToHost, ps);
         kernels::launch_grouped_routed_moe(
             lw.exp_gate_type, lw.exp_up_type, lw.exp_down_type,
             lw.hot_gate_vram, lw.hot_up_vram, lw.hot_down_vram,
             lw.exp_gate_stride, lw.exp_up_stride, lw.exp_down_stride,
-            mapped(router_ids), mapped(router_weights), vb_xq8_1_, vb_xfp16_,
+            vb_routed_ids_, vb_routed_weights_, vb_xq8_1_, vb_xfp16_,
             vb_routed_groups_, vb_hot_inter_, vb_routed_down_, hot_out, T, ps);
     } else {
         kernels::launch_fused_experts_r9700_device(
