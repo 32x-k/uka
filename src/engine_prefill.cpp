@@ -22,6 +22,17 @@ namespace uka {
 
 using namespace engine_detail;
 
+static bool exl3_prefill_supports_fp8(const std::vector<Exl3Expert>& experts) {
+    return !experts.empty() && std::all_of(experts.begin(), experts.end(),
+        [](const Exl3Expert& e) {
+            auto supported = [](const Exl3Matrix& w) {
+                return w.cb == Exl3Codebook::MUL1 &&
+                    (w.bits_x2() == 4 || w.bits_x2() == 5);
+            };
+            return supported(e.gate) && supported(e.up) && supported(e.down);
+        });
+}
+
 void UkaEngine::free_prefill_cold_copy() {
     if (!pf_cold_copy_stream_) return;
     hipStreamSynchronize(pf_cold_copy_stream_);
@@ -119,6 +130,16 @@ bool UkaEngine::ensure_prefill_scratch(int max_T, std::string& err) {
     if (S.max_T >= max_T && (!want_dflash || S.has_dflash)) return true;
     free_prefill_scratch();
 
+    static const bool gu_fuse = [] {
+        const char* e = std::getenv("UKA_EXL3_GU_FUSE");
+        return !e || e[0] != '0';
+    }();
+    const bool want_fused_gu = exl3_ && gu_fuse &&
+        rt_.primary().arch.rfind("gfx1201", 0) == 0 &&
+        std::any_of(layers_.begin(), layers_.end(), [](const auto& lw) {
+            return exl3_prefill_supports_fp8(lw.exl3_experts);
+        });
+
     hipSetDevice(rt_.primary().id);
     auto alloc_tmp = [&](auto*& p, size_t cnt) -> bool {
         return alloc_vram(p, cnt, S.vram, err);
@@ -173,7 +194,7 @@ bool UkaEngine::ensure_prefill_scratch(int max_T, std::string& err) {
         (exl3_ && (!alloc_tmp(S.exl3_x, size_t(max_T) * cfg.ssm_inner_size) ||
                    !alloc_tmp(S.exl3_xr, max_pairs * cfg.embedding_length) ||
                    // Second rotated-x scratch for the fused gate+up stage.
-                   !alloc_tmp(S.exl3_xr2, max_pairs * cfg.embedding_length) ||
+                   (want_fused_gu && !alloc_tmp(S.exl3_xr2, max_pairs * cfg.embedding_length)) ||
                    !alloc_tmp(S.exl3_hu, max_pairs * cfg.expert_ffn_length) ||
                    !alloc_tmp(S.exl3_hh, max_pairs * cfg.expert_ffn_length) ||
                    !alloc_tmp(S.exl3_qkexp, size_t(max_T) * 3 * cfg.ssm_inner_size) ||
@@ -1408,14 +1429,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             if (prof) pf_t_bucket = now_ms();
             // The low-rate hot path uses FP8. Mixed rates use FP16 WMMA
             // to avoid narrowing their higher-precision weights to FP8.
-            const bool low_rate = std::all_of(lw.exl3_experts.begin(), lw.exl3_experts.end(),
-                [](const Exl3Expert& e) {
-                    auto supported = [](const Exl3Matrix& w) {
-                        return w.cb == Exl3Codebook::MUL1 &&
-                            (w.bits_x2() == 4 || w.bits_x2() == 5);
-                    };
-                    return supported(e.gate) && supported(e.up) && supported(e.down);
-                });
+            const bool low_rate = exl3_prefill_supports_fp8(lw.exl3_experts);
             const bool mixed_wmma = enable_mixed_wmma && !low_rate && r9700 && helper_wmma;
             const bool grouped_moe = (low_rate || mixed_wmma) && r9700;
             const bool gpu_meta = gpu_moe_enabled && grouped_moe && helper_wmma &&
@@ -1942,22 +1956,18 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     float* hu = e_hu;
                     __half* hh = e_hh;
                     float* ho = hot_out_base;
-                    // Fused gate+up: one prep pass over x and dual-accumulator
-                    // gemm kernels — bitwise identical to the two stage calls.
-                    // After the private-array scratch was eliminated from the
-                    // _gu kernels it is ~8% faster on a 1024-token prefill, so
-                    // it is on by default; UKA_EXL3_GU_FUSE=0 opts out.
-                    static const bool gu_fuse = []() {
-                        const char* e = std::getenv("UKA_EXL3_GU_FUSE");
-                        return !e || e[0] != '0';
-                    }();
                     if (grouped_moe) {
                         // Hot stage mode -1: kernels read pc/P/counts from hdr
                         // and self-prune, so the host needs no routing data.
                         const int mcap = pair_capacity;
                         hipError_t st;
                         const int32_t* hot_fp8_tasks = mixed_wmma ? nullptr : d_ata;
-                        if (gu_fuse && !mixed_wmma) {
+                        // Fused gate+up: one prep pass over x and dual-accumulator
+                        // gemm kernels — bitwise identical to the two stage calls.
+                        // After the private-array scratch was eliminated from the
+                        // _gu kernels it is ~8% faster on a 1024-token prefill, so
+                        // it is on by default; UKA_EXL3_GU_FUSE=0 opts out.
+                        if (e_xr2 && !mixed_wmma) {
                             st = launch_exl3_pf_moe_stage_gu(
                                 S.moe_exp, d_grp, d_path, d_hdr, -1,
                                 d_ata, d_bta, d_cpa, d_fta,
