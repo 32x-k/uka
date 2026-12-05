@@ -27,6 +27,28 @@ void project_dense_rows(const DeviceTensor& w, const float* x, float* y,
     }
 }
 
+bool project_qsa_qkv_rows(const LayerWeights& w, const float* x, float* q, float* k, float* v,
+                          int tokens, int q_rows, int kv_rows, int cols, hipStream_t stream) {
+    const auto type = w.attn_q.type;
+    if ((type != TensorType::UKA_Q8 && type != TensorType::Q8_0) ||
+        type != w.attn_k.type || type != w.attn_v.type) return false;
+    if (tokens == 1) {
+        const auto triple = type == TensorType::UKA_Q8 ? kernels::launch_gemv_uka_q8_triple
+                                                      : kernels::launch_gemv_q8_0_triple;
+        triple(w.attn_q.ptr, q, q_rows, w.attn_k.ptr, k, kv_rows,
+               w.attn_v.ptr, v, kv_rows, x, cols, stream);
+        return true;
+    }
+
+    // The decode triple accumulates each weight row in one wave, even for
+    // narrow K/V projections that would otherwise use split-K.
+    constexpr bool allow_split_k = false;
+    kernels::launch_gemv_batch(type, w.attn_q.ptr, x, q, q_rows, cols, tokens, stream, allow_split_k);
+    kernels::launch_gemv_batch(type, w.attn_k.ptr, x, k, kv_rows, cols, tokens, stream, allow_split_k);
+    kernels::launch_gemv_batch(type, w.attn_v.ptr, x, v, kv_rows, cols, tokens, stream, allow_split_k);
+    return true;
+}
+
 hipError_t project_exl3_prefill(const Exl3Matrix& w, const __half* x, float* y, __half* scratch,
                               int tokens, hipStream_t stream, bool shared_prefill) {
     const auto* input = reinterpret_cast<const _Float16*>(x);
@@ -416,7 +438,7 @@ void UkaEngine::record_verify_lm(int T, hipStream_t ps) {
 }
 
 bool UkaEngine::record_verify_head(const __half* input, __half* scratch, int tokens, int hidden,
-                        int32_t* predictions, hipStream_t ps, std::string& err) {
+                        int32_t* predictions, hipStream_t ps, std::string& err, bool tree) {
     const int vocab = static_cast<int>(tok_.vocab_size());
     bool fused_ok = false;
     if (exl3_) {
@@ -458,7 +480,9 @@ bool UkaEngine::record_verify_head(const __half* input, __half* scratch, int tok
                 sampling_.repeat_penalty, predictions, ps);
         }
         if (!fused_ok) {
-            project_dense_rows(w_output_, vb_mixed_, v_logits_, tokens, vocab, hidden, ps);
+            const auto kernel = tree && use_gguf_decode_order() && !std::getenv("UKA_NO_TREE_BATCH_HEAD")
+                ? DenseRows::Gemv : DenseRows::Gemm;
+            project_dense_rows(w_output_, vb_mixed_, v_logits_, tokens, vocab, hidden, ps, kernel);
             kernels::launch_argmax_f32_batch(v_logits_, tokens, vocab, predictions, ps, d_ban_mask_, ban_penalty_);
         }
     }

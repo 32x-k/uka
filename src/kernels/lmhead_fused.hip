@@ -137,37 +137,37 @@ __global__ void lmh_gemv_uka_q8_argmax_kernel(
     }
 }
 
-// T = 2..15 (and any T when the WMMA/exact-t paths do not apply): one wave per
-// row, 8 rows x up to 8 tokens per block. Inner loop identical to
-// gemm_uka_q8_tile8_kernel.
-__global__ void lmh_gemm_uka_q8_tile8_argmax_kernel(
+// One wave per weight row. The tile covers the verify width so the wave can
+// reuse each loaded block for all tokens.
+template <int TileTokens>
+__global__ void lmh_gemm_uka_q8_tile_argmax_kernel(
     const int8_t* __restrict__ W_qs,
     const uint16_t* __restrict__ W_sc,
     const float* __restrict__ X,
     const uint8_t* __restrict__ ban_mask, float ban_penalty,
     const uint32_t* __restrict__ tok_hist, float repeat_penalty,
     LmhPart* __restrict__ part, int nbx, int T, int N, int K) {
-    __shared__ float   s_val[kLmhWaves][kLmhTileT];
-    __shared__ int32_t s_idx[kLmhWaves][kLmhTileT];
+    __shared__ float   s_val[kLmhWaves][TileTokens];
+    __shared__ int32_t s_idx[kLmhWaves][TileTokens];
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row  = blockIdx.x * kLmhWaves + wave;
-    const int t0   = blockIdx.y * kLmhTileT;
-    const int nt   = min(kLmhTileT, T - t0);
+    const int t0   = blockIdx.y * TileTokens;
+    const int nt   = min(TileTokens, T - t0);
     if (row < N) {
         const int nb = K >> 5;
         const int8_t* w_qs_row = W_qs + static_cast<size_t>(row) * K;
         const uint16_t* w_sc_row = W_sc + static_cast<size_t>(row) * nb;
         const int blk_sub = lane >> 1;
         const int half_b  = (lane & 1) << 4;
-        float acc[kLmhTileT] = {0, 0, 0, 0, 0, 0, 0, 0};
+        float acc[TileTokens] = {};
         for (int b = blk_sub; b < nb; b += 16) {
             const int base_k = (b << 5) + half_b;
             const uint4 raw = *reinterpret_cast<const uint4*>(w_qs_row + base_k);
             const float d   = fp16_to_f32(w_sc_row[b]);
             const int8_t* q = reinterpret_cast<const int8_t*>(&raw);
             #pragma unroll
-            for (int ti = 0; ti < kLmhTileT; ++ti) {
+            for (int ti = 0; ti < TileTokens; ++ti) {
                 if (ti < nt) {
                     const float* xt = X + static_cast<size_t>(t0 + ti) * K + base_k;
                     const float4 x0 = load_f4(xt, 0), x1 = load_f4(xt, 4), x2 = load_f4(xt, 8), x3 = load_f4(xt, 12);
@@ -185,7 +185,7 @@ __global__ void lmh_gemm_uka_q8_tile8_argmax_kernel(
             }
         }
         #pragma unroll
-        for (int ti = 0; ti < kLmhTileT; ++ti) {
+        for (int ti = 0; ti < TileTokens; ++ti) {
             if (ti < nt) {
                 const float v = wave32_sum(acc[ti]); // warp-collective: all lanes
                 if (lane == 0) {
@@ -197,7 +197,7 @@ __global__ void lmh_gemm_uka_q8_tile8_argmax_kernel(
         }
     } else if (lane == 0) {
         #pragma unroll
-        for (int ti = 0; ti < kLmhTileT; ++ti) {
+        for (int ti = 0; ti < TileTokens; ++ti) {
             s_val[wave][ti] = __int_as_float(0xFF800000);
             s_idx[wave][ti] = 0x7FFFFFFF;
         }
@@ -415,9 +415,16 @@ bool launch_lmhead_argmax(TensorType type, const void* W, const float* X,
     const int nbx = (N + kLmhWaves - 1) / kLmhWaves;
     LmhPart* part = lmhead_partials(size_t(T) * nbx);
     if (!part) return false;
-    hipLaunchKernelGGL(lmh_gemm_uka_q8_tile8_argmax_kernel, dim3(nbx, (T + kLmhTileT - 1) / kLmhTileT),
-                       dim3(kLmhWaves * 32), 0, stream,
-                       wq, ws, X, ban_mask, ban_penalty, tok_hist, repeat_penalty, part, nbx, T, N, K);
+    if (T > kLmhTileT && T <= 16) {
+        hipLaunchKernelGGL(lmh_gemm_uka_q8_tile_argmax_kernel<16>, dim3(nbx),
+                           dim3(kLmhWaves * 32), 0, stream,
+                           wq, ws, X, ban_mask, ban_penalty, tok_hist, repeat_penalty, part, nbx, T, N, K);
+    } else {
+        hipLaunchKernelGGL(lmh_gemm_uka_q8_tile_argmax_kernel<kLmhTileT>,
+                           dim3(nbx, (T + kLmhTileT - 1) / kLmhTileT),
+                           dim3(kLmhWaves * 32), 0, stream,
+                           wq, ws, X, ban_mask, ban_penalty, tok_hist, repeat_penalty, part, nbx, T, N, K);
+    }
     launch_lmhead_argmax_reduce(part, nbx, T, out_ids, stream);
     return true;
 }

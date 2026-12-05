@@ -11,6 +11,9 @@ void project_dense_rows(const DeviceTensor& w, const float* x, float* y,
                         int tokens, int rows, int cols, hipStream_t stream,
                         DenseRows kernel = DenseRows::Gemm);
 
+bool project_qsa_qkv_rows(const LayerWeights& w, const float* x, float* q, float* k, float* v,
+                          int tokens, int q_rows, int kv_rows, int cols, hipStream_t stream);
+
 hipError_t project_exl3_prefill(const Exl3Matrix& w, const __half* x, float* y, __half* scratch,
                               int tokens, hipStream_t stream, bool shared_prefill = false);
 

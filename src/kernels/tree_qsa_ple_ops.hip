@@ -30,24 +30,41 @@ __device__ __forceinline__ float wave32_max(float v) {
 __device__ __forceinline__ float sigmoid_f(float x) { return 1.0f / (1.0f + expf(-x)); }
 __device__ __forceinline__ float silu_f(float x)    { return x / (1.0f + expf(-x)); }
 
-// Ancestor of `node` exactly `m` steps above it, or -1 when the path is
-// shorter than m (the remaining distance lands on committed tokens).
-__device__ __forceinline__ int tree_ancestor_at(const TreeSpec& t, int node, int m) {
-    for (int s = 0; s < m && node >= 0; ++s) node = t.parent[node];
+struct PlePath {
+    const int32_t* positions;
+    const int32_t* ancestors;
+    int stride;
+};
+
+__device__ __forceinline__ int tree_depth(const TreeSpec& t, int node) {
+    return t.depth[node];
+}
+
+__device__ __forceinline__ int tree_depth(const PlePath& t, int node) {
+    return t.positions[node] - t.positions[0];
+}
+
+__device__ __forceinline__ int tree_ancestor_at(const TreeSpec& t, int node, int, int distance) {
+    for (int s = 0; s < distance; ++s) node = t.parent[node];
     return node;
+}
+
+__device__ __forceinline__ int tree_ancestor_at(const PlePath& t, int node, int depth, int distance) {
+    return t.ancestors[node * t.stride + depth - distance];
 }
 
 // PLE norm value feeding conv tap k (k = 0,1,2 -> distances 9,6,3) of `node`
 // at channel `c`. In-tree when depth >= distance; otherwise the committed
 // history column depth + 3k (identity: committed position = base_pos -
 // distance + depth).
-__device__ __forceinline__ float ple_tap_source(const TreeSpec& t, int node, int k, int c,
+template <typename Path>
+__device__ __forceinline__ float ple_tap_source(const Path& t, int node, int k, int c,
                                                 const float* norm, const float* hist,
                                                 int hc_dim) {
-    const int d = t.depth[node];
+    const int d = tree_depth(t, node);
     const int m = 9 - 3 * k;
     if (d >= m) {
-        const int src = tree_ancestor_at(t, node, m);
+        const int src = tree_ancestor_at(t, node, d, m);
         return norm[static_cast<size_t>(src) * hc_dim + c];
     }
     return hist[static_cast<size_t>(c) * 9 + d + 3 * k];
@@ -167,8 +184,9 @@ __global__ void tree_ple_front_kernel(
 }
 
 // PLE dilated conv residual along ancestor paths. hist is read-only.
+template <typename Path>
 __global__ void tree_ple_conv_kernel(
-    TreeSpec t,
+    Path t,
     float* __restrict__ R,          // [N, hc_dim] inout
     const float* __restrict__ gated,
     const float* __restrict__ norm,
@@ -177,7 +195,7 @@ __global__ void tree_ple_conv_kernel(
     int hc_dim) {
     const int c    = blockIdx.x * blockDim.x + threadIdx.x;
     const int node = blockIdx.y;
-    if (c >= hc_dim || node >= t.n_nodes) return;
+    if (c >= hc_dim) return;
     const float* wc = w + static_cast<size_t>(c) * 4;
     float sum = 0.0f;
     #pragma unroll
@@ -704,6 +722,14 @@ void launch_tree_ple_conv(const TreeSpec& t,
                           int hc_dim, hipStream_t st) {
     tree_ple_conv_kernel<<<dim3((hc_dim + 255) / 256, t.n_nodes), 256, 0, st>>>(
         t, R, gated, norm, hist, conv_w, hc_dim);
+}
+
+void launch_tree_ple_conv(const int32_t* positions, const int32_t* ancestors, int stride,
+                          float* R, const float* gated, const float* norm,
+                          const float* hist, const float* conv_w,
+                          int nodes, int hc_dim, hipStream_t st) {
+    tree_ple_conv_kernel<<<dim3((hc_dim + 255) / 256, nodes), 256, 0, st>>>(
+        PlePath{positions, ancestors, stride}, R, gated, norm, hist, conv_w, hc_dim);
 }
 
 void launch_tree_ple_commit(const TreeSpec& t, int n_keep,

@@ -28,6 +28,11 @@ namespace uka {
 
 using namespace engine_detail;
 
+static bool treewy_enabled() {
+    static const bool enabled = std::getenv("UKA_TREEWY") && !std::getenv("UKA_NO_TREEWY");
+    return enabled;
+}
+
 bool UkaEngine::set_tree_spec(int nodes, std::string& err) {
     if (!dflash2_.is_loaded()) { err = "--tree-spec requires --dflash2"; return false; }
     if (!exl3_ && w_token_embd_.type != TensorType::Q8_0 && w_token_embd_.type != TensorType::Q5_K) {
@@ -314,6 +319,18 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         kernels::launch_embed_q8_0_to_hc_batch(w_token_embd_.ptr, to_d0(sh_toks), vb_R_, N, H, hc, ps);
     }
 
+    const bool graph_eligible = std::getenv("UKA_TREE_GRAPH") && !std::getenv("UKA_NO_GRAPH") && !exl3_ &&
+        !treewy_enabled() && !expert_aware_ && !save_profile_ &&
+        !std::getenv("UKA_TREE_DEBUG") && vb_routed_groups_ && N > 1 &&
+        N <= kernels::RoutedMoeGroups::max_rows &&
+        std::all_of(layers_.begin(), layers_.end(), [&](const auto& lw) {
+            return !(kv_int8_ && decode_index_enabled_ && decode_index_valid_ && lw.has_indexer) &&
+                kernels::supports_grouped_routed_moe(lw.exp_gate_type, lw.exp_up_type,
+                                                     lw.exp_down_type, H, FFN, k_used, n_exp);
+        });
+    // Record the GPU-only body. Input staging and the sampling head stay
+    // outside the graph so they can consume each round's host updates.
+    const auto record = [&]() -> bool {
     const bool moe_grouped = !std::getenv("UKA_EXL3_MOE_PERTOKEN");
     std::vector<int32_t> b_head_vec(size_t(n_exp) * 32, -1);
     int32_t* b_head = b_head_vec.data();
@@ -371,8 +388,14 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                 kernels::launch_rms_norm_grouped(grow, static_cast<const float*>(lw.ple_norm_conv.ptr),
                                                  nrow, H, hc, hc, eps, ps);
             }
-            kernels::launch_tree_ple_conv(spec, vb_R_, vb_ple_gated_, v_ple_norm_, ple_hist_dev_,
-                                          static_cast<const float*>(lw.ple_conv1d.ptr), hc_dim, ps);
+            if (exl3_) {
+                kernels::launch_tree_ple_conv(spec, vb_R_, vb_ple_gated_, v_ple_norm_, ple_hist_dev_,
+                                              static_cast<const float*>(lw.ple_conv1d.ptr), hc_dim, ps);
+            } else {
+                kernels::launch_tree_ple_conv(d_posids, d_ancmap, kMaxTreeNodes,
+                                              vb_R_, vb_ple_gated_, v_ple_norm_, ple_hist_dev_,
+                                              static_cast<const float*>(lw.ple_conv1d.ptr), N, hc_dim, ps);
+            }
         }
 
         // Half 1: HC read -> GDN or QSA -> HC write
@@ -393,29 +416,8 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
             // Raw K/V persist into per-layer buffers (v_qsa_rk_/v_qsa_rv_) so the
             // commit can re-append the accepted path for this layer — vb_kraw_
             // is shared across layers and would only hold the last layer's rows.
-            if (!exl3_ && lw.attn_q.type == TensorType::UKA_Q8 && lw.attn_k.type == TensorType::UKA_Q8 &&
-                lw.attn_v.type == TensorType::UKA_Q8) {
-                for (int n = 0; n < N; ++n) {
-                    kernels::launch_gemv_uka_q8_triple(
-                        lw.attn_q.ptr, vb_qfull_ + size_t(n) * n_head * 2 * hd, n_head * 2 * hd,
-                        lw.attn_k.ptr, v_qsa_rk_[l] + size_t(n) * n_kv * hd, n_kv * hd,
-                        lw.attn_v.ptr, v_qsa_rv_[l] + size_t(n) * n_kv * hd, n_kv * hd,
-                        vb_mixed_ + size_t(n) * H, H, ps);
-                }
-            } else if (!exl3_ && lw.attn_q.type == TensorType::Q8_0 && lw.attn_k.type == TensorType::Q8_0 &&
-                lw.attn_v.type == TensorType::Q8_0) {
-                // Serial decode uses the fused QKV triple kernel. Its large-N-style
-                // Q8 dot order differs from the small-N single-GEMV fallback, so
-                // reproduce the exact fused launch per node rather than treating
-                // the three projections as independent batched GEMVs.
-                for (int n = 0; n < N; ++n) {
-                    kernels::launch_gemv_q8_0_triple(
-                        lw.attn_q.ptr, vb_qfull_ + size_t(n) * n_head * 2 * hd, n_head * 2 * hd,
-                        lw.attn_k.ptr, v_qsa_rk_[l] + size_t(n) * n_kv * hd, n_kv * hd,
-                        lw.attn_v.ptr, v_qsa_rv_[l] + size_t(n) * n_kv * hd, n_kv * hd,
-                        vb_mixed_ + size_t(n) * H, H, ps);
-                }
-            } else {
+            if (exl3_ || !project_qsa_qkv_rows(lw, vb_mixed_, vb_qfull_, v_qsa_rk_[l], v_qsa_rv_[l],
+                                               N, n_head * 2 * hd, n_kv * hd, H, ps)) {
                 if (!proj_mm(lw.attn_k, vb_mixed_, e_x, v_qsa_rk_[l], n_kv * hd, H) || !proj_mm(lw.attn_v, vb_mixed_, e_x, v_qsa_rv_[l], n_kv * hd, H)) return false;
                 if (!proj_mm(lw.attn_q, vb_mixed_, e_x, vb_qfull_, n_head * 2 * hd, H)) return false;
             }
@@ -462,7 +464,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                         vb_qfp16_, vb_qfull_,
                         k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
                         v_qsa_anc_k8_, v_qsa_anc_ks_, v_qsa_anc_v8_, v_qsa_anc_vs_,
-                        d_ancmap, kMaxTreeNodes, spec.base_pos,
+                        d_ancmap, kMaxTreeNodes, -1,
                         v_idx_tiles_, kernels::kMaxSparseTiles, idx_top_k, static_cast<int>(cfg.indexer_top_k),
                         vb_qsa_part_o_, vb_qsa_part_m_, vb_qsa_part_l_,
                         vb_attn_, n_head, n_kv, hd, d_posids, max_seq_,
@@ -471,7 +473,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                     kernels::launch_qsa_tree_attn_q8(vb_qfp16_, vb_qfull_,
                                                        k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
                                                        v_qsa_anc_k8_, v_qsa_anc_ks_, v_qsa_anc_v8_, v_qsa_anc_vs_,
-                                                       d_ancmap, kMaxTreeNodes, spec.base_pos,
+                                                       d_ancmap, kMaxTreeNodes, -1,
                                                        vb_qsa_part_o_, vb_qsa_part_m_, vb_qsa_part_l_,
                                                        vb_attn_, n_head, n_kv, hd, d_posids, max_seq_,
                                                        1.0f / std::sqrt(float(hd)), N, ps);
@@ -480,7 +482,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                 kernels::launch_qsa_tree_attn(vb_qfp16_, vb_qfull_,
                                                 k_cache_[l], v_cache_[l],
                                                 v_qsa_anc_k_, v_qsa_anc_v_,
-                                                d_ancmap, kMaxTreeNodes, spec.base_pos,
+                                                d_ancmap, kMaxTreeNodes, -1,
                                                 vb_qsa_part_o_, vb_qsa_part_m_, vb_qsa_part_l_,
                                                 vb_attn_, n_head, n_kv, hd, d_posids, max_seq_,
                                                 1.0f / std::sqrt(float(hd)), N, ps);
@@ -502,9 +504,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
             // materializing every node's [h_v,S,S] state, but its reassociated
             // recurrence is not bitwise identical to the target scan; keep it
             // strictly opt-in and use the bit-identical topological scan by default.
-            static const bool treewy_opt_in = std::getenv("UKA_TREEWY") != nullptr &&
-                                               std::getenv("UKA_NO_TREEWY") == nullptr;
-            const bool use_treewy = !exl3_ && treewy_opt_in &&
+            const bool use_treewy = !exl3_ && treewy_enabled() &&
                                     Sd_l == 128 && (h_v == 32 || h_v == 48) &&
                                     gdn_width_ == (2 * h_k + h_v) * Sd_l;
             const bool fuse_ok = exl3_ && !use_treewy && tree_gdn_fuse && Sd_l == 128 &&
@@ -632,23 +632,12 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         const bool sh_gate_uka = !exl3_ && lw.ffn_gate_shexp.type == TensorType::UKA_Q8;
         const bool sh_up_uka   = !exl3_ && lw.ffn_up_shexp.type == TensorType::UKA_Q8;
         if (sh_gate_uka && sh_up_uka) {
-            int off = 0;
-            while (off < N) {
-                const int rem = N - off;
-                if (rem == 1) {
-                    kernels::launch_shared_gate_up_swiglu_uka_q8(
-                        lw.ffn_gate_shexp.ptr, lw.ffn_up_shexp.ptr,
-                        vb_mixed_ + size_t(off) * H, vb_sh_g_ + size_t(off) * FFN,
-                        FFN, H, ps);
-                    off += 1;
-                    continue;
-                }
-                const int m = rem >= 16 ? 16 : rem >= 12 ? 12 : rem >= 8 ? 8 : rem >= 6 ? 6 : rem >= 4 ? 4 : rem >= 3 ? 3 : 2;
+            if (N == 1) {
+                kernels::launch_shared_gate_up_swiglu_uka_q8(
+                    lw.ffn_gate_shexp.ptr, lw.ffn_up_shexp.ptr, vb_mixed_, vb_sh_g_, FFN, H, ps);
+            } else {
                 kernels::launch_shared_gate_up_swiglu_uka_q8_exact_tN(
-                    lw.ffn_gate_shexp.ptr, lw.ffn_up_shexp.ptr,
-                    vb_mixed_ + size_t(off) * H, vb_sh_g_ + size_t(off) * FFN,
-                    m, FFN, H, ps);
-                off += m;
+                    lw.ffn_gate_shexp.ptr, lw.ffn_up_shexp.ptr, vb_mixed_, vb_sh_g_, N, FFN, H, ps);
             }
         } else {
             if (!proj_mm(lw.ffn_gate_shexp, vb_mixed_, vb_xfp16_, vb_sh_g_, FFN, H) || !proj_mm(lw.ffn_up_shexp, vb_mixed_, vb_xfp16_, vb_sh_u_, FFN, H)) return false;
@@ -893,7 +882,32 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
     } else {
         kernels::launch_gr_pre_gated_batch(vb_xn_, vb_gate_hc_, vb_mixed_, N, H, hc, ps);
     }
-    if (!record_verify_head(e_x, e_xr, N, H, v_to_d0(vs_preds_), ps, err)) return false;
+    return true;
+    };
+
+    auto& graph = tree_graphs_[N][parity_pool_ ? gdn_parity_ : 0];
+    if (graph_eligible && !graph.capture_attempted) {
+        graph.capture_attempted = true;
+        if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) == hipSuccess) {
+            const bool recorded = record();
+            hipGraph_t captured = nullptr;
+            const auto status = hipStreamEndCapture(ps, &captured);
+            if (recorded && status == hipSuccess && captured) {
+                if (hipGraphInstantiate(&graph.exec, captured, nullptr, nullptr, 0) != hipSuccess)
+                    graph.exec = nullptr;
+            }
+            if (captured) hipGraphDestroy(captured);
+            if (!recorded) return false;
+        }
+        std::fprintf(stderr, "[uka] Tree verify width %d: %s\n", N,
+                     graph.exec ? "HIP graph ready" : "HIP graph unavailable, using direct launches");
+    }
+    if (graph_eligible && graph.exec) {
+        if (!exl3_status(hipGraphLaunch(graph.exec, ps), err)) return false;
+    } else if (!record()) {
+        return false;
+    }
+    if (!record_verify_head(e_x, e_xr, N, H, v_to_d0(vs_preds_), ps, err, true)) return false;
     spin_wait(ps, ev_primary_);
 
     out_preds.resize(N);
@@ -989,9 +1003,7 @@ void UkaEngine::commit_tree_state(const TreeSpec& spec, int n_keep, int pos0, hi
                 st_in = st_out = gdn_state_[l];
                 cv_in = cv_out = gdn_conv_state_[l];
             }
-            static const bool treewy_opt_in = std::getenv("UKA_TREEWY") != nullptr &&
-                                               std::getenv("UKA_NO_TREEWY") == nullptr;
-            const bool use_treewy = !exl3_ && treewy_opt_in &&
+            const bool use_treewy = !exl3_ && treewy_enabled() &&
                                     Sd == 128 && (h_v == 32 || h_v == 48) &&
                                     gdn_width_ == (2 * h_k + h_v) * Sd;
             if (use_treewy) {

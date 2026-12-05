@@ -38,6 +38,7 @@ void UkaEngine::free_prefill_scratch() {
     PfScratch& S = pf_scr_;
     if (rt_.primary().id >= 0) {
         hipSetDevice(rt_.primary().id);
+        destroy_tree_graphs();
         free_prefill_cold_copy();
         for (void* p : S.vram) hipFree(p);
     }

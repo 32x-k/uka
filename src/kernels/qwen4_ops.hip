@@ -210,9 +210,8 @@ __device__ __forceinline__ float2 q5_k_weight_pair(
                        d * float(sc1) * float((qb >> 4)   | hi1) - dmin * float(m1));
 }
 
-template <typename XLoader>
-__device__ __forceinline__ float dot_q5_k_w32(const BlockQ5_K* __restrict__ row, XLoader lx, int nb, int lane) {
-    float acc = 0.0f;
+template <int Rows, typename XLoader>
+__device__ __forceinline__ void accumulate_q5_k_w32(const BlockQ5_K* __restrict__ row, XLoader lx, int nb, int lane, float (&acc)[Rows]) {
     for (int b = 0; b < nb; ++b) {
         const BlockQ5_K& blk = row[b];
         const float d = fp16_bits_to_f32(blk.d);
@@ -222,11 +221,20 @@ __device__ __forceinline__ float dot_q5_k_w32(const BlockQ5_K* __restrict__ row,
         #pragma unroll
         for (int p = 0; p < 4; ++p) {
             const float2 w = q5_k_weight_pair(blk, lane, p, qh_byte, d, dmin);
-            acc = fmaf(w.x, lx(base_k + p * 64 + lane), acc);
-            acc = fmaf(w.y, lx(base_k + p * 64 + 32 + lane), acc);
+            #pragma unroll
+            for (int t = 0; t < Rows; ++t) {
+                acc[t] = fmaf(w.x, lx(t, base_k + p * 64 + lane), acc[t]);
+                acc[t] = fmaf(w.y, lx(t, base_k + p * 64 + 32 + lane), acc[t]);
+            }
         }
     }
-    return wave32_sum(acc);
+}
+
+template <typename XLoader>
+__device__ __forceinline__ float dot_q5_k_w32(const BlockQ5_K* row, XLoader lx, int nb, int lane) {
+    float acc[1]{};
+    accumulate_q5_k_w32(row, [=](int, int k) { return lx(k); }, nb, lane, acc);
+    return wave32_sum(acc[0]);
 }
 
 template <typename XLoader>
@@ -502,7 +510,7 @@ __global__ void gemv_f32_batch_kernel(const float* __restrict__ W, const float* 
 template <int Rows>
 __global__ void gemv_f32_small_n_batch_kernel(const float* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int N, int K, int count) {
     const int T = Rows ? Rows : count;
-    __shared__ float s_wave[8];
+    __shared__ float s_wave[Rows ? Rows : 16][8];
     const int row  = blockIdx.x;
     const int tid  = threadIdx.x;
     const int wave = tid >> 5;
@@ -527,14 +535,12 @@ __global__ void gemv_f32_small_n_batch_kernel(const float* __restrict__ W, const
     }
     for (int t = 0; t < T; ++t) {
         const float a = wave32_sum(acc[t]);
-        if (lane == 0) s_wave[wave] = a;
-        __syncthreads();
-        if (wave == 0) {
-            float v = (lane < 8) ? s_wave[lane] : 0.0f;
-            v = wave32_sum(v);
-            if (lane == 0) y[size_t(t) * N + row] = v;
-        }
-        __syncthreads();
+        if (lane == 0) s_wave[t][wave] = a;
+    }
+    __syncthreads();
+    for (int t = wave; t < T; t += 8) {
+        const float sum = wave32_sum(lane < 8 ? s_wave[t][lane] : 0.0f);
+        if (lane == 0) y[size_t(t) * N + row] = sum;
     }
 }
 
@@ -582,6 +588,24 @@ __global__ void gemv_q5_k_kernel(const BlockQ5_K* __restrict__ W, const float* _
     const int nb = K >> 8;
     float s = dot_q5_k_w32(W + static_cast<size_t>(row) * nb, [x](int i) { return x[i]; }, nb, lane);
     if (lane == 0) y[row] = s;
+}
+
+template <int Rows>
+__global__ void gemv_q5_k_batch_kernel(const BlockQ5_K* __restrict__ W,
+                                       const float* __restrict__ x, float* __restrict__ y,
+                                       int N, int K) {
+    const int row = blockIdx.x * kWaves + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= N) return;
+    const int blocks = K / 256;
+    float acc[Rows]{};
+    accumulate_q5_k_w32(W + size_t(row) * blocks,
+                        [=](int t, int k) { return x[size_t(t) * K + k]; }, blocks, lane, acc);
+    #pragma unroll
+    for (int t = 0; t < Rows; ++t) {
+        const float sum = wave32_sum(acc[t]);
+        if (lane == 0) y[size_t(t) * N + row] = sum;
+    }
 }
 
 // ---- Embedding -> R[hc, H] ----
@@ -2570,12 +2594,17 @@ void set_uka_q8_x_scratch(int8_t* x_q, float* x_d) {
 }
 
 bool launch_gemv_quant_batch(TensorType type, const void* W, const float* x, float* y,
-                             int N, int K, int T, hipStream_t stream);
+                             int N, int K, int T, hipStream_t stream, bool allow_split_k);
 
-void launch_gemv_batch(TensorType type, const void* W, const float* x, float* y, int N, int K, int T, hipStream_t stream) {
+void launch_gemv_batch(TensorType type, const void* W, const float* x, float* y, int N, int K, int T, hipStream_t stream, bool allow_split_k) {
     dim3 block(kWaves * 32);
     if (T <= 1) { launch_gemv(type, W, x, y, N, K, stream); return; }
-    if (launch_gemv_quant_batch(type, W, x, y, N, K, T, stream)) return;
+    if (T > 16) {
+        for (int t = 0; t < T; ++t)
+            launch_gemv(type, W, x + size_t(t) * K, y + size_t(t) * N, N, K, stream);
+        return;
+    }
+    if (launch_gemv_quant_batch(type, W, x, y, N, K, T, stream, allow_split_k)) return;
     auto launch = [&]<int Rows>() {
         // Wide-N launches amortize shared x reads across kBatchRows rows/wave;
         // narrow N keeps one row per wave to preserve block parallelism.
@@ -2594,6 +2623,13 @@ void launch_gemv_batch(TensorType type, const void* W, const float* x, float* y,
             }
         };
         switch (type) {
+            case TensorType::Q5_K:
+                if constexpr (Rows > 0) {
+                    const dim3 grid((N + kWaves - 1) / kWaves);
+                    gemv_q5_k_batch_kernel<Rows><<<grid, block, 0, stream>>>(
+                        static_cast<const BlockQ5_K*>(W), x, y, N, K);
+                }
+                break;
             case TensorType::F32:
                 if (N <= 512 && (K & 3) == 0) {
                     hipLaunchKernelGGL(gemv_f32_small_n_batch_kernel<Rows>, dim3(N), dim3(256), 0, stream, static_cast<const float*>(W), x, y, N, K, T);
@@ -2626,6 +2662,14 @@ void launch_gemv_batch(TensorType type, const void* W, const float* x, float* y,
         case 6: return launch.template operator()<6>();
         case 7: return launch.template operator()<7>();
         case 8: return launch.template operator()<8>();
+        case 9: return launch.template operator()<9>();
+        case 10: return launch.template operator()<10>();
+        case 11: return launch.template operator()<11>();
+        case 12: return launch.template operator()<12>();
+        case 13: return launch.template operator()<13>();
+        case 14: return launch.template operator()<14>();
+        case 15: return launch.template operator()<15>();
+        case 16: return launch.template operator()<16>();
         default: return launch.template operator()<0>();
     }
 }
@@ -4542,6 +4586,7 @@ __global__ void qsa_tree_attn_kernel(
     int n_head, int n_kv, int head_dim,
     const int32_t* __restrict__ pos_arr, // [N]
     int max_seq, float scale) {
+    if (base_pos < 0) base_pos = pos_arr[0];
     constexpr int kTileKV = 8;
     const int node    = blockIdx.y;
     const int seq_len = pos_arr[node] + 1;
@@ -4662,6 +4707,7 @@ __global__ void qsa_tree_attn_q8_kernel(
     int n_head, int n_kv, int hd,
     const int32_t* __restrict__ pos_arr,
     int max_seq, float scale) {
+    if (base_pos < 0) base_pos = pos_arr[0];
     constexpr int kTileKV = 8;
     const int node    = blockIdx.y;
     const int kvh     = blockIdx.x;
@@ -4822,6 +4868,7 @@ __global__ void qsa_tree_attn_q8_sparse_kernel(
     int n_head, int n_kv, int hd,
     const int32_t* __restrict__ pos_arr,
     int max_seq, float scale) {
+    if (base_pos < 0) base_pos = pos_arr[0];
     constexpr int kTileKV = 8;
     const int node    = blockIdx.y;
     const int kvh     = blockIdx.x;

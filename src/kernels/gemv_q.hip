@@ -166,40 +166,40 @@ __device__ __forceinline__ float dot_q5_1_vec_w32(
 
 // Vectorized Q8_0 dot product (Wave32):
 // 8 blocks in parallel per Wave32 (4 lanes per block, each lane loads 8 int8s via 2 unaligned uint32s + 2 float4s)!
-template <typename X4Loader>
-__device__ __forceinline__ float dot_q8_0_vec_w32(
+template <int Rows>
+__device__ __forceinline__ void accumulate_q8_0_w32(
     const BlockQ8_0* __restrict__ row,
-    X4Loader load_x4,
+    const float* x,
     int n_blocks,
-    int lane) {
+    int lane, int K, int wave, int waves, float (&acc)[Rows]) {
     const int sub = lane >> 2;      // 0..7 (block offset)
     const int q8  = (lane & 3) << 3;// 0, 8, 16, 24
 
-    float acc = 0.0f;
-    for (int b = sub; b < n_blocks; b += 8) {
+    for (int b = wave * 8 + sub; b < n_blocks; b += waves * 8) {
         const BlockQ8_0& blk = row[b];
         const float d = fp16_bits_to_f32(blk.d);
         const uint2 raw = UKA_RDNA4_WEIGHT_LOAD(reinterpret_cast<const uint2*>(blk.qs + q8));
         const int8_t* qp = reinterpret_cast<const int8_t*>(&raw);
         const int base_k = b << 5;
-        const float4 x0 = load_x4(base_k + q8);
-        const float4 x1 = load_x4(base_k + q8 + 4);
+        #pragma unroll
+        for (int t = 0; t < Rows; ++t) {
+            const float4 x0 = load_x4_f32(x + size_t(t) * K, base_k + q8);
+            const float4 x1 = load_x4_f32(x + size_t(t) * K, base_k + q8 + 4);
 
-        // Load 8 signed bytes via two 16-bit-aligned int16/byte reads (BlockQ8_0 is 34B = 2-byte aligned)
-        float s = 0.0f;
-        s = fmaf(float(qp[0]), x0.x, s);
-        s = fmaf(float(qp[1]), x0.y, s);
-        s = fmaf(float(qp[2]), x0.z, s);
-        s = fmaf(float(qp[3]), x0.w, s);
-        s = fmaf(float(qp[4]), x1.x, s);
-        s = fmaf(float(qp[5]), x1.y, s);
-        s = fmaf(float(qp[6]), x1.z, s);
-        s = fmaf(float(qp[7]), x1.w, s);
-        acc = fmaf(d, s, acc);
+            // Load 8 signed bytes via two 16-bit-aligned int16/byte reads (BlockQ8_0 is 34B = 2-byte aligned)
+            float s = 0.0f;
+            s = fmaf(float(qp[0]), x0.x, s);
+            s = fmaf(float(qp[1]), x0.y, s);
+            s = fmaf(float(qp[2]), x0.z, s);
+            s = fmaf(float(qp[3]), x0.w, s);
+            s = fmaf(float(qp[4]), x1.x, s);
+            s = fmaf(float(qp[5]), x1.y, s);
+            s = fmaf(float(qp[6]), x1.z, s);
+            s = fmaf(float(qp[7]), x1.w, s);
+            acc[t] = fmaf(d, s, acc[t]);
+        }
     }
-    return wave32_sum(acc);
 }
-
 
 // Correctness-first scalar Q6_K dot product (Wave32). The packed layout is
 // ql[128] + qh[64] + int8 scales[16] + fp16 super-scale per 256 values.
@@ -268,7 +268,9 @@ __global__ void gemv_q8_0_kernel(
 
     const int n_blocks = K >> 5;
     const BlockQ8_0* row_ptr = W + static_cast<size_t>(row) * n_blocks;
-    float sum = dot_q8_0_vec_w32(row_ptr, [x](int i) { return load_x4_f32(x, i); }, n_blocks, lane);
+    float acc[1]{};
+    accumulate_q8_0_w32(row_ptr, x, n_blocks, lane, K, 0, 1, acc);
+    const float sum = wave32_sum(acc[0]);
     if (lane == 0) y[row] = sum;
 }
 
@@ -287,30 +289,10 @@ __global__ void gemv_q8_0_small_n_kernel(
 
     const int n_blocks = K >> 5;
     const BlockQ8_0* row_ptr = W + static_cast<size_t>(row) * n_blocks;
-    const int sub = lane >> 2;
-    const int q8  = (lane & 3) << 3;
-    float acc = 0.0f;
-    for (int b = wave * 8 + sub; b < n_blocks; b += 64) {
-        const BlockQ8_0& blk = row_ptr[b];
-        const float d = fp16_bits_to_f32(blk.d);
-        const uint2 raw = UKA_RDNA4_WEIGHT_LOAD(reinterpret_cast<const uint2*>(blk.qs + q8));
-        const int8_t* qp = reinterpret_cast<const int8_t*>(&raw);
-        const int base_k = b << 5;
-        const float4 x0 = load_x4_f32(x, base_k + q8);
-        const float4 x1 = load_x4_f32(x, base_k + q8 + 4);
-        float s = 0.0f;
-        s = fmaf(float(qp[0]), x0.x, s);
-        s = fmaf(float(qp[1]), x0.y, s);
-        s = fmaf(float(qp[2]), x0.z, s);
-        s = fmaf(float(qp[3]), x0.w, s);
-        s = fmaf(float(qp[4]), x1.x, s);
-        s = fmaf(float(qp[5]), x1.y, s);
-        s = fmaf(float(qp[6]), x1.z, s);
-        s = fmaf(float(qp[7]), x1.w, s);
-        acc = fmaf(d, s, acc);
-    }
-    acc = wave32_sum(acc);
-    if (lane == 0) s_wave[wave] = acc;
+    float acc[1]{};
+    accumulate_q8_0_w32(row_ptr, x, n_blocks, lane, K, wave, 8, acc);
+    const float sum = wave32_sum(acc[0]);
+    if (lane == 0) s_wave[wave] = sum;
     __syncthreads();
     if (wave == 0) {
         float v = (lane < 8) ? s_wave[lane] : 0.0f;
@@ -442,10 +424,10 @@ __device__ __forceinline__ void accumulate_uka_q8_w32(
     const int8_t* __restrict__ w_qs_row,
     const uint16_t* __restrict__ w_sc_row,
     const float* __restrict__ x,
-    int nb, int lane, int K, float (&acc)[Rows]) {
+    int nb, int lane, int K, float (&acc)[Rows], int wave = 0, int waves = 1) {
     const int blk_sub = lane >> 1;      // 0..15 (16 blocks in parallel!)
     const int half_b  = (lane & 1) << 4;// 0 or 16
-    for (int b = blk_sub; b < nb; b += 16) {
+    for (int b = wave * 16 + blk_sub; b < nb; b += waves * 16) {
         const int base_k = (b << 5) + half_b;
         const uint4 raw = UKA_RDNA4_WEIGHT_LOAD(reinterpret_cast<const uint4*>(w_qs_row + base_k));
         const float d   = fp16_bits_to_f32(w_sc_row[b]);
@@ -477,10 +459,11 @@ __device__ __forceinline__ float dot_uka_q8_f32_w32(
     return wave32_sum(acc[0]);
 }
 
-template <TensorType Type, int Rows>
+template <TensorType Type, int Rows, bool SplitK = false>
 __global__ void gemv_quant_batch_kernel(const void* __restrict__ W, const float* __restrict__ x,
                                          float* __restrict__ y, int N, int K) {
-    const int row = blockIdx.x * kWavesPerBlock + (threadIdx.x >> 5);
+    const int wave = threadIdx.x >> 5;
+    const int row = SplitK ? blockIdx.x : blockIdx.x * kWavesPerBlock + wave;
     const int lane = threadIdx.x & 31;
     if (row >= N) return;
     float acc[Rows]{};
@@ -493,16 +476,34 @@ __global__ void gemv_quant_batch_kernel(const void* __restrict__ W, const float*
         const int blocks = K / 256;
         accumulate_q6_k_w32(static_cast<const uint8_t*>(W) + size_t(row) * blocks * 210,
                             x, blocks, lane, K, acc);
+    } else if constexpr (Type == TensorType::Q8_0) {
+        const int blocks = K / 32;
+        accumulate_q8_0_w32(static_cast<const BlockQ8_0*>(W) + size_t(row) * blocks,
+                            x, blocks, lane, K, SplitK ? wave : 0, SplitK ? 8 : 1, acc);
     } else {
         const auto* qs = static_cast<const int8_t*>(W);
         const auto* scales = reinterpret_cast<const uint16_t*>(qs + size_t(N) * K);
         accumulate_uka_q8_w32(qs + size_t(row) * K, scales + size_t(row) * (K / 32),
-                              x, K / 32, lane, K, acc);
+                              x, K / 32, lane, K, acc, SplitK ? wave : 0, SplitK ? 8 : 1);
     }
-    #pragma unroll
-    for (int t = 0; t < Rows; ++t) {
-        const float sum = wave32_sum(acc[t]);
-        if (lane == 0) y[size_t(t) * N + row] = sum;
+    if constexpr (SplitK) {
+        __shared__ float partial[Rows][8];
+        #pragma unroll
+        for (int t = 0; t < Rows; ++t) {
+            const float sum = wave32_sum(acc[t]);
+            if (lane == 0) partial[t][wave] = sum;
+        }
+        __syncthreads();
+        for (int t = wave; t < Rows; t += 8) {
+            const float sum = wave32_sum(lane < 8 ? partial[t][lane] : 0.0f);
+            if (lane == 0) y[size_t(t) * N + row] = sum;
+        }
+    } else {
+        #pragma unroll
+        for (int t = 0; t < Rows; ++t) {
+            const float sum = wave32_sum(acc[t]);
+            if (lane == 0) y[size_t(t) * N + row] = sum;
+        }
     }
 }
 
@@ -773,11 +774,11 @@ void launch_gemv_q8_0(const void* W_q8_0, const float* x, float* y, int N, int K
 }
 
 bool launch_gemv_quant_batch(TensorType type, const void* W, const float* x, float* y,
-                             int N, int K, int T, hipStream_t stream) {
+                             int N, int K, int T, hipStream_t stream, bool allow_split_k) {
     if (T < 2 || T > 16) return false;
-    // Small-n UKA_Q8 decode uses a different partition of the K dimension.
     if (type != TensorType::Q4_K && type != TensorType::Q6_K &&
-        !(type == TensorType::UKA_Q8 && N > 512)) return false;
+        type != TensorType::UKA_Q8 && type != TensorType::Q8_0) return false;
+    const bool split_k = allow_split_k && N <= 512 && K >= 2048;
     const dim3 block(kWavesPerBlock * 32);
     const dim3 grid((N + kWavesPerBlock - 1) / kWavesPerBlock);
     auto launch = [&]<int Rows>() {
@@ -785,6 +786,13 @@ bool launch_gemv_quant_batch(TensorType type, const void* W, const float* x, flo
             gemv_quant_batch_kernel<TensorType::Q4_K, Rows><<<grid, block, 0, stream>>>(W, x, y, N, K);
         else if (type == TensorType::Q6_K)
             gemv_quant_batch_kernel<TensorType::Q6_K, Rows><<<grid, block, 0, stream>>>(W, x, y, N, K);
+        else if (type == TensorType::Q8_0) {
+            if (split_k)
+                gemv_quant_batch_kernel<TensorType::Q8_0, Rows, true><<<N, 256, 0, stream>>>(W, x, y, N, K);
+            else
+                gemv_quant_batch_kernel<TensorType::Q8_0, Rows><<<grid, block, 0, stream>>>(W, x, y, N, K);
+        } else if (split_k)
+            gemv_quant_batch_kernel<TensorType::UKA_Q8, Rows, true><<<N, 256, 0, stream>>>(W, x, y, N, K);
         else
             gemv_quant_batch_kernel<TensorType::UKA_Q8, Rows><<<grid, block, 0, stream>>>(W, x, y, N, K);
     };

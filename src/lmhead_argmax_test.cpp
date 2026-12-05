@@ -1,5 +1,5 @@
 // Fused LM-head + exact argmax bit-exactness test:
-//   launch_lmhead_argmax (UKA_Q8, T in {1,2,4,6,8,16}) must pick exactly the
+//   launch_lmhead_argmax (UKA_Q8, T in {1,2,4,6,8,9,15,16}) must pick exactly the
 //   same token as the unfused pipeline
 //     launch_gemv/launch_gemm -> launch_apply_logit_bias -> launch_gpu_argmax_fast
 //   for random weights, forced exact ties, ban_mask, and repeat_penalty > 1.
@@ -136,7 +136,7 @@ void run_uka_q8(std::mt19937_64& rng) {
     {
         const int N = 248320, K = 2560;
         auto w = build_uka_q8(N, K, rng);
-        for (int T : {1, 2, 4, 6, 8, 16}) {
+        for (int T : {1, 2, 4, 6, 8, 9, 15, 16}) {
             std::vector<float> x(size_t(T) * K);
             for (auto& v : x) v = nd(rng);
             const int before = g_fail;

@@ -36,8 +36,18 @@ void UkaEngine::destroy_verify_graphs() {
     }
 }
 
+void UkaEngine::destroy_tree_graphs() {
+    for (auto& width : tree_graphs_) {
+        for (auto& graph : width) {
+            if (graph.exec) hipGraphExecDestroy(graph.exec);
+            graph = {};
+        }
+    }
+}
+
 void UkaEngine::free_verify_scratch() {
     destroy_verify_graphs();
+    destroy_tree_graphs();
     if (gdn_commit_stream_) {
         hipStreamSynchronize(gdn_commit_stream_);
         hipStreamDestroy(gdn_commit_stream_);

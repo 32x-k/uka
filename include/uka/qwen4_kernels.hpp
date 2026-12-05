@@ -21,10 +21,9 @@ void launch_gemv(
     int K,
     hipStream_t stream);
 
-// Batched GEMV for EXL3 verify: y[t*N + n] = W[N, K] * x[t*K + k].
-// Each weight element is read once and reused for all T inputs; per-row
-// accumulation order matches launch_gemv exactly (bit-identical results).
-// Supports F32 and BF16 only.
+// Batched GEMV: y[t*N + n] = W[N, K] * x[t*K + k].
+// F32, BF16, Q4_K, Q5_K, Q6_K, Q8_0 and UKA_Q8 reuse weights for 2–16
+// inputs. Q8 projections can force a wave-local sum to match fused QKV.
 void launch_gemv_batch(
     TensorType type,
     const void* W,
@@ -33,7 +32,7 @@ void launch_gemv_batch(
     int N,
     int K,
     int T,
-    hipStream_t stream);
+    hipStream_t stream, bool allow_split_k = true);
 
 // Dequantize one Q8_0 row from token_embd and replicate to R[hc, H]
 void launch_embed_q8_0_to_hc(
