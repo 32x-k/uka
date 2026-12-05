@@ -225,13 +225,11 @@ void launch_exl3_moe_cold_reduce(const float *cold_out, const int32_t *meta,
 void launch_exl3_moe_cold_gather(const _Float16 *x, const int32_t *src,
                                  _Float16 *out, const int32_t *hdr, int mode,
                                  int capacity, int width, hipStream_t stream);
-// Batched per-stage dispatch over every routed hot expert for prefill: emits
-// prep -> (fp8 tiled | gemm | fused) GEMM -> epilogue launches covering all
-// pair slots [pair0, pair0+ph) in one call per projection. Each pair follows
-// the kernel path per-slice dispatch would use for its slice m, so results
-// are bitwise identical. which: 0=gate,1=up,2=down. Task lists:
-//   ata {g,row0,m<=16} per 16-row tile of m>=16 slices (fp8 tiled, gfx1201)
-//   bta {g,row0,m}    per 8..15-row slice (gemm)
+// Grouped prefill projection for routed hot or cold experts. The prep,
+// projection and epilogue use the slot range for the requested mode.
+// which: 0=gate, 1=up, 2=down. Task lists:
+//   ata {g,row0,m<=64} FP8 WMMA tiles on gfx1201
+//   bta {g,row0,m<=64} FP16 WMMA tiles
 //   cpa {p}           per pair of m<8 slices (fused_reduce scatter map)
 //   cta {g,row0,16}   per 16-row tile of fp16 tiled_gemm slices (gfx1151
 //                     cold path: launch() picks tiled for m==16/64)
@@ -317,7 +315,8 @@ hipError_t launch_exl3_moe_meta_build(
     const int32_t *hot_slot, const Exl3Expert *exp_src,
     int32_t *meta_d, int32_t *meta_p,
     Exl3Expert *exp_d, Exl3Expert *exp_p,
-    int32_t *scratch, Exl3MoeMeta lay, hipStream_t stream);
+    int32_t *scratch, Exl3MoeMeta lay, hipStream_t stream,
+    bool mixed_wmma = false);
 // Pre-grows the lazily sized shared MoE/partial scratch on the current device.
 // Must be called before HIP graph capture so no allocation can ever move a
 // pointer baked into captured kernel arguments.
