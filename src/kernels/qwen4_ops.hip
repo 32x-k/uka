@@ -942,7 +942,7 @@ __global__ void gdn_step_kernel(
     for (int r = 0; r < 4; ++r) kv = fmaf(s_sh[r], k_r[r], kv);
     kv = wave32_sum(kv);
 
-    const float delta = (v[head * S + col] - g_val * kv) * beta[head];
+    const float delta = fmaf(-g_val, kv, v[head * S + col]) * beta[head];
     float att = 0.0f;
     #pragma unroll
     for (int r = 0; r < 4; ++r) {
@@ -1092,7 +1092,7 @@ __global__ void gdn_step_tree_kernel(
         #pragma unroll
         for (int r = 0; r < 4; ++r) kv = fmaf(s_sh[r], k_r[r], kv);
         kv = wave32_sum(kv);
-        const float delta = (v_n[head * S + col] - g_val * kv) * bt_n[head];
+        const float delta = fmaf(-g_val, kv, v_n[head * S + col]) * bt_n[head];
         float att = 0.0f;
         #pragma unroll
         for (int r = 0; r < 4; ++r) {
@@ -2563,9 +2563,13 @@ void set_uka_q8_x_scratch(int8_t* x_q, float* x_d) {
     g_uka_x_d = x_d;
 }
 
+bool launch_gemv_quant_batch(TensorType type, const void* W, const float* x, float* y,
+                             int N, int K, int T, hipStream_t stream);
+
 void launch_gemv_batch(TensorType type, const void* W, const float* x, float* y, int N, int K, int T, hipStream_t stream) {
     dim3 block(kWaves * 32);
     if (T <= 1) { launch_gemv(type, W, x, y, N, K, stream); return; }
+    if (launch_gemv_quant_batch(type, W, x, y, N, K, T, stream)) return;
     auto launch = [&]<int Rows>() {
         // Wide-N launches amortize shared x reads across kBatchRows rows/wave;
         // narrow N keeps one row per wave to preserve block parallelism.

@@ -218,6 +218,22 @@ public:
     bool has_dfly2() const { return dfly2_ckpt_.loaded; }
     const Dfly2Checkpoint& dfly2() const { return dfly2_ckpt_; }
 
+
+    struct TeacherForcedMetrics {
+        int rows = 0;
+        int top1_agree = 0;
+        double max_abs = 0.0;
+        double mean_abs = 0.0;
+    };
+    // Diagnostic teacher-forced logits comparison. Feeds the same fixed token
+    // chain through serial decode and either linear batched verify or a chain
+    // TreeSpec, then compares materialized logits row-by-row. Requires greedy
+    // sampling and UKA_NO_FUSED_LMHEAD=1.
+    bool teacher_forced_metrics(const std::vector<int32_t>& prompt_ids,
+                                const std::vector<int32_t>& forced_tokens,
+                                bool tree_mode, int width, int max_rows,
+                                TeacherForcedMetrics& out, std::string& err);
+
     // Run 1 speculative decode round (MTP or DFlash2): drafts K tokens, verifies K+1 tokens in parallel on main model,
     // rolls back GDN/PLE state on partial rejection (100% lossless!), and returns 1..(K+1) accepted tokens.
     bool speculative_step(int32_t cur_tok, std::vector<int32_t>& out_tokens, int& out_n_draft, int& out_n_acc, std::string& err);

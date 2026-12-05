@@ -31,11 +31,15 @@ inline constexpr bool prefill_gemm_wmma_type(TensorType type, int N) {
 
 inline constexpr PrefillGemmPath select_prefill_gemm(
     TensorType type, int T, int N, int K) {
+    if (type == TensorType::UKA_Q8 && (K & 31) == 0 &&
+        (T == 4 || T == 5 || T == 6 || T == 8 || T == 12 || T == 16)) {
+        return PrefillGemmPath::ExactT;
+    }
     if (T >= 16 && N >= 64 && (K & 31) == 0 && prefill_gemm_wmma_type(type, N)) {
         return N >= 128 ? PrefillGemmPath::Wmma128 : PrefillGemmPath::Wmma64;
     }
-    if ((type == TensorType::UKA_Q8 || (type == TensorType::F32 && N <= 512)) &&
-        (T == 4 || T == 5 || T == 6)) {
+    if (type == TensorType::F32 && N <= 512 && (K & 3) == 0 &&
+        (T == 4 || T == 5 || T == 6 || T == 8 || T == 12 || T == 16)) {
         return PrefillGemmPath::ExactT;
     }
     if (type == TensorType::UKA_Q8 || type == TensorType::Q8_0 || type == TensorType::F32) {

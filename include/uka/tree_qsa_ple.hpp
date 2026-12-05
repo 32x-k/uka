@@ -59,6 +59,17 @@ void launch_tree_ple_postops(const TreeSpec& t,
                              float* norm,       // [N, hc_dim] out
                              int H, int hc, float eps, hipStream_t st);
 
+// Dilated PLE conv residual over already-computed per-node gated/norm rows.
+// This is the conv half of launch_tree_ple_postops and reads the committed
+// history directly by ancestor depth, avoiding any per-node staging copies.
+void launch_tree_ple_conv(const TreeSpec& t,
+                          float* R,          // [N, hc_dim] inout
+                          const float* gated,  // [N, hc_dim]
+                          const float* norm,   // [N, hc_dim]
+                          const float* hist,   // [hc_dim, 9] read-only
+                          const float* conv_w, // [hc_dim, 4]
+                          int hc_dim, hipStream_t st);
+
 // Accepted-path commit: replays the 9-column hist advance for the accepted
 // nodes t.path_indices[0 .. n_keep-1] in path order (shift + col[8] = norm of
 // that node). When ple_prev != nullptr it is the device-resident int32 pair

@@ -2912,20 +2912,17 @@ __global__ void gemm_uka_q8_exact_t_kernel(
         const uint4 raw = *reinterpret_cast<const uint4*>(w_qs_row + base_k);
         const float d   = fp16_to_f32(w_sc_row[b]);
         const int8_t* q = reinterpret_cast<const int8_t*>(&raw);
-        float w[16];
-        #pragma unroll
-        for (int i = 0; i < 16; ++i) w[i] = d * float(q[i]);
 
         #pragma unroll
         for (int ti = 0; ti < kT; ++ti) {
             const float* xt = X + static_cast<size_t>(ti) * K + base_k;
             const float4 x0 = load_f4(xt, 0), x1 = load_f4(xt, 4), x2 = load_f4(xt, 8), x3 = load_f4(xt, 12);
-            float s = acc[ti];
-            s = fmaf(w[ 0], x0.x, s); s = fmaf(w[ 1], x0.y, s); s = fmaf(w[ 2], x0.z, s); s = fmaf(w[ 3], x0.w, s);
-            s = fmaf(w[ 4], x1.x, s); s = fmaf(w[ 5], x1.y, s); s = fmaf(w[ 6], x1.z, s); s = fmaf(w[ 7], x1.w, s);
-            s = fmaf(w[ 8], x2.x, s); s = fmaf(w[ 9], x2.y, s); s = fmaf(w[10], x2.z, s); s = fmaf(w[11], x2.w, s);
-            s = fmaf(w[12], x3.x, s); s = fmaf(w[13], x3.y, s); s = fmaf(w[14], x3.z, s); s = fmaf(w[15], x3.w, s);
-            acc[ti] = s;
+            float s = 0.0f;
+            s = fmaf(float(q[0]), x0.x, s); s = fmaf(float(q[1]), x0.y, s); s = fmaf(float(q[2]), x0.z, s); s = fmaf(float(q[3]), x0.w, s);
+            s = fmaf(float(q[4]), x1.x, s); s = fmaf(float(q[5]), x1.y, s); s = fmaf(float(q[6]), x1.z, s); s = fmaf(float(q[7]), x1.w, s);
+            s = fmaf(float(q[8]), x2.x, s); s = fmaf(float(q[9]), x2.y, s); s = fmaf(float(q[10]), x2.z, s); s = fmaf(float(q[11]), x2.w, s);
+            s = fmaf(float(q[12]), x3.x, s); s = fmaf(float(q[13]), x3.y, s); s = fmaf(float(q[14]), x3.z, s); s = fmaf(float(q[15]), x3.w, s);
+            acc[ti] = fmaf(d, s, acc[ti]);
         }
     }
     #pragma unroll
@@ -2965,19 +2962,16 @@ __global__ void gemm_uka_q8_small_n_t_kernel(
         const uint4 raw = *reinterpret_cast<const uint4*>(w_qs_row + base_k);
         const float d   = fp16_to_f32(w_sc_row[b]);
         const int8_t* q = reinterpret_cast<const int8_t*>(&raw);
-        float w[16];
-        #pragma unroll
-        for (int i = 0; i < 16; ++i) w[i] = d * float(q[i]);
         #pragma unroll
         for (int ti = 0; ti < kT; ++ti) {
             const float* xt = X + static_cast<size_t>(ti) * K + base_k;
             const float4 x0 = load_f4(xt, 0), x1 = load_f4(xt, 4), x2 = load_f4(xt, 8), x3 = load_f4(xt, 12);
-            float s = acc[ti];
-            s = fmaf(w[ 0], x0.x, s); s = fmaf(w[ 1], x0.y, s); s = fmaf(w[ 2], x0.z, s); s = fmaf(w[ 3], x0.w, s);
-            s = fmaf(w[ 4], x1.x, s); s = fmaf(w[ 5], x1.y, s); s = fmaf(w[ 6], x1.z, s); s = fmaf(w[ 7], x1.w, s);
-            s = fmaf(w[ 8], x2.x, s); s = fmaf(w[ 9], x2.y, s); s = fmaf(w[10], x2.z, s); s = fmaf(w[11], x2.w, s);
-            s = fmaf(w[12], x3.x, s); s = fmaf(w[13], x3.y, s); s = fmaf(w[14], x3.z, s); s = fmaf(w[15], x3.w, s);
-            acc[ti] = s;
+            float s = 0.0f;
+            s = fmaf(float(q[0]), x0.x, s); s = fmaf(float(q[1]), x0.y, s); s = fmaf(float(q[2]), x0.z, s); s = fmaf(float(q[3]), x0.w, s);
+            s = fmaf(float(q[4]), x1.x, s); s = fmaf(float(q[5]), x1.y, s); s = fmaf(float(q[6]), x1.z, s); s = fmaf(float(q[7]), x1.w, s);
+            s = fmaf(float(q[8]), x2.x, s); s = fmaf(float(q[9]), x2.y, s); s = fmaf(float(q[10]), x2.z, s); s = fmaf(float(q[11]), x2.w, s);
+            s = fmaf(float(q[12]), x3.x, s); s = fmaf(float(q[13]), x3.y, s); s = fmaf(float(q[14]), x3.z, s); s = fmaf(float(q[15]), x3.w, s);
+            acc[ti] = fmaf(d, s, acc[ti]);
         }
     }
     #pragma unroll
@@ -3093,7 +3087,10 @@ void launch_gemm(TensorType type, const void* W, const float* X, float* Y, int T
     if (base_path == PrefillGemmPath::ExactT) {
         if (T == 4) dispatch_exact_t_gemm<4>(type, W, X, Y, N, K, stream);
         else if (T == 5) dispatch_exact_t_gemm<5>(type, W, X, Y, N, K, stream);
-        else dispatch_exact_t_gemm<6>(type, W, X, Y, N, K, stream);
+        else if (T == 6) dispatch_exact_t_gemm<6>(type, W, X, Y, N, K, stream);
+        else if (T == 8) dispatch_exact_t_gemm<8>(type, W, X, Y, N, K, stream);
+        else if (T == 12) dispatch_exact_t_gemm<12>(type, W, X, Y, N, K, stream);
+        else dispatch_exact_t_gemm<16>(type, W, X, Y, N, K, stream);
         return;
     }
     dim3 block(kWaves * 32);
@@ -4564,6 +4561,68 @@ __global__ void gemm_uka_q8_triple_tN_kernel(
 }
 
 template <int kT>
+__global__ void shared_gate_up_swiglu_uka_q8_exact_tN_kernel(
+    const int8_t* __restrict__ Wg_qs, const uint16_t* __restrict__ Wg_sc,
+    const int8_t* __restrict__ Wu_qs, const uint16_t* __restrict__ Wu_sc,
+    const float* __restrict__ X, float* __restrict__ out, int FFN, int H) {
+    // Row results are bitwise identical to repeated single-row
+    // shared_gate_up_swiglu_uka_q8_kernel calls: integer q*x products are
+    // accumulated first and each 32-wide block is scaled with fmaf(d, s, acc).
+    const int row  = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= FFN) return;
+    const int nb = H >> 5;
+    const int blk_sub = lane >> 1;
+    const int half_b  = (lane & 1) << 4;
+    const int8_t* wg_row = Wg_qs + static_cast<size_t>(row) * H;
+    const int8_t* wu_row = Wu_qs + static_cast<size_t>(row) * H;
+    const uint16_t* sg_row = Wg_sc + static_cast<size_t>(row) * nb;
+    const uint16_t* su_row = Wu_sc + static_cast<size_t>(row) * nb;
+    float gacc[kT], uacc[kT];
+    #pragma unroll
+    for (int ti = 0; ti < kT; ++ti) { gacc[ti] = 0.0f; uacc[ti] = 0.0f; }
+    for (int b = blk_sub; b < nb; b += 16) {
+        const int base_k = (b << 5) + half_b;
+        const uint4 rawg = UKA_RDNA4_WEIGHT_LOAD(reinterpret_cast<const uint4*>(wg_row + base_k));
+        const uint4 rawu = UKA_RDNA4_WEIGHT_LOAD(reinterpret_cast<const uint4*>(wu_row + base_k));
+        const float dg = fp16_to_f32(sg_row[b]);
+        const float du = fp16_to_f32(su_row[b]);
+        const int8_t* qg = reinterpret_cast<const int8_t*>(&rawg);
+        const int8_t* qu = reinterpret_cast<const int8_t*>(&rawu);
+        #pragma unroll
+        for (int ti = 0; ti < kT; ++ti) {
+            const float* xt = X + static_cast<size_t>(ti) * H + base_k;
+            const float4 x0 = load_f4(xt, 0), x1 = load_f4(xt, 4), x2 = load_f4(xt, 8), x3 = load_f4(xt, 12);
+            float sg = 0.0f, su = 0.0f;
+            sg = fmaf(float(qg[ 0]), x0.x, sg); sg = fmaf(float(qg[ 1]), x0.y, sg);
+            sg = fmaf(float(qg[ 2]), x0.z, sg); sg = fmaf(float(qg[ 3]), x0.w, sg);
+            sg = fmaf(float(qg[ 4]), x1.x, sg); sg = fmaf(float(qg[ 5]), x1.y, sg);
+            sg = fmaf(float(qg[ 6]), x1.z, sg); sg = fmaf(float(qg[ 7]), x1.w, sg);
+            sg = fmaf(float(qg[ 8]), x2.x, sg); sg = fmaf(float(qg[ 9]), x2.y, sg);
+            sg = fmaf(float(qg[10]), x2.z, sg); sg = fmaf(float(qg[11]), x2.w, sg);
+            sg = fmaf(float(qg[12]), x3.x, sg); sg = fmaf(float(qg[13]), x3.y, sg);
+            sg = fmaf(float(qg[14]), x3.z, sg); sg = fmaf(float(qg[15]), x3.w, sg);
+            su = fmaf(float(qu[ 0]), x0.x, su); su = fmaf(float(qu[ 1]), x0.y, su);
+            su = fmaf(float(qu[ 2]), x0.z, su); su = fmaf(float(qu[ 3]), x0.w, su);
+            su = fmaf(float(qu[ 4]), x1.x, su); su = fmaf(float(qu[ 5]), x1.y, su);
+            su = fmaf(float(qu[ 6]), x1.z, su); su = fmaf(float(qu[ 7]), x1.w, su);
+            su = fmaf(float(qu[ 8]), x2.x, su); su = fmaf(float(qu[ 9]), x2.y, su);
+            su = fmaf(float(qu[10]), x2.z, su); su = fmaf(float(qu[11]), x2.w, su);
+            su = fmaf(float(qu[12]), x3.x, su); su = fmaf(float(qu[13]), x3.y, su);
+            su = fmaf(float(qu[14]), x3.z, su); su = fmaf(float(qu[15]), x3.w, su);
+            gacc[ti] = fmaf(dg, sg, gacc[ti]);
+            uacc[ti] = fmaf(du, su, uacc[ti]);
+        }
+    }
+    #pragma unroll
+    for (int ti = 0; ti < kT; ++ti) {
+        const float g = wave32_sum(gacc[ti]);
+        const float u = wave32_sum(uacc[ti]);
+        if (lane == 0) out[static_cast<size_t>(ti) * FFN + row] = silu_f(g) * u;
+    }
+}
+
+template <int kT>
 __global__ void shared_gate_up_swiglu_uka_q8_tN_kernel(
     const int8_t* __restrict__ Wg_qs, const uint16_t* __restrict__ Wg_sc,
     const int8_t* __restrict__ Wu_qs, const uint16_t* __restrict__ Wu_sc,
@@ -4589,6 +4648,8 @@ __global__ void shared_gate_up_swiglu_uka_q8_tN_kernel(
     else if ((T_VAL) == 4) hipLaunchKernelGGL((KERN<4>), GRID, BLK, 0, STRM, __VA_ARGS__); \
     else if ((T_VAL) == 6) hipLaunchKernelGGL((KERN<6>), GRID, BLK, 0, STRM, __VA_ARGS__); \
     else if ((T_VAL) == 8) hipLaunchKernelGGL((KERN<8>), GRID, BLK, 0, STRM, __VA_ARGS__); \
+    else if ((T_VAL) == 12) hipLaunchKernelGGL((KERN<12>), GRID, BLK, 0, STRM, __VA_ARGS__); \
+    else if ((T_VAL) == 16) hipLaunchKernelGGL((KERN<16>), GRID, BLK, 0, STRM, __VA_ARGS__); \
 } while (0)
 
 void launch_hc_down_silu_inject_uka_q8_tN(
@@ -4636,6 +4697,17 @@ void launch_gemm_uka_q8_triple_tN(
     const uint16_t* w2s = reinterpret_cast<const uint16_t*>(w2q + static_cast<size_t>(N2) * K);
     UKA_DISPATCH_TN(T, gemm_uka_q8_triple_tN_kernel, dim3((N0 + N1 + N2 + 7) / 8), dim3(256), stream,
                     w0q, w0s, Y0, N0, w1q, w1s, Y1, N1, w2q, w2s, Y2, N2, X, K);
+}
+
+void launch_shared_gate_up_swiglu_uka_q8_exact_tN(
+    const void* W_gate_uka_q8, const void* W_up_uka_q8,
+    const float* X, float* out, int T, int FFN, int H, hipStream_t stream) {
+    const int8_t* wgq = static_cast<const int8_t*>(W_gate_uka_q8);
+    const uint16_t* wgs = reinterpret_cast<const uint16_t*>(wgq + static_cast<size_t>(FFN) * H);
+    const int8_t* wuq = static_cast<const int8_t*>(W_up_uka_q8);
+    const uint16_t* wus = reinterpret_cast<const uint16_t*>(wuq + static_cast<size_t>(FFN) * H);
+    UKA_DISPATCH_TN(T, shared_gate_up_swiglu_uka_q8_exact_tN_kernel, dim3((FFN + 7) / 8), dim3(256), stream,
+                    wgq, wgs, wuq, wus, X, out, FFN, H);
 }
 
 void launch_shared_gate_up_swiglu_uka_q8_tN(

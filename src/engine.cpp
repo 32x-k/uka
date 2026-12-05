@@ -1114,6 +1114,34 @@ bool UkaEngine::upload_tensor(const std::string& name, DeviceTensor& dst, std::s
         return true;
     }
 
+    // PLE conv weights are stored as F16 in GGUF, while every PLE conv kernel
+    // consumes F32 taps. Convert once at upload; reading the raw F16 bytes as
+    // float otherwise makes half of the tap reads run past the allocation.
+    if (t->type == TensorType::F16 && name.ends_with("ple_conv1d.weight")) {
+        const size_t elems = size_t(t->dims[0]) * t->dims[1] * t->dims[2] * t->dims[3];
+        std::vector<float> host(elems);
+        const auto* src = reinterpret_cast<const uint16_t*>(t->ptr);
+        for (size_t i = 0; i < elems; ++i) host[i] = f16_to_f32_host(src[i]);
+        void* fp = nullptr;
+        hipError_t fst = hipMalloc(&fp, elems * sizeof(float));
+        if (fst != hipSuccess) {
+            err = "hipMalloc failed for f32 " + name + ": " + hipGetErrorString(fst);
+            return false;
+        }
+        fst = hipMemcpyAsync(fp, host.data(), elems * sizeof(float), hipMemcpyHostToDevice, rt_.primary_stream());
+        if (fst != hipSuccess) {
+            hipFree(fp);
+            err = "hipMemcpyAsync failed for f32 " + name + ": " + hipGetErrorString(fst);
+            return false;
+        }
+        dst.ptr = fp;
+        dst.type = TensorType::F32;
+        dst.nbytes = elems * sizeof(float);
+        vram_allocs_.push_back(fp);
+        if (load_hash_) load_hash_regions_.push_back({fp, dst.nbytes, true});
+        return true;
+    }
+
     void* p = nullptr;
     hipError_t st = hipMalloc(&p, t->nbytes);
     if (st != hipSuccess) {
@@ -1659,6 +1687,12 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         }
 
         if (cfg.is_ple_layer(static_cast<uint32_t>(l))) {
+            if (ple_hist_dev_) {
+                err = "multiple PLE layers are not supported: ple_hist_dev_ is a single shared history buffer";
+                for (auto& th : uma_threads) if (th.joinable()) th.join();
+                cleanup_load_tmp();
+                return false;
+            }
             lw.has_ple = true;
             if (!upload_tensor(pfx + "ple_key.weight", lw.ple_key, err) ||
                 !upload_tensor(pfx + "ple_value.weight", lw.ple_value, err) ||
@@ -2191,6 +2225,7 @@ static bool gdn_decode_fuse_io() {
     return env_flag_default_on(std::getenv("UKA_GDN_DECODE_FUSE_IO"));
 }
 
+
 void UkaEngine::record_attention_input(int l, hipStream_t ps, float* residual,
                                        const float* ple, float* history, float* precomputed_key,
                                        const float* precomputed_value, bool ple_only) {
@@ -2213,7 +2248,7 @@ void UkaEngine::record_attention_input(int l, hipStream_t ps, float* residual,
         kernels::launch_ple_gate(key, d_ple_qry_, d_ple_g_, H, hc, ps);
         kernels::launch_ple_mul_gate(value, d_ple_g_, d_ple_gated_, H, hc, ps);
         kernels::launch_rms_norm_grouped(d_ple_gated_, static_cast<const float*>(lw.ple_norm_conv.ptr), d_ple_norm_, H, hc, hc, eps, ps);
-        kernels::launch_ple_dilated_conv_residual(residual, d_ple_gated_, d_ple_norm_, history,
+                kernels::launch_ple_dilated_conv_residual(residual, d_ple_gated_, d_ple_norm_, history,
                                                   static_cast<const float*>(lw.ple_conv1d.ptr), hc_dim, ps);
         kernels::launch_ple_history_advance(history, d_ple_norm_, hc_dim, ps);
     }
@@ -2255,7 +2290,7 @@ void UkaEngine::record_layer_pre(int l, hipStream_t ps, bool sparse, bool fused_
     const auto& cfg = model_.config();
     kernels::launch_gr_write(residual, d_block_out_, inputs ? inputs->inject : d_inject_,
                              cfg.embedding_length, cfg.hc_count, ps);
-    record_ffn_input(l, ps, residual, fused_m1, device_route);
+        record_ffn_input(l, ps, residual, fused_m1, device_route);
 }
 
 void UkaEngine::record_attention(int l, hipStream_t ps, bool sparse, bool fused_m1,
@@ -7555,15 +7590,17 @@ void UkaEngine::record_verify_layer_decode_order(int l, int T, hipStream_t ps, i
         const size_t off = size_t(t) * H;
         record_layer_pre(l, ps, false, false, &slot, mapped(vs_posids_) + t,
                          vb_R_ + size_t(t) * hc_dim, vb_ple_emb_ + off, nullptr, true);
-        if (lw.has_ple) copy(v_ple_norm_ + size_t(t) * hc_dim, d_ple_norm_, hc_dim);
+                if (lw.has_ple) {
+            copy(v_ple_norm_ + size_t(t) * hc_dim, d_ple_norm_, hc_dim);
+                    }
         if (!lw.is_qsa) {
             copy(v_gdn_qkv_[l] + size_t(t) * gdn_width_, d_qkv_, gdn_width_);
             copy(v_gdn_h_[l] + size_t(t) * gdn_width_, d_h_, gdn_width_);
             copy(v_gdn_gate_[l] + size_t(t) * h_v, d_gdn_gate_, h_v);
             copy(v_gdn_beta_[l] + size_t(t) * h_v, d_beta_, h_v);
-        }
+                    }
         record_layer_shared(l, ps);
-        copy(vb_sh_out_ + off, d_sh_out_, H);
+                copy(vb_sh_out_ + off, d_sh_out_, H);
         copy(vb_inj_ + size_t(t) * hc, d_inject_, hc);
         copy(vb_xq8_1_ + off / 32, d_x_q8_1_, H / 32);
         if (lw.exp_gate_type != TensorType::Q4_K || lw.exp_up_type != TensorType::Q4_K) {
@@ -9158,8 +9195,10 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         }
         return true;
     };
+    const bool all_hot_gguf = use_gguf_decode_order() && !expert_aware_;
     auto dense_mm = [&](const DeviceTensor& w, const float* x, float* y, int rows, int cols) {
-        kernels::launch_gemm(w.type, w.ptr, x, y, N, rows, cols, ps);
+        if (all_hot_gguf) kernels::launch_gemv_batch(w.type, w.ptr, x, y, rows, cols, N, ps);
+        else kernels::launch_gemm(w.type, w.ptr, x, y, N, rows, cols, ps);
     };
     // Projection dispatch shared by the tree body: EXL3 keeps the decode-identical
     // fp16 Trellis GEMV path; GGUF uses the quantized dense kernels on the f32 row.
@@ -9245,23 +9284,6 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
     for (int l = 0; l < n_layers; ++l) {
         const auto& lw = layers_[l];
 
-        if (std::getenv("UKA_TREE_ADUMP") && l < 12) {
-            hipStreamSynchronize(ps);
-            auto h64 = [](const float* row, int cnt) {
-                uint64_t h = 1469598103934665603ULL;
-                for (int i = 0; i < cnt; ++i) {
-                    uint32_t u; std::memcpy(&u, &row[i], 4);
-                    h = (h ^ u) * 1099511628211ULL;
-                }
-                return h;
-            };
-            std::vector<float> rb_(size_t(N) * H);
-            hipMemcpy(rb_.data(), vb_R_, rb_.size() * 4, hipMemcpyDeviceToHost);
-            std::fprintf(stderr, "[HID] l=%d ple=%d ", l, int(lw.has_ple));
-            for (int n = 0; n < N; ++n)
-                std::fprintf(stderr, "%016llx,", (unsigned long long)h64(rb_.data() + size_t(n) * H, H));
-            std::fprintf(stderr, "\n");
-        }
 
         // Per-node staged PLE history: node n's conv window is the committed
         // history replayed with its ancestors' norms — same math as the linear
@@ -9272,22 +9294,21 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
             dense_mm(lw.ple_value, vb_ple_emb_, vb_ple_val_, H,      H);
             kernels::launch_rms_norm_grouped(vb_ple_key_, static_cast<const float*>(lw.ple_norm_key.ptr),
                                              vb_ple_key_, H, N * hc, hc, eps, ps);
-            const size_t hist_elems = size_t(hc_dim) * 9;
             for (int n = 0; n < N; ++n) {
-                const int par = spec.parent[n];
-                hipMemcpyAsync(v_ple_hist_ + size_t(n) * hist_elems,
-                               par < 0 ? ple_hist_dev_ : v_ple_hist_ + size_t(par) * hist_elems,
-                               hist_elems * sizeof(float), hipMemcpyDeviceToDevice, ps);
-                kernels::launch_ple_token_step(vb_R_ + size_t(n) * hc_dim, vb_ple_key_ + size_t(n) * hc_dim,
-                                               vb_ple_val_ + size_t(n) * H,
-                                               static_cast<const float*>(lw.ple_norm_query.ptr),
-                                               static_cast<const float*>(lw.ple_norm_conv.ptr),
-                                               static_cast<const float*>(lw.ple_conv1d.ptr),
-                                               v_ple_hist_ + size_t(n) * hist_elems,
-                                               vb_ple_gated_ + size_t(n) * hc_dim,
-                                               v_ple_norm_ + size_t(n) * hc_dim,
-                                               1, H, hc, eps, ps);
+                float* rrow = vb_R_ + size_t(n) * hc_dim;
+                float* krow = vb_ple_key_ + size_t(n) * hc_dim;
+                float* vrow = vb_ple_val_ + size_t(n) * H;
+                float* grow = vb_ple_gated_ + size_t(n) * hc_dim;
+                float* nrow = v_ple_norm_ + size_t(n) * hc_dim;
+                kernels::launch_rms_norm_grouped(rrow, static_cast<const float*>(lw.ple_norm_query.ptr),
+                                                 d_ple_qry_, H, hc, hc, eps, ps);
+                kernels::launch_ple_gate(krow, d_ple_qry_, d_ple_g_, H, hc, ps);
+                kernels::launch_ple_mul_gate(vrow, d_ple_g_, grow, H, hc, ps);
+                kernels::launch_rms_norm_grouped(grow, static_cast<const float*>(lw.ple_norm_conv.ptr),
+                                                 nrow, H, hc, hc, eps, ps);
             }
+            kernels::launch_tree_ple_conv(spec, vb_R_, vb_ple_gated_, v_ple_norm_, ple_hist_dev_,
+                                          static_cast<const float*>(lw.ple_conv1d.ptr), hc_dim, ps);
         }
 
         // Half 1: HC read -> GDN or QSA -> HC write
@@ -9308,8 +9329,32 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
             // Raw K/V persist into per-layer buffers (v_qsa_rk_/v_qsa_rv_) so the
             // commit can re-append the accepted path for this layer — vb_kraw_
             // is shared across layers and would only hold the last layer's rows.
-            if (!proj_mm(lw.attn_k, vb_mixed_, e_x, v_qsa_rk_[l], n_kv * hd, H) || !proj_mm(lw.attn_v, vb_mixed_, e_x, v_qsa_rv_[l], n_kv * hd, H)) return false;
-            if (!proj_mm(lw.attn_q, vb_mixed_, e_x, vb_qfull_, n_head * 2 * hd, H)) return false;
+            if (!exl3_ && lw.attn_q.type == TensorType::UKA_Q8 && lw.attn_k.type == TensorType::UKA_Q8 &&
+                lw.attn_v.type == TensorType::UKA_Q8) {
+                for (int n = 0; n < N; ++n) {
+                    kernels::launch_gemv_uka_q8_triple(
+                        lw.attn_q.ptr, vb_qfull_ + size_t(n) * n_head * 2 * hd, n_head * 2 * hd,
+                        lw.attn_k.ptr, v_qsa_rk_[l] + size_t(n) * n_kv * hd, n_kv * hd,
+                        lw.attn_v.ptr, v_qsa_rv_[l] + size_t(n) * n_kv * hd, n_kv * hd,
+                        vb_mixed_ + size_t(n) * H, H, ps);
+                }
+            } else if (!exl3_ && lw.attn_q.type == TensorType::Q8_0 && lw.attn_k.type == TensorType::Q8_0 &&
+                lw.attn_v.type == TensorType::Q8_0) {
+                // Serial decode uses the fused QKV triple kernel. Its large-N-style
+                // Q8 dot order differs from the small-N single-GEMV fallback, so
+                // reproduce the exact fused launch per node rather than treating
+                // the three projections as independent batched GEMVs.
+                for (int n = 0; n < N; ++n) {
+                    kernels::launch_gemv_q8_0_triple(
+                        lw.attn_q.ptr, vb_qfull_ + size_t(n) * n_head * 2 * hd, n_head * 2 * hd,
+                        lw.attn_k.ptr, v_qsa_rk_[l] + size_t(n) * n_kv * hd, n_kv * hd,
+                        lw.attn_v.ptr, v_qsa_rv_[l] + size_t(n) * n_kv * hd, n_kv * hd,
+                        vb_mixed_ + size_t(n) * H, H, ps);
+                }
+            } else {
+                if (!proj_mm(lw.attn_k, vb_mixed_, e_x, v_qsa_rk_[l], n_kv * hd, H) || !proj_mm(lw.attn_v, vb_mixed_, e_x, v_qsa_rv_[l], n_kv * hd, H)) return false;
+                if (!proj_mm(lw.attn_q, vb_mixed_, e_x, vb_qfull_, n_head * 2 * hd, H)) return false;
+            }
             const bool tree_index = kv_int8_ && decode_index_enabled_ && decode_index_valid_ && lw.has_indexer &&
                                     idx_k_cache_[l] && v_idx_qk_[l] && v_idx_q16_ && v_idx_tiles_;
             const int idx_top_k = std::min(64, int(cfg.indexer_top_k / 32));
@@ -9331,38 +9376,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
             // committed ring rows (pos < base_pos) + each node's ancestors —
             // same byte stream the DFS re-append scratch ring provided, so
             // outputs stay bit-identical to the linear verify rows.
-            static const bool tree_qsa_seq = std::getenv("UKA_TREE_QSA_SEQ") != nullptr;
-            if (kv_int8_ && tree_qsa_seq) {
-                // Debug bisection: old sequential semantics — re-append each
-                // node's ancestor chain into the committed ring positions
-                // [base_pos, base_pos+depth] (commit re-writes accepted slots)
-                // then run the stock per-node decode attention.
-                for (int n = 0; n < N; ++n) {
-                    for (int a = n; a >= 0; a = spec.parent[a]) {
-                        kernels::launch_qsa_k_norm_rope_append_q8(
-                            v_qsa_rk_[l] + size_t(a) * n_kv * hd,
-                            v_qsa_rv_[l] + size_t(a) * n_kv * hd,
-                            static_cast<const float*>(lw.attn_k_norm.ptr),
-                            k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
-                            n_kv, hd, static_cast<int>(cfg.rope_dim),
-                            d_posids + a, max_seq_, cfg.rope_freq_base, eps, ps);
-                    }
-                    kernels::launch_qsa_q_norm_rope(vb_qfull_ + size_t(n) * n_head * 2 * hd,
-                                                    static_cast<const float*>(lw.attn_q_norm.ptr),
-                                                    vb_qfp16_ + size_t(n) * n_head * hd,
-                                                    n_head, hd, static_cast<int>(cfg.rope_dim), d_posids + n,
-                                                    cfg.rope_freq_base, eps, ps);
-                    kernels::launch_qsa_decode_attn_gated_q8(vb_qfp16_ + size_t(n) * n_head * hd,
-                                                               vb_qfull_ + size_t(n) * n_head * 2 * hd,
-                                                               k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
-                                                               vb_qsa_part_o_ + size_t(n) * kernels::kQsaDecodeSplits * n_head * hd,
-                                                               vb_qsa_part_m_ + size_t(n) * kernels::kQsaDecodeSplits * n_head,
-                                                               vb_qsa_part_l_ + size_t(n) * kernels::kQsaDecodeSplits * n_head,
-                                                               vb_attn_ + size_t(n) * n_head * hd,
-                                                               n_head, n_kv, hd, d_posids + n, max_seq_,
-                                                               1.0f / std::sqrt(float(hd)), ps);
-                }
-            } else if (kv_int8_) {
+            if (kv_int8_) {
                 kernels::launch_qsa_k_norm_rope_append_tree_q8(v_qsa_rk_[l], v_qsa_rv_[l],
                                                                  static_cast<const float*>(lw.attn_k_norm.ptr),
                                                                  v_qsa_anc_k8_, v_qsa_anc_ks_, v_qsa_anc_v8_, v_qsa_anc_vs_,
@@ -9378,7 +9392,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
             kernels::launch_qsa_q_norm_rope_tree(vb_qfull_, static_cast<const float*>(lw.attn_q_norm.ptr),
                                                    vb_qfp16_, n_head, hd, static_cast<int>(cfg.rope_dim),
                                                    d_posids, cfg.rope_freq_base, eps, N, ps);
-            if (kv_int8_ && !tree_qsa_seq) {
+            if (kv_int8_) {
                 if (tree_index) {
                     kernels::launch_qsa_tree_attn_q8_sparse(
                         vb_qfp16_, vb_qfull_,
@@ -9398,7 +9412,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                                                        vb_attn_, n_head, n_kv, hd, d_posids, max_seq_,
                                                        1.0f / std::sqrt(float(hd)), N, ps);
                 }
-            } else if (!kv_int8_) {
+            } else {
                 kernels::launch_qsa_tree_attn(vb_qfp16_, vb_qfull_,
                                                 k_cache_[l], v_cache_[l],
                                                 v_qsa_anc_k_, v_qsa_anc_v_,
@@ -9408,54 +9422,6 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                                                 1.0f / std::sqrt(float(hd)), N, ps);
             }
             if (exl3_) kernels::launch_f32_to_fp16_batch(vb_attn_, e_x, N * n_head * hd, ps);
-            if (std::getenv("UKA_TREE_ADUMP")) {
-                hipStreamSynchronize(ps);
-                auto hash_f32 = [](const float* row, int cnt) {
-                    uint64_t h64 = 1469598103934665603ULL;
-                    for (int i = 0; i < cnt; ++i) {
-                        uint32_t u; std::memcpy(&u, &row[i], 4);
-                        h64 = (h64 ^ u) * 1099511628211ULL;
-                    }
-                    return h64;
-                };
-                auto hash_bytes = [](const void* p, size_t cnt) {
-                    uint64_t h64 = 1469598103934665603ULL;
-                    const uint8_t* b = static_cast<const uint8_t*>(p);
-                    for (size_t i = 0; i < cnt; ++i) h64 = (h64 ^ b[i]) * 1099511628211ULL;
-                    return h64;
-                };
-                std::vector<float> hb(size_t(N) * n_head * hd);
-                hipMemcpy(hb.data(), vb_attn_, hb.size() * 4, hipMemcpyDeviceToHost);
-                std::fprintf(stderr, "[ATTN] l=%d ", l);
-                for (int n = 0; n < N; ++n)
-                    std::fprintf(stderr, "%016llx,", (unsigned long long)hash_f32(hb.data() + size_t(n) * n_head * hd, n_head * hd));
-                std::vector<float> kr(size_t(N) * n_kv * hd);
-                hipMemcpy(kr.data(), v_qsa_rk_[l], kr.size() * 4, hipMemcpyDeviceToHost);
-                std::fprintf(stderr, " rk=[");
-                for (int n = 0; n < N; ++n)
-                    std::fprintf(stderr, "%016llx,", (unsigned long long)hash_f32(kr.data() + size_t(n) * n_kv * hd, n_kv * hd));
-                std::vector<float> vr(size_t(N) * n_kv * hd);
-                hipMemcpy(vr.data(), v_qsa_rv_[l], vr.size() * 4, hipMemcpyDeviceToHost);
-                std::fprintf(stderr, "] rv=[");
-                for (int n = 0; n < N; ++n)
-                    std::fprintf(stderr, "%016llx,", (unsigned long long)hash_f32(vr.data() + size_t(n) * n_kv * hd, n_kv * hd));
-                std::vector<float> qf(size_t(N) * n_head * 2 * hd);
-                hipMemcpy(qf.data(), vb_qfull_, qf.size() * 4, hipMemcpyDeviceToHost);
-                std::fprintf(stderr, "] qf=[");
-                for (int n = 0; n < N; ++n)
-                    std::fprintf(stderr, "%016llx,", (unsigned long long)hash_f32(qf.data() + size_t(n) * n_head * 2 * hd, n_head * 2 * hd));
-                std::fprintf(stderr, "]");
-                if (kv_int8_) {
-                    // Committed-ring fingerprint: bytes feeding the verify at
-                    // positions [0, base_pos) for this layer's kv head 0.
-                    const size_t ring_bytes = size_t(spec.base_pos) * hd;
-                    std::vector<int8_t> rb(ring_bytes * 2);
-                    hipMemcpy(rb.data(), k_cache_q8_[l], ring_bytes, hipMemcpyDeviceToHost);
-                    hipMemcpy(rb.data() + ring_bytes, v_cache_q8_[l], ring_bytes, hipMemcpyDeviceToHost);
-                    std::fprintf(stderr, " ring=%016llx", (unsigned long long)hash_bytes(rb.data(), rb.size()));
-                }
-                std::fprintf(stderr, "\n");
-            }
             if (!proj_mm(lw.attn_output, vb_attn_, e_x, vb_bout_, H, n_head * hd)) return false;
         } else {
             // Single-pass tree GDN: each kernel launch covers all N nodes in
@@ -9465,23 +9431,23 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
             // Identical per-node op order to the linear path → bit-identical.
             const int Sd_l = static_cast<int>(cfg.ssm_state_size);
             const size_t st_elems = size_t(Sd_l) * h_v * Sd_l;
-            const size_t cv_elems = size_t(gdn_width_) * (cfg.ssm_conv_kernel - 1);
             float* st_stag = v_tree_gdn_;
             float* cv_stag = st_stag + size_t(kMaxVerifyT) * st_elems;
-            static const bool tree_gdn_seq  = std::getenv("UKA_TREE_GDN_SEQ") != nullptr;
             static const bool tree_gdn_fuse = std::getenv("UKA_GDN_DECODE_FUSE") != nullptr;
             // GGUF TreeWy: closed-form triangular tree recurrence. It avoids
-            // materializing every node's [h_v,S,S] state while preserving the
-            // exact accepted-path commit contract. EXL3 keeps the legacy
-            // bit-identical topological scan below.
-            const bool use_treewy = !exl3_ && Sd_l == 128 && (h_v == 32 || h_v == 48) &&
+            // materializing every node's [h_v,S,S] state, but its reassociated
+            // recurrence is not bitwise identical to the target scan; keep it
+            // strictly opt-in and use the bit-identical topological scan by default.
+            static const bool treewy_opt_in = std::getenv("UKA_TREEWY") != nullptr &&
+                                               std::getenv("UKA_NO_TREEWY") == nullptr;
+            const bool use_treewy = !exl3_ && treewy_opt_in &&
+                                    Sd_l == 128 && (h_v == 32 || h_v == 48) &&
                                     gdn_width_ == (2 * h_k + h_v) * Sd_l;
-            const bool fuse_ok = !use_treewy && tree_gdn_fuse && !tree_gdn_seq && Sd_l == 128 &&
+            const bool fuse_ok = exl3_ && !use_treewy && tree_gdn_fuse && Sd_l == 128 &&
                                  (h_v % h_k) == 0 && gdn_width_ == (2 * h_k + h_v) * Sd_l &&
                                  vb_gdn_ctr_ != nullptr;
-            const bool fuse_output = fuse_ok && gdn_decode_fuse_io() &&
-                                     !std::getenv("UKA_TREE_ADUMP");
-            if (use_treewy) {
+            const bool fuse_output = fuse_ok && gdn_decode_fuse_io();
+            if (!exl3_) {
                 // GGUF alpha/beta projections are quantized tensors, unlike the
                 // F32 EXL3 fused projection. Transform them with the same
                 // softplus/sigmoid kernel as the linear GGUF verify path.
@@ -9535,24 +9501,14 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                     parity_pool_ ? gdn_state_base(l) : gdn_state_[l], vb_z_,
                     static_cast<const float*>(lw.ssm_norm.ptr), tw_scratch, tw_u, vb_y_,
                     eps, ps, h_v);
-            } else if (tree_gdn_seq) {
-                for (int n = 0; n < N; ++n) {
-                    const int par = spec.parent[n];
-                    const float* cv_in  = par < 0 ? (parity_pool_ ? gdn_conv_base(l) : gdn_conv_state_[l])
-                                                  : cv_stag + size_t(par) * cv_elems;
-                    float*       cv_out = cv_stag + size_t(n) * cv_elems;
-                    kernels::launch_gdn_conv_silu_l2(cv_in, cv_out, v_gdn_qkv_[l] + size_t(n) * gdn_width_,
-                                                     static_cast<const float*>(lw.ssm_conv1d.ptr),
-                                                     vb_h_ + size_t(n) * gdn_width_, gdn_width_, h_k, Sd_l, eps, ps);
-                }
             } else {
                 kernels::launch_gdn_conv_silu_l2_tree(
                     parity_pool_ ? gdn_conv_base(l) : gdn_conv_state_[l],
                     cv_stag, v_gdn_qkv_[l],
                     static_cast<const float*>(lw.ssm_conv1d.ptr),
-                    vb_h_, d_parent, gdn_width_, h_k, Sd_l, eps, N, ps);
+                    exl3_ ? vb_h_ : v_gdn_h_[l], d_parent, gdn_width_, h_k, Sd_l, eps, N, ps);
             }
-            if (!fuse_ok && !use_treewy) {
+            if (exl3_ && !fuse_ok && !use_treewy) {
                 launch_exl3_expand_qk_batch(vb_h_, v_gdn_exp_[l], h_k, h_v, Sd_l, N, gdn_width_, size_t(Cexp), ps);
                 hipMemcpy2DAsync(v_gdn_exp_[l] + 2 * V, size_t(Cexp) * sizeof(float), vb_h_ + 2 * qk,
                                  size_t(gdn_width_) * sizeof(float), size_t(V) * sizeof(float), N, hipMemcpyDeviceToDevice, ps);
@@ -9568,79 +9524,19 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                     v_gdn_gate_[l], v_gdn_beta_[l], vb_z_,
                     static_cast<const float*>(lw.ssm_norm.ptr), vb_y_, vb_gdn_ctr_,
                     d_parent, h_v, h_v, Sd_l, eps, N, ps, fuse_output ? e_x : nullptr);
-            } else if (!use_treewy && tree_gdn_seq) {
-                for (int n = 0; n < N; ++n) {
-                    const int par = spec.parent[n];
-                    const float* st_in  = par < 0 ? (parity_pool_ ? gdn_state_base(l) : gdn_state_[l])
-                                                  : st_stag + size_t(par) * st_elems;
-                    float*       st_out = st_stag + size_t(n) * st_elems;
-                    kernels::launch_gdn_step_out_norm(st_in, st_out,
-                                                      v_gdn_exp_[l] + size_t(n) * Cexp,
-                                                      v_gdn_exp_[l] + size_t(n) * Cexp + V,
-                                                      vb_h_ + size_t(n) * gdn_width_ + 2 * qk,
-                                                      vb_ggate_ + size_t(n) * h_v,
-                                                      vb_beta_  + size_t(n) * h_v,
-                                                      vb_z_ + size_t(n) * V,
-                                                      static_cast<const float*>(lw.ssm_norm.ptr),
-                                                      vb_y_ + size_t(n) * V,
-                                                      h_v, h_v, Sd_l, eps, ps);
-                }
             } else if (!use_treewy) {
                 kernels::launch_gdn_step_out_norm_tree(
                     parity_pool_ ? gdn_state_base(l) : gdn_state_[l],
                     st_stag,
-                    v_gdn_exp_[l], v_gdn_exp_[l] + V, vb_h_ + 2 * qk,
-                    size_t(Cexp), size_t(Cexp), size_t(gdn_width_),
+                    exl3_ ? v_gdn_exp_[l] : v_gdn_h_[l],
+                    exl3_ ? v_gdn_exp_[l] + V : v_gdn_h_[l] + qk,
+                    exl3_ ? vb_h_ + 2 * qk : v_gdn_h_[l] + 2 * qk,
+                    size_t(exl3_ ? Cexp : gdn_width_), size_t(exl3_ ? Cexp : gdn_width_), size_t(gdn_width_),
                     vb_ggate_, vb_beta_, vb_z_,
                     static_cast<const float*>(lw.ssm_norm.ptr),
-                    vb_y_, d_parent, h_v, h_v, Sd_l, eps, N, ps);
+                    vb_y_, d_parent, exl3_ ? h_v : h_k, h_v, Sd_l, eps, N, ps);
             }
-            if (std::getenv("UKA_TREE_ADUMP") && l == 0) {
-                hipStreamSynchronize(ps);
-                auto h64 = [](const float* row, int cnt) {
-                    uint64_t h = 1469598103934665603ULL;
-                    for (int i = 0; i < cnt; ++i) {
-                        uint32_t u; std::memcpy(&u, &row[i], 4);
-                        h = (h ^ u) * 1099511628211ULL;
-                    }
-                    return h;
-                };
-                std::vector<float> qb(size_t(N) * gdn_width_);
-                hipMemcpy(qb.data(), v_gdn_qkv_[l], qb.size() * 4, hipMemcpyDeviceToHost);
-                std::fprintf(stderr, "[GDN-QKV] l=%d ", l);
-                for (int n = 0; n < N; ++n)
-                    std::fprintf(stderr, "%016llx,", (unsigned long long)h64(qb.data() + size_t(n) * gdn_width_, gdn_width_));
-                const size_t cve = size_t(gdn_width_) * 3;
-                std::vector<float> cb(cve * N);
-                hipMemcpy(cb.data(), cv_stag, cb.size() * 4, hipMemcpyDeviceToHost);
-                std::fprintf(stderr, " cvstag=[");
-                for (int n = 0; n < N; ++n)
-                    std::fprintf(stderr, "%016llx,", (unsigned long long)h64(cb.data() + size_t(n) * cve, cve));
-                std::fprintf(stderr, "]\n");
-                std::vector<float> hb(size_t(N) * gdn_width_);
-                hipMemcpy(hb.data(), vb_h_, hb.size() * 4, hipMemcpyDeviceToHost);
-                std::fprintf(stderr, "[GDN-CV] l=%d ", l);
-                for (int n = 0; n < N; ++n)
-                    std::fprintf(stderr, "%016llx,", (unsigned long long)h64(hb.data() + size_t(n) * gdn_width_, gdn_width_));
-                // Per-1024-channel-block hashes of node 1 — locates WHERE the
-                // row differs (conv region vs expand region vs v region).
-                std::fprintf(stderr, " n1blk=[");
-                for (int b = 0; b < 10; ++b)
-                    std::fprintf(stderr, "%016llx,", (unsigned long long)h64(hb.data() + gdn_width_ + b * 1024, 1024));
-                std::fprintf(stderr, "]");
-                std::vector<float> yb(size_t(N) * V);
-                hipMemcpy(yb.data(), vb_y_, yb.size() * 4, hipMemcpyDeviceToHost);
-                std::fprintf(stderr, " y=[");
-                for (int n = 0; n < N; ++n)
-                    std::fprintf(stderr, "%016llx,", (unsigned long long)h64(yb.data() + size_t(n) * V, V));
-                std::vector<float> sb(st_elems * N);
-                hipMemcpy(sb.data(), st_stag, sb.size() * 4, hipMemcpyDeviceToHost);
-                std::fprintf(stderr, "] st=[");
-                for (int n = 0; n < N; ++n)
-                    std::fprintf(stderr, "%016llx,", (unsigned long long)h64(sb.data() + size_t(n) * st_elems, st_elems));
-                std::fprintf(stderr, "]\n");
-            }
-            if (exl3_ && !fuse_output) kernels::launch_f32_to_fp16_batch(vb_y_, e_x, N * V, ps);
+                        if (exl3_ && !fuse_output) kernels::launch_f32_to_fp16_batch(vb_y_, e_x, N * V, ps);
             if (!proj_mm(lw.ssm_out, vb_y_, e_x, vb_bout_, H, V)) return false;
         }
         kernels::launch_gr_write_batch(vb_R_, vb_bout_, vb_inj_, N, H, hc, ps);
@@ -9670,108 +9566,57 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         // host sync below a cold-side D2H on hs may pull x directly.
         hipEventRecord(ev_primary_, ps);
         dense_mm(lw.hc_ffn_inject, vb_xn_, vb_inj_, hc, hc_dim);
-        if (!proj_mm(lw.ffn_gate_shexp, vb_mixed_, vb_xfp16_, vb_sh_g_, FFN, H) || !proj_mm(lw.ffn_up_shexp, vb_mixed_, vb_xfp16_, vb_sh_u_, FFN, H)) return false;
-        // The fused swiglu_fp16 is NOT bit-identical to swiglu+f32_to_fp16 in
-        // practice — use the same unfused pair as the linear path.
-        kernels::launch_swiglu(vb_sh_g_, vb_sh_u_, vb_sh_g_, N * FFN, ps);
+        const bool sh_gate_uka = !exl3_ && lw.ffn_gate_shexp.type == TensorType::UKA_Q8;
+        const bool sh_up_uka   = !exl3_ && lw.ffn_up_shexp.type == TensorType::UKA_Q8;
+        if (sh_gate_uka && sh_up_uka) {
+            int off = 0;
+            while (off < N) {
+                const int rem = N - off;
+                if (rem == 1) {
+                    kernels::launch_shared_gate_up_swiglu_uka_q8(
+                        lw.ffn_gate_shexp.ptr, lw.ffn_up_shexp.ptr,
+                        vb_mixed_ + size_t(off) * H, vb_sh_g_ + size_t(off) * FFN,
+                        FFN, H, ps);
+                    off += 1;
+                    continue;
+                }
+                const int m = rem >= 16 ? 16 : rem >= 12 ? 12 : rem >= 8 ? 8 : rem >= 6 ? 6 : rem >= 4 ? 4 : rem >= 3 ? 3 : 2;
+                kernels::launch_shared_gate_up_swiglu_uka_q8_exact_tN(
+                    lw.ffn_gate_shexp.ptr, lw.ffn_up_shexp.ptr,
+                    vb_mixed_ + size_t(off) * H, vb_sh_g_ + size_t(off) * FFN,
+                    m, FFN, H, ps);
+                off += m;
+            }
+        } else {
+            if (!proj_mm(lw.ffn_gate_shexp, vb_mixed_, vb_xfp16_, vb_sh_g_, FFN, H) || !proj_mm(lw.ffn_up_shexp, vb_mixed_, vb_xfp16_, vb_sh_u_, FFN, H)) return false;
+            // The fused swiglu_fp16 is NOT bit-identical to swiglu+f32_to_fp16 in
+            // practice — use the same unfused pair as the linear path.
+            kernels::launch_swiglu(vb_sh_g_, vb_sh_u_, vb_sh_g_, N * FFN, ps);
+        }
         if (exl3_) kernels::launch_f32_to_fp16_batch(vb_sh_g_, e_x, N * FFN, ps);
         if (!proj_mm(lw.ffn_down_shexp, vb_sh_g_, e_x, vb_sh_out_, H, FFN)) return false;
         kernels::launch_shared_gate_scale_batch(vb_mixed_, static_cast<const float*>(lw.ffn_gate_inp_shexp.ptr), vb_sh_out_, N, H, ps);
         hipEventSynchronize(ev_primary_);
 
         if (!exl3_) {
-            // GGUF tree MoE: same grouped Q4_K/Q6_K/IQ4_XS expert kernels and
-            // hot/cold split as verify_tokens_batch, but node rows are tree nodes.
-            if (n_exp > 512 || max_pairs > 160) { err = "tree verify: unsupported GGUF expert geometry"; return false; }
-            int32_t gg_head[512];
-            int32_t gg_active[160], gg_next[160], gg_tok[160];
-            float gg_wt[160];
-            std::fill_n(gg_head, n_exp, -1);
-            int n_act = 0, n_pair = 0;
             for (int t = 0; t < N; ++t) {
                 for (int j = 0; j < k_used; ++j) {
                     const int eid = vs_rids_[t * k_used + j];
-                    const float w = vs_rw_[t * k_used + j];
                     if (eid < 0 || eid >= n_exp) continue;
                     ++expert_counts_[size_t(l) * n_exp + eid];
                     if (expert_aware_) ea_node_sets_[t].set(eid);
-                    if (gg_head[eid] < 0) gg_active[n_act++] = eid;
-                    gg_tok[n_pair] = t;
-                    gg_wt[n_pair] = w;
-                    gg_next[n_pair] = gg_head[eid];
-                    gg_head[eid] = n_pair++;
                 }
             }
-
-            int n_hot_g = 0, hot_p = 0, n_cold_g = 0, cold_p = 0;
-            vs_hot_meta_->hoff[0] = 0;
-            vs_coff_[0] = 0;
-            for (int ai = 0; ai < n_act; ++ai) {
-                const int eid = gg_active[ai];
-                const int slot = lw.hot_slot[eid];
-                if (slot >= 0) {
-                    vs_hot_meta_->hgate[n_hot_g] = static_cast<const uint8_t*>(lw.hot_gate_vram) + size_t(slot) * lw.exp_gate_stride;
-                    vs_hot_meta_->hup[n_hot_g]   = static_cast<const uint8_t*>(lw.hot_up_vram)   + size_t(slot) * lw.exp_up_stride;
-                    vs_hot_meta_->hdown[n_hot_g] = static_cast<const uint8_t*>(lw.hot_down_vram) + size_t(slot) * lw.exp_down_stride;
-                    for (int idx = gg_head[eid]; idx >= 0; idx = gg_next[idx]) {
-                        vs_hot_meta_->htok[hot_p] = gg_tok[idx];
-                        vs_hot_meta_->hw[hot_p]   = gg_wt[idx];
-                        ++hot_p;
-                    }
-                    vs_hot_meta_->hoff[++n_hot_g] = hot_p;
-                } else {
-                    vs_cgate_[n_cold_g] = static_cast<const uint8_t*>(lw.cold_gate_base) + size_t(eid) * lw.exp_gate_stride;
-                    vs_cup_[n_cold_g]   = static_cast<const uint8_t*>(lw.cold_up_base)   + size_t(eid) * lw.exp_up_stride;
-                    vs_cdown_[n_cold_g] = static_cast<const uint8_t*>(lw.cold_down_base) + size_t(eid) * lw.exp_down_stride;
-                    for (int idx = gg_head[eid]; idx >= 0; idx = gg_next[idx]) {
-                        vs_ctok_[cold_p] = gg_tok[idx];
-                        vs_cw_[cold_p]   = gg_wt[idx];
-                        ++cold_p;
-                    }
-                    vs_coff_[++n_cold_g] = cold_p;
-                }
-            }
-
-            if (n_cold_g > 0 && !rt_.has_helper()) {
-                err = "GGUF tree verify: cold experts require the helper device";
-                return false;
-            }
-            if (n_cold_g > 0) {
-                hipSetDevice(rt_.helper().id);
-                hipMemsetAsync(vc_out_f32_, 0, size_t(N) * H * sizeof(float), hs);
-                kernels::launch_grouped_moe_experts_t4_q8_1(
-                    lw.exp_gate_type, v_to_d1(vs_cgate_),
-                    lw.exp_up_type,   v_to_d1(vs_cup_),
-                    lw.exp_down_type, v_to_d1(vs_cdown_),
-                    v_to_d1(vs_coff_), v_to_d1(vs_ctok_), v_to_d1(vs_cw_),
-                    v_to_d1(vs_x_q8_1_), v_to_d1(vs_x_fp16_), vc_inter_, vc_out_f32_,
-                    n_cold_g, H, FFN, hs);
-                int8_t* vs_cold_q8 = reinterpret_cast<int8_t*>(vs_cold_fp16_);
-                __half* vs_cold_sc = reinterpret_cast<__half*>(vs_cold_q8 + size_t(N) * H);
-                kernels::launch_f32_to_q8_32_batch(vc_out_f32_, v_to_d1(vs_cold_q8), v_to_d1(vs_cold_sc), N * H, hs);
-                const uint32_t sync_seq = ++helper_sync_seq_;
-                hipStreamWriteValue32(hs, dev1_ptr(s_sync_flag_), sync_seq, 0);
-                hipSetDevice(rt_.primary().id);
-            }
-            if (n_hot_g > 0) {
-                hipMemcpyAsync(vb_hot_meta_, vs_hot_meta_, sizeof(VerifyHotMeta), hipMemcpyHostToDevice, ps);
-                hipMemsetAsync(vb_hot_out_, 0, size_t(N) * H * sizeof(float), ps);
-                kernels::launch_grouped_moe_experts_t4_q8_1(
-                    lw.exp_gate_type, vb_hot_meta_->hgate,
-                    lw.exp_up_type,   vb_hot_meta_->hup,
-                    lw.exp_down_type, vb_hot_meta_->hdown,
-                    vb_hot_meta_->hoff, vb_hot_meta_->htok, vb_hot_meta_->hw,
-                    vb_xq8_1_, vb_xfp16_, vb_hot_inter_, vb_hot_out_,
-                    n_hot_g, H, FFN, ps);
-                kernels::launch_add_fp32_to_fp32(vb_sh_out_, vb_hot_out_, N * H, ps);
-            }
-            if (n_cold_g > 0) {
-                hipStreamWaitValue32(ps, dev0_ptr(s_sync_flag_), helper_sync_seq_, hipStreamWaitValueGte);
-                int8_t* vs_cold_q8 = reinterpret_cast<int8_t*>(vs_cold_fp16_);
-                __half* vs_cold_sc = reinterpret_cast<__half*>(vs_cold_q8 + size_t(N) * H);
-                kernels::launch_q8_32_add_to_fp32(vb_sh_out_, v_to_d0(vs_cold_q8), v_to_d0(vs_cold_sc), N * H, ps);
-            }
-            kernels::launch_gr_write_batch(vb_R_, vb_sh_out_, vb_inj_, N, H, hc, ps);
+            auto* hot_out = reinterpret_cast<__half*>(vb_hot_out_);
+            kernels::launch_fused_experts_r9700_device(
+                lw.exp_gate_type, lw.exp_up_type, lw.exp_down_type,
+                lw.hot_gate_vram, lw.hot_up_vram, lw.hot_down_vram,
+                lw.exp_gate_stride, lw.exp_up_stride, lw.exp_down_stride,
+                nullptr, v_to_d0(vs_rids_), v_to_d0(vs_rw_),
+                vb_xq8_1_, vb_xfp16_, vb_hot_inter_, hot_out,
+                H, FFN, k_used, ps, N, n_exp);
+            kernels::launch_moe_combine_and_gr_write_batch(
+                vb_sh_out_, hot_out, nullptr, nullptr, vb_inj_, vb_R_, N, H, hc, ps);
         } else {
 
         int tok_khot[kMaxVerifyT], tok_kcold[kMaxVerifyT];
@@ -10027,18 +9872,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
     out_preds.resize(N);
     for (int i = 0; i < N; ++i) out_preds[i] = vs_preds_[i];
     if (expert_aware_) expert_refresh_step_union(N);
-    if (std::getenv("UKA_TREE_DUMP")) {
-        std::fprintf(stderr, "[TREE] pos=%d N=%d par=[", spec.base_pos, N);
-        for (int i = 0; i < N; ++i) std::fprintf(stderr, "%d,", spec.parent[i]);
-        std::fprintf(stderr, "] dep=[");
-        for (int i = 0; i < N; ++i) std::fprintf(stderr, "%d,", spec.depth[i]);
-        std::fprintf(stderr, "] toks=[");
-        for (int i = 0; i < N; ++i) std::fprintf(stderr, "%d,", spec.tokens[i]);
-        std::fprintf(stderr, "] preds=[");
-        for (int i = 0; i < N; ++i) std::fprintf(stderr, "%d,", out_preds[i]);
-        std::fprintf(stderr, "]\n");
-    }
-    return true;
+        return true;
 }
 
 // Replay the accepted path (spec.path_indices[0..n_keep-1], root first) into
@@ -10118,7 +9952,6 @@ void UkaEngine::commit_tree_state(const TreeSpec& spec, int n_keep, int pos0, hi
             // states, so no per-layer staging is needed.
             const int Sd  = static_cast<int>(cfg.ssm_state_size);
             const int h_k = static_cast<int>(cfg.ssm_group_count);
-            const size_t Cexp = size_t(3) * Sd * h_v;
             const float* st_in;  float* st_out;
             const float* cv_in;  float* cv_out;
             if (pooled) {
@@ -10128,7 +9961,10 @@ void UkaEngine::commit_tree_state(const TreeSpec& spec, int n_keep, int pos0, hi
                 st_in = st_out = gdn_state_[l];
                 cv_in = cv_out = gdn_conv_state_[l];
             }
-            const bool use_treewy = !exl3_ && Sd == 128 && (h_v == 32 || h_v == 48) &&
+            static const bool treewy_opt_in = std::getenv("UKA_TREEWY") != nullptr &&
+                                               std::getenv("UKA_NO_TREEWY") == nullptr;
+            const bool use_treewy = !exl3_ && treewy_opt_in &&
+                                    Sd == 128 && (h_v == 32 || h_v == 48) &&
                                     gdn_width_ == (2 * h_k + h_v) * Sd;
             if (use_treewy) {
                 // TreeWy retains the packed rows, innovations, and triangular
@@ -10158,14 +9994,29 @@ void UkaEngine::commit_tree_state(const TreeSpec& spec, int n_keep, int pos0, hi
                                                      v_gdn_qkv_[l] + size_t(node) * gdn_width_,
                                                      static_cast<const float*>(lw.ssm_conv1d.ptr),
                                                      vb_h_, gdn_width_, h_k, Sd, eps, cs);
-                    kernels::launch_gdn_step_out_norm(r ? st_out : st_in, st_out,
-                                                      v_gdn_exp_[l] + size_t(node) * Cexp,
-                                                      v_gdn_exp_[l] + size_t(node) * Cexp + size_t(Sd) * h_v,
-                                                      v_gdn_exp_[l] + size_t(node) * Cexp + size_t(2) * Sd * h_v,
-                                                      v_gdn_gate_[l] + size_t(node) * h_v,
-                                                      v_gdn_beta_[l] + size_t(node) * h_v,
-                                                      vb_z_, static_cast<const float*>(lw.ssm_norm.ptr),
-                                                      vb_y_, h_v, h_v, Sd, eps, cs);
+                    if (exl3_) {
+                        // EXL3 verify expands q/k across value heads into
+                        // [q(h_v)|k(h_v)|v(h_v)]. Replay those saved expanded
+                        // rows; the packed GGUF layout in v_gdn_h_ is not
+                        // populated by the EXL3 tree verifier.
+                        const float* erow = v_gdn_exp_[l] + size_t(node) * 3 * size_t(Sd) * h_v;
+                        kernels::launch_gdn_step_out_norm(r ? st_out : st_in, st_out,
+                                                          erow, erow + size_t(Sd) * h_v,
+                                                          erow + size_t(2) * Sd * h_v,
+                                                          v_gdn_gate_[l] + size_t(node) * h_v,
+                                                          v_gdn_beta_[l] + size_t(node) * h_v,
+                                                          vb_z_, static_cast<const float*>(lw.ssm_norm.ptr),
+                                                          vb_y_, h_v, h_v, Sd, eps, cs);
+                    } else {
+                        kernels::launch_gdn_step_out_norm(r ? st_out : st_in, st_out,
+                                                          v_gdn_h_[l] + size_t(node) * gdn_width_,
+                                                          v_gdn_h_[l] + size_t(node) * gdn_width_ + size_t(Sd) * h_k,
+                                                          v_gdn_h_[l] + size_t(node) * gdn_width_ + size_t(2) * Sd * h_k,
+                                                          v_gdn_gate_[l] + size_t(node) * h_v,
+                                                          v_gdn_beta_[l] + size_t(node) * h_v,
+                                                          vb_z_, static_cast<const float*>(lw.ssm_norm.ptr),
+                                                          vb_y_, h_k, h_v, Sd, eps, cs);
+                    }
                 }
             }
         }
@@ -10250,6 +10101,125 @@ bool UkaEngine::calibrate_tree_evict(const std::vector<int32_t>& context, std::s
     return true;
 }
 
+
+bool UkaEngine::teacher_forced_metrics(const std::vector<int32_t>& prompt_ids,
+                                       const std::vector<int32_t>& forced_tokens,
+                                       bool tree_mode, int width, int max_rows,
+                                       TeacherForcedMetrics& out, std::string& err) {
+    if (sampling_.temperature != 0.0f) { err = "teacher-forced metrics require greedy sampling"; return false; }
+    if (std::getenv("UKA_NO_FUSED_LMHEAD") == nullptr) {
+        err = "teacher-forced metrics require UKA_NO_FUSED_LMHEAD=1 so logits are materialized";
+        return false;
+    }
+    if (!verify_ready_) { err = "verify scratch is not initialized"; return false; }
+    if (tree_mode && !ensure_tree_scratch(err)) return false;
+    width = std::max(2, std::min(width, kMaxVerifyT));
+    const int rows = std::max(1, std::min<int>(max_rows, forced_tokens.size() - 1));
+    const int vocab = static_cast<int>(tok_.vocab_size());
+    std::vector<float> ref(size_t(rows + 1) * vocab);
+    auto copy_logits = [&](const float* dev, float* dst) {
+        hipStreamSynchronize(rt_.primary_stream());
+        return hipMemcpy(dst, dev, size_t(vocab) * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess;
+    };
+
+    int32_t next = 0;
+    reset_state();
+    if (!prefill_tokens(prompt_ids, next, err)) return false;
+    if (!copy_logits(d_logits_, ref.data())) { err = "failed to copy prefill logits"; return false; }
+    for (int i = 0; i < rows; ++i) {
+        int32_t pred = 0;
+        if (!forward_token(forced_tokens[i], pred, err)) return false;
+        if (!copy_logits(d_logits_, ref.data() + size_t(i + 1) * vocab)) { err = "failed to copy serial logits"; return false; }
+    }
+
+    reset_state();
+    if (!prefill_tokens(prompt_ids, next, err)) return false;
+    hipStream_t ps = rt_.primary_stream();
+    double sum_abs = 0.0;
+    size_t count_abs = 0;
+    std::vector<float> cand(vocab);
+    int compared = 0;
+    for (int base = 0; base < rows; base += width) {
+        const int T = std::min(width, rows - base);
+        if (T <= 0) break;
+        std::vector<int32_t> preds;
+        if (!tree_mode) {
+            std::vector<int32_t> toks(forced_tokens.begin() + base, forced_tokens.begin() + base + T);
+            const int32_t ple_prev_snap[2] = {ple_prev_[0], ple_prev_[1]};
+            if (!verify_tokens_batch(toks, preds, err)) return false;
+            hipStreamSynchronize(ps);
+            for (int j = 0; j < T; ++j) {
+                const float* r = ref.data() + size_t(base + j + 1) * vocab;
+                if (hipMemcpy(cand.data(), v_logits_ + size_t(j) * vocab, size_t(vocab) * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) {
+                    err = "failed to copy linear verify logits"; return false;
+                }
+                int ra = 0, ca = 0;
+                for (int v = 1; v < vocab; ++v) {
+                    if (r[v] > r[ra]) ra = v;
+                    if (cand[v] > cand[ca]) ca = v;
+                }
+                if (ra == ca) ++out.top1_agree;
+                for (int v = 0; v < vocab; ++v) {
+                    const double d = std::fabs(double(cand[v]) - double(r[v]));
+                    out.max_abs = std::max(out.max_abs, d);
+                    sum_abs += d;
+                }
+                count_abs += vocab;
+                ++compared;
+            }
+            if (T < static_cast<int>(toks.size())) {
+                rollback_verified_state(cur_pos_, T, ple_prev_snap, toks, ps);
+            } else if (parity_pool_) {
+                gdn_parity_ ^= 1;
+            }
+        } else {
+            TreeSpec spec{};
+            spec.n_nodes = T;
+            spec.max_depth = T - 1;
+            spec.base_pos = cur_pos_;
+            for (int i = 0; i < T; ++i) {
+                spec.tokens[i] = forced_tokens[base + i];
+                spec.parent[i] = i ? i - 1 : -1;
+                spec.depth[i] = i;
+                spec.ancestor_mask[i] = (uint32_t(1) << (i + 1)) - 1u;
+                spec.position_ids[i] = spec.base_pos + i;
+                spec.path_indices[i] = i;
+                spec.valid_mask |= uint32_t(1) << i;
+                spec.spine_mask |= uint32_t(1) << i;
+                for (int tap = 0; tap < 3; ++tap) spec.conv_src[i][tap] = i - (3 - tap);
+                spec.conv_src[i][3] = i;
+            }
+            spec.leaf_mask = uint32_t(1) << (T - 1);
+            if (!tree_spec_validate(spec)) { err = "internal chain TreeSpec validation failed"; return false; }
+            if (!verify_tree_exl3(spec, preds, err)) return false;
+            hipStreamSynchronize(ps);
+            for (int j = 0; j < T; ++j) {
+                const float* r = ref.data() + size_t(base + j + 1) * vocab;
+                if (hipMemcpy(cand.data(), v_logits_ + size_t(j) * vocab, size_t(vocab) * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) {
+                    err = "failed to copy tree verify logits"; return false;
+                }
+                int ra = 0, ca = 0;
+                for (int v = 1; v < vocab; ++v) {
+                    if (r[v] > r[ra]) ra = v;
+                    if (cand[v] > cand[ca]) ca = v;
+                }
+                if (ra == ca) ++out.top1_agree;
+                for (int v = 0; v < vocab; ++v) {
+                    const double d = std::fabs(double(cand[v]) - double(r[v]));
+                    out.max_abs = std::max(out.max_abs, d);
+                    sum_abs += d;
+                }
+                count_abs += vocab;
+                ++compared;
+            }
+            commit_tree_state(spec, T, spec.base_pos, ps);
+        }
+    }
+    out.rows = compared;
+    out.mean_abs = count_abs ? sum_abs / double(count_abs) : 0.0;
+    return true;
+}
+
 bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out_tokens,
                                       int& out_n_draft, int& out_n_acc, std::string& err) {
     out_tokens.clear();
@@ -10264,7 +10234,8 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
     auto now_ms = []() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     double t0 = prof ? now_ms() : 0.0;
 
-    const bool decode_order = use_gguf_decode_order() && !expert_aware_;
+    const bool decode_order = use_gguf_decode_order() && !expert_aware_ &&
+        !std::getenv("UKA_GGUF_PARALLEL_TREE");
     if (!decode_order && !ensure_tree_scratch(err)) return false;
 
     const auto evict_nodes = tree_evict_nodes(tree_evict_set_);

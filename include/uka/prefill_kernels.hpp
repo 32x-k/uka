@@ -379,6 +379,10 @@ void launch_gemm_uka_q8_triple_tN(
     const void* W2, float* Y2, int N2,
     const float* X, int T, int K, hipStream_t stream);
 
+void launch_shared_gate_up_swiglu_uka_q8_exact_tN(
+    const void* W_gate_uka_q8, const void* W_up_uka_q8,
+    const float* X, float* out, int T, int FFN, int H, hipStream_t stream);
+
 void launch_shared_gate_up_swiglu_uka_q8_tN(
     const void* W_gate_uka_q8, const void* W_up_uka_q8,
     const float* X, float* out, int T, int FFN, int H, hipStream_t stream);

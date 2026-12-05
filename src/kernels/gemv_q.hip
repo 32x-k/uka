@@ -54,12 +54,12 @@ __device__ __forceinline__ float4 load_x4_fp16(const __half* x, int idx) {
 // lane = blk_sub * 8 + q16 (blk_sub in 0..3, q16 in 0..7):
 //   p = q16 >> 1 (0..3: selects 64-elem chunk)
 //   h = (q16 & 1) << 4 (0 or 16: first or second 16 bytes inside the 32-byte chunk)
-template <typename X4Loader>
-__device__ __forceinline__ float dot_q4_k_vec_w32(
+template <int Rows, typename X4Loader>
+__device__ __forceinline__ void accumulate_q4_k_vec_w32(
     const BlockQ4_K* __restrict__ row,
     X4Loader load_x4,
     int n_blocks,
-    int lane) {
+    int lane, float (&acc)[Rows]) {
     const int blk_sub = lane >> 3;         // 0..3 (4 blocks in parallel)
     const int q16     = lane & 7;          // 0..7 (8 x 16B = 128B qs)
     const int p       = q16 >> 1;          // 0..3 (chunk of 64 elems)
@@ -67,7 +67,6 @@ __device__ __forceinline__ float dot_q4_k_vec_w32(
     const int x0_rel  = (p << 6) + h;
     const int x1_rel  = x0_rel + 32;
 
-    float acc = 0.0f;
     for (int b = blk_sub; b < n_blocks; b += 4) {
         const BlockQ4_K& blk = row[b];
         const float d    = fp16_bits_to_f32(blk.d);
@@ -82,32 +81,43 @@ __device__ __forceinline__ float dot_q4_k_vec_w32(
         const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
 
         const int base_k = b << 8;
-        float s0 = 0.0f, s1 = 0.0f, sx0 = 0.0f, sx1 = 0.0f;
-
         #pragma unroll
-        for (int w = 0; w < 4; ++w) {
-            const uint32_t q4 = words[w];
-            const float4 x0 = load_x4(base_k + x0_rel + (w << 2));
-            const float4 x1 = load_x4(base_k + x1_rel + (w << 2));
+        for (int t = 0; t < Rows; ++t) {
+            float s0 = 0.0f, s1 = 0.0f, sx0 = 0.0f, sx1 = 0.0f;
 
-            s0 = fmaf(float((q4 >>  0) & 0x0Fu), x0.x, s0);
-            s0 = fmaf(float((q4 >>  8) & 0x0Fu), x0.y, s0);
-            s0 = fmaf(float((q4 >> 16) & 0x0Fu), x0.z, s0);
-            s0 = fmaf(float((q4 >> 24) & 0x0Fu), x0.w, s0);
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t q4 = words[w];
+                const float4 x0 = load_x4(t, base_k + x0_rel + (w << 2));
+                const float4 x1 = load_x4(t, base_k + x1_rel + (w << 2));
 
-            s1 = fmaf(float((q4 >>  4) & 0x0Fu), x1.x, s1);
-            s1 = fmaf(float((q4 >> 12) & 0x0Fu), x1.y, s1);
-            s1 = fmaf(float((q4 >> 20) & 0x0Fu), x1.z, s1);
-            s1 = fmaf(float((q4 >> 28) & 0x0Fu), x1.w, s1);
+                s0 = fmaf(float((q4 >>  0) & 0x0Fu), x0.x, s0);
+                s0 = fmaf(float((q4 >>  8) & 0x0Fu), x0.y, s0);
+                s0 = fmaf(float((q4 >> 16) & 0x0Fu), x0.z, s0);
+                s0 = fmaf(float((q4 >> 24) & 0x0Fu), x0.w, s0);
 
-            sx0 += (x0.x + x0.y) + (x0.z + x0.w);
-            sx1 += (x1.x + x1.y) + (x1.z + x1.w);
+                s1 = fmaf(float((q4 >>  4) & 0x0Fu), x1.x, s1);
+                s1 = fmaf(float((q4 >> 12) & 0x0Fu), x1.y, s1);
+                s1 = fmaf(float((q4 >> 20) & 0x0Fu), x1.z, s1);
+                s1 = fmaf(float((q4 >> 28) & 0x0Fu), x1.w, s1);
+
+                sx0 += (x0.x + x0.y) + (x0.z + x0.w);
+                sx1 += (x1.x + x1.y) + (x1.z + x1.w);
+            }
+
+            acc[t] = fmaf(d * float(sc0), s0, fmaf(-dmin * float(m0), sx0, acc[t]));
+            acc[t] = fmaf(d * float(sc1), s1, fmaf(-dmin * float(m1), sx1, acc[t]));
         }
-
-        acc = fmaf(d * float(sc0), s0, fmaf(-dmin * float(m0), sx0, acc));
-        acc = fmaf(d * float(sc1), s1, fmaf(-dmin * float(m1), sx1, acc));
     }
-    return wave32_sum(acc);
+}
+
+template <typename X4Loader>
+__device__ __forceinline__ float dot_q4_k_vec_w32(
+    const BlockQ4_K* row, X4Loader load_x4, int n_blocks, int lane) {
+    float acc[1]{};
+    accumulate_q4_k_vec_w32(row, [&](int, int index) { return load_x4(index); },
+                             n_blocks, lane, acc);
+    return wave32_sum(acc[0]);
 }
 
 // Vectorized Q5_1 dot product (Wave32):
@@ -193,13 +203,13 @@ __device__ __forceinline__ float dot_q8_0_vec_w32(
 
 // Correctness-first scalar Q6_K dot product (Wave32). The packed layout is
 // ql[128] + qh[64] + int8 scales[16] + fp16 super-scale per 256 values.
-__device__ __forceinline__ float dot_q6_k_scalar_w32(
+template <int Rows>
+__device__ __forceinline__ void accumulate_q6_k_w32(
     const uint8_t* __restrict__ row,
     const float* __restrict__ x,
     int n_blocks,
-    int lane) {
+    int lane, int K, float (&acc)[Rows]) {
     constexpr int kBlockBytes = 210;
-    float acc = 0.0f;
     for (int b = 0; b < n_blocks; ++b) {
         const uint8_t* blk = row + size_t(b) * kBlockBytes;
         const uint8_t* ql = blk;
@@ -217,10 +227,12 @@ __device__ __forceinline__ float dot_q6_k_scalar_w32(
             const int q6 = ((part < 2) ? int(qlo & 0x0F) : int(qlo >> 4)) |
                            (int((qhi >> (2 * part)) & 3) << 4);
             const int is = half * 8 + (l >> 4) + 2 * part;
-            acc = fmaf(d * float(scales[is]) * float(q6 - 32), x[b * 256 + j], acc);
+            const float w = d * float(scales[is]) * float(q6 - 32);
+            #pragma unroll
+            for (int t = 0; t < Rows; ++t)
+                acc[t] = fmaf(w, x[size_t(t) * K + b * 256 + j], acc[t]);
         }
     }
-    return wave32_sum(acc);
 }
 
 __global__ void gemv_q6_k_kernel(
@@ -235,7 +247,9 @@ __global__ void gemv_q6_k_kernel(
     if (row >= N) return;
     const int n_blocks = K >> 8;
     const uint8_t* row_ptr = W + size_t(row) * size_t(n_blocks) * 210;
-    const float sum = dot_q6_k_scalar_w32(row_ptr, x, n_blocks, lane);
+    float acc[1]{};
+    accumulate_q6_k_w32(row_ptr, x, n_blocks, lane, K, acc);
+    const float sum = wave32_sum(acc[0]);
     if (lane == 0) y[row] = sum;
 }
 
@@ -423,35 +437,73 @@ __global__ void repack_q8_0_to_uka_q8_kernel(
 
 // Ultra-fast ZERO-QUANTIZE 16-block-parallel 128-bit coalesced UKA_Q8 GEMV (FP32 x)!
 // All 32 lanes read one contiguous 512-byte 16B-aligned chunk of W_qs in a single vector load!
-__device__ __forceinline__ float dot_uka_q8_f32_w32(
+template <int Rows>
+__device__ __forceinline__ void accumulate_uka_q8_w32(
     const int8_t* __restrict__ w_qs_row,
     const uint16_t* __restrict__ w_sc_row,
     const float* __restrict__ x,
-    int nb, int lane) {
+    int nb, int lane, int K, float (&acc)[Rows]) {
     const int blk_sub = lane >> 1;      // 0..15 (16 blocks in parallel!)
     const int half_b  = (lane & 1) << 4;// 0 or 16
-    float acc = 0.0f;
     for (int b = blk_sub; b < nb; b += 16) {
         const int base_k = (b << 5) + half_b;
         const uint4 raw = UKA_RDNA4_WEIGHT_LOAD(reinterpret_cast<const uint4*>(w_qs_row + base_k));
         const float d   = fp16_bits_to_f32(w_sc_row[b]);
-        const float4 x0 = load_x4_f32(x, base_k + 0);
-        const float4 x1 = load_x4_f32(x, base_k + 4);
-        const float4 x2 = load_x4_f32(x, base_k + 8);
-        const float4 x3 = load_x4_f32(x, base_k + 12);
         const int8_t* q = reinterpret_cast<const int8_t*>(&raw);
-        float s = 0.0f;
-        s = fmaf(float(q[ 0]), x0.x, s); s = fmaf(float(q[ 1]), x0.y, s);
-        s = fmaf(float(q[ 2]), x0.z, s); s = fmaf(float(q[ 3]), x0.w, s);
-        s = fmaf(float(q[ 4]), x1.x, s); s = fmaf(float(q[ 5]), x1.y, s);
-        s = fmaf(float(q[ 6]), x1.z, s); s = fmaf(float(q[ 7]), x1.w, s);
-        s = fmaf(float(q[ 8]), x2.x, s); s = fmaf(float(q[ 9]), x2.y, s);
-        s = fmaf(float(q[10]), x2.z, s); s = fmaf(float(q[11]), x2.w, s);
-        s = fmaf(float(q[12]), x3.x, s); s = fmaf(float(q[13]), x3.y, s);
-        s = fmaf(float(q[14]), x3.z, s); s = fmaf(float(q[15]), x3.w, s);
-        acc = fmaf(d, s, acc);
+        #pragma unroll
+        for (int t = 0; t < Rows; ++t) {
+            const float4 x0 = load_x4_f32(x + size_t(t) * K, base_k + 0);
+            const float4 x1 = load_x4_f32(x + size_t(t) * K, base_k + 4);
+            const float4 x2 = load_x4_f32(x + size_t(t) * K, base_k + 8);
+            const float4 x3 = load_x4_f32(x + size_t(t) * K, base_k + 12);
+            float s = 0.0f;
+            s = fmaf(float(q[ 0]), x0.x, s); s = fmaf(float(q[ 1]), x0.y, s);
+            s = fmaf(float(q[ 2]), x0.z, s); s = fmaf(float(q[ 3]), x0.w, s);
+            s = fmaf(float(q[ 4]), x1.x, s); s = fmaf(float(q[ 5]), x1.y, s);
+            s = fmaf(float(q[ 6]), x1.z, s); s = fmaf(float(q[ 7]), x1.w, s);
+            s = fmaf(float(q[ 8]), x2.x, s); s = fmaf(float(q[ 9]), x2.y, s);
+            s = fmaf(float(q[10]), x2.z, s); s = fmaf(float(q[11]), x2.w, s);
+            s = fmaf(float(q[12]), x3.x, s); s = fmaf(float(q[13]), x3.y, s);
+            s = fmaf(float(q[14]), x3.z, s); s = fmaf(float(q[15]), x3.w, s);
+            acc[t] = fmaf(d, s, acc[t]);
+        }
     }
-    return wave32_sum(acc);
+}
+
+__device__ __forceinline__ float dot_uka_q8_f32_w32(
+    const int8_t* w_qs_row, const uint16_t* w_sc_row, const float* x, int nb, int lane) {
+    float acc[1]{};
+    accumulate_uka_q8_w32(w_qs_row, w_sc_row, x, nb, lane, nb * 32, acc);
+    return wave32_sum(acc[0]);
+}
+
+template <TensorType Type, int Rows>
+__global__ void gemv_quant_batch_kernel(const void* __restrict__ W, const float* __restrict__ x,
+                                         float* __restrict__ y, int N, int K) {
+    const int row = blockIdx.x * kWavesPerBlock + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= N) return;
+    float acc[Rows]{};
+    if constexpr (Type == TensorType::Q4_K) {
+        const int blocks = K / 256;
+        accumulate_q4_k_vec_w32(static_cast<const BlockQ4_K*>(W) + size_t(row) * blocks,
+                                 [=](int t, int index) { return load_x4_f32(x + size_t(t) * K, index); },
+                                 blocks, lane, acc);
+    } else if constexpr (Type == TensorType::Q6_K) {
+        const int blocks = K / 256;
+        accumulate_q6_k_w32(static_cast<const uint8_t*>(W) + size_t(row) * blocks * 210,
+                            x, blocks, lane, K, acc);
+    } else {
+        const auto* qs = static_cast<const int8_t*>(W);
+        const auto* scales = reinterpret_cast<const uint16_t*>(qs + size_t(N) * K);
+        accumulate_uka_q8_w32(qs + size_t(row) * K, scales + size_t(row) * (K / 32),
+                              x, K / 32, lane, K, acc);
+    }
+    #pragma unroll
+    for (int t = 0; t < Rows; ++t) {
+        const float sum = wave32_sum(acc[t]);
+        if (lane == 0) y[size_t(t) * N + row] = sum;
+    }
 }
 
 __global__ void gemv_uka_q8_f32_kernel(
@@ -718,6 +770,42 @@ void launch_gemv_q8_0(const void* W_q8_0, const float* x, float* y, int N, int K
     dim3 grid((N + kWavesPerBlock - 1) / kWavesPerBlock);
     hipLaunchKernelGGL(gemv_q8_0_kernel, grid, block, 0, stream,
                        static_cast<const BlockQ8_0*>(W_q8_0), x, y, N, K);
+}
+
+bool launch_gemv_quant_batch(TensorType type, const void* W, const float* x, float* y,
+                             int N, int K, int T, hipStream_t stream) {
+    if (T < 2 || T > 16) return false;
+    // Small-n UKA_Q8 decode uses a different partition of the K dimension.
+    if (type != TensorType::Q4_K && type != TensorType::Q6_K &&
+        !(type == TensorType::UKA_Q8 && N > 512)) return false;
+    const dim3 block(kWavesPerBlock * 32);
+    const dim3 grid((N + kWavesPerBlock - 1) / kWavesPerBlock);
+    auto launch = [&]<int Rows>() {
+        if (type == TensorType::Q4_K)
+            gemv_quant_batch_kernel<TensorType::Q4_K, Rows><<<grid, block, 0, stream>>>(W, x, y, N, K);
+        else if (type == TensorType::Q6_K)
+            gemv_quant_batch_kernel<TensorType::Q6_K, Rows><<<grid, block, 0, stream>>>(W, x, y, N, K);
+        else
+            gemv_quant_batch_kernel<TensorType::UKA_Q8, Rows><<<grid, block, 0, stream>>>(W, x, y, N, K);
+    };
+    switch (T) {
+        case 2: launch.template operator()<2>(); break;
+        case 3: launch.template operator()<3>(); break;
+        case 4: launch.template operator()<4>(); break;
+        case 5: launch.template operator()<5>(); break;
+        case 6: launch.template operator()<6>(); break;
+        case 7: launch.template operator()<7>(); break;
+        case 8: launch.template operator()<8>(); break;
+        case 9: launch.template operator()<9>(); break;
+        case 10: launch.template operator()<10>(); break;
+        case 11: launch.template operator()<11>(); break;
+        case 12: launch.template operator()<12>(); break;
+        case 13: launch.template operator()<13>(); break;
+        case 14: launch.template operator()<14>(); break;
+        case 15: launch.template operator()<15>(); break;
+        case 16: launch.template operator()<16>(); break;
+    }
+    return true;
 }
 
 void launch_gemv_q4_k(const void* W_q4_k, const float* x, float* y, int N, int K, hipStream_t stream) {

@@ -698,6 +698,14 @@ void launch_tree_ple_postops(const TreeSpec& t,
         t, R, gated, norm, hist, conv_w, hc_dim);
 }
 
+void launch_tree_ple_conv(const TreeSpec& t,
+                          float* R, const float* gated, const float* norm,
+                          const float* hist, const float* conv_w,
+                          int hc_dim, hipStream_t st) {
+    tree_ple_conv_kernel<<<dim3((hc_dim + 255) / 256, t.n_nodes), 256, 0, st>>>(
+        t, R, gated, norm, hist, conv_w, hc_dim);
+}
+
 void launch_tree_ple_commit(const TreeSpec& t, int n_keep,
                             const float* norm, float* hist,
                             int32_t* ple_prev, int hc_dim, hipStream_t st) {

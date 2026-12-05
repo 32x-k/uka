@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -44,6 +45,9 @@ int main(int argc, char** argv) {
     uka::SamplingParams sampling{};
     std::string serve_addr;
     std::string token_ids_out;
+    std::string tf_eval_path;
+    std::string tf_mode;
+    int tf_width = 8;
     std::string dfly2_dir;
     std::string dfly2_load_dir;
     const char* max_batch_env = std::getenv("UKA_HTTP_MAX_BATCH");
@@ -103,6 +107,9 @@ int main(int argc, char** argv) {
         else if (a == "--translate-think") translate_cfg.translate_think = true;
         else if (a == "--translate-timeout-ms" && i + 1 < argc) translate_cfg.timeout_ms = std::atoi(argv[++i]);
         else if (a == "--token-ids-out" && i + 1 < argc) token_ids_out = argv[++i];
+        else if (a == "--tf-eval" && i + 1 < argc) tf_eval_path = argv[++i];
+        else if (a == "--tf-mode" && i + 1 < argc) tf_mode = argv[++i];
+        else if (a == "--tf-width" && i + 1 < argc) tf_width = std::atoi(argv[++i]);
         else if (a == "--export-dfly2" && i + 1 < argc) dfly2_dir = argv[++i];
         else if (a == "--dfly2" && i + 1 < argc) dfly2_load_dir = argv[++i];
     }
@@ -301,6 +308,23 @@ int main(int argc, char** argv) {
         prompt_ids = engine.tokenizer().encode(formatted);
     }
     std::fprintf(stderr, "[uka] Prompt tokens: %zu\n", prompt_ids.size());
+
+    if (!tf_eval_path.empty()) {
+        std::ifstream tf_in(tf_eval_path);
+        std::vector<int32_t> forced;
+        int32_t id;
+        while (tf_in >> id) forced.push_back(id);
+        if (forced.size() < 3) { std::fprintf(stderr, "[uka] --tf-eval needs at least 3 token ids\n"); return 1; }
+        uka::UkaEngine::TeacherForcedMetrics tm;
+        if (!engine.teacher_forced_metrics(prompt_ids, forced, tf_mode == "tree", tf_width, 64, tm, err)) {
+            std::fprintf(stderr, "[uka] TF eval error: %s\n", err.c_str());
+            return 1;
+        }
+        std::printf("TF_EVAL mode=%s width=%d rows=%d top1=%d/%d (%.4f%%) max_abs=%.9g mean_abs=%.9g\n",
+                    tf_mode == "tree" ? "tree" : "linear", tf_width, tm.rows, tm.top1_agree, tm.rows,
+                    tm.rows ? 100.0 * tm.top1_agree / tm.rows : 0.0, tm.max_abs, tm.mean_abs);
+        return 0;
+    }
 
     if (calibrate_tree_evict) {
         if (!engine.calibrate_tree_evict(prompt_ids, err)) {
