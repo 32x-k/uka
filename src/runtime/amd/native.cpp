@@ -179,7 +179,7 @@ void smoke(const std::filesystem::path &node, Recorder &history) {
   // Linux kfd_queue.c reserves 32 debugger bytes per resident wave.
   auto debug = props.at("simd_count") * props.at("max_waves_per_simd") * 32;
   Memory ring(c, capacity * 4, Domain::gtt, true),
-      control(c, 4096, Domain::gtt), eop(c, 4096, Domain::vram, true),
+      control(c, 4096, Domain::gtt, true), eop(c, 4096, Domain::vram, true),
       save(c, (ctx + debug + 4095) & ~uint64_t(4095), Domain::vram, true);
   Memory ib(c, 4096, Domain::gtt, true);
   Memory kernarg(
