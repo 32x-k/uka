@@ -1,6 +1,18 @@
 cmake_minimum_required(VERSION 3.24)
 project(uka LANGUAGES CXX)
 
+option(UKA_KFD_PROBE_ONLY "Build only the standalone Linux KFD probe" OFF)
+if(UKA_KFD_PROBE_ONLY)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        message(FATAL_ERROR "The KFD probe requires Linux")
+    endif()
+    add_executable(uka-kfd-probe tools/kfd_probe.cpp)
+    set_target_properties(uka-kfd-probe PROPERTIES
+        CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_compile_options(uka-kfd-probe PRIVATE -Wall -Wextra -Werror)
+    return()
+endif()
+
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 
 # Standalone CPU exporter: the same host dequantization used for shared heads.

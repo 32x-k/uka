@@ -1,0 +1,1129 @@
+upstream_repo: https://github.com/tinygrad/tinygrad
+upstream_commit: ba6bda71d534b8bd4c9073e15b68d39a47eb2379
+scope: AMD runtime, hardware queues, AM, AMD renderer, related generated bindings and inputs
+files:
+  - original_path: "LICENSE"
+    original_copyright: ["Copyright (c) 2024, the tiny corp"]
+    original_license: "MIT (file notice)"
+    local_destination: "LICENSES/tinygrad-MIT.txt"
+    modification_summary: "Copied byte-for-byte for attribution."
+  - original_path: "tinygrad/codegen/hcq2.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp"]
+    original_license: "MIT (tinygrad repository notice)"
+    local_destination: null
+    modification_summary: "Reviewed as reference; no import."
+  - original_path: "tinygrad/renderer/amd/__init__.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp"]
+    original_license: "MIT (tinygrad repository notice)"
+    local_destination: null
+    modification_summary: "Reviewed as reference; no import."
+  - original_path: "tinygrad/renderer/amd/dsl.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp"]
+    original_license: "MIT (tinygrad repository notice)"
+    local_destination: null
+    modification_summary: "Reviewed as reference; no import."
+  - original_path: "tinygrad/renderer/amd/elf.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp"]
+    original_license: "MIT (tinygrad repository notice)"
+    local_destination: null
+    modification_summary: "Reviewed as reference; no import."
+  - original_path: "tinygrad/renderer/amd/generate.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp"]
+    original_license: "MIT (tinygrad repository notice)"
+    local_destination: null
+    modification_summary: "Reviewed as reference; no import."
+  - original_path: "tinygrad/renderer/amd/sqtt.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp"]
+    original_license: "MIT (tinygrad repository notice)"
+    local_destination: null
+    modification_summary: "Reviewed as reference; no import."
+  - original_path: "tinygrad/runtime/autogen/__init__.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp"]
+    original_license: "MIT (tinygrad repository notice)"
+    local_destination: null
+    modification_summary: "Reviewed as reference; no import."
+  - original_path: "tinygrad/runtime/autogen/am/__init__.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp"]
+    original_license: "MIT (tinygrad repository notice)"
+    local_destination: null
+    modification_summary: "Reviewed as reference; no import."
+  - original_path: "tinygrad/runtime/autogen/am/am.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright 2018 Advanced Micro Devices, Inc.", "Copyright 2014 Advanced Micro Devices, Inc.", "Copyright 2016 Advanced Micro Devices, Inc.", "Copyright 2012 Advanced Micro Devices, Inc.", "Copyright 2017 Advanced Micro Devices, Inc.", "Copyright 2021 Advanced Micro Devices, Inc.", "Copyright 2023 Advanced Micro Devices, Inc.", "Copyright 2016-2018 Advanced Micro Devices, Inc.", "Copyright 2012-2016 Advanced Micro Devices, Inc.", "Copyright 2024 Advanced Micro Devices, Inc."]
+    original_license: "Generated from inputs with: MIT (file notice), MIT"
+    local_destination: null
+    modification_summary: "Generated reference; no import. Carry applicable input notices into any future port."
+    generator_sources: ["extra/amdpci/headers/amdgpu_doorbell.h", "extra/amdpci/headers/amdgpu_irq.h", "extra/amdpci/headers/amdgpu_psp.h", "extra/amdpci/headers/amdgpu_ucode.h", "extra/amdpci/headers/amdgpu_vm.h", "extra/amdpci/headers/discovery.h", "extra/amdpci/headers/psp_gfx_if.h", "extra/amdpci/headers/v11_structs.h", "extra/amdpci/headers/v12_structs.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/amdkfd/soc15_int.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/v9_structs.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/soc15_ih_clientid.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/amdgpu/mxgpu_nv.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/amdgpu/amdgpu_virt.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/ivsrcid/gfx/irqsrcs_gfx_9_0.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/ivsrcid/gfx/irqsrcs_gfx_11_0_0.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/ivsrcid/gfx/irqsrcs_gfx_12_0_0.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/ivsrcid/sdma0/irqsrcs_sdma0_4_0.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/ivsrcid/sdma0/irqsrcs_sdma0_5_0.h"]
+  - original_path: "tinygrad/runtime/autogen/am/fw.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp"]
+    original_license: "Generated from inputs with: Firmware licensing varies by blob; generated output contains digests only"
+    local_destination: null
+    modification_summary: "Generated hash list; firmware blobs are outside the source import scope."
+    generator_sources: ["linux-firmware@0a6871b19abf5d6e024b5d208b101ae53e7fa0de (SHA-256 digests only)"]
+  - original_path: "tinygrad/runtime/autogen/am/navi_offsets.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright (C) 2019  Advanced Micro Devices, Inc."]
+    original_license: "Generated from inputs with: MIT (file notice)"
+    local_destination: null
+    modification_summary: "Generated reference; no import. Carry applicable input notices into any future port."
+    generator_sources: ["https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/sienna_cichlid_ip_offset.h"]
+  - original_path: "tinygrad/runtime/autogen/am/pm4_nv.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright 2016-2022 Advanced Micro Devices, Inc.", "Copyright 2019 Advanced Micro Devices, Inc."]
+    original_license: "Generated from inputs with: GPL-2.0 OR MIT, MIT (file notice)"
+    local_destination: null
+    modification_summary: "Generated reference; no import. Carry applicable input notices into any future port."
+    generator_sources: ["https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/amdkfd/kfd_pm4_headers_ai.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/amdgpu/nvd.h"]
+  - original_path: "tinygrad/runtime/autogen/am/pm4_soc15.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright 2016-2022 Advanced Micro Devices, Inc.", "Copyright 2014 Advanced Micro Devices, Inc."]
+    original_license: "Generated from inputs with: GPL-2.0 OR MIT, MIT (file notice)"
+    local_destination: null
+    modification_summary: "Generated reference; no import. Carry applicable input notices into any future port."
+    generator_sources: ["https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/amdkfd/kfd_pm4_headers_ai.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/amdgpu/soc15d.h"]
+  - original_path: "tinygrad/runtime/autogen/am/pmc.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright (C) Advanced Micro Devices, Inc."]
+    original_license: "Generated from inputs with: MIT (rocprofiler-compute project notice)"
+    local_destination: null
+    modification_summary: "Generated reference; no import. Carry applicable input notices into any future port."
+    generator_sources: ["https://raw.githubusercontent.com/ROCm/rocm-systems/cccc350dc620e61ae2554978b62ab3532dc10bd9/projects/rocprofiler-compute/src/rocprof_compute_soc/profile_configs/counter_defs.yaml"]
+  - original_path: "tinygrad/runtime/autogen/am/regs.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright 2022 Advanced Micro Devices, Inc.", "Copyright 2021 Advanced Micro Devices, Inc.", "Copyright 2023 Advanced Micro Devices, Inc.", "Copyright (C) 2020  Advanced Micro Devices, Inc.", "Copyright (C) 2018  Advanced Micro Devices, Inc."]
+    original_license: "Generated from inputs with: MIT (file notice)"
+    local_destination: null
+    modification_summary: "Generated reference; no import. Carry applicable input notices into any future port."
+    generator_sources: ["https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/gc/gc_9_4_3_offset.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/gc/gc_9_4_3_sh_mask.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/gc/gc_11_0_0_offset.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/gc/gc_11_0_0_sh_mask.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/gc/gc_11_0_3_offset.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/gc/gc_11_0_3_sh_mask.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/gc/gc_11_5_0_offset.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/gc/gc_11_5_0_sh_mask.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/gc/gc_12_0_0_offset.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/gc/gc_12_0_0_sh_mask.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_1_8_0_offset.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_1_8_0_sh_mask.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_3_0_0_offset.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_3_0_0_sh_mask.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_3_0_1_offset.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_3_0_1_sh_mask.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_3_0_2_offset.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_3_0_2_sh_mask.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_3_3_0_offset.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_3_3_0_sh_mask.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_4_1_0_offset.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_4_1_0_sh_mask.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/nbio/nbio_4_3_0_offset.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/nbio/nbio_4_3_0_sh_mask.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/nbio/nbio_7_2_0_offset.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/nbio/nbio_7_2_0_sh_mask.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/nbio/nbio_7_7_0_offset.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/nbio/nbio_7_7_0_sh_mask.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/nbio/nbio_7_9_0_offset.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/nbio/nbio_7_9_0_sh_mask.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/nbio/nbio_7_11_0_offset.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/nbio/nbio_7_11_0_sh_mask.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/nbif/nbif_6_3_1_offset.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/nbif/nbif_6_3_1_sh_mask.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mp/mp_11_0_offset.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mp/mp_11_0_sh_mask.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mp/mp_13_0_0_offset.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mp/mp_13_0_0_sh_mask.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mp/mp_14_0_2_offset.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mp/mp_14_0_2_sh_mask.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/hdp/hdp_4_4_2_offset.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/hdp/hdp_4_4_2_sh_mask.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/hdp/hdp_6_0_0_offset.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/hdp/hdp_6_0_0_sh_mask.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/hdp/hdp_7_0_0_offset.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/hdp/hdp_7_0_0_sh_mask.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/oss/osssys_4_4_2_offset.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/oss/osssys_4_4_2_sh_mask.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/oss/osssys_6_0_0_offset.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/oss/osssys_6_0_0_sh_mask.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/oss/osssys_6_1_0_offset.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/oss/osssys_6_1_0_sh_mask.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/oss/osssys_7_0_0_offset.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/oss/osssys_7_0_0_sh_mask.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/sdma/sdma_4_4_2_offset.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/sdma/sdma_4_4_2_sh_mask.h"]
+  - original_path: "tinygrad/runtime/autogen/am/sdma_4_0_0.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright (c) 2014-2020, Advanced Micro Devices, Inc. All rights reserved.", "Copyright (C) 2016  Advanced Micro Devices, Inc."]
+    original_license: "Generated from inputs with: NCSA, MIT (file notice)"
+    local_destination: null
+    modification_summary: "Generated reference; no import. Carry applicable input notices into any future port."
+    generator_sources: ["extra/hip_gpu_driver/sdma_registers.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/amdgpu/vega10_sdma_pkt_open.h"]
+  - original_path: "tinygrad/runtime/autogen/am/sdma_5_0_0.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright (c) 2014-2020, Advanced Micro Devices, Inc. All rights reserved.", "Copyright (C) 2019  Advanced Micro Devices, Inc."]
+    original_license: "Generated from inputs with: NCSA, MIT (file notice)"
+    local_destination: null
+    modification_summary: "Generated reference; no import. Carry applicable input notices into any future port."
+    generator_sources: ["extra/hip_gpu_driver/sdma_registers.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/amdgpu/navi10_sdma_pkt_open.h"]
+  - original_path: "tinygrad/runtime/autogen/am/sdma_6_0_0.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright (c) 2014-2020, Advanced Micro Devices, Inc. All rights reserved.", "Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "Generated from inputs with: NCSA, MIT (file notice)"
+    local_destination: null
+    modification_summary: "Generated reference; no import. Carry applicable input notices into any future port."
+    generator_sources: ["extra/hip_gpu_driver/sdma_registers.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/amdgpu/sdma_v6_0_0_pkt_open.h"]
+  - original_path: "tinygrad/runtime/autogen/am/smu_13_0_0.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright 2019 Advanced Micro Devices, Inc.", "Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "Generated from inputs with: MIT (file notice)"
+    local_destination: null
+    modification_summary: "Generated reference; no import. Carry applicable input notices into any future port."
+    generator_sources: ["extra/amdpci/headers/amdgpu_smu.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu_v13_0_0_ppsmc.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu13_driver_if_v13_0_0.h"]
+  - original_path: "tinygrad/runtime/autogen/am/smu_13_0_12.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright 2019 Advanced Micro Devices, Inc.", "Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "Generated from inputs with: MIT (file notice)"
+    local_destination: null
+    modification_summary: "Generated reference; no import. Carry applicable input notices into any future port."
+    generator_sources: ["extra/amdpci/headers/amdgpu_smu.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu_v13_0_12_ppsmc.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu_v13_0_12_pmfw.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu13_driver_if_v13_0_6.h"]
+  - original_path: "tinygrad/runtime/autogen/am/smu_13_0_6.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright 2019 Advanced Micro Devices, Inc.", "Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "Generated from inputs with: MIT (file notice)"
+    local_destination: null
+    modification_summary: "Generated reference; no import. Carry applicable input notices into any future port."
+    generator_sources: ["extra/amdpci/headers/amdgpu_smu.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu_v13_0_6_ppsmc.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu_v13_0_6_pmfw.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu13_driver_if_v13_0_6.h"]
+  - original_path: "tinygrad/runtime/autogen/am/smu_14_0_2.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright 2019 Advanced Micro Devices, Inc.", "Copyright 2023 Advanced Micro Devices, Inc."]
+    original_license: "Generated from inputs with: MIT (file notice)"
+    local_destination: null
+    modification_summary: "Generated reference; no import. Carry applicable input notices into any future port."
+    generator_sources: ["extra/amdpci/headers/amdgpu_smu.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu_v14_0_0_pmfw.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu_v14_0_2_ppsmc.h", "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu14_driver_if_v14_0.h"]
+  - original_path: "tinygrad/runtime/autogen/am/soc_11.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "Generated from inputs with: MIT (file notice)"
+    local_destination: null
+    modification_summary: "Generated reference; no import. Carry applicable input notices into any future port."
+    generator_sources: ["https://raw.githubusercontent.com/ROCm/rocm-systems/cccc350dc620e61ae2554978b62ab3532dc10bd9/projects/aqlprofile/linux/soc21_enum.h"]
+  - original_path: "tinygrad/runtime/autogen/am/soc_12.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright 2023 Advanced Micro Devices, Inc."]
+    original_license: "Generated from inputs with: MIT (file notice)"
+    local_destination: null
+    modification_summary: "Generated reference; no import. Carry applicable input notices into any future port."
+    generator_sources: ["https://raw.githubusercontent.com/ROCm/rocm-systems/cccc350dc620e61ae2554978b62ab3532dc10bd9/projects/aqlprofile/linux/soc24_enum.h"]
+  - original_path: "tinygrad/runtime/autogen/am/soc_9.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright (C) 2017  Advanced Micro Devices, Inc."]
+    original_license: "Generated from inputs with: MIT (file notice)"
+    local_destination: null
+    modification_summary: "Generated reference; no import. Carry applicable input notices into any future port."
+    generator_sources: ["https://raw.githubusercontent.com/ROCm/rocm-systems/cccc350dc620e61ae2554978b62ab3532dc10bd9/projects/aqlprofile/linux/vega10_enum.h"]
+  - original_path: "tinygrad/runtime/autogen/am/vega_offsets.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright (C) 2018  Advanced Micro Devices, Inc."]
+    original_license: "Generated from inputs with: MIT (file notice)"
+    local_destination: null
+    modification_summary: "Generated reference; no import. Carry applicable input notices into any future port."
+    generator_sources: ["https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/vega20_ip_offset.h"]
+  - original_path: "tinygrad/runtime/autogen/amd/__init__.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp"]
+    original_license: "MIT (tinygrad repository notice)"
+    local_destination: null
+    modification_summary: "Reviewed as reference; no import."
+  - original_path: "tinygrad/runtime/autogen/amd/cdna/__init__.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp"]
+    original_license: "MIT (tinygrad repository notice)"
+    local_destination: null
+    modification_summary: "Reviewed as reference; no import."
+  - original_path: "tinygrad/runtime/autogen/amd/cdna/enum.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright (c) 2025 Advanced Micro Devices, Inc., or its affiliates."]
+    original_license: "Generated from inputs with: MIT (file notice)"
+    local_destination: null
+    modification_summary: "Generated reference; no import. Carry applicable input notices into any future port."
+    generator_sources: ["https://gpuopen.com/download/AMD_GPU_MR_ISA_XML_2025_09_05.zip#amdgpu_isa_cdna4.xml"]
+  - original_path: "tinygrad/runtime/autogen/amd/cdna/ins.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright (c) 2025 Advanced Micro Devices, Inc., or its affiliates."]
+    original_license: "Generated from inputs with: MIT (file notice)"
+    local_destination: null
+    modification_summary: "Generated reference; no import. Carry applicable input notices into any future port."
+    generator_sources: ["https://gpuopen.com/download/AMD_GPU_MR_ISA_XML_2025_09_05.zip#amdgpu_isa_cdna4.xml"]
+  - original_path: "tinygrad/runtime/autogen/amd/cdna/operands.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright (c) 2025 Advanced Micro Devices, Inc., or its affiliates."]
+    original_license: "Generated from inputs with: MIT (file notice)"
+    local_destination: null
+    modification_summary: "Generated reference; no import. Carry applicable input notices into any future port."
+    generator_sources: ["https://gpuopen.com/download/AMD_GPU_MR_ISA_XML_2025_09_05.zip#amdgpu_isa_cdna4.xml"]
+  - original_path: "tinygrad/runtime/autogen/amd/cdna/str_pcode.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright (c) 2025 Advanced Micro Devices, Inc., or its affiliates.", "© 2024 Advanced Micro Devices, Inc."]
+    original_license: "Generated from inputs with: MIT (file notice), AMD Specification Agreement (reference-use terms; restricts duplication and redistribution)"
+    local_destination: null
+    modification_summary: "PDF-derived pseudocode; AMD Specification Agreement applies to source PDFs. Audit only."
+    generator_sources: ["https://gpuopen.com/download/AMD_GPU_MR_ISA_XML_2025_09_05.zip#amdgpu_isa_cdna4.xml", "https://www.amd.com/content/dam/amd/en/documents/instinct-tech-docs/instruction-set-architectures/amd-instinct-cdna4-instruction-set-architecture.pdf"]
+  - original_path: "tinygrad/runtime/autogen/amd/common.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright (c) 2025 Advanced Micro Devices, Inc., or its affiliates."]
+    original_license: "Generated from inputs with: MIT (file notice)"
+    local_destination: null
+    modification_summary: "Generated reference; no import. Carry applicable input notices into any future port."
+    generator_sources: ["https://gpuopen.com/download/AMD_GPU_MR_ISA_XML_2025_09_05.zip#amdgpu_isa_cdna4.xml", "https://gpuopen.com/download/AMD_GPU_MR_ISA_XML_2025_09_05.zip#amdgpu_isa_rdna3_5.xml", "https://gpuopen.com/download/AMD_GPU_MR_ISA_XML_2025_09_05.zip#amdgpu_isa_rdna4.xml"]
+  - original_path: "tinygrad/runtime/autogen/amd/rdna3/__init__.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp"]
+    original_license: "MIT (tinygrad repository notice)"
+    local_destination: null
+    modification_summary: "Reviewed as reference; no import."
+  - original_path: "tinygrad/runtime/autogen/amd/rdna3/enum.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright (c) 2025 Advanced Micro Devices, Inc., or its affiliates."]
+    original_license: "Generated from inputs with: MIT (file notice)"
+    local_destination: null
+    modification_summary: "Generated reference; no import. Carry applicable input notices into any future port."
+    generator_sources: ["https://gpuopen.com/download/AMD_GPU_MR_ISA_XML_2025_09_05.zip#amdgpu_isa_rdna3_5.xml"]
+  - original_path: "tinygrad/runtime/autogen/amd/rdna3/ins.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright (c) 2025 Advanced Micro Devices, Inc., or its affiliates."]
+    original_license: "Generated from inputs with: MIT (file notice)"
+    local_destination: null
+    modification_summary: "Generated reference; no import. Carry applicable input notices into any future port."
+    generator_sources: ["https://gpuopen.com/download/AMD_GPU_MR_ISA_XML_2025_09_05.zip#amdgpu_isa_rdna3_5.xml"]
+  - original_path: "tinygrad/runtime/autogen/amd/rdna3/operands.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright (c) 2025 Advanced Micro Devices, Inc., or its affiliates."]
+    original_license: "Generated from inputs with: MIT (file notice)"
+    local_destination: null
+    modification_summary: "Generated reference; no import. Carry applicable input notices into any future port."
+    generator_sources: ["https://gpuopen.com/download/AMD_GPU_MR_ISA_XML_2025_09_05.zip#amdgpu_isa_rdna3_5.xml"]
+  - original_path: "tinygrad/runtime/autogen/amd/rdna3/str_pcode.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright (c) 2025 Advanced Micro Devices, Inc., or its affiliates.", "© 2018-2022 Advanced Micro Devices, Inc. All rights reserved."]
+    original_license: "Generated from inputs with: MIT (file notice), AMD Specification Agreement (reference-use terms; restricts duplication and redistribution)"
+    local_destination: null
+    modification_summary: "PDF-derived pseudocode; AMD Specification Agreement applies to source PDFs. Audit only."
+    generator_sources: ["https://gpuopen.com/download/AMD_GPU_MR_ISA_XML_2025_09_05.zip#amdgpu_isa_rdna3_5.xml", "https://gpuopen.com/download/rdna35_instruction_set_architecture.pdf"]
+  - original_path: "tinygrad/runtime/autogen/amd/rdna4/__init__.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp"]
+    original_license: "MIT (tinygrad repository notice)"
+    local_destination: null
+    modification_summary: "Reviewed as reference; no import."
+  - original_path: "tinygrad/runtime/autogen/amd/rdna4/enum.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright (c) 2025 Advanced Micro Devices, Inc., or its affiliates."]
+    original_license: "Generated from inputs with: MIT (file notice)"
+    local_destination: null
+    modification_summary: "Generated reference; no import. Carry applicable input notices into any future port."
+    generator_sources: ["https://gpuopen.com/download/AMD_GPU_MR_ISA_XML_2025_09_05.zip#amdgpu_isa_rdna4.xml"]
+  - original_path: "tinygrad/runtime/autogen/amd/rdna4/ins.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright (c) 2025 Advanced Micro Devices, Inc., or its affiliates."]
+    original_license: "Generated from inputs with: MIT (file notice)"
+    local_destination: null
+    modification_summary: "Generated reference; no import. Carry applicable input notices into any future port."
+    generator_sources: ["https://gpuopen.com/download/AMD_GPU_MR_ISA_XML_2025_09_05.zip#amdgpu_isa_rdna4.xml"]
+  - original_path: "tinygrad/runtime/autogen/amd/rdna4/operands.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright (c) 2025 Advanced Micro Devices, Inc., or its affiliates."]
+    original_license: "Generated from inputs with: MIT (file notice)"
+    local_destination: null
+    modification_summary: "Generated reference; no import. Carry applicable input notices into any future port."
+    generator_sources: ["https://gpuopen.com/download/AMD_GPU_MR_ISA_XML_2025_09_05.zip#amdgpu_isa_rdna4.xml"]
+  - original_path: "tinygrad/runtime/autogen/amd/rdna4/str_pcode.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright (c) 2025 Advanced Micro Devices, Inc., or its affiliates.", "© 2018-2024 Advanced Micro Devices, Inc. All rights reserved."]
+    original_license: "Generated from inputs with: MIT (file notice), AMD Specification Agreement (reference-use terms; restricts duplication and redistribution)"
+    local_destination: null
+    modification_summary: "PDF-derived pseudocode; AMD Specification Agreement applies to source PDFs. Audit only."
+    generator_sources: ["https://gpuopen.com/download/AMD_GPU_MR_ISA_XML_2025_09_05.zip#amdgpu_isa_rdna4.xml", "https://gpuopen.com/download/rdna4-instruction-set-architecture.pdf"]
+  - original_path: "tinygrad/runtime/autogen/amd_gpu.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright (c) 2014-2020, Advanced Micro Devices, Inc. All rights reserved.", "Copyright 2019 Advanced Micro Devices, Inc.", "Copyright 2021 Advanced Micro Devices, Inc.", "Copyright (C) 2019  Advanced Micro Devices, Inc."]
+    original_license: "Generated from inputs with: NCSA, MIT (file notice)"
+    local_destination: null
+    modification_summary: "Generated reference; no import. Carry applicable input notices into any future port."
+    generator_sources: ["extra/hip_gpu_driver/sdma_registers.h", "extra/hip_gpu_driver/nvd.h", "extra/hip_gpu_driver/gc_11_0_0_offset.h", "extra/hip_gpu_driver/sienna_cichlid_ip_offset.h"]
+  - original_path: "tinygrad/runtime/autogen/amdgpu_drm.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright 2000 Precision Insight, Inc., Cedar Park, Texas.", "Copyright 2000 VA Linux Systems, Inc., Fremont, California.", "Copyright 2002 Tungsten Graphics, Inc., Cedar Park, Texas.", "Copyright 2014 Advanced Micro Devices, Inc.", "Copyright 1999 Precision Insight, Inc., Cedar Park, Texas.", "Copyright 2000 VA Linux Systems, Inc., Sunnyvale, California."]
+    original_license: "Generated from inputs with: MIT (file notice)"
+    local_destination: null
+    modification_summary: "Generated reference; no import. Carry applicable input notices into any future port."
+    generator_sources: ["extra/hip_gpu_driver/amdgpu_drm.h", "/usr/include/drm/drm.h (generator system header, exact version unpinned)"]
+  - original_path: "tinygrad/runtime/autogen/amdgpu_kd.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp"]
+    original_license: "Generated from inputs with: Apache-2.0 WITH LLVM-exception"
+    local_destination: null
+    modification_summary: "Generated reference; no import. Carry applicable input notices into any future port."
+    generator_sources: ["https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-20.1.8/llvm/include/llvm/Support/AMDHSAKernelDescriptor.h"]
+  - original_path: "tinygrad/runtime/autogen/hsa.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright (c) 2014-2020, Advanced Micro Devices, Inc. All rights reserved.", "Copyright (c) 2014-2025, Advanced Micro Devices, Inc. All rights reserved.", "Copyright (c) 2017-2020, Advanced Micro Devices, Inc. All rights reserved."]
+    original_license: "Generated from inputs with: NCSA"
+    local_destination: null
+    modification_summary: "Generated reference; no import. Carry applicable input notices into any future port."
+    generator_sources: ["https://raw.githubusercontent.com/ROCm/rocm-systems/refs/tags/rocm-7.1.1/projects/rocr-runtime/runtime/hsa-runtime/core/inc/registers.h", "https://raw.githubusercontent.com/ROCm/rocm-systems/refs/tags/rocm-7.1.1/projects/rocr-runtime/runtime/hsa-runtime/inc/hsa.h", "https://raw.githubusercontent.com/ROCm/rocm-systems/refs/tags/rocm-7.1.1/projects/rocr-runtime/runtime/hsa-runtime/inc/hsa_ext_amd.h", "https://raw.githubusercontent.com/ROCm/rocm-systems/refs/tags/rocm-7.1.1/projects/rocr-runtime/runtime/hsa-runtime/inc/amd_hsa_signal.h", "https://raw.githubusercontent.com/ROCm/rocm-systems/refs/tags/rocm-7.1.1/projects/rocr-runtime/runtime/hsa-runtime/inc/amd_hsa_queue.h", "https://raw.githubusercontent.com/ROCm/rocm-systems/refs/tags/rocm-7.1.1/projects/rocr-runtime/runtime/hsa-runtime/inc/amd_hsa_kernel_code.h", "https://raw.githubusercontent.com/ROCm/rocm-systems/refs/tags/rocm-7.1.1/projects/rocr-runtime/runtime/hsa-runtime/inc/hsa_ext_finalize.h", "https://raw.githubusercontent.com/ROCm/rocm-systems/refs/tags/rocm-7.1.1/projects/rocr-runtime/runtime/hsa-runtime/inc/hsa_ext_image.h", "https://raw.githubusercontent.com/ROCm/rocm-systems/refs/tags/rocm-7.1.1/projects/rocr-runtime/runtime/hsa-runtime/inc/hsa_ven_amd_aqlprofile.h"]
+  - original_path: "tinygrad/runtime/autogen/kfd.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright 2014 Advanced Micro Devices, Inc."]
+    original_license: "Generated from inputs with: MIT (file notice)"
+    local_destination: null
+    modification_summary: "Generated reference; no import. Carry applicable input notices into any future port."
+    generator_sources: ["extra/hip_gpu_driver/kfd_ioctl.h"]
+  - original_path: "tinygrad/runtime/autogen/rocprof.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright (c) 2024-2025 Advanced Micro Devices, Inc. All rights reserved."]
+    original_license: "Generated from inputs with: MIT (file notice)"
+    local_destination: null
+    modification_summary: "Generated reference; no import. Carry applicable input notices into any future port."
+    generator_sources: ["https://raw.githubusercontent.com/ROCm/rocprof-trace-decoder/dd0485100971522cc4cd8ae136bdda431061a04d/include/rocprof_trace_decoder.h", "https://raw.githubusercontent.com/ROCm/rocprof-trace-decoder/dd0485100971522cc4cd8ae136bdda431061a04d/include/trace_decoder_instrument.h", "https://raw.githubusercontent.com/ROCm/rocprof-trace-decoder/dd0485100971522cc4cd8ae136bdda431061a04d/include/trace_decoder_types.h"]
+  - original_path: "tinygrad/runtime/autogen/sqtt.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp", "Copyright 2020 Advanced Micro Devices, Inc.", "Copyright 2020 Valve Corporation"]
+    original_license: "Generated from inputs with: MIT"
+    local_destination: null
+    modification_summary: "Generated reference; no import. Carry applicable input notices into any future port."
+    generator_sources: ["extra/sqtt/sqtt.h"]
+  - original_path: "tinygrad/runtime/ops_amd.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp"]
+    original_license: "MIT (tinygrad repository notice)"
+    local_destination: null
+    modification_summary: "Reviewed as reference; no import."
+  - original_path: "tinygrad/runtime/support/am/__init__.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp"]
+    original_license: "MIT (tinygrad repository notice)"
+    local_destination: null
+    modification_summary: "P6 deferred; audit only."
+  - original_path: "tinygrad/runtime/support/am/amdev.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp"]
+    original_license: "MIT (tinygrad repository notice)"
+    local_destination: null
+    modification_summary: "P6 deferred; audit only."
+  - original_path: "tinygrad/runtime/support/am/ip.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp"]
+    original_license: "MIT (tinygrad repository notice)"
+    local_destination: null
+    modification_summary: "P6 deferred; audit only."
+  - original_path: "tinygrad/runtime/support/amd.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp"]
+    original_license: "MIT (tinygrad repository notice)"
+    local_destination: null
+    modification_summary: "Reviewed as reference; no import."
+  - original_path: "tinygrad/runtime/support/system.py"
+    original_copyright: ["Copyright (c) 2024, the tiny corp"]
+    original_license: "MIT (tinygrad repository notice)"
+    local_destination: null
+    modification_summary: "Reviewed as reference; no import."
+  - original_path: "tinygrad/runtime/support/hcq.py"
+    upstream_commit: "90bc41a5b331f030ca06947f26da4fd8726077f2"
+    original_copyright: ["Copyright (c) 2024, the tiny corp"]
+    original_license: "MIT (repository notice at historical pin)"
+    local_destination: null
+    modification_summary: "Reviewed at parent of removal commit 98807603d17e1041f6e2a0065e6bf018f658bd72; folded into system.py at primary pin."
+generator_inputs:
+  - original_path: "/usr/include/drm/drm.h (generator system header, exact version unpinned)"
+    original_copyright: ["Copyright 1999 Precision Insight, Inc., Cedar Park, Texas.", "Copyright 2000 VA Linux Systems, Inc., Sunnyvale, California."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Notice and hash refer to the audit host header; the generator leaves its system header version unpinned."
+    sha256: "f9eadbfa0f9e1aeacc27f5c931ca3bd7b46974dbad817cd02fe601ccb5cdf08d"
+  - original_path: "extra/amdpci/headers/amdgpu_doorbell.h"
+    original_copyright: ["Copyright 2018 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "dffd9c89f6a7c95ec497cd31d0e6a3db751712fff6c531fe1cab22816c21e949"
+  - original_path: "extra/amdpci/headers/amdgpu_irq.h"
+    original_copyright: ["Copyright 2014 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "32f44f92e4d563ae8a662334a1d96dbe48f9e0b373700f8475280266bfcad6bd"
+  - original_path: "extra/amdpci/headers/amdgpu_psp.h"
+    original_copyright: ["Copyright 2016 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "f5367439b078a8e46a104fa11b469350d5108ca3bd5c295a132bdaf070e433fd"
+  - original_path: "extra/amdpci/headers/amdgpu_smu.h"
+    original_copyright: ["Copyright 2019 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "4573855bc5511243fae0b96b362f34b46babb45bd5423553c91f79d94fcb1243"
+  - original_path: "extra/amdpci/headers/amdgpu_ucode.h"
+    original_copyright: ["Copyright 2012 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "741b622250c954c1c59b6c19ab638dca4236650796b21882581c31d7a9010967"
+  - original_path: "extra/amdpci/headers/amdgpu_vm.h"
+    original_copyright: ["Copyright 2016 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "8f1547acb5b7a9f7f20b1e2b03dd68479beb60aa7f2926e287c13fd541c12290"
+  - original_path: "extra/amdpci/headers/discovery.h"
+    original_copyright: ["Copyright 2018 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "53dcd9c316b1d1d98ff57cf1b2889a4cbb804c92621d1174d759d8c7cb8efaa4"
+  - original_path: "extra/amdpci/headers/psp_gfx_if.h"
+    original_copyright: ["Copyright 2017 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "71e86fbc2057cf0d9a704dd3ad5aadb1661f1a96df48fd033aa6b09c1bd5ae15"
+  - original_path: "extra/amdpci/headers/v11_structs.h"
+    original_copyright: ["Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "d54ab6ea03fc382659e09bf3c357f988d0efb404b5d860844c2c88dfa42a6730"
+  - original_path: "extra/amdpci/headers/v12_structs.h"
+    original_copyright: ["Copyright 2023 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "e3c687d7c727cb488996e04540b038eb62bdb89948dfd05509d85dcac0a78c7d"
+  - original_path: "extra/hip_gpu_driver/amdgpu_drm.h"
+    original_copyright: ["Copyright 2000 Precision Insight, Inc., Cedar Park, Texas.", "Copyright 2000 VA Linux Systems, Inc., Fremont, California.", "Copyright 2002 Tungsten Graphics, Inc., Cedar Park, Texas.", "Copyright 2014 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "3efa26de285a7ad2155fcbfda1862570d5cc70383624f4529b333d66735f92af"
+  - original_path: "extra/hip_gpu_driver/gc_10_3_0_offset.h"
+    original_copyright: ["Copyright (C) 2019  Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "a2753522ec060283230c6c8ab8737ca331a147f8cd96a317f4b48eb8dcb6e533"
+  - original_path: "extra/hip_gpu_driver/gc_11_0_0_offset.h"
+    original_copyright: ["Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "a2394677509a3415a9e6307d876cae9cd654a99275ab40b3027d983da26801f2"
+  - original_path: "extra/hip_gpu_driver/kfd_ioctl.h"
+    original_copyright: ["Copyright 2014 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "d927d7f5fd24023ac4bae8e2a6bc82ea0158ada76d768ce1484e904ad0190d61"
+  - original_path: "extra/hip_gpu_driver/kfd_pm4_headers_ai.h"
+    original_copyright: ["Copyright 2016-2022 Advanced Micro Devices, Inc."]
+    original_license: "GPL-2.0 OR MIT"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "78ccf018aadf80d833ba5e2ebfa670a96d25bb42dbfd670289cdfdf93ab55914"
+  - original_path: "extra/hip_gpu_driver/navi10_sdma_pkt_open.h"
+    original_copyright: ["Copyright (C) 2019  Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "ff093a7c887625f20b21c2e64ee1f464d942c6da36e145cf69e1e9f530d3e01d"
+  - original_path: "extra/hip_gpu_driver/nvd.h"
+    original_copyright: ["Copyright 2019 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "f65a105dfceff3bc03b3e02ac52ed18586586a5866135170a3239ec77fbe29c8"
+  - original_path: "extra/hip_gpu_driver/sdma_registers.h"
+    original_copyright: ["Copyright (c) 2014-2020, Advanced Micro Devices, Inc. All rights reserved."]
+    original_license: "NCSA"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "de3d8f00a9cf766542bc18de63d4b45cbeaafe9b5d63fcc53b53746e1af99216"
+  - original_path: "extra/hip_gpu_driver/sdma_v6_0_0_pkt_open.h"
+    original_copyright: ["Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "0de8b070de8c27f12dc0ceb5089ee7a2aff7e183e896e684684f4b744b1ff4ac"
+  - original_path: "extra/hip_gpu_driver/sienna_cichlid_ip_offset.h"
+    original_copyright: ["Copyright (C) 2019  Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "27ce382f43a5df3fffdfb5abdaafc85dc8beb940f68e6b10f52f5731068f3bbd"
+  - original_path: "extra/hip_gpu_driver/soc15d.h"
+    original_copyright: ["Copyright 2014 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "45426641c204f06f54951174ac02a58c9bd49f7b0a7c822eaf984668ba3b8457"
+  - original_path: "extra/hip_gpu_driver/soc21_enum.h"
+    original_copyright: ["Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "38180a3a0b49d4cb1f3ced4df45e0d2fb1963fb928d8ec6ed5eb4ed9c9c42099"
+  - original_path: "extra/hip_gpu_driver/vega10_sdma_pkt_open.h"
+    original_copyright: ["Copyright (C) 2016  Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "67b76881b8dac15c02e073f6a9a7d8970ce9a5a03c52949d46198dbb06a24168"
+  - original_path: "extra/sqtt/sqtt.h"
+    original_copyright: ["Copyright 2020 Advanced Micro Devices, Inc.", "Copyright 2020 Valve Corporation"]
+    original_license: "MIT"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "4dd0cda9ac05096391640bad94760427268e7d9a927213cb9b6017f488dc0cb4"
+  - original_path: "https://gpuopen.com/download/AMD_GPU_MR_ISA_XML_2025_09_05.zip#amdgpu_isa_cdna4.xml"
+    original_copyright: ["Copyright (c) 2025 Advanced Micro Devices, Inc., or its affiliates."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "f432b8f74664e4583bd9aa19ec7b0421dbc5188b18b3214bea153c489fe57051"
+  - original_path: "https://gpuopen.com/download/AMD_GPU_MR_ISA_XML_2025_09_05.zip#amdgpu_isa_rdna3_5.xml"
+    original_copyright: ["Copyright (c) 2025 Advanced Micro Devices, Inc., or its affiliates."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "3d8fae5f0d7098f9333fb165279832ebe48d2f448154123fc0fcb5590a9797e7"
+  - original_path: "https://gpuopen.com/download/AMD_GPU_MR_ISA_XML_2025_09_05.zip#amdgpu_isa_rdna4.xml"
+    original_copyright: ["Copyright (c) 2025 Advanced Micro Devices, Inc., or its affiliates."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "6b0831a4ebc731ff1ab5c3f3e9abdbab95bc13f8c2ee1fb65bbd67fb7d8e9efd"
+  - original_path: "https://gpuopen.com/download/rdna35_instruction_set_architecture.pdf"
+    original_copyright: ["© 2018-2022 Advanced Micro Devices, Inc. All rights reserved."]
+    original_license: "AMD Specification Agreement (reference-use terms; restricts duplication and redistribution)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+  - original_path: "https://gpuopen.com/download/rdna4-instruction-set-architecture.pdf"
+    original_copyright: ["© 2018-2024 Advanced Micro Devices, Inc. All rights reserved."]
+    original_license: "AMD Specification Agreement (reference-use terms; restricts duplication and redistribution)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/amdgpu/amdgpu_virt.h"
+    original_copyright: ["Copyright 2016 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "ab847cce2d3b4f31edbe631324703b3b383d8c8589a260dda28b467d75d6a520"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/amdgpu/mxgpu_nv.h"
+    original_copyright: ["Copyright 2014 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "dcdf1d4cb1bcde30d7b60a19d4db72780c81c806b8722f28384e4b9ba0389cb7"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/amdgpu/navi10_sdma_pkt_open.h"
+    original_copyright: ["Copyright (C) 2019  Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "ff093a7c887625f20b21c2e64ee1f464d942c6da36e145cf69e1e9f530d3e01d"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/amdgpu/nvd.h"
+    original_copyright: ["Copyright 2019 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "0a4de0b61f8be33d83e7dc1af4b96370898af36d211f296daf018e72820ea0eb"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/amdgpu/sdma_v6_0_0_pkt_open.h"
+    original_copyright: ["Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "d01f73f53b8bf9f287880f07b6287b4d9522494b0fa57fb33ea92c93a8623dbe"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/amdgpu/soc15d.h"
+    original_copyright: ["Copyright 2014 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "f39adef602b90ac33036d15a7710e51242ec822f826e8a9823ab466a493325f1"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/amdgpu/vega10_sdma_pkt_open.h"
+    original_copyright: ["Copyright (C) 2016  Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "67b76881b8dac15c02e073f6a9a7d8970ce9a5a03c52949d46198dbb06a24168"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/amdkfd/kfd_pm4_headers_ai.h"
+    original_copyright: ["Copyright 2016-2022 Advanced Micro Devices, Inc."]
+    original_license: "GPL-2.0 OR MIT"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "4f86997f9ff9ff92a7b38232bf5ff69519bfc5cebdbb28e353c89193bab9e8b2"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/amdkfd/soc15_int.h"
+    original_copyright: ["Copyright 2016-2018 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "6d4859be98b04f153b817cdebb0da26f7bda3fa6daffac8c5621350793ab5fa7"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/gc/gc_11_0_0_offset.h"
+    original_copyright: ["Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "a2394677509a3415a9e6307d876cae9cd654a99275ab40b3027d983da26801f2"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/gc/gc_11_0_0_sh_mask.h"
+    original_copyright: ["Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "83dd0060886da2927e3f722b992af208e4d41999b0740123a770a6561f060c94"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/gc/gc_11_0_3_offset.h"
+    original_copyright: ["Copyright 2022 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "6e6d73edf8df87e37f01a2ad1545911a5002de2f9e9f994d7038bce13b8b864c"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/gc/gc_11_0_3_sh_mask.h"
+    original_copyright: ["Copyright 2022 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "11e8744a899a2132918ad173ecff16b8a2c82c82e710194e6cecfb2684619291"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/gc/gc_11_5_0_offset.h"
+    original_copyright: ["Copyright 2023 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "436b2cca3cdd14f5d2cc02b1a3fee13a32d1f59d0c3c7545e35aa20aa59c9b21"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/gc/gc_11_5_0_sh_mask.h"
+    original_copyright: ["Copyright 2023 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "067bb46e42f04b3215009c14a6a912b13a89b4c6188f6acd5e3356e10a7c69d2"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/gc/gc_12_0_0_offset.h"
+    original_copyright: ["Copyright 2023 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "f8d6635bda0624f5c4d5a2690c41cbd17ae92e24cde1203d69cc314860011e93"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/gc/gc_12_0_0_sh_mask.h"
+    original_copyright: ["Copyright 2023 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "571b966b6b65668522cceab66ea4addab6ed5c6599e3dbfbc1ea6308b9cee339"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/gc/gc_9_4_3_offset.h"
+    original_copyright: ["Copyright 2022 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "dd6b804a3c5ff085201d26a21ad7eee181b4a77c34467936785f875f6df173dd"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/gc/gc_9_4_3_sh_mask.h"
+    original_copyright: ["Copyright 2022 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "8ee3fb2c721703a1643c118502e2900bd622b4d8d287103bd53922f92d35611b"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/hdp/hdp_4_4_2_offset.h"
+    original_copyright: ["Copyright 2022 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "30fd681586b3b09e10683c72c9a6334d384791cc64c92945555da0afe76dfbbf"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/hdp/hdp_4_4_2_sh_mask.h"
+    original_copyright: ["Copyright 2022 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "2ae5a0f2f430c03b695500e3437e46378e96c27eec4ef9c516b692ad1bf6c763"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/hdp/hdp_6_0_0_offset.h"
+    original_copyright: ["Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "806a2c1cc80813d22b9ec25da9af8ca9d4a7eb7c0fc5ec0f62d1ea25ae256c72"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/hdp/hdp_6_0_0_sh_mask.h"
+    original_copyright: ["Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "c54f8f680b68941ee74445dbb438c2958ba97629e3be7d630219cac6b9067fd6"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/hdp/hdp_7_0_0_offset.h"
+    original_copyright: ["Copyright 2023 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "c99ba83c9ef40404792bbae31f13cadd9b50e9b548d5a823fa31c2c01faf4562"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/hdp/hdp_7_0_0_sh_mask.h"
+    original_copyright: ["Copyright 2023 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "68b837f44a46dc7e37028c167f4995534d42203f35ff3a899c7a14db2272a8e4"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_1_8_0_offset.h"
+    original_copyright: ["Copyright 2022 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "0bdedfa154fbcc4302051314e9c2feb36cc8c05201f6e5643a3951ee406bc503"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_1_8_0_sh_mask.h"
+    original_copyright: ["Copyright 2022 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "0163a0413e0d0044586c59a8006b5af1d42fbf6904678732ce5aff8abd06fa8e"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_3_0_0_offset.h"
+    original_copyright: ["Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "b0ddff6c2f9f36ce4708d5a6ad3e66c4b8ce565cb68a141323f4556ce6f5315c"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_3_0_0_sh_mask.h"
+    original_copyright: ["Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "698478e5ecacad56385ccb1206ded5496f5983d28ce2f637e94fd84e757760c2"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_3_0_1_offset.h"
+    original_copyright: ["Copyright 2022 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "4789eae398f91beb7a59c3a23b1938dd1423ffb78e6bcf6ae84d35dc961a9cb2"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_3_0_1_sh_mask.h"
+    original_copyright: ["Copyright 2022 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "55e179a3a3f2d96210ef1555020aa7f40f41eda224841c0d408e0dd461457833"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_3_0_2_offset.h"
+    original_copyright: ["Copyright 2022 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "8102e67b83055cea8afedbb3b8dcfa7439b2e661e54889ea8eab94875ec32e40"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_3_0_2_sh_mask.h"
+    original_copyright: ["Copyright 2022 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "f02b608a0006b3354ca446b7022348c0154b72d318bcc25032eaf14776c7f102"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_3_3_0_offset.h"
+    original_copyright: ["Copyright 2023 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "774bcf82d1e431d0b9e8b569c00e4422310ded35b746bfb68782c373854e1163"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_3_3_0_sh_mask.h"
+    original_copyright: ["Copyright 2023 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "66a54a6d29c38520d0653720373c4484440479667b92635972805bf584f342e1"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_4_1_0_offset.h"
+    original_copyright: ["Copyright 2023 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "9283a2d779726fa78878a65e6c0c6db9e58e7c51084964b54abcd0b27933a947"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_4_1_0_sh_mask.h"
+    original_copyright: ["Copyright 2023 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "cb6403edb74eb7d62676a1413e4959ed30f6097a52cdea0beb570b4c9f9b425c"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mp/mp_11_0_offset.h"
+    original_copyright: ["Copyright (C) 2018  Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "085538cc9ae20027564682395fd3958dab2553fdf739c101d294f42fd4b63df7"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mp/mp_11_0_sh_mask.h"
+    original_copyright: ["Copyright (C) 2018  Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "9f6e5f556511d3b1bf3d27595fbb3a8416a88170af3aa7fbcf56627d67cd7a5c"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mp/mp_13_0_0_offset.h"
+    original_copyright: ["Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "4a13a703b649d4f323928c00e57de91571f4aea087c60c93d90353054a513d51"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mp/mp_13_0_0_sh_mask.h"
+    original_copyright: ["Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "2d14c396ade643b421dd1d8918bc5eaf46f01a61bf502c92d0c003398f5c7d7e"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mp/mp_14_0_2_offset.h"
+    original_copyright: ["Copyright 2023 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "cc3e0abcbc3c5cd2555f94f74170d80da9a0d386cb141f348d519eb1c8da347b"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/mp/mp_14_0_2_sh_mask.h"
+    original_copyright: ["Copyright 2023 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "b572ef6a94cea9dbae838e21798496610376e5c6a323ce221b29d70891b55d60"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/nbif/nbif_6_3_1_offset.h"
+    original_copyright: ["Copyright 2023 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "ab0c94329d8a3f5d0ffe3ddaab61889f9ae8ceb5b0faa2256c5891ad5fc8b6c2"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/nbif/nbif_6_3_1_sh_mask.h"
+    original_copyright: ["Copyright 2023 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "91f42e3c371dec7700f8915590ba72ae64beccd199754573ceb11fc4a48095a0"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/nbio/nbio_4_3_0_offset.h"
+    original_copyright: ["Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "8d76c511512e3a8e82ef527b6f528fba819dd00b351a9892dde61c8537247ca6"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/nbio/nbio_4_3_0_sh_mask.h"
+    original_copyright: ["Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "18df5043b0a75e29054a87b709236dbbf9002b9b28c459d468c8e465fd03f1db"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/nbio/nbio_7_11_0_offset.h"
+    original_copyright: ["Copyright 2023 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "cffa93c8ee49870ccd834c524ee3209bf4b886635743276098237209e41c54cc"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/nbio/nbio_7_11_0_sh_mask.h"
+    original_copyright: ["Copyright 2023 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "7ce3a0e7405094aa88a07d90c636f78cd946895608c5ba07f7a2cddf90e6f0f0"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/nbio/nbio_7_2_0_offset.h"
+    original_copyright: ["Copyright (C) 2020  Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "b27be322b67223c4e38addeedbbc5fa9612b869e266c023a54f784d45a49ae57"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/nbio/nbio_7_2_0_sh_mask.h"
+    original_copyright: ["Copyright (C) 2020  Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "8da0f07db36a44c631ba338b6a13da8894593af6e45b2a24018e02a0aad8f4a5"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/nbio/nbio_7_7_0_offset.h"
+    original_copyright: ["Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "288486768cfd3155fc0f48734f40f20fffeefb958b71219ce9f060432e34a274"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/nbio/nbio_7_7_0_sh_mask.h"
+    original_copyright: ["Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "3edf24742c095b76d5a504347e15431fc9ef285683d5876c4545c8d2764ece64"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/nbio/nbio_7_9_0_offset.h"
+    original_copyright: ["Copyright 2022 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "6e79be98995e520ac42926107b46c6a7efe9368d897159b433238035808fc547"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/nbio/nbio_7_9_0_sh_mask.h"
+    original_copyright: ["Copyright 2022 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "f149487f229828d7191f7b8a07625cef8e801df85454e73fa51803638d94506a"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/oss/osssys_4_4_2_offset.h"
+    original_copyright: ["Copyright 2022 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "fc725af35e5d6b718f43a2fb6384db2fdc7b50fe463b2a1ea20b6cd4c840286f"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/oss/osssys_4_4_2_sh_mask.h"
+    original_copyright: ["Copyright 2022 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "9b307f5d4a2ec61c9e6716940edab4acc85a0412a95513802bc4f97e7930ea73"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/oss/osssys_6_0_0_offset.h"
+    original_copyright: ["Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "f10bdeaba9c30c062b96e34cd0af04d9e234b3822e2f175153a70e2bd2503307"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/oss/osssys_6_0_0_sh_mask.h"
+    original_copyright: ["Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "68167e52369e0a00b30dd3bae62f7ffcf6bd1bd859aadc84b30c21b6b1ce7a16"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/oss/osssys_6_1_0_offset.h"
+    original_copyright: ["Copyright 2023 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "5e15bfd31c620e5377b6467821bb9988dec510f7f92bf5b4e20b6b8b7b631d69"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/oss/osssys_6_1_0_sh_mask.h"
+    original_copyright: ["Copyright 2023 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "e7e98fefce2e059c04cd6370776bc8b14628857fc96ef5dc77ae5d9a99a7668d"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/oss/osssys_7_0_0_offset.h"
+    original_copyright: ["Copyright 2023 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "450c3fb837c7a7150b79821b7258bcf9f7c53685a5ea7532c1d55cf9baecd7a5"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/oss/osssys_7_0_0_sh_mask.h"
+    original_copyright: ["Copyright 2023 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "f0e34a47158375862f1e4a7f4e23f6353d618884cc3ddff24dac3ee01b47494a"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/sdma/sdma_4_4_2_offset.h"
+    original_copyright: ["Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "407529bb901c09c91ba048902b4b830071dd87b5aa2275e9eec5b615d2732d8c"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/asic_reg/sdma/sdma_4_4_2_sh_mask.h"
+    original_copyright: ["Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "4b5f41ff64639a5554ce380a40e7a872bab2a67505d8fca442d11ec09f153803"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/ivsrcid/gfx/irqsrcs_gfx_11_0_0.h"
+    original_copyright: ["Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "c1916f7b6f1d316dfec85f7b1e8fd5dd9a9a07ace348d50fe828ff41a4fa0678"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/ivsrcid/gfx/irqsrcs_gfx_12_0_0.h"
+    original_copyright: ["Copyright 2024 Advanced Micro Devices, Inc."]
+    original_license: "MIT"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "7fe639e1d1cc3e0808421413e011739411d6e00ac11cd3f84fdcd05393366a4d"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/ivsrcid/gfx/irqsrcs_gfx_9_0.h"
+    original_copyright: ["Copyright 2017 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "13e07aaaf33c04e23329eabe7deedd23a87bff9e350600f0673fbe1f287f6fea"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/ivsrcid/sdma0/irqsrcs_sdma0_4_0.h"
+    original_copyright: ["Copyright 2017 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "c0215fa8740e4f7a7bfe6708bd45ea07b860fe954091fd698b07a85569b44137"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/ivsrcid/sdma0/irqsrcs_sdma0_5_0.h"
+    original_copyright: ["Copyright 2018 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "5f2729a1f2a65e9d58f7f206c084b1db09d4cd7620f5553429d212a118a446a3"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/sienna_cichlid_ip_offset.h"
+    original_copyright: ["Copyright (C) 2019  Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "27ce382f43a5df3fffdfb5abdaafc85dc8beb940f68e6b10f52f5731068f3bbd"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/soc15_ih_clientid.h"
+    original_copyright: ["Copyright 2018 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "2dd2345bebcdaffb055620ba05dbdb577b26b694fce34744b4e3319eec236575"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/v9_structs.h"
+    original_copyright: ["Copyright 2012-2016 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "18f8e59e4cab35d579d2e3f9fc4eadffd81d518d586065de4d9d0ab4fcc131d7"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/include/vega20_ip_offset.h"
+    original_copyright: ["Copyright (C) 2018  Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "ec84ddd3db7ed243e65365cfdff3daacdaa9de3a1b960f43223e2c5050fa1b22"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu13_driver_if_v13_0_0.h"
+    original_copyright: ["Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "bf54808b8033b9a7cc5e568fbb3043394e5c31d8ff15962ef7a68f4f6c5a985b"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu13_driver_if_v13_0_6.h"
+    original_copyright: ["Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "0ed6e16d3c45c52ba4fd9c608e68c1dfcca54a069a3c7d7ab7271f9ffa4e2aca"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu14_driver_if_v14_0.h"
+    original_copyright: ["Copyright 2023 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "c2ffa9a87012f56cd420fec3823ad42a3dfc74d10800cc89446d3acbb57988bf"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu_v13_0_0_ppsmc.h"
+    original_copyright: ["Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "bd5e5dfb7e65cd6c985e13afd42e41ec2881aa923310a48e32a7179fc298fa38"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu_v13_0_12_pmfw.h"
+    original_copyright: ["Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "438710768ab9367762d65cd5141560dc5b3c4aa2577070d0974387c17f18345d"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu_v13_0_12_ppsmc.h"
+    original_copyright: ["Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "f172de9a614fc763c039b39a783f8b489c232b039d51be1def8df779a41b1d3f"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu_v13_0_6_pmfw.h"
+    original_copyright: ["Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "d6978ebf32855267413cc10cbbb79cfc624d68f2e778ae439fd3f7c1e11b0e3b"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu_v13_0_6_ppsmc.h"
+    original_copyright: ["Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "fafd7e7b3431b5886024ce060d51b610a332117ec7d938513ac72db28283a7dd"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu_v14_0_0_pmfw.h"
+    original_copyright: ["Copyright 2023 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "f0f94aa3243bcede2552f88d5ced298d3c5b06247bb32810a03472ce45534c04"
+  - original_path: "https://raw.githubusercontent.com/ROCm/ROCK-Kernel-Driver/33970e1351f5e511029602454979f3de7e22260f/drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu_v14_0_2_ppsmc.h"
+    original_copyright: ["Copyright 2023 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "11f4dde3566ed41941ed9f6e88cbc3284ed66dee3d598132a28a8936c5e9145c"
+  - original_path: "https://raw.githubusercontent.com/ROCm/rocm-systems/cccc350dc620e61ae2554978b62ab3532dc10bd9/projects/aqlprofile/linux/soc21_enum.h"
+    original_copyright: ["Copyright 2021 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "1fffd9b5ca3b93c765ecc029938e01fa8a99fef248ca4ecdfa7b8eb1710022bd"
+  - original_path: "https://raw.githubusercontent.com/ROCm/rocm-systems/cccc350dc620e61ae2554978b62ab3532dc10bd9/projects/aqlprofile/linux/soc24_enum.h"
+    original_copyright: ["Copyright 2023 Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "9c99179cbd98036da85c1b6c4f9718457fe2de25725fd72fa3dd42137dd750e5"
+  - original_path: "https://raw.githubusercontent.com/ROCm/rocm-systems/cccc350dc620e61ae2554978b62ab3532dc10bd9/projects/aqlprofile/linux/vega10_enum.h"
+    original_copyright: ["Copyright (C) 2017  Advanced Micro Devices, Inc."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "44bab293b76c977d9ef1c80433dc461b4f3e5efc1dd5339a2d86eb26981a2180"
+  - original_path: "https://raw.githubusercontent.com/ROCm/rocm-systems/cccc350dc620e61ae2554978b62ab3532dc10bd9/projects/rocprofiler-compute/src/rocprof_compute_soc/profile_configs/counter_defs.yaml"
+    original_copyright: ["Copyright (C) Advanced Micro Devices, Inc."]
+    original_license: "MIT (rocprofiler-compute project notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "cb2509f3b9bff405dc12d0681696907709ecc5948fd2740b284f8a0f4c4c30a1"
+    license_evidence: "https://raw.githubusercontent.com/ROCm/rocm-systems/cccc350dc620e61ae2554978b62ab3532dc10bd9/projects/rocprofiler-compute/LICENSE.md"
+  - original_path: "https://raw.githubusercontent.com/ROCm/rocm-systems/refs/tags/rocm-7.1.1/projects/rocr-runtime/runtime/hsa-runtime/core/inc/registers.h"
+    original_copyright: ["Copyright (c) 2014-2020, Advanced Micro Devices, Inc. All rights reserved."]
+    original_license: "NCSA"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "bf11347c0c2eb744a39040f087d79b84e701f9d875c4bff1b8685aa91cd093c4"
+  - original_path: "https://raw.githubusercontent.com/ROCm/rocm-systems/refs/tags/rocm-7.1.1/projects/rocr-runtime/runtime/hsa-runtime/inc/amd_hsa_kernel_code.h"
+    original_copyright: ["Copyright (c) 2014-2020, Advanced Micro Devices, Inc. All rights reserved."]
+    original_license: "NCSA"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "2f48b1fff5432fb96aa460d3c5ac0bccb2e8996adfa5ecdb508722f3911ff9d0"
+  - original_path: "https://raw.githubusercontent.com/ROCm/rocm-systems/refs/tags/rocm-7.1.1/projects/rocr-runtime/runtime/hsa-runtime/inc/amd_hsa_queue.h"
+    original_copyright: ["Copyright (c) 2014-2020, Advanced Micro Devices, Inc. All rights reserved."]
+    original_license: "NCSA"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "1f45345473ea2a02200748106a43f8aaf97568e11c8182a789684320008592e3"
+  - original_path: "https://raw.githubusercontent.com/ROCm/rocm-systems/refs/tags/rocm-7.1.1/projects/rocr-runtime/runtime/hsa-runtime/inc/amd_hsa_signal.h"
+    original_copyright: ["Copyright (c) 2014-2020, Advanced Micro Devices, Inc. All rights reserved."]
+    original_license: "NCSA"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "ba429b422e91fe370e4241ce8c8d934738b6e3c59b10c1eefd2370d76afe5020"
+  - original_path: "https://raw.githubusercontent.com/ROCm/rocm-systems/refs/tags/rocm-7.1.1/projects/rocr-runtime/runtime/hsa-runtime/inc/hsa.h"
+    original_copyright: ["Copyright (c) 2014-2020, Advanced Micro Devices, Inc. All rights reserved."]
+    original_license: "NCSA"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "f0dc5099a15c812cb6cdf33cf67ec35f1386be222a6d0f05896cfff16916e514"
+  - original_path: "https://raw.githubusercontent.com/ROCm/rocm-systems/refs/tags/rocm-7.1.1/projects/rocr-runtime/runtime/hsa-runtime/inc/hsa_ext_amd.h"
+    original_copyright: ["Copyright (c) 2014-2025, Advanced Micro Devices, Inc. All rights reserved."]
+    original_license: "NCSA"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "b15af4e0f20b05c60b8b219d15fd949c132c9d99bae96c48535e9b4ec69eacaa"
+  - original_path: "https://raw.githubusercontent.com/ROCm/rocm-systems/refs/tags/rocm-7.1.1/projects/rocr-runtime/runtime/hsa-runtime/inc/hsa_ext_finalize.h"
+    original_copyright: ["Copyright (c) 2014-2020, Advanced Micro Devices, Inc. All rights reserved."]
+    original_license: "NCSA"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "b2fd0065b0ccf81d7021d4377074cc96952d35a7103763e43a05fdd0866897fa"
+  - original_path: "https://raw.githubusercontent.com/ROCm/rocm-systems/refs/tags/rocm-7.1.1/projects/rocr-runtime/runtime/hsa-runtime/inc/hsa_ext_image.h"
+    original_copyright: ["Copyright (c) 2014-2020, Advanced Micro Devices, Inc. All rights reserved."]
+    original_license: "NCSA"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "0c52e6bf76790b4d2967886b2a501995e0f08d78a053b23620174ab974b7b71c"
+  - original_path: "https://raw.githubusercontent.com/ROCm/rocm-systems/refs/tags/rocm-7.1.1/projects/rocr-runtime/runtime/hsa-runtime/inc/hsa_ven_amd_aqlprofile.h"
+    original_copyright: ["Copyright (c) 2017-2020, Advanced Micro Devices, Inc. All rights reserved."]
+    original_license: "NCSA"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "92c842e7fa76ca600eda5327bffefb355d09dd3d7b3530457ba8f2317c40c9bc"
+  - original_path: "https://raw.githubusercontent.com/ROCm/rocprof-trace-decoder/dd0485100971522cc4cd8ae136bdda431061a04d/include/rocprof_trace_decoder.h"
+    original_copyright: ["Copyright (c) 2024-2025 Advanced Micro Devices, Inc. All rights reserved."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "ea7a70337f83c2a0a8dfcd23b9c9b51827cdfd685211a75e6dbb10d0d4396de2"
+  - original_path: "https://raw.githubusercontent.com/ROCm/rocprof-trace-decoder/dd0485100971522cc4cd8ae136bdda431061a04d/include/trace_decoder_instrument.h"
+    original_copyright: ["Copyright (c) 2024-2025 Advanced Micro Devices, Inc. All rights reserved."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "028c6967f84053dc1b68a565799550925590c62a699e06ac70726da89f2389d7"
+  - original_path: "https://raw.githubusercontent.com/ROCm/rocprof-trace-decoder/dd0485100971522cc4cd8ae136bdda431061a04d/include/trace_decoder_types.h"
+    original_copyright: ["Copyright (c) 2024-2025 Advanced Micro Devices, Inc. All rights reserved."]
+    original_license: "MIT (file notice)"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
+    sha256: "1d3896cde4e533fb21a3ef74d3978a021465b7b0a456f5e40cc023c68af061fa"
+  - original_path: "https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-20.1.8/llvm/include/llvm/Support/AMDHSAKernelDescriptor.h"
+    original_copyright: null
+    original_license: "Apache-2.0 WITH LLVM-exception"
+    local_destination: null
+    modification_summary: "LLVM 20.1.8 reference header; the generator uses llvm-config-20 and leaves the exact patch release unpinned."
+    sha256: "f5aa03627f1baa20b4f5535275447513902926a467f65de886d15c53214609d3"
+  - original_path: "https://www.amd.com/content/dam/amd/en/documents/instinct-tech-docs/instruction-set-architectures/amd-instinct-cdna4-instruction-set-architecture.pdf"
+    original_copyright: ["© 2024 Advanced Micro Devices, Inc."]
+    original_license: "AMD Specification Agreement (reference-use terms; restricts duplication and redistribution)"
+    local_destination: null
+    modification_summary: "Copyright and terms checked in AMD PDF front matter; no import."
+  - original_path: "linux-firmware@0a6871b19abf5d6e024b5d208b101ae53e7fa0de (SHA-256 digests only)"
+    original_copyright: null
+    original_license: "Firmware licensing varies by blob; generated output contains digests only"
+    local_destination: null
+    modification_summary: "Source evidence only; no import."
