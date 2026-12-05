@@ -27,6 +27,17 @@ void project_dense_rows(const DeviceTensor& w, const float* x, float* y,
     }
 }
 
+void project_dense_rows_decode_parity(const DeviceTensor& w, const float* x, float* y,
+                                      int tokens, int rows, int cols, hipStream_t stream) {
+    if (w.type == TensorType::F32 && rows == 512 && cols == 2560 && tokens > 1) {
+        for (int t = 0; t < tokens; ++t)
+            kernels::launch_gemv(w.type, w.ptr, x + size_t(t) * cols, y + size_t(t) * rows,
+                                 rows, cols, stream);
+        return;
+    }
+    project_dense_rows(w, x, y, tokens, rows, cols, stream, DenseRows::Gemv);
+}
+
 bool project_qsa_qkv_rows(const LayerWeights& w, const float* x, float* q, float* k, float* v,
                           int tokens, int q_rows, int kv_rows, int cols, hipStream_t stream) {
     const auto type = w.attn_q.type;

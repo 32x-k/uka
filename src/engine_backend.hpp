@@ -11,6 +11,13 @@ void project_dense_rows(const DeviceTensor& w, const float* x, float* y,
                         int tokens, int rows, int cols, hipStream_t stream,
                         DenseRows kernel = DenseRows::Gemm);
 
+// Verify/decode-parity variant. launch_gemv_batch is bitwise for the ordinary
+// F32/BF16 rows, but the production 512x2560 router has a special single-row
+// kernel whose split/reduce order differs. Route that shape through the exact
+// serial kernel per token until a preserving batched twin exists.
+void project_dense_rows_decode_parity(const DeviceTensor& w, const float* x, float* y,
+                                      int tokens, int rows, int cols, hipStream_t stream);
+
 bool project_qsa_qkv_rows(const LayerWeights& w, const float* x, float* q, float* k, float* v,
                           int tokens, int q_rows, int kv_rows, int cols, hipStream_t stream);
 

@@ -998,7 +998,7 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
     // Dense weights: launch_gemv_batch reads W once for all T rows with the
     // same per-row accumulation order as launch_gemv (bit-identical output).
     auto dense_mm = [&](const DeviceTensor& w, const float* x, float* y, int N, int K) {
-        project_dense_rows(w, x, y, T, N, K, ps, DenseRows::Gemv);
+        project_dense_rows_decode_parity(w, x, y, T, N, K, ps);
     };
     auto spin_wait = [](hipStream_t st, hipEvent_t ev) {
         hipEventRecord(ev, st);

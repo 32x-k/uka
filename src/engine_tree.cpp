@@ -326,10 +326,13 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
     __half*     hot16       = e_hh;
     __half*     cold16      = exl3_ ? e_hh + size_t(kMaxVerifyT) * H : nullptr;
 
-    const auto dense_kernel = use_gguf_decode_order() && !expert_aware_
+    const auto dense_kernel = (use_gguf_decode_order() || exl3_) && !expert_aware_
         ? DenseRows::Gemv : DenseRows::Gemm;
     auto dense_mm = [&](const DeviceTensor& w, const float* x, float* y, int rows, int cols) {
-        project_dense_rows(w, x, y, N, rows, cols, ps, dense_kernel);
+        if (dense_kernel == DenseRows::Gemv)
+            project_dense_rows_decode_parity(w, x, y, N, rows, cols, ps);
+        else
+            project_dense_rows(w, x, y, N, rows, cols, ps, dense_kernel);
     };
     auto proj_mm = [&](const DeviceTensor& w, const float* x32, const __half* x16,
                        float* y, int rows, int cols) {
@@ -1229,7 +1232,7 @@ bool UkaEngine::teacher_forced_metrics(const std::vector<int32_t>& prompt_ids,
     if (!copy_logits(d_logits_, ref.data())) { err = "failed to copy prefill logits"; return false; }
     for (int i = 0; i < rows; ++i) {
         int32_t pred = 0;
-        if (!forward_token(forced_tokens[i], pred, err)) return false;
+        if (!forward_token(forced_tokens[i], pred, err, true)) return false;
         if (!copy_logits(d_logits_, ref.data() + size_t(i + 1) * vocab)) { err = "failed to copy serial logits"; return false; }
     }
 
