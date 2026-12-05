@@ -44,7 +44,14 @@ bool UkaEngine::set_tree_spec(int nodes, std::string& err) {
         return false;
     }
     const bool evict = tree_evict_requested();
-    const auto set = evict ? tree_evict_set() : TreeEvictSet::Legacy;
+    const auto& cfg = model_.config();
+    const bool calibrated_35b = !exl3_ && device_moe_decode_ && !kv_int8_ &&
+        cfg.embedding_length == 2048 && cfg.block_count == 40 && cfg.expert_count == 256 &&
+        rt_.primary().arch.rfind("gfx1201", 0) == 0 &&
+        std::getenv("UKA_GGUF_PARALLEL_TREE") && !treewy_enabled() &&
+        dflash2_.max_draft_tokens() == 7 && !std::getenv("UKA_TREE_EVICT_LEGACY_LUT");
+    const auto set = !evict ? TreeEvictSet::Legacy :
+        calibrated_35b ? TreeEvictSet::Qwen35BAllHot : tree_evict_set();
     const char* pre_capture = std::getenv("UKA_TREE_PRECAPTURE");
     if (evict || (pre_capture && std::string_view(pre_capture) == "1")) {
         hipSetDevice(rt_.primary().id);
@@ -53,7 +60,7 @@ bool UkaEngine::set_tree_spec(int nodes, std::string& err) {
     }
     tree_evict_ = evict;
     tree_evict_set_ = set;
-    tree_nodes_ = std::clamp(nodes, 2, kMaxVerifyT);
+    tree_nodes_ = std::clamp(nodes, calibrated_35b && !evict ? 1 : 2, kMaxVerifyT);
     DForkTreeParams& dp = dfork_.params_mut();
     dp.max_nodes  = tree_nodes_ - 1;
     dp.beam_width = kMaxTreeNodes - 1; // W >= B keeps the top-B selection exact
@@ -319,8 +326,10 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         kernels::launch_embed_q8_0_to_hc_batch(w_token_embd_.ptr, to_d0(sh_toks), vb_R_, N, H, hc, ps);
     }
 
+    const bool qwen35b_gguf = !exl3_ && cfg.embedding_length == 2048 &&
+        cfg.block_count == 40 && cfg.expert_count == 256;
     const bool graph_eligible = std::getenv("UKA_TREE_GRAPH") && !std::getenv("UKA_NO_GRAPH") && !exl3_ &&
-        !treewy_enabled() && !expert_aware_ && !save_profile_ &&
+        !qwen35b_gguf && !treewy_enabled() && !expert_aware_ && !save_profile_ &&
         !std::getenv("UKA_TREE_DEBUG") && vb_routed_groups_ && N > 1 &&
         N <= kernels::RoutedMoeGroups::max_rows &&
         std::all_of(layers_.begin(), layers_.end(), [&](const auto& lw) {
@@ -1285,7 +1294,7 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
         draft_nodes = end == evict_nodes.begin() ? 1 : *(end - 1);
     }
     const int limit = std::min({draft_nodes - 1, dflash2_.max_draft_tokens(), avail - 1});
-    if (limit < 1) {
+    if (avail < 2 || (tree_evict_ && limit < 1)) {
         int32_t next = 0;
         if (!forward_token(cur_tok, next, err)) return false;
         out_tokens.push_back(next);
@@ -1318,7 +1327,7 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
         if (!root_ok) return false;
         if (!draft_ok) { err = std::move(draft_err); return false; }
         if (!dflash2_.commit_context(d_dflash_cap_, 1, pos0, ps, err)) return false;
-    } else if (!dflash2_.draft_marginals(limit, pos0, cur_tok, &cand_toks[0][0],
+    } else if (limit > 0 && !dflash2_.draft_marginals(limit, pos0, cur_tok, &cand_toks[0][0],
                                         &cand_probs[0][0], ps, err,
                                         selector ? &selector_edges : nullptr)) {
         return false;
@@ -1355,7 +1364,7 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
     // anchor). No exact-address row -> candidates untouched (bit-identical).
     const bool tr_on = (std::getenv("UKA_TARGETROWS") != nullptr);
     const bool uni_on = (std::getenv("UKA_UNISPEC") != nullptr);
-    if (tr_on) {
+    if (tr_on && limit > 0) {
         const int32_t tn = static_cast<int32_t>(
             std::min<size_t>(cached_tokens_.size(), kTargetCtxTail));
         target_rows_.rerank_depth1(cached_tokens_.data() + cached_tokens_.size() - tn,
@@ -1366,7 +1375,7 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
     int selected_nodes = 0;
     if (tree_evict_) {
         const auto choice = tree_evict_select(cur_tok, pos0, draft_nodes, cands, dfork_,
-                                              sequoia_on, tree_evict_set_, selector);
+                                              sequoia_on, tree_evict_set_, selector, limit);
         spec = choice.spec;
         selected_nodes = choice.nodes;
         tree_last_nodes_ = choice.nodes;
@@ -1381,6 +1390,11 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
         int32_t next = 0;
         if (!forward_token(cur_tok, next, err, true)) return false;
         out_tokens.push_back(next);
+        if (prof) {
+            hipStreamSynchronize(ps);
+            std::fprintf(stderr, "\n[uka-tree-prof fallback nodes=1 acc=0/0] draft=%.2fms | verify=%.2f | commit=0.00\n",
+                         t1 - t0, now_ms() - t1);
+        }
         dfork_.pmi().add_tokens(&cur_tok, 1);
         if (uni_on) {
             unispec_.note_committed(&cur_tok, 1);

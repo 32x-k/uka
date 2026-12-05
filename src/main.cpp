@@ -373,8 +373,8 @@ int main(int argc, char** argv) {
     int generated = 0;
     int total_drafts = 0, total_accepted = 0, spec_steps = 0;
     const bool evict_stats = engine.tree_evict_enabled();
-    const auto evict_nodes = uka::tree_evict_nodes(uka::tree_evict_set());
-    std::array<int, uka::kTreeEvictWideNodes.back() + 1> evict_rounds{};
+    const auto evict_nodes = uka::tree_evict_nodes(engine.tree_evict_policy());
+    std::array<int, uka::kTreeEvict35BNodes.back() + 1> evict_rounds{};
     if (engine.has_speculator()) {
         while (generated < max_tokens) {
             if (next_tok == engine.tokenizer().eos_id()) break;

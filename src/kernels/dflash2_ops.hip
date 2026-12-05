@@ -1,4 +1,5 @@
 #include "uka/dflash2.hpp"
+#include "uka/rdna4_cache_hint.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -290,6 +291,9 @@ __global__ void dflash2_qkv_prepare_kernel(
 
 // Non-causal Sliding Window Attention: Grid (n_kv = 8, B = 8 or 16) = 64 or 128 blocks, Block (4 * 32 = 128 threads, GQA=4, HD=128)
 // 8-KV-tiled LDS with 128-bit uint4 loads -> attends to [ring_KV (<=2048), blk_KV (B)]!
+constexpr int kDFlash2SplitMinContext = 256;
+
+template<bool Split>
 __global__ void dflash2_attn_kernel(
     const __half* __restrict__ q_fp16,
     const __half* __restrict__ ring_k,
@@ -297,7 +301,8 @@ __global__ void dflash2_attn_kernel(
     const __half* __restrict__ blk_k,
     const __half* __restrict__ blk_v,
     float* __restrict__ out_f32,
-    int B, const int32_t* __restrict__ cache_len_ptr, int n_head, int n_kv, int hd, int window, int causal_block) {
+    int B, const int32_t* __restrict__ cache_len_ptr, int n_head, int n_kv, int hd, int window, int causal_block,
+    float* __restrict__ partial) {
     constexpr int kTileKV = 8;
     constexpr float kScale = 0.08838834765f; // 1 / sqrt(128)
     const int cache_len = *cache_len_ptr;
@@ -307,7 +312,11 @@ __global__ void dflash2_attn_kernel(
     const int wave = tid >> 5;    // 0..3 (GQA = 4)
     const int lane = tid & 31;    // 0..31 (4 elements per lane -> 128)
     const int gqa  = n_head / n_kv;
-    const int qh   = kvh * gqa + blockIdx.z * 4 + wave;
+    const int groups = gqa / 4;
+    const int split = Split ? blockIdx.z / groups : 0;
+    const bool split_context = Split && cache_len >= kDFlash2SplitMinContext;
+    if (!split_context && split != 0) return;
+    const int qh = kvh * gqa + (blockIdx.z % groups) * 4 + wave;
 
     __shared__ __half s_k[kTileKV][128];
     __shared__ __half s_v[kTileKV][128];
@@ -330,8 +339,13 @@ __global__ void dflash2_attn_kernel(
     const __half* rv_base = ring_v + static_cast<size_t>(kvh) * window * hd;
 
     const int q_pos   = cache_len + row;
-    const int ctx_beg = (q_pos >= window - 1) ? (q_pos - (window - 1)) : 0;
-    const int ctx_end = cache_len;
+    int ctx_beg = (q_pos >= window - 1) ? (q_pos - (window - 1)) : 0;
+    int ctx_end = cache_len;
+    if (split_context) {
+        const int length = ctx_end - ctx_beg;
+        ctx_end = ctx_beg + length * (split + 1) / kDFlash2AttentionSplits;
+        ctx_beg += length * split / kDFlash2AttentionSplits;
+    }
 
     // 1. Context KV in ring buffer [ctx_beg .. ctx_end)
     for (int p0 = ctx_beg; p0 < ctx_end; p0 += kTileKV) {
@@ -377,7 +391,8 @@ __global__ void dflash2_attn_kernel(
     }
 
     // 2. Non-causal Block KV [0 .. B)
-    for (int b0 = 0; b0 < B; b0 += kTileKV) {
+    const int block_rows = (!split_context || split == kDFlash2AttentionSplits - 1) ? B : 0;
+    for (int b0 = 0; b0 < block_rows; b0 += kTileKV) {
         const int n_tile = min(kTileKV, B - b0);
         if (tid < 64) {
             for (int v_idx = tid; v_idx < n_tile * 16; v_idx += 64) {
@@ -417,10 +432,39 @@ __global__ void dflash2_attn_kernel(
         __syncthreads();
     }
 
+    if (split_context) {
+        float* dst = partial + ((size_t(row) * n_head + qh) * kDFlash2AttentionSplits + split)
+                               * kDFlash2AttentionPartial;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) dst[vec_off + i] = o_reg[i];
+        if (lane == 0) {
+            dst[128] = m;
+            dst[129] = l;
+        }
+        return;
+    }
     const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
     float* out_ptr = out_f32 + (static_cast<size_t>(row) * n_head + qh) * hd + vec_off;
     #pragma unroll
     for (int i = 0; i < 4; ++i) out_ptr[i] = o_reg[i] * inv_l;
+}
+
+__global__ void dflash2_attn_merge_kernel(const float* partial, float* out,
+                                           const int32_t* cache_len) {
+    if (*cache_len < kDFlash2SplitMinContext) return;
+    const float* src = partial + size_t(blockIdx.x) * kDFlash2AttentionSplits * kDFlash2AttentionPartial;
+    float max_score = -1e30f;
+    for (int split = 0; split < kDFlash2AttentionSplits; ++split)
+        max_score = fmaxf(max_score, src[split * kDFlash2AttentionPartial + 128]);
+
+    float numerator = 0.0f, denominator = 0.0f;
+    for (int split = 0; split < kDFlash2AttentionSplits; ++split) {
+        const float* shard = src + split * kDFlash2AttentionPartial;
+        const float scale = __expf(shard[128] - max_score);
+        numerator = fmaf(shard[threadIdx.x], scale, numerator);
+        denominator = fmaf(shard[129], scale, denominator);
+    }
+    out[size_t(blockIdx.x) * 128 + threadIdx.x] = numerator / denominator;
 }
 
 // Stage 1 of Top-16: Grid (32 shards, k rows), Block (256 threads)
@@ -668,11 +712,135 @@ void launch_dflash2_attn(
     const __half* q_fp16, const __half* ring_k, const __half* ring_v,
     const __half* blk_k, const __half* blk_v, float* out_f32,
     int B, const int32_t* cache_len_ptr, int n_head, int n_kv, int hd, int window,
-    bool causal_block, hipStream_t stream) {
+    bool causal_block, hipStream_t stream, float* split_scratch) {
     const int gqa = n_head / n_kv;
-    hipLaunchKernelGGL(dflash2_attn_kernel, dim3(n_kv, B, gqa / 4), dim3(128), 0, stream,
-                       q_fp16, ring_k, ring_v, blk_k, blk_v, out_f32, B, cache_len_ptr, n_head, n_kv, hd, window,
-                       causal_block ? 1 : 0);
+    if (split_scratch) {
+        hipLaunchKernelGGL(dflash2_attn_kernel<true>, dim3(n_kv, B, gqa / 4 * kDFlash2AttentionSplits),
+                           dim3(128), 0, stream, q_fp16, ring_k, ring_v, blk_k, blk_v, out_f32,
+                           B, cache_len_ptr, n_head, n_kv, hd, window, causal_block, split_scratch);
+        hipLaunchKernelGGL(dflash2_attn_merge_kernel, dim3(B * n_head), dim3(128), 0, stream,
+                           split_scratch, out_f32, cache_len_ptr);
+    } else {
+        hipLaunchKernelGGL(dflash2_attn_kernel<false>, dim3(n_kv, B, gqa / 4), dim3(128), 0, stream,
+                           q_fp16, ring_k, ring_v, blk_k, blk_v, out_f32, B, cache_len_ptr,
+                           n_head, n_kv, hd, window, causal_block, nullptr);
+    }
+}
+
+// One wave quantizes 32 activations, matching the checkpoint weight blocks.
+__global__ void dflash2_head_quant_kernel(const float* input, int8_t* quant, float* scales,
+                                          int groups) {
+    const int group = blockIdx.x * 8 + threadIdx.x / 32;
+    if (group >= groups) return;
+    const int lane = threadIdx.x % 32;
+    const int index = group * 32 + lane;
+    const float value = input[index];
+    const float peak = wave32_max(fabsf(value));
+    const float scale = peak / 127.0f;
+    const float inv = peak > 0.0f ? 127.0f / peak : 0.0f;
+    quant[index] = static_cast<int8_t>(fminf(127.0f, fmaxf(-127.0f, nearbyintf(value * inv))));
+    if (lane == 0) scales[group] = scale;
+}
+
+// Persistent UKA_Q8 GEMV/GEMM using hardware signed-dot4. Each block stages
+// the small quantized activation tile in LDS once, then every wave revisits it
+// for as many output rows as needed. Weight rows are consumed as contiguous
+// 16-byte vectors, so the large weight tensor dominates DRAM traffic.
+template<int Rows>
+__global__ void dflash2_q8_gemm_kernel(const uint4* __restrict__ weights,
+                                       const __half* __restrict__ weight_scales,
+                                       const int4* __restrict__ input,
+                                       const float* __restrict__ input_scales,
+                                       float* __restrict__ output,
+                                       int N, int K) {
+    extern __shared__ int4 shared_input[];
+    const int vec_count = K >> 4;
+    const int word_count = K >> 2;
+    const int group_count = K >> 5;
+    int32_t* sx = reinterpret_cast<int32_t*>(shared_input);
+    float* ss = reinterpret_cast<float*>(sx + Rows * word_count);
+    const int tid = threadIdx.x;
+    const int block_threads = static_cast<int>(blockDim.x);
+    for (int i = tid; i < Rows * vec_count; i += block_threads) shared_input[i] = input[i];
+    for (int i = tid; i < Rows * group_count; i += block_threads) ss[i] = input_scales[i];
+    __syncthreads();
+
+    constexpr int kWavesPerBlock = 8;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int wave_stride = gridDim.x * kWavesPerBlock;
+    for (int out_row = blockIdx.x * kWavesPerBlock + wave; out_row < N; out_row += wave_stride) {
+        const uint4* wrow = weights + static_cast<size_t>(out_row) * vec_count;
+        const __half* wsrow = weight_scales + static_cast<size_t>(out_row) * group_count;
+        float sums[Rows] = {};
+        for (int vec = lane; vec < vec_count; vec += 32) {
+            const uint4 raw = UKA_RDNA4_WEIGHT_LOAD(wrow + vec);
+            const int group = vec >> 1;
+            const float sw = __half2float(wsrow[group]);
+            #pragma unroll
+            for (int row = 0; row < Rows; ++row) {
+                const int32_t* x = sx + row * word_count + vec * 4;
+                int32_t dot = 0;
+                dot = __builtin_amdgcn_sudot4(true, static_cast<int32_t>(raw.x), true, x[0], dot, false);
+                dot = __builtin_amdgcn_sudot4(true, static_cast<int32_t>(raw.y), true, x[1], dot, false);
+                dot = __builtin_amdgcn_sudot4(true, static_cast<int32_t>(raw.z), true, x[2], dot, false);
+                dot = __builtin_amdgcn_sudot4(true, static_cast<int32_t>(raw.w), true, x[3], dot, false);
+                sums[row] = fmaf(static_cast<float>(dot), sw * ss[row * group_count + group], sums[row]);
+            }
+        }
+        #pragma unroll
+        for (int row = 0; row < Rows; ++row) {
+            const float sum = wave32_sum(sums[row]);
+            if (lane == 0) output[static_cast<size_t>(row) * N + out_row] = sum;
+        }
+    }
+}
+
+void launch_dflash2_q8_quantize(const float* input, int8_t* quant, float* scales,
+                                int rows, int width, hipStream_t stream) {
+    const int groups = rows * width / 32;
+    hipLaunchKernelGGL(dflash2_head_quant_kernel, dim3((groups + 7) / 8), dim3(256), 0, stream,
+                       input, quant, scales, groups);
+}
+
+template<int Rows>
+static void launch_dflash2_q8_gemm_rows(const void* weights, const int8_t* input,
+                                        const float* input_scales, float* output,
+                                        int N, int K, hipStream_t stream) {
+    const auto* wq = static_cast<const int8_t*>(weights);
+    const auto* w4 = reinterpret_cast<const uint4*>(wq);
+    const auto* ws = reinterpret_cast<const __half*>(wq + static_cast<size_t>(N) * K);
+    const auto* x4 = reinterpret_cast<const int4*>(input);
+    constexpr int kWavesPerBlock = 8;
+    const int row_blocks = (N + kWavesPerBlock - 1) / kWavesPerBlock;
+    const int persistent_cap = N >= 65536 ? 256 : (K >= 4096 ? 64 : 192);
+    const int blocks = row_blocks < persistent_cap ? row_blocks : persistent_cap;
+    const int groups = K / 32;
+    const size_t shared_bytes = static_cast<size_t>(Rows) * K +
+                                static_cast<size_t>(Rows) * groups * sizeof(float);
+    hipLaunchKernelGGL(dflash2_q8_gemm_kernel<Rows>, dim3(blocks), dim3(256), shared_bytes, stream,
+                       w4, ws, x4, input_scales, output, N, K);
+}
+
+void launch_dflash2_q8_gemm(const void* weights, const int8_t* input, const float* input_scales,
+                            float* output, int rows, int N, int K, hipStream_t stream) {
+    switch (rows) {
+        case 1: return launch_dflash2_q8_gemm_rows<1>(weights, input, input_scales, output, N, K, stream);
+        case 2: return launch_dflash2_q8_gemm_rows<2>(weights, input, input_scales, output, N, K, stream);
+        case 3: return launch_dflash2_q8_gemm_rows<3>(weights, input, input_scales, output, N, K, stream);
+        case 4: return launch_dflash2_q8_gemm_rows<4>(weights, input, input_scales, output, N, K, stream);
+        case 5: return launch_dflash2_q8_gemm_rows<5>(weights, input, input_scales, output, N, K, stream);
+        case 6: return launch_dflash2_q8_gemm_rows<6>(weights, input, input_scales, output, N, K, stream);
+        case 7: return launch_dflash2_q8_gemm_rows<7>(weights, input, input_scales, output, N, K, stream);
+        case 8: return launch_dflash2_q8_gemm_rows<8>(weights, input, input_scales, output, N, K, stream);
+    }
+}
+
+void launch_dflash2_q8_head(const void* weights, const float* input, float* logits,
+                            int8_t* q_input, float* q_scales, int rows, int vocab, int hidden,
+                            hipStream_t stream) {
+    launch_dflash2_q8_quantize(input, q_input, q_scales, rows, hidden, stream);
+    launch_dflash2_q8_gemm(weights, q_input, q_scales, logits, rows, vocab, hidden, stream);
 }
 
 void launch_dflash2_select(
@@ -692,6 +860,9 @@ void launch_dflash2_select(
 // Per-row logsumexp of (logit + ban_penalty * ban_mask) — the normalizer for
 // true top-M marginal probabilities (DForkTree speculative drafting).
 // One 256-thread block per row; online max+sum stream, wave+shared merge.
+constexpr int kLseShards = 32;
+
+template<bool Sharded>
 __global__ void dflash2_lse_kernel(
     const float* __restrict__ logits,     // [k, vocab]
     float* __restrict__ out_lse,          // [k]
@@ -706,7 +877,9 @@ __global__ void dflash2_lse_kernel(
     const int lane  = tid & 31;
 
     float m = -1e30f, s = 0.0f;
-    for (int i = tid; i < vocab; i += 256) {
+    const int begin = Sharded ? int(blockIdx.y) * vocab / kLseShards : 0;
+    const int end = Sharded ? (int(blockIdx.y) + 1) * vocab / kLseShards : vocab;
+    for (int i = begin + tid; i < end; i += 256) {
         float v = lrow[i];
         if (ban_mask && ban_mask[i]) v += ban_penalty;
         const float mn = fmaxf(m, v);
@@ -734,15 +907,40 @@ __global__ void dflash2_lse_kernel(
             s2 = s2 * __expf(m2 - mn) + so * __expf(mo - mn);
             m2 = mn;
         }
-        if (lane == 0) out_lse[row] = m2 + __logf(s2);
+        if (lane == 0) {
+            if constexpr (Sharded) {
+                const size_t index = (size_t(row) * kLseShards + blockIdx.y) * 2;
+                out_lse[index] = m2;
+                out_lse[index + 1] = s2;
+            } else {
+                out_lse[row] = m2 + __logf(s2);
+            }
+        }
     }
+}
+
+__global__ void dflash2_lse_merge_kernel(const float* partial, float* out) {
+    const size_t i = (size_t(blockIdx.x) * kLseShards + threadIdx.x) * 2;
+    const float m = partial[i];
+    float largest = m;
+    for (int off = 16; off; off >>= 1)
+        largest = fmaxf(largest, __shfl_xor(largest, off, 32));
+    const float total = wave32_sum(partial[i + 1] * __expf(m - largest));
+    if (threadIdx.x == 0) out[blockIdx.x] = largest + __logf(total);
 }
 
 void launch_dflash2_lse(
     const float* logits, float* out_lse, int k, int vocab,
-    const uint8_t* ban_mask, float ban_penalty, hipStream_t stream) {
-    hipLaunchKernelGGL(dflash2_lse_kernel, dim3(k), dim3(256), 0, stream,
-                       logits, out_lse, k, vocab, ban_mask, ban_penalty);
+    const uint8_t* ban_mask, float ban_penalty, hipStream_t stream, float* shard_scratch) {
+    if (shard_scratch) {
+        hipLaunchKernelGGL(dflash2_lse_kernel<true>, dim3(k, kLseShards), dim3(256), 0, stream,
+                           logits, shard_scratch, k, vocab, ban_mask, ban_penalty);
+        hipLaunchKernelGGL(dflash2_lse_merge_kernel, dim3(k), dim3(kLseShards), 0, stream,
+                           shard_scratch, out_lse);
+    } else {
+        hipLaunchKernelGGL(dflash2_lse_kernel<false>, dim3(k), dim3(256), 0, stream,
+                           logits, out_lse, k, vocab, ban_mask, ban_penalty);
+    }
 }
 
 // Gather `n` rows of a row-major float table by index — used to compact the

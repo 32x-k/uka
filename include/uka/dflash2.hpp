@@ -79,13 +79,26 @@ void launch_dflash2_attn(
     const __half* blk_v,     // [B, n_kv, hd]
     float* out_f32,          // [B, n_head, hd]
     int B, const int32_t* cache_len_ptr, int n_head, int n_kv, int hd, int window,
-    bool causal_block, hipStream_t stream);
+    bool causal_block, hipStream_t stream, float* split_scratch = nullptr);
+
+inline constexpr int kDFlash2AttentionSplits = 16;
+inline constexpr int kDFlash2AttentionPartial = 130; // 128 numerator values, max, sum
 
 // Gather selected rows from a UKA_Q8 matrix [src_N, K] into a compact UKA_Q8 matrix [dst_N, K]
 void launch_gather_uka_q8_rows(
     const void* src_uka_q8, int src_N,
     void* dst_uka_q8, int dst_N,
     const uint32_t* row_to_tok, int K, hipStream_t stream);
+
+void launch_dflash2_q8_quantize(const float* input, int8_t* quant, float* scales,
+                                int rows, int width, hipStream_t stream);
+
+void launch_dflash2_q8_gemm(const void* weights, const int8_t* input, const float* input_scales,
+                            float* output, int rows, int N, int K, hipStream_t stream);
+
+void launch_dflash2_q8_head(const void* weights, const float* input, float* logits,
+                            int8_t* q_input, float* q_scales, int rows, int vocab, int hidden,
+                            hipStream_t stream);
 
 // Top-16 per position [k, active_vocab] -> (cand_ids[k, 16], unary[k, 16]) + Rank-256 bilinear edges[k, 16, 16]
 // Supports optional row_to_tok (for cjk64k gathered vocab) and ban_mask/ban_penalty!
@@ -109,7 +122,7 @@ void launch_dflash2_lse(
     const float* logits,          // [k, vocab]
     float* out_lse,               // [k]
     int k, int vocab,
-    const uint8_t* ban_mask, float ban_penalty, hipStream_t stream);
+    const uint8_t* ban_mask, float ban_penalty, hipStream_t stream, float* shard_scratch = nullptr);
 
 // dst[r][:] = src[idx[r]][:] for r < n — accepted-path row compaction of the
 // captured hidden states before commit_context (tree verify).
@@ -354,6 +367,9 @@ private:
     __half* d_q_fp16_    = nullptr; // [16, 32, 128]
     __half* d_k_blk_     = nullptr; // [16, 8, 128]
     __half* d_v_blk_     = nullptr; // [16, 8, 128]
+    int8_t* d_head_q_ = nullptr;
+    float* d_head_scale_ = nullptr;
+    float* d_attn_splits_ = nullptr;
     float* d_attn_out_   = nullptr; // [16, 4096]
     float* d_proj_       = nullptr; // [16, 2560]
     float* d_res_        = nullptr; // [16, 2560]

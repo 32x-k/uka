@@ -10,7 +10,7 @@
 
 namespace uka {
 
-enum class TreeEvictSet { Legacy, Compact, Wide };
+enum class TreeEvictSet { Legacy, Compact, Wide, Qwen35BAllHot };
 
 inline constexpr std::array kTreeEvictNodes{4, 6, 8};
 inline constexpr std::array kTreeEvictCompactNodes{2, 4, 6, 8};
@@ -72,6 +72,19 @@ inline constexpr std::array<TreeEvictCostRow<1>, 2> kTreeEvictPlainM1Costs{{
 }};
 inline constexpr double kTreeEvictN1DraftMs = 2.5;
 
+inline constexpr std::array kTreeEvict35BNodes{2, 4, 6, 8, 12, 16};
+inline constexpr std::array kTreeEvict35BN1Nodes{1, 2, 4, 6, 8, 12, 16};
+
+// R9700 all-hot Qwen4-35B-A3B, parallel GGUF tree with direct verify launches.
+inline constexpr std::array<TreeEvictCostRow<kTreeEvict35BN1Nodes.size()>, 2> kTreeEvict35BVerify{{
+    {32, {10.65, 16.10, 19.70, 21.98, 28.05, 36.53, 46.07}},
+    {2112, {10.77, 15.99, 19.07, 21.30, 27.82, 37.47, 46.84}},
+}};
+inline constexpr std::array<TreeEvictCostRow<1>, 2> kTreeEvict35BDraft{{
+    {32, {2.16}},
+    {2112, {2.36}},
+}};
+
 inline TreeEvictSet tree_evict_set() {
     if (const char* wide = std::getenv("UKA_TREE_EVICT_WIDE"); wide && std::string_view(wide) == "1")
         return TreeEvictSet::Wide;
@@ -86,6 +99,7 @@ inline bool tree_evict_n1_allowed() {
 
 inline std::span<const int> tree_evict_verify_nodes(TreeEvictSet set) {
     switch (set) {
+        case TreeEvictSet::Qwen35BAllHot: return kTreeEvict35BNodes;
         case TreeEvictSet::Compact: return kTreeEvictCompactNodes;
         case TreeEvictSet::Wide: return kTreeEvictWideNodes;
         default: return kTreeEvictNodes;
@@ -95,6 +109,7 @@ inline std::span<const int> tree_evict_verify_nodes(TreeEvictSet set) {
 inline std::span<const int> tree_evict_nodes(TreeEvictSet set) {
     if (tree_evict_n1_allowed()) {
         switch (set) {
+            case TreeEvictSet::Qwen35BAllHot: return kTreeEvict35BN1Nodes;
             case TreeEvictSet::Compact: return kTreeEvictCompactN1Nodes;
             case TreeEvictSet::Wide: return kTreeEvictWideN1Nodes;
             default: return kTreeEvictN1Nodes;
@@ -124,6 +139,13 @@ inline double tree_evict_plain_m1_cost(int context) {
 }
 
 inline double tree_evict_round_cost(TreeEvictSet set, int nodes, int context) {
+    if (set == TreeEvictSet::Qwen35BAllHot) {
+        const auto it = std::find(kTreeEvict35BN1Nodes.begin(), kTreeEvict35BN1Nodes.end(), nodes);
+        if (it == kTreeEvict35BN1Nodes.end()) return 0.0;
+        const size_t index = static_cast<size_t>(it - kTreeEvict35BN1Nodes.begin());
+        return tree_evict_round_cost(kTreeEvict35BVerify, index, context) +
+               tree_evict_round_cost(kTreeEvict35BDraft, 0, context);
+    }
     if (nodes == 1) return tree_evict_plain_m1_cost(context) + kTreeEvictN1DraftMs;
     const auto widths = tree_evict_verify_nodes(set);
     const auto it = std::find(widths.begin(), widths.end(), nodes);

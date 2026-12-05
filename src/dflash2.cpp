@@ -264,6 +264,9 @@ void DFlash2Drafter::unload() {
     if (d_row_to_tok_) { hipFree(d_row_to_tok_); d_row_to_tok_ = nullptr; }
     for (void* p : vram_allocs_) hipFree(p);
     vram_allocs_.clear();
+    d_attn_splits_ = nullptr;
+    d_head_q_ = nullptr;
+    d_head_scale_ = nullptr;
     layers_.clear();
     active_out_ptr_ = nullptr;
     active_vocab_ = vocab_size_;
@@ -521,6 +524,23 @@ bool DFlash2Drafter::load(
         unload();
         return false;
     }
+    hipDeviceProp_t device{};
+    if (cfg_.hidden_size == 2048 && cfg_.num_layers == 5 && cfg_.block_size == 8 &&
+        main_out_type_ == TensorType::UKA_Q8 && !std::getenv("UKA_DFLASH2_BASELINE") &&
+        hipGetDeviceProperties(&device, primary_dev_id_) == hipSuccess &&
+        std::string_view(device.gcnArchName).starts_with("gfx1201")) {
+        if (!alloc_dev(d_attn_splits_, size_t(kMaxBlockRows) * cfg_.num_attention_heads *
+                       kernels::kDFlash2AttentionSplits * kernels::kDFlash2AttentionPartial,
+                       vram_allocs_, err)) return false;
+        if (!std::getenv("UKA_DFLASH2_F32_HEAD")) {
+            const int q8_width = std::max({cfg_.hidden_size, cfg_.intermediate_size,
+                                           cfg_.num_attention_heads * cfg_.head_dim});
+            if (!alloc_dev(d_head_q_, size_t(kMaxBlockRows) * q8_width, vram_allocs_, err) ||
+                !alloc_dev(d_head_scale_, size_t(kMaxBlockRows) * (q8_width / 32),
+                           vram_allocs_, err)) return false;
+        }
+    }
+
 
     if (hipHostMalloc(&h_sel_, sizeof(SelectorHostBuf), hipHostMallocMapped) != hipSuccess ||
         hipHostGetDevicePointer(reinterpret_cast<void**>(&d_sel_), h_sel_, 0) != hipSuccess) {
@@ -591,6 +611,27 @@ bool DFlash2Drafter::submit_draft_(int k, int base_pos, int32_t anchor_id,
 
     hipError_t lm_st = hipSuccess;
     auto record_draft = [&](hipStream_t s) {
+        const bool q8_trunk = d_head_q_ && B == 8 && !std::getenv("UKA_DFLASH2_F32_TRUNK");
+        auto projection = [&](const void* weights, const float* input, float* output, int N, int K) {
+            if (q8_trunk && N > 512) {
+                kernels::launch_dflash2_q8_quantize(input, d_head_q_, d_head_scale_, B, K, s);
+                kernels::launch_dflash2_q8_gemm(weights, d_head_q_, d_head_scale_, output, B, N, K, s);
+            } else {
+                kernels::launch_gemm(TensorType::UKA_Q8, weights, input, output, B, N, K, s);
+            }
+        };
+        auto shared_projection2 = [&](const void* weights0, const void* weights1,
+                                      const float* input, float* output0, float* output1,
+                                      int N, int K) {
+            if (q8_trunk) {
+                kernels::launch_dflash2_q8_quantize(input, d_head_q_, d_head_scale_, B, K, s);
+                kernels::launch_dflash2_q8_gemm(weights0, d_head_q_, d_head_scale_, output0, B, N, K, s);
+                kernels::launch_dflash2_q8_gemm(weights1, d_head_q_, d_head_scale_, output1, B, N, K, s);
+            } else {
+                kernels::launch_gemm(TensorType::UKA_Q8, weights0, input, output0, B, N, K, s);
+                kernels::launch_gemm(TensorType::UKA_Q8, weights1, input, output1, B, N, K, s);
+            }
+        };
         // 1. Embed anchor + (B-1) mask tokens -> initial RMSNorm
         if (main_embd_bf16_) {
             launch_exl3_embed_batch(main_embd_bf16_, d_sel_->blk_toks, d_hid_[0], B, cfg_.hidden_size, s);
@@ -610,27 +651,37 @@ bool DFlash2Drafter::submit_draft_(int k, int base_pos, int32_t anchor_id,
             const auto& lw = layers_[l];
 
             // Attention sublayer
-            kernels::launch_gemm(TensorType::UKA_Q8, lw.attn_conv_proj, d_norm_, d_dyn_, B, cfg_.conv_width(), cfg_.hidden_size, s);
+            projection(lw.attn_conv_proj, d_norm_, d_dyn_, cfg_.conv_width(), cfg_.hidden_size);
             kernels::launch_dflash2_conv_pre(d_norm_, d_dyn_, lw.attn_conv_base, d_conv_, B, cfg_.hidden_size, s);
-            kernels::launch_gemm(TensorType::UKA_Q8, lw.q_proj, d_conv_, d_q_, B, cfg_.num_attention_heads * cfg_.head_dim, cfg_.hidden_size, s);
-            kernels::launch_gemm(TensorType::UKA_Q8, lw.k_proj, d_conv_, d_k_, B, cfg_.num_key_value_heads * cfg_.head_dim, cfg_.hidden_size, s);
-            kernels::launch_gemm(TensorType::UKA_Q8, lw.v_proj, d_conv_, d_v_, B, cfg_.num_key_value_heads * cfg_.head_dim, cfg_.hidden_size, s);
+            if (q8_trunk) {
+                kernels::launch_dflash2_q8_quantize(d_conv_, d_head_q_, d_head_scale_, B, cfg_.hidden_size, s);
+                kernels::launch_dflash2_q8_gemm(lw.q_proj, d_head_q_, d_head_scale_, d_q_, B,
+                                                cfg_.num_attention_heads * cfg_.head_dim, cfg_.hidden_size, s);
+                kernels::launch_dflash2_q8_gemm(lw.k_proj, d_head_q_, d_head_scale_, d_k_, B,
+                                                cfg_.num_key_value_heads * cfg_.head_dim, cfg_.hidden_size, s);
+                kernels::launch_dflash2_q8_gemm(lw.v_proj, d_head_q_, d_head_scale_, d_v_, B,
+                                                cfg_.num_key_value_heads * cfg_.head_dim, cfg_.hidden_size, s);
+            } else {
+                kernels::launch_gemm(TensorType::UKA_Q8, lw.q_proj, d_conv_, d_q_, B, cfg_.num_attention_heads * cfg_.head_dim, cfg_.hidden_size, s);
+                kernels::launch_gemm(TensorType::UKA_Q8, lw.k_proj, d_conv_, d_k_, B, cfg_.num_key_value_heads * cfg_.head_dim, cfg_.hidden_size, s);
+                kernels::launch_gemm(TensorType::UKA_Q8, lw.v_proj, d_conv_, d_v_, B, cfg_.num_key_value_heads * cfg_.head_dim, cfg_.hidden_size, s);
+            }
             kernels::launch_dflash2_qkv_prepare(d_q_, d_k_, d_v_, lw.q_norm, lw.k_norm,
                                                 d_q_fp16_, d_k_blk_, d_v_blk_,
                                                 B, &d_sel_->base_pos, cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim, rope_theta_, rms_eps_, s);
             kernels::launch_dflash2_attn(d_q_fp16_, lw.ring_k, lw.ring_v, d_k_blk_, d_v_blk_, d_attn_out_,
-                                         B, &d_sel_->base_pos, cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim, cfg_.sliding_window, cfg_.causal, s);
-            kernels::launch_gemm(TensorType::UKA_Q8, lw.o_proj, d_attn_out_, d_proj_, B, cfg_.hidden_size, cfg_.num_attention_heads * cfg_.head_dim, s);
+                                         B, &d_sel_->base_pos, cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim, cfg_.sliding_window, cfg_.causal, s, d_attn_splits_);
+            projection(lw.o_proj, d_attn_out_, d_proj_, cfg_.hidden_size, cfg_.num_attention_heads * cfg_.head_dim);
             kernels::launch_dflash2_conv_post_rms(d_proj_, d_dyn_, lw.attn_conv_base, d_hid_[cur], lw.post_attn_norm,
                                                   d_res_, d_norm_, B, cfg_.hidden_size, rms_eps_, s);
 
             // MLP sublayer
-            kernels::launch_gemm(TensorType::UKA_Q8, lw.mlp_conv_proj, d_norm_, d_dyn_, B, cfg_.conv_width(), cfg_.hidden_size, s);
+            projection(lw.mlp_conv_proj, d_norm_, d_dyn_, cfg_.conv_width(), cfg_.hidden_size);
             kernels::launch_dflash2_conv_pre(d_norm_, d_dyn_, lw.mlp_conv_base, d_conv_, B, cfg_.hidden_size, s);
-            kernels::launch_gemm(TensorType::UKA_Q8, lw.gate_proj, d_conv_, d_gate_, B, cfg_.intermediate_size, cfg_.hidden_size, s);
-            kernels::launch_gemm(TensorType::UKA_Q8, lw.up_proj,   d_conv_, d_up_,   B, cfg_.intermediate_size, cfg_.hidden_size, s);
+            shared_projection2(lw.gate_proj, lw.up_proj, d_conv_, d_gate_, d_up_,
+                               cfg_.intermediate_size, cfg_.hidden_size);
             kernels::launch_swiglu(d_gate_, d_up_, d_gate_, B * cfg_.intermediate_size, s);
-            kernels::launch_gemm(TensorType::UKA_Q8, lw.down_proj, d_gate_, d_proj_, B, cfg_.hidden_size, cfg_.intermediate_size, s);
+            projection(lw.down_proj, d_gate_, d_proj_, cfg_.hidden_size, cfg_.intermediate_size);
             const float* next_norm_w = (l + 1 < cfg_.num_layers) ? layers_[l + 1].input_norm : w_final_norm_;
             float* next_norm_out     = (l + 1 < cfg_.num_layers) ? d_norm_ : d_final_;
             kernels::launch_dflash2_conv_post_rms(d_proj_, d_dyn_, lw.mlp_conv_base, d_res_, next_norm_w,
@@ -649,6 +700,9 @@ bool DFlash2Drafter::submit_draft_(int k, int base_pos, int32_t anchor_id,
             // unchanged), so the accepted token stream is unaffected.
             lm_st = (k < 8) ? launch_exl3_gemv_f16_sp(main_out_exl3_, xf, d_logits_, xr, k, 4, s)
                             : launch_exl3_gemm_wmma(main_out_exl3_, xf, d_logits_, xr, k, s);
+        } else if (d_head_q_) {
+            kernels::launch_dflash2_q8_head(active_out_ptr_, final_k, d_logits_, d_head_q_,
+                                            d_head_scale_, k, active_vocab_, cfg_.hidden_size, s);
         } else {
             kernels::launch_gemm(main_out_type_, active_out_ptr_, final_k, d_logits_, k, active_vocab_, cfg_.hidden_size, s);
         }
@@ -662,7 +716,8 @@ bool DFlash2Drafter::submit_draft_(int k, int base_pos, int32_t anchor_id,
         // skipped for the cjk64k gathered vocab where the logits cover a subset).
         if (!d_row_to_tok_) {
             kernels::launch_dflash2_lse(d_logits_, d_sel_->lse, k, active_vocab_,
-                                       ban_mask_dev_, ban_penalty_, s);
+                                       ban_mask_dev_, ban_penalty_, s,
+                                       d_attn_splits_ ? d_part_vals_ : nullptr);
         }
     };
 
