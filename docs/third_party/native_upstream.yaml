@@ -1,0 +1,98 @@
+# Fingerprints capture the reviewed projections. Update by manual review.
+sources:
+- id: linux-kfd-uapi
+  layer: ABI_HW_DEFS
+  kind: c
+  url: https://raw.githubusercontent.com/torvalds/linux/master/include/uapi/linux/kfd_ioctl.h
+  review: KFD ioctl versions and struct layouts
+  sha256: 11ac6b51a7f54fed8219bcf698b9ecd63e1fdeeb521d589ecc1ba46fce20038e
+- id: linux-kfd-topology
+  layer: ABI_HW_DEFS
+  kind: c
+  url: https://raw.githubusercontent.com/torvalds/linux/master/drivers/gpu/drm/amd/amdkfd/kfd_topology.c
+  review: topology property names, units and availability
+  sha256: 74cc2bb67bb866c97b6ca210ff44a5cf5c8a6ec84329925047ac205458179d42
+- id: linux-kfd-cwsr
+  layer: ABI_HW_DEFS
+  kind: c
+  url: https://raw.githubusercontent.com/torvalds/linux/master/drivers/gpu/drm/amd/amdkfd/kfd_queue.c
+  review: per-target CWSR and control stack sizing
+  sha256: 4aeb3c8981ee5d74a9f89750499b201b663b8f2e89859e03e1e22426c313ad40
+- id: linux-pm4
+  layer: ABI_HW_DEFS
+  kind: c
+  url: https://raw.githubusercontent.com/torvalds/linux/master/drivers/gpu/drm/amd/amdgpu/soc15d.h
+  review: PM4 packet opcodes and field encodings
+  sha256: 5250992ca79299806ac4bb4cf661d06baf8bd4d37878828be6e1dea0821a6c88
+- id: linux-sdma
+  layer: ABI_HW_DEFS
+  kind: c
+  url: https://raw.githubusercontent.com/torvalds/linux/master/drivers/gpu/drm/amd/amdgpu/sdma_v6_0_0_pkt_open.h
+  review: SDMA packet field encodings
+  sha256: 95f58ff6dbab3ea8887c96becbae3693d1b3f17f1d333b7d317f525b6837c53f
+- id: llvm-amdgpu-usage
+  layer: ABI_HW_DEFS
+  kind: html
+  url: https://llvm.org/docs/AMDGPUUsage.html
+  review: AMDGPUUsage ELF, target, metadata and descriptor ABI
+  sha256: f8f7cc51196d02d4a38d6e0d3f1c1c9ab89d95597944a5a6c17209868a6e234c
+- id: hrx-compute-storage
+  layer: PORTED_REFERENCE
+  kind: c
+  url: https://raw.githubusercontent.com/ROCm/hrx-system/HEAD/libamdf/src/gpu/umd/kfd/target/compute_storage.c
+  review: compute queue storage and ownership
+  sha256: 4c237601af60ded9457bbfb7d86aad3f4c5014724bed237f4b23e758231d62aa
+- id: rocr-pr-2200
+  layer: PORTED_REFERENCE
+  kind: github
+  url: https://api.github.com/repos/ROCm/rocm-systems/pulls/2200
+  review: ROCr CWSR and ctl_stack kernel-reported values
+  sha256: 863d593ef81cb3059db82193182a16eda5bb97ccba363361fcd5d4f3df1245b1
+- id: rocr-pr-2200-patch
+  layer: PORTED_REFERENCE
+  kind: diff
+  url: https://github.com/ROCm/rocm-systems/pull/2200.diff
+  review: ROCr CWSR and ctl_stack implementation delta
+  sha256: 8966de499ecdd424f176f125b8ae97b2d2b887f2a10101cbac1c2d5b7720607e
+- id: rocm-pr-12952
+  layer: PORTED_REFERENCE
+  kind: github
+  url: https://api.github.com/repos/ROCm/rocm-systems/pulls/12952
+  review: compute-to-SDMA event ordering
+  sha256: efd8d3e005b1bb8a5ec2bd7a2a741706b17dff8970632d69234229cac1a4e41e
+- id: rocm-pr-12952-patch
+  layer: PORTED_REFERENCE
+  kind: diff
+  url: https://github.com/ROCm/rocm-systems/pull/12952.diff
+  review: compute-to-SDMA ordering implementation delta
+  sha256: 682e137c23621f42e719ec37a4e2bdfb1d631372110f085c98cc65200992c4a5
+- id: therock-2991
+  layer: PORTED_REFERENCE
+  kind: github
+  url: https://api.github.com/repos/ROCm/TheRock/issues/2991
+  review: gfx1151 VGPR sizing and driver requirements
+  sha256: 7d0746e739d101ebe143007b48287d76ae59799fb44693b5805c69b6692939e4
+- id: tinygrad-queue
+  layer: PORTED_REFERENCE
+  kind: python
+  url: https://raw.githubusercontent.com/tinygrad/tinygrad/ba6bda71d534b8bd4c9073e15b68d39a47eb2379/tinygrad/runtime/ops_amd.py
+  review: queue setup and CWSR sizing at the attribution pin
+  sha256: 1e1db72fb5a64bad16aa8f261b28dc50c7a21b0e8359a687df12f727306ff09d
+- id: tinygrad-head-queue
+  layer: PORTED_REFERENCE
+  kind: python
+  url: https://raw.githubusercontent.com/tinygrad/tinygrad/HEAD/tinygrad/runtime/ops_amd.py
+  review: changes to tinygrad queue setup and sizing since the pinned implementation
+  sha256: 1e1db72fb5a64bad16aa8f261b28dc50c7a21b0e8359a687df12f727306ff09d
+- id: mesa-pm4
+  layer: ABI_HW_DEFS
+  kind: c
+  url: https://gitlab.freedesktop.org/mesa/mesa/-/raw/main/src/amd/common/sid.h
+  review: Mesa AMD PM4 opcodes and packet conventions
+  sha256: 315e69f5d070086a7786487b82603119576f3f95054a86997ca1307a5272411f
+- id: llvm-elf-definitions
+  layer: ABI_HW_DEFS
+  kind: c
+  url: https://raw.githubusercontent.com/llvm/llvm-project/main/llvm/include/llvm/BinaryFormat/ELF.h
+  review: AMDGPU ELF flags and AMD HSA OSABI encodings
+  sha256: eba135154460c1ae50d6c92b866f8c64e8555ce3e9c34fd4eb634c468380e858

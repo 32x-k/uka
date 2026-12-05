@@ -360,3 +360,6 @@ add_executable(uka-gguf-qwen4-test
 target_include_directories(uka-gguf-qwen4-test PRIVATE include)
 target_compile_options(uka-gguf-qwen4-test PRIVATE -Wall -Wextra -Werror -fexceptions)
 target_link_libraries(uka-gguf-qwen4-test PRIVATE OpenSSL::Crypto)
+
+add_executable(uka-native-amd-abi-test tools/native_amd_abi_test.cpp)
+target_include_directories(uka-native-amd-abi-test PRIVATE src)
