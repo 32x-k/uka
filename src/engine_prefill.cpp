@@ -1633,6 +1633,13 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     }
                 }
                 if (prof) { pf_host_meta += now_ms() - pf_t_meta; pf_nA += nA; pf_nB += nB; pf_nC += nC; pf_nBc += nBc; pf_nCc += nCc; pf_nCt += nCt; pf_nF += nF; pf_nFc += nFc; }
+                // Short per-slice GEMVs share the device's split-K partials
+                // buffer. Keep them on one helper stream so a projection
+                // cannot overwrite another stream's partials before reduction.
+                if (std::any_of(cold_psl.begin(), cold_psl.end(),
+                                [](const Slice& sl) { return sl.m < 8; })) {
+                    cold_p0_2 = 0;
+                }
                 // hdr mirrors what the device build emits — the grouped
                 // kernels read all counts/split from it.
                 m_hdr[kMoePc] = pc; m_hdr[kMoePh] = ph;
