@@ -12,6 +12,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS = {"gfx1151": 0x4A, "gfx1201": 0x4E}
+METADATA_SUBARCHS = {"gfx1151": "amdgpu11.51", "gfx1201": "amdgpu12.01"}
 KINDS = {"by_value", "global_buffer"}
 DYNAMIC_TAGS = {"NULL", "SYMTAB", "SYMENT", "STRTAB", "STRSZ", "HASH", "GNU_HASH"}
 SYMBOL = re.compile(
@@ -76,7 +77,10 @@ def audit(path, target, readelf):
         "amdgpu_hsa_elf64_le_dyn": elf_ok,
         "cov5": abi == 3,
         "exact_target": flags == TARGETS[target] and
-        note.get("amdhsa.target") == f"amdgcn-amd-amdhsa-unknown-{target}",
+        note.get("amdhsa.target") in {
+            f"amdgcn-amd-amdhsa-unknown-{target}",
+            f"{METADATA_SUBARCHS[target]}-amd-amdhsa-unknown-{target}",
+        },
         "metadata_v1_2": note["amdhsa.version"] == [1, 2],
         "no_relocations": no_relocations and not relocations,
         "no_external_dependencies": not (undefined or needed or "NEEDED" in dynamic_tags),
