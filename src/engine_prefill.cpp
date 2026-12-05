@@ -864,6 +864,15 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
     constexpr int kMaxChunk = 512;
     const int n_tot    = static_cast<int>(token_ids.size());
     const int max_T    = std::min(kMaxChunk, n_tot);
+    // Keep the existing short-prompt math. A full chunk amortizes the
+    // grouped WMMA launch and routing table build.
+    const char* mixed_wmma_env = std::getenv("UKA_EXL3_MIXED_WMMA");
+    const bool enable_mixed_wmma = mixed_wmma_env ? std::atoi(mixed_wmma_env) != 0
+                                                 : n_tot >= kMaxChunk;
+    const bool r9700 = rt_.primary().arch.rfind("gfx1201", 0) == 0;
+    const bool helper_wmma = rt_.has_helper() &&
+        (rt_.helper().arch.rfind("gfx1151", 0) == 0 ||
+         rt_.helper().arch.rfind("gfx1201", 0) == 0);
     const int abs_end_pos = cur_pos_ + n_tot;
     const int qk       = Sd * h_k;
     const int Cexp     = 3 * V; // expanded per-token GDN layout [q(h_v) | k(h_v) | v(h_v)]
@@ -1397,26 +1406,19 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             kernels::launch_shared_gate_scale_batch(b_mixed, static_cast<const float*>(lw.ffn_gate_inp_shexp.ptr), f_sh_out, fT, H, ps);
             pf_mark(pf_ev_sh);
             if (prof) pf_t_bucket = now_ms();
-            // Device-side routing-table build: when every cold expert is
-            // grouped-dispatchable (no path3 slices) and no debug feature
-            // needs host-side routing data, the pair slots / task lists /
-            // counts / split are produced on-stream — no router sync, no
-            // bucketing, no meta H2D on the host.
-            bool moe_psl_free = true;
-            for (const auto& e : lw.exl3_experts) {
-                const bool mul1 = e.gate.cb == Exl3Codebook::MUL1 &&
-                                  e.up.cb == Exl3Codebook::MUL1 &&
-                                  e.down.cb == Exl3Codebook::MUL1;
-                const bool r45 = (e.gate.bits_x2() == 4 || e.gate.bits_x2() == 5) &&
-                                 (e.up.bits_x2() == 4 || e.up.bits_x2() == 5) &&
-                                 (e.down.bits_x2() == 4 || e.down.bits_x2() == 5);
-                if (!(mul1 && r45)) { moe_psl_free = false; break; }
-            }
-            const bool gpu_meta = gpu_moe_enabled && moe_psl_free &&
-                rt_.has_helper() &&
-                (rt_.helper().arch.rfind("gfx1151", 0) == 0 ||
-                 rt_.helper().arch.rfind("gfx1201", 0) == 0) &&
-                rt_.primary().arch.rfind("gfx1201", 0) == 0 &&
+            // The low-rate hot path uses FP8. Mixed rates use FP16 WMMA
+            // to avoid narrowing their higher-precision weights to FP8.
+            const bool low_rate = std::all_of(lw.exl3_experts.begin(), lw.exl3_experts.end(),
+                [](const Exl3Expert& e) {
+                    auto supported = [](const Exl3Matrix& w) {
+                        return w.cb == Exl3Codebook::MUL1 &&
+                            (w.bits_x2() == 4 || w.bits_x2() == 5);
+                    };
+                    return supported(e.gate) && supported(e.up) && supported(e.down);
+                });
+            const bool mixed_wmma = enable_mixed_wmma && !low_rate && r9700 && helper_wmma;
+            const bool grouped_moe = (low_rate || mixed_wmma) && r9700;
+            const bool gpu_meta = gpu_moe_enabled && grouped_moe && helper_wmma &&
                 !expert_trace_fp_ && !getenv("UKA_NO_GPU_META") &&
                 !getenv("UKA_COLD_PRUNE");
             if (gpu_moe_enabled && !gpu_meta) hipEventSynchronize(pf_ev_router_[mb]);
@@ -1549,7 +1551,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                             to_d0(mb_rids), to_d0(mb_rw), fT, k_used, n_exp,
                             S.dev_hot, S.dev_exp, d_meta_g,
                             to_d0(sh_meta_g), S.moe_exp, to_d0(sh_exp_g),
-                            S.moe_scratch, lay, ps) != hipSuccess) {
+                            S.moe_scratch, lay, ps, mixed_wmma) != hipSuccess) {
                         err = "EXL3 MoE meta build launch failed";
                         return false;
                     }
@@ -1570,24 +1572,19 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                 for (const Slice& sl : hot_slices) {
                     const int g = nG++;
                     sh_exp_g[g] = lw.exl3_experts[sl.eid];
-                    // Always fp8-tiled: mpath must not depend on sl.m — the
-                    // ASAP split changes slice sizes, and the paths quantize
-                    // x differently (fp8 pack vs fp16 vs fp32 fused), so any
-                    // size-based choice breaks bitwise parity with unsplit.
-                    const int mpath = 0;
+                    // Keep precision independent of slice size and ASAP splits.
+                    const int mpath = mixed_wmma ? 1 : 0;
+                    int32_t* tasks = mixed_wmma ? sh_meta_g + lay.o_bta() : m_ata;
+                    int& count = mixed_wmma ? nB : nA;
                     for (int p = sl.p0; p < sl.p0 + sl.m; ++p) { m_grp[p] = g; m_path[p] = mpath; }
                     for (int r = 0; r < sl.m; r += 64) {
-                        m_ata[nA * 3] = g; m_ata[nA * 3 + 1] = sl.p0 + r;
-                        m_ata[nA * 3 + 2] = std::min(64, sl.m - r); ++nA;
+                        tasks[count * 3] = g;
+                        tasks[count * 3 + 1] = sl.p0 + r;
+                        tasks[count * 3 + 2] = std::min(64, sl.m - r);
+                        ++count;
                     }
                 }
-                // Cold task lists (read by 8060S grouped kernels through pinned
-                // VA). gfx1151 launch() maps m<8->fused, m>=8->gemm in 16-row
-                // tiles, except m==16/64 -> fp16 tiled_gemm (cta 16-row tiles,
-                // m==64 splits as tiled_gemm<4> == 4 identical Group=1 tiles).
-                // The grouped fused/tiled kernels only cover MUL1 + bits 4/5;
-                // anything else stays per-slice (path 3 = untouched by the
-                // grouped kernels). Cold experts share sh_exp after the hot.
+                // Cold task lists use the same pinned metadata on the helper.
                 int nBc = 0, nCc = 0, nCt = 0, nFc = 0;
                 // Split point for running the cold slices as two chunks on two
                 // helper streams (their gu->sw->down chains overlap). Balance by
@@ -1616,7 +1613,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     // every grouped cold slice runs the 64-row gemm tasks;
                     // the fused/tiled size classes would pick different
                     // kernels after the ASAP split halves slice sizes.
-                    const int mpath = (mul1 && r45) ? 1 : 3;
+                    const int mpath = (mixed_wmma || (mul1 && r45)) ? 1 : 3;
                     if (mpath == 3) {
                         cold_psl.push_back(sl);
                         for (int p = sl.p0; p < sl.p0 + sl.m; ++p) { m_grp[p] = -1; m_path[p] = 3; }
@@ -1740,9 +1737,6 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     // slice runs the 64-row cbta gemm tasks (mpath is format-
                     // only now — see the classification above). Pinned metadata
                     // is read through dev1 VAs.
-                    static const bool grouped_cold =
-                        rt_.helper().arch.rfind("gfx1151", 0) == 0 ||
-                        rt_.helper().arch.rfind("gfx1201", 0) == 0;
                     const int32_t* cgrp  = to_d1(m_grp);
                     const int32_t* cpath = to_d1(m_path);
                     const int32_t* cbta  = to_d1(m_cbta);
@@ -1754,7 +1748,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     const int32_t* cfta  = cold_local ? nullptr : to_d1(m_cfta);
                     const Exl3Expert* cexp = to_d1(sh_exp_g);
                     const int32_t* chdr  = to_d1(m_hdr_p);
-                    if (grouped_cold) {
+                    if (helper_wmma) {
                         pf_mark(pf_ev_cs, hs);
                         cold_two = gpu_meta || cold_p0_2 > 0;
                         if (p2p_ok) {
@@ -1948,10 +1942,6 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     float* hu = e_hu;
                     __half* hh = e_hh;
                     float* ho = hot_out_base;
-                    // Grouped batched dispatch (gfx1201 fp8 tiled path required);
-                    // per-slice launch loop kept for other arches.
-                    const bool grouped_moe = moe_psl_free &&
-                        rt_.primary().arch.rfind("gfx1201", 0) == 0;
                     // Fused gate+up: one prep pass over x and dual-accumulator
                     // gemm kernels — bitwise identical to the two stage calls.
                     // After the private-array scratch was eliminated from the
@@ -1966,7 +1956,8 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                         // and self-prune, so the host needs no routing data.
                         const int mcap = pair_capacity;
                         hipError_t st;
-                        if (gu_fuse) {
+                        const int32_t* hot_fp8_tasks = mixed_wmma ? nullptr : d_ata;
+                        if (gu_fuse && !mixed_wmma) {
                             st = launch_exl3_pf_moe_stage_gu(
                                 S.moe_exp, d_grp, d_path, d_hdr, -1,
                                 d_ata, d_bta, d_cpa, d_fta,
@@ -1977,14 +1968,14 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                         } else {
                         st = launch_exl3_pf_moe_stage(
                             S.moe_exp, d_grp, d_path, d_hdr, -1,
-                            d_ata, d_bta, d_cpa, nullptr, d_fta,
+                            hot_fp8_tasks, d_bta, d_cpa, nullptr, d_fta,
                             mcap, n_exp, 0, FFN, H,
                             reinterpret_cast<const _Float16*>(hx),
                             reinterpret_cast<_Float16*>(e_xr), hg, ps);
                         if (st == hipSuccess)
                             st = launch_exl3_pf_moe_stage(
                                 S.moe_exp, d_grp, d_path, d_hdr, -1,
-                                d_ata, d_bta, d_cpa, nullptr, d_fta,
+                                hot_fp8_tasks, d_bta, d_cpa, nullptr, d_fta,
                                 mcap, n_exp, 1, FFN, H,
                                 reinterpret_cast<const _Float16*>(hx),
                                 reinterpret_cast<_Float16*>(e_xr), hu, ps);
@@ -1999,7 +1990,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                         pf_mark(pf_ev_sw);
                         st = launch_exl3_pf_moe_stage(
                             S.moe_exp, d_grp, d_path, d_hdr, -1,
-                            d_ata, d_bta, d_cpa, nullptr, d_fta,
+                            hot_fp8_tasks, d_bta, d_cpa, nullptr, d_fta,
                             int(max_pairs), n_exp, 2, H, FFN,
                             reinterpret_cast<const _Float16*>(hh),
                             reinterpret_cast<_Float16*>(e_xr), ho, ps);

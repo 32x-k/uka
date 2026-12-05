@@ -686,6 +686,9 @@ __device__ void expert_project_rows(Exl3Matrix w, RoutedRows x, int m,
   } else {
     if (w.bits_x2() == 4) dispatch.template operator()<4>();
     else if (w.bits_x2() == 5) dispatch.template operator()<5>();
+#if defined(__gfx1151__)
+    else if (w.bits_x2() == 8) dispatch.template operator()<8>();
+#endif
     else dispatch.template operator()<0>();
   }
 }
@@ -907,6 +910,10 @@ __device__ float4 expert_project(Exl3Matrix w, const half *x, int k0, int k1) {
   } else {
     if (w.bits_x2() == 4) return project<4, Exl3Codebook::MUL1, Rotated>(w, x, k0, k1);
     if (w.bits_x2() == 5) return project<5, Exl3Codebook::MUL1, Rotated>(w, x, k0, k1);
+#if defined(__gfx1151__)
+    // Use the fixed four-bit trellis loads while retaining the dot and split order.
+    if (w.bits_x2() == 8) return project<8, Exl3Codebook::MUL1, Rotated>(w, x, k0, k1);
+#endif
     return project<0, Exl3Codebook::MUL1, Rotated>(w, x, k0, k1);
   }
 }
@@ -2235,16 +2242,15 @@ void launch_exl3_moe_f32_to_fp16_rng(const float *src, _Float16 *dst,
 }
 
 // ============================================================================
-// Prefill grouped MoE dispatch: one launch per stage covers every routed hot
-// expert instead of ~9 launches per expert slice. Each pair slot keeps the
-// exact kernel path launch() would have picked for its slice (m>=16 fp8
-// tiled, 8<=m<16 gemm, m<8 fused_part+reduce), so outputs are bitwise
-// identical to per-slice dispatch. Device metadata per layer:
+// Grouped MoE prefill dispatch shares each projection launch across routed
+// experts. Production task builders select the math by format and device
+// so the prefill microbatch size does not change the projection precision.
+// Device metadata per layer:
 //   experts[g]  compacted Exl3Expert table (g = group id)
 //   grp[p]      group id of pair slot p (hot region [pair0, pair0+ph))
 //   path[p]     0=fp8 tiled, 1=gemm, 2=fused
-//   ata[t*3]    {g, row0, m<=16} 16-row tile tasks for m>=16 slices
-//   bta[t*3]    {g, row0, m}     one task per 8..15-row slice
+//   ata[t*3]    {g, row0, m<=64} FP8 WMMA tasks
+//   bta[t*3]    {g, row0, m<=64} FP16 WMMA tasks
 //   cpa[i]      pair slot of each m<8 pair
 // ============================================================================
 __device__ inline Exl3Matrix gmoe_w(const Exl3Expert *ex, int g, int which) {
@@ -2501,38 +2507,31 @@ __global__ void gmoe_gemm(const Exl3Expert *experts, const int32_t *tasks,
   int lane = threadIdx.x, col = lane % 16,
       halfbase = lane / 16 * (16 - fragment_size);
   int n = blockIdx.x * 16 + col;
-  // gfx1201 stages via LaneCodes (same states, lane-structured reads); on
-  // gfx1151 the extra code paths measurably regress, so keep weight() there.
-#if defined(__gfx1201__)
   const bool mul1 = w.cb == Exl3Codebook::MUL1;
-#endif
-  float8 acc[4];
-  for (int rt = 0; rt < 4; ++rt)
-    for (int i = 0; i < 8; ++i) acc[rt][i] = 0.f;
+  const int rate = w.bits_x2();
+  float8 acc[4]{};
   for (int k = 0; k < w.cols; k += 16) {
+    auto stage = [&] {
+      if (mul1) {
+        switch (rate) {
 #if defined(__gfx1201__)
-    if (mul1) {
-      switch (w.bits_x2()) {
-        case 2: gmoe_stage_mul1<2>(w, k, blockIdx.x, lane, tile); break;
-        case 3: gmoe_stage_mul1<3>(w, k, blockIdx.x, lane, tile); break;
-        case 4: gmoe_stage_mul1<4>(w, k, blockIdx.x, lane, tile); break;
-        case 5: gmoe_stage_mul1<5>(w, k, blockIdx.x, lane, tile); break;
-        case 6: gmoe_stage_mul1<6>(w, k, blockIdx.x, lane, tile); break;
-        case 7: gmoe_stage_mul1<7>(w, k, blockIdx.x, lane, tile); break;
-        case 8: gmoe_stage_mul1<8>(w, k, blockIdx.x, lane, tile); break;
-        default:
-          for (int i = lane; i < 256; i += 32)
-            tile[i % 16][i / 16] =
-                weight(w, k + i / 16, blockIdx.x * 16 + i % 16);
+          case 2: gmoe_stage_mul1<2>(w, k, blockIdx.x, lane, tile); return;
+          case 3: gmoe_stage_mul1<3>(w, k, blockIdx.x, lane, tile); return;
+          case 4: gmoe_stage_mul1<4>(w, k, blockIdx.x, lane, tile); return;
+          case 5: gmoe_stage_mul1<5>(w, k, blockIdx.x, lane, tile); return;
+#endif
+          case 6: gmoe_stage_mul1<6>(w, k, blockIdx.x, lane, tile); return;
+          case 7: gmoe_stage_mul1<7>(w, k, blockIdx.x, lane, tile); return;
+          case 8: gmoe_stage_mul1<8>(w, k, blockIdx.x, lane, tile); return;
+          case 10: gmoe_stage_mul1<10>(w, k, blockIdx.x, lane, tile); return;
+          case 14: gmoe_stage_mul1<14>(w, k, blockIdx.x, lane, tile); return;
+          case 16: gmoe_stage_mul1<16>(w, k, blockIdx.x, lane, tile); return;
+        }
       }
-    } else {
       for (int i = lane; i < 256; i += 32)
         tile[i % 16][i / 16] = weight(w, k + i / 16, blockIdx.x * 16 + i % 16);
-    }
-#else
-    for (int i = lane; i < 256; i += 32)
-      tile[i % 16][i / 16] = weight(w, k + i / 16, blockIdx.x * 16 + i % 16);
-#endif
+    };
+    stage();
     // This block consists of one wave. Its wavefront fence orders LDS
     // accesses without the workgroup barrier in the original path.
     if constexpr (tuned)
@@ -3206,7 +3205,7 @@ __global__ void moe_rt_count(const int32_t *__restrict__ rids, int k,
 
 // Single-thread scan: assigns slice p0s (cold in eid order into [0,pc), hot
 // into [pc,P)), per-slice mpath (hot grouped always; cold falls back to
-// path3 per-slice dispatch for non-MUL1 / non-{4,5}-bit experts), task-list
+// path3 per-slice dispatch when mixed WMMA is disabled), task-list
 // ordinal bases, the compact g numbering (hot slices first, then cold —
 // same as the host), the two-chunk split boundary, and the hdr.
 __global__ void moe_rt_scan(const int32_t *__restrict__ ecnt,
@@ -3214,7 +3213,7 @@ __global__ void moe_rt_scan(const int32_t *__restrict__ ecnt,
                             const Exl3Expert *__restrict__ exp_src, int n_exp,
                             int32_t *__restrict__ srec,
                             int32_t *__restrict__ hdr_d,
-                            int32_t *__restrict__ hdr_p) {
+                            int32_t *__restrict__ hdr_p, bool mixed_wmma) {
   int pc = 0, ph = 0;
   for (int e = 0; e < n_exp; ++e) {
     const int m = ecnt[e];
@@ -3246,16 +3245,15 @@ __global__ void moe_rt_scan(const int32_t *__restrict__ ecnt,
     // mpath must not depend on m: the ASAP micro-batch split halves slice
     // sizes and the paths carry different input precision (fp8 pack vs fp16
     // vs fp32 fused) — any size-based choice breaks bitwise parity.
-    const int mpath = 0;
     r[2] = g++;
-    r[3] = mpath;
+    r[3] = mixed_wmma ? 1 : 0;
     r[4] = 1;
-    r[5] = nA;
-    nA += (m + 63) / 64;
+    int& count = mixed_wmma ? nB : nA;
+    r[mixed_wmma ? 6 : 5] = count;
+    count += (m + 63) / 64;
   }
-  // Cold slices: all grouped -> gemm 64-row tasks (mpath1 cbta);
-  // non-MUL1/non-{4,5} -> path3. The m<8 fused and m==16/64 tiled classes
-  // are gone — the path must not depend on slice size (see hot above).
+  // Cold grouped slices use 64-row GEMM tasks. The legacy mixed-rate
+  // fallback is path 3. Both builders keep grouped precision split-invariant.
   int nBc = 0, nCc = 0, nCt = 0, nFc = 0, ccost = 0, cacc = 0, sp = 0;
   for (int e = 0; e < n_exp; ++e) {
     const int m = ecnt[e];
@@ -3279,7 +3277,7 @@ __global__ void moe_rt_scan(const int32_t *__restrict__ ecnt,
     if (!sp && ccost > 0 && cacc >= ccost / 2 && cacc > 0)
       sp = r[0];
     cacc += wgt;
-    const int mpath = (mul1 && r45) ? 1 : 3;
+    const int mpath = (mixed_wmma || (mul1 && r45)) ? 1 : 3;
     if (mpath == 3) {
       r[2] = -1;
       r[3] = 3;
@@ -3361,8 +3359,10 @@ __global__ void moe_rt_fill(const int32_t *__restrict__ rids,
           t[0] = g; t[1] = p0 + r; t[2] = min(64, m - r);
         }
       } else if (mpath == 1) {
-        int32_t *t = md + lay.o_bta() + b[6] * 3;
-        t[0] = g; t[1] = p0; t[2] = m;
+        for (int r = 0, i = 0; r < m; r += 64, ++i) {
+          int32_t *t = md + lay.o_bta() + (b[6] + i) * 3;
+          t[0] = g; t[1] = p0 + r; t[2] = min(64, m - r);
+        }
       } else {
         int32_t *t = md + lay.o_fta() + b[8] * 4;
         t[0] = g; t[1] = p0; t[2] = m; t[3] = b[7];
@@ -3435,7 +3435,8 @@ hipError_t launch_exl3_moe_meta_build(
     const int32_t *hot_slot, const Exl3Expert *exp_src,
     int32_t *meta_d, int32_t *meta_p,
     Exl3Expert *exp_d, Exl3Expert *exp_p,
-    int32_t *scratch, Exl3MoeMeta lay, hipStream_t stream) {
+    int32_t *scratch, Exl3MoeMeta lay, hipStream_t stream,
+    bool mixed_wmma) {
   if (fT <= 0 || k_used <= 0 || fT > 1024 || k_used > 16)
     return hipErrorInvalidValue;
   int32_t *ecnt = scratch;
@@ -3446,7 +3447,7 @@ hipError_t launch_exl3_moe_meta_build(
   moe_rt_count<<<fT, 32, 0, stream>>>(rids, k_used, n_exp, ecnt, vc);
   moe_rt_scan<<<1, 1, 0, stream>>>(ecnt, hot_slot, exp_src, n_exp, srec,
                                    meta_d + lay.o_hdr(),
-                                   meta_p ? meta_p + lay.o_hdr() : nullptr);
+                                   meta_p ? meta_p + lay.o_hdr() : nullptr, mixed_wmma);
   moe_rt_fill<<<n_exp, 256, 0, stream>>>(rids, rw, k_used, fT, exp_src, srec,
                                          meta_d, meta_p, exp_d, exp_p, lay,
                                          slot);

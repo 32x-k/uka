@@ -38,6 +38,7 @@ int main(int argc, char** argv) {
     std::string image_path;
     bool kv_int8 = false;
     bool hot_uniform = false;
+    std::string hot_profile_path;
     bool no_save_profile = false;
     bool reset_profile = false;
     std::string save_profile_path;   // --save-profile PATH (explicit sink)
@@ -76,6 +77,7 @@ int main(int argc, char** argv) {
         else if (a == "--max-seq" && i + 1 < argc) max_seq = std::atoi(argv[++i]);
         else if (a == "--hot-experts" && i + 1 < argc) { hot_experts = std::atoi(argv[++i]); hot_explicit = true; }
         else if (a == "--hot-uniform") hot_uniform = true;
+        else if (a == "--hot-profile" && i + 1 < argc) hot_profile_path = argv[++i];
         else if (a == "--no-save-profile") no_save_profile = true;
         else if (a == "--save-profile" && i + 1 < argc) save_profile_path = argv[++i];
         else if (a == "--reset-profile") reset_profile = true;
@@ -144,6 +146,11 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "EXL3 does not support --mtp or --mmproj\n");
             return 1;
         }
+    }
+    if (!hot_profile_path.empty() &&
+        setenv("UKA_HOT_PROFILE", hot_profile_path.c_str(), 1) != 0) {
+        std::perror("setting --hot-profile");
+        return 1;
     }
     if (reset_profile) {
         // Only the learned-counts sink may be deleted — never the placement
