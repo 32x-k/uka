@@ -186,7 +186,7 @@ bool Exl3Checkpoint::matrix(const std::string &prefix, Exl3Matrix &result,
   }
   size_t k = u.shape[0], n = v.shape[0], words = t.shape[2];
   if (!k || !n || k > INT32_MAX || n > INT32_MAX || k % 128 || n % 128 ||
-      words % 8 || words < 24 || words > 128 || t.shape[0] != k / 16 ||
+      words % 8 || words > 128 || !exl3_supported_rate(int(words / 8)) || t.shape[0] != k / 16 ||
       t.shape[1] != n / 16 || u.bytes != k * 2 || v.bytes != n * 2 ||
       t.bytes != (k * n / 256) * words * 2) {
     error = "unsupported EXL3 dimensions or payload size";
@@ -253,7 +253,7 @@ static bool valid_matrix_shape(const Exl3Matrix &w, int &words) {
   words = 8 * w.bits_x2();
   int k = w.cols, n = w.rows;
   return w.valid() && k > 0 && n > 0 && k % 128 == 0 && n % 128 == 0 &&
-         words >= 24 && words <= 128 &&
+         exl3_supported_rate(w.bits_x2()) &&
          w.trellis_bytes == size_t(k) * n / 256 * words * 2;
 }
 

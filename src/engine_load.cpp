@@ -61,10 +61,6 @@ struct LoadPhaseTimer {
     }
 };
 
-// Each payload starts on a vector-load boundary, independently of shard offsets.
-size_t matrix_bytes(const Exl3Matrix& m) {
-    return m.trellis_bytes + 2 * size_t(m.cols + m.rows);
-}
 void pack_matrix(Exl3Matrix& m, uint8_t*& host, uint8_t*& device,
                  const std::function<void(void*, const void*, size_t)>& cp) {
     auto copy = [&](const void*& data, size_t n) {
@@ -361,12 +357,12 @@ bool UkaEngine::upload_exl3_tensor(const std::string& name, DeviceTensor& dst, s
     if (it->quantized) {
         auto& m = dst.matrix;
         if (!exl3_->matrix(path, m, err)) return false;
-        if (m.rows != int(it->shape[0]) || m.cols != int(it->shape[1]) || m.bits_x2() != 12) {
+        if (m.rows != int(it->shape[0]) || m.cols != int(it->shape[1]) || !exl3_supported_rate(m.bits_x2())) {
             err = "Unexpected projection dimensions or bitrate in " + path;
             return false;
         }
-        if (!allocate(matrix_bytes(m))) return false;
-        lt_io_bytes_ += matrix_bytes(m);
+        if (!allocate(m.packed_bytes())) return false;
+        lt_io_bytes_ += m.packed_bytes();
         uint8_t* device = static_cast<uint8_t*>(dst.ptr);
         for (auto field : {&m.trellis, &m.suh, &m.svh}) {
             size_t bytes = field == &m.trellis ? m.trellis_bytes : 2*(field == &m.suh ? m.cols : m.rows);
@@ -381,7 +377,7 @@ bool UkaEngine::upload_exl3_tensor(const std::string& name, DeviceTensor& dst, s
             *field = device;
             device += bytes;
         }
-        if (load_hash_) load_hash_regions_.push_back({dst.ptr, matrix_bytes(m), true});
+        if (load_hash_) load_hash_regions_.push_back({dst.ptr, m.packed_bytes(), true});
         return true;
     }
     const void* data;
@@ -458,11 +454,11 @@ bool UkaEngine::upload_exl3_experts(int layer, int hot, int next_hot, std::strin
             if (!exl3_->matrix(prefix + proj, *m, err)) return false;
             bool down = m == &expert.down;
             if (m->rows != (down ? 2560 : 640) || m->cols != (down ? 640 : 2560) ||
-                (m->bits_x2() != 4 && m->bits_x2() != 5) || m->cb != Exl3Codebook::MUL1) {
+                !exl3_supported_rate(m->bits_x2()) || m->cb != Exl3Codebook::MUL1) {
                 err = "Unsupported expert " + prefix + proj;
                 return false;
             }
-            expert_bytes[id] += matrix_bytes(*m);
+            expert_bytes[id] += m->packed_bytes();
         }
     }
     for (int j = 0; j < count; ++j) off[j + 1] = off[j] + expert_bytes[order[j]];

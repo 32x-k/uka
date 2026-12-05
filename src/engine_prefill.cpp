@@ -1943,7 +1943,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     float* ho = hot_out_base;
                     // Grouped batched dispatch (gfx1201 fp8 tiled path required);
                     // per-slice launch loop kept for other arches.
-                    static const bool grouped_moe =
+                    const bool grouped_moe = moe_psl_free &&
                         rt_.primary().arch.rfind("gfx1201", 0) == 0;
                     // Fused gate+up: one prep pass over x and dual-accumulator
                     // gemm kernels — bitwise identical to the two stage calls.

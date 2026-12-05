@@ -279,8 +279,8 @@ void run_exl3(std::mt19937_64& rng) {
     check_hip(hipStreamCreate(&ps));
 
     // rows/128 >= 160 -> pick_splits returns 1 (z == 1) so the fused kernel runs.
-    {
-        const int N = 20480, K = 2560, bits_x2 = 12;
+    for (int bits_x2 : {12, 16}) {
+        const int N = 20480, K = 2560;
         std::vector<uint16_t> packed(size_t(N) * K / 32 * bits_x2);
         for (auto& v : packed) v = uint16_t(rng());
         std::vector<_Float16> suh(K), svh(N);

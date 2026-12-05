@@ -56,6 +56,10 @@ hipError_t project_exl3_prefill(const Exl3Matrix& w, const __half* x, float* y, 
     if (tokens < 8) {
         return launch_exl3_gemv_f16(w, input, y, rotated, tokens, stream);
     }
+    const int rate = w.bits_x2();
+    if (rate >= 6 && rate != 12) {
+        return launch_exl3_gemm_wmma(w, input, y, rotated, tokens, stream, true);
+    }
     if (shared_prefill) {
         return launch_exl3_shared_prefill(w, input, y, rotated, tokens, stream);
     }

@@ -18,6 +18,24 @@ enum class Exl3Codebook : uint8_t {
   MUL1 = 1, // 32-bit MUL1 codebook (used by Qwen3.8-Flash-Next-exl3)
 };
 
+// Bitrate is represented in half-bit units throughout the kernel dispatch.
+__host__ __device__ constexpr bool exl3_supported_rate(int rate) {
+  return rate >= 3 && rate <= 16;
+}
+
+// Trellis tiles are circular streams stored most-significant-bit first in
+// native 32-bit words. Each state is the 16 bits ending at its code position.
+struct Exl3StateWindow {
+  int current, previous, shift;
+};
+
+__host__ __device__ constexpr Exl3StateWindow
+exl3_state_window(int position, int rate) {
+  const int end = (position + 1) * rate / 2;
+  const int word = (end - 1) / 32;
+  return {word, word ? word - 1 : rate * 4 - 1, (32 - end % 32) % 32};
+}
+
 struct Exl3Matrix {
   const void *trellis = nullptr; // packed trellis tiles (uint16_t stream)
   const void *suh = nullptr;     // input Hadamard sign vector [K] (fp16)
@@ -30,6 +48,10 @@ struct Exl3Matrix {
   size_t trellis_bytes = 0;
 
   __host__ __device__ int bits_x2() const { return 2 * bits + int(half_k); }
+
+  size_t packed_bytes() const {
+    return trellis_bytes + 2 * (size_t(cols) + size_t(rows));
+  }
 
   bool valid() const {
     return trellis != nullptr && suh != nullptr && svh != nullptr;
@@ -102,7 +124,7 @@ hipError_t launch_exl3_gemv_f16_sp(Exl3Matrix w, const _Float16 *x, float *y,
                                    hipStream_t stream = nullptr);
 hipError_t launch_exl3_gemm_wmma(Exl3Matrix w, const _Float16 *x, float *y,
                                  _Float16 *scratch, int m,
-                                 hipStream_t stream = nullptr);
+                                 hipStream_t stream = nullptr, bool fp16_only = false);
 hipError_t launch_exl3_shared_prefill(Exl3Matrix w, const _Float16 *x, float *y,
                                       _Float16 *scratch, int m, hipStream_t stream);
 // Fused LM head + exact argmax (greedy): bit-exact vs
@@ -118,14 +140,14 @@ hipError_t launch_exl3_lmhead_argmax(Exl3Matrix w, const _Float16 *x, int m,
                                      hipStream_t stream = nullptr);
 // Fused pair: two same-geometry EXL3 projections over the same input in a
 // single launch set. Outputs are bitwise identical to two gemv_f16 calls.
-// Falls back internally to separate launches when the pair cannot share a
-// K-split grid (mismatched splits or unsplittable shapes).
+// Falls back internally to separate launches when the pair has different
+// rates, codebooks, input widths, or incompatible K splits.
 hipError_t launch_exl3_gemv_f16_pair(Exl3Matrix w0, Exl3Matrix w1,
                                      const _Float16 *x, float *y0, float *y1,
                                      _Float16 *scratch, int m,
                                      hipStream_t stream = nullptr);
 // Single-token, active experts in router order. All arrays reside on device.
-// Matrices must use 2.0 or 2.5 bpw MUL1, gate/up [ffn,hidden], down
+// Matrices must use MUL1, gate/up [ffn,hidden], down
 // [hidden,ffn], with dimensions divisible by 128. Scratch holds count*ffn
 // rotated halves. The second launch overwrites y[hidden] with the weighted
 // expert sum.
