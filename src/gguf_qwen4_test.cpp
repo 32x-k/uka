@@ -1,5 +1,6 @@
 #include "uka/gguf.hpp"
 #include "uka/qwen4exp_support.hpp"
+#include "uka/native_mtp.hpp"
 
 #include <openssl/evp.h>
 
@@ -8,6 +9,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <cstdlib>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -135,13 +137,15 @@ void write_shard(const fs::path& path, const std::vector<TestTensor>& tensors,
         rel = (rel + bytes + 31) & ~uint64_t(31);
     }
     pad32(out);
-    for (const auto& p : pend) {
-        const uint64_t end = out.size() + p.bytes;
-        out.resize(end, 0);
-        pad32(out);
-    }
+    const uint64_t data_base = out.size();
     std::ofstream f(path, std::ios::binary);
     f.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+    // Tensor payload bytes are irrelevant to these metadata tests.  Writing only
+    // the final byte of each payload keeps large blk.40 expert fixtures sparse.
+    for (const auto& p : pend) {
+        f.seekp(static_cast<std::streamoff>(data_base + p.rel + p.bytes - 1));
+        f.put('\0');
+    }
 }
 
 bool sha256_hex(const fs::path& path, std::string& hex) {
@@ -239,6 +243,88 @@ int test_split_gguf() {
     uka::GgufModel bad;
     CHECK(!bad.open(s1.string(), err, opt));
     CHECK(err.find("SHA-256 mismatch") != std::string::npos);
+
+    fs::remove_all(dir);
+    return 0;
+}
+
+int test_embedded_mtp_audit() {
+    using uka::TensorType;
+    const fs::path dir = fs::current_path() / "qwen4-test-native-mtp";
+    fs::create_directories(dir);
+    const fs::path path = dir / "qwen4-native-mtp.gguf";
+    const std::string p = "blk.40.";
+
+    write_shard(path, {
+        {p + "nextn.eh_proj.weight",      TensorType::Q5_K, {4096, 2048}},
+        {p + "nextn.enorm.weight",        TensorType::F32,  {2048}},
+        {p + "nextn.hnorm.weight",        TensorType::F32,  {8192}},
+        {p + "nextn.hc_head_norm.weight", TensorType::F32,  {8192}},
+        {p + "nextn.hc_head_down.weight", TensorType::Q5_K, {8192, 256}},
+        {p + "nextn.hc_head_up.weight",   TensorType::Q5_K, {256, 8192}},
+
+        {p + "hc_attn_norm.weight",       TensorType::F32,  {8192}},
+        {p + "hc_attn_down_inject.weight",TensorType::Q5_K, {8192, 260}},
+        {p + "hc_attn_up.weight",         TensorType::Q5_K, {256, 8192}},
+        {p + "attn_q.weight",             TensorType::Q5_K, {2048, 8192}},
+        {p + "attn_k.weight",             TensorType::Q5_K, {2048, 512}},
+        {p + "attn_v.weight",             TensorType::Q5_K, {2048, 512}},
+        {p + "attn_output.weight",        TensorType::Q5_K, {4096, 2048}},
+        {p + "attn_q_norm.weight",        TensorType::F32,  {256}},
+        {p + "attn_k_norm.weight",        TensorType::F32,  {256}},
+
+        {p + "hc_ffn_norm.weight",        TensorType::F32,  {8192}},
+        {p + "hc_ffn_down_inject.weight", TensorType::Q5_K, {8192, 260}},
+        {p + "hc_ffn_up.weight",          TensorType::Q5_K, {256, 8192}},
+        {p + "ffn_gate_inp.weight",       TensorType::F32,  {2048, 256}},
+        {p + "ffn_gate_inp_shexp.weight", TensorType::F32,  {2048}},
+        {p + "ffn_gate_shexp.weight",     TensorType::Q5_K, {2048, 512}},
+        {p + "ffn_up_shexp.weight",       TensorType::Q5_K, {2048, 512}},
+        {p + "ffn_down_shexp.weight",     TensorType::Q5_K, {512, 2048}},
+        {p + "ffn_gate_exps.weight",      TensorType::Q5_K, {2048, 512, 256}},
+        {p + "ffn_up_exps.weight",        TensorType::Q5_K, {2048, 512, 256}},
+        {p + "ffn_down_exps.weight",      TensorType::Q5_K, {512, 2048, 256}},
+
+        {p + "indexer.q_proj.weight",     TensorType::BF16, {2048, 512}},
+        {p + "indexer.k_proj.weight",     TensorType::BF16, {2048, 128}},
+        {p + "indexer.q_norm.weight",     TensorType::F32,  {128}},
+        {p + "indexer.k_norm.weight",     TensorType::F32,  {128}},
+    });
+
+    uka::GgufModel model;
+    std::string err;
+    CHECK(model.open(path.string(), err));
+    CHECK(model.config().block_count == 40 && model.config().raw_block_count == 41);
+
+    const uka::GgufTensor* attn_down = model.find(p + "hc_attn_down.weight");
+    const uka::GgufTensor* attn_inject = model.find(p + "hc_attn_inject.weight");
+    CHECK(attn_down && attn_inject && attn_down->row_view && attn_inject->row_view);
+    CHECK(attn_down->dims[0] == 8192 && attn_down->dims[1] == 256);
+    CHECK(attn_inject->dims[0] == 8192 && attn_inject->dims[1] == 4);
+
+    uka::EmbeddedMtpAudit audit;
+    CHECK(uka::audit_embedded_mtp(model, audit, err));
+    CHECK(err.empty());
+    CHECK(audit.layer == 40);
+    CHECK(audit.hidden == 2048);
+    CHECK(audit.hc_streams == 4 && audit.hc_width == 8192 && audit.hc_low_rank == 256);
+    CHECK(audit.experts == 256 && audit.experts_per_token == 8 && audit.expert_ffn == 512);
+    CHECK(audit.requirements.size() == 28);
+    CHECK(audit.logical_tensor_bytes > 0);
+    CHECK(audit.has_sparse_indexer);
+
+    // Optional real-model audit (read-only): the CI/unit fixture above is sparse,
+    // while this path validates the shipped 2-shard Qwen4-35B-A3B tensor table.
+    if (const char* real = std::getenv("UKA_QWEN4_GGUF"); real && *real) {
+        uka::GgufModel real_model;
+        CHECK(real_model.open(real, err));
+        uka::EmbeddedMtpAudit real_audit;
+        CHECK(uka::audit_embedded_mtp(real_model, real_audit, err));
+        CHECK(real_audit.layer == 40 && real_audit.hidden == 2048);
+        CHECK(real_audit.hc_streams == 4 && real_audit.hc_width == 8192);
+        CHECK(real_audit.experts == 256 && real_audit.experts_per_token == 8);
+        CHECK(real_audit.has_sparse_indexer);
+    }
 
     fs::remove_all(dir);
     return 0;
@@ -377,6 +463,7 @@ int test_router() {
 
 int main() {
     if (int rc = test_split_gguf()) return rc;
+    if (int rc = test_embedded_mtp_audit()) return rc;
     if (int rc = test_output_head()) return rc;
     if (int rc = test_placement()) return rc;
     if (int rc = test_router()) return rc;

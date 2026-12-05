@@ -4,6 +4,7 @@
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -24,8 +25,16 @@ void launch_gemm_bf16_batch(const uint16_t* W_bf16, const float* X, float* Y, in
 // Batched Q8_0 token embedding: out[T, H]
 void launch_embed_q8_0_batch(const void* token_embd_q8_0, const int32_t* tok_ids, float* out_TH, int T, int H, hipStream_t stream);
 
+// Batched Q5_K token embedding: out[T, H]
+void launch_embed_q5_k_batch(const void* token_embd_q5_k, const int32_t* tok_ids, float* out_TH, int T, int H, hipStream_t stream);
+
 // Batched broadcast add: R_out[t, c, d] = h2[t, c, d] + e2[t, d]
 void launch_add_streams_broadcast_batch(const float* h2, const float* e2, float* R_out, int T, int H, int hc, hipStream_t stream);
+
+// Native NextN input combiner layout: for every token t and HC stream c,
+// out[t, c, 0:H] = e_norm[t], out[t, c, H:2H] = h_norm[t, c].
+void launch_mtp_eh_concat_batch(const float* e_norm, const float* h_norm, float* out,
+                                int T, int H, int hc, hipStream_t stream);
 
 // Device-token-ID Q8_0 embedding (for HIP Graph capture of MTP!)
 void launch_embed_q8_0_devtok(const void* token_embd_q8_0, const int32_t* tok_ptr, float* out_H, int H, hipStream_t stream);
@@ -65,6 +74,7 @@ public:
               const Qwen4ExpConfig& cfg,
               int max_seq,
               const void* main_token_embd_q8_0,
+              TensorType main_token_embd_type,
               TensorType main_output_type,
               const void* main_output_ptr,
               int vocab_size,
@@ -100,9 +110,19 @@ public:
                           std::string& err);
 
 private:
+    struct Weight {
+        void* ptr = nullptr;
+        TensorType type = TensorType::F32;
+        size_t nbytes = 0;
+    };
+
     bool upload_mtp_tensor(const GgufModel& m, const std::string& name, void*& dst_ptr, bool add_one_f32, std::string& err);
+    bool upload_weight(const GgufModel& m, const std::string& name, Weight& dst, bool add_one_f32, std::string& err);
+    bool load_embedded_nextn(const GgufModel& m, const std::string& gguf_path, std::string& err);
+    void record_step_native(bool full, hipStream_t ps);
 
     bool loaded_ = false;
+    bool embedded_nextn_ = false;
     int primary_dev_id_ = 0;
     int max_seq_ = 0;
     int vocab_size_ = 0;
@@ -110,6 +130,7 @@ private:
 
     // Borrowed pointers from main model (R9700 VRAM)
     const void* main_embd_q8_0_ = nullptr;
+    TensorType  main_embd_type_ = TensorType::Q8_0;
     TensorType  main_out_type_  = TensorType::Q8_0;
     const void* main_out_ptr_   = nullptr;
     const uint8_t* ban_mask_dev_ = nullptr;
@@ -149,6 +170,24 @@ private:
     void* w_mixer_norm_       = nullptr; // F32 [10240] (+1)
     void* w_mixer_down_       = nullptr; // BF16 [320, 10240]
     void* w_mixer_up_         = nullptr; // BF16 [10240, 320]
+
+    // Embedded blk.N NextN/MTP weights (original GGUF quantization, zero-copy
+    // uploaded once; N = cfg.block_count, blk.40 for Qwen4-35B-A3B).
+    Weight nw_eh_proj_, nw_enorm_, nw_hnorm_;
+    Weight nw_head_norm_, nw_head_down_, nw_head_up_;
+    Weight nw_attn_hc_norm_, nw_attn_hc_down_, nw_attn_hc_up_, nw_attn_hc_inj_;
+    Weight nw_q_proj_, nw_k_proj_, nw_v_proj_, nw_o_proj_, nw_q_norm_, nw_k_norm_;
+    Weight nw_ffn_hc_norm_, nw_ffn_hc_down_, nw_ffn_hc_up_, nw_ffn_hc_inj_;
+    Weight nw_router_, nw_sh_gate_, nw_sh_up_, nw_sh_down_, nw_sh_gate_inp_;
+    Weight nw_exp_gate_, nw_exp_up_, nw_exp_down_;
+    size_t nw_exp_gate_stride_ = 0;
+    size_t nw_exp_up_stride_   = 0;
+    size_t nw_exp_down_stride_ = 0;
+    int32_t* d_hot_identity_ = nullptr;
+    BlockQ8_1* d_xq8_ = nullptr;
+    __half* d_xfp16_ = nullptr;
+    __half* d_hot_out16_ = nullptr;
+    float* d_eh_in_ = nullptr; // [hc, 2 * H]
 
     // MTP KV Cache on R9700 VRAM ([2, max_seq, 256] FP16)
     __half* k_cache_ = nullptr;

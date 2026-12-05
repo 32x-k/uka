@@ -23,6 +23,7 @@ int main(int argc, char** argv) {
     int hot_experts = 165;
     int bench_prefill = 0;
     std::string mtp_path;
+    bool mtp_embedded_auto = false;
     int mtp_drafts = 3;
     std::string dflash2_dir;
     int dflash2_drafts = 7;
@@ -81,8 +82,13 @@ int main(int argc, char** argv) {
         else if (a == "--expert-trace" && i + 1 < argc) expert_trace_path = argv[++i];
         else if (a == "--calibrate-tree-evict") calibrate_tree_evict = true;
         else if (a == "--bench-prefill" && i + 1 < argc) bench_prefill = std::atoi(argv[++i]);
-        else if (a == "--mtp" && i + 1 < argc) mtp_path = argv[++i];
-        else if (a == "--mtp-drafts" && i + 1 < argc) mtp_drafts = std::atoi(argv[++i]);
+        else if (a == "--mtp") {
+            // Bare --mtp uses the target GGUF's embedded NextN tail.  A following
+            // non-option path preserves the original standalone-drafter form.
+            if (i + 1 < argc && !std::string_view(argv[i + 1]).starts_with("--")) mtp_path = argv[++i];
+            else mtp_embedded_auto = true;
+        }
+        else if ((a == "--mtp-drafts" || a == "--spec-draft") && i + 1 < argc) mtp_drafts = std::atoi(argv[++i]);
         else if (a == "--suffix-draft") suffix_draft = true;
         else if (a == "--dflash2" && i + 1 < argc) dflash2_dir = argv[++i];
         else if (a == "--dflash2-drafts" && i + 1 < argc) dflash2_drafts = std::atoi(argv[++i]);
@@ -134,7 +140,7 @@ int main(int argc, char** argv) {
     }
     if (!exl3_dir.empty()) {
         if (!hot_explicit) hot_experts = 400;
-        if (!mtp_path.empty() || !mmproj_path.empty()) {
+        if (!mtp_path.empty() || mtp_embedded_auto || !mmproj_path.empty()) {
             std::fprintf(stderr, "EXL3 does not support --mtp or --mmproj\n");
             return 1;
         }
@@ -223,7 +229,8 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-    } else if (!mtp_path.empty()) {
+    } else if (!mtp_path.empty() || mtp_embedded_auto) {
+        if (mtp_embedded_auto) mtp_path = model_dir;
         if (!engine.load_mtp(mtp_path, mtp_drafts, err)) {
             std::fprintf(stderr, "[uka] MTP load failed: %s\n", err.c_str());
             return 1;

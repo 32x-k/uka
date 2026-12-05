@@ -467,4 +467,33 @@ void launch_shared_gate_scale_bf16(const float* x, const uint16_t* w_bf16, float
     hipLaunchKernelGGL(shared_gate_scale_bf16_kernel, dim3(1), dim3(256), 0, stream, x, w_bf16, sh, H);
 }
 
+namespace {
+
+__global__ void mtp_eh_concat_batch_kernel(
+    const float* __restrict__ e_norm,
+    const float* __restrict__ h_norm,
+    float* __restrict__ out,
+    int T, int H, int hc) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int width = 2 * H;
+    const int total = T * hc * width;
+    if (idx >= total) return;
+    const int t = idx / (hc * width);
+    const int rem = idx - t * hc * width;
+    const int c = rem / width;
+    const int j = rem - c * width;
+    out[idx] = (j < H)
+        ? e_norm[static_cast<size_t>(t) * H + j]
+        : h_norm[(static_cast<size_t>(t) * hc + c) * H + (j - H)];
+}
+
+} // namespace
+
+void launch_mtp_eh_concat_batch(const float* e_norm, const float* h_norm, float* out,
+                                int T, int H, int hc, hipStream_t stream) {
+    const int total = T * hc * 2 * H;
+    hipLaunchKernelGGL(mtp_eh_concat_batch_kernel, dim3((total + 255) / 256), dim3(256), 0, stream,
+                       e_norm, h_norm, out, T, H, hc);
+}
+
 } // namespace uka::kernels

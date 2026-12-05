@@ -28,7 +28,7 @@ using namespace engine_detail;
 bool UkaEngine::load_mtp(const std::string& mtp_gguf_path, int n_draft, std::string& err) {
     mtp_n_draft_ = std::max(1, std::min(kMaxVerifyT - 1, n_draft));
     if (!mtp_.load(mtp_gguf_path, model_.config(), max_seq_,
-                   w_token_embd_.ptr, w_output_.type, w_output_.ptr,
+                   w_token_embd_.ptr, w_token_embd_.type, w_output_.type, w_output_.ptr,
                    static_cast<int>(tok_.vocab_size()), rt_.primary().id, err)) {
         return false;
     }
