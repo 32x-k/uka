@@ -658,6 +658,8 @@ private:
     void build_m1_decode_graphs(bool sparse);
     void destroy_m1_decode_graphs();
     void record_lm_head(hipStream_t ps);
+    bool record_verify_head(const __half* input, __half* scratch, int tokens, int hidden,
+                            int32_t* predictions, hipStream_t ps, std::string& err);
     // Fused LM-head + exact argmax (greedy): skips the full logits write +
     // re-read. The predicates are pure functions of state that is either
     // static or triggers rebuild_lm_graphs() on change, so a captured graph

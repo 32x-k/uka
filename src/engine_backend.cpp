@@ -1,0 +1,469 @@
+#include "engine_backend.hpp"
+#include "engine_internal.hpp"
+#include "uka/env_flags.hpp"
+#include "uka/kernels.hpp"
+#include "uka/lmhead_fused.hpp"
+#include "uka/prefill_kernels.hpp"
+#include "uka/qwen4_kernels.hpp"
+#include "uka/quant.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <thread>
+#include <unistd.h>
+
+namespace uka::engine_detail {
+
+void project_dense_rows(const DeviceTensor& w, const float* x, float* y,
+                        int tokens, int rows, int cols, hipStream_t stream, DenseRows kernel) {
+    if (kernel == DenseRows::Gemv) {
+        kernels::launch_gemv_batch(w.type, w.ptr, x, y, rows, cols, tokens, stream);
+    } else {
+        kernels::launch_gemm(w.type, w.ptr, x, y, tokens, rows, cols, stream);
+    }
+}
+
+hipError_t project_exl3_prefill(const Exl3Matrix& w, const __half* x, float* y, __half* scratch,
+                              int tokens, hipStream_t stream, bool shared_prefill) {
+    const auto* input = reinterpret_cast<const _Float16*>(x);
+    auto* rotated = reinterpret_cast<_Float16*>(scratch);
+    if (tokens < 8) {
+        return launch_exl3_gemv_f16(w, input, y, rotated, tokens, stream);
+    }
+    if (shared_prefill) {
+        return launch_exl3_shared_prefill(w, input, y, rotated, tokens, stream);
+    }
+    return launch_exl3_gemm_wmma(w, input, y, rotated, tokens, stream);
+}
+
+// Match decode's accumulation order by keeping each Trellis GEMV at eight rows or fewer.
+bool project_exl3_verify(const DeviceTensor& w, const __half* x, float* y, __half* scratch,
+                        int tokens, hipStream_t stream, std::string& err) {
+    for (int off = 0; off < tokens; off += 8) {
+        const int count = std::min(8, tokens - off);
+        const hipError_t status = launch_exl3_gemv_f16(
+            w.matrix, reinterpret_cast<const _Float16*>(x) + size_t(off) * w.matrix.cols,
+            y + size_t(off) * w.matrix.rows, reinterpret_cast<_Float16*>(scratch), count, stream);
+        if (!exl3_status(status, err)) return false;
+    }
+    return true;
+}
+
+bool project_verify_rows(const DeviceTensor& w, const float* x32, const __half* x16,
+                         float* y, __half* scratch, int tokens, int rows, int cols,
+                         hipStream_t stream, std::string& err, bool exl3, DenseRows kernel) {
+    if (exl3) return project_exl3_verify(w, x16, y, scratch, tokens, stream, err);
+    project_dense_rows(w, x32, y, tokens, rows, cols, stream, kernel);
+    return true;
+}
+
+void dispatch_gguf_device_experts(const LayerWeights& weights, const int32_t* ids,
+                                  const float* routing_weights, const BlockQ8_1* x_q8,
+                                  const __half* x_fp16, float* intermediate, __half* output,
+                                  int hidden, int ffn, int top_k, hipStream_t stream,
+                                  int tokens, int experts) {
+    kernels::launch_fused_experts_r9700_device(
+        weights.exp_gate_type, weights.exp_up_type, weights.exp_down_type,
+        weights.hot_gate_vram, weights.hot_up_vram, weights.hot_down_vram,
+        weights.exp_gate_stride, weights.exp_up_stride, weights.exp_down_stride,
+        nullptr, ids, routing_weights, x_q8, x_fp16, intermediate, output,
+        hidden, ffn, top_k, stream, tokens, experts);
+}
+
+} // namespace uka::engine_detail
+
+namespace uka {
+
+using namespace engine_detail;
+
+void UkaEngine::project(const DeviceTensor& w, const float* x, float* y, int rows, int cols, hipStream_t stream) {
+    if (exl3_ && w.matrix.valid()) {
+        kernels::launch_f32_to_fp16(x, exl3_input_, cols, stream);
+        auto input = reinterpret_cast<_Float16*>(exl3_input_);
+        launch_exl3_gemv_f16(w.matrix, input, y, input, 1, stream);
+    } else kernels::launch_gemv(w.type, w.ptr, x, y, rows, cols, stream);
+}
+
+bool UkaEngine::run_exl3_experts(int layer, std::string& err) {
+    const auto& lw = layers_[layer];
+    int hot = 0, cold = 0;
+    for (unsigned i = 0; i < model_.config().expert_used_count; ++i) {
+        int id = s_router_ids_[i];
+        if (unsigned(id) >= lw.exl3_experts.size() || !std::isfinite(s_router_w_[i])) {
+            err = "Invalid EXL3 router output at layer " + std::to_string(layer);
+            return false;
+        }
+        ++expert_counts_[layer*lw.exl3_experts.size()+id];
+        if (expert_aware_) expert_pending_.set(id);
+        if (lw.hot_slot[id] >= 0) {
+            exl3_hot_args_[hot] = lw.exl3_experts[id];
+            s_hot_w_[hot++] = s_router_w_[i];
+        } else {
+            exl3_cold_args_[cold] = lw.exl3_experts[id];
+            s_cold_w_[cold++] = s_router_w_[i];
+        }
+    }
+    auto ps = rt_.primary_stream(), hs = rt_.helper_stream();
+    int h = model_.config().embedding_length, f = model_.config().expert_ffn_length;
+    if (cold) {
+        hipSetDevice(rt_.helper().id);
+        auto scratch = reinterpret_cast<_Float16*>(h8060_inter_);
+        auto st = launch_exl3_moe_gate_up_swiglu(dev1_ptr(exl3_cold_args_), cold, f,
+                      reinterpret_cast<_Float16*>(dev1_ptr(s_x_fp16_)), scratch, hs);
+        if (st == hipSuccess) st = launch_exl3_moe_down_weighted(dev1_ptr(exl3_cold_args_), cold, h,
+                      scratch, dev1_ptr(s_cold_w_), dev1_ptr(exl3_cold_out_), hs);
+        if (st == hipSuccess) st = hipStreamWriteValue32(hs, dev1_ptr(s_sync_flag_), ++helper_sync_seq_, 0);
+        hipSetDevice(rt_.primary().id);
+        if (!exl3_status(st, err)) return false;
+    }
+    if (graphs_ready_) hipGraphLaunch(shared_graphs_[layer], ps);
+    else record_layer_shared(layer, ps);
+    if (hot) {
+        auto scratch = reinterpret_cast<_Float16*>(d_hot_inter_);
+        if (!exl3_status(launch_exl3_moe_gate_up_swiglu(dev0_ptr(exl3_hot_args_), hot, f,
+                reinterpret_cast<_Float16*>(d_x_fp16_), scratch, ps), err) ||
+            !exl3_status(launch_exl3_moe_down_weighted(dev0_ptr(exl3_hot_args_), hot, h,
+                scratch, dev0_ptr(s_hot_w_), d_block_out_, ps), err)) return false;
+        kernels::launch_f32_to_fp16(d_block_out_, d_hot_out_, h, ps);
+    }
+    if (cold) {
+        if (!exl3_status(hipStreamWaitValue32(ps, dev0_ptr(s_sync_flag_), helper_sync_seq_, hipStreamWaitValueGte), err)) return false;
+        kernels::launch_f32_to_fp16(dev0_ptr(exl3_cold_out_), dev0_ptr(s_cold_out_), h, ps);
+    }
+    kernels::launch_moe_combine_and_gr_write(d_sh_out_, d_hot_out_, dev0_ptr(s_cold_out_), hot, cold,
+                                              d_inject_, d_R_, h, model_.config().hc_count, ps);
+    return true;
+}
+
+hipError_t UkaEngine::record_exl3_m1_experts(bool cold) {
+    const auto& cfg = model_.config();
+    return launch_exl3_m1_experts(
+        cold ? dev1_ptr(exl3_cold_args_) : d_m1_hot_,
+        cold ? dev1_ptr(s_cold_w_) : d_m1_hot_w_,
+        cold ? dev1_ptr(s_m1_cold_count_) : d_m1_hot_count_,
+        cfg.expert_used_count, cfg.embedding_length, cfg.expert_ffn_length,
+        reinterpret_cast<_Float16*>(cold ? dev1_ptr(s_x_fp16_) : d_x_fp16_),
+        cold ? reinterpret_cast<_Float16*>(h8060_inter_) : reinterpret_cast<_Float16*>(d_hot_inter_),
+        reinterpret_cast<_Float16*>(cold ? dev1_ptr(s_cold_out_) : d_hot_out_),
+        cold ? rt_.helper_stream() : rt_.primary_stream());
+}
+
+hipError_t UkaEngine::record_m1_route(int layer) {
+    const auto& lw = layers_[layer];
+    const auto& cfg = model_.config();
+    const ModelGeometry geometry(cfg);
+    const int k = geometry.experts_per_token();
+    return launch_exl3_m1_route(dev0_ptr(s_router_ids_), dev0_ptr(s_router_w_),
+            k, cfg.expert_count, lw.m1_hot_slot, lw.m1_experts,
+            d_m1_hot_, d_m1_hot_w_, d_m1_hot_count_,
+            dev0_ptr(exl3_cold_args_), dev0_ptr(s_cold_w_), dev0_ptr(s_m1_cold_count_),
+            dev0_ptr(s_m1_router_history_) + size_t(layer) * k, rt_.primary_stream());
+}
+
+void UkaEngine::record_m1_combine(float* residual) {
+    const auto& cfg = model_.config();
+    kernels::launch_moe_combine_and_gr_write_batch(d_sh_out_, d_hot_out_, dev0_ptr(s_cold_out_),
+        d_m1_hot_count_ + 1, d_inject_, residual ? residual : d_R_, 1, cfg.embedding_length, cfg.hc_count, rt_.primary_stream());
+}
+
+bool UkaEngine::run_exl3_m1_gpu(int layer, std::string& err, float* residual) {
+    const auto& lw = layers_[layer];
+    auto ps = rt_.primary_stream(), hs = rt_.helper_stream();
+    if (!exl3_status(record_m1_route(layer), err)) return false;
+
+    if (lw.m1_has_cold) {
+        // The helper reads this layer's mapped route and input after pre completes.
+        // The primary waits before combining and before those buffers are reused.
+        if (!exl3_status(hipEventRecord(ev_primary_, ps), err)) return false;
+        hipSetDevice(rt_.helper().id);
+        auto st = hipStreamWaitEvent(hs, ev_primary_, 0);
+        if (st == hipSuccess) {
+            st = m1_cold_graph_ ? hipGraphLaunch(m1_cold_graph_, hs) : record_exl3_m1_experts(true);
+        }
+        if (st == hipSuccess) st = hipEventRecord(ev_helper_, hs);
+        hipSetDevice(rt_.primary().id);
+        if (!exl3_status(st, err)) return false;
+    }
+    if (graphs_ready_) {
+        if (!exl3_status(hipGraphLaunch(shared_graphs_[layer], ps), err)) return false;
+    } else {
+        record_layer_shared(layer, ps);
+    }
+    const auto hot_status = m1_hot_graph_ ? hipGraphLaunch(m1_hot_graph_, ps) : record_exl3_m1_experts(false);
+    if (!exl3_status(hot_status, err)) return false;
+
+    if (lw.m1_has_cold && !exl3_status(hipStreamWaitEvent(ps, ev_helper_, 0), err)) return false;
+    record_m1_combine(residual);
+    return true;
+}
+
+void UkaEngine::record_router(int l, hipStream_t ps, bool fused_m1, bool published_fp16,
+                              const float* logits, bool device_route) {
+    const auto& cfg = model_.config();
+    const ModelGeometry geometry(cfg);
+    const auto& lw = layers_[l];
+    const int H = geometry.hidden();
+    const int k_used = geometry.experts_per_token();
+    if (!logits) {
+        project(lw.ffn_gate_inp, d_mixed_, d_router_logits_, geometry.experts(), H, ps);
+        logits = d_router_logits_;
+    }
+    if (device_route && !exl3_) {
+        kernels::launch_router_top10(logits, d_router_ids_, d_router_w_,
+                                     geometry.experts(), k_used, ps);
+        // Preserve exact expert-activation accounting without making decode wait for
+        // router results. The tiny D2H copy is fully asynchronous on the same stream.
+        hipMemcpyAsync(s_router_history_ + size_t(l) * 16, d_router_ids_, size_t(k_used) * sizeof(int32_t),
+                       hipMemcpyDeviceToHost, ps);
+    } else {
+        kernels::launch_router_top10(logits, dev0_ptr(s_router_ids_), dev0_ptr(s_router_w_),
+                                     geometry.experts(), k_used, ps);
+    }
+    if (exl3_) {
+        if (!published_fp16) {
+            kernels::launch_f32_to_fp16(d_mixed_, d_x_fp16_, H, ps);
+            if (!fused_m1 || lw.m1_has_cold) {
+                hipMemcpyAsync(s_x_fp16_, d_x_fp16_, H * sizeof(__half), hipMemcpyDeviceToHost, ps);
+            }
+        }
+        return;
+    }
+    kernels::launch_quantize_q8_1(d_mixed_, d_x_q8_1_, H, ps);
+    if (!device_route) {
+        hipMemcpyAsync(s_x_q8_1_, d_x_q8_1_, size_t(H / 32) * sizeof(BlockQ8_1), hipMemcpyDeviceToHost, ps);
+    }
+    if (lw.exp_gate_type != TensorType::Q4_K || lw.exp_up_type != TensorType::Q4_K) {
+        kernels::launch_f32_to_fp16(d_mixed_, d_x_fp16_, H, ps);
+        if (!device_route) hipMemcpyAsync(s_x_fp16_, d_x_fp16_, H * sizeof(__half), hipMemcpyDeviceToHost, ps);
+    }
+}
+
+void UkaEngine::record_layer_shared(int l, hipStream_t ps, bool reuse_m1_input) {
+    const auto& cfg = model_.config();
+    const ModelGeometry geometry(cfg);
+    const auto& lw = layers_[l];
+    const int H = geometry.hidden();
+    const int FFN = geometry.expert_hidden();
+
+    if (lw.ffn_gate_shexp.type == TensorType::UKA_Q8 && lw.ffn_up_shexp.type == TensorType::UKA_Q8) {
+        kernels::launch_shared_gate_up_swiglu_uka_q8(lw.ffn_gate_shexp.ptr, lw.ffn_up_shexp.ptr,
+                                                     d_mixed_, d_sh_gate_, FFN, H, ps);
+    } else if (lw.ffn_gate_shexp.type == TensorType::Q8_0 && lw.ffn_up_shexp.type == TensorType::Q8_0) {
+        kernels::launch_shared_gate_up_swiglu_q8_1(lw.ffn_gate_shexp.ptr, lw.ffn_up_shexp.ptr,
+                                                   d_x_q8_1_, d_sh_gate_, FFN, H, ps);
+    } else {
+        if (exl3_ && lw.ffn_gate_shexp.matrix.valid() && lw.ffn_up_shexp.matrix.valid()) {
+            // Single fp16 conversion + one fused pair launch instead of two
+            // conversions and two independent project() launches.
+            if (!reuse_m1_input) kernels::launch_f32_to_fp16(d_mixed_, exl3_input_, H, ps);
+            auto input = reinterpret_cast<_Float16*>(reuse_m1_input ? d_x_fp16_ : exl3_input_);
+            launch_exl3_gemv_f16_pair(lw.ffn_gate_shexp.matrix, lw.ffn_up_shexp.matrix,
+                                      input, d_sh_gate_, d_sh_up_,
+                                      reinterpret_cast<_Float16*>(exl3_input_), 1, ps);
+        } else {
+            project(lw.ffn_gate_shexp, d_mixed_, d_sh_gate_, FFN, H, ps);
+            project(lw.ffn_up_shexp,   d_mixed_, d_sh_up_,   FFN, H, ps);
+        }
+        kernels::launch_swiglu(d_sh_gate_, d_sh_up_, d_sh_gate_, FFN, ps);
+    }
+    project(lw.ffn_down_shexp, d_sh_gate_, d_sh_out_, H, FFN, ps);
+    kernels::launch_shared_gate_scale(d_mixed_, static_cast<const float*>(lw.ffn_gate_inp_shexp.ptr), d_sh_out_, H, ps);
+}
+
+void UkaEngine::record_lm_head(hipStream_t ps) {
+    record_final_hc(ps);
+    const int H = ModelGeometry(model_.config()).hidden();
+    if (lmhead_decode_fused()) {
+        const uint32_t* hist = (sampling_.repeat_penalty > 1.0f) ? d_tok_hist_ : nullptr;
+        if (exl3_) {
+            kernels::launch_f32_to_fp16(d_mixed_, exl3_input_, H, ps);
+            const hipError_t st = launch_exl3_lmhead_argmax(
+                w_output_.matrix, reinterpret_cast<const _Float16*>(exl3_input_), 1,
+                d_ban_mask_, ban_penalty_, hist, sampling_.repeat_penalty,
+                dev0_ptr(s_next_tok_), ps);
+            if (st == hipSuccess) { lm_head_record_fused_ = true; return; }
+        } else if (kernels::launch_lmhead_argmax(
+                       w_output_.type, w_output_.ptr, d_mixed_, 1,
+                       static_cast<int>(tok_.vocab_size()), H,
+                       d_ban_mask_, ban_penalty_, hist, sampling_.repeat_penalty,
+                       dev0_ptr(s_next_tok_), ps)) {
+            lm_head_record_fused_ = true;
+            return;
+        }
+    }
+    project(w_output_, d_mixed_, d_logits_, static_cast<int>(tok_.vocab_size()), H, ps);
+    kernels::launch_argmax_f32(d_logits_, static_cast<int>(tok_.vocab_size()), dev0_ptr(s_next_tok_), ps, d_ban_mask_, ban_penalty_);
+    lm_head_record_fused_ = false;
+}
+
+bool UkaEngine::dispatch_batch_experts(int layer, int row, const float* mixed,
+                                       const __half* activation, std::string& err) {
+    const auto& cfg = model_.config();
+    const ModelGeometry geometry(cfg);
+    const auto& lw = layers_[layer];
+    const int h = geometry.hidden(), f = geometry.expert_hidden(), k = geometry.experts_per_token();
+    const auto ps = rt_.primary_stream();
+    auto& primary = batch_.cold_primary[row];
+    if (!exl3_status(launch_exl3_m1_route(dev0_ptr(s_router_ids_), dev0_ptr(s_router_w_), k, cfg.expert_count,
+            lw.m1_hot_slot, lw.m1_experts, d_m1_hot_, d_m1_hot_w_, d_m1_hot_count_,
+            lw.m1_has_cold ? primary.experts : dev0_ptr(exl3_cold_args_),
+            lw.m1_has_cold ? primary.weights : dev0_ptr(s_cold_w_),
+            lw.m1_has_cold ? primary.count : dev0_ptr(s_m1_cold_count_),
+            dev0_ptr(s_m1_router_history_) + size_t(layer) * k, ps), err)) return false;
+    if (lw.m1_has_cold) {
+        const auto hs = rt_.helper_stream();
+        kernels::launch_f32_to_fp16(mixed, primary.input, h, ps);
+        const auto ready = batch_.route_ready[row];
+        if (!exl3_status(hipEventRecord(ready, ps), err)) return false;
+        const auto& helper = batch_.cold_helper[row];
+        hipSetDevice(rt_.helper().id);
+        auto st = hipStreamWaitEvent(hs, ready, 0);
+        if (st == hipSuccess) {
+            st = launch_exl3_m1_experts(helper.experts, helper.weights, helper.count, k, h, f,
+                reinterpret_cast<const _Float16*>(helper.input), reinterpret_cast<_Float16*>(h8060_inter_),
+                reinterpret_cast<_Float16*>(helper.output), hs);
+        }
+        hipSetDevice(rt_.primary().id);
+        if (!exl3_status(st, err)) return false;
+    }
+    if (!exl3_status(launch_exl3_m1_experts(d_m1_hot_, d_m1_hot_w_, d_m1_hot_count_, k, h, f,
+            reinterpret_cast<const _Float16*>(activation), reinterpret_cast<_Float16*>(d_hot_inter_),
+            reinterpret_cast<_Float16*>(batch_.hot + row * h), ps), err)) return false;
+    return exl3_status(hipMemcpyAsync(batch_.flags + row, d_m1_hot_count_ + 1, sizeof(int),
+                                     hipMemcpyDeviceToDevice, ps), err);
+}
+
+void UkaEngine::record_verify_layer_shared(int l, int T, hipStream_t ps) {
+    const auto& cfg = model_.config();
+    const ModelGeometry geometry(cfg);
+    const auto& lw  = layers_[l];
+    const int H      = geometry.hidden();
+    const int FFN    = geometry.expert_hidden();
+
+    const bool fused_t = (T == 2 || T == 3 || T == 4 || T == 6 || T == 8);
+    if (fused_t && lw.ffn_gate_shexp.type == TensorType::UKA_Q8 && lw.ffn_up_shexp.type == TensorType::UKA_Q8) {
+        kernels::launch_shared_gate_up_swiglu_uka_q8_tN(lw.ffn_gate_shexp.ptr, lw.ffn_up_shexp.ptr,
+                                                        vb_mixed_, vb_sh_g_, T, FFN, H, ps);
+    } else {
+        project_dense_rows(lw.ffn_gate_shexp, vb_mixed_, vb_sh_g_, T, FFN, H, ps);
+        project_dense_rows(lw.ffn_up_shexp, vb_mixed_, vb_sh_u_, T, FFN, H, ps);
+        kernels::launch_swiglu(vb_sh_g_, vb_sh_u_, vb_sh_g_, T * FFN, ps);
+    }
+    project_dense_rows(lw.ffn_down_shexp, vb_sh_g_, vb_sh_out_, T, H, FFN, ps);
+    kernels::launch_shared_gate_scale_batch(vb_mixed_, static_cast<const float*>(lw.ffn_gate_inp_shexp.ptr), vb_sh_out_, T, H, ps);
+}
+
+void UkaEngine::record_verify_lm(int T, hipStream_t ps) {
+    const auto& cfg = model_.config();
+    const ModelGeometry geometry(cfg);
+    const int H      = geometry.hidden();
+    const int hc     = geometry.hc_streams();
+    const int hc_dim = geometry.hc_width();
+    const int hc_lr  = geometry.hc_rank();
+    const float eps  = cfg.rms_eps;
+    auto to_d0 = [&](auto* hp) {
+        auto off = reinterpret_cast<uintptr_t>(hp) - reinterpret_cast<uintptr_t>(v_shared_.host_ptr);
+        return reinterpret_cast<decltype(hp)>(static_cast<uint8_t*>(vs_d0_) + off);
+    };
+
+    const bool fused_t = (T == 2 || T == 3 || T == 4 || T == 6 || T == 8);
+    hipMemcpyAsync(v_R_out_, vb_R_, size_t(T) * hc_dim * sizeof(float), hipMemcpyDeviceToDevice, ps);
+    if (use_gguf_decode_order()) {
+        verify_lm_record_fused_ = lmhead_verify_fused();
+        const int vocab = static_cast<int>(tok_.vocab_size());
+        for (int t = 0; t < T; ++t) {
+            record_final_hc(ps, vb_R_ + size_t(t) * hc_dim);
+            if (verify_lm_record_fused_) {
+                kernels::launch_lmhead_argmax(w_output_.type, w_output_.ptr, d_mixed_, 1, vocab, H,
+                    d_ban_mask_, ban_penalty_, nullptr, 1.0f, to_d0(vs_preds_) + t, ps);
+            } else {
+                project(w_output_, d_mixed_, v_logits_ + size_t(t) * vocab, vocab, H, ps);
+            }
+        }
+        if (!verify_lm_record_fused_) {
+            kernels::launch_argmax_f32_batch(v_logits_, T, vocab, to_d0(vs_preds_), ps, d_ban_mask_, ban_penalty_);
+        }
+        return;
+    }
+
+    kernels::launch_rms_norm_grouped(vb_R_, static_cast<const float*>(w_out_hc_norm_.ptr), vb_xn_, H, T * hc, hc, eps, ps);
+    if (fused_t && w_out_hc_down_.type == TensorType::UKA_Q8 && w_out_hc_up_.type == TensorType::UKA_Q8) {
+        kernels::launch_hc_down_silu_inject_uka_q8_tN(w_out_hc_down_.ptr, nullptr, vb_xn_, vb_lo_, nullptr, T, hc_lr, hc_dim, hc, ps);
+        kernels::launch_hc_up_pre_gated_uka_q8_tN(w_out_hc_up_.ptr, vb_lo_, vb_xn_, vb_mixed_, T, H, hc, hc_lr, ps);
+    } else {
+        project_dense_rows(w_out_hc_down_, vb_xn_, vb_lo_,      T, hc_lr,  hc_dim, ps);
+        kernels::launch_gr_down_silu_batch(vb_lo_, T, hc_lr, hc, ps);
+        project_dense_rows(w_out_hc_up_, vb_lo_, vb_gate_hc_, T, hc_dim, hc_lr,  ps);
+        kernels::launch_gr_pre_gated_batch(vb_xn_, vb_gate_hc_, vb_mixed_, T, H, hc, ps);
+    }
+    if (lmhead_verify_fused() &&
+        kernels::launch_lmhead_argmax(w_output_.type, w_output_.ptr, vb_mixed_, T,
+                                      static_cast<int>(tok_.vocab_size()), H,
+                                      d_ban_mask_, ban_penalty_,
+                                      (sampling_.repeat_penalty > 1.0f) ? d_tok_hist_ : nullptr,
+                                      sampling_.repeat_penalty,
+                                      to_d0(vs_preds_), ps)) {
+        verify_lm_record_fused_ = true;
+        return;
+    }
+    project_dense_rows(w_output_, vb_mixed_, v_logits_, T, static_cast<int>(tok_.vocab_size()), H, ps);
+    kernels::launch_argmax_f32_batch(v_logits_, T, static_cast<int>(tok_.vocab_size()), to_d0(vs_preds_), ps, d_ban_mask_, ban_penalty_);
+    verify_lm_record_fused_ = false;
+}
+
+bool UkaEngine::record_verify_head(const __half* input, __half* scratch, int tokens, int hidden,
+                        int32_t* predictions, hipStream_t ps, std::string& err) {
+    const int vocab = static_cast<int>(tok_.vocab_size());
+    bool fused_ok = false;
+    if (exl3_) {
+        if (lmhead_verify_fused()) {
+            hist_flush(ps);
+            fused_ok = true;
+            for (int off = 0; off < tokens; off += 8) {
+                const int count = std::min(8, tokens - off);
+                const hipError_t status = launch_exl3_lmhead_argmax(
+                    w_output_.matrix, reinterpret_cast<const _Float16*>(input + size_t(off) * hidden), count,
+                    d_ban_mask_, ban_penalty_,
+                    (sampling_.repeat_penalty > 1.0f) ? d_tok_hist_ : nullptr,
+                    sampling_.repeat_penalty, predictions + off, ps);
+                if (status == hipErrorNotSupported) {
+                    fused_ok = false;
+                    break;
+                }
+                if (!exl3_status(status, err)) return false;
+            }
+        }
+        if (!fused_ok) {
+            for (int off = 0; off < tokens; off += 8) {
+                const int mm = std::min(8, tokens - off);
+                hipError_t st = launch_exl3_gemv_f16(w_output_.matrix,
+                                                     reinterpret_cast<const _Float16*>(input + size_t(off) * hidden),
+                                                     v_logits_ + size_t(off) * vocab,
+                                                     reinterpret_cast<_Float16*>(scratch), mm, ps);
+                if (!exl3_status(st, err)) return false;
+            }
+            kernels::launch_argmax_f32_batch(v_logits_, tokens, vocab, predictions, ps, d_ban_mask_, ban_penalty_);
+        }
+    } else {
+        if (lmhead_verify_fused()) {
+            hist_flush(ps);
+            fused_ok = kernels::launch_lmhead_argmax(
+                w_output_.type, w_output_.ptr, vb_mixed_, tokens, vocab, hidden,
+                d_ban_mask_, ban_penalty_,
+                (sampling_.repeat_penalty > 1.0f) ? d_tok_hist_ : nullptr,
+                sampling_.repeat_penalty, predictions, ps);
+        }
+        if (!fused_ok) {
+            project_dense_rows(w_output_, vb_mixed_, v_logits_, tokens, vocab, hidden, ps);
+            kernels::launch_argmax_f32_batch(v_logits_, tokens, vocab, predictions, ps, d_ban_mask_, ban_penalty_);
+        }
+    }
+    last_verify_fused_ = fused_ok;
+    return true;
+}
+
+} // namespace uka

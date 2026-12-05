@@ -1,0 +1,30 @@
+#pragma once
+
+#include "uka/engine.hpp"
+
+namespace uka::engine_detail {
+
+// Row-independent GEMV and GEMM preserve distinct accumulation orders.
+enum class DenseRows { Gemm, Gemv };
+
+void project_dense_rows(const DeviceTensor& w, const float* x, float* y,
+                        int tokens, int rows, int cols, hipStream_t stream,
+                        DenseRows kernel = DenseRows::Gemm);
+
+hipError_t project_exl3_prefill(const Exl3Matrix& w, const __half* x, float* y, __half* scratch,
+                              int tokens, hipStream_t stream, bool shared_prefill = false);
+
+bool project_exl3_verify(const DeviceTensor& w, const __half* x, float* y, __half* scratch,
+                        int tokens, hipStream_t stream, std::string& err);
+
+bool project_verify_rows(const DeviceTensor& w, const float* x32, const __half* x16,
+                         float* y, __half* scratch, int tokens, int rows, int cols,
+                         hipStream_t stream, std::string& err, bool exl3, DenseRows kernel);
+
+void dispatch_gguf_device_experts(const LayerWeights& weights, const int32_t* ids,
+                                  const float* routing_weights, const BlockQ8_1* x_q8,
+                                  const __half* x_fp16, float* intermediate, __half* output,
+                                  int hidden, int ffn, int top_k, hipStream_t stream,
+                                  int tokens = 1, int experts = 0);
+
+} // namespace uka::engine_detail

@@ -78,6 +78,17 @@ add_library(uka_core STATIC
     src/vision.cpp
     src/checkpoint_disk.cpp
     src/engine.cpp
+    src/engine_load.cpp
+    src/engine_backend.cpp
+    src/engine_decode.cpp
+    src/engine_checkpoint.cpp
+    src/engine_sampling.cpp
+    src/engine_batch.cpp
+    src/engine_prefill.cpp
+    src/engine_verify.cpp
+    src/engine_tree.cpp
+    src/engine_spec.cpp
+    src/engine_dfly2.cpp
     src/server.cpp
     src/translate.cpp
     ${UKA_HIP_SOURCES}
