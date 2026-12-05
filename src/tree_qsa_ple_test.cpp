@@ -673,6 +673,23 @@ void run(int n, int shape, bool q8, bool gpu, std::mt19937 &rng) {
   compare("GPU ple norm", dnorm.get(), norm, 2e-4f);
   compare("GPU ple R", dR.get(), R_ser, 2e-4f);
 
+  std::vector<int32_t> positions(t.position_ids, t.position_ids + n_nodes);
+  std::vector<int32_t> ancestors(size_t(n_nodes) * kMaxTreeNodes, -1);
+  for (int node = 0; node < n_nodes; ++node) {
+    int ancestor = node;
+    for (int depth = t.depth[node]; depth >= 0; --depth) {
+      ancestors[size_t(node) * kMaxTreeNodes + depth] = ancestor;
+      ancestor = t.parent[ancestor];
+    }
+  }
+  Device<int32_t> dpositions(positions), dancestors(ancestors);
+  Device<float> dR_device_path(a.R);
+  launch_tree_ple_conv(dpositions.p, dancestors.p, kMaxTreeNodes,
+                      dR_device_path.p, dgated.p, dnorm.p, dh.p, dcw.p,
+                      n_nodes, HCDIM, nullptr);
+  check(hipDeviceSynchronize());
+  compare("GPU PLE device path", dR_device_path.get(), dR.get(), 0.0f);
+
   Device<int32_t> dprev(2);
   dprev.put(std::vector<int32_t>{a.prev[0], a.prev[1]});
   Device<float> dhist(a.hist);

@@ -4706,8 +4706,27 @@ void launch_shared_gate_up_swiglu_uka_q8_exact_tN(
     const uint16_t* wgs = reinterpret_cast<const uint16_t*>(wgq + static_cast<size_t>(FFN) * H);
     const int8_t* wuq = static_cast<const int8_t*>(W_up_uka_q8);
     const uint16_t* wus = reinterpret_cast<const uint16_t*>(wuq + static_cast<size_t>(FFN) * H);
-    UKA_DISPATCH_TN(T, shared_gate_up_swiglu_uka_q8_exact_tN_kernel, dim3((FFN + 7) / 8), dim3(256), stream,
-                    wgq, wgs, wuq, wus, X, out, FFN, H);
+    const auto launch = [&]<int Rows>() {
+        shared_gate_up_swiglu_uka_q8_exact_tN_kernel<Rows><<<dim3((FFN + 7) / 8), 256, 0, stream>>>(
+            wgq, wgs, wuq, wus, X, out, FFN, H);
+    };
+    switch (T) {
+        case 2: launch.template operator()<2>(); break;
+        case 3: launch.template operator()<3>(); break;
+        case 4: launch.template operator()<4>(); break;
+        case 5: launch.template operator()<5>(); break;
+        case 6: launch.template operator()<6>(); break;
+        case 7: launch.template operator()<7>(); break;
+        case 8: launch.template operator()<8>(); break;
+        case 9: launch.template operator()<9>(); break;
+        case 10: launch.template operator()<10>(); break;
+        case 11: launch.template operator()<11>(); break;
+        case 12: launch.template operator()<12>(); break;
+        case 13: launch.template operator()<13>(); break;
+        case 14: launch.template operator()<14>(); break;
+        case 15: launch.template operator()<15>(); break;
+        case 16: launch.template operator()<16>(); break;
+    }
 }
 
 void launch_shared_gate_up_swiglu_uka_q8_tN(

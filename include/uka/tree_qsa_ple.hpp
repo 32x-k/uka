@@ -70,6 +70,12 @@ void launch_tree_ple_conv(const TreeSpec& t,
                           const float* conv_w, // [hc_dim, 4]
                           int hc_dim, hipStream_t st);
 
+// Device-resident positions and ancestor paths can change between graph replays.
+void launch_tree_ple_conv(const int32_t* positions, const int32_t* ancestors, int stride,
+                          float* R, const float* gated, const float* norm,
+                          const float* hist, const float* conv_w,
+                          int nodes, int hc_dim, hipStream_t st);
+
 // Accepted-path commit: replays the 9-column hist advance for the accepted
 // nodes t.path_indices[0 .. n_keep-1] in path order (shift + col[8] = norm of
 // that node). When ple_prev != nullptr it is the device-resident int32 pair

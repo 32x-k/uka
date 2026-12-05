@@ -661,7 +661,7 @@ private:
     void destroy_m1_decode_graphs();
     void record_lm_head(hipStream_t ps);
     bool record_verify_head(const __half* input, __half* scratch, int tokens, int hidden,
-                            int32_t* predictions, hipStream_t ps, std::string& err);
+                            int32_t* predictions, hipStream_t ps, std::string& err, bool tree = false);
     // Fused LM-head + exact argmax (greedy): skips the full logits write +
     // re-read. The predicates are pure functions of state that is either
     // static or triggers rebuild_lm_graphs() on change, so a captured graph
@@ -774,6 +774,12 @@ private:
         bool lm_fused = false; // lm graph captured with the fused argmax epilogue
     };
     VerifyGraphSet v_graphs_[kMaxVerifyT + 1];
+    struct TreeGraph {
+        hipGraphExec_t exec = nullptr;
+        bool capture_attempted = false;
+    };
+    TreeGraph tree_graphs_[kMaxVerifyT + 1][2];
+    void destroy_tree_graphs();
     int dflash2_burst_streak_ = 0;
 
     // Parity State Pool (UKA_NO_PARITY_POOL=1 restores legacy snapshots).
