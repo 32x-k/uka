@@ -2,11 +2,14 @@
 #include "hcq_template.hpp"
 #include "abi/kfd.hpp"
 #include "abi/pm4.hpp"
+#include "abi/sdma.hpp"
 #include "ref/ring.hpp"
 #include "submission.hpp"
+#include "sdma_submission.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <deque>
 #include <fcntl.h>
 #include <fstream>
 #include <map>
@@ -72,25 +75,33 @@ size_t page_size(size_t bytes) {
 
 struct detail::DeviceImpl {
   NodeInfo info;
-  File kfd;
+  std::shared_ptr<File> process;
+  File &kfd;
   File drm;
   Recorder &recorder;
   uint32_t kfd_major = 0, kfd_minor = 0;
   std::atomic<uint64_t> live_allocations{0}, live_bytes{0},
       total_allocations{0};
-  DeviceImpl(const std::filesystem::path &node, Recorder &history)
-      : info(read_node(node)), kfd("/dev/kfd"),
+  DeviceImpl(const std::filesystem::path &node, Recorder &history,
+             const std::shared_ptr<DeviceImpl> &other = {})
+      : info(read_node(node)),
+        process(other ? other->process : std::make_shared<File>("/dev/kfd")),
+        kfd(*process),
         drm("/dev/dri/renderD" +
             std::to_string(info.props.at("drm_render_minor"))),
         recorder(history) {
+    if (other && other->info.gpu == info.gpu)
+      throw std::invalid_argument("duplicate KFD GPU in native context");
     kfd_ioctl_get_version_args version{};
     call(kfd.fd, AMDKFD_IOC_GET_VERSION, version, "KFD version");
     kfd_major = version.major_version;
     kfd_minor = version.minor_version;
     kfd_ioctl_acquire_vm_args vm{uint32_t(drm.fd), info.gpu};
     call(kfd.fd, AMDKFD_IOC_ACQUIRE_VM, vm, "acquire VM");
-    kfd_ioctl_runtime_enable_args enable{};
-    call(kfd.fd, AMDKFD_IOC_RUNTIME_ENABLE, enable, "runtime enable");
+    if (!other) {
+      kfd_ioctl_runtime_enable_args enable{};
+      call(kfd.fd, AMDKFD_IOC_RUNTIME_ENABLE, enable, "runtime enable");
+    }
   }
   void log(Action action, uint64_t va, uint64_t value, uint32_t queue,
            uint64_t completed) {
@@ -101,7 +112,36 @@ struct detail::DeviceImpl {
 NativeDevice::NativeDevice(const std::filesystem::path &node,
                            Recorder &history)
     : impl(std::make_shared<detail::DeviceImpl>(node, history)) {}
+NativeDevice::NativeDevice(const std::filesystem::path &node, Recorder &history,
+                           const NativeDevice &other)
+    : impl(std::make_shared<detail::DeviceImpl>(node, history, other.impl)) {}
 NativeDevice::~NativeDevice() = default;
+
+std::filesystem::path find_native_node(
+    uint32_t arch, const std::filesystem::path &topology) {
+  abi::pm4(arch);
+  std::filesystem::path result;
+  for (const auto &entry : std::filesystem::directory_iterator(topology)) {
+    uint32_t gpu = 0;
+    if (!(std::ifstream(entry.path() / "gpu_id") >> gpu) || !gpu)
+      continue;
+    std::ifstream properties(entry.path() / "properties");
+    std::string key;
+    uint64_t value;
+    while (properties >> key >> value) {
+      if (key != "gfx_target_version" || value != arch)
+        continue;
+      if (!result.empty())
+        throw std::runtime_error("ambiguous KFD node for architecture " +
+                                 std::to_string(arch));
+      result = entry.path();
+    }
+  }
+  if (result.empty())
+    throw std::runtime_error("missing KFD node for architecture " +
+                             std::to_string(arch));
+  return result;
+}
 
 namespace {
 class Memory {
@@ -109,19 +149,22 @@ class Memory {
   size_t length;
   uint64_t handle = 0;
   uint32_t queue = 0;
-  bool allocated = false, mapped = false, cpu_visible = false,
-       accounted = false;
+  std::shared_ptr<detail::DeviceImpl> peer;
+  std::array<uint32_t, 2> gpu_ids;
+  uint32_t mapped_count = 0;
+  bool allocated = false, cpu_visible = false, accounted = false;
   void release() {
     if (!va)
       return;
-    if (mapped) {
-      kfd_ioctl_unmap_memory_from_gpu_args args{handle, uint64_t(&device->info.gpu),
-                                                1, 0};
+    if (mapped_count) {
+      kfd_ioctl_unmap_memory_from_gpu_args args{
+          handle, uint64_t(gpu_ids.data()), mapped_count, 0};
       if (ioctl(device->kfd.fd, AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU, &args) ||
-          args.n_success != 1)
+          args.n_success != mapped_count)
         std::terminate();
-      device->log(Action::unmap, va, device->info.gpu, queue, 0);
-      mapped = false;
+      for (uint32_t i = 0; i < mapped_count; ++i)
+        device->log(Action::unmap, va, gpu_ids[i], queue, 0);
+      mapped_count = 0;
     }
     if (allocated) {
       kfd_ioctl_free_memory_of_gpu_args args{handle};
@@ -142,8 +185,14 @@ class Memory {
 public:
   uint64_t va = 0;
   Memory(std::shared_ptr<detail::DeviceImpl> owner, size_t bytes,
-         MemoryDomain domain, bool executable, uint32_t queue_id)
-      : device(std::move(owner)), length(bytes), queue(queue_id) {
+         MemoryDomain domain, bool executable, uint32_t queue_id,
+         std::shared_ptr<detail::DeviceImpl> other = {})
+      : device(std::move(owner)), length(bytes), queue(queue_id),
+        peer(std::move(other)),
+        gpu_ids{device->info.gpu, peer ? peer->info.gpu : 0} {
+    if (peer && (device == peer || device->process != peer->process ||
+                 domain != MemoryDomain::gtt))
+      throw std::invalid_argument("shared GTT requires distinct GPUs in one KFD context");
     void *reservation =
         mmap(nullptr, length,
              domain == MemoryDomain::userptr ? PROT_READ | PROT_WRITE
@@ -192,14 +241,14 @@ public:
       } else if (domain == MemoryDomain::userptr) {
         cpu_visible = true;
       }
-      kfd_ioctl_map_memory_to_gpu_args mapping{handle,
-                                               uint64_t(&device->info.gpu), 1,
-                                               0};
-      int rc =
-          ioctl(device->kfd.fd, AMDKFD_IOC_MAP_MEMORY_TO_GPU, &mapping);
-      mapped = mapping.n_success == 1;
-      check(rc == 0 && mapped, "map GPUVA");
-      device->log(Action::map, va, device->info.gpu, queue, 0);
+      const uint32_t targets = peer ? 2 : 1;
+      kfd_ioctl_map_memory_to_gpu_args mapping{
+          handle, uint64_t(gpu_ids.data()), targets, 0};
+      const int rc = ioctl(device->kfd.fd, AMDKFD_IOC_MAP_MEMORY_TO_GPU, &mapping);
+      mapped_count = mapping.n_success;
+      check(rc == 0 && mapped_count == targets, "map GPUVA");
+      for (uint32_t i = 0; i < mapped_count; ++i)
+        device->log(Action::map, va, gpu_ids[i], queue, 0);
       device->live_allocations.fetch_add(1, std::memory_order_relaxed);
       device->live_bytes.fetch_add(length, std::memory_order_relaxed);
       device->total_allocations.fetch_add(1, std::memory_order_relaxed);
@@ -213,6 +262,9 @@ public:
   Memory(const Memory &) = delete;
   Memory &operator=(const Memory &) = delete;
   size_t size() const { return length; }
+  bool accessible(const std::shared_ptr<detail::DeviceImpl> &target) const {
+    return target == device || target == peer;
+  }
   void set_queue(uint32_t queue_id) { queue = queue_id; }
   std::span<std::byte> cpu() {
     if (!cpu_visible)
@@ -227,12 +279,14 @@ class detail::AllocationImpl {
 public:
   Memory memory;
   AllocationImpl(std::shared_ptr<detail::DeviceImpl> device, size_t bytes,
-                 MemoryDomain domain, bool executable)
-      : memory(std::move(device), bytes, domain, executable, 0) {}
+                 MemoryDomain domain, bool executable,
+                 std::shared_ptr<detail::DeviceImpl> peer = {})
+      : memory(std::move(device), bytes, domain, executable, 0,
+               std::move(peer)) {}
 };
 
 NativeAllocation::NativeAllocation(
-    std::unique_ptr<detail::AllocationImpl> value) noexcept
+    std::shared_ptr<detail::AllocationImpl> value) noexcept
     : impl(std::move(value)) {}
 NativeAllocation::NativeAllocation(NativeAllocation &&) noexcept = default;
 NativeAllocation &
@@ -240,7 +294,7 @@ NativeAllocation::operator=(NativeAllocation &&) noexcept = default;
 NativeAllocation::~NativeAllocation() = default;
 namespace {
 Memory &allocation_memory(
-    const std::unique_ptr<detail::AllocationImpl> &impl) {
+    const std::shared_ptr<detail::AllocationImpl> &impl) {
   if (!impl)
     throw std::logic_error("empty native allocation");
   return impl->memory;
@@ -256,9 +310,32 @@ std::span<const std::byte> NativeAllocation::cpu() const {
 }
 NativeAllocation NativeDevice::allocate(size_t bytes, MemoryDomain domain,
                                         bool executable) {
-  return NativeAllocation(std::make_unique<detail::AllocationImpl>(
+  return NativeAllocation(std::make_shared<detail::AllocationImpl>(
       impl, page_size(bytes), domain, executable));
 }
+NativeAllocation NativeDevice::allocate_shared_gtt(size_t bytes,
+                                                    const NativeDevice &other) {
+  return NativeAllocation(std::make_shared<detail::AllocationImpl>(
+      impl, page_size(bytes), MemoryDomain::gtt, false, other.impl));
+}
+
+struct detail::FenceState {
+  Memory control;
+  explicit FenceState(const std::shared_ptr<DeviceImpl> &device,
+                      const std::shared_ptr<DeviceImpl> &peer = {})
+      : control(device, 4096, MemoryDomain::gtt, true, 0, peer) {
+    std::ranges::fill(control.cpu(), std::byte{0});
+  }
+
+  uint64_t address() const { return control.va + 256; }
+  volatile uint32_t &word() const {
+    return *reinterpret_cast<volatile uint32_t *>(address());
+  }
+};
+
+NativeFence::NativeFence(std::shared_ptr<detail::FenceState> storage, uint32_t value)
+    : state(std::move(storage)), generation(value) {}
+
 DeviceStats NativeDevice::stats() const {
   return {impl->live_allocations.load(std::memory_order_relaxed),
           impl->live_bytes.load(std::memory_order_relaxed),
@@ -359,6 +436,7 @@ struct CodeEntry {
 };
 struct Slot {
   std::unique_ptr<Memory> ib, kernarg;
+  std::shared_ptr<detail::FenceState> dependency;
   uint64_t retirement = 0;
   bool in_use = false;
 };
@@ -367,7 +445,8 @@ struct Slot {
 struct NativeQueue::Impl {
   std::shared_ptr<detail::DeviceImpl> device;
   uint32_t ring_dwords, publication_dwords;
-  std::unique_ptr<Memory> ring, control, eop, save;
+  std::unique_ptr<Memory> ring, eop, save;
+  std::shared_ptr<detail::FenceState> timeline;
   std::vector<CodeEntry> code_cache;
   std::vector<Slot> slots;
   std::unique_ptr<ExceptionEvent> fault, hardware;
@@ -389,16 +468,13 @@ struct NativeQueue::Impl {
       throw std::invalid_argument("unsupported queue geometry");
     ring = std::make_unique<Memory>(device, ring_dwords * 4,
                                     MemoryDomain::gtt, true, 0);
-    control = std::make_unique<Memory>(device, 4096, MemoryDomain::gtt, true,
-                                       0);
+    timeline = std::make_shared<detail::FenceState>(device);
     eop = std::make_unique<Memory>(device, 4096, MemoryDomain::vram, true, 0);
     save = std::make_unique<Memory>(
         device, (device->info.cwsr + device->info.debug + 4095) & ~uint64_t(4095),
         MemoryDomain::vram, true, 0);
-    std::memset(reinterpret_cast<void *>(control->va), 0, 4096);
     read_pointer() = 0;
     write_pointer() = 0;
-    fence_word() = 0;
     kfd_ioctl_create_queue_args args{};
     args.gpu_id = device->info.gpu;
     args.ring_base_address = ring->va;
@@ -406,8 +482,8 @@ struct NativeQueue::Impl {
     args.queue_percentage = 100;
     args.queue_priority = 7;
     args.queue_type = KFD_IOC_QUEUE_TYPE_COMPUTE;
-    args.read_pointer_address = control->va + 128;
-    args.write_pointer_address = control->va + 56;
+    args.read_pointer_address = timeline->control.va + 128;
+    args.write_pointer_address = timeline->control.va + 56;
     args.eop_buffer_address = eop->va;
     args.eop_buffer_size = 4096;
     args.ctx_save_restore_address = save->va;
@@ -415,7 +491,7 @@ struct NativeQueue::Impl {
     args.ctl_stack_size = device->info.stack;
     queue.emplace(device, args);
     ring->set_queue(queue->id);
-    control->set_queue(queue->id);
+    timeline->control.set_queue(queue->id);
     eop->set_queue(queue->id);
     save->set_queue(queue->id);
     slots.resize(slot_count);
@@ -432,23 +508,22 @@ struct NativeQueue::Impl {
     doorbell.emplace(device->kfd.fd, args.doorbell_offset);
   }
   volatile uint32_t &read_pointer() const {
-    return *reinterpret_cast<volatile uint32_t *>(control->va + 128);
+    return *reinterpret_cast<volatile uint32_t *>(timeline->control.va + 128);
   }
   volatile uint64_t &write_pointer() const {
-    return *reinterpret_cast<volatile uint64_t *>(control->va + 56);
+    return *reinterpret_cast<volatile uint64_t *>(timeline->control.va + 56);
   }
-  volatile uint32_t &fence_word() const {
-    return *reinterpret_cast<volatile uint32_t *>(control->va + 256);
-  }
-  uint64_t fence_address() const { return control->va + 256; }
+  uint64_t fence_address() const { return timeline->address(); }
   void update_completed() {
-    const uint32_t observed = fence_word();
+    const uint32_t observed = timeline->word();
     if (observed > completed) {
       completed = observed;
       std::atomic_thread_fence(std::memory_order_seq_cst);
       for (auto &slot : slots)
-        if (slot.in_use && slot.retirement <= completed)
+        if (slot.in_use && slot.retirement <= completed) {
           slot.in_use = false;
+          slot.dependency.reset();
+        }
       device->log(Action::complete, fence_address(), observed, queue->id,
                   completed);
     }
@@ -579,7 +654,11 @@ struct NativeQueue::Impl {
   uint64_t submit_kernel(const KernelImage &kernel,
                          std::span<const uint64_t> arguments,
                          abi::Dimensions groups, abi::Dimensions threads,
-                         std::chrono::milliseconds timeout) {
+                         std::chrono::milliseconds timeout,
+                         const std::shared_ptr<detail::FenceState> &dependency = {},
+                         uint32_t wait_value = 0) {
+    if (dependency && !dependency->control.accessible(device))
+      throw std::invalid_argument("compute fence is outside this GPU VM");
     validate_dispatch(kernel, arguments.size(), groups, threads);
     if (timeout.count() < 0)
       throw std::invalid_argument("negative timeout");
@@ -602,7 +681,15 @@ struct NativeQueue::Impl {
            kernel.rsrc3, kernel.lds_bytes, groups, threads},
           fence_address(), uint32_t(fence));
       auto *commands = reinterpret_cast<uint32_t *>(slots[slot].ib->va);
-      auto end = std::copy(packet.begin(), packet.end(), commands);
+      auto *end = commands;
+      if (dependency) {
+        const auto wait = abi::wait_memory_packet(dependency->address(), wait_value);
+        end = std::copy(wait.begin(), wait.end(), end);
+        slots[slot].dependency = dependency;
+        device->log(Action::wait_fence, dependency->address(), wait_value,
+                    queue->id, completed);
+      }
+      end = std::copy(packet.begin(), packet.end(), end);
       device->recorder.add(device->info.gpu, device->info.arch, queue->id,
                            Action::dispatch, entry_point, fence, completed,
                            {slots[slot].kernarg->va, fence_address(), groups,
@@ -615,6 +702,7 @@ struct NativeQueue::Impl {
       if (!published) {
         slots[slot].in_use = false;
         slots[slot].retirement = 0;
+        slots[slot].dependency.reset();
       }
       throw;
     }
@@ -674,6 +762,22 @@ uint64_t NativeQueue::submit(const KernelImage &kernel,
                              std::chrono::milliseconds timeout) {
   return impl->submit_kernel(kernel, arguments, groups, threads, timeout);
 }
+NativeFence NativeQueue::published_fence(uint64_t fence) const {
+  if (!fence || fence > impl->next_fence)
+    throw std::invalid_argument("compute fence has not been published");
+  return NativeFence(impl->timeline, uint32_t(fence));
+}
+uint64_t NativeQueue::submit_after(const NativeFence &dependency,
+                                  const KernelImage &kernel,
+                                  std::span<const uint64_t> arguments,
+                                  std::array<uint32_t, 3> groups,
+                                  std::array<uint32_t, 3> threads,
+                                  std::chrono::milliseconds timeout) {
+  if (!dependency.state)
+    throw std::invalid_argument("missing compute dependency");
+  return impl->submit_kernel(kernel, arguments, groups, threads, timeout,
+                             dependency.state, dependency.generation);
+}
 uint64_t NativeQueue::submit_signal(std::chrono::milliseconds timeout) {
   return impl->submit_only_signal(timeout);
 }
@@ -687,6 +791,148 @@ void NativeQueue::wait_idle(std::chrono::milliseconds timeout) {
 }
 QueueStats NativeQueue::stats() const { return impl->snapshot(); }
 uint64_t NativeQueue::last_submitted() const { return impl->next_fence; }
+
+struct NativeSdmaQueue::Impl {
+  struct Pending {
+    uint32_t generation;
+    std::shared_ptr<detail::AllocationImpl> source, destination;
+    std::shared_ptr<detail::FenceState> dependency;
+  };
+  std::shared_ptr<detail::DeviceImpl> device;
+  uint32_t capacity;
+  std::unique_ptr<Memory> ring;
+  std::shared_ptr<detail::FenceState> timeline;
+  std::deque<Pending> pending;
+  std::optional<DoorbellMapping> doorbell;
+  std::optional<ExceptionEvent> fault, hardware;
+  std::optional<QueueHandle> queue;
+  uint64_t write_bytes = 0;
+  uint32_t submitted = 0, completed = 0;
+
+  Impl(std::shared_ptr<detail::DeviceImpl> owner,
+       const std::shared_ptr<detail::DeviceImpl> &peer, uint32_t dwords)
+      : device(std::move(owner)), capacity(dwords) {
+    if (!std::has_single_bit(capacity) || capacity < 1024 || capacity > (1u << 20))
+      throw std::invalid_argument("unsupported SDMA ring geometry");
+    ring = std::make_unique<Memory>(device, capacity * 4u, MemoryDomain::gtt,
+                                    true, 0);
+    timeline = std::make_shared<detail::FenceState>(device, peer);
+    kfd_ioctl_create_queue_args args{};
+    args.gpu_id = device->info.gpu;
+    args.ring_base_address = ring->va;
+    args.ring_size = capacity * 4u;
+    args.queue_type = KFD_IOC_QUEUE_TYPE_SDMA;
+    args.queue_percentage = 100;
+    args.queue_priority = 7;
+    args.read_pointer_address = timeline->control.va + 128;
+    args.write_pointer_address = timeline->control.va + 56;
+    queue.emplace(device, args);
+    ring->set_queue(queue->id);
+    timeline->control.set_queue(queue->id);
+    fault.emplace(device, queue->id, KFD_IOC_EVENT_MEMORY);
+    hardware.emplace(device, queue->id, KFD_IOC_EVENT_HW_EXCEPTION);
+    doorbell.emplace(device->kfd.fd, args.doorbell_offset);
+  }
+
+  uint64_t read_pointer() const {
+    return *reinterpret_cast<volatile uint64_t *>(timeline->control.va + 128);
+  }
+
+  void retire() {
+    const auto observed = timeline->word();
+    if (observed <= completed)
+      return;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    completed = observed;
+    while (!pending.empty() && pending.front().generation <= completed)
+      pending.pop_front();
+    device->log(Action::complete, timeline->address(), observed, queue->id,
+                completed);
+  }
+
+  void wait_step(uint32_t target, std::chrono::steady_clock::time_point deadline) {
+    fault->poll();
+    hardware->poll();
+    if (std::chrono::steady_clock::now() >= deadline)
+      throw QueueTimeout(target, completed, write_bytes, read_pointer());
+    std::this_thread::yield();
+  }
+
+  NativeFence copy(const std::shared_ptr<detail::AllocationImpl> &source,
+                   const std::shared_ptr<detail::AllocationImpl> &destination,
+                   size_t bytes, const NativeFence &dependency,
+                   std::chrono::milliseconds timeout) {
+    const auto &src = allocation_memory(source);
+    const auto &dst = allocation_memory(destination);
+    if (timeout.count() < 0 || bytes > std::min(src.size(), dst.size()) ||
+        src.va == dst.va || !src.accessible(device) || !dst.accessible(device))
+      throw std::invalid_argument("invalid SDMA copy buffers or timeout");
+    if (dependency.state && !dependency.state->control.accessible(device))
+      throw std::invalid_argument("SDMA fence is outside this GPU VM");
+    if (submitted == UINT32_MAX)
+      throw std::overflow_error("SDMA fence counter exhausted");
+    const uint32_t generation = submitted + 1;
+    const uint64_t wait_address = dependency.state ? dependency.state->address() : 0;
+    if (sdma_copy_dwords(bytes, wait_address != 0) > capacity / 2)
+      throw std::invalid_argument("SDMA submission exceeds ring capacity");
+    const auto packets = sdma_copy_commands(src.va, dst.va, bytes,
+                                           timeline->address(), generation,
+                                           wait_address, dependency.value());
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    retire();
+    auto plan = plan_sdma_publication(write_bytes, read_pointer(),
+                                      uint32_t(packets.size()), capacity);
+    while (!plan) {
+      wait_step(generation, deadline);
+      retire();
+      plan = plan_sdma_publication(write_bytes, read_pointer(),
+                                   uint32_t(packets.size()), capacity);
+    }
+    pending.push_back({generation, source, destination, dependency.state});
+    write_sdma_ring({reinterpret_cast<uint32_t *>(ring->va), capacity},
+                    packets, *plan);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    write_bytes = plan->next_bytes;
+    *reinterpret_cast<volatile uint64_t *>(timeline->control.va + 56) = write_bytes;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    doorbell->ring(write_bytes);
+    submitted = generation;
+    if (wait_address)
+      device->log(Action::wait_fence, wait_address, dependency.value(),
+                  queue->id, completed);
+    device->log(Action::sdma_copy, dst.va, bytes, queue->id, completed);
+    device->log(Action::sdma_signal, timeline->address(), generation, queue->id,
+                completed);
+    device->log(Action::submit, ring->va, write_bytes, queue->id, completed);
+    return NativeFence(timeline, generation);
+  }
+};
+
+NativeSdmaQueue::NativeSdmaQueue(const NativeDevice &device,
+                                 const NativeDevice *peer, uint32_t dwords)
+    : impl(std::make_unique<Impl>(device.impl, peer ? peer->impl : nullptr, dwords)) {
+}
+NativeSdmaQueue::~NativeSdmaQueue() = default;
+
+NativeFence NativeSdmaQueue::copy(const NativeAllocation &source,
+                                 const NativeAllocation &destination,
+                                 size_t bytes, const NativeFence &dependency,
+                                 std::chrono::milliseconds timeout) {
+  return impl->copy(source.impl, destination.impl, bytes, dependency, timeout);
+}
+
+void NativeSdmaQueue::wait(const NativeFence &fence,
+                           std::chrono::milliseconds timeout) {
+  if (timeout.count() < 0 || fence.state != impl->timeline || !fence.generation)
+    throw std::invalid_argument("invalid SDMA completion fence or timeout");
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  for (;;) {
+    impl->retire();
+    if (impl->completed >= fence.generation)
+      return;
+    impl->wait_step(fence.generation, deadline);
+  }
+}
 
 namespace {
 void validate_dimensions(const KernelImage &kernel, abi::Dimensions groups,

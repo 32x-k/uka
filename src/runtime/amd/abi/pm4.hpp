@@ -59,6 +59,11 @@ constexpr uint32_t compute_user_data_0 = 0x240;
 constexpr uint32_t packet3(uint32_t opcode, uint32_t payload) {
   return 0xc0000000 | ((payload - 1) << 16) | (opcode << 8);
 }
+constexpr auto wait_memory_packet(uint64_t address, uint32_t value) {
+  // WAIT_REG_MEM, memory space, unsigned greater-than-or-equal.
+  return std::array{packet3(0x3c, 6), (1u << 4) | 5u, uint32_t(address),
+                    uint32_t(address >> 32), value, UINT32_MAX, 4u};
+}
 constexpr uint32_t set_sh_reg(uint32_t registers) {
   return packet3(0x76, registers + 1);
 }

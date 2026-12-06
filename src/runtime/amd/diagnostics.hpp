@@ -15,7 +15,10 @@ enum class Action {
   submit,
   complete,
   exception,
-  dispatch
+  dispatch,
+  wait_fence,
+  sdma_copy,
+  sdma_signal
 };
 constexpr const char *action_name(Action action) {
   switch (action) {
@@ -35,6 +38,12 @@ constexpr const char *action_name(Action action) {
     return "exception";
   case Action::dispatch:
     return "dispatch";
+  case Action::wait_fence:
+    return "wait_fence";
+  case Action::sdma_copy:
+    return "sdma_copy";
+  case Action::sdma_signal:
+    return "sdma_signal";
   }
   return "unknown";
 }

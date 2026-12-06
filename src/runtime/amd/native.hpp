@@ -13,6 +13,7 @@
 namespace uka::amd {
 namespace detail {
 struct DeviceImpl;
+struct FenceState;
 struct AllocationImpl;
 } // namespace detail
 enum class MemoryDomain { vram, visible_vram, gtt, userptr };
@@ -33,18 +34,23 @@ public:
   std::span<const std::byte> cpu() const;
 
 private:
-  explicit NativeAllocation(std::unique_ptr<detail::AllocationImpl>) noexcept;
-  std::unique_ptr<detail::AllocationImpl> impl;
+  explicit NativeAllocation(std::shared_ptr<detail::AllocationImpl>) noexcept;
+  std::shared_ptr<detail::AllocationImpl> impl;
   friend class NativeDevice;
+  friend class NativeSdmaQueue;
 };
 class NativeDevice {
 public:
   NativeDevice(const std::filesystem::path &node, Recorder &history);
+  // Acquire another GPU VM on the same KFD file.
+  NativeDevice(const std::filesystem::path &node, Recorder &history,
+               const NativeDevice &other);
   ~NativeDevice();
   NativeDevice(const NativeDevice &) = delete;
   NativeDevice &operator=(const NativeDevice &) = delete;
   NativeAllocation allocate(size_t bytes, MemoryDomain domain,
                             bool executable = false);
+  NativeAllocation allocate_shared_gtt(size_t bytes, const NativeDevice &other);
   DeviceStats stats() const;
   std::string kfd_version() const;
   uint32_t gpu() const;
@@ -53,7 +59,28 @@ public:
 private:
   std::shared_ptr<detail::DeviceImpl> impl;
   friend class NativeQueue;
+  friend class NativeSdmaQueue;
 };
+// Resolve a supported architecture from KFD topology, independently of HIP ordinals.
+std::filesystem::path find_native_node(
+    uint32_t arch, const std::filesystem::path &topology =
+                       "/sys/devices/virtual/kfd/kfd/topology/nodes");
+
+// A token refers to an already published submission. Dependencies can only
+// point back to published work, so submissions cannot introduce a cycle.
+class NativeFence {
+public:
+  NativeFence() = default;
+  uint32_t value() const { return state ? generation : 0; }
+
+private:
+  NativeFence(std::shared_ptr<detail::FenceState> storage, uint32_t value);
+  std::shared_ptr<detail::FenceState> state;
+  uint32_t generation = 0;
+  friend class NativeQueue;
+  friend class NativeSdmaQueue;
+};
+
 struct QueueStats {
   uint64_t write_pointer, submitted, completed, read_pointer, ring_waits, slot_waits;
   uint32_t ring_dwords, publication_dwords, gpu, arch, queue;
@@ -79,6 +106,13 @@ public:
                   std::array<uint32_t, 3> threads,
                   std::chrono::milliseconds timeout =
                       std::chrono::milliseconds(5000));
+  NativeFence published_fence(uint64_t fence) const;
+  uint64_t submit_after(const NativeFence &dependency, const KernelImage &kernel,
+                        std::span<const uint64_t> arguments,
+                        std::array<uint32_t, 3> groups,
+                        std::array<uint32_t, 3> threads,
+                        std::chrono::milliseconds timeout =
+                            std::chrono::milliseconds(5000));
   uint64_t submit_signal(std::chrono::milliseconds timeout =
                              std::chrono::milliseconds(5000));
   void wait(uint64_t fence, std::chrono::milliseconds timeout =
@@ -92,6 +126,29 @@ private:
   struct Impl;
   std::unique_ptr<Impl> impl;
   friend class NativeHcqChain;
+};
+
+// Single producer, like NativeQueue. Allocations and dependencies are retained
+// until the submitted copies complete or the queue is destroyed.
+class NativeSdmaQueue {
+public:
+  explicit NativeSdmaQueue(const NativeDevice &device,
+                           const NativeDevice *fence_peer = nullptr,
+                           uint32_t ring_dwords = 16384);
+  ~NativeSdmaQueue();
+  NativeSdmaQueue(const NativeSdmaQueue &) = delete;
+  NativeSdmaQueue &operator=(const NativeSdmaQueue &) = delete;
+  NativeFence copy(const NativeAllocation &source,
+                   const NativeAllocation &destination, size_t bytes,
+                   const NativeFence &dependency = {},
+                   std::chrono::milliseconds timeout =
+                       std::chrono::milliseconds(5000));
+  void wait(const NativeFence &fence, std::chrono::milliseconds timeout =
+                                         std::chrono::milliseconds(5000));
+
+private:
+  struct Impl;
+  std::unique_ptr<Impl> impl;
 };
 
 struct HcqChainStep {

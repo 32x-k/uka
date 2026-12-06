@@ -1,0 +1,121 @@
+#include "kernel_parity_fixture.hpp"
+#include "native.hpp"
+#include "p3_sdma_bench_common.hpp"
+
+namespace {
+using namespace uka::amd;
+constexpr std::array<uint32_t, 3> groups{p3work::groups, 1, 1};
+constexpr std::array<uint32_t, 3> threads{p3work::threads, 1, 1};
+
+KernelImage load(const std::filesystem::path &directory,
+                 std::string_view arch) {
+  auto image =
+      load_hsaco(parity::read(directory / (std::string(arch) + ".hsaco")), arch,
+                 "p3_sdma_transform");
+  validate_dispatch(image, 2, groups, threads);
+  return image;
+}
+
+std::span<uint32_t> words(NativeAllocation &allocation) {
+  return {reinterpret_cast<uint32_t *>(allocation.cpu().data()), p3work::words};
+}
+
+void self_test() {
+  std::array<uint32_t, p3work::words> input{}, output{};
+  p3work::initialize(input, 0);
+  const auto digest = p2work::sha256_hex(p3work::expected(input, false));
+  if (digest !=
+      "5ab7f83cdaac99b687eec197fa7bc3884abf1ad29a46cbe88a00100c4a9707a2")
+    throw std::runtime_error("P3 CPU reference SHA-256 mismatch: " + digest);
+  for (bool host_only : {false, true})
+    p3work::measure(
+        host_only ? "host" : "compute", 2, input, output, host_only, [&] {
+          for (uint32_t i = 0; i < output.size(); ++i) {
+            const auto first = p3work::transform(input[i], i);
+            output[i] = host_only ? first : p3work::transform(first, i);
+          }
+        });
+  std::cout << "result=pass\n";
+}
+
+void benchmark(std::string_view source_arch, std::string_view destination_arch,
+               const std::filesystem::path &directory, unsigned count,
+               Recorder &history) {
+  const bool cross = source_arch != destination_arch;
+  const auto source_image = load(directory, source_arch);
+  const auto destination_image =
+      cross ? load(directory, destination_arch) : source_image;
+  NativeDevice source(find_native_node(p3work::architecture(source_arch)),
+                      history);
+  std::optional<NativeDevice> peer;
+  if (cross)
+    peer.emplace(find_native_node(p3work::architecture(destination_arch)),
+                 history, source);
+  auto &destination = cross ? *peer : source;
+
+  auto input = source.allocate(p3work::bytes, MemoryDomain::gtt);
+  auto produced = source.allocate(p3work::bytes, MemoryDomain::vram);
+  auto copied = destination.allocate(p3work::bytes, MemoryDomain::vram);
+  auto output = destination.allocate(p3work::bytes, MemoryDomain::gtt);
+  std::optional<NativeAllocation> staging;
+  if (cross)
+    staging.emplace(source.allocate_shared_gtt(p3work::bytes, destination));
+
+  NativeQueue producer(source);
+  std::optional<NativeQueue> peer_compute;
+  if (cross)
+    peer_compute.emplace(destination);
+  auto &consumer = cross ? *peer_compute : producer;
+  NativeSdmaQueue send(source, cross ? &destination : nullptr, 1024);
+  std::optional<NativeSdmaQueue> receive;
+  if (cross)
+    receive.emplace(destination, nullptr, 1024);
+
+  const std::array produce{input.va(), produced.va()};
+  const std::array consume{copied.va(), output.va()};
+  auto produced_fence = [&] {
+    return producer.published_fence(
+        producer.submit(source_image, produce, groups, threads));
+  };
+
+  std::cout << "path=" << (cross ? "shared-gtt" : "local") << '\n';
+  p3work::measure("compute", count, words(input), words(output), false, [&] {
+    const auto sent = send.copy(produced, cross ? *staging : copied,
+                                p3work::bytes, produced_fence());
+    const auto copied_fence =
+        cross ? receive->copy(*staging, copied, p3work::bytes, sent) : sent;
+    consumer.wait(consumer.submit_after(copied_fence, destination_image,
+                                        consume, groups, threads));
+  });
+  if (!cross) {
+    p3work::measure("host", count, words(input), words(output), true, [&] {
+      send.wait(send.copy(produced, output, p3work::bytes, produced_fence()));
+    });
+  }
+  std::cout << "result=pass\n";
+}
+} // namespace
+
+int main(int argc, char **argv) {
+  Recorder history;
+  try {
+    if (argc == 2 && std::string_view(argv[1]) == "--self-test") {
+      self_test();
+    } else if (argc == 3 && std::string_view(argv[1]) == "--check-hsaco") {
+      load(argv[2], "gfx1201");
+      load(argv[2], "gfx1151");
+      std::cout << "result=pass\n";
+    } else if (argc == 4 || argc == 5) {
+      benchmark(argv[1], argv[2], argv[3],
+                argc == 5 ? p3work::iterations(argv[4]) : 256, history);
+    } else {
+      throw std::invalid_argument("usage: uka-native-p3-sdma-bench SRC_ARCH "
+                                  "DST_ARCH HSACO_DIR [ITERATIONS]");
+    }
+  } catch (const std::exception &error) {
+    std::cerr << error.what() << '\n';
+    if (history.total())
+      std::cerr << crash_bundle(history, {});
+    return 1;
+  }
+}

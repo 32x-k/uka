@@ -48,6 +48,16 @@ if(UKA_NATIVE_AMD_ONLY)
     uka_add_test(native-p2-hcq-bench-cpu native-isolated uka-native-p2-hcq-bench --self-test)
     uka_add_test(native-p2-hcq-linkage native-isolated ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:uka-native-p2-hcq-bench>
                      -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_native_linkage.cmake)
+    add_executable(uka-native-p3-sdma-test tools/native_p3_sdma_test.cpp)
+    target_link_libraries(uka-native-p3-sdma-test PRIVATE uka_native_amd)
+    target_compile_options(uka-native-p3-sdma-test PRIVATE -Wall -Wextra -Werror)
+    uka_add_test(native-p3-sdma-cpu native-isolated uka-native-p3-sdma-test)
+    add_executable(uka-native-p3-sdma-bench tools/native_p3_sdma_bench.cpp)
+    target_link_libraries(uka-native-p3-sdma-bench PRIVATE uka_native_amd OpenSSL::Crypto)
+    target_compile_options(uka-native-p3-sdma-bench PRIVATE -Wall -Wextra -Werror)
+    uka_add_test(native-p3-sdma-bench-cpu native-isolated uka-native-p3-sdma-bench --self-test)
+    uka_add_test(native-p3-sdma-linkage native-isolated ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:uka-native-p3-sdma-bench>
+                     -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_native_linkage.cmake)
     return()
 endif()
 
@@ -100,6 +110,10 @@ target_compile_options(uka-hip-kernel-ref PRIVATE -Wall -Wextra -Werror)
 add_executable(uka-hip-p2-ref-bench tools/hip_p2_ref_bench.cpp)
 target_link_libraries(uka-hip-p2-ref-bench PRIVATE amdhip64 OpenSSL::Crypto)
 target_compile_options(uka-hip-p2-ref-bench PRIVATE -Wall -Wextra -Werror)
+
+add_executable(uka-hip-p3-ref-bench tools/hip_p3_ref_bench.cpp)
+target_link_libraries(uka-hip-p3-ref-bench PRIVATE amdhip64 OpenSSL::Crypto)
+target_compile_options(uka-hip-p3-ref-bench PRIVATE -Wall -Wextra -Werror ${HIP_ARCH_FLAGS})
 
 set(UKA_COMMON_FLAGS
     -O3
