@@ -62,6 +62,12 @@ constexpr uint32_t packet3(uint32_t opcode, uint32_t payload) {
 constexpr uint32_t set_sh_reg(uint32_t registers) {
   return packet3(0x76, registers + 1);
 }
+
+constexpr std::array<uint32_t, 7> wait_memory_packet(uint64_t va,
+                                                     uint32_t value) {
+  return {packet3(0x3c, 6), (1u << 4) | 3u, uint32_t(va),
+          uint32_t(va >> 32), value, UINT32_MAX, 4};
+}
 constexpr auto dispatch_packet(Pm4 arch, const ComputeDispatch &d,
                                uint64_t fence, uint32_t value) {
   const auto &g = d.groups;

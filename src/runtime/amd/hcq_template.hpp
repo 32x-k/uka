@@ -14,6 +14,8 @@
 namespace uka::amd::hcq {
 
 inline constexpr size_t dispatch_dwords = 54;
+inline constexpr size_t wait_dwords = 7;
+inline constexpr size_t step_stride_dwords = dispatch_dwords + wait_dwords;
 inline constexpr size_t entry_lo_dword = 10;
 inline constexpr size_t entry_hi_dword = 11;
 inline constexpr size_t kernarg_lo_dword = 37;
@@ -24,6 +26,7 @@ inline constexpr size_t grid_z_dword = 42;
 inline constexpr size_t signal_address_lo_dword = 49;
 inline constexpr size_t signal_address_hi_dword = 50;
 inline constexpr size_t signal_value_dword = 51;
+inline constexpr size_t wait_address_lo_dword = 2;
 inline constexpr size_t kernarg_page_bytes = 4096;
 inline constexpr size_t completion_scratch_offset = 4092;
 
@@ -78,7 +81,8 @@ public:
     kernarg_bytes_ = kernarg_cursor;
 
     const auto traits = abi::pm4(arch);
-    for (const auto &step : steps_) {
+    for (size_t index = 0; index < steps_.size(); ++index) {
+      const auto &step = steps_[index];
       const auto packet = abi::dispatch_packet(
           traits,
           {step.entry, 0, step.rsrc1, step.rsrc2, step.rsrc3, step.lds_bytes,
@@ -87,6 +91,11 @@ public:
       static_assert(std::tuple_size_v<decltype(packet)> == dispatch_dwords);
       packet_offsets_.push_back(words_.size());
       words_.insert(words_.end(), packet.begin(), packet.end());
+      if (index + 1 < steps_.size()) {
+        const auto wait = abi::wait_memory_packet(0, uint32_t(index + 1));
+        static_assert(std::tuple_size_v<decltype(wait)> == wait_dwords);
+        words_.insert(words_.end(), wait.begin(), wait.end());
+      }
     }
   }
 
@@ -104,7 +113,8 @@ public:
   void put32(std::span<uint32_t> image, size_t packet, size_t offset,
              uint32_t value) const {
     if (packet >= packet_offsets_.size() ||
-        offset >= dispatch_dwords || packet_offsets_[packet] + offset >= image.size())
+        offset >= step_stride_dwords ||
+        packet_offsets_[packet] + offset >= image.size())
       throw std::out_of_range("invalid HCQ PM4 patch position");
     image[packet_offsets_[packet] + offset] = value;
   }
@@ -133,7 +143,17 @@ public:
       put64(image, index, signal_address_lo_dword, signal_address);
       put32(image, index, signal_value_dword,
             index + 1 == steps_.size() ? 0 : uint32_t(index + 1));
+      if (index + 1 < steps_.size())
+        put64(image, index, dispatch_dwords + wait_address_lo_dword,
+              kernarg_base + completion_scratch_offset);
     }
+  }
+
+  void patch_sync_scratch(std::span<std::byte> memory, uint32_t value) const {
+    if (memory.size() < kernarg_page_bytes)
+      throw std::invalid_argument("invalid HCQ scratch patch target");
+    std::memcpy(memory.data() + completion_scratch_offset, &value,
+                sizeof(value));
   }
 
   void patch_grid(std::span<uint32_t> image, size_t step,

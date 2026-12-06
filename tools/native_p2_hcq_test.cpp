@@ -80,7 +80,9 @@ void test_template(uint32_t arch) {
   const auto steps = test_steps();
   hcq::TemplateImage image(arch, steps);
   require(image.step_count() == steps.size(), "wrong HCQ template step count");
-  require(image.dword_count() == steps.size() * hcq::dispatch_dwords,
+  require(image.dword_count() ==
+              steps.size() * hcq::dispatch_dwords +
+                  (steps.size() - 1) * hcq::wait_dwords,
           "wrong HCQ template dword count");
   require(image.kernarg_bytes() <= hcq::completion_scratch_offset,
           "HCQ kernarg layout overlaps completion scratch");
@@ -120,6 +122,18 @@ void test_template(uint32_t arch) {
     require(ib[base + hcq::signal_value_dword] ==
                 (step + 1 == steps.size() ? 0 : uint32_t(step + 1)),
             "HCQ initial signal value is incorrect");
+    if (step + 1 < steps.size()) {
+      const size_t wait = base + hcq::dispatch_dwords;
+      const uint64_t scratch = kernarg_base + hcq::completion_scratch_offset;
+      require(ib[wait] == abi::packet3(0x3c, 6) &&
+                  ib[wait + 1] == ((1u << 4) | 3u) &&
+                  ib[wait + hcq::wait_address_lo_dword] == uint32_t(scratch) &&
+                  ib[wait + hcq::wait_address_lo_dword + 1] ==
+                      uint32_t(scratch >> 32) &&
+                  ib[wait + 4] == uint32_t(step + 1) &&
+                  ib[wait + 5] == 0xffffffffu && ib[wait + 6] == 4,
+              "HCQ dependency wait relocation is incorrect");
+    }
   }
 
   const auto materialized = ib;
@@ -134,6 +148,12 @@ void test_template(uint32_t arch) {
       kernarg.data() + image.kernarg_offset(1));
   require(untouched[0] == 0 && untouched[3] == 0,
           "HCQ kernarg patch crossed into another step");
+
+  image.patch_sync_scratch(kernarg, 0xdeadbeefu);
+  require(std::memcmp(kernarg.data() + hcq::completion_scratch_offset,
+                      "\xef\xbe\xad\xde", 4) == 0,
+          "HCQ dependency scratch patch mismatch");
+  image.patch_sync_scratch(kernarg, 0);
 
   image.patch_grid(ib, 1, {3, 2, 1});
   const size_t grid_base = image.packet_offset(1);
