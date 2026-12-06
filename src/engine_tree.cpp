@@ -50,8 +50,12 @@ bool UkaEngine::set_tree_spec(int nodes, std::string& err) {
         rt_.primary().arch.rfind("gfx1201", 0) == 0 &&
         std::getenv("UKA_GGUF_PARALLEL_TREE") && !treewy_enabled() &&
         dflash2_.max_draft_tokens() == 7 && !std::getenv("UKA_TREE_EVICT_LEGACY_LUT");
+    const bool qwen125b_4bpw = exl3_ && cfg.embedding_length == 2560 && cfg.block_count == 48 &&
+        cfg.expert_count == 512 && cfg.expert_used_count == 10 && cfg.expert_ffn_length == 640 &&
+        cfg.vocab_size == 248320 && exl3_->nominal_bpw() >= 3.90 && exl3_->nominal_bpw() <= 4.20;
     const auto set = !evict ? TreeEvictSet::Legacy :
-        calibrated_35b ? TreeEvictSet::Qwen35BAllHot : tree_evict_set();
+        calibrated_35b ? TreeEvictSet::Qwen35BAllHot :
+        qwen125b_4bpw ? TreeEvictSet::Qwen125BExl3_4bpw : tree_evict_set();
     if (evict) {
         TreeEvictProfile profile;
         profile.exl3 = bool(exl3_);
@@ -75,6 +79,7 @@ bool UkaEngine::set_tree_spec(int nodes, std::string& err) {
         profile.treewy = treewy_enabled();
         const auto assessment = tree_evict_assess_lut(set, profile);
         const char* set_name = set == TreeEvictSet::Qwen35BAllHot ? "qwen35b-all-hot" :
+            set == TreeEvictSet::Qwen125BExl3_4bpw ? "qwen125b-exl3-4bpw" :
             set == TreeEvictSet::Compact ? "compact" :
             set == TreeEvictSet::Wide ? "wide" : "legacy";
         std::fprintf(stderr,

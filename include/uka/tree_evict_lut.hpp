@@ -11,7 +11,7 @@
 
 namespace uka {
 
-enum class TreeEvictSet { Legacy, Compact, Wide, Qwen35BAllHot };
+enum class TreeEvictSet { Legacy, Compact, Wide, Qwen35BAllHot, Qwen125BExl3_4bpw };
 
 // Runtime profile axes that determine whether a measured round-cost LUT is
 // applicable. The LUTs are performance measurements, not model-independent
@@ -42,10 +42,12 @@ struct TreeEvictProfile {
 // Frozen-profile placement fingerprints for the documented calibration arms.
 // These are the engine's exact hot_slot FNV-1a fingerprints (not file hashes):
 // uka-check-baseline/hot_profile.frozen with uniform 320/360 slots on the 125B
-// 48x512 geometry, and identity all-hot placement on the 35B 40x256 geometry.
+// 48x512 geometry, uniform 180 slots on the same geometry for the 4.05bpw
+// Vemloir calibration, and identity all-hot placement on the 35B 40x256 geometry.
 inline constexpr uint64_t kTreeEvictFrozenFp320 = 0x52dd567b024e4381ULL;
 inline constexpr uint64_t kTreeEvictFrozenFp360 = 0xb9b1c58b03b34909ULL;
 inline constexpr uint64_t kTreeEvict35BAllHotFp = 0x85100e01935ba963ULL;
+inline constexpr uint64_t kTreeEvict4bpwUniform180Fp = 0x1c887fda516526bfULL;
 
 enum class TreeEvictLutStatus { Exact, Uncalibrated, Mismatch };
 struct TreeEvictLutAssessment {
@@ -78,6 +80,31 @@ inline TreeEvictLutAssessment tree_evict_assess_lut(TreeEvictSet set, const Tree
     constexpr double kLowBpw = 2.18;
     const bool low_bpw = p.nominal_bpw >= kLowBpw - 0.15 && p.nominal_bpw <= kLowBpw + 0.15;
     const bool all_hot = p.expert_count != 0 && p.hot_per_layer >= static_cast<int>(p.expert_count);
+
+    if (set == TreeEvictSet::Qwen125BExl3_4bpw) {
+        constexpr double k4bpw = 4.05;
+        const bool measured_bpw = p.nominal_bpw >= k4bpw - 0.15 && p.nominal_bpw <= k4bpw + 0.15;
+        if (!p.exl3)
+            return {TreeEvictLutStatus::Mismatch, "4.05bpw EXL3 LUT selected for a GGUF backend"};
+        if (!tree_evict_qwen125b_geometry(p))
+            return {TreeEvictLutStatus::Mismatch, "4.05bpw EXL3 LUT selected for different model geometry"};
+        if (!measured_bpw)
+            return {TreeEvictLutStatus::Mismatch, "EXL3 bitrate differs from the measured 4.05bpw LUT"};
+        if (p.kv_int8)
+            return {TreeEvictLutStatus::Uncalibrated, "measured 4.05bpw LUT used FP16 KV"};
+        if (!tree_evict_gfx1201_1151_pair(p))
+            return {TreeEvictLutStatus::Uncalibrated, "measured 4.05bpw LUT used the R9700+8060S gfx1201/gfx1151 pair"};
+        if (!p.hot_uniform || p.hot_per_layer != 180)
+            return {TreeEvictLutStatus::Uncalibrated,
+                    "hot-expert placement is outside the measured uniform-180 4.05bpw LUT envelope"};
+        if (p.placement_fp != kTreeEvict4bpwUniform180Fp)
+            return {TreeEvictLutStatus::Uncalibrated,
+                    "hot-expert placement fingerprint differs from the measured uniform-180 4.05bpw LUT profile"};
+        if (p.draft_max_tokens != 15)
+            return {TreeEvictLutStatus::Uncalibrated,
+                    "DFlash2 depth differs from the measured 15-token 4.05bpw LUT profile"};
+        return {TreeEvictLutStatus::Exact, "measured 125B EXL3 4.05bpw uniform-180 profile"};
+    }
 
     if (set == TreeEvictSet::Qwen35BAllHot) {
         if (p.exl3 || !tree_evict_qwen35b_geometry(p))
@@ -176,6 +203,37 @@ inline constexpr std::array<TreeEvictCostRow<kTreeEvictCompactNodes.size()>, 13>
     {131072, {53.121477, 72.522971, 93.633909, 112.319435}},
 }};
 
+// R9700 + 8060S, Qwen3.8-Flash-Next EXL3 4.05bpw H8, uniform 180 hot
+// experts, FP16 KV, DFlash2. Values are median total round milliseconds;
+// the corresponding verify-only measurements are kept in the P2+P3 report.
+inline constexpr std::array<TreeEvictCostRow<kTreeEvictCompactNodes.size()>, 9> kTreeEvict4bpwCosts{{
+    {0, {51.357417, 65.287228, 74.131000, 85.457648}},
+    {1024, {46.408422, 58.357292, 66.060339, 74.955429}},
+    {2048, {48.067839, 58.863274, 66.218073, 76.581502}},
+    {3072, {47.994099, 58.877373, 65.951939, 74.766816}},
+    {4096, {47.732972, 60.916884, 67.405100, 76.917049}},
+    {5120, {68.220368, 100.169742, 113.212791, 133.467431}},
+    {6144, {74.692407, 101.280698, 110.260117, 129.829247}},
+    {7168, {72.765748, 105.470540, 116.893621, 138.444117}},
+    {8192, {55.088352, 68.753416, 78.606977, 90.222110}},
+}};
+
+inline constexpr std::array<TreeEvictCostRow<1>, 2> kTreeEvict4bpwPlainM1Costs{{
+    {0, {30.710581}},
+    {8192, {30.710581}},
+}};
+inline constexpr std::array<TreeEvictCostRow<1>, 9> kTreeEvict4bpwDraftCosts{{
+    {0, {4.802253}},
+    {1024, {5.987595}},
+    {2048, {6.838256}},
+    {3072, {6.893834}},
+    {4096, {6.906790}},
+    {5120, {7.390773}},
+    {6144, {7.374918}},
+    {7168, {7.403730}},
+    {8192, {6.984855}},
+}};
+
 inline constexpr std::array<TreeEvictCostRow<1>, 2> kTreeEvictPlainM1Costs{{
     {0, {1000.0 / 45.7}},
     {131072, {1000.0 / 41.82}},
@@ -210,6 +268,7 @@ inline bool tree_evict_n1_allowed() {
 inline std::span<const int> tree_evict_verify_nodes(TreeEvictSet set) {
     switch (set) {
         case TreeEvictSet::Qwen35BAllHot: return kTreeEvict35BNodes;
+        case TreeEvictSet::Qwen125BExl3_4bpw:
         case TreeEvictSet::Compact: return kTreeEvictCompactNodes;
         case TreeEvictSet::Wide: return kTreeEvictWideNodes;
         default: return kTreeEvictNodes;
@@ -220,6 +279,7 @@ inline std::span<const int> tree_evict_nodes(TreeEvictSet set) {
     if (tree_evict_n1_allowed()) {
         switch (set) {
             case TreeEvictSet::Qwen35BAllHot: return kTreeEvict35BN1Nodes;
+            case TreeEvictSet::Qwen125BExl3_4bpw:
             case TreeEvictSet::Compact: return kTreeEvictCompactN1Nodes;
             case TreeEvictSet::Wide: return kTreeEvictWideN1Nodes;
             default: return kTreeEvictN1Nodes;
@@ -256,12 +316,18 @@ inline double tree_evict_round_cost(TreeEvictSet set, int nodes, int context) {
         return tree_evict_round_cost(kTreeEvict35BVerify, index, context) +
                tree_evict_round_cost(kTreeEvict35BDraft, 0, context);
     }
-    if (nodes == 1) return tree_evict_plain_m1_cost(context) + kTreeEvictN1DraftMs;
+    if (nodes == 1) {
+        if (set == TreeEvictSet::Qwen125BExl3_4bpw)
+            return tree_evict_round_cost(kTreeEvict4bpwPlainM1Costs, 0, context) +
+                   tree_evict_round_cost(kTreeEvict4bpwDraftCosts, 0, context);
+        return tree_evict_plain_m1_cost(context) + kTreeEvictN1DraftMs;
+    }
     const auto widths = tree_evict_verify_nodes(set);
     const auto it = std::find(widths.begin(), widths.end(), nodes);
     if (it == widths.end()) return 0.0;
     const size_t index = static_cast<size_t>(it - widths.begin());
     switch (set) {
+        case TreeEvictSet::Qwen125BExl3_4bpw: return tree_evict_round_cost(kTreeEvict4bpwCosts, index, context);
         case TreeEvictSet::Compact: return tree_evict_round_cost(kTreeEvictCompactCosts, index, context);
         case TreeEvictSet::Wide: return tree_evict_round_cost(kTreeEvictWideCosts, index, context);
         default: return tree_evict_round_cost(kTreeEvictCosts, index, context);

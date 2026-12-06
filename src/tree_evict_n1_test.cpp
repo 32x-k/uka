@@ -124,6 +124,9 @@ void test_candidate_sets() {
     const auto verify = uka::tree_evict_verify_nodes(TreeEvictSet::Compact);
     check(verify.size() == 4 && verify[0] == 2,
           "verify precapture budget list excludes N=1");
+    const auto nodes4 = uka::tree_evict_nodes(TreeEvictSet::Qwen125BExl3_4bpw);
+    check(nodes4.size() == 5 && nodes4[0] == 1 && nodes4[1] == 2 && nodes4[4] == 8,
+          "4.05bpw EVICT uses the measured N=1/2/4/6/8 candidate set");
 }
 
 void test_n1_cost() {
@@ -184,9 +187,26 @@ void test_lut_profile_matching() {
     check(uka::tree_evict_assess_lut(TreeEvictSet::Wide, long_compact).status == TreeEvictLutStatus::Uncalibrated,
           "hot-320 compact calibration is not silently treated as wide-LUT calibration");
 
-    const auto high = qwen125_exl3(4.05);
+    auto high = qwen125_exl3(4.05, 180, true);
+    high.placement_fp = uka::kTreeEvict4bpwUniform180Fp;
+    high.kv_int8 = false;
+    high.draft_max_tokens = 15;
     check(uka::tree_evict_assess_lut(TreeEvictSet::Compact, high).status == TreeEvictLutStatus::Mismatch,
           "125B EXL3 4.05bpw is rejected as a mismatch for the 2.18bpw LUT");
+    check(uka::tree_evict_assess_lut(TreeEvictSet::Qwen125BExl3_4bpw, high).status == TreeEvictLutStatus::Exact,
+          "125B EXL3 4.05bpw uniform-180 FP16-KV profile exactly matches its dedicated LUT");
+    auto high_draft7 = high;
+    high_draft7.draft_max_tokens = 7;
+    check(uka::tree_evict_assess_lut(TreeEvictSet::Qwen125BExl3_4bpw, high_draft7).status == TreeEvictLutStatus::Uncalibrated,
+          "4.05bpw DFlash2 depth changes are outside the measured 15-token LUT envelope");
+    auto high_kv8 = high;
+    high_kv8.kv_int8 = true;
+    check(uka::tree_evict_assess_lut(TreeEvictSet::Qwen125BExl3_4bpw, high_kv8).status == TreeEvictLutStatus::Uncalibrated,
+          "4.05bpw INT8 KV is outside the measured FP16-KV LUT envelope");
+    auto high_stale = high;
+    high_stale.placement_fp ^= 1;
+    check(uka::tree_evict_assess_lut(TreeEvictSet::Qwen125BExl3_4bpw, high_stale).status == TreeEvictLutStatus::Uncalibrated,
+          "4.05bpw placement fingerprint changes are not silently accepted");
     auto unknown = qwen125_exl3(0.0);
     check(uka::tree_evict_assess_lut(TreeEvictSet::Compact, unknown).status == TreeEvictLutStatus::Uncalibrated,
           "unknown EXL3 bitrate is explicitly uncalibrated");
