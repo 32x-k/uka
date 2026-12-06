@@ -2,52 +2,17 @@
 
 > For Japanese documentation, see [README.ja.md](README.ja.md).
 
-Zero-dependency C++23 + Native HIP LLM / VLM inference engine tailored for dual-GPU AMD workstations:
-- **Primary GPU**: AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB GDDR6, OCuLink ~7.2 GB/s)
-- **Helper GPU**: AMD Radeon 8060S (`gfx1151`, 96 GiB UMA zero-copy Cold Expert execution)
-- **Target Model**: `Qwen3.8-Flash-Next` (125B MoE, 48 layers: 36 GDN + 12 QSA, 512 experts top-10, Hyper-Connections, PLE, GGUF / EXL3)
+Zero-dependency C++23 + Native HIP LLM / VLM inference engine built for AMD GPUs, specifically targeting **AMD Strix Halo (`gfx1151` UMA)** and **RDNA 4 (`gfx1201`)** single/dual-GPU workstations. No external inference, BLAS, HTTP, JSON, or SYCL libraries required.
 
-No external inference, BLAS, HTTP, JSON, or SYCL libraries required.
+## Supported Models
+- **125B MoE (`Qwen3.8-Flash-Next` / `Vemloir 4.05bpw H8`)**: 48 layers (36 GDN + 12 QSA), 512 experts top-10, Hyper-Connections, PLE (GGUF / EXL3 + Native `NG8` PLE)
+- **35B MoE (`Qwen4-35B-A3B`)**: GGUF (`UD-Q4_K_M`, single R9700 all-expert resident)
 
----
-
-## Key Features
-- **Dual-GPU Heterogeneous MoE Execution**: Hot experts resident in R9700 VRAM (non-uniform latency-aware per-layer allocation) + Cold experts executed directly on 8060S UMA in parallel (0 OCuLink weight transfers at runtime).
-- **EXL3 (`--exl3`) & Fast Model Loading**: Supports `Qwen3.8-Flash-Next-exl3` on R9700 + 8060S. Double-buffered pinned hot-expert DMA + concurrent 8060S UMA shard pinning (**~11.9 s** warm GGUF load), plus `O_DIRECT` model loader (`UKA_DIRECT_LOAD=1`) delivering **3.17×** faster cold load (**93.2 s → 29.4 s**).
-- **Dual-GPU Full-Layer HIP Graph (Plain M=1)**: Reduces host synchronization from **49 → 1/tok** and GraphLaunch from **193 → 2/tok**, achieving **45+ tok/s** Plain Decode.
-- **DForkTree + EVICT Adaptive Tree (`UKA_TREE_SPEC=1 UKA_TREE_NODES=8 UKA_TREE_EVICT=1 UKA_TREE_EVICT_COMPACT=1`)**: Strictly lossless speculative decoding dynamically selecting `N ∈ {2,4,6,8}` from an EMA-free 0–128K static LUT + current confidence (**70.6–72.5 tok/s** 8-prompt average, **93 tok/s** code refactoring, **+3.73%** 64K Decode), with opt-in `UKA_TREE_SEQUOIA=1`.
-- **16K Prefill Acceleration & RDNA 4 / RDNA 3.5 Kernels**: 2-Stage WMMA Chunkwise WY GDN + `64×64` Grouped MoE WMMA + Vectorized FlashAttention-2 on RDNA 4 (`gfx1201`) & RDNA 3.5 (`gfx1151`), plus `gfx1151` 8060S cold MoE optimization (**+28.1%**), single UMA transfer (**+4.35%**), R9700 FP8 Dense 64-row weight reuse (**+13.9%**), and R9700 MoE weight reuse (**+0.9%**), reaching **1,130.1 tok/s** on EXL3 16K Plain Prefill with two CASCADE_EP chunks.
-- **QSA Indexer Wave32 Shuffle & GDN Decode Fuse**: Wave32 Shuffle cuts Decode Top-K by **-40.8%** and boosts 32K Plain Decode by **+3.6%**; supports fused GDN decode via `UKA_GDN_DECODE_FUSE=1 UKA_GDN_DECODE_FUSE_IO=1`.
-- **Default optimizations** include `UKA_PF_GEMM_V5`, `UKA_GDN_DECODE_FUSE_IO`, `UKA_TREE_EVICT`, `UKA_TREE_EVICT_COMPACT`, `UKA_TREE_EVICT_ALLOW_N1`, `UKA_TREE_SELECTOR`, `UKA_RDNA4_NT_WEIGHTS`, `UKA_RDNA4_NT_QSA_KV`, and `UKA_PF_CASCADE_CHUNKS=2`. Set `UKA_PF_CASCADE_CHUNKS` to `0`, `1`, `off`, or `false` to restore legacy prefill.
-- **16K Tree Mode parity** was restored by selecting QSA sparse indexer tiles per node and updating pooled indexer keys when committing tree tokens.
-- **O(N log N) Fast BPE Tokenizer**: Tokenizes 16K in **12.7 ms** (**2,680×**), 32K in **38.9 ms** (**4,793×**), and 128K in **218.7 ms** (0.22 s, **~14,000×**).
-- **INT8 KV Cache (`--kv-int8`)**: Per-32-block symmetric INT8 KV with raw INT8 LDS + hardware `__builtin_amdgcn_sudot4` FlashDecoding (halves 128K KV VRAM `3.00 -> 1.59 GiB`).
-- **Lossless Speculative Decoding (GGUF / General)**:
-  - **MTP** (`--mtp`): 100% R9700-resident, HIP-graphed, lossless greedy & rejection sampling.
-  - **Japanese/CJK DFlash2** (`--dflash2`): Parallel block-diffusion drafter with `cjk64k` gathered vocab (170 MiB), 75-kernel HIP Graph, and adaptive Burst-15 verify (`T ∈ {2,3,4,6,8,12,16}`).
-- **Native HIP Vision Encoder (`--mmproj` / `--image`)**: 27-layer Qwen3-VL ViT + 2D Vision RoPE + 2×2 Spatial Patch Merger (`450.5 MiB UKA_Q8`), supporting PPM natively and PNG/JPEG/WebP via `ffmpeg`, plus OpenAI `image_url` (base64).
-- **Chinese Token Filter**: `--ban-zh` (soft `-8.0`), `--ban-zh-hard` (`-inf`), `--ban-zh-jis2013` (JIS X 0213:2004).
-- **Sampling & Multi-turn Prefix Cache**: `--temp`, `--top-p`, `--top-k`, `--repeat-penalty`, `--seed`, automatic KV+GDN+PLE prefix reuse.
-- **OpenAI-Compatible HTTP/SSE Server (`--serve`)**: Raw POSIX sockets (`GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`, SSE streaming, CORS, graceful `SIGINT`/`SIGTERM` shutdown), optional 2–4 way continuous batching, thinking-off via `chat_template_kwargs.enable_thinking=false` or `reasoning_effort="none"`, and final `stream=true` SSE chunk output with `timings` (always) + `usage` (when `stream_options.include_usage=true`).
-- **Offline Expert Placement Evaluator**: `--expert-trace <csv>` (zero overhead when disabled) + `tools/expert_oracle.py`.
+## Development & Benchmark Environment
+- **Primary GPU**: AMD Radeon AI PRO R9700 (`gfx1201` / RDNA 4, 32 GiB GDDR6, OCuLink ~7.2 GB/s)
+- **Helper / UMA GPU**: AMD Radeon 8060S (Strix Halo / `gfx1151` / RDNA 3.5, 96 GiB UMA zero-copy Cold Expert execution)
 
 ---
-
-## Native EXL3 NG8 PLE
-
-When the `--exl3` directory contains NG8 `ngram_embedding-*.safetensors` shards,
-UKA automatically uses those rows for PLE. Set `UKA_PLE_SOURCE=gguf` to use the
-GGUF table with the same EXL3 checkpoint.
-
-- `UKA_PLE_BACKEND` accepts `async_io_uring` (default), `buffered_pread`, `mmap`
-  or `resident_RAM`. The default falls back to buffered reads when the ring
-  is unavailable. The startup log reports the active backend.
-- `UKA_PLE_CACHE_GIB` sets the packed-row cache budget. It defaults to 64 MiB and
-  accepts fractional GiB. A value of zero disables the LRU while keeping
-  within-batch row deduplication.
-- `resident_RAM` copies the table into host memory (about 48.3 GiB for Vemloir
-  NG8). The cache budget covers the row cache. The operating system manages
-  the file page cache used by the streaming backends.
 
 ## Verified Benchmarks
 
@@ -112,6 +77,15 @@ With `UKA_PREFIX_CHECKPOINT=1`, exact-prefix recurrent checkpoint reuse was stri
 | **Multi-Session Batching (`B=4`, 125B EXL3)** | Plain **77.32 tok/s** (+65.3%) · HTTP E2E **61.89 tok/s** (100% exact) |
 | **Native AMD Runtime P2 (HCQ Replay, 0 HIP/ROCr deps)** | CPU submit **0.36 / 0.44 µs** · 8060S E2E **8.34 µs** (**2.3×** vs HIP prebuilt graph) |
 | **Native AMD Runtime P3 (Cross-GPU SDMA 16 KiB, 0 HIP/ROCr deps)** | 8060S → R9700 **30.10 µs** (**1.91×** vs HIP 57.35 µs, 6/6 SHA-256 exact) |
+
+---
+
+## Technical Overview
+- **Dual-GPU Heterogeneous MoE Execution**: Hot experts resident in R9700 VRAM + Cold experts executed directly on Strix Halo (8060S) UMA in parallel (0 OCuLink weight transfers at runtime).
+- **EXL3 (`--exl3`) & Native `NG8` PLE**: Supports `2..8 bpw` mixed-bitrate EXL3 and bounded-LRU `NG8` PLE streaming (`UKA_PLE_BACKEND=async_io_uring|buffered_pread|mmap|resident_RAM`, `UKA_PLE_CACHE_GIB`), plus `O_DIRECT` cold loading (`UKA_DIRECT_LOAD=1`, **3.17×** faster).
+- **Full-Layer HIP Graph & Lossless Speculative Decoding**: Dual-GPU HIP Graph (Plain `M=1`), DForkTree + EVICT adaptive tree (`N ∈ {2,4,6,8}`), DFlash2, Native MTP, and register-resident GDN Commit.
+- **RDNA 4 / RDNA 3.5 Kernels**: 2-Stage WMMA Chunkwise WY GDN, `64×64` Grouped MoE WMMA, Vectorized FlashAttention-2, INT8 KV Cache (`--kv-int8`, halves 128K KV VRAM), and O(N log N) BPE Tokenizer.
+- **OpenAI-Compatible HTTP/SSE Server (`--serve`)**: Raw POSIX sockets (`127.0.0.1` default), Tool Calling (`tools` / `tool_calls`), `reasoning_content` split, optional `B=1..4` continuous batching, exact-prefix Radix Cache (`UKA_PREFIX_CHECKPOINT=1`), and Native HIP Vision Encoder (`--mmproj`).
 
 ---
 

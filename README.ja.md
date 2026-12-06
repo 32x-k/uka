@@ -1,29 +1,15 @@
 # uka（宇迦）
 
-英語版は [README.md](README.md) を参照してください。
-uka はデュアル AMD GPU ワークステーション向けに設計した外部ライブラリ非依存の C++23 + Native HIP LLM/VLM 推論エンジンです。
-外部の推論・BLAS・HTTP・JSON・SYCL ライブラリは不要で、GGUF と EXL3 の両形式で 125B MoE モデルを高速かつ厳密ロスレスに推論できます。
+英語版は [README.md](README.md) を参照してください。  
+uka は **AMD Strix Halo（`gfx1151` UMA）** および **RDNA 4（`gfx1201`）** 環境を念頭に設計した、外部ライブラリ非依存の C++23 + Native HIP LLM/VLM 推論エンジンです。外部の推論・BLAS・HTTP・JSON・SYCL ライブラリは不要で、GGUF / EXL3 の両形式で厳密ロスレスに推論できます。
 
-- Primary GPU: AMD Radeon AI PRO R9700（`gfx1201`、32 GiB GDDR6、OCuLink 約 7.2 GB/s）
-- Helper GPU: AMD Radeon 8060S（`gfx1151`、96 GiB UMA でのゼロコピー Cold Expert 実行）
-- Target Model: `Qwen3.8-Flash-Next`（125B MoE、48 層: 36 GDN + 12 QSA、512 エキスパート top-10、Hyper-Connections、PLE、GGUF / EXL3 対応）
+## 対応モデル
+- **125B MoE（`Qwen3.8-Flash-Next` / `Vemloir 4.05bpw H8`）**：48 層（36 GDN + 12 QSA）、512 エキスパート top-10、Hyper-Connections、PLE（GGUF / EXL3 + Native `NG8` PLE）
+- **35B MoE（`Qwen4-35B-A3B`）**：GGUF（`UD-Q4_K_M`、R9700 単機・全エキスパート常駐）
 
-## 何ができるか
-
-- デュアル GPU 異種 MoE 実行: Hot Expert を R9700 VRAM に層別の非均等割り当てで常駐させ、Cold Expert を 8060S UMA 上で並列実行することで、推論時の OCuLink 重み転送をゼロにします。
-- EXL3 対応（`--exl3`）と高速モデルロード: `Qwen3.8-Flash-Next-exl3` に対応し、GGUF の並列モデルロード（ウォームキャッシュ約 11.9 秒）に加え、`O_DIRECT` モデルローダ（`UKA_DIRECT_LOAD=1`）でコールドロードを 93.2 秒から 29.4 秒へ 3.17 倍高速化します。
-- Dual-GPU 全層 HIP Graph（Plain M=1）: ホスト同期を 49 回から 1 回/tok へ、GraphLaunch を 193 回から 2 回/tok へ削減し、Plain Decode で 45+ tok/s を達成します。
-- DForkTree + EVICT 適応ツリー（`UKA_TREE_SPEC=1 UKA_TREE_NODES=8 UKA_TREE_EVICT=1 UKA_TREE_EVICT_COMPACT=1`）: EMA なしの 0〜128K 静的 LUT と現在の confidence から `N ∈ {2,4,6,8}` を動的に選択する厳密ロスレス投機デコードで、8 プロンプト平均 70.6〜72.5 tok/s、コードリファクタ 93 tok/s、64K Decode +3.73% を記録し、opt-in の `UKA_TREE_SEQUOIA=1` にも対応します。
-- MTP（`--mtp`）と日本語/CJK 向け DFlash2（`--dflash2`）: 100% R9700 常駐・HIP Graph 化の厳密ロスレス MTP と、`cjk64k` 語彙（170 MiB）・75 カーネル HIP Graph・適応 Burst-15 検証（`T ∈ {2,3,4,6,8,12,16}`）を備えた DFlash2 を利用できます。
-- 16K Prefill 高速化と RDNA 4 / RDNA 3.5 最適化カーネル: 2-Stage WMMA Chunkwise WY GDN、`64×64` Grouped MoE WMMA、ベクトル化 FlashAttention-2 に加え、gfx1151 8060S cold MoE 最適化（+28.1%）、UMA 1 回転送（+4.35%）、R9700 FP8 Dense 64 行重み再利用（+13.9%）、R9700 MoE 重み再利用（+0.9%）により EXL3 16K Plain Prefill で 1,130.1 tok/s を記録しました（CASCADE_EP 2 チャンク）。
-- QSA Indexer Wave32 Shuffle と GDN Decode Fuse: QSA Indexer Wave32 Shuffle により Decode Top-K を -40.8%、32K Plain Decode を +3.6% 高速化し、`UKA_GDN_DECODE_FUSE=1 UKA_GDN_DECODE_FUSE_IO=1` による GDN Decode Fuse にも対応します。
-- EXL3 の既定の最適化には、`UKA_PF_GEMM_V5`、`UKA_GDN_DECODE_FUSE_IO`、`UKA_TREE_EVICT`、`UKA_TREE_EVICT_COMPACT`、`UKA_TREE_EVICT_ALLOW_N1`、`UKA_TREE_SELECTOR`、`UKA_RDNA4_NT_WEIGHTS`、`UKA_RDNA4_NT_QSA_KV`、`UKA_PF_CASCADE_CHUNKS=2` が含まれます。CASCADE_EP を無効にするには `UKA_PF_CASCADE_CHUNKS` に `0`、`1`、`off`、`false` のいずれかを指定します。
-- 16K Tree Mode では、QSA 疎インデクサーがノードごとにタイルを選択し、tree commit 時にインデクサーのプール済みキーを更新するよう修正しました。
-- O(N log N) 高速 BPE トークナイザ: 16K を 12.7 ms（2,680 倍）、32K を 38.9 ms（4,793 倍）、128K を 218.7 ms（0.22 秒、約 14,000 倍）でトークナイズします。
-- INT8 KV キャッシュ（`--kv-int8`）: 32 要素ブロックごとの対称 INT8 KV と raw INT8 LDS および `__builtin_amdgcn_sudot4` FlashDecoding により、128K KV の VRAM 使用量を 3.00 GiB から 1.59 GiB へ半減します。
-- Native HIP Vision エンコーダ（`--mmproj` / `--image`）: 27 層 Qwen3-VL ViT、2D Vision RoPE、2×2 Spatial Patch Merger（`450.5 MiB UKA_Q8`）を備え、PPM にネイティブ対応し、PNG/JPEG/WebP は `ffmpeg` 経由、OpenAI `image_url`（base64）にも対応します。
-- OpenAI 互換 HTTP/SSE サーバー（`--serve`）と生成制御: Raw POSIX ソケットで `GET /health`、`GET /v1/models`、`POST /v1/chat/completions` と `POST /v1/completions`、SSE ストリーミング、CORS、`SIGINT`/`SIGTERM` による安全な終了に対応し、`chat_template_kwargs.enable_thinking=false` や `reasoning_effort="none"` による thinking-off、`stream=true` 最終 SSE チャンクへの `timings`（常時）と `usage`（`stream_options.include_usage=true` 時）の出力、中国語フィルタ（`--ban-zh` / `--ban-zh-hard` / `--ban-zh-jis2013`）、サンプリング制御（`--temp`, `--top-p`, `--top-k`, `--repeat-penalty`, `--seed`）、マルチターン Prefix Cache を備えます。
-- オフライン Expert 配置評価: 無効時オーバーヘッドゼロの `--expert-trace <csv>` と `tools/expert_oracle.py` により、ルーティング傾向をオフラインで評価できます。
+## 開発・検証環境
+- **Primary GPU**: AMD Radeon AI PRO R9700（`gfx1201` / RDNA 4、32 GiB GDDR6、OCuLink 約 7.2 GB/s）
+- **Helper / UMA GPU**: AMD Radeon 8060S（Strix Halo / `gfx1151` / RDNA 3.5、96 GiB UMA でのゼロコピー Cold Expert 実行）
 
 ## 実測ベンチマーク
 
@@ -88,6 +74,13 @@ uka はデュアル AMD GPU ワークステーション向けに設計した外�
 | **マルチセッション（`B=4`、125B EXL3）** | Plain **77.32 tok/s**（+65.3%）· HTTP E2E **61.89 tok/s**（完全一致） |
 | **Native AMD Runtime P2（HCQ、HIP/ROCr 依存 0）** | CPU 投入 **0.36 / 0.44 µs** · 8060S E2E **8.34 µs**（HIP prebuilt graph 比 **2.3×**） |
 | **Native AMD Runtime P3（Cross-GPU SDMA 16 KiB、依存 0）** | 8060S → R9700 **30.10 µs**（HIP 57.35 µs 比 **1.91×**、6/6 SHA-256 一致） |
+
+## 技術概要
+- **デュアル GPU 異種 MoE 実行**：Hot Expert を R9700 VRAM、Cold Expert を Strix Halo（8060S）UMA 上で並列実行（推論時の OCuLink 重み転送ゼロ）。
+- **EXL3（`--exl3`）& Native `NG8` PLE**：`2〜8 bpw` 混合 EXL3 と LRU ストリーミング `NG8` PLE（`UKA_PLE_BACKEND` / `UKA_PLE_CACHE_GIB`）、`O_DIRECT` 高速ロード（`UKA_DIRECT_LOAD=1`、**3.17×**）。
+- **全層 HIP Graph & 厳密ロスレス投機デコード**：Dual-GPU HIP Graph（Plain `M=1`）、DForkTree + EVICT 適応ツリー（`N ∈ {2,4,6,8}`）、DFlash2、Native MTP、レジスタ保持 GDN Commit。
+- **RDNA 4 / RDNA 3.5 カーネル**：2-Stage WMMA Chunkwise WY GDN、`64×64` Grouped MoE WMMA、FlashAttention-2、INT8 KV キャッシュ（`--kv-int8`、128K KV 半減）、O(N log N) BPE トークナイザ。
+- **OpenAI 互換 HTTP/SSE サーバー（`--serve`）**：Raw POSIX ソケット（既定 `127.0.0.1`）、Tool Calling（`tools` / `tool_calls`）、`reasoning_content` 分離、`B=1..4` 同時バッチ、完全一致 Radix Prefix Cache（`UKA_PREFIX_CHECKPOINT=1`）、Native HIP Vision エンコーダ（`--mmproj`）。
 
 ## 導入方法
 
