@@ -28,6 +28,17 @@ if(UKA_NATIVE_AMD_ONLY)
     add_test(NAME native-p1c-linkage
              COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:uka-native-p1c-stress>
                      -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_native_linkage.cmake)
+    add_executable(uka-native-p2-hcq-test tools/native_p2_hcq_test.cpp)
+    target_link_libraries(uka-native-p2-hcq-test PRIVATE uka_native_amd)
+    target_compile_options(uka-native-p2-hcq-test PRIVATE -Wall -Wextra -Werror)
+    add_test(NAME native-p2-hcq-cpu COMMAND uka-native-p2-hcq-test)
+    add_executable(uka-native-p2-hcq-bench tools/native_p2_hcq_bench.cpp)
+    target_link_libraries(uka-native-p2-hcq-bench PRIVATE uka_native_amd OpenSSL::Crypto)
+    target_compile_options(uka-native-p2-hcq-bench PRIVATE -Wall -Wextra -Werror)
+    add_test(NAME native-p2-hcq-bench-cpu COMMAND uka-native-p2-hcq-bench --self-test)
+    add_test(NAME native-p2-hcq-linkage
+             COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:uka-native-p2-hcq-bench>
+                     -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_native_linkage.cmake)
     return()
 endif()
 
@@ -76,6 +87,10 @@ endforeach()
 add_executable(uka-hip-kernel-ref tools/hip_kernel_ref.cpp)
 target_link_libraries(uka-hip-kernel-ref PRIVATE amdhip64)
 target_compile_options(uka-hip-kernel-ref PRIVATE -Wall -Wextra -Werror)
+
+add_executable(uka-hip-p2-ref-bench tools/hip_p2_ref_bench.cpp)
+target_link_libraries(uka-hip-p2-ref-bench PRIVATE amdhip64 OpenSSL::Crypto)
+target_compile_options(uka-hip-p2-ref-bench PRIVATE -Wall -Wextra -Werror)
 
 set(UKA_COMMON_FLAGS
     -O3
@@ -402,6 +417,10 @@ target_link_libraries(uka-gguf-qwen4-test PRIVATE OpenSSL::Crypto)
 
 add_executable(uka-native-amd-abi-test tools/native_amd_abi_test.cpp)
 target_include_directories(uka-native-amd-abi-test PRIVATE src)
+
+add_executable(uka-native-p2-hcq-test tools/native_p2_hcq_test.cpp)
+target_include_directories(uka-native-p2-hcq-test PRIVATE src/runtime/amd)
+target_compile_options(uka-native-p2-hcq-test PRIVATE -Wall -Wextra -Werror)
 
 add_executable(uka-ple-ng8-test src/ple_ng8_test.cpp src/checkpoint_disk.cpp)
 target_include_directories(uka-ple-ng8-test PRIVATE include)

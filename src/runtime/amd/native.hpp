@@ -1,11 +1,15 @@
 #pragma once
 #include "diagnostics.hpp"
 #include "hsaco.hpp"
+#include <array>
 #include <chrono>
 #include <filesystem>
 #include <memory>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <vector>
 namespace uka::amd {
 namespace detail {
 struct DeviceImpl;
@@ -87,6 +91,38 @@ public:
 private:
   struct Impl;
   std::unique_ptr<Impl> impl;
+  friend class NativeHcqChain;
+};
+
+struct HcqChainStep {
+  const KernelImage *kernel;
+  std::vector<uint64_t> arguments;
+  std::array<uint32_t, 3> groups, threads;
+};
+struct HcqReplayStep {
+  std::optional<std::span<const uint64_t>> arguments;
+  std::optional<std::array<uint32_t, 3>> groups;
+};
+struct HcqChainStats {
+  uint64_t template_hash, replay_count, last_fence;
+  size_t steps, template_dwords, slot_count, slots_in_flight;
+};
+class NativeHcqChain {
+public:
+  NativeHcqChain(NativeQueue &queue, std::span<const HcqChainStep> steps,
+                 size_t slot_count = 0);
+  ~NativeHcqChain();
+  NativeHcqChain(const NativeHcqChain &) = delete;
+  NativeHcqChain &operator=(const NativeHcqChain &) = delete;
+  uint64_t replay(std::span<const HcqReplayStep> updates,
+                  std::chrono::milliseconds timeout =
+                      std::chrono::milliseconds(5000));
+  HcqChainStats stats() const;
+  std::vector<uint32_t> immutable_template() const;
+
+private:
+  struct Impl;
+  std::unique_ptr<Impl> impl;
 };
 // A single process owns one VM and one compute queue for the smoke transaction.
 void smoke(const std::filesystem::path &node, Recorder &history);
@@ -100,6 +136,9 @@ struct DispatchBuffer {
 void validate_dispatch(const KernelImage &kernel, size_t buffers,
                        std::array<uint32_t, 3> groups,
                        std::array<uint32_t, 3> threads);
+void validate_hcq_dispatch(const KernelImage &kernel, size_t argument_words,
+                           std::array<uint32_t, 3> groups,
+                           std::array<uint32_t, 3> threads);
 void dispatch(const std::filesystem::path &node, Recorder &history,
               const KernelImage &kernel,
               std::span<const DispatchBuffer> buffers,

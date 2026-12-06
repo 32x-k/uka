@@ -1,4 +1,5 @@
 #include "native.hpp"
+#include "hcq_template.hpp"
 #include "abi/kfd.hpp"
 #include "abi/pm4.hpp"
 #include "ref/ring.hpp"
@@ -466,14 +467,19 @@ struct NativeQueue::Impl {
   }
   void wait_until(uint64_t target,
                   std::chrono::steady_clock::time_point deadline) {
+    const auto started = std::chrono::steady_clock::now();
     for (;;) {
       update_completed();
       if (completed >= target)
         return;
       poll_exceptions();
-      if (std::chrono::steady_clock::now() >= deadline)
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline)
         throw timeout_error(target);
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      if (now - started < std::chrono::milliseconds(2))
+        std::this_thread::yield();
+      else
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
   }
   size_t acquire_slot(uint64_t fence,
@@ -521,10 +527,9 @@ struct NativeQueue::Impl {
     for (uint32_t i = 1; i < count; ++i)
       write_ring_dword(position, 0xffff1002u);
   }
-  void publish(size_t slot, uint32_t ib_dwords,
-               std::chrono::steady_clock::time_point deadline) {
+  void publish_indirect(uint64_t ib_va, uint32_t ib_dwords,
+                        std::chrono::steady_clock::time_point deadline) {
     wait_ring_space(deadline);
-    const auto ib_va = slots[slot].ib->va;
     std::array<uint32_t, 512> publication{};
     size_t words = 0;
     if (const uint32_t padding = publication_dwords - indirect_dwords) {
@@ -549,6 +554,10 @@ struct NativeQueue::Impl {
     doorbell->ring(write);
     ++submitted_count;
     device->log(Action::submit, ring->va, write, queue->id, completed);
+  }
+  void publish(size_t slot, uint32_t ib_dwords,
+               std::chrono::steady_clock::time_point deadline) {
+    publish_indirect(slots[slot].ib->va, ib_dwords, deadline);
   }
   CodeEntry &code_for(const KernelImage &kernel) {
     for (auto &entry : code_cache)
@@ -679,17 +688,9 @@ void NativeQueue::wait_idle(std::chrono::milliseconds timeout) {
 QueueStats NativeQueue::stats() const { return impl->snapshot(); }
 uint64_t NativeQueue::last_submitted() const { return impl->next_fence; }
 
-void validate_dispatch(const KernelImage &kernel, size_t buffers,
-                       abi::Dimensions groups, abi::Dimensions threads) {
-  // Wave32 with exactly the kernarg pointer in user SGPRs 0 and 1.
-  if (buffers > 4096 / sizeof(uint64_t) ||
-      kernel.kernarg_size != buffers * sizeof(uint64_t) ||
-      !std::has_single_bit(kernel.kernarg_alignment) ||
-      kernel.kernarg_alignment > 4096 || !kernel.packed_buffer_args ||
-      kernel.properties != 0x408 || ((kernel.rsrc2 >> 1) & 31) != 2 ||
-      kernel.entry >= kernel.image.size() || kernel.entry % 256 ||
-      kernel.lds_bytes > 65536)
-    throw std::invalid_argument("unsupported PM4 kernel ABI");
+namespace {
+void validate_dimensions(const KernelImage &kernel, abi::Dimensions groups,
+                         abi::Dimensions threads) {
   const auto max_workgroup = std::min(1024u, kernel.max_workgroup);
   uint32_t workgroup = 1;
   for (size_t i = 0; i < groups.size(); ++i) {
@@ -698,6 +699,218 @@ void validate_dispatch(const KernelImage &kernel, size_t buffers,
       throw std::invalid_argument("invalid dispatch dimensions");
     workgroup *= threads[i];
   }
+}
+void validate_common_kernel(const KernelImage &kernel) {
+  if (!std::has_single_bit(kernel.kernarg_alignment) ||
+      kernel.kernarg_alignment > 4096 || kernel.properties != 0x408 ||
+      ((kernel.rsrc2 >> 1) & 31) != 2 || kernel.entry >= kernel.image.size() ||
+      kernel.entry % 256 || kernel.lds_bytes > 65536)
+    throw std::invalid_argument("unsupported PM4 kernel ABI");
+}
+void validate_hcq_kernel(const KernelImage &kernel, size_t argument_words,
+                         abi::Dimensions groups, abi::Dimensions threads) {
+  validate_common_kernel(kernel);
+  if (!argument_words || argument_words > 256 ||
+      kernel.kernarg_size != argument_words * sizeof(uint64_t))
+    throw std::invalid_argument("unsupported HCQ kernarg layout");
+  validate_dimensions(kernel, groups, threads);
+}
+void validate_hcq_grid(const hcq::TemplateStep &step,
+                       abi::Dimensions groups) {
+  const auto max_workgroup = std::min(1024u, step.max_workgroup);
+  uint32_t workgroup = 1;
+  for (size_t i = 0; i < groups.size(); ++i) {
+    if (!groups[i] || !step.threads[i] ||
+        step.threads[i] > max_workgroup / workgroup ||
+        groups[i] > UINT32_MAX / step.threads[i])
+      throw std::invalid_argument("invalid HCQ replay grid dimensions");
+    workgroup *= step.threads[i];
+  }
+}
+} // namespace
+
+namespace {
+struct PreparedHcqSteps {
+  std::vector<hcq::TemplateStep> specs;
+  std::vector<std::vector<uint64_t>> arguments;
+  std::vector<const KernelImage *> kernels;
+};
+PreparedHcqSteps prepare_hcq_steps(std::span<const HcqChainStep> input) {
+  if (input.empty() || input.size() > 16)
+    throw std::invalid_argument("HCQ chain must contain 1..16 dispatches");
+  PreparedHcqSteps prepared;
+  prepared.specs.reserve(input.size());
+  prepared.arguments.reserve(input.size());
+  prepared.kernels.reserve(input.size());
+  for (const auto &step : input) {
+    if (!step.kernel)
+      throw std::invalid_argument("HCQ step has no kernel image");
+    validate_hcq_kernel(*step.kernel, step.arguments.size(), step.groups,
+                        step.threads);
+    prepared.specs.push_back({step.kernel->entry, step.kernel->rsrc1,
+                              step.kernel->rsrc2, step.kernel->rsrc3,
+                              step.kernel->lds_bytes, step.kernel->kernarg_size,
+                              step.kernel->kernarg_alignment,
+                              step.kernel->max_workgroup, step.groups,
+                              step.threads});
+    prepared.arguments.push_back(step.arguments);
+    prepared.kernels.push_back(step.kernel);
+  }
+  return prepared;
+}
+} // namespace
+
+struct NativeHcqChain::Impl {
+  struct Storage {
+    std::unique_ptr<Memory> ib, kernarg;
+  };
+  NativeQueue::Impl &queue;
+  PreparedHcqSteps prepared;
+  hcq::TemplateImage image;
+  GenerationSlots generations;
+  std::vector<Storage> storage;
+  std::vector<uint64_t> entry_points;
+  uint64_t replay_count = 0, last_fence = 0;
+
+  Impl(NativeQueue::Impl &owner, std::span<const HcqChainStep> steps,
+       size_t slot_count)
+      : queue(owner), prepared(prepare_hcq_steps(steps)),
+        image(owner.device->info.arch, prepared.specs),
+        generations(slot_count ? slot_count : owner.slots.size()) {
+    const size_t count = slot_count ? slot_count : owner.slots.size();
+    if (count > 16 || image.dword_count() > 1024)
+      throw std::invalid_argument("unsupported HCQ replay geometry");
+    entry_points.reserve(prepared.kernels.size());
+    for (const auto *kernel : prepared.kernels) {
+      auto &code = queue.code_for(*kernel);
+      const uint64_t entry_point = code.memory->va + kernel->entry;
+      if (entry_point >> 48)
+        throw std::runtime_error("shader entry does not fit COMPUTE_PGM_HI");
+      entry_points.push_back(entry_point);
+    }
+    storage.reserve(count);
+    for (size_t index = 0; index < count; ++index) {
+      Storage slot{std::make_unique<Memory>(queue.device, 4096,
+                                            MemoryDomain::gtt, true,
+                                            queue.queue->id),
+                   std::make_unique<Memory>(queue.device, 4096,
+                                            MemoryDomain::gtt, false,
+                                            queue.queue->id)};
+      std::span<uint32_t> ib_words(
+          reinterpret_cast<uint32_t *>(slot.ib->va), 1024);
+      std::span<std::byte> kernarg_bytes(
+          reinterpret_cast<std::byte *>(slot.kernarg->va), 4096);
+      image.materialize(ib_words, entry_points, slot.kernarg->va,
+                        queue.fence_address());
+      for (size_t step = 0; step < prepared.arguments.size(); ++step)
+        image.patch_arguments(kernarg_bytes, step, prepared.arguments[step]);
+      storage.push_back(std::move(slot));
+    }
+  }
+};
+
+NativeHcqChain::NativeHcqChain(NativeQueue &owner,
+                               std::span<const HcqChainStep> steps,
+                               size_t slot_count)
+    : impl(std::make_unique<Impl>(*owner.impl, steps, slot_count)) {}
+NativeHcqChain::~NativeHcqChain() = default;
+
+uint64_t NativeHcqChain::replay(std::span<const HcqReplayStep> updates,
+                                std::chrono::milliseconds timeout) {
+  auto &queue = impl->queue;
+  if (updates.size() != impl->image.step_count())
+    throw std::invalid_argument("HCQ replay update count mismatch");
+  if (timeout.count() < 0)
+    throw std::invalid_argument("negative timeout");
+  if (queue.next_fence == UINT32_MAX)
+    throw std::runtime_error("fence counter exhausted");
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  const uint64_t fence = queue.next_fence + 1;
+
+  std::optional<std::pair<size_t, uint64_t>> acquired;
+  for (;;) {
+    queue.update_completed();
+    acquired = impl->generations.acquire(queue.completed);
+    if (acquired)
+      break;
+    const uint64_t oldest = impl->generations.oldest_in_flight();
+    if (oldest == UINT64_MAX)
+      throw std::logic_error("HCQ slot ring has no in-flight retirement fence");
+    queue.wait_until(oldest, deadline);
+  }
+  const auto [slot_index, generation] = *acquired;
+  bool published = false;
+  try {
+    if (!impl->generations.patch_allowed(slot_index, generation,
+                                         queue.completed))
+      throw std::logic_error("attempted to patch a non-retired HCQ slot");
+    auto &slot = impl->storage[slot_index];
+    std::span<uint32_t> ib_words(reinterpret_cast<uint32_t *>(slot.ib->va),
+                                 1024);
+    std::span<std::byte> kernarg_bytes(
+        reinterpret_cast<std::byte *>(slot.kernarg->va), 4096);
+    std::array<abi::Dimensions, 16> replay_groups{};
+    for (size_t step = 0; step < updates.size(); ++step) {
+      const auto &update = updates[step];
+      if (update.arguments)
+        impl->image.patch_arguments(kernarg_bytes, step, *update.arguments);
+      replay_groups[step] = update.groups.value_or(impl->image.step(step).groups);
+      if (update.groups) {
+        validate_hcq_grid(impl->image.step(step), *update.groups);
+        impl->image.patch_grid(ib_words, step, *update.groups);
+      }
+    }
+    impl->image.patch_completion(ib_words, uint32_t(fence));
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+
+    for (size_t step = 0; step < updates.size(); ++step) {
+      const auto &spec = impl->image.step(step);
+      queue.device->recorder.add(
+          queue.device->info.gpu, queue.device->info.arch, queue.queue->id,
+          Action::dispatch, impl->entry_points[step], fence, queue.completed,
+          {slot.kernarg->va + impl->image.kernarg_offset(step),
+           queue.fence_address(), replay_groups[step], spec.threads});
+    }
+    queue.publish_indirect(slot.ib->va, uint32_t(impl->image.dword_count()),
+                           deadline);
+    impl->generations.publish(slot_index, generation, fence);
+    published = true;
+    queue.next_fence = fence;
+    impl->last_fence = fence;
+    ++impl->replay_count;
+    return fence;
+  } catch (...) {
+    if (!published)
+      impl->generations.abort(slot_index, generation);
+    throw;
+  }
+}
+
+HcqChainStats NativeHcqChain::stats() const {
+  impl->queue.update_completed();
+  impl->generations.retire(impl->queue.completed);
+  return {impl->image.hash(),       impl->replay_count, impl->last_fence,
+          impl->image.step_count(), impl->image.dword_count(),
+          impl->generations.size(), impl->generations.in_flight()};
+}
+std::vector<uint32_t> NativeHcqChain::immutable_template() const {
+  return impl->image.words();
+}
+
+void validate_hcq_dispatch(const KernelImage &kernel, size_t argument_words,
+                           abi::Dimensions groups, abi::Dimensions threads) {
+  validate_hcq_kernel(kernel, argument_words, groups, threads);
+}
+
+void validate_dispatch(const KernelImage &kernel, size_t buffers,
+                       abi::Dimensions groups, abi::Dimensions threads) {
+  // Wave32 with exactly the kernarg pointer in user SGPRs 0 and 1.
+  validate_common_kernel(kernel);
+  if (buffers > 4096 / sizeof(uint64_t) ||
+      kernel.kernarg_size != buffers * sizeof(uint64_t) ||
+      !kernel.packed_buffer_args)
+    throw std::invalid_argument("unsupported PM4 kernel ABI");
+  validate_dimensions(kernel, groups, threads);
 }
 
 void dispatch(const std::filesystem::path &node, Recorder &history,
