@@ -2482,6 +2482,12 @@ __device__ inline void gmoe_stage_mul1(const Exl3Matrix &w, int k, int nblk,
         mul1(codes.state(j));
 }
 
+template <int BitsX2, int Stride>
+__device__ __attribute__((noinline)) void gmoe_stage_mul1_low(
+    const Exl3Matrix &w, int k, int nblk, int lane, half (&tile)[16][Stride]) {
+  gmoe_stage_mul1<BitsX2>(w, k, nblk, lane, tile);
+}
+
 // gemm path: one task per <=64-row chunk {g,row0,m}; each block computes 16
 // n-columns x up to 4 stacked 16-row tiles, sharing one decoded weight tile
 // per k-step. Per-row math is identical to emitting one 16-row task per tile.
@@ -2514,10 +2520,17 @@ __global__ void gmoe_gemm(const Exl3Expert *experts, const int32_t *tasks,
     auto stage = [&] {
       if (mul1) {
         switch (rate) {
+#if defined(__gfx1151__)
+          case 2: gmoe_stage_mul1_low<2>(w, k, blockIdx.x, lane, tile); return;
+          case 3: gmoe_stage_mul1_low<3>(w, k, blockIdx.x, lane, tile); return;
+          case 4: gmoe_stage_mul1_low<4>(w, k, blockIdx.x, lane, tile); return;
+          case 5: gmoe_stage_mul1_low<5>(w, k, blockIdx.x, lane, tile); return;
+#else
           case 2: gmoe_stage_mul1<2>(w, k, blockIdx.x, lane, tile); return;
           case 3: gmoe_stage_mul1<3>(w, k, blockIdx.x, lane, tile); return;
           case 4: gmoe_stage_mul1<4>(w, k, blockIdx.x, lane, tile); return;
           case 5: gmoe_stage_mul1<5>(w, k, blockIdx.x, lane, tile); return;
+#endif
           case 6: gmoe_stage_mul1<6>(w, k, blockIdx.x, lane, tile); return;
           case 7: gmoe_stage_mul1<7>(w, k, blockIdx.x, lane, tile); return;
           case 8: gmoe_stage_mul1<8>(w, k, blockIdx.x, lane, tile); return;
