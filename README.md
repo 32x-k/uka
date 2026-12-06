@@ -2,7 +2,7 @@
 
 > For Japanese documentation, see [README.ja.md](README.ja.md).
 
-Zero-dependency C++23 + Native HIP LLM / VLM inference engine built for AMD GPUs, specifically targeting **AMD Strix Halo (`gfx1151` UMA)** and **RDNA 4 (`gfx1201`)** single/dual-GPU workstations. No external inference, BLAS, HTTP, JSON, or SYCL libraries required.
+Minimal-dependency C++23 + Native HIP LLM / VLM inference engine built for AMD GPUs, specifically targeting **AMD Strix Halo (`gfx1151` UMA)** and **RDNA 4 (`gfx1201`)** single/dual-GPU workstations. No external inference, BLAS, HTTP, JSON, or SYCL libraries required (only ROCm and OpenSSL Crypto are needed to build).
 
 ## Supported Models
 - **125B MoE (`Vemloir-125B-EXL3-4.05bpw-H8` / `Qwen3.8-Flash-Next-EXL3-2.18bpw` / `Qwen3.8-Flash-Next-UD-Q4_K_XL`)**: 48 layers (36 GDN + 12 QSA), 512 experts top-10, Hyper-Connections, PLE (GGUF / EXL3 + Native `NG8` PLE)
@@ -16,7 +16,7 @@ Zero-dependency C++23 + Native HIP LLM / VLM inference engine built for AMD GPUs
 
 ## Verified Benchmarks
 
-Average throughput with strict lossless speculative decoding (256/256 exact greedy parity). See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for long-context (32K–256K), per-prompt, multi-session batching, tokenizer/loader, and Native AMD Runtime microbenchmarks.
+Average throughput with strict lossless speculative decoding (256/256 generated tokens matched). See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for long-context (32K–256K), per-prompt, multi-session batching, tokenizer/loader, and Native AMD Runtime microbenchmarks.
 
 | Model (Quantization) | Setup | Prefill 16K (tok/s) | Decode avg (tok/s) |
 | :--- | :--- | ---: | ---: |
@@ -62,7 +62,7 @@ cmake --build build -j16
 
 ## Usage Examples
 
-### 1. OpenAI-Compatible Chat + Vision Server (DFlash2 + Japanese Filter + 128K INT8 KV)
+### 1. OpenAI-Compatible Chat + Vision Server (DFlash2 + Chinese Token Suppression + 128K INT8 KV)
 ```bash
 ./build/uka \
   --model /path/to/models/UD-Q4_K_XL \
@@ -125,7 +125,7 @@ DRY_RUN=1 scripts/prefix_hierarchy_gpu_verify.sh \
 ## Notes & Disclaimers
 
 ### Drafter Weights Used in Benchmarks
-- This repository contains **inference engine source code only**; model and drafter weights are not bundled, and each external model remains subject to its own license.
+- Model and drafter weights are not bundled in this repository, and each external model remains subject to its own license.
 - Some 125B speculative decoding benchmarks use an **unpublished custom DFlash2 drafter** based on [`san-digital/Qwen3.8-Flash-Next-DFlash2`](https://huggingface.co/san-digital/Qwen3.8-Flash-Next-DFlash2), further distilled on Japanese, coding, and general distributions to improve alignment and acceptance rate with EXL3-quantized target models.
 - In internal benchmarks, this custom drafter achieved roughly **+5–6% average** throughput over the public drafter, though the gain varies with prompt content and context length.
 - Under all tested conditions, greedy output matches the same quantized target model without speculative decoding bit-for-bit. When using public drafter weights, acceptance length and `tok/s` may differ from the published numbers.
@@ -137,7 +137,7 @@ DRY_RUN=1 scripts/prefix_hierarchy_gpu_verify.sh \
 - This is a personal hobby and research/development project exploring fast LLM inference on AMD GPUs. Published numbers are measurements from a specific test setup and do not guarantee performance, behavior, or compatibility on other environments.
 
 ### HTTP Server Security Notice
-- The built-in HTTP server (`--server`) is intended for **local development and trusted LAN use only** (default bind `127.0.0.1`, no authentication). Do **not** expose it directly to the public internet.
+- The built-in HTTP server (`--serve`) is intended for **local development and trusted LAN use only** (default bind `127.0.0.1`, no authentication). Do **not** expose it directly to the public internet.
 
 ### Benchmark Scripts (`gpu-run` Wrapper)
 - Some helper scripts under `scripts/` and `tools/` invoke `gpu-run`, a GPU lease wrapper used in the development environment. On standard environments, run the underlying `./build/uka ...` or `ctest` commands directly without `gpu-run`.
