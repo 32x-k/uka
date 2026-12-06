@@ -126,7 +126,7 @@ DRY_RUN=1 scripts/prefix_hierarchy_gpu_verify.sh \
 
 ### Drafter Weights Used in Benchmarks
 - This repository contains **engine code only**; model and drafter weights are not included.
-- Some published 125B speculative decoding benchmarks use an **unpublished custom fine-tuned DFlash2 drafter** (further distilled from the 125B target on Japanese, coding, and general long-form distributions for ~200K steps, yielding roughly **+5–6% average / +6–12% Japanese** decode throughput over the stock public DFlash2 checkpoint while keeping 100% bit-exact greedy target parity).
+- Some published 125B speculative decoding benchmarks use an **unpublished custom fine-tuned DFlash2 drafter** based on [`san-digital/Qwen3.8-Flash-Next-DFlash2`](https://huggingface.co/san-digital/Qwen3.8-Flash-Next-DFlash2) (further distilled from the 125B target on Japanese, coding, and general long-form distributions for ~200K steps, yielding roughly **+5–6% average / +6–12% Japanese** decode throughput over the stock public DFlash2 checkpoint while keeping 100% bit-exact greedy target parity).
 - With public DFlash2 weights, exact acceptance length and `tok/s` will differ, though lossless greedy output parity is identical.
 
 ### HTTP Server Security Notice

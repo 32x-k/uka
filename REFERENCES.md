@@ -18,7 +18,8 @@ UKA implements and adapts ideas from the following papers, technical specificati
 - **Medusa: Simple LLM Inference Acceleration Framework with Multiple Decoding Heads** (Cai et al., 2024)  
   https://arxiv.org/abs/2401.10774
 - **DFlash / DFlash2** (Diffusion/Block-Draft Speculative Decoding for Qwen3.5 / Qwen4)  
-  https://huggingface.co/z-lab
+  - https://huggingface.co/z-lab
+  - Japanese/CJK/Code DFlash2 base checkpoint: https://huggingface.co/san-digital/Qwen3.8-Flash-Next-DFlash2
 
 ## Model Architectures (Hybrid Attention / Linear Attention / MoE / RoPE)
 - **Gated Delta Networks: Improving Mamba2 with Delta Rule** (Yang et al., 2024) — GDN (Gated DeltaNet)  
