@@ -40,7 +40,7 @@ for arch in gfx1201 gfx1151; do
   if (( result == 0 )) && grep -qx 'result=pass' "$report"; then
     cases=$(sed -n 's/^passed_cases=//p' "$report")
     echo "$arch parity=pass cases=$cases report=$report" | tee -a "$summary"
-    sed -n '/^case=/,/^parity=pass$/p' "$report" | sed -n 's/^case=/  case=/p; s/^hip_sha256=/  hip_sha256=/p; s/^native_sha256=/  native_sha256=/p' | tee -a "$summary"
+    grep -E '^(case|hip_sha256|native_sha256|hip_post_sha256|parity|post_hip_control)=' "$report" | sed 's/^/  /' | tee -a "$summary"
   else
     echo "$arch parity=fail rc=$result log=$log report=$report" | tee -a "$summary"
     rc=1

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -19,10 +20,14 @@
 #include <memory>
 #include <openssl/sha.h>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -534,6 +539,199 @@ size_t output_size(const Fixture &fixture) {
   return total;
 }
 
+enum class WorkerBackend { hip_pre, native, hip_post };
+
+std::string_view worker_prefix(WorkerBackend backend) {
+  switch (backend) {
+  case WorkerBackend::hip_pre:
+    return "hip-pre";
+  case WorkerBackend::native:
+    return "native";
+  case WorkerBackend::hip_post:
+    return "hip-post";
+  }
+  throw std::logic_error("unknown worker backend");
+}
+
+void write_bytes_file(const std::filesystem::path &path, const Bytes &bytes) {
+  std::ofstream output(path, std::ios::binary | std::ios::trunc);
+  output.exceptions(std::ios::failbit | std::ios::badbit);
+  output.write(reinterpret_cast<const char *>(bytes.data()),
+               std::streamsize(bytes.size()));
+}
+
+void write_backend_results(const std::filesystem::path &directory,
+                           const std::string &prefix,
+                           std::span<const PreparedCase> cases,
+                           const std::vector<RunResult> &results) {
+  require(cases.size() == results.size(), "worker result count mismatch");
+  std::ofstream index(directory / (prefix + ".txt"), std::ios::trunc);
+  index.exceptions(std::ios::failbit | std::ios::badbit);
+  for (size_t i = 0; i < results.size(); ++i) {
+    Bytes joined;
+    for (const auto &output : results[i].outputs)
+      joined.insert(joined.end(), output.begin(), output.end());
+    write_bytes_file(directory / (prefix + "." + cases[i].fixture.name + ".bin"),
+                     joined);
+    index << "case=" << cases[i].fixture.name << "\n"
+          << "sha256=" << results[i].sha256 << "\n"
+          << "us_per_launch=" << std::fixed << std::setprecision(6)
+          << results[i].microseconds_per_launch << "\n"
+          << "output_bytes=" << joined.size() << "\n";
+  }
+}
+
+std::vector<RunResult> read_backend_results(
+    const std::filesystem::path &directory, const std::string &prefix,
+    const std::vector<PreparedCase> &cases) {
+  std::ifstream index(directory / (prefix + ".txt"));
+  require(bool(index), "missing worker result index for " + prefix);
+  std::vector<RunResult> results;
+  results.reserve(cases.size());
+  for (const auto &test : cases) {
+    auto field = [&](std::string_view expected) {
+      std::string line;
+      require(bool(std::getline(index, line)),
+              "truncated worker result index for " + prefix);
+      require(line.rfind(std::string(expected), 0) == 0,
+              "malformed worker result index for " + prefix);
+      return line.substr(expected.size());
+    };
+    require(field("case=") == test.fixture.name,
+            "worker result order mismatch for " + prefix);
+    const std::string sha = field("sha256=");
+    const std::string timing_text = field("us_per_launch=");
+    const std::string bytes_text = field("output_bytes=");
+    size_t end = 0;
+    const double timing = std::stod(timing_text, &end);
+    require(end == timing_text.size(), "invalid worker timing for " + prefix);
+    end = 0;
+    const size_t byte_count = std::stoull(bytes_text, &end);
+    require(end == bytes_text.size(), "invalid worker byte count for " + prefix);
+    const auto raw = read_binary(
+        directory / (prefix + "." + test.fixture.name + ".bin"));
+    require(raw.size() == byte_count && byte_count == output_size(test.fixture),
+            "worker output byte count mismatch for " + prefix);
+    RunResult result;
+    size_t offset = 0;
+    for (const auto &buffer : test.fixture.buffers) {
+      if (!buffer.output)
+        continue;
+      Bytes output(buffer.initial.size());
+      std::memcpy(output.data(), raw.data() + offset, output.size());
+      offset += output.size();
+      result.outputs.push_back(std::move(output));
+    }
+    require(offset == raw.size(), "worker output split mismatch for " + prefix);
+    result.sha256 = sha256_hex(output_bytes(result.outputs));
+    require(result.sha256 == sha, "worker output digest mismatch for " + prefix);
+    result.microseconds_per_launch = timing;
+    results.push_back(std::move(result));
+  }
+  std::string extra;
+  require(!(index >> extra), "trailing worker result data for " + prefix);
+  return results;
+}
+
+void execute_worker(WorkerBackend backend, std::string_view arch,
+                    const PreparedSuite &suite,
+                    const std::filesystem::path &directory,
+                    unsigned iterations) {
+  const std::string prefix(worker_prefix(backend));
+  std::vector<RunResult> results;
+  if (backend == WorkerBackend::native) {
+    uka::amd::Recorder recorder;
+    const auto target = arch == "gfx1151" ? 110501u : 120001u;
+    const auto node = uka::amd::find_native_node(
+        target, "/sys/class/kfd/kfd/topology/nodes");
+    uka::amd::NativeDevice device(node, recorder);
+    uka::amd::NativeQueue queue(device, 8);
+    for (const auto &test : suite.cases) {
+      std::cerr << prefix << " begin case=" << test.fixture.name << "\n"
+                << std::flush;
+      results.push_back(run_native_case(test, device, queue, iterations));
+      write_backend_results(
+          directory, prefix,
+          std::span<const PreparedCase>(suite.cases.data(), results.size()),
+          results);
+      std::cerr << prefix << " end case=" << test.fixture.name << "\n"
+                << std::flush;
+    }
+    return;
+  }
+
+  select_device(arch);
+  for (const auto &test : suite.cases) {
+    std::cerr << prefix << " begin case=" << test.fixture.name << "\n"
+              << std::flush;
+    results.push_back(run_hip_case(test, iterations));
+    write_backend_results(
+        directory, prefix,
+        std::span<const PreparedCase>(suite.cases.data(), results.size()),
+        results);
+    std::cerr << prefix << " end case=" << test.fixture.name << "\n"
+              << std::flush;
+  }
+}
+
+void fork_worker(WorkerBackend backend, std::string_view arch,
+                 const PreparedSuite &suite,
+                 const std::filesystem::path &directory, unsigned iterations) {
+  const pid_t pid = fork();
+  if (pid < 0)
+    throw std::system_error(errno, std::generic_category(), "fork worker");
+  if (pid == 0) {
+    try {
+      execute_worker(backend, arch, suite, directory, iterations);
+    } catch (const std::exception &error) {
+      std::cerr << worker_prefix(backend) << " worker error: " << error.what()
+                << "\n"
+                << std::flush;
+      _exit(1);
+    } catch (...) {
+      std::cerr << worker_prefix(backend) << " worker error: unknown\n"
+                << std::flush;
+      _exit(1);
+    }
+    _exit(0);
+  }
+
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0) {
+    if (errno == EINTR)
+      continue;
+    throw std::system_error(errno, std::generic_category(), "wait worker");
+  }
+  if (WIFEXITED(status) && WEXITSTATUS(status) == 0)
+    return;
+  std::string detail = "status " + std::to_string(status);
+  if (WIFEXITED(status))
+    detail = "exit " + std::to_string(WEXITSTATUS(status));
+  else if (WIFSIGNALED(status))
+    detail = "signal " + std::to_string(WTERMSIG(status));
+  throw std::runtime_error(std::string(worker_prefix(backend)) +
+                           " worker failed: " + detail);
+}
+
+struct WorkerOutcome {
+  std::vector<RunResult> results;
+  std::string error;
+  bool passed() const { return error.empty(); }
+};
+
+WorkerOutcome run_backend_isolated(WorkerBackend backend, std::string_view arch,
+                                   const PreparedSuite &suite,
+                                   const std::filesystem::path &directory,
+                                   unsigned iterations) {
+  const std::string prefix(worker_prefix(backend));
+  try {
+    fork_worker(backend, arch, suite, directory, iterations);
+    return {read_backend_results(directory, prefix, suite.cases), {}};
+  } catch (const std::exception &error) {
+    return {{}, error.what()};
+  }
+}
+
 int self_test(const std::optional<std::filesystem::path> &manifest_path) {
   const auto first = make_fixtures();
   const auto second = make_fixtures();
@@ -584,47 +782,86 @@ int run_gpu(std::string_view arch, const std::filesystem::path &manifest_path,
   require(iterations > 0, "iterations must be positive");
   const auto manifest = read_manifest(manifest_path);
   auto suite = prepare_suite(manifest, arch);
-  select_device(arch);
-
-  uka::amd::Recorder recorder;
-  const auto target = arch == "gfx1151" ? 110501u : 120001u;
-  const auto node = uka::amd::find_native_node(
-      target, "/sys/class/kfd/kfd/topology/nodes");
-  uka::amd::NativeDevice device(node, recorder);
-  uka::amd::NativeQueue queue(device, 8);
+  std::filesystem::path worker_dir = report_path;
+  worker_dir += ".workers";
+  std::filesystem::create_directories(worker_dir);
 
   std::ostringstream report;
-  report << "UKA_P4_KERNEL_PARITY_V1\n"
+  report << "UKA_P4_KERNEL_PARITY_V2\n"
          << "arch=" << arch << "\n"
          << "iterations=" << iterations << "\n"
          << "cases=" << suite.cases.size() << "\n";
+
+  const auto pre = run_backend_isolated(WorkerBackend::hip_pre, arch, suite,
+                                        worker_dir, iterations);
+  WorkerOutcome native{{}, "not run"};
+  WorkerOutcome post{{}, "not run"};
+  if (pre.passed()) {
+    native = run_backend_isolated(WorkerBackend::native, arch, suite,
+                                  worker_dir, iterations);
+    post = run_backend_isolated(WorkerBackend::hip_post, arch, suite,
+                                worker_dir, iterations);
+  }
+
+  report << "pre_hip_worker=" << (pre.passed() ? "pass" : "FAIL") << "\n"
+         << "native_worker=" << (native.passed() ? "pass" : "FAIL") << "\n"
+         << "post_hip_worker=" << (post.passed() ? "pass" : "FAIL") << "\n";
+  if (!pre.passed())
+    report << "pre_hip_error=" << pre.error << "\n";
+  if (!native.passed())
+    report << "native_error=" << native.error << "\n";
+  if (!post.passed())
+    report << "post_hip_error=" << post.error << "\n";
+
+  const auto write_report = [&] {
+    std::ofstream output(report_path);
+    output.exceptions(std::ios::failbit | std::ios::badbit);
+    output << report.str();
+  };
+
+  if (!pre.passed() || !native.passed() || !post.passed()) {
+    report << "passed_cases=0\nresult=FAIL\n";
+    write_report();
+    return 1;
+  }
+
   size_t passed = 0;
-  for (const auto &test : suite.cases) {
-    const auto hip = run_hip_case(test, iterations);
-    const auto native = run_native_case(test, device, queue, iterations);
-    const bool same = hip.outputs == native.outputs && hip.sha256 == native.sha256;
+  for (size_t i = 0; i < suite.cases.size(); ++i) {
+    const auto &test = suite.cases[i];
+    const auto &hip = pre.results[i];
+    const auto &native_result = native.results[i];
+    const auto &hip_post = post.results[i];
+    const bool hip_native_same =
+        hip.outputs == native_result.outputs &&
+        hip.sha256 == native_result.sha256;
+    const bool post_control_same = hip.outputs == hip_post.outputs &&
+                                   hip.sha256 == hip_post.sha256;
+    const bool same = hip_native_same && post_control_same;
     passed += same;
     report << "case=" << test.fixture.name << "\n"
            << "kernel=" << test.metadata->name << "\n"
            << "output_bytes=" << output_size(test.fixture) << "\n"
            << "hip_sha256=" << hip.sha256 << "\n"
-           << "native_sha256=" << native.sha256 << "\n"
+           << "native_sha256=" << native_result.sha256 << "\n"
+           << "hip_post_sha256=" << hip_post.sha256 << "\n"
            << "hip_us_per_launch=" << std::fixed << std::setprecision(3)
            << hip.microseconds_per_launch << "\n"
            << "native_us_per_launch=" << std::fixed << std::setprecision(3)
-           << native.microseconds_per_launch << "\n"
-           << "parity=" << (same ? "pass" : "FAIL") << "\n";
+           << native_result.microseconds_per_launch << "\n"
+           << "hip_post_us_per_launch=" << std::fixed << std::setprecision(3)
+           << hip_post.microseconds_per_launch << "\n"
+           << "parity=" << (hip_native_same ? "pass" : "FAIL") << "\n"
+           << "post_hip_control=" << (post_control_same ? "pass" : "FAIL")
+           << "\n";
     std::cout << arch << " " << test.fixture.name << " hip=" << hip.sha256
-              << " native=" << native.sha256 << " parity="
-              << (same ? "pass" : "FAIL") << "\n";
-    if (!same)
-      break;
+              << " native=" << native_result.sha256
+              << " post=" << hip_post.sha256 << " parity="
+              << (hip_native_same ? "pass" : "FAIL") << " post_control="
+              << (post_control_same ? "pass" : "FAIL") << "\n";
   }
   report << "passed_cases=" << passed << "\n"
          << "result=" << (passed == suite.cases.size() ? "pass" : "FAIL") << "\n";
-  std::ofstream output(report_path);
-  output.exceptions(std::ios::failbit | std::ios::badbit);
-  output << report.str();
+  write_report();
   return passed == suite.cases.size() ? 0 : 1;
 }
 
