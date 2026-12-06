@@ -130,6 +130,9 @@ DRY_RUN=1 scripts/prefix_hierarchy_gpu_verify.sh \
 - In internal benchmarks, this custom drafter achieved roughly **+5–6% average** throughput over the public drafter, though the gain varies with prompt content and context length.
 - Under all tested conditions, greedy output matches the same quantized target model without speculative decoding bit-for-bit. When using public drafter weights, acceptance length and `tok/s` may differ from the published numbers.
 
+### Definition of "Strict Lossless"
+- In this repository, **strict lossless** means that speculative decoding, prefix cache reuse, and kernel/runtime optimizations produce **100% bit-exact identical greedy (`temp=0`) token ID sequences** compared to running the **same quantized target model** without those optimizations. It does not mean lossless relative to the unquantized FP16/BF16 base weights.
+
 ### About This Project
 - This is a personal hobby and research/development project exploring fast LLM inference on AMD GPUs. Published numbers are measurements from a specific test setup and do not guarantee performance, behavior, or compatibility on other environments.
 
