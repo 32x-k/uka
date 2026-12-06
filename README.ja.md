@@ -64,6 +64,31 @@ uka はデュアル AMD GPU ワークステーション向けに設計した外�
 | **短文 DFlash2 Decode**（Rust Burst-15 / 日本語 `--ban-zh`） | **61.71 / 58.98 tok/s** |
 | **Vision Encode**（`1414×2000 → 640×896`、560 トークン） | **621.6 ms** |
 
+### Vemloir 125B EXL3 4.05bpw H8 + Native `NG8` PLE（R9700 + 8060S）
+
+| 項目 | 速度・レイテンシ |
+| :--- | :--- |
+| **短〜中コンテキスト Speculative Decode**（4bpw EVICT LUT、256/256 一致） | EN **58.49** / JP **50.14** / CODE **68.65** / 平均 **59.09 tok/s** |
+| **4K / 16K Prefill**（mixed-rate grouped WMMA） | **802.1 / 761.4 tok/s** |
+| **32K / 64K / 128K 長文**（`hot=180`、`--kv-int8`、Tree-8） | Prefill **643.6 / 641.7 / 637.6** · Decode **45.25 / 45.08 / 44.32 tok/s** |
+| **256K 超長文**（`262,144` 上限、`hot=160`、`--kv-int8`、Tree-8） | Prefill **625.9 tok/s** · Decode **36.17 tok/s**（VRAM 29.53 GiB） |
+
+### Qwen4-35B-A3B（`UD-Q4_K_M`、R9700 単機・全エキスパート常駐）
+
+| 項目 | 速度・レイテンシ |
+| :--- | :--- |
+| **4K / 16K Prefill**（未使用 D2H 削除後） | **976.7 / 971.1 tok/s** |
+| **Plain Decode** | **94.6 tok/s** |
+| **DFlash2 Adaptive Tree**（`P3` 重み再利用＋`P3-C` GDN Commit、256/256 一致） | **122.92 tok/s**（EN）＋ **`P3-C` 中央値 +5.22%**（+1.55〜+11.95 tok/s） |
+
+### マルチセッションバッチ & Native AMD Runtime（単体ベンチ）
+
+| 項目 | 速度・レイテンシ |
+| :--- | :--- |
+| **マルチセッション（`B=4`、125B EXL3）** | Plain **77.32 tok/s**（+65.3%）· HTTP E2E **61.89 tok/s**（完全一致） |
+| **Native AMD Runtime P2（HCQ、HIP/ROCr 依存 0）** | CPU 投入 **0.36 / 0.44 µs** · 8060S E2E **8.34 µs**（HIP prebuilt graph 比 **2.3×**） |
+| **Native AMD Runtime P3（Cross-GPU SDMA 16 KiB、依存 0）** | 8060S → R9700 **30.10 µs**（HIP 57.35 µs 比 **1.91×**、6/6 SHA-256 一致） |
+
 ## 導入方法
 
 ROCm（`/opt/rocm/bin/hipcc`）、CMake、Ninja、OpenSSL の開発ライブラリを備えた環境で次のコマンドを実行してビルドします。
@@ -83,7 +108,7 @@ cmake --build build -j16
   --mmproj /path/to/models/mmproj-Qwen3.8-Flash-Next-BF16.gguf \
   --dflash2 /path/to/models/dflash2 --dflash2-drafts 15 \
   --ban-zh --kv-int8 --hot-experts 150 --max-seq 131072 \
-  --serve 0.0.0.0:8080
+  --serve 127.0.0.1:8080
 ```
 
 HTTP バッチングは `--max-batch-size 4`（または `UKA_HTTP_MAX_BATCH=4`。1〜4、既定 1）で有効化します。1 では従来どおり直列の単一リクエストサーバーです。バッチング有効時も、同時実行が 1 件だけのリクエストは従来の単一リクエスト decode 経路（speculative decoding 有効時も同じ）を使います。同時実行される greedy な EXL3/INT8-KV リクエストは独立スロットへ prefill され、`forward_batch_plain` でまとめて decode されます。host sampling が必要なリクエストはバッチせず直列化するため、sampling パラメータはリクエストごとに独立して正確に保たれます。

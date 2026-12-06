@@ -88,6 +88,31 @@ With `UKA_PREFIX_CHECKPOINT=1`, exact-prefix recurrent checkpoint reuse was stri
 | **Short DFlash2 Decode** (Rust Burst-15 / JA `--ban-zh`) | **61.71 / 58.98 tok/s** |
 | **Vision Encode** (`1414×2000 → 640×896`, 560 tokens) | **621.6 ms** |
 
+### Vemloir 125B EXL3 4.05bpw H8 + Native `NG8` PLE (R9700 + 8060S)
+
+| Benchmark | Speed / Latency |
+| :--- | :--- |
+| **Short/Mid Speculative Decode** (Calibrated 4bpw EVICT LUT, 256/256 exact) | EN **58.49** / JP **50.14** / CODE **68.65** / Mean **59.09 tok/s** |
+| **4K / 16K Prefill** (Mixed-rate grouped WMMA) | **802.1 / 761.4 tok/s** |
+| **32K / 64K / 128K Long-Context** (`hot=180`, `--kv-int8`, Tree-8) | Prefill **643.6 / 641.7 / 637.6** · Decode **45.25 / 45.08 / 44.32 tok/s** |
+| **256K Long-Context** (`262,144` max, `hot=160`, `--kv-int8`, Tree-8) | Prefill **625.9 tok/s** · Decode **36.17 tok/s** (VRAM 29.53 GiB) |
+
+### Qwen4-35B-A3B (`UD-Q4_K_M`, Single R9700 All-Expert Resident)
+
+| Benchmark | Speed / Latency |
+| :--- | :--- |
+| **4K / 16K Prefill** (`prefill-35b-d2h-elide`) | **976.7 / 971.1 tok/s** |
+| **Plain Decode** | **94.6 tok/s** |
+| **DFlash2 Adaptive Tree** (`P3` Q5_K/IQ4_XS reuse + `P3-C` GDN Commit, 256/256 exact) | **122.92 tok/s** (EN) + **`P3-C` +5.22% median** (+1.55 to +11.95 tok/s) |
+
+### Multi-Session Batching & Native AMD Runtime (Standalone)
+
+| Benchmark | Speed / Latency |
+| :--- | :--- |
+| **Multi-Session Batching (`B=4`, 125B EXL3)** | Plain **77.32 tok/s** (+65.3%) · HTTP E2E **61.89 tok/s** (100% exact) |
+| **Native AMD Runtime P2 (HCQ Replay, 0 HIP/ROCr deps)** | CPU submit **0.36 / 0.44 µs** · 8060S E2E **8.34 µs** (**2.3×** vs HIP prebuilt graph) |
+| **Native AMD Runtime P3 (Cross-GPU SDMA 16 KiB, 0 HIP/ROCr deps)** | 8060S → R9700 **30.10 µs** (**1.91×** vs HIP 57.35 µs, 6/6 SHA-256 exact) |
+
 ---
 
 ## Build
@@ -110,7 +135,7 @@ cmake --build build -j16
   --mmproj /path/to/models/mmproj-Qwen3.8-Flash-Next-BF16.gguf \
   --dflash2 /path/to/models/dflash2 --dflash2-drafts 15 \
   --ban-zh --kv-int8 --hot-experts 150 --max-seq 131072 \
-  --serve 0.0.0.0:8080
+  --serve 127.0.0.1:8080
 ```
 
 HTTP batching is opt-in with `--max-batch-size 4` (or `UKA_HTTP_MAX_BATCH=4`; valid range 1–4, default 1). A value of 1 preserves the serialized single-request server. With batching enabled, an isolated request still uses the normal single-request decode path (including speculative decoding when configured). Concurrent greedy EXL3/INT8-KV requests are prefilled into independent slots and decoded together with `forward_batch_plain`; sampling requests that need host sampling are serialized rather than batched, so their parameters remain independent and exact.
