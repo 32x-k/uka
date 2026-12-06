@@ -11,7 +11,7 @@
 # token IDs byte-exactly and writes aggregate-report.md / aggregate.json.
 #
 # This script never updates baselines and never passes --write-baseline or
-# --i-am-human.  Artifacts default to /path/to/work/cascade-ep-microbatch.
+# --i-am-human.  Artifacts default to ${UKA_WORK_DIR:-./work}/cascade-ep-microbatch.
 # CPU-side syntax/plan check (does not touch the GPU):
 #   DRY_RUN=1 ./scripts/cascade_ep_microbatch_gpu.sh
 
@@ -20,9 +20,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-BUILD_DIR=${BUILD_DIR:-/path/to/work/cascade-ep-microbatch/build-hip}
+BUILD_DIR=${BUILD_DIR:-${UKA_WORK_DIR:-./work}/cascade-ep-microbatch/build-hip}
 UKA_BIN=${UKA_BIN:-$BUILD_DIR/uka}
-OUT_ROOT=${OUT_ROOT:-/path/to/work/cascade-ep-microbatch/cascade-gpu-validation}
+OUT_ROOT=${OUT_ROOT:-${UKA_WORK_DIR:-./work}/cascade-ep-microbatch/cascade-gpu-validation}
 MODEL=${MODEL:-$HOME/models/UD-Q4_K_XL}
 EXL3=${EXL3:-$HOME/models/Qwen3.8-Flash-Next-exl3}
 REPS=${REPS:-3}

@@ -163,7 +163,7 @@ exl3-repack-test: PASS (32 cases: inverse byte equality + direct decode bitwise 
 
 ## 6. クリーンビルドと既存 CPU テスト
 
-`/path/to/work/exl3-offline-repack/build` で build directory を削除してから、`-DCMAKE_CXX_COMPILER=/opt/rocm/bin/hipcc` 付きで再 configure し、全 115 target を Ninja build した。最終結果は `build_rc=0`、`warning:` 0 行、`error:` 0 行である。
+一時ビルドディレクトリで build directory を削除してから、`-DCMAKE_CXX_COMPILER=/opt/rocm/bin/hipcc` 付きで再 configure し、全 115 target を Ninja build した。最終結果は `build_rc=0`、`warning:` 0 行、`error:` 0 行である。
 
 warning 0 にするため、本題と独立な既存 warning も最小修正した。
 

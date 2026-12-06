@@ -5,10 +5,10 @@
 # Required env:
 #   EXL3_DIR      path to Qwen3.8-Flash-Next EXL3 checkpoint
 # Optional env:
-#   BASELINE_BIN  default-off build (default: /path/to/work/rdna4-temporal-cache/build-baseline/uka)
-#   NT_BIN        NT-hint build   (default: /path/to/work/rdna4-temporal-cache/build-nt/uka)
+#   BASELINE_BIN  default-off build (default: ./build-baseline/uka)
+#   NT_BIN        NT-hint build   (default: ./build-nt/uka)
 #   MODEL_DIR     GGUF directory  (default: $HOME/models/UD-Q4_K_XL)
-#   OUT_DIR       report root     (default: /path/to/work/rdna4-temporal-cache/nt-strict-bench)
+#   OUT_DIR       report root     (default: ./work/nt-strict-bench)
 #   DECODE_REPS   decode repetitions per prompt (default: 3)
 #   PREFILL_REPS  prefill repetitions per prompt (default: 2)
 #   HOT_EXPERTS   hot-expert slots (default: 400)
@@ -19,10 +19,10 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BASELINE_BIN="${BASELINE_BIN:-/path/to/work/rdna4-temporal-cache/build-baseline/uka}"
-NT_BIN="${NT_BIN:-/path/to/work/rdna4-temporal-cache/build-nt/uka}"
+BASELINE_BIN="${BASELINE_BIN:-./build-baseline/uka}"
+NT_BIN="${NT_BIN:-./build-nt/uka}"
 MODEL_DIR="${MODEL_DIR:-$HOME/models/UD-Q4_K_XL}"
-OUT_DIR="${OUT_DIR:-/path/to/work/rdna4-temporal-cache/nt-strict-bench}"
+OUT_DIR="${OUT_DIR:-./work/nt-strict-bench}"
 EXL3_DIR="${EXL3_DIR:-}"
 DECODE_REPS="${DECODE_REPS:-3}"
 PREFILL_REPS="${PREFILL_REPS:-2}"

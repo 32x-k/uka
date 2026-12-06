@@ -10,9 +10,9 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-BUILD_DIR=${BUILD_DIR:-/path/to/work/dflash2-a4-jp-graft/build}
+BUILD_DIR=${BUILD_DIR:-./build}
 UKA_BIN=${UKA_BIN:-$BUILD_DIR/uka}
-OUT_ROOT=${OUT_ROOT:-/path/to/work/dflash2-a4-jp-graft/a4b-gpu-validation}
+OUT_ROOT=${OUT_ROOT:-./work/a4b-gpu-validation}
 MODEL=${MODEL:-$HOME/models/UD-Q4_K_XL}
 EXL3=${EXL3:-$HOME/models/Qwen3.8-Flash-Next-exl3}
 DFLASH2=${DFLASH2:-$HOME/models/dflash2}

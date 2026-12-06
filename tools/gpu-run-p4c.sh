@@ -2,12 +2,12 @@
 set -u
 
 # Run from the P4 worktree under an all-GPU lease:
-# gpu-run all -- /path/to/work/native-gpu-runtime/p4/gpu-run-p4c.sh
+# gpu-run all -- ./tools/gpu-run-p4c.sh
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 if [[ -x "$script_dir/build-hip/uka-p4-kernel-parity" ]]; then
   artifacts="$script_dir"
 else
-  artifacts=${P4_DIR:-/path/to/work/native-gpu-runtime/p4}
+  artifacts=${P4_DIR:-./work/native-gpu-runtime-p4}
 fi
 
 binary=${P4C_PARITY_BIN:-$artifacts/build-hip/uka-p4-kernel-parity}

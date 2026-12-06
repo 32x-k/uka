@@ -15,7 +15,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-ARTIFACTS = Path(os.environ.get("UKA_E2E_ARTIFACTS", "/path/to/work/multi-session-http"))
+ARTIFACTS = Path(os.environ.get("UKA_E2E_ARTIFACTS", "./work/multi-session-http"))
 MODEL = os.environ.get("UKA_E2E_MODEL", str(Path.home() / "models" / "UD-Q4_K_XL"))
 EXL3 = os.environ.get("UKA_E2E_EXL3", str(Path.home() / "models" / "Qwen3.8-Flash-Next-exl3"))
 BINARY = os.environ.get("UKA_E2E_BINARY", str(ROOT / "build-hip" / "uka"))
