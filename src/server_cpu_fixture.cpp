@@ -9,6 +9,12 @@
 
 namespace uka {
 
+// Friend seam declared in vision.hpp: the fixture can accept syntactically
+// valid image data URIs without touching the GPU-backed encoder.
+struct VisionEncoderTestAccess {
+    static void mark_configured(VisionEncoder& v) { v.configured_ = true; }
+};
+
 // The HTTP server and tokenizer are real. Keep model execution off the GPU
 // and expose exactly the token IDs handed to prefill.
 UkaEngine::~UkaEngine() = default;
@@ -101,8 +107,12 @@ bool UkaEngine::forward_batch_plain(const std::vector<BatchReq>& requests,
 }
 bool UkaEngine::save_checkpoint(const std::string&, std::string&, int32_t, bool, bool) { std::abort(); }
 bool UkaEngine::speculative_step(int32_t, std::vector<int32_t>&, int&, int&, std::string&) { std::abort(); }
-bool VisionEncoder::encode_image_bytes(const uint8_t*, size_t, std::vector<float>&, int&, hipStream_t,
-                                      std::string&) { std::abort(); }
+bool VisionEncoder::encode_image_bytes(const uint8_t*, size_t, std::vector<float>& out_embeds,
+                                      int& out_n_tokens, hipStream_t, std::string&) {
+    out_n_tokens = 1;
+    out_embeds.assign(size_t(VisionEncoder::kProjDim), 0.0f);
+    return true;
+}
 bool VisionEncoder::encode_image_file(const std::string&, std::vector<float>&, int&, hipStream_t,
                                      std::string&) { std::abort(); }
 
@@ -138,8 +148,12 @@ int main(int argc, char** argv) {
         ids.insert(ids.end(), newline.begin(), newline.end());
     }
     uka::print_ids(ids);
+    if (const char* vision = std::getenv("UKA_FIXTURE_VISION"); vision && *vision) {
+        uka::VisionEncoderTestAccess::mark_configured(engine.vision());
+    }
     uka::ServerConfig cfg;
     cfg.host = "127.0.0.1";
+    if (const char* host = std::getenv("UKA_FIXTURE_BIND_HOST"); host && *host) cfg.host = host;
     cfg.port = std::atoi(argv[2]);
     if (const char* mb = std::getenv("UKA_HTTP_MAX_BATCH")) cfg.max_batch_size = std::atoi(mb);
     cfg.translate = uka::translate_config_from_env();
