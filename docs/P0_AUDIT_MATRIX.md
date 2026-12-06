@@ -1,6 +1,6 @@
 # 低バッチ推論 P0 実装差分と実測
 
-監査対象は `main` の `c3757bb`。統合仕様 `LOW_BATCH_RESEARCH_SPEC.md` の [1]〜[4] と追記を、対象コミットのコードと比較した。計測は Qwen3.8-Flash-Next-exl3、R9700（gfx1201）＋8060S（gfx1151）で実施した。結果の全行は [p0_profile_matrix.json](p0_profile_matrix.json) に収録した。
+監査対象は `main` の `c3757bb`。低バッチ推論の設計要件 [1]〜[4] を、対象コミットのコードと比較した。計測は Qwen3.8-Flash-Next-exl3、R9700（gfx1201）＋8060S（gfx1151）で実施した。結果の全行は [p0_profile_matrix.json](p0_profile_matrix.json) に収録した。
 
 ## 実装差分
 
