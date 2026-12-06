@@ -383,7 +383,7 @@ struct NativeQueue::Impl {
     if (!slot_count || slot_count > 64 ||
         !std::has_single_bit(ring_dwords) || ring_dwords < 1024 ||
         ring_dwords > (1u << 20) || ring_dwords * 4 % 4096 ||
-        publication_dwords < indirect_dwords || publication_dwords > 64 ||
+        publication_dwords < indirect_dwords || publication_dwords > 512 ||
         publication_dwords % 4 || publication_dwords >= ring_dwords)
       throw std::invalid_argument("unsupported queue geometry");
     ring = std::make_unique<Memory>(device, ring_dwords * 4,
@@ -430,8 +430,8 @@ struct NativeQueue::Impl {
                                                 KFD_IOC_EVENT_HW_EXCEPTION);
     doorbell.emplace(device->kfd.fd, args.doorbell_offset);
   }
-  volatile uint64_t &read_pointer() const {
-    return *reinterpret_cast<volatile uint64_t *>(control->va + 128);
+  volatile uint32_t &read_pointer() const {
+    return *reinterpret_cast<volatile uint32_t *>(control->va + 128);
   }
   volatile uint64_t &write_pointer() const {
     return *reinterpret_cast<volatile uint64_t *>(control->va + 56);
@@ -506,11 +506,26 @@ struct NativeQueue::Impl {
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
   }
+  void write_ring_dword(uint64_t &position, uint32_t value) {
+    reinterpret_cast<volatile uint32_t *>(
+        ring->va)[tinygrad_ref::ring_index(position++, ring_dwords)] = value;
+  }
+  void write_tail_nop(uint64_t &position, uint32_t count) {
+    if (!count)
+      return;
+    if (count == 1) {
+      write_ring_dword(position, 0xffff1002u);
+      return;
+    }
+    write_ring_dword(position, abi::packet3(0x10, count - 1));
+    for (uint32_t i = 1; i < count; ++i)
+      write_ring_dword(position, 0xffff1002u);
+  }
   void publish(size_t slot, uint32_t ib_dwords,
                std::chrono::steady_clock::time_point deadline) {
     wait_ring_space(deadline);
     const auto ib_va = slots[slot].ib->va;
-    std::array<uint32_t, 64> publication{};
+    std::array<uint32_t, 512> publication{};
     size_t words = 0;
     if (const uint32_t padding = publication_dwords - indirect_dwords) {
       publication[words++] = abi::packet3(0x10, padding - 1);
@@ -523,10 +538,10 @@ struct NativeQueue::Impl {
     if (words != publication_dwords)
       throw std::logic_error("invalid ring publication stride");
     uint64_t position = write;
+    write_tail_nop(position,
+                   ring_tail_padding(write, publication_dwords, ring_dwords));
     for (uint32_t i = 0; i < publication_dwords; ++i)
-      reinterpret_cast<volatile uint32_t *>(
-          ring->va)[tinygrad_ref::ring_index(position++, ring_dwords)] =
-          publication[i];
+      write_ring_dword(position, publication[i]);
     std::atomic_thread_fence(std::memory_order_seq_cst);
     write = position;
     write_pointer() = write;

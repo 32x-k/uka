@@ -6,14 +6,24 @@
 #include <optional>
 #include <stdexcept>
 namespace uka::amd {
+constexpr uint32_t ring_tail_padding(uint64_t write, uint32_t count,
+                                     uint32_t capacity) {
+  if (!std::has_single_bit(capacity) || !count || count >= capacity)
+    return UINT32_MAX;
+  const auto position = uint32_t(write & (capacity - 1));
+  return uint64_t(position) + count > capacity ? capacity - position : 0;
+}
 constexpr bool has_ring_space(uint64_t write, uint64_t read, uint32_t count,
                               uint32_t capacity) {
-  // CP reports a monotonically increasing dword index. Reserve one empty
-  // dword to distinguish a full ring from an empty one after address wrap.
-  if (!std::has_single_bit(capacity) || write < read || count >= capacity)
+  // WPTR is cumulative, while CP reports a modulo DWORD RPTR. Reserve one
+  // empty dword and include tail padding when a packet may not cross the end.
+  const auto tail = ring_tail_padding(write, count, capacity);
+  if (tail == UINT32_MAX)
     return false;
-  const auto used = write - read;
-  return used < capacity && count < capacity - used;
+  const auto w = uint32_t(write & (capacity - 1));
+  const auto r = uint32_t(read & (capacity - 1));
+  const auto available = (r + capacity - 1 - w) % capacity;
+  return uint64_t(count) + tail <= available;
 }
 // One producer per queue. Each slot owns an IB and its kernarg storage.
 // Reservation precedes publication; a failed publication discards the queue.

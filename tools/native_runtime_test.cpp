@@ -43,6 +43,11 @@ int main(int argc, char **argv) {
   static_assert(has_ring_space(9, 7, 5, 8));
   static_assert(has_ring_space(17, 15, 5, 8));
   static_assert(!has_ring_space(9, 7, 6, 8));
+  static_assert(has_ring_space(1024, 0, 64, 1024));
+  static_assert(!has_ring_space(1023, 0, 64, 1024));
+  static_assert(ring_tail_padding(13, 6, 16) == 3);
+  static_assert(!has_ring_space(13, 2, 6, 16));
+  static_assert(has_ring_space(13, 10, 6, 16));
   static_assert(abi::pm4(110501).release_event !=
                 abi::pm4(120001).release_event);
   FenceSlots<2> slots;

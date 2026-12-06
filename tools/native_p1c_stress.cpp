@@ -50,21 +50,25 @@ void write_report(const std::filesystem::path &path, const std::string &text) {
 }
 
 void ring_model_test(std::ostringstream &report) {
-  constexpr uint32_t capacity = 1024;
+  constexpr uint32_t capacity = 1024, stride = 60;
   std::vector<uint32_t> ring(capacity);
   uint64_t write = 0, read_absolute = 0;
   uint32_t read = 0;
+  bool used_tail_padding = false;
   while (write < capacity * 5) {
-    while (!has_ring_space(write, read_absolute, 64, capacity)) {
+    while (!has_ring_space(write, read, stride, capacity)) {
       require(ring[read] == uint32_t(read_absolute),
               "ring model overwritten an unconsumed dword");
       read = tinygrad_ref::ring_index(read + 1, capacity);
       ++read_absolute;
     }
-    for (uint32_t i = 0; i < 64; ++i)
+    const auto tail = ring_tail_padding(write, stride, capacity);
+    require(tail != UINT32_MAX, "ring model rejected a valid stride");
+    used_tail_padding |= tail != 0;
+    for (uint32_t i = 0; i < tail + stride; ++i)
       ring[tinygrad_ref::ring_index(write + i, capacity)] =
           uint32_t(write + i);
-    write += 64;
+    write += tail + stride;
   }
   while (read_absolute != write) {
     require(ring[read] == uint32_t(read_absolute),
@@ -73,6 +77,7 @@ void ring_model_test(std::ostringstream &report) {
     ++read_absolute;
   }
   require(write > capacity * 4, "ring model did not exceed four wraparounds");
+  require(used_tail_padding, "ring model did not exercise tail padding");
   report << "ring_model_capacity_dwords=" << capacity << "\n"
          << "ring_model_written_dwords=" << write << "\n"
          << "ring_model_wraparound=pass\n";
@@ -279,7 +284,7 @@ uint64_t parse_unsigned(const char *text, const char *name) {
   return value;
 }
 struct GpuOptions {
-  uint32_t cycles = 24, ring_dwords = 1024, lanes = 16;
+  uint32_t cycles = 24, ring_dwords = 1024, lanes = 32;
   std::string build = "unknown";
 };
 GpuOptions parse_options(int argc, char **argv, int first) {
@@ -344,10 +349,10 @@ int gpu_stress(std::string_view arch_name, const std::filesystem::path &hsaco,
   }
 
   uint64_t wrap_verified = 0, wrap_written = 0, wrap_dispatches = 0;
-  QueueStats final_stats{};
+  QueueStats wrap_stats{}, final_stats{};
   std::string bundle;
   {
-    NativeQueue queue(device, options.lanes, options.ring_dwords, 64);
+    NativeQueue queue(device, options.lanes, options.ring_dwords, 512);
     const auto start_write = queue.stats().write_pointer;
     wrap_dispatches = std::max(uint64_t(options.ring_dwords) / 16 + 1,
                                   uint64_t(options.lanes) * 2);
@@ -364,14 +369,14 @@ int gpu_stress(std::string_view arch_name, const std::filesystem::path &hsaco,
     for (uint32_t lane_index = 0; lane_index < options.lanes; ++lane_index)
       drain_lane(queue, lanes[lane_index], lane_index, wrap_verified);
     queue.wait_idle();
-    final_stats = queue.stats();
-    wrap_written = final_stats.write_pointer - start_write;
+    wrap_stats = queue.stats();
+    wrap_written = wrap_stats.write_pointer - start_write;
     require(wrap_written > uint64_t(options.ring_dwords) * 4,
             "persistent queue writes did not exceed four ring capacities");
     require(wrap_verified == wrap_dispatches,
             "not every wraparound dispatch output was verified exactly");
-    require(final_stats.submitted == wrap_dispatches &&
-                final_stats.completed == final_stats.submitted,
+    require(wrap_stats.submitted == wrap_dispatches &&
+                wrap_stats.completed == wrap_stats.submitted,
             "persistent queue fence accounting mismatch");
 
     const auto missing = queue.last_submitted() + 1;
@@ -380,7 +385,7 @@ int gpu_stress(std::string_view arch_name, const std::filesystem::path &hsaco,
     try {
       queue.wait(missing, std::chrono::milliseconds(25));
     } catch (const QueueTimeout &timeout) {
-      caught = timeout.fence == missing && timeout.completed == final_stats.completed;
+      caught = timeout.fence == missing && timeout.completed == wrap_stats.completed;
     }
     const auto elapsed = Clock::now() - before;
     require(caught, "unsubmitted fence did not produce a bounded QueueTimeout");
@@ -392,6 +397,10 @@ int gpu_stress(std::string_view arch_name, const std::filesystem::path &hsaco,
     queue.wait(recovery);
     verify_lane(lanes.front(), 0x20000000u, 0);
     ++wrap_verified;
+    final_stats = queue.stats();
+    require(final_stats.submitted == wrap_dispatches + 1 &&
+                final_stats.completed == final_stats.submitted,
+            "post-timeout recovery fence accounting mismatch");
 
     const auto snapshot = recorder.snapshot();
     require(snapshot.size() <= 256 && !snapshot.empty(),
@@ -415,7 +424,7 @@ int gpu_stress(std::string_view arch_name, const std::filesystem::path &hsaco,
     crash.read_pointer = queue.stats().read_pointer;
     crash.write_pointer = queue.stats().write_pointer;
     crash.completed = queue.stats().completed;
-    crash.pending_fence = missing;
+    crash.pending_fence = queue.last_submitted() + 1;
     crash.pending_pm4 = "unsubmitted diagnostic fence";
     crash.signals = "last submitted fence complete";
     bundle = crash_bundle(recorder, crash);
@@ -439,8 +448,11 @@ int gpu_stress(std::string_view arch_name, const std::filesystem::path &hsaco,
          << "queue_lifecycle_cycles=" << lifecycle_verified << "\n"
          << "queue_lifecycle=pass\n"
          << "ring_dwords=" << options.ring_dwords << "\n"
+         << "publication_stride_dwords=" << final_stats.publication_dwords << "\n"
          << "wrap_dispatches=" << wrap_dispatches << "\n"
          << "wrap_written_dwords=" << wrap_written << "\n"
+         << "ring_backpressure_waits=" << final_stats.ring_waits << "\n"
+         << "slot_backpressure_waits=" << final_stats.slot_waits << "\n"
          << "ring_capacity_multiple_times=pass\n"
          << "fence_retired_slot_reuse=pass\n"
          << "memory_visibility_dispatches=" << wrap_verified << "\n"
@@ -448,6 +460,7 @@ int gpu_stress(std::string_view arch_name, const std::filesystem::path &hsaco,
          << wrap_verified * uint64_t(sizeof(parity::Data)) << "\n"
          << "memory_visibility_domains=visible_vram_input,gtt_input,alternating_vram_gtt_output\n"
          << "memory_visibility=pass\n"
+         << "timeout_fence=" << wrap_dispatches + 1 << "\n"
          << "timeout_diagnostic=pass\n"
          << "post_timeout_recovery=pass\n"
          << "flight_recorder=pass\n"
