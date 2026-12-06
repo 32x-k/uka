@@ -4,8 +4,8 @@
 #   linear            greedy target baseline (parity reference)
 #   tree_base         DForkTree without the graft
 #   tree_jp_graft     DForkTree + UKA_TREE_JP_GRAFT=1
-# Artifacts stay under /path/to/work by default. This script does not
-# update baselines and never passes --write-baseline / --i-am-human.
+# Artifacts stay under the caller-selected output root by default. This script
+# does not update baselines and never passes --write-baseline / --i-am-human.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."

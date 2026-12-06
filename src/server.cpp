@@ -52,7 +52,6 @@ void send_http_json(int fd, int status, const char* status_text, const std::stri
         "HTTP/1.1 %d %s\r\n"
         "Content-Type: application/json; charset=utf-8\r\n"
         "Content-Length: %zu\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
         "Access-Control-Allow-Headers: *\r\n"
         "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
         "Connection: close\r\n\r\n",
@@ -149,6 +148,15 @@ std::vector<uint8_t> decode_base64(const std::string& in) {
         }
     }
     return out;
+}
+
+size_t inline_image_base64_payload_pos(const std::string& url) {
+    static constexpr char kPrefix[] = "data:image/";
+    constexpr size_t prefix_len = sizeof(kPrefix) - 1;
+    if (url.rfind(kPrefix, 0) != 0) return std::string::npos;
+    const size_t marker = url.find(";base64,", prefix_len);
+    if (marker == std::string::npos) return std::string::npos;
+    return marker + 8;
 }
 
 volatile sig_atomic_t g_stop_server = 0;
@@ -412,24 +420,21 @@ private:
                     append_text(part.text, part.recognize_thinking_tags);
                     continue;
                 }
+                const std::string& u = part.text;
+                const size_t payload_pos = inline_image_base64_payload_pos(u);
+                if (payload_pos == std::string::npos) {
+                    vis_err = "image_url must be an inline base64 data URI (data:image/...;base64,...)";
+                    break;
+                }
                 if (!engine_.has_vision()) {
                     vis_err = "Image input requires server started with --mmproj <path>";
                     break;
                 }
                 VisionInjection inj{};
-                bool ok = false;
-                const std::string& u = part.text;
-                const size_t b64_pos = u.find("base64,");
-                if (u.rfind("data:", 0) == 0 && b64_pos != std::string::npos) {
-                    auto raw = decode_base64(u.substr(b64_pos + 7));
-                    ok = engine_.vision().encode_image_bytes(
-                        raw.data(), raw.size(), inj.embeds, inj.n_tokens,
-                        engine_.runtime().primary_stream(), vis_err);
-                } else {
-                    ok = engine_.vision().encode_image_file(
-                        u, inj.embeds, inj.n_tokens,
-                        engine_.runtime().primary_stream(), vis_err);
-                }
+                auto raw = decode_base64(u.substr(payload_pos));
+                const bool ok = engine_.vision().encode_image_bytes(
+                    raw.data(), raw.size(), inj.embeds, inj.n_tokens,
+                    engine_.runtime().primary_stream(), vis_err);
                 if (!ok) break;
                 job->prompt_ids.push_back(VisionEncoder::kVisionStartId);
                 inj.start_pos = static_cast<int>(job->prompt_ids.size());
@@ -510,7 +515,6 @@ private:
             "HTTP/1.1 200 OK\r\n"
             "Content-Type: text/event-stream; charset=utf-8\r\n"
             "Cache-Control: no-cache\r\n"
-            "Access-Control-Allow-Origin: *\r\n"
             "Connection: close\r\n\r\n";
         if (!send_all(job->fd, sse_hdr, std::strlen(sse_hdr))) {
             job->client_alive = false;
@@ -1060,7 +1064,6 @@ void handle_connection(int cfd, EngineScheduler& scheduler, const ServerConfig& 
     if (req.method == "OPTIONS") {
         const char* resp =
             "HTTP/1.1 204 No Content\r\n"
-            "Access-Control-Allow-Origin: *\r\n"
             "Access-Control-Allow-Headers: *\r\n"
             "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
             "Connection: close\r\n\r\n";
@@ -1134,7 +1137,9 @@ int run_http_server(UkaEngine& engine, const ServerConfig& cfg) {
     addr.sin_family = AF_INET;
     addr.sin_port   = htons(static_cast<uint16_t>(cfg.port));
     if (::inet_pton(AF_INET, cfg.host.c_str(), &addr.sin_addr) <= 0) {
-        addr.sin_addr.s_addr = INADDR_ANY;
+        std::fprintf(stderr, "[uka-server] invalid bind host '%s' (expected a numeric IPv4 address)\n", cfg.host.c_str());
+        ::close(srv_fd);
+        return 1;
     }
     if (::bind(srv_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
         std::fprintf(stderr, "[uka-server] bind(%s:%d) failed\n", cfg.host.c_str(), cfg.port);
