@@ -184,6 +184,8 @@ struct InferenceJob {
     int prompt_tokens = 0;
     int32_t next_tok = 0;
     int cache_hit = 0;
+    int cache_first_diff_pos = -1;
+    std::string cache_miss_reason = "cold";
     double pf_ms = 0.0;
     std::chrono::steady_clock::time_point decode_start{};
     int generated = 0;
@@ -471,10 +473,14 @@ private:
     bool prefill_job(const JobPtr& job, std::string& err) {
         engine_.set_sampling(job->sp);
         const auto t_pf0 = std::chrono::steady_clock::now();
+        PrefixCacheObservation cache_observation;
         if (!engine_.prefill_tokens_cached(job->prompt_ids, job->next_tok, job->cache_hit, err,
-                                           job->vis_injs.empty() ? nullptr : &job->vis_injs)) {
+                                           job->vis_injs.empty() ? nullptr : &job->vis_injs,
+                                           &cache_observation)) {
             return false;
         }
+        job->cache_first_diff_pos = cache_observation.first_diff_pos;
+        job->cache_miss_reason = cache_observation.miss_reason;
         const auto t_pf1 = std::chrono::steady_clock::now();
         job->pf_ms = std::chrono::duration<double, std::milli>(t_pf1 - t_pf0).count();
 
@@ -620,6 +626,26 @@ private:
         return !stopped;
     }
 
+    std::string timings_json(const JobPtr& job, double dec_ms) const {
+        const double tok_s = (dec_ms > 0.0) ? (job->generated * 1000.0 / dec_ms) : 0.0;
+        const int hit = std::clamp(job->cache_hit, 0, job->prompt_tokens);
+        const int new_prefill = job->prompt_tokens - hit;
+        const double hit_rate = job->prompt_tokens > 0
+            ? static_cast<double>(hit) / static_cast<double>(job->prompt_tokens) : 0.0;
+        const std::string first_diff = job->cache_first_diff_pos >= 0
+            ? std::to_string(job->cache_first_diff_pos) : std::string("null");
+        char head[256];
+        std::snprintf(head, sizeof(head),
+                      "{\"prefill_ms\":%.1f,\"decode_ms\":%.1f,\"tok_per_sec\":%.2f,\"cache_hit_tokens\":%d,\"new_prefill_tokens\":%d,\"cache_hit_rate\":%.6f,",
+                      job->pf_ms, dec_ms, tok_s, hit, new_prefill, hit_rate);
+        char tail[160];
+        std::snprintf(tail, sizeof(tail), ",\"spec_steps\":%d,\"spec_drafts\":%d,\"spec_accepted\":%d}",
+                      job->spec_steps, job->spec_drafts, job->spec_accepted);
+        return std::string(head) +
+            "\"cache_miss_reason\":\"" + json_escape(job->cache_miss_reason) + "\"," +
+            "\"cache_first_diff_pos\":" + first_diff + tail;
+    }
+
     std::string make_stream_chunk(const JobPtr& job, const std::string& text, bool final, bool reasoning = false) const {
         const auto created_ts = std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
@@ -641,12 +667,7 @@ private:
         if (final) {
             const double dec_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - job->decode_start).count();
-            const double tok_s = (dec_ms > 0.0) ? (job->generated * 1000.0 / dec_ms) : 0.0;
-            char tbuf[256];
-            std::snprintf(tbuf, sizeof(tbuf),
-                          "{\"prefill_ms\":%.1f,\"decode_ms\":%.1f,\"tok_per_sec\":%.2f,\"cache_hit_tokens\":%d,\"spec_steps\":%d,\"spec_drafts\":%d,\"spec_accepted\":%d}",
-                          job->pf_ms, dec_ms, tok_s, job->cache_hit, job->spec_steps, job->spec_drafts, job->spec_accepted);
-            out += ",\"timings\":" + std::string(tbuf);
+            out += ",\"timings\":" + timings_json(job, dec_ms);
             if (job->stream_include_usage) out += ",\"usage\":" + usage_json(job);
             if (job->return_token_ids) {
                 out += ",\"token_ids\":[";
@@ -723,11 +744,7 @@ private:
                     std::chrono::system_clock::now().time_since_epoch()).count();
                 const double dec_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - job->decode_start).count();
-                const double tok_s = (dec_ms > 0.0) ? (job->generated * 1000.0 / dec_ms) : 0.0;
-                char tbuf[256];
-                std::snprintf(tbuf, sizeof(tbuf),
-                              "{\"prefill_ms\":%.1f,\"decode_ms\":%.1f,\"tok_per_sec\":%.2f,\"cache_hit_tokens\":%d,\"spec_steps\":%d,\"spec_drafts\":%d,\"spec_accepted\":%d}",
-                              job->pf_ms, dec_ms, tok_s, job->cache_hit, job->spec_steps, job->spec_drafts, job->spec_accepted);
+                const std::string timings = timings_json(job, dec_ms);
                 std::string token_ids_json;
                 if (job->return_token_ids) {
                     token_ids_json = ",\"token_ids\":[";
@@ -777,14 +794,14 @@ private:
                         ",\"model\":\"" + json_escape(cfg_.model_id) +
                         "\",\"choices\":[{\"index\":0,\"message\":" + message +
                         ",\"finish_reason\":\"" + finish_reason +
-                        "\"}],\"usage\":" + usage_json(job) + ",\"timings\":" + tbuf + token_ids_json + "}";
+                        "\"}],\"usage\":" + usage_json(job) + ",\"timings\":" + timings + token_ids_json + "}";
                 } else {
                     resp = "{\"id\":\"" + completion_id(job) +
                         "\",\"object\":\"text_completion\",\"created\":" + std::to_string(created_ts) +
                         ",\"model\":\"" + json_escape(cfg_.model_id) +
                         "\",\"choices\":[{\"index\":0,\"text\":\"" + json_escape(response_text) +
                         "\",\"finish_reason\":\"" + job->finish_reason +
-                        "\"}],\"usage\":" + usage_json(job) + ",\"timings\":" + tbuf + token_ids_json + "}";
+                        "\"}],\"usage\":" + usage_json(job) + ",\"timings\":" + timings + token_ids_json + "}";
                 }
                 send_http_json(job->fd, 200, "OK", resp);
             }
@@ -1054,7 +1071,22 @@ void prepare_input_translation(InferenceJob& job, const ServerConfig& cfg) {
     if (any_translated) job.output_translator = std::make_unique<StreamingTranslator>(cfg.translate);
 }
 
-void handle_connection(int cfd, EngineScheduler& scheduler, const ServerConfig& cfg, std::atomic<uint64_t>& req_seq) {
+std::string runtime_cache_json(const UkaEngine& engine) {
+    const PrefixCacheRuntimeStats stats = engine.cache_runtime_stats();
+    return std::string("{\"live\":{\"tokens\":") + std::to_string(stats.live_tokens) +
+        ",\"kv_tokens\":" + std::to_string(stats.live_tokens) +
+        ",\"gdn_tokens\":" + std::to_string(stats.live_tokens) +
+        "},\"ram_checkpoint_store\":{\"slots\":" + std::to_string(stats.ram_slots) +
+        ",\"bytes\":" + std::to_string(stats.ram_bytes) +
+        ",\"max_slots\":" + std::to_string(stats.ram_max_slots) +
+        ",\"max_bytes\":" + std::to_string(stats.ram_max_bytes) +
+        "},\"nvme_checkpoint_disk\":{\"enabled\":" + (stats.disk_enabled ? "true" : "false") +
+        ",\"entries\":" + std::to_string(stats.disk_entries) +
+        ",\"bytes\":" + std::to_string(stats.disk_bytes) +
+        ",\"budget_bytes\":" + std::to_string(stats.disk_budget_bytes) + "}}";
+}
+
+void handle_connection(int cfd, EngineScheduler& scheduler, const ServerConfig& cfg, UkaEngine& engine, std::atomic<uint64_t>& req_seq) {
     HttpRequest req;
     if (!read_http_request(cfd, req)) {
         ::close(cfd);
@@ -1082,6 +1114,12 @@ void handle_connection(int cfd, EngineScheduler& scheduler, const ServerConfig& 
         std::string body = "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_escape(cfg.model_id) +
                            "\",\"object\":\"model\",\"owned_by\":\"uka\"}]}";
         send_http_json(cfd, 200, "OK", body);
+        ::close(cfd);
+        return;
+    }
+
+    if (req.method == "GET" && req.path == "/v1/runtime/cache") {
+        send_http_json(cfd, 200, "OK", runtime_cache_json(engine));
         ::close(cfd);
         return;
     }
@@ -1174,7 +1212,7 @@ int run_http_server(UkaEngine& engine, const ServerConfig& cfg) {
         if (cfd < 0) continue;
         int nodelay = 1;
         ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-        std::thread([cfd, &scheduler, &cfg, &req_seq] { handle_connection(cfd, scheduler, cfg, req_seq); }).detach();
+        std::thread([cfd, &scheduler, &cfg, &engine, &req_seq] { handle_connection(cfd, scheduler, cfg, engine, req_seq); }).detach();
     }
 
     scheduler.stop();

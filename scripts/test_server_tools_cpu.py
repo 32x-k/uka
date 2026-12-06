@@ -48,7 +48,7 @@ def request(base, payload):
 
 
 def complete(base, **options):
-    payload = {"messages": [{"role": "user", "content": "Hello"}], "max_tokens": 64, **options}
+    payload = {"messages": [{"role": "user", "content": "Hello"}], "max_tokens": 512, **options}
     return request(base, payload)
 
 

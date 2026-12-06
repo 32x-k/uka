@@ -70,6 +70,11 @@ int main(int argc, char** argv) {
     ram.on_evict([&](const auto& victim) { check(disk.save(victim, true), "spill RAM victim"); });
     check(ram.put(a) && ram.put(b) && !ram.find(a.key), "RAM eviction spills a");
     ram.on_evict({});
+    check(disk.entry_count() == 1 && disk.total_bytes() > 0 && disk.budget_bytes() == 4096,
+          "disk occupancy introspection");
+    check(disk.longest_prefix_overlap({1, 2, 3, 9}) == 3 &&
+          disk.longest_prefix_overlap({9, 1}) == 0,
+          "disk prefix-overlap introspection");
     auto restored = disk.best_prefix(a.tokens, 0, 4, true);
     check(restored && restored->tokens == a.tokens && restored->next_token_hint == a.next_token_hint,
           "disk exact match");

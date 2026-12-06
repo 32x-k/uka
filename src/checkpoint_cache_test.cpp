@@ -125,6 +125,17 @@ void test_prefix_match() {
     es.put(make_ckpt("empty", {}));
     check(es.best_prefix_match(std::vector<int32_t>{5}, hit) == nullptr && hit == 0,
           "empty checkpoint excluded");
+
+    // Diagnostic overlap follows compressed radix edges even when the prompt
+    // diverges inside an edge or is shorter than the stored checkpoint.
+    check(store.longest_prefix_overlap({10, 20, 30, 40, 50, 60, 70, 8}) == 7,
+          "diagnostic overlap reaches deepest stored prefix");
+    check(store.longest_prefix_overlap({10, 20, 77}) == 2,
+          "diagnostic overlap stops at first divergent token");
+    check(store.longest_prefix_overlap({10}) == 1,
+          "diagnostic overlap covers a prompt shorter than checkpoints");
+    check(store.longest_prefix_overlap({7}) == 1,
+          "diagnostic overlap covers a branch sharing only one token");
 }
 
 void test_lru_eviction() {
@@ -299,6 +310,12 @@ void test_cache_identity_matching() {
           "identity filter skips a longer mismatched checkpoint");
     check(store.best_prefix_match(prompt, hit, "identity-with-native-head-b") == nullptr && hit == 0,
           "different native-head identity has no reusable prefix");
+    size_t identity_hit = 0;
+    check(store.identity_blocked_prefix(prompt, 0, true, "identity-with-native-head-b", identity_hit) &&
+          identity_hit == 4,
+          "identity diagnostic identifies the longest otherwise-usable checkpoint");
+    check(!store.identity_blocked_prefix(prompt, 0, true, {}, identity_hit) && identity_hit == 0,
+          "identity diagnostic is empty without a required identity");
     check(store.best_prefix_match(prompt, hit, "identity-without-native-head") != nullptr && hit == 4,
           "matching no-native-head identity remains reusable");
 }

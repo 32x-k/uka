@@ -100,12 +100,18 @@ def test(fixture, model, baseline=None):
             assert final["choices"][0]["finish_reason"] == "length"
             timings = final["timings"]
             spec_counters = {"spec_steps", "spec_drafts", "spec_accepted"}
-            assert set(timings) == {
-                "prefill_ms", "decode_ms", "tok_per_sec", "cache_hit_tokens", *spec_counters,
+            numeric_keys = {
+                "prefill_ms", "decode_ms", "tok_per_sec", "cache_hit_tokens",
+                "new_prefill_tokens", "cache_hit_rate", *spec_counters,
             }
+            assert set(timings) == {*numeric_keys, "cache_miss_reason", "cache_first_diff_pos"}
             assert all(timings[key] == 0 for key in spec_counters)
-            assert all(isinstance(value, (int, float)) and value >= 0 for value in timings.values())
+            assert all(isinstance(timings[key], (int, float)) and timings[key] >= 0 for key in numeric_keys)
             assert timings["cache_hit_tokens"] == 2
+            assert timings["new_prefill_tokens"] == len(on_ids) - 2
+            assert abs(timings["cache_hit_rate"] - 2 / len(on_ids)) < 1e-6
+            assert timings["cache_miss_reason"] == "none"
+            assert timings["cache_first_diff_pos"] is None
             assert ("usage" in final) == expect_usage
             if expect_usage:
                 assert final["usage"] == {"prompt_tokens": len(on_ids), "completion_tokens": 1,

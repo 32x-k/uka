@@ -170,6 +170,57 @@ public:
         return nullptr;
     }
 
+    // Longest exact token overlap between `prompt` and any indexed checkpoint
+    // branch. Unlike best_prefix_match this is diagnostic only: it ignores
+    // vision/identity/continuation eligibility and does not touch LRU state.
+    size_t longest_prefix_overlap(const std::vector<int32_t>& prompt) const {
+        size_t depth = 0;
+        const RadixNode* node = &radix_root_;
+        while (depth < prompt.size()) {
+            auto it = node->edges.find(prompt[depth]);
+            if (it == node->edges.end()) break;
+            const RadixEdge& edge = it->second;
+            size_t match = 0;
+            while (match < edge.label.size() && depth + match < prompt.size() &&
+                   edge.label[match] == prompt[depth + match]) {
+                ++match;
+            }
+            depth += match;
+            if (match < edge.label.size()) break;
+            node = edge.child.get();
+        }
+        return depth;
+    }
+
+    // Diagnostic for telemetry: true when a checkpoint would be usable except
+    // for cache_identity. Does not update LRU recency.
+    bool identity_blocked_prefix(const std::vector<int32_t>& prompt,
+                                 int continuation_alignment,
+                                 bool allow_disk_origin,
+                                 std::string_view required_identity,
+                                 size_t& out_hit) const {
+        out_hit = 0;
+        if (required_identity.empty()) return false;
+        const auto keys = radix_terminal_keys(prompt);
+        for (auto kit = keys.rbegin(); kit != keys.rend(); ++kit) {
+            auto it = slots_.find(*kit);
+            if (it == slots_.end()) continue;
+            const SequenceCheckpoint& ck = it->second;
+            if (ck.had_vision || (ck.disk_origin && !allow_disk_origin)) continue;
+            const size_t n = ck.tokens.size();
+            if (n == 0 || n > prompt.size()) continue;
+            const bool exact = (n == prompt.size());
+            if (!ck.continuation_safe) continue;
+            if (exact && ck.next_token_hint < 0) continue;
+            if (!exact && continuation_alignment > 0 &&
+                (ck.cur_pos % continuation_alignment) != 0) continue;
+            if (ck.cache_identity == required_identity) continue;
+            out_hit = n;
+            return true;
+        }
+        return false;
+    }
+
     bool erase(const std::string& key) {
         auto it = slots_.find(key);
         if (it == slots_.end()) return false;

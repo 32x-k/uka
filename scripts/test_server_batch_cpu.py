@@ -28,6 +28,7 @@ def server(fixture, model, max_batch, delay_ms=30):
         "UKA_CKPT_AUTOSAVE": "0",
         "UKA_HTTP_MAX_BATCH": str(max_batch),
         "UKA_FIXTURE_DECODE_DELAY_MS": str(delay_ms),
+        "UKA_FIXTURE_PREFILL_DELAY_MS": str(delay_ms),
         "UKA_FIXTURE_BATCH_STATS": stats_path,
     }
     with subprocess.Popen([fixture, model, str(port)], stdout=subprocess.DEVNULL,
@@ -88,7 +89,7 @@ def read_widths(path):
 
 
 def test_concurrent_batch(fixture, model):
-    with server(fixture, model, 4) as (base, stats_path):
+    with server(fixture, model, 4, delay_ms=80) as (base, stats_path):
         max_tokens = [2, 3, 4, 4]
         responses = run_concurrent(base, [
             chat_payload(f"Hello {i}", max_tokens[i]) for i in range(4)

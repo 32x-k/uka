@@ -2,6 +2,7 @@
 
 #include "uka/checkpoint_cache.hpp"
 
+#include <algorithm>
 #include <filesystem>
 #include <optional>
 
@@ -26,6 +27,26 @@ public:
     std::optional<SequenceCheckpoint> best_prefix(const std::vector<int32_t>& prompt,
                                                    size_t min_hit, int alignment,
                                                    bool allow_exact);
+
+    // Read-only occupancy and prefix-overlap introspection for cache telemetry.
+    size_t entry_count() const { return entries_.size(); }
+    uintmax_t budget_bytes() const { return budget_; }
+    uintmax_t total_bytes() const {
+        uintmax_t total = 0;
+        for (const auto& item : entries_) total += item.second.bytes;
+        return total;
+    }
+    size_t longest_prefix_overlap(const std::vector<int32_t>& prompt) const {
+        size_t best = 0;
+        for (const auto& item : entries_) {
+            const auto& tokens = item.second.tokens;
+            const size_t limit = std::min(prompt.size(), tokens.size());
+            size_t overlap = 0;
+            while (overlap < limit && prompt[overlap] == tokens[overlap]) ++overlap;
+            best = std::max(best, overlap);
+        }
+        return best;
+    }
 
 private:
     struct Entry {
