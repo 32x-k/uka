@@ -1113,36 +1113,13 @@ void UkaEngine::commit_tree_state(const TreeSpec& spec, int n_keep, int pos0, hi
                                                             st_out, cs, h_v);
                 }
             } else {
-                for (int r = 0; r < n_keep; ++r) {
-                    const int node = spec.path_indices[r];
-                    kernels::launch_gdn_conv_silu_l2(r ? cv_out : cv_in, cv_out,
-                                                     v_gdn_qkv_[l] + size_t(node) * gdn_width_,
-                                                     static_cast<const float*>(lw.ssm_conv1d.ptr),
-                                                     vb_h_, gdn_width_, h_k, Sd, eps, cs);
-                    if (exl3_) {
-                        // EXL3 verify expands q/k across value heads into
-                        // [q(h_v)|k(h_v)|v(h_v)]. Replay those saved expanded
-                        // rows; the packed GGUF layout in v_gdn_h_ is not
-                        // populated by the EXL3 tree verifier.
-                        const float* erow = v_gdn_exp_[l] + size_t(node) * 3 * size_t(Sd) * h_v;
-                        kernels::launch_gdn_step_out_norm(r ? st_out : st_in, st_out,
-                                                          erow, erow + size_t(Sd) * h_v,
-                                                          erow + size_t(2) * Sd * h_v,
-                                                          v_gdn_gate_[l] + size_t(node) * h_v,
-                                                          v_gdn_beta_[l] + size_t(node) * h_v,
-                                                          vb_z_, static_cast<const float*>(lw.ssm_norm.ptr),
-                                                          vb_y_, h_v, h_v, Sd, eps, cs);
-                    } else {
-                        kernels::launch_gdn_step_out_norm(r ? st_out : st_in, st_out,
-                                                          v_gdn_h_[l] + size_t(node) * gdn_width_,
-                                                          v_gdn_h_[l] + size_t(node) * gdn_width_ + size_t(Sd) * h_k,
-                                                          v_gdn_h_[l] + size_t(node) * gdn_width_ + size_t(2) * Sd * h_k,
-                                                          v_gdn_gate_[l] + size_t(node) * h_v,
-                                                          v_gdn_beta_[l] + size_t(node) * h_v,
-                                                          vb_z_, static_cast<const float*>(lw.ssm_norm.ptr),
-                                                          vb_y_, h_k, h_v, Sd, eps, cs);
-                    }
-                }
+                // EXL3 verify saves expanded Q/K/V, while GGUF saves packed rows.
+                kernels::launch_gdn_commit_replay(
+                    spec, n_keep, st_in, st_out, cv_in, cv_out,
+                    v_gdn_qkv_[l], static_cast<const float*>(lw.ssm_conv1d.ptr),
+                    exl3_ ? v_gdn_exp_[l] : v_gdn_h_[l], v_gdn_gate_[l], v_gdn_beta_[l],
+                    vb_z_, static_cast<const float*>(lw.ssm_norm.ptr), vb_h_, vb_y_,
+                    gdn_width_, h_k, h_v, Sd, eps, bool(exl3_), cs);
             }
         }
     }

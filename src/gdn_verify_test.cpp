@@ -14,6 +14,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -54,8 +55,8 @@ struct Dev {
     Dev(const std::vector<T>& v) : Dev(v.data(), v.size()) {}
     Dev(const Dev&) = delete;
     ~Dev() { hipFree(p); }
-    void copy_from(const Dev<T>& o, size_t n) {
-        HIP_CHECK(hipMemcpy(p, o.p, n * sizeof(T), hipMemcpyDeviceToDevice));
+    void copy_from(const Dev<T>& o, size_t n, hipStream_t stream) {
+        HIP_CHECK(hipMemcpyAsync(p, o.p, n * sizeof(T), hipMemcpyDeviceToDevice, stream));
     }
 };
 
@@ -307,11 +308,110 @@ bool test_tree_fp16(const Inputs& in, hipStream_t st) {
     return state_ok && ref_bits == fused_bits;
 }
 
+// Benchmark the same replay submissions used in the parity check. The separate
+// output slot keeps every graph iteration anchored to the same inputs.
+template <typename Replay>
+float commit_graph_us(Replay replay, hipStream_t stream) {
+    hipGraph_t graph;
+    hipGraphExec_t exec;
+    HIP_CHECK(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
+    replay();
+    HIP_CHECK(hipStreamEndCapture(stream, &graph));
+    HIP_CHECK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    hipEvent_t start, stop;
+    HIP_CHECK(hipEventCreate(&start));
+    HIP_CHECK(hipEventCreate(&stop));
+    for (int i = 0; i < 16; ++i) HIP_CHECK(hipGraphLaunch(exec, stream));
+    float samples[5];
+    constexpr int repeats = 128;
+    for (float& sample : samples) {
+        HIP_CHECK(hipEventRecord(start, stream));
+        for (int i = 0; i < repeats; ++i) HIP_CHECK(hipGraphLaunch(exec, stream));
+        HIP_CHECK(hipEventRecord(stop, stream));
+        HIP_CHECK(hipEventSynchronize(stop));
+        HIP_CHECK(hipEventElapsedTime(&sample, start, stop));
+        sample *= 1000.0f / repeats;
+    }
+    std::sort(std::begin(samples), std::end(samples));
+    HIP_CHECK(hipEventDestroy(start));
+    HIP_CHECK(hipEventDestroy(stop));
+    HIP_CHECK(hipGraphExecDestroy(exec));
+    HIP_CHECK(hipGraphDestroy(graph));
+    return samples[2];
+}
+
+bool test_commit(bool expanded, bool pooled, const Inputs& in, hipStream_t stream) {
+    const int hv = expanded ? HV : 32;
+    const int channels = (2 * HK + hv) * S;
+    const int key_heads = expanded ? hv : HK;
+    const int key_width = key_heads * S;
+    const int stride = (2 * key_heads + hv) * S;
+    const size_t state_size = size_t(hv) * S * S;
+    const size_t history_size = size_t(channels) * 3;
+    constexpr int nodes = 16;
+    TreeSpec tree;
+    tree.n_nodes = nodes;
+    // Accept every other node to make accidental contiguous reads observable.
+    for (int j = 0; j < 8; ++j) tree.path_indices[j] = 2 * j;
+    Dev<float> raw(in.qkv.data(), nodes * channels);
+    Dev<float> rows(in.qkv.data(), nodes * stride);
+    Dev<float> gate(in.alpha.data(), nodes * hv);
+    Dev<float> beta(in.beta.data(), nodes * hv);
+    Dev<float> state_base(in.state0.data(), state_size), history_base(in.conv0.data(), history_size);
+    Dev<float> state_ref(state_size), state_new(state_size), history_ref(history_size), history_new(history_size);
+    Dev<float> scratch(channels), y(hv * S);
+    bool ok = true;
+    for (int accepted : {1, 2, 3, 4, 5, 8}) {
+        state_ref.copy_from(state_base, state_size, stream);
+        state_new.copy_from(state_base, state_size, stream);
+        history_ref.copy_from(history_base, history_size, stream);
+        history_new.copy_from(history_base, history_size, stream);
+        const auto reference = [&] {
+            for (int step = 0; step < accepted; ++step) {
+                const int node = tree.path_indices[step];
+                const float* row = rows.p + size_t(node) * stride;
+                kernels::launch_gdn_conv_silu_l2(pooled && step == 0 ? history_base.p : history_ref.p,
+                    history_ref.p, raw.p + size_t(node) * channels, in.d_cw->p,
+                    scratch.p, channels, HK, S, kEps, stream);
+                kernels::launch_gdn_step_out_norm(pooled && step == 0 ? state_base.p : state_ref.p,
+                    state_ref.p, row, row + key_width, row + 2 * key_width, gate.p + node * hv,
+                    beta.p + node * hv, in.d_z->p, in.d_norm->p, y.p, key_heads, hv, S, kEps, stream);
+            }
+        };
+        const auto candidate = [&] {
+            kernels::launch_gdn_commit_replay(tree, accepted, pooled ? state_base.p : state_new.p,
+                state_new.p, pooled ? history_base.p : history_new.p, history_new.p, raw.p,
+                in.d_cw->p, rows.p, gate.p, beta.p, in.d_z->p, in.d_norm->p, scratch.p, y.p,
+                channels, HK, hv, S, kEps, expanded, stream);
+        };
+        reference();
+        candidate();
+        HIP_CHECK(hipStreamSynchronize(stream));
+        const bool state_ok = cmp_dev("commit state", state_ref, state_new, state_size);
+        const bool history_ok = cmp_dev("commit history", history_ref, history_new, history_size);
+        ok &= state_ok && history_ok;
+        std::fprintf(stderr, "commit %s %s accepted=%d state=%s history=%s",
+                     expanded ? "EXL3" : "GGUF", pooled ? "pooled" : "in-place", accepted,
+                     state_ok ? "PASS" : "FAIL", history_ok ? "PASS" : "FAIL");
+        if (pooled && std::getenv("UKA_GDN_COMMIT_BENCH")) {
+            const float ref_us = commit_graph_us(reference, stream);
+            const float new_us = commit_graph_us(candidate, stream);
+            std::fprintf(stderr, " sequential_us=%.3f candidate_us=%.3f", ref_us, new_us);
+        }
+        std::fprintf(stderr, "\n");
+    }
+    return ok;
+}
+
 } // namespace
 
 int main() {
     const char* dev_env = std::getenv("UKA_GDN_TEST_DEV");
-    HIP_CHECK(hipSetDevice(dev_env ? std::atoi(dev_env) : 0));
+    const int device = dev_env ? std::atoi(dev_env) : 0;
+    HIP_CHECK(hipSetDevice(device));
+    hipDeviceProp_t props{};
+    HIP_CHECK(hipGetDeviceProperties(&props, device));
+    std::fprintf(stderr, "GPU %d %s (%s)\n", device, props.name, props.gcnArchName);
     std::mt19937 rng(0x6a09e667u);
     Inputs decode = gen_inputs(1, rng);
     for (bool exl3 : {false, true}) {
@@ -325,6 +425,14 @@ int main() {
     std::fprintf(stderr, "tree FP16 output and FP32 state: %s\n", tree_ok ? "PASS" : "FAIL");
     if (!tree_ok) ++g_fail;
     free_inputs(tree);
+    Inputs commit = gen_inputs(32, rng);
+    hipStream_t stream;
+    HIP_CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+    for (bool expanded : {false, true})
+        for (bool pooled : {false, true})
+            if (!test_commit(expanded, pooled, commit, stream)) ++g_fail;
+    HIP_CHECK(hipStreamDestroy(stream));
+    free_inputs(commit);
     int n_pass = 0, n_fail = 0;
     for (int T : {2, 3, 4, 5, 6, 8, 12, 16}) {
         Inputs in = gen_inputs(T, rng);

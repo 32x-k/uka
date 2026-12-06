@@ -999,6 +999,55 @@ __global__ void gdn_step_kernel(
     }
 }
 
+// One wave owns a state column throughout the accepted path.
+__global__ void gdn_commit_state_kernel(
+    TreeSpec tree, int accepted, const float* state_in, float* state_out,
+    const float* k, const float* v, const float* gate, const float* beta,
+    int h_k, int h_v, size_t stride) {
+    constexpr int S = 128;
+    const int head = blockIdx.x;
+    const int col = blockIdx.y * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int qh = head % h_k;
+    const size_t base = (size_t(head) * S + col) * S + lane;
+    float state[4];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) state[r] = state_in[base + r * 32];
+
+    for (int step = 0; step < accepted; ++step) {
+        const int node = tree.path_indices[step];
+        const size_t hv_offset = size_t(node) * h_v + head;
+        const float decay = expf(gate[hv_offset]);
+        const float* key = k + size_t(node) * stride + qh * S + lane;
+        float keys[4], kv = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            keys[r] = key[r * 32];
+            kv = fmaf(state[r], keys[r], kv);
+        }
+        kv = wave32_sum(kv);
+        const float value = v[size_t(node) * stride + head * S + col];
+        const float delta = fmaf(-decay, kv, value) * beta[hv_offset];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) state[r] = fmaf(keys[r], delta, decay * state[r]);
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) state_out[base + r * 32] = state[r];
+}
+
+__global__ void gdn_commit_history_kernel(
+    TreeSpec tree, int accepted, float* history, const float* raw_qkv, int channels) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    // Three accepted rows fully replace the previous convolution window.
+    #pragma unroll
+    for (int tap = 0; tap < 3; ++tap) {
+        const int node = tree.path_indices[accepted - 3 + tap];
+        history[size_t(c) * 3 + tap] = raw_qkv[size_t(node) * channels + c];
+    }
+}
+
 __global__ void gdn_out_norm_sigmoid_kernel(
     const float* __restrict__ o,
     const float* __restrict__ z,
@@ -2815,6 +2864,38 @@ void launch_gdn_step_out_norm(
     dim3 block(4 * 32);
     hipLaunchKernelGGL(gdn_step_kernel, grid, block, 0, stream, state_in, state_out, q, k, v, gate, beta, y_out, n_k_heads, n_v_heads);
     hipLaunchKernelGGL(gdn_out_norm_sigmoid_kernel, dim3(n_v_heads), dim3(32), 0, stream, y_out, z, ssm_norm, y_out, S, eps);
+}
+
+void launch_gdn_commit_replay(
+    const TreeSpec& tree, int accepted, const float* state_in, float* state_out,
+    const float* history_in, float* history_out, const float* raw_qkv, const float* conv_w,
+    const float* verified_qkv, const float* gate, const float* beta,
+    const float* z, const float* norm, float* conv_scratch, float* y_scratch,
+    int channels, int h_k, int h_v, int head_dim, float eps, bool expanded, hipStream_t stream) {
+    const int key_heads = expanded ? h_v : h_k;
+    const size_t key_width = size_t(key_heads) * head_dim;
+    const size_t stride = expanded ? 3 * key_width : size_t(channels);
+    // The two-node EXL3 commit regressed on gfx1201 in the P2-C measurements.
+    if (accepted >= 3 && head_dim == 128) {
+        hipLaunchKernelGGL(gdn_commit_history_kernel, dim3((channels + 255) / 256), dim3(256), 0, stream,
+                           tree, accepted, history_out, raw_qkv, channels);
+        hipLaunchKernelGGL(gdn_commit_state_kernel, dim3(h_v, head_dim / 4), dim3(128), 0, stream,
+                           tree, accepted, state_in, state_out, verified_qkv + key_width,
+                           verified_qkv + 2 * key_width, gate, beta, key_heads, h_v, stride);
+        return;
+    }
+
+    for (int step = 0; step < accepted; ++step) {
+        const int node = tree.path_indices[step];
+        launch_gdn_conv_silu_l2(step ? history_out : history_in, history_out,
+                               raw_qkv + size_t(node) * channels, conv_w, conv_scratch,
+                               channels, h_k, head_dim, eps, stream);
+        const float* row = verified_qkv + size_t(node) * stride;
+        launch_gdn_step_out_norm(step ? state_out : state_in, state_out,
+                                 row, row + key_width, row + 2 * key_width,
+                                 gate + size_t(node) * h_v, beta + size_t(node) * h_v,
+                                 z, norm, y_scratch, key_heads, h_v, head_dim, eps, stream);
+    }
 }
 
 void launch_qsa_q_norm_rope(const float* q_full, const float* q_norm, __half* q_out_fp16, int n_head, int head_dim, int n_rot, const int32_t* pos_ptr, float freq_base, float eps, hipStream_t stream) {

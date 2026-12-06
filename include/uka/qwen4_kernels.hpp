@@ -1,5 +1,6 @@
 #pragma once
 #include "uka/quant.hpp"
+#include "uka/tree_spec.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -103,6 +104,15 @@ void launch_gdn_conv_silu_l2(
 
 // Fused GDN recurrence + output RMSNorm + sigmoid(z) gate
 // state_in/state_out may alias (in-place) or be distinct parity-pool slots.
+// Commit the accepted prefix of tree.path_indices. State and history may alias
+// their corresponding inputs. The temporary buffers are used by short replay.
+void launch_gdn_commit_replay(
+    const TreeSpec& tree, int accepted, const float* state_in, float* state_out,
+    const float* history_in, float* history_out, const float* raw_qkv, const float* conv_w,
+    const float* verified_qkv, const float* gate, const float* beta,
+    const float* z, const float* norm, float* conv_scratch, float* y_scratch,
+    int channels, int h_k, int h_v, int head_dim, float eps, bool expanded, hipStream_t stream);
+
 void launch_gdn_step_out_norm(
     const float* state_in, // [S, n_v_heads, S]
     float* state_out,      // [S, n_v_heads, S]
