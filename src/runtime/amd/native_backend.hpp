@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstring>
+#include <span>
 #include <stdexcept>
 
 namespace uka::amd {
