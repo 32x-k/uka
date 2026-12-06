@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import random
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -223,13 +224,24 @@ def test_pipeline(root: Path) -> None:
     r = subprocess.run(base, capture_output=True, text=True, timeout=120)
     assert r.returncode == 0, r.stderr[-1000:]
     out = r.stdout
-    assert "dry-run" in out and "--export-dfly2" in out
+    assert "dry-run" in out and "dfly2_export_session.py" in out
     assert "dfly2_train.py" in out and "MiB" in out
-    assert "gpu-run all --" not in out
+    assert "gpu-run all" not in out
     r2 = subprocess.run(base + ["--gpu-run", "all"], capture_output=True,
                         text=True, timeout=120)
     assert r2.returncode == 0, r2.stderr[-1000:]
-    assert "gpu-run all -- uka" in r2.stdout
+    command = next(line.split("cmd: ", 1)[1] for line in r2.stdout.splitlines()
+                   if line.strip().startswith("cmd: "))
+    wrapped = shlex.split(command)
+    assert wrapped[:2] == ["gpu-run", "all"], wrapped
+    launch = wrapped.index("--") + 1
+    assert wrapped[launch:launch + 2] == [
+        sys.executable, str(SCRIPTS / "dfly2_export_session.py")], wrapped
+
+    legacy = subprocess.run(base + ["--export-mode", "per-doc"],
+                            capture_output=True, text=True, timeout=120)
+    assert legacy.returncode == 0, legacy.stderr[-1000:]
+    assert "--export-dfly2" in legacy.stdout
 
     # eval-summary step over a synthetic metrics.jsonl (no dry-run)
     ck = d / "ck"
