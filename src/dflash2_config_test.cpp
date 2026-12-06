@@ -1,6 +1,7 @@
 #include "uka/dflash2_config.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 
@@ -14,7 +15,13 @@
 namespace {
 
 int test_qwen4_35b_checkpoint() {
-    const std::string dir = "/path/to/models/Qwen4-35B/Qwen4-35B-A3B-Dflash2";
+    const char* env = std::getenv("UKA_DFLASH2_QWEN4_DIR");
+    const char* home = std::getenv("HOME");
+    const std::string dir = env && env[0]
+        ? env
+        : home && home[0]
+              ? std::string(home) + "/models/Qwen4-35B/Qwen4-35B-A3B-Dflash2"
+              : "models/Qwen4-35B/Qwen4-35B-A3B-Dflash2";
     if (!std::filesystem::exists(dir + "/config.json") ||
         !std::filesystem::exists(dir + "/model.safetensors")) {
         std::puts("uka-dflash2-config-test: SKIP (Qwen4-35B-A3B-Dflash2 checkpoint not present)");

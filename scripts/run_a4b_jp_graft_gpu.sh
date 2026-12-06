@@ -13,9 +13,9 @@ cd "$(dirname "$0")/.."
 BUILD_DIR=${BUILD_DIR:-/path/to/work/dflash2-a4-jp-graft/build}
 UKA_BIN=${UKA_BIN:-$BUILD_DIR/uka}
 OUT_ROOT=${OUT_ROOT:-/path/to/work/dflash2-a4-jp-graft/a4b-gpu-validation}
-MODEL=${MODEL:-/path/to/docs/Strata-data/models/UD-Q4_K_XL}
-EXL3=${EXL3:-/path/to/models/Qwen3.8-Flash-Next-exl3}
-DFLASH2=${DFLASH2:-/path/to/projects/uka/models/dflash2}
+MODEL=${MODEL:-$HOME/models/UD-Q4_K_XL}
+EXL3=${EXL3:-$HOME/models/Qwen3.8-Flash-Next-exl3}
+DFLASH2=${DFLASH2:-$HOME/models/dflash2}
 TREE_NODES=${TREE_NODES:-16}
 N_TOKENS=${N_TOKENS:-256}
 REPS=${REPS:-2}

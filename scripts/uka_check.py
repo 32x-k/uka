@@ -56,7 +56,7 @@ Two tiers:
                           Two bindings make the comparison trustworthy:
                           - APPROVAL: sha256(<base>:v1.json bytes) must equal
                             the sha256 in the human-owned anchor file
-                            (ANCHOR_PATH, ro-bind-mounted into agent boxes).
+                            (ANCHOR_PATH, outside the repository by default).
                             Missing/tampered/mismatched anchor -> the parity
                             compare still runs but is ADVISORY (WARN) and
                             never affects the verdict.
@@ -191,12 +191,15 @@ PROPOSED_BASELINE = "uka-check-baseline/v1.proposed.json"
 # profile). Baselines bind to it (or to an explicit UKA_HOT_PROFILE path).
 FROZEN_PROFILE = "uka-check-baseline/hot_profile.frozen"
 
+_DEFAULT_ANCHOR = (Path(os.environ["XDG_CONFIG_HOME"]) / "uka" / "baseline-approved"
+                   if os.environ.get("XDG_CONFIG_HOME")
+                   else Path.home() / ".config" / "uka" / "baseline-approved")
+
 # Human-owned approval anchor: sha256 of the approved v1.json bytes +
-# approval time. ro-bind-mounted into agent boxes by a human; agents never
+# approval time. It lives outside the repository by default; agents never
 # create or modify it. UKA_BASELINE_ANCHOR overrides the path for tests.
-ANCHOR_PATH = Path(os.environ.get(
-    "UKA_BASELINE_ANCHOR",
-    "/path/to/projects/uka/.uka-baseline-approved"))
+ANCHOR_PATH = Path(os.environ.get("UKA_BASELINE_ANCHOR",
+                                  str(_DEFAULT_ANCHOR)))
 
 # Placement fingerprint emitted by engine stderr after weight upload:
 #   [uka] hot placement fingerprint=<16 hex> (profile=<path>)

@@ -126,9 +126,16 @@ bool decode_prompt(uka::UkaEngine& engine, const PromptCase& pc, int max_tokens,
 } // namespace
 
 int main(int argc, char** argv) {
-    std::string model_dir = "/path/to/docs/Strata-data/models/UD-Q4_K_XL";
-    std::string dflash2_dir = "/path/to/projects/uka/models/dflash2";
-    std::string exl3_dir = "/path/to/models/Qwen3.8-Flash-Next-exl3";
+    const auto env_or_home = [](const char* name, const char* leaf) {
+        const char* env = std::getenv(name);
+        if (env && env[0]) return std::string(env);
+        const char* home = std::getenv("HOME");
+        return home && home[0] ? std::string(home) + "/models/" + leaf
+                               : std::string("models/") + leaf;
+    };
+    std::string model_dir = env_or_home("UKA_MODEL_DIR", "UD-Q4_K_XL");
+    std::string dflash2_dir = env_or_home("UKA_DFLASH2_DIR", "dflash2");
+    std::string exl3_dir = env_or_home("UKA_EXL3_DIR", "Qwen3.8-Flash-Next-exl3");
     std::string prompts_path;
     std::string out_dir;
     int max_tokens = 256;

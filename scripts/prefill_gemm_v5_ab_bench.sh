@@ -7,7 +7,7 @@
 #   EXL3_DIR   path to Qwen3.8-Flash-Next EXL3 checkpoint
 # Optional env:
 #   UKA_BIN    built binary (default: /path/to/work/prefill-v5-gemm/build/uka)
-#   MODEL_DIR  GGUF directory (default: /path/to/docs/Strata-data/models/UD-Q4_K_XL)
+#   MODEL_DIR  GGUF directory (default: $HOME/models/UD-Q4_K_XL)
 #   OUT_DIR    report directory (default: /path/to/work/prefill-v5-gemm/pfv5-strict-bench)
 #   REPS       repetitions per cell (default: 2)
 #   HOT_EXPERTS hot-expert slots (default: 400)
@@ -19,7 +19,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 UKA_BIN="${UKA_BIN:-/path/to/work/prefill-v5-gemm/build/uka}"
-MODEL_DIR="${MODEL_DIR:-/path/to/docs/Strata-data/models/UD-Q4_K_XL}"
+MODEL_DIR="${MODEL_DIR:-$HOME/models/UD-Q4_K_XL}"
 OUT_DIR="${OUT_DIR:-/path/to/work/prefill-v5-gemm/pfv5-strict-bench}"
 EXL3_DIR="${EXL3_DIR:-}"
 REPS="${REPS:-2}"

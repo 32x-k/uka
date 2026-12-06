@@ -37,7 +37,14 @@ static bool ck(hipError_t st, const char* what) {
 }
 
 int main(int argc, char** argv) {
-    const char* model_dir = argc > 1 ? argv[1] : "/path/to/docs/Strata-data/models/UD-Q4_K_XL";
+    const char* model_env = std::getenv("UKA_MODEL_DIR");
+    const char* home_env = std::getenv("HOME");
+    const std::string fallback_model = model_env && model_env[0]
+        ? model_env
+        : home_env && home_env[0]
+              ? std::string(home_env) + "/models/UD-Q4_K_XL"
+              : "models/UD-Q4_K_XL";
+    const char* model_dir = argc > 1 ? argv[1] : fallback_model.c_str();
     const int pin_chunks = [] { const char* e = std::getenv("UKA_PIN_CHUNKS"); return e ? std::atoi(e) : 4; }();
     const int pin_pct = [] { const char* e = std::getenv("UKA_PROBE_PIN_PCT"); return e ? std::atoi(e) : 75; }();
     step("start");

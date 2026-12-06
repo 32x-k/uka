@@ -25,18 +25,14 @@ inline constexpr const char* kFrozenProfileRel =
 // Mutable learned-counts sink. Never feeds placement unless explicitly
 // named via UKA_HOT_PROFILE (read) or --save-profile PATH (write).
 inline constexpr const char* kLearnedProfilePath =
-    "/path/to/projects/uka/qwen38_hot.learned.bin";
+    "qwen38_hot.learned.bin";
 // Superseded shared-mutable profile kept for other branches; this code
 // never reads it by default (a one-line warning is printed when it exists).
-inline constexpr const char* kLegacyProfilePath =
-    "/path/to/projects/uka/qwen38_hot.bin";
-inline constexpr const char* kFrozenProfileAbs =
-    "/path/to/projects/uka/uka-check-baseline/hot_profile.frozen";
+inline constexpr const char* kLegacyProfilePath = "qwen38_hot.bin";
 
 // Placement profile resolution order:
 //   1. UKA_HOT_PROFILE env (non-empty) — explicit override
 //   2. <cwd>/uka-check-baseline/hot_profile.frozen (worktree fixture)
-//   3. /path/to/projects/uka/uka-check-baseline/hot_profile.frozen
 // Falls back to (2)'s path even when absent so the "profile missing" log
 // line names a stable location.
 inline std::string resolve_placement_profile(const char* env_override,
@@ -46,7 +42,6 @@ inline std::string resolve_placement_profile(const char* env_override,
         ? std::string(kFrozenProfileRel)
         : cwd + "/" + kFrozenProfileRel;
     if (std::filesystem::exists(rel)) return rel;
-    if (std::filesystem::exists(kFrozenProfileAbs)) return kFrozenProfileAbs;
     return rel;
 }
 
@@ -72,7 +67,6 @@ inline std::string reset_profile_target(const std::string& learned_path,
         resolve_placement_profile(env_override, cwd),
         cwd.empty() ? std::string(kFrozenProfileRel)
                     : cwd + "/" + kFrozenProfileRel,
-        kFrozenProfileAbs,
     };
     if (env_override && env_override[0])
         protected_paths.emplace_back(env_override);

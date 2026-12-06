@@ -2,12 +2,19 @@
 #include "uka/qwen4exp_support.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 
 int main(int argc, char** argv) {
+    const char* model_env = std::getenv("UKA_MODEL_DIR");
+    const char* home_env = std::getenv("HOME");
     std::string path = (argc > 1)
         ? argv[1]
-        : "/path/to/docs/Strata-data/models/UD-Q4_K_XL";
+        : model_env && model_env[0]
+              ? model_env
+              : home_env && home_env[0]
+                    ? std::string(home_env) + "/models/UD-Q4_K_XL"
+                    : "models/UD-Q4_K_XL";
 
     uka::GgufModel model;
     std::string err;
