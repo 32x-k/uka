@@ -17,3 +17,6 @@ uka_check_out/
 .gate-bootstrap/
 *_test_out/
 *.tsuzuri/
+
+# Local working specs and notes
+docs/internal/
