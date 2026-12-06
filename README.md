@@ -133,7 +133,7 @@ DRY_RUN=1 scripts/prefix_hierarchy_gpu_verify.sh \
 - The built-in HTTP server (`--server`) is intended for **local development and trusted LAN use only** (default bind `127.0.0.1`, no authentication). Do **not** expose it directly to the public internet.
 
 ### Benchmark Scripts (`gpu-run` Wrapper)
-- Some helper scripts under `scripts/` and `tools/` invoke `gpu-run`, a local GPU lease wrapper. On standard environments, run the underlying `./build/uka ...` or `ctest` commands directly without `gpu-run`.
+- Some helper scripts under `scripts/` and `tools/` invoke `gpu-run`, a GPU lease wrapper used in the development environment. On standard environments, run the underlying `./build/uka ...` or `ctest` commands directly without `gpu-run`.
 
 ## License, Attributions & References
 - **License**: [Apache License 2.0](LICENSE)
