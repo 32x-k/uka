@@ -161,3 +161,19 @@ reports warm streaming TTFT for 16K and 64K contexts.
 DRY_RUN=1 scripts/prefix_hierarchy_gpu_verify.sh \
   --bin /path/to/uka --model /path/to/model --out /path/to/new-output-directory
 ```
+
+
+## Notes & Disclaimers
+
+### Drafter Weights Used in Benchmarks
+- This repository contains **engine code only**; model and drafter weights are not included (`models/` is gitignored).
+- Some published 125B speculative decoding benchmarks use an **unpublished custom fine-tuned DFlash2 drafter** (further distilled from the 125B target on Japanese, coding, and general long-form distributions for ~200K steps, yielding roughly **+5–6% average / +6–12% Japanese** decode throughput over the stock public DFlash2 checkpoint while keeping 100% bit-exact greedy target parity).
+- With public DFlash2 weights, exact acceptance length and `tok/s` will differ, though lossless greedy output parity is identical.
+
+### HTTP Server Security Notice
+- The built-in HTTP server (`--server`) is intended for **local development and trusted LAN use only** (default bind `127.0.0.1`, no authentication). Do **not** expose it directly to the public internet.
+
+## License, Attributions & References
+- **License**: [Apache License 2.0](LICENSE)
+- **Third-Party Attributions**: [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)
+- **Papers & Technical References**: [REFERENCES.md](REFERENCES.md)
