@@ -4,7 +4,8 @@
 - Always commit using the repository owner's identity:
   - `user.name = 32x-k`
   - `user.email = 59412454+32x-k@users.noreply.github.com`
-- Do **NOT** use AI agent identities (e.g., `Codex`, `Devin`, `*@openai.com`, `*@cognition.ai`, `*@localhost`) as Git author/committer, and do **NOT** add `Co-authored-by` trailers for AI agents.
+- Do **NOT** use AI agent identities (e.g., `Codex`, `Devin`, `*@openai.com`, `*@cognition.ai`, `*@localhost`) as Git author/committer.
+- `Co-authored-by` trailers are **allowed and encouraged** whenever external code is quoted, adapted, or co-authored by another contributor.
 
 ## 2. No Machine-Local Absolute Paths in Tracked Files
 - Do **NOT** hardcode machine-local absolute paths (such as `/home/<user>/...` or `/path/to/work/...`) in any tracked source files, scripts, tests, or public documentation.
