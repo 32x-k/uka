@@ -125,9 +125,13 @@ DRY_RUN=1 scripts/prefix_hierarchy_gpu_verify.sh \
 ## Notes & Disclaimers
 
 ### Drafter Weights Used in Benchmarks
-- This repository contains **engine code only**; model and drafter weights are not included.
-- Some published 125B speculative decoding benchmarks use an **unpublished custom fine-tuned DFlash2 drafter** based on [`san-digital/Qwen3.8-Flash-Next-DFlash2`](https://huggingface.co/san-digital/Qwen3.8-Flash-Next-DFlash2) (further distilled from the 125B target on Japanese, coding, and general long-form distributions for ~200K steps, yielding roughly **+5–6% average / +6–12% Japanese** decode throughput over the stock public DFlash2 checkpoint while keeping 100% bit-exact greedy target parity).
-- With public DFlash2 weights, exact acceptance length and `tok/s` will differ, though lossless greedy output parity is identical.
+- This repository contains **inference engine source code only**; model and drafter weights are not bundled, and each external model remains subject to its own license.
+- Some 125B speculative decoding benchmarks use an **unpublished custom DFlash2 drafter** based on [`san-digital/Qwen3.8-Flash-Next-DFlash2`](https://huggingface.co/san-digital/Qwen3.8-Flash-Next-DFlash2), further distilled on Japanese, coding, and general distributions to improve alignment and acceptance rate with EXL3-quantized target models.
+- In internal benchmarks, this custom drafter achieved roughly **+5–6% average** throughput over the public drafter, though the gain varies with prompt content and context length.
+- Under all tested conditions, greedy output matches the same quantized target model without speculative decoding bit-for-bit. When using public drafter weights, acceptance length and `tok/s` may differ from the published numbers.
+
+### About This Project
+- This is a personal hobby and research/development project exploring fast LLM inference on AMD GPUs. Published numbers are measurements from a specific test setup and do not guarantee performance, behavior, or compatibility on other environments.
 
 ### HTTP Server Security Notice
 - The built-in HTTP server (`--server`) is intended for **local development and trusted LAN use only** (default bind `127.0.0.1`, no authentication). Do **not** expose it directly to the public internet.
