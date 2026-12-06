@@ -41,6 +41,7 @@ static_assert(abi::dispatch_packet(abi::pm4(120001), dispatch_example,
 int main(int argc, char **argv) {
   static_assert(tinygrad_ref::ring_index(9, 8) == 1);
   static_assert(has_ring_space(9, 7, 5, 8));
+  static_assert(has_ring_space(17, 15, 5, 8));
   static_assert(!has_ring_space(9, 7, 6, 8));
   static_assert(abi::pm4(110501).release_event !=
                 abi::pm4(120001).release_event);

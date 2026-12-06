@@ -6,14 +6,14 @@
 #include <optional>
 #include <stdexcept>
 namespace uka::amd {
-constexpr bool has_ring_space(uint64_t write, uint32_t read, uint32_t count,
+constexpr bool has_ring_space(uint64_t write, uint64_t read, uint32_t count,
                               uint32_t capacity) {
-  // CP reports a ring-relative 32-bit dword index. Reserve one empty
-  // dword to distinguish a full ring from an empty one after wrap.
-  if (!std::has_single_bit(capacity) || read >= capacity)
+  // CP reports a monotonically increasing dword index. Reserve one empty
+  // dword to distinguish a full ring from an empty one after address wrap.
+  if (!std::has_single_bit(capacity) || write < read || count >= capacity)
     return false;
-  const auto used = (write - read) & (capacity - 1);
-  return count < capacity - used;
+  const auto used = write - read;
+  return used < capacity && count < capacity - used;
 }
 // One producer per queue. Each slot owns an IB and its kernarg storage.
 // Reservation precedes publication; a failed publication discards the queue.

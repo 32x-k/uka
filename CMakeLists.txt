@@ -21,6 +21,13 @@ if(UKA_NATIVE_AMD_ONLY)
                      -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_native_linkage.cmake)
     add_executable(uka-native-smoke tools/native_smoke.cpp)
     target_link_libraries(uka-native-smoke PRIVATE uka_native_amd)
+    add_executable(uka-native-p1c-stress tools/native_p1c_stress.cpp)
+    target_link_libraries(uka-native-p1c-stress PRIVATE uka_native_amd)
+    target_compile_options(uka-native-p1c-stress PRIVATE -Wall -Wextra -Werror)
+    add_test(NAME native-p1c-cpu COMMAND uka-native-p1c-stress --self-test)
+    add_test(NAME native-p1c-linkage
+             COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:uka-native-p1c-stress>
+                     -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_native_linkage.cmake)
     return()
 endif()
 
