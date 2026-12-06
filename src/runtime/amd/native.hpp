@@ -106,6 +106,12 @@ public:
                   std::array<uint32_t, 3> threads,
                   std::chrono::milliseconds timeout =
                       std::chrono::milliseconds(5000));
+  uint64_t submit_bytes(const KernelImage &kernel,
+                        std::span<const std::byte> arguments,
+                        std::array<uint32_t, 3> groups,
+                        std::array<uint32_t, 3> threads,
+                        std::chrono::milliseconds timeout =
+                            std::chrono::milliseconds(5000));
   NativeFence published_fence(uint64_t fence) const;
   uint64_t submit_after(const NativeFence &dependency, const KernelImage &kernel,
                         std::span<const uint64_t> arguments,
@@ -113,6 +119,13 @@ public:
                         std::array<uint32_t, 3> threads,
                         std::chrono::milliseconds timeout =
                             std::chrono::milliseconds(5000));
+  uint64_t submit_after_bytes(const NativeFence &dependency,
+                              const KernelImage &kernel,
+                              std::span<const std::byte> arguments,
+                              std::array<uint32_t, 3> groups,
+                              std::array<uint32_t, 3> threads,
+                              std::chrono::milliseconds timeout =
+                                  std::chrono::milliseconds(5000));
   uint64_t submit_signal(std::chrono::milliseconds timeout =
                              std::chrono::milliseconds(5000));
   void wait(uint64_t fence, std::chrono::milliseconds timeout =
@@ -196,6 +209,9 @@ void validate_dispatch(const KernelImage &kernel, size_t buffers,
 void validate_hcq_dispatch(const KernelImage &kernel, size_t argument_words,
                            std::array<uint32_t, 3> groups,
                            std::array<uint32_t, 3> threads);
+void validate_dispatch_bytes(const KernelImage &kernel, size_t argument_bytes,
+                             std::array<uint32_t, 3> groups,
+                             std::array<uint32_t, 3> threads);
 void dispatch(const std::filesystem::path &node, Recorder &history,
               const KernelImage &kernel,
               std::span<const DispatchBuffer> buffers,
