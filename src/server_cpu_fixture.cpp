@@ -1,6 +1,7 @@
 #include "uka/server.hpp"
 
 #include <cstdio>
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <chrono>
@@ -38,6 +39,13 @@ void decode_delay() {
     }
 }
 
+void prefill_delay() {
+    if (const char* value = std::getenv("UKA_FIXTURE_PREFILL_DELAY_MS")) {
+        const int ms = std::atoi(value);
+        if (ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    }
+}
+
 void record_batch_width(std::size_t width) {
     if (const char* path = std::getenv("UKA_FIXTURE_BATCH_STATS")) {
         std::ofstream out(path, std::ios::app);
@@ -48,7 +56,9 @@ void record_batch_width(std::size_t width) {
 
 void UkaEngine::set_sampling(const SamplingParams&) {}
 bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& ids, int32_t& next,
-                                     int& cache_hit, std::string&, const std::vector<VisionInjection>*) {
+                                     int& cache_hit, std::string&, const std::vector<VisionInjection>*,
+                                     PrefixCacheObservation* observation) {
+    prefill_delay();
     print_ids(ids);
     single_steps = 0;
     batch_steps.fill(0);
@@ -58,7 +68,32 @@ bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& ids, int32_t& 
     } else {
         next = tok_.encode("A").at(0);
     }
-    cache_hit = 2;
+
+    const std::vector<int32_t> prior_cached_ids = cached_tokens_;
+    const char* mode = std::getenv("UKA_FIXTURE_CACHE_MODE");
+    if (mode && std::string(mode) == "stateful") {
+        size_t overlap = 0;
+        const size_t limit = std::min(prior_cached_ids.size(), ids.size());
+        while (overlap < limit && prior_cached_ids[overlap] == ids[overlap]) ++overlap;
+        const bool reusable = !prior_cached_ids.empty() &&
+            prior_cached_ids.size() < ids.size() && overlap == prior_cached_ids.size();
+        cache_hit = reusable ? static_cast<int>(prior_cached_ids.size()) : 0;
+        if (observation) {
+            observation->first_diff_pos = !prior_cached_ids.empty() && overlap < ids.size()
+                ? static_cast<int>(overlap) : -1;
+            if (cache_hit > 0) observation->miss_reason = "none";
+            else if (prior_cached_ids.empty()) observation->miss_reason = "cold";
+            else observation->miss_reason = "prefix_mismatch";
+        }
+    } else {
+        cache_hit = 2;
+        if (observation) {
+            observation->first_diff_pos = -1;
+            observation->miss_reason = "none";
+        }
+    }
+    cached_tokens_ = ids;
+    cur_pos_ = static_cast<int>(ids.size());
     return true;
 }
 bool UkaEngine::forward_token(int32_t token, int32_t& next, std::string&, bool) {
@@ -70,6 +105,8 @@ bool UkaEngine::forward_token(int32_t token, int32_t& next, std::string&, bool) 
     } else {
         next = single_steps >= 4 ? tok_.eos_id() : token + 1;
     }
+    cached_tokens_.push_back(token);
+    cur_pos_ = static_cast<int>(cached_tokens_.size());
     return true;
 }
 bool UkaEngine::plain_batch_capable() const { return true; }
@@ -99,7 +136,15 @@ bool UkaEngine::forward_batch_plain(const std::vector<BatchReq>& requests,
     }
     return true;
 }
-bool UkaEngine::save_checkpoint(const std::string&, std::string&, int32_t, bool, bool) { std::abort(); }
+bool UkaEngine::save_checkpoint(const std::string& key, std::string&, int32_t next_token_hint, bool, bool) {
+    SequenceCheckpoint ck;
+    ck.key = key.empty() ? "fixture" : key;
+    ck.tokens = cached_tokens_;
+    ck.cur_pos = cur_pos_;
+    ck.next_token_hint = next_token_hint;
+    ck.cache_identity = "fixture";
+    return ckpt_store_.put(std::move(ck));
+}
 bool UkaEngine::speculative_step(int32_t, std::vector<int32_t>&, int&, int&, std::string&) { std::abort(); }
 bool VisionEncoder::encode_image_bytes(const uint8_t*, size_t, std::vector<float>&, int&, hipStream_t,
                                       std::string&) { std::abort(); }

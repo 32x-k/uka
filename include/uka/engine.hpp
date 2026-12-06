@@ -59,6 +59,28 @@ struct SamplingParams {
     float draft_temp() const { return (draft_temperature >= 0.0f) ? draft_temperature : temperature; }
 };
 
+struct PrefixCacheObservation {
+    // First prompt position at which the longest prior live/checkpoint prefix
+    // stopped matching, including the first position beyond the end of that
+    // prior prefix. -1 when the whole prompt is present in the prior state or
+    // when no prior live/checkpoint state exists for comparison.
+    int first_diff_pos = -1;
+    // cold | prefix_mismatch | vision_bypass | identity_mismatch | none
+    std::string miss_reason = "cold";
+};
+
+struct PrefixCacheRuntimeStats {
+    int live_tokens = 0;
+    size_t ram_slots = 0;
+    size_t ram_bytes = 0;
+    size_t ram_max_slots = 0;
+    size_t ram_max_bytes = 0;
+    bool disk_enabled = false;
+    size_t disk_entries = 0;
+    uint64_t disk_bytes = 0;
+    uint64_t disk_budget_bytes = 0;
+};
+
 struct DeviceTensor {
     Exl3Matrix matrix{};
     void* ptr = nullptr;
@@ -156,7 +178,8 @@ public:
     // Multi-turn Prefix-Cached Prefill: reuses exact KV + GDN + PLE + DFlash2 state if current state
     // is a strict prefix of full_prompt_ids; otherwise resets state and prefills from scratch.
     bool prefill_tokens_cached(const std::vector<int32_t>& full_prompt_ids, int32_t& next_token, int& out_cache_hit_tokens, std::string& err,
-                               const std::vector<VisionInjection>* vis_injs = nullptr);
+                               const std::vector<VisionInjection>* vis_injs = nullptr,
+                               PrefixCacheObservation* observation = nullptr);
 
     // Single-Sequence Checkpoint Cache: snapshot the full committed recurrent state
     // (QSA KV/indexer + GDN state/conv + PLE history + DFlash2 hidden/ring-KV +
@@ -181,6 +204,22 @@ public:
     const SamplingParams& sampling() const { return sampling_; }
     int cur_pos() const { return cur_pos_; }
     int max_seq() const { return max_seq_; }
+
+    // Host-side cache occupancy snapshot for observability endpoints. This only
+    // reads host bookkeeping; it performs no GPU synchronization or copies.
+    PrefixCacheRuntimeStats cache_runtime_stats() const {
+        PrefixCacheRuntimeStats stats;
+        stats.live_tokens = cur_pos_;
+        stats.ram_slots = ckpt_store_.size();
+        stats.ram_bytes = ckpt_store_.total_bytes();
+        stats.ram_max_slots = ckpt_store_.max_slots();
+        stats.ram_max_bytes = ckpt_store_.max_bytes();
+        stats.disk_enabled = ckpt_disk_enabled_;
+        stats.disk_entries = ckpt_disk_.entry_count();
+        stats.disk_bytes = ckpt_disk_.total_bytes();
+        stats.disk_budget_bytes = ckpt_disk_.budget_bytes();
+        return stats;
+    }
 
     // Optional MTP Speculative Decoding (loads mtp-q2_0.gguf 100% into R9700 VRAM!)
     bool load_mtp(const std::string& mtp_gguf_path, int n_draft, std::string& err);

@@ -571,17 +571,59 @@ bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::str
 }
 
 bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& full_prompt_ids, int32_t& next_token, int& out_cache_hit_tokens, std::string& err,
-                                      const std::vector<VisionInjection>* vis_injs) {
+                                      const std::vector<VisionInjection>* vis_injs,
+                                      PrefixCacheObservation* observation) {
     if (full_prompt_ids.empty()) {
         err = "Empty prompt";
         return false;
     }
     const bool has_vis = (vis_injs && !vis_injs->empty());
     const size_t cached_n = cached_tokens_.size();
+
+    // Diagnostic-only overlap is captured before restore/reset mutates the live
+    // state. The live scan also serves cache admission, so observation adds no
+    // second pass over the live prefix. RAM/NVMe diagnostic scans are lazy:
+    // successful reuse derives first_diff from the hit itself, while the deeper
+    // scans run only on a miss that already requires full prefill.
+    const bool live_candidate = !has_vis && (!ckpt_disk_enabled_ || !ckpt_live_had_vision_) &&
+        cached_n > 0 && cached_n == static_cast<size_t>(cur_pos_) && cached_n < full_prompt_ids.size();
+    size_t live_overlap = 0;
+    if (live_candidate || observation) {
+        const size_t live_limit = std::min(cached_n, full_prompt_ids.size());
+        while (live_overlap < live_limit && cached_tokens_[live_overlap] == full_prompt_ids[live_overlap]) {
+            ++live_overlap;
+        }
+    }
+    const bool have_prior_state = cached_n > 0 || ckpt_store_.size() > 0 ||
+        (ckpt_disk_enabled_ && ckpt_disk_.entry_count() > 0);
+    auto finalize_observation = [&](size_t hit) {
+        if (!observation) return;
+        if (hit > 0) {
+            observation->first_diff_pos = hit < full_prompt_ids.size() ? static_cast<int>(hit) : -1;
+            observation->miss_reason = has_vis ? "vision_bypass" : "none";
+            return;
+        }
+        size_t longest_overlap = std::max(live_overlap, ckpt_store_.longest_prefix_overlap(full_prompt_ids));
+        if (ckpt_disk_enabled_) {
+            longest_overlap = std::max(longest_overlap, ckpt_disk_.longest_prefix_overlap(full_prompt_ids));
+        }
+        observation->first_diff_pos = have_prior_state && longest_overlap < full_prompt_ids.size()
+            ? static_cast<int>(longest_overlap) : -1;
+        if (has_vis) {
+            observation->miss_reason = "vision_bypass";
+        } else {
+            size_t identity_hit = 0;
+            const bool identity_blocked = ckpt_store_.identity_blocked_prefix(
+                full_prompt_ids, prefill_checkpoint_alignment(),
+                ckpt_disk_enabled_ && disk_sampling_compatible(), ckpt_identity_, identity_hit);
+            if (identity_blocked) observation->miss_reason = "identity_mismatch";
+            else if (have_prior_state && longest_overlap < full_prompt_ids.size()) observation->miss_reason = "prefix_mismatch";
+            else observation->miss_reason = "cold";
+        }
+    };
+
     size_t live_hit = 0;
-    if (!has_vis && (!ckpt_disk_enabled_ || !ckpt_live_had_vision_) && cached_n > 0 && cached_n == static_cast<size_t>(cur_pos_) &&
-        cached_n < full_prompt_ids.size() &&
-        std::equal(cached_tokens_.begin(), cached_tokens_.end(), full_prompt_ids.begin())) {
+    if (live_candidate && live_overlap == cached_n) {
         live_hit = cached_n;
     }
     // RAM checkpoint fallback: restore the stored snapshot with the longest prompt
@@ -603,6 +645,7 @@ bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& full_prompt_id
                     ckpt_store_.put(std::move(*disk));
                     out_cache_hit_tokens = static_cast<int>(hit);
                     std::fprintf(stderr, "[uka] Restored disk checkpoint: pos=%zu\n", hit);
+                    finalize_observation(hit);
                     if (hit == full_prompt_ids.size()) {
                         next_token = hint;
                         return true;
@@ -619,6 +662,7 @@ bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& full_prompt_id
             const int32_t hint = ck->next_token_hint;
             if (!restore_checkpoint_state_(*ck, err)) return false;
             out_cache_hit_tokens = static_cast<int>(ck_hit);
+            finalize_observation(ck_hit);
             if (ck_hit == full_prompt_ids.size()) {
                 next_token = hint;
                 return true;
@@ -629,10 +673,12 @@ bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& full_prompt_id
     }
     if (live_hit > 0) {
         out_cache_hit_tokens = static_cast<int>(live_hit);
+        finalize_observation(live_hit);
         std::vector<int32_t> suffix(full_prompt_ids.begin() + live_hit, full_prompt_ids.end());
         return prefill_tokens(suffix, next_token, err, nullptr);
     }
     out_cache_hit_tokens = 0;
+    finalize_observation(0);
     reset_state();
     return prefill_tokens(full_prompt_ids, next_token, err, vis_injs);
 }

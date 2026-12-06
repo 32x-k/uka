@@ -485,6 +485,12 @@ std::vector<int32_t> BpeTokenizer::encode(const std::string& text, bool recogniz
                     ids.push_back(it->second);
                     continue;
                 }
+                const auto& bt = byte_table();
+                for (unsigned char c : piece) {
+                    auto byte_it = piece_to_id_.find(bt.byte_to_utf8[c]);
+                    if (byte_it != piece_to_id_.end()) ids.push_back(byte_it->second);
+                }
+                continue;
             }
             encode_bpe_segment(piece);
         }

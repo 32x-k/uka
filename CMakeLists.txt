@@ -588,6 +588,17 @@ if(UKA_TEST_TOKENIZER_GGUF)
     uka_add_test(uka-tokenizer-real-gguf cpu-integration uka-tokenizer-test "${tokenizer_fixture}")
 endif()
 
+set(UKA_TEST_SERVER_TOKENIZER_GGUF "" CACHE FILEPATH "Tokenizer GGUF for mock HTTP server CPU integration tests")
+if(NOT UKA_TEST_SERVER_TOKENIZER_GGUF)
+    set(UKA_TEST_SERVER_TOKENIZER_GGUF "${UKA_TEST_TOKENIZER_GGUF}")
+endif()
+if(UKA_TEST_SERVER_TOKENIZER_GGUF)
+    get_filename_component(server_tokenizer_fixture "${UKA_TEST_SERVER_TOKENIZER_GGUF}" ABSOLUTE)
+    if(NOT EXISTS "${server_tokenizer_fixture}" OR IS_DIRECTORY "${server_tokenizer_fixture}")
+        message(FATAL_ERROR "UKA_TEST_SERVER_TOKENIZER_GGUF must name a readable GGUF file")
+    endif()
+endif()
+
 find_package(Python3 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
     uka_add_test(signal_check cpu-fast "${Python3_EXECUTABLE}"
@@ -621,11 +632,11 @@ if(Python3_Interpreter_FOUND)
         endif()
     endif()
 
-    if(UKA_TEST_TOKENIZER_GGUF)
-        foreach(test IN ITEMS test_server_cpu test_server_batch_cpu test_server_tools_cpu test_translate_sidecar_cpu)
+    if(UKA_TEST_SERVER_TOKENIZER_GGUF)
+        foreach(test IN ITEMS test_server_cpu test_server_batch_cpu test_server_cache_observer_cpu test_server_tools_cpu test_translate_sidecar_cpu)
             uka_add_test(${test} cpu-integration "${Python3_EXECUTABLE}"
                          "${CMAKE_CURRENT_SOURCE_DIR}/scripts/${test}.py"
-                         $<TARGET_FILE:uka-server-cpu-fixture> "${tokenizer_fixture}")
+                         $<TARGET_FILE:uka-server-cpu-fixture> "${server_tokenizer_fixture}")
         endforeach()
     endif()
 endif()
