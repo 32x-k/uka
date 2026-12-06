@@ -490,7 +490,7 @@ Ctx make_ctx(const uka::Dfly2Config& c, int len, int anchor_pos, uint64_t seed) 
 bool close_vec(const std::vector<float>& a, const std::vector<float>& b, float rtol) {
     if (a.size() != b.size()) return false;
     for (size_t i = 0; i < a.size(); ++i)
-        if (std::fabs(a[i] - b[i]) > rtol * std::max(1.0f, std::fabs(b[i]))) return false;
+        if (!(std::fabs(a[i] - b[i]) <= rtol * std::max(1.0f, std::fabs(b[i])))) return false;
     return true;
 }
 
@@ -550,6 +550,30 @@ bool test_oracle(const std::string& dir) {
         for (size_t i = 0; i < o1.logits.size(); ++i)
             if (std::fabs(o1.logits[i] - want[i]) > 1e-4f * std::max(1.0f, std::fabs(want[i])))
                 std::printf("  logits[%zu]: got %.6f want %.6f\n", i, o1.logits[i], want[i]);
+    }
+    // Position 19 and 4096 both see all 20 cache rows, so their logits
+    // must differ from rotation alone. The long-position case allows
+    // 2e-4 for end-to-end FP32 drift between the two forward implementations.
+    std::vector<float> last_cache_position_logits;
+    for (int pos : {0, 19, 4096}) {
+        in.anchor_pos = pos;
+        for (auto& index : x.idx) index.anchor_pos = pos;
+        uka::Dfly2DraftOutput shifted;
+        if (!uka::dfly2_draft_forward(ck, x.dctx, in, shifted, err, true)) {
+            std::printf("  forward at position %d failed: %s\n", pos, err.c_str());
+            return false;
+        }
+        const auto expected = oracle_forward(ck, x.dctx, in, true, c.tile_size);
+        const float tolerance = pos == 4096 ? 2e-4f : 1e-4f;
+        if (!close_vec(shifted.logits, expected, tolerance)) {
+            std::printf("  logits disagree with RoPE oracle at position %d\n", pos);
+            ok = false;
+        }
+        if (pos == 19) last_cache_position_logits = shifted.logits;
+        if (pos == 4096 && close_vec(shifted.logits, last_cache_position_logits, tolerance)) {
+            std::puts("  changing only the RoPE position must change the logits");
+            ok = false;
+        }
     }
     for (int t : o1.tokens) ok &= t >= 0 && t < c.vocab_size;
     for (float p : o1.top1_prob) ok &= p > 0.0f && p <= 1.0f;

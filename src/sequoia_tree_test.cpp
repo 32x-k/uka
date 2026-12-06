@@ -98,6 +98,22 @@ void low_confidence_prefers_width() {
     check(uka::tree_spec_validate(t), "low-confidence tree validates");
     check(t.max_depth == 2 && root_children(t) == 2,
           "low-confidence DP chooses branching");
+    check(t.depth[1] == 1 && t.depth[2] == 1 &&
+          t.position_ids[1] == 21 && t.position_ids[2] == 21 &&
+          t.position_ids[3] == 22, "RoPE position follows depth, including siblings");
+
+    TreeSpec bad = t;
+    bad.parent[3] = 3;
+    check(!uka::tree_spec_validate(bad), "reject a cyclic parent");
+    bad = t;
+    bad.ancestor_mask[1] |= 1u << 2;
+    check(!uka::tree_spec_validate(bad), "reject a sibling in the attention mask");
+    bad = t;
+    bad.position_ids[2] = t.base_pos + 2;
+    check(!uka::tree_spec_validate(bad), "reject RoPE positions based on node index");
+    bad = t;
+    bad.path_indices[1] = bad.path_indices[0];
+    check(!uka::tree_spec_validate(bad), "reject a repeated node in the commit traversal");
 }
 
 using Row = std::vector<std::pair<int32_t, double>>;

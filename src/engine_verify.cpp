@@ -1,5 +1,6 @@
 #include "engine_backend.hpp"
 #include "engine_internal.hpp"
+#include "spec_rollback.hpp"
 #include "uka/env_flags.hpp"
 #include "uka/kernels.hpp"
 #include "uka/prefill_kernels.hpp"
@@ -1501,12 +1502,7 @@ void UkaEngine::rollback_verified_state(int pos0, int n_keep, const int32_t ple_
     for (int t = 0; t < n_keep; ++t) {
         kernels::launch_ple_history_advance(ple_hist_dev_, v_ple_norm_ + size_t(t) * hc_dim, hc_dim, cs);
     }
-    ple_prev_[0] = ple_prev_snap[0];
-    ple_prev_[1] = ple_prev_snap[1];
-    for (int t = 0; t < n_keep; ++t) {
-        ple_prev_[0] = ple_prev_[1];
-        ple_prev_[1] = toks[t];
-    }
+    restore_ple_token_history(ple_prev_, ple_prev_snap, toks, n_keep);
 
     // 2. GDN conv + recurrent state replay of the exact n_keep accepted steps
     //    (0 weight reads, ~0.35 ms on the commit stream when pooled).

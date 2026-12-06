@@ -4,6 +4,7 @@
 // the online scale calibrator, positional accept EMAs, and the OFF-path
 // contract (valid_rows == T => identical accept walk).
 #include "uka/hybridspec.hpp"
+#include "spec_rollback.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -240,6 +241,19 @@ void off_path_bit_identical() {
     check(out2.size() == 2 && out2[1] == 42, "bonus comes from the last verified row");
 }
 
+void rollback_replays_only_committed_tokens() {
+    const int32_t snapshot[] = {7, 9};
+    const int32_t verified[] = {100, 11, 22, 33};
+    const int32_t expected[][2] = {{7, 9}, {9, 100}, {100, 11},
+                                  {11, 22}, {22, 33}};
+    for (int kept = 0; kept <= 4; ++kept) {
+        int32_t history[] = {22, 33};  // tentative state after full verify
+        uka::engine_detail::restore_ple_token_history(history, snapshot, verified, kept);
+        check(history[0] == expected[kept][0] && history[1] == expected[kept][1],
+              "rollback restores PLE history for exactly the committed prefix");
+    }
+}
+
 void params_snapshot_consistent() {
     HybridSpecController ctl;
     ExpertSet hot = es({1, 2, 3, 400});
@@ -292,6 +306,7 @@ int main() {
     calibrator_converges();
     accept_ema_tracks_positions();
     off_path_bit_identical();
+    rollback_replays_only_committed_tokens();
     params_snapshot_consistent();
     scale_shifts_decision();
     std::puts("All hybridspec tests passed.");

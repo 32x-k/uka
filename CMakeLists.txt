@@ -497,6 +497,8 @@ endif()
 
 find_package(Python3 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
+    uka_add_test(signal_check cpu-fast "${Python3_EXECUTABLE}"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_signal_check_cpu.py")
     set(python_cpu_tests
         test_dfly2_corpus_cpu
         test_dfly2_prompt_gen_cpu
