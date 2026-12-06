@@ -204,6 +204,13 @@ def test_discovery(tmp: Path) -> None:
         uka_check.discover_test_binaries(b), ["uka-s*"])]
     check("--only glob", sel == ["uka-sample-test", "uka-suffix-test"], str(sel))
 
+    make_stub(b / "uka-grouped-routed-moe-test", rc=99)
+    tree_tests = ("uka-treewy-gdn-test", "uka-tree-qsa-ple-test")
+    for name in tree_tests:
+        stub = b / name
+        stub.write_text("#!/bin/sh\ntouch oracle-fixture\ntest \"$1\" = --cpu-only\n")
+        stub.chmod(0o755)
+
     repo = make_repo(tmp)
     p = run_gate("--cpu", "--repo", str(repo), "--build-dir", str(b))
     v = verdict_json(p.stdout)
@@ -211,7 +218,13 @@ def test_discovery(tmp: Path) -> None:
     check("verdict PASS", v and v["verdict"] == "PASS", str(v))
     check("build check PASS", v["checks"]["build"]["status"] == "PASS", str(v))
     tr = {r["name"]: r["status"] for r in v["test_results"]}
-    check("gpu test SKIP in --cpu", tr.get("uka-sample-test") == "SKIP", str(tr))
+    check("GPU-only tests SKIP in --cpu",
+          tr.get("uka-sample-test") == "SKIP"
+          and tr.get("uka-grouped-routed-moe-test") == "SKIP", str(tr))
+    check("both tree tests run their CPU oracle",
+          all(tr.get(name) == "PASS" for name in tree_tests), str(tr))
+    check("oracle fixture directories cleaned up",
+          not any(any(b.glob(f"{name}-*")) for name in tree_tests))
     check("cpu tests PASS",
           tr.get("uka-bandit-test") == "PASS"
           and tr.get("uka-suffix-test") == "PASS", str(tr))

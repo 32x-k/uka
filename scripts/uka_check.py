@@ -143,6 +143,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -151,17 +152,22 @@ import uka_strict_bench as sb  # noqa: E402  (sha256/parse_stats/prompts reuse)
 
 BASELINE_FORMAT = "uka-check-baseline/v1"
 
-# uka-*-test binaries that call the HIP runtime and cannot pass without a GPU.
-# (heuristic source of truth: the CMakeLists comments + hip*() calls in the
-# test sources — everything not listed here is host-only)
+# Tests that use the HIP runtime in their default mode. CPU_TEST_ARGS
+# selects the host oracle for tests that can run in both tiers.
 GPU_TESTS = {
     "uka-exl3-test",
     "uka-sample-test",
     "uka-gdn-verify-test",
+    "uka-grouped-routed-moe-test",
     "uka-lmhead-test",
     "uka-treewy-gdn-test",
     "uka-tree-qsa-ple-test",
     "uka-tree-singlepass-test",
+}
+
+CPU_TEST_ARGS = {
+    "uka-treewy-gdn-test": ("--cpu-only",),
+    "uka-tree-qsa-ple-test": ("--cpu-only",),
 }
 
 CONFLICT_MARKER_RE = re.compile(rb"^(?:<{7}|>{7}|\|{7}|={7}(?=\s*$))")
@@ -484,11 +490,13 @@ def select_tests(all_tests: list[Path], only: list[str] | None) -> list[Path]:
             if any(fnmatch.fnmatchcase(t.name, pat) for pat in only)]
 
 
-def run_test_binary(path: Path, timeout: int, env: dict) -> dict:
+def run_test_binary(path: Path, args: tuple[str, ...], timeout: int, env: dict) -> dict:
     t0 = time.monotonic()
     try:
-        p = subprocess.run([str(path)], env=env, capture_output=True,
-                           timeout=timeout or None)
+        with tempfile.TemporaryDirectory(prefix=f"{path.name}-", dir=path.parent) as cwd:
+            test_env = {**env, "TMPDIR": cwd, "PYTHONDONTWRITEBYTECODE": "1"}
+            p = subprocess.run([str(path), *args], cwd=cwd, env=test_env,
+                               capture_output=True, timeout=timeout or None)
         rc, tail = p.returncode, (p.stdout + p.stderr)[-400:]
         timed_out = False
     except subprocess.TimeoutExpired as e:
@@ -503,20 +511,21 @@ def run_test_binary(path: Path, timeout: int, env: dict) -> dict:
 
 def run_tests(build_dir: Path, only: list[str] | None, timeout: int,
               run_gpu: bool, env: dict) -> tuple[dict, list[dict]]:
-    """Returns (check, per-test results). run_gpu=False -> GPU tests SKIP."""
-    found = discover_test_binaries(build_dir)
+    """Return (check, per-test results), using host oracles in the CPU tier."""
+    found = discover_test_binaries(build_dir.resolve())
     selected = select_tests(found, only)
     unknown = [p for p in (only or [])
                if not any(fnmatch.fnmatchcase(t.name, p) for t in found)]
     results: list[dict] = []
     skipped_gpu = []
     for t in selected:
-        if t.name in GPU_TESTS and not run_gpu:
+        args = () if run_gpu else CPU_TEST_ARGS.get(t.name, ())
+        if not run_gpu and t.name in GPU_TESTS and not args:
             skipped_gpu.append(t.name)
             results.append({"name": t.name, "status": "SKIP",
                             "detail": "needs GPU (HIP runtime)"})
         else:
-            results.append(run_test_binary(t, timeout, env))
+            results.append(run_test_binary(t, args, timeout, env))
     ran = [r for r in results if r["status"] != "SKIP"]
     failed = [r["name"] for r in ran if r["status"] == "FAIL"]
     check = {"status": "PASS", "detail": ""}

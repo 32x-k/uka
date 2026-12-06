@@ -1,4 +1,5 @@
 #include "uka/tokenizer.hpp"
+#include "tokenizer_test_fixture.hpp"
 
 #include <cstdint>
 #include <string>
@@ -458,18 +459,24 @@ size_t exhaustive_short_strings(const uka::BpeTokenizer& tokenizer, const Legacy
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 2) {
-        std::fprintf(stderr, "usage: %s TOKENIZER_GGUF [LONG_TEXT_FILE]\n", argv[0]);
-        return 2;
+    std::string model_path;
+    if (argc >= 2) {
+        model_path = argv[1];
+    } else {
+        // Test assertions can call std::exit, so use static lifetime for cleanup.
+        static const tokenizer_test_fixture::FixtureDirectory fixture;
+        const auto path = fixture.path() / "legacy.gguf";
+        tokenizer_test_fixture::write_fixture(path, false, false);
+        model_path = path.string();
     }
     uka::BpeTokenizer tokenizer;
     std::string err;
-    if (!tokenizer.load_from_gguf(argv[1], err)) {
+    if (!tokenizer.load_from_gguf(model_path, err)) {
         std::fprintf(stderr, "%s\n", err.c_str());
         return 1;
     }
     LegacyVocab legacy;
-    if (!legacy.load(argv[1], err)) {
+    if (!legacy.load(model_path, err)) {
         std::fprintf(stderr, "%s\n", err.c_str());
         return 1;
     }

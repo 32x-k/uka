@@ -1,6 +1,18 @@
 cmake_minimum_required(VERSION 3.24)
 project(uka LANGUAGES CXX)
 
+function(uka_add_test name label)
+    set(work_dir "${CMAKE_BINARY_DIR}/ctest-work/${name}")
+    file(MAKE_DIRECTORY "${work_dir}")
+    add_test(NAME "${name}" COMMAND ${ARGN} WORKING_DIRECTORY "${work_dir}")
+    set_tests_properties("${name}" PROPERTIES
+        LABELS "${label}"
+        ENVIRONMENT "TMPDIR=${work_dir};PYTHONDONTWRITEBYTECODE=1")
+    if(label MATCHES "^gpu-")
+        set_tests_properties("${name}" PROPERTIES RESOURCE_LOCK gpu)
+    endif()
+endfunction()
+
 option(UKA_NATIVE_AMD_ONLY "Build the standalone native AMD runtime and tests" OFF)
 if(UKA_NATIVE_AMD_ONLY)
     add_library(uka_native_amd STATIC src/runtime/amd/native.cpp src/runtime/amd/hsaco.cpp)
@@ -12,32 +24,29 @@ if(UKA_NATIVE_AMD_ONLY)
     add_executable(uka-native-runtime-test tools/native_runtime_test.cpp)
     target_link_libraries(uka-native-runtime-test PRIVATE uka_native_amd)
     enable_testing()
-    add_test(NAME native-runtime COMMAND uka-native-runtime-test)
+    uka_add_test(native-runtime native-isolated uka-native-runtime-test)
     find_package(OpenSSL REQUIRED COMPONENTS Crypto)
     add_executable(uka-native-kernel-parity tools/native_kernel_parity.cpp)
     target_link_libraries(uka-native-kernel-parity PRIVATE uka_native_amd OpenSSL::Crypto)
-    add_test(NAME native-kernel-linkage
-             COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:uka-native-kernel-parity>
+    uka_add_test(native-kernel-linkage native-isolated ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:uka-native-kernel-parity>
                      -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_native_linkage.cmake)
     add_executable(uka-native-smoke tools/native_smoke.cpp)
     target_link_libraries(uka-native-smoke PRIVATE uka_native_amd)
     add_executable(uka-native-p1c-stress tools/native_p1c_stress.cpp)
     target_link_libraries(uka-native-p1c-stress PRIVATE uka_native_amd)
     target_compile_options(uka-native-p1c-stress PRIVATE -Wall -Wextra -Werror)
-    add_test(NAME native-p1c-cpu COMMAND uka-native-p1c-stress --self-test)
-    add_test(NAME native-p1c-linkage
-             COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:uka-native-p1c-stress>
+    uka_add_test(native-p1c-cpu native-isolated uka-native-p1c-stress --self-test)
+    uka_add_test(native-p1c-linkage native-isolated ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:uka-native-p1c-stress>
                      -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_native_linkage.cmake)
     add_executable(uka-native-p2-hcq-test tools/native_p2_hcq_test.cpp)
     target_link_libraries(uka-native-p2-hcq-test PRIVATE uka_native_amd)
     target_compile_options(uka-native-p2-hcq-test PRIVATE -Wall -Wextra -Werror)
-    add_test(NAME native-p2-hcq-cpu COMMAND uka-native-p2-hcq-test)
+    uka_add_test(native-p2-hcq-cpu native-isolated uka-native-p2-hcq-test)
     add_executable(uka-native-p2-hcq-bench tools/native_p2_hcq_bench.cpp)
     target_link_libraries(uka-native-p2-hcq-bench PRIVATE uka_native_amd OpenSSL::Crypto)
     target_compile_options(uka-native-p2-hcq-bench PRIVATE -Wall -Wextra -Werror)
-    add_test(NAME native-p2-hcq-bench-cpu COMMAND uka-native-p2-hcq-bench --self-test)
-    add_test(NAME native-p2-hcq-linkage
-             COMMAND ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:uka-native-p2-hcq-bench>
+    uka_add_test(native-p2-hcq-bench-cpu native-isolated uka-native-p2-hcq-bench --self-test)
+    uka_add_test(native-p2-hcq-linkage native-isolated ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:uka-native-p2-hcq-bench>
                      -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_native_linkage.cmake)
     return()
 endif()
@@ -289,6 +298,8 @@ target_compile_options(uka-hot-profile-test PRIVATE -O3 -Wall -Wextra -Werror)
 add_executable(uka-dfly2-export-test src/dfly2_export_test.cpp src/dfly2_export.cpp)
 target_include_directories(uka-dfly2-export-test PRIVATE include)
 target_compile_options(uka-dfly2-export-test PRIVATE -O3 -Wall -Wextra)
+target_compile_definitions(uka-dfly2-export-test PRIVATE
+    UKA_DFLY2_READER_SCRIPT="${CMAKE_CURRENT_SOURCE_DIR}/scripts/dfly2_shard_reader.py")
 
 # DFly2 shared_head.safetensors export test (host-only; exl3.cpp supplies the
 # engine's own host dequantize reference for the EXL3 lm_head case)
@@ -426,3 +437,100 @@ add_executable(uka-ple-ng8-test src/ple_ng8_test.cpp src/checkpoint_disk.cpp)
 target_include_directories(uka-ple-ng8-test PRIVATE include)
 target_compile_options(uka-ple-ng8-test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(uka-ple-ng8-test PRIVATE uka_ple_ng8 json-c OpenSSL::Crypto)
+
+enable_testing()
+
+set(cpu_fast_tests
+    uka-bandit-test
+    uka-batch-decode-test
+    uka-ckpt-disk-test
+    uka-ckpt-test
+    uka-dfly2-forward-test
+    uka-dfly2-loader-test
+    uka-draft-calib-test
+    uka-exl3-highbpw-test
+    uka-exl3-repack-test
+    uka-expert-aware-test
+    uka-gguf-qwen4-test
+    uka-hot-profile-test
+    uka-hybridspec-test
+    uka-native-p2-hcq-test
+    uka-prefill-cascade-test
+    uka-prefill-gemm-policy-test
+    uka-q6k-cpu-test
+    uka-sequoia-tree-test
+    uka-targetrows-unispec-test
+    uka-tokenizer-qwen4-test
+    uka-tokenizer-test
+    uka-tree-evict-n1-test
+    uka-vision-dflash-opt-test)
+foreach(test IN LISTS cpu_fast_tests)
+    uka_add_test(${test} cpu-fast ${test})
+endforeach()
+
+foreach(test IN ITEMS uka-treewy-gdn-test uka-tree-qsa-ple-test)
+    uka_add_test(${test}-cpu cpu-fast ${test} --cpu-only)
+    uka_add_test(${test}-gpu gpu-smoke ${test} --gpu)
+endforeach()
+
+foreach(test IN ITEMS uka-sample-test uka-gdn-verify-test uka-lmhead-test
+                      uka-grouped-routed-moe-test uka-tree-singlepass-test)
+    uka_add_test(${test} gpu-smoke ${test})
+endforeach()
+uka_add_test(uka-exl3-highbpw-test-gpu gpu-smoke uka-exl3-highbpw-test --gpu)
+uka_add_test(uka-exl3-test gpu-full uka-exl3-test)
+
+# The suffix and DForkTree tests also enforce timing bounds.
+foreach(test IN ITEMS uka-suffix-test uka-dforktree-test uka-dflash2-config-test
+                      uka-ple-ng8-test uka-shared-head-export-test uka-translate-test)
+    uka_add_test(${test} cpu-integration ${test})
+endforeach()
+
+set(UKA_TEST_TOKENIZER_GGUF "" CACHE FILEPATH "Tokenizer GGUF for optional CPU integration tests")
+if(UKA_TEST_TOKENIZER_GGUF)
+    get_filename_component(tokenizer_fixture "${UKA_TEST_TOKENIZER_GGUF}" ABSOLUTE)
+    if(NOT EXISTS "${tokenizer_fixture}" OR IS_DIRECTORY "${tokenizer_fixture}")
+        message(FATAL_ERROR "UKA_TEST_TOKENIZER_GGUF must name a readable GGUF file")
+    endif()
+    uka_add_test(uka-tokenizer-real-gguf cpu-integration uka-tokenizer-test "${tokenizer_fixture}")
+endif()
+
+find_package(Python3 QUIET COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+    set(python_cpu_tests
+        test_dfly2_corpus_cpu
+        test_dfly2_prompt_gen_cpu
+        test_patch_qwen4_ja_cpu
+        test_rdna4_spill_audit_cpu
+        test_strict_bench_cpu
+        test_uka_check_cpu)
+    foreach(test IN LISTS python_cpu_tests)
+        uka_add_test(${test} cpu-integration "${Python3_EXECUTABLE}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/scripts/${test}.py")
+    endforeach()
+
+    execute_process(COMMAND "${Python3_EXECUTABLE}" -c "import numpy"
+                    RESULT_VARIABLE numpy_status OUTPUT_QUIET ERROR_QUIET)
+    if(numpy_status STREQUAL "0")
+        uka_add_test(uka-dfly2-export-test cpu-integration uka-dfly2-export-test)
+        set_property(TEST uka-dfly2-export-test APPEND PROPERTY ENVIRONMENT
+                     "UKA_DFLY2_TEST_PYTHON=${Python3_EXECUTABLE}")
+        execute_process(COMMAND "${Python3_EXECUTABLE}" -c
+                        "import importlib.util; raise SystemExit(importlib.util.find_spec('torch') is None)"
+                        RESULT_VARIABLE torch_status OUTPUT_QUIET ERROR_QUIET)
+        if(torch_status STREQUAL "0")
+            foreach(test IN ITEMS test_dfly2_train_cpu test_dfly2_colab_cpu)
+                uka_add_test(${test} cpu-integration "${Python3_EXECUTABLE}"
+                             "${CMAKE_CURRENT_SOURCE_DIR}/scripts/${test}.py")
+            endforeach()
+        endif()
+    endif()
+
+    if(UKA_TEST_TOKENIZER_GGUF)
+        foreach(test IN ITEMS test_server_cpu test_server_batch_cpu test_translate_sidecar_cpu)
+            uka_add_test(${test} cpu-integration "${Python3_EXECUTABLE}"
+                         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/${test}.py"
+                         $<TARGET_FILE:uka-server-cpu-fixture> "${tokenizer_fixture}")
+        endforeach()
+    endif()
+endif()

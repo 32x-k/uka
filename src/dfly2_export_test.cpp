@@ -343,6 +343,15 @@ bool write_manifest(const std::string& dir, uint64_t seed, int n_records) {
     return true;
 }
 
+std::string shell_quote(const std::string& arg) {
+    std::string quoted = "'";
+    for (char c : arg) {
+        if (c == '\'') quoted += "'\\''";
+        else quoted += c;
+    }
+    return quoted + "'";
+}
+
 std::string find_reader_script(const char* argv0) {
     const char* env = std::getenv("UKA_DFLY2_READER");
     if (env && std::filesystem::exists(env)) return env;
@@ -361,6 +370,9 @@ std::string find_reader_script(const char* argv0) {
             p = p.parent_path();
         }
     }
+#ifdef UKA_DFLY2_READER_SCRIPT
+    if (std::filesystem::exists(UKA_DFLY2_READER_SCRIPT)) return UKA_DFLY2_READER_SCRIPT;
+#endif
     return {};
 }
 
@@ -397,7 +409,9 @@ int main(int argc, char** argv) {
     if (script.empty()) {
         check(false, "python reader: scripts/dfly2_shard_reader.py not found");
     } else {
-        const std::string cmd = "python3 " + script + " --verify " + dir_small;
+        const char* python = std::getenv("UKA_DFLY2_TEST_PYTHON");
+        const std::string cmd = shell_quote(python ? python : "python3") + " " +
+                                shell_quote(script) + " --verify " + shell_quote(dir_small);
         const int rc = std::system(cmd.c_str());
         check(rc == 0, "python shard reader --verify (numpy/torch)");
     }
