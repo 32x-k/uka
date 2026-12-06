@@ -15,16 +15,85 @@ endfunction()
 
 option(UKA_NATIVE_AMD_ONLY "Build the standalone native AMD runtime and tests" OFF)
 if(UKA_NATIVE_AMD_ONLY)
-    add_library(uka_native_amd STATIC src/runtime/amd/native.cpp src/runtime/amd/hsaco.cpp)
+    add_library(uka_native_amd STATIC src/runtime/amd/native.cpp src/runtime/amd/hsaco.cpp src/runtime/amd/hsaco_audit.cpp)
     find_library(UKA_LLVM_LIBRARY LLVM REQUIRED)
     target_link_libraries(uka_native_amd PRIVATE ${UKA_LLVM_LIBRARY})
-    target_include_directories(uka_native_amd PUBLIC src/runtime/amd)
+    target_include_directories(uka_native_amd PUBLIC src/runtime/amd include)
     target_compile_features(uka_native_amd PUBLIC cxx_std_23)
     target_compile_options(uka_native_amd PRIVATE -Wall -Wextra -Werror)
     add_executable(uka-native-runtime-test tools/native_runtime_test.cpp)
     target_link_libraries(uka-native-runtime-test PRIVATE uka_native_amd)
     enable_testing()
     uka_add_test(native-runtime native-isolated uka-native-runtime-test)
+    add_executable(uka-native-abi-test tools/native_amd_abi_test.cpp)
+    target_include_directories(uka-native-abi-test PRIVATE src)
+    target_link_libraries(uka-native-abi-test PRIVATE uka_native_amd)
+    target_compile_options(uka-native-abi-test PRIVATE -Wall -Wextra -Werror)
+    uka_add_test(native-amd-abi native-isolated uka-native-abi-test)
+
+    find_program(UKA_NATIVE_BASH bash REQUIRED)
+    find_program(UKA_NATIVE_HIPCC hipcc HINTS /opt/rocm/bin REQUIRED)
+    find_program(UKA_NATIVE_OFFLOAD_BUNDLER clang-offload-bundler
+                 HINTS /opt/rocm/lib/llvm/bin /opt/rocm/llvm/bin REQUIRED)
+    find_path(UKA_NATIVE_HIP_INCLUDE_DIR hip/hip_runtime_api.h
+              HINTS /opt/rocm/include REQUIRED)
+    set(UKA_NATIVE_P4_HSACO_DIR "${CMAKE_BINARY_DIR}/p4-hsaco" CACHE PATH
+        "Directory for standalone gfx1201/gfx1151 production HSACO artifacts")
+    set(UKA_NATIVE_P4_HSACO_JOBS 4 CACHE STRING
+        "Parallel HIP device compile jobs used for native HSACO generation")
+    file(GLOB UKA_NATIVE_P4_KERNEL_SOURCES CONFIGURE_DEPENDS src/kernels/*.hip)
+    file(GLOB UKA_NATIVE_P4_KERNEL_HEADERS CONFIGURE_DEPENDS include/uka/*.hpp src/kernels/*.cuh)
+    set(UKA_NATIVE_P4_MANIFEST "${UKA_NATIVE_P4_HSACO_DIR}/manifest.tsv")
+    set(UKA_NATIVE_P4_AUDIT_JSON "${UKA_NATIVE_P4_HSACO_DIR}/hsaco_audit.json")
+    add_executable(uka-native-hsaco-audit tools/native_hsaco_audit.cpp)
+    target_link_libraries(uka-native-hsaco-audit PRIVATE uka_native_amd)
+    target_compile_options(uka-native-hsaco-audit PRIVATE -Wall -Wextra -Werror)
+    add_custom_command(
+        OUTPUT "${UKA_NATIVE_P4_MANIFEST}" "${UKA_NATIVE_P4_AUDIT_JSON}"
+        COMMAND ${CMAKE_COMMAND} -E env
+                "HIPCC=${UKA_NATIVE_HIPCC}"
+                "CLANG_OFFLOAD_BUNDLER=${UKA_NATIVE_OFFLOAD_BUNDLER}"
+                "${UKA_NATIVE_BASH}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/build_p4_hsaco.sh"
+                "${UKA_NATIVE_P4_HSACO_DIR}" "${UKA_NATIVE_P4_HSACO_JOBS}"
+        COMMAND uka-native-hsaco-audit --json "${UKA_NATIVE_P4_AUDIT_JSON}"
+                "${UKA_NATIVE_P4_MANIFEST}"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        DEPENDS uka-native-hsaco-audit tools/build_p4_hsaco.sh
+                ${UKA_NATIVE_P4_KERNEL_SOURCES} ${UKA_NATIVE_P4_KERNEL_HEADERS}
+        VERBATIM)
+    add_custom_target(uka-native-p4-hsaco ALL
+                      DEPENDS "${UKA_NATIVE_P4_MANIFEST}" "${UKA_NATIVE_P4_AUDIT_JSON}")
+    add_custom_target(uka-native-p4-hsaco-audit ALL)
+    add_dependencies(uka-native-p4-hsaco-audit uka-native-p4-hsaco)
+    uka_add_test(native-hsaco-audit native-isolated uka-native-hsaco-audit
+                 --json hsaco_audit.json "${UKA_NATIVE_P4_MANIFEST}")
+    uka_add_test(native-hsaco-audit-linkage native-isolated ${CMAKE_COMMAND}
+                 -DBINARY=$<TARGET_FILE:uka-native-hsaco-audit>
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_native_linkage.cmake)
+
+    add_executable(uka-native-kernel-layout-test tools/native_kernel_layout_test.cpp)
+    target_link_libraries(uka-native-kernel-layout-test PRIVATE uka_native_amd)
+    target_include_directories(uka-native-kernel-layout-test PRIVATE include "${UKA_NATIVE_HIP_INCLUDE_DIR}")
+    target_compile_definitions(uka-native-kernel-layout-test PRIVATE __HIP_PLATFORM_AMD__)
+    target_compile_options(uka-native-kernel-layout-test PRIVATE -Wall -Wextra -Werror)
+    add_dependencies(uka-native-kernel-layout-test uka-native-p4-hsaco uka-native-p4-hsaco-audit)
+    uka_add_test(native-kernel-layout native-isolated uka-native-kernel-layout-test
+                 "${UKA_NATIVE_P4_MANIFEST}")
+    uka_add_test(native-kernel-layout-linkage native-isolated ${CMAKE_COMMAND}
+                 -DBINARY=$<TARGET_FILE:uka-native-kernel-layout-test>
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_native_linkage.cmake)
+    add_executable(uka-native-hsaco-relocation-test tools/native_hsaco_relocation_test.cpp)
+    target_link_libraries(uka-native-hsaco-relocation-test PRIVATE uka_native_amd)
+    target_compile_options(uka-native-hsaco-relocation-test PRIVATE -Wall -Wextra -Werror)
+    add_dependencies(uka-native-hsaco-relocation-test uka-native-p4-hsaco)
+    uka_add_test(native-hsaco-relocation native-isolated uka-native-hsaco-relocation-test
+                 "${UKA_NATIVE_P4_MANIFEST}")
+    uka_add_test(native-hsaco-relocation-linkage native-isolated ${CMAKE_COMMAND}
+                 -DBINARY=$<TARGET_FILE:uka-native-hsaco-relocation-test>
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_native_linkage.cmake)
+    uka_add_test(native-dependency-audit native-isolated ${CMAKE_COMMAND}
+                 -DBINARY_DIR=${CMAKE_BINARY_DIR}
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_native_dependencies.cmake)
     find_package(OpenSSL REQUIRED COMPONENTS Crypto)
     add_executable(uka-native-kernel-parity tools/native_kernel_parity.cpp)
     target_link_libraries(uka-native-kernel-parity PRIVATE uka_native_amd OpenSSL::Crypto)
@@ -451,6 +520,16 @@ add_executable(uka-native-p2-hcq-test tools/native_p2_hcq_test.cpp)
 target_include_directories(uka-native-p2-hcq-test PRIVATE src/runtime/amd)
 target_compile_options(uka-native-p2-hcq-test PRIVATE -Wall -Wextra -Werror)
 
+# P4c real-kernel HIP/native parity harness. It intentionally links HIP because
+# it is a comparison harness, not a native-runtime dependency-audited binary.
+find_library(UKA_P4_LLVM_LIBRARY LLVM REQUIRED)
+add_executable(uka-p4-kernel-parity
+    tools/native_p4_kernel_parity.cpp
+    src/runtime/amd/native.cpp src/runtime/amd/hsaco.cpp src/runtime/amd/hsaco_audit.cpp)
+target_include_directories(uka-p4-kernel-parity PRIVATE src/runtime/amd include)
+target_compile_options(uka-p4-kernel-parity PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(uka-p4-kernel-parity PRIVATE amdhip64 OpenSSL::Crypto ${UKA_P4_LLVM_LIBRARY})
+
 add_executable(uka-ple-ng8-test src/ple_ng8_test.cpp src/checkpoint_disk.cpp)
 target_include_directories(uka-ple-ng8-test PRIVATE include)
 target_compile_options(uka-ple-ng8-test PRIVATE -Wall -Wextra -Werror)
@@ -486,6 +565,7 @@ set(cpu_fast_tests
 foreach(test IN LISTS cpu_fast_tests)
     uka_add_test(${test} cpu-fast ${test})
 endforeach()
+uka_add_test(uka-p4-kernel-parity-selftest cpu-fast uka-p4-kernel-parity --self-test)
 
 foreach(test IN ITEMS uka-treewy-gdn-test uka-tree-qsa-ple-test)
     uka_add_test(${test}-cpu cpu-fast ${test} --cpu-only)

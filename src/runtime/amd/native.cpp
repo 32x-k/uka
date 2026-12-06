@@ -275,7 +275,7 @@ public:
 
 } // namespace
 
-class detail::AllocationImpl {
+struct detail::AllocationImpl {
 public:
   Memory memory;
   AllocationImpl(std::shared_ptr<detail::DeviceImpl> device, size_t bytes,
@@ -431,6 +431,7 @@ struct DoorbellMapping {
 };
 struct CodeEntry {
   std::vector<std::byte> image;
+  std::vector<ImageRelocation> relocations;
   uint64_t descriptor, entry;
   std::unique_ptr<Memory> memory;
 };
@@ -637,29 +638,43 @@ struct NativeQueue::Impl {
   CodeEntry &code_for(const KernelImage &kernel) {
     for (auto &entry : code_cache)
       if (entry.descriptor == kernel.descriptor && entry.entry == kernel.entry &&
-          entry.image == kernel.image)
+          entry.image == kernel.image && entry.relocations == kernel.relocations)
         return entry;
     if (code_cache.size() >= 8)
       throw std::runtime_error("too many kernels on one native queue");
-    CodeEntry entry{kernel.image, kernel.descriptor, kernel.entry,
+    CodeEntry entry{kernel.image, kernel.relocations, kernel.descriptor,
+                    kernel.entry,
                     std::make_unique<Memory>(device,
                                              page_size(kernel.image.size()),
                                              MemoryDomain::gtt, true,
                                              queue->id)};
     std::memcpy(reinterpret_cast<void *>(entry.memory->va), kernel.image.data(),
                 kernel.image.size());
+    for (const auto relocation : entry.relocations) {
+      if (relocation.target >= entry.image.size() ||
+          entry.memory->va > UINT64_MAX - relocation.target)
+        throw std::runtime_error("invalid internal image relocation");
+      const uint64_t value = entry.memory->va + relocation.target;
+      std::memcpy(reinterpret_cast<std::byte *>(entry.memory->va) +
+                      relocation.offset,
+                  &value, sizeof(value));
+    }
     code_cache.push_back(std::move(entry));
     return code_cache.back();
   }
   uint64_t submit_kernel(const KernelImage &kernel,
-                         std::span<const uint64_t> arguments,
+                         std::span<const std::byte> arguments,
                          abi::Dimensions groups, abi::Dimensions threads,
                          std::chrono::milliseconds timeout,
+                         bool packed_buffer_args_only,
                          const std::shared_ptr<detail::FenceState> &dependency = {},
                          uint32_t wait_value = 0) {
     if (dependency && !dependency->control.accessible(device))
       throw std::invalid_argument("compute fence is outside this GPU VM");
-    validate_dispatch(kernel, arguments.size(), groups, threads);
+    if (packed_buffer_args_only)
+      validate_dispatch(kernel, arguments.size() / sizeof(uint64_t), groups, threads);
+    else
+      validate_dispatch_bytes(kernel, arguments.size(), groups, threads);
     if (timeout.count() < 0)
       throw std::invalid_argument("negative timeout");
     if (next_fence == UINT32_MAX)
@@ -670,8 +685,9 @@ struct NativeQueue::Impl {
     const size_t slot = acquire_slot(fence, deadline);
     bool published = false;
     try {
-      auto *kernarg = reinterpret_cast<uint64_t *>(slots[slot].kernarg->va);
-      std::copy(arguments.begin(), arguments.end(), kernarg);
+      auto *kernarg = reinterpret_cast<std::byte *>(slots[slot].kernarg->va);
+      if (!arguments.empty())
+        std::memcpy(kernarg, arguments.data(), arguments.size());
       const uint64_t entry_point = code.memory->va + kernel.entry;
       if (entry_point >> 48)
         throw std::runtime_error("shader entry does not fit COMPUTE_PGM_HI");
@@ -760,7 +776,15 @@ uint64_t NativeQueue::submit(const KernelImage &kernel,
                              std::array<uint32_t, 3> groups,
                              std::array<uint32_t, 3> threads,
                              std::chrono::milliseconds timeout) {
-  return impl->submit_kernel(kernel, arguments, groups, threads, timeout);
+  return impl->submit_kernel(kernel, std::as_bytes(arguments), groups, threads,
+                             timeout, true);
+}
+uint64_t NativeQueue::submit_bytes(const KernelImage &kernel,
+                                   std::span<const std::byte> arguments,
+                                   std::array<uint32_t, 3> groups,
+                                   std::array<uint32_t, 3> threads,
+                                   std::chrono::milliseconds timeout) {
+  return impl->submit_kernel(kernel, arguments, groups, threads, timeout, false);
 }
 NativeFence NativeQueue::published_fence(uint64_t fence) const {
   if (!fence || fence > impl->next_fence)
@@ -775,7 +799,18 @@ uint64_t NativeQueue::submit_after(const NativeFence &dependency,
                                   std::chrono::milliseconds timeout) {
   if (!dependency.state)
     throw std::invalid_argument("missing compute dependency");
-  return impl->submit_kernel(kernel, arguments, groups, threads, timeout,
+  return impl->submit_kernel(kernel, std::as_bytes(arguments), groups, threads,
+                             timeout, true, dependency.state, dependency.generation);
+}
+uint64_t NativeQueue::submit_after_bytes(const NativeFence &dependency,
+                                         const KernelImage &kernel,
+                                         std::span<const std::byte> arguments,
+                                         std::array<uint32_t, 3> groups,
+                                         std::array<uint32_t, 3> threads,
+                                         std::chrono::milliseconds timeout) {
+  if (!dependency.state)
+    throw std::invalid_argument("missing compute dependency");
+  return impl->submit_kernel(kernel, arguments, groups, threads, timeout, false,
                              dependency.state, dependency.generation);
 }
 uint64_t NativeQueue::submit_signal(std::chrono::milliseconds timeout) {
@@ -952,6 +987,11 @@ void validate_common_kernel(const KernelImage &kernel) {
       ((kernel.rsrc2 >> 1) & 31) != 2 || kernel.entry >= kernel.image.size() ||
       kernel.entry % 256 || kernel.lds_bytes > 65536)
     throw std::invalid_argument("unsupported PM4 kernel ABI");
+  for (const auto relocation : kernel.relocations)
+    if (relocation.offset % 8 || relocation.offset >= kernel.image.size() ||
+        sizeof(uint64_t) > kernel.image.size() - relocation.offset ||
+        relocation.target >= kernel.image.size())
+      throw std::invalid_argument("unsupported kernel image relocation");
 }
 void validate_hcq_kernel(const KernelImage &kernel, size_t argument_words,
                          abi::Dimensions groups, abi::Dimensions threads) {
@@ -1146,6 +1186,14 @@ std::vector<uint32_t> NativeHcqChain::immutable_template() const {
 void validate_hcq_dispatch(const KernelImage &kernel, size_t argument_words,
                            abi::Dimensions groups, abi::Dimensions threads) {
   validate_hcq_kernel(kernel, argument_words, groups, threads);
+}
+
+void validate_dispatch_bytes(const KernelImage &kernel, size_t argument_bytes,
+                             abi::Dimensions groups, abi::Dimensions threads) {
+  validate_common_kernel(kernel);
+  if (argument_bytes > 4096 || kernel.kernarg_size != argument_bytes)
+    throw std::invalid_argument("unsupported native kernarg layout");
+  validate_dimensions(kernel, groups, threads);
 }
 
 void validate_dispatch(const KernelImage &kernel, size_t buffers,
