@@ -16,3 +16,10 @@
 - Never run `--write-baseline`, `--i-am-human`, or `scripts/uka_baseline_approve.py` without explicit human instruction.
 - Never merge to `main` without explicit user approval.
 - Keep `strict_lossless` (bit-exact greedy token parity) and profiler-free verification mandatory for all performance changes.
+
+## 4. Verification Commands
+- Pi cache observer smoke test (Node >= 22.19; uses a local Pi TUI stub and needs no Pi installation, server, or network service):
+  - `node --experimental-strip-types extensions/pi-uka-cache-observer/test/smoke.mjs`
+- CPU test lanes (run from the configured CMake build directory):
+  - `ctest -L cpu-fast --output-on-failure -j4`
+  - `ctest -L cpu-integration --output-on-failure -j4`
