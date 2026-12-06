@@ -2482,6 +2482,12 @@ __device__ inline void gmoe_stage_mul1(const Exl3Matrix &w, int k, int nblk,
         mul1(codes.state(j));
 }
 
+template <int BitsX2, int Stride>
+__device__ __attribute__((noinline)) void gmoe_stage_mul1_low(
+    const Exl3Matrix &w, int k, int nblk, int lane, half (&tile)[16][Stride]) {
+  gmoe_stage_mul1<BitsX2>(w, k, nblk, lane, tile);
+}
+
 // gemm path: one task per <=64-row chunk {g,row0,m}; each block computes 16
 // n-columns x up to 4 stacked 16-row tiles, sharing one decoded weight tile
 // per k-step. Per-row math is identical to emitting one 16-row task per tile.
@@ -2514,7 +2520,12 @@ __global__ void gmoe_gemm(const Exl3Expert *experts, const int32_t *tasks,
     auto stage = [&] {
       if (mul1) {
         switch (rate) {
-#if defined(__gfx1201__)
+#if defined(__gfx1151__)
+          case 2: gmoe_stage_mul1_low<2>(w, k, blockIdx.x, lane, tile); return;
+          case 3: gmoe_stage_mul1_low<3>(w, k, blockIdx.x, lane, tile); return;
+          case 4: gmoe_stage_mul1_low<4>(w, k, blockIdx.x, lane, tile); return;
+          case 5: gmoe_stage_mul1_low<5>(w, k, blockIdx.x, lane, tile); return;
+#else
           case 2: gmoe_stage_mul1<2>(w, k, blockIdx.x, lane, tile); return;
           case 3: gmoe_stage_mul1<3>(w, k, blockIdx.x, lane, tile); return;
           case 4: gmoe_stage_mul1<4>(w, k, blockIdx.x, lane, tile); return;
@@ -2942,7 +2953,7 @@ __global__ void gmoe_tiled_fp8_gu(const Exl3Expert *experts,
 
 // Fused gemm path (8..15-row slices): same dual-accumulator scheme as
 // gmoe_tiled_fp8_gu for the 32-thread gmoe_gemm shape.
-template <bool TuneGfx1201>
+template <bool Tuned>
 __global__ void gmoe_gemm_gu(const Exl3Expert *experts, const int32_t *tasks,
                              const int32_t *hdr, int chunk, const half *xg,
                              const half *xu, float *yg, float *yu) {
@@ -2954,11 +2965,7 @@ __global__ void gmoe_gemm_gu(const Exl3Expert *experts, const int32_t *tasks,
     continue;
   const Exl3Expert &e = experts[t[0]];
   const int r0 = t[1], m_end = t[1] + t[2];
-#if defined(__gfx1201__)
-  constexpr bool tuned = TuneGfx1201;
-#else
-  constexpr bool tuned = false;
-#endif
+  constexpr bool tuned = Tuned;
   constexpr int stride = tuned ? 18 : 16;
   __shared__ half tile[2][16][stride];
   int lane = threadIdx.x, col = lane % 16,
@@ -2973,7 +2980,6 @@ __global__ void gmoe_gemm_gu(const Exl3Expert *experts, const int32_t *tasks,
   for (int rt = 0; rt < 4; ++rt)
     for (int i = 0; i < 8; ++i) { accg[rt][i] = 0.f; accu[rt][i] = 0.f; }
   auto stage_one = [&](const Exl3Matrix &wv, bool is_mul1, half (&dst)[16][stride], int k) {
-#if defined(__gfx1201__)
     if (is_mul1) {
       switch (wv.bits_x2()) {
         case 2: gmoe_stage_mul1<2>(wv, k, blockIdx.x, lane, dst); break;
@@ -2990,9 +2996,6 @@ __global__ void gmoe_gemm_gu(const Exl3Expert *experts, const int32_t *tasks,
       }
       return;
     }
-#else
-    (void)is_mul1;
-#endif
     for (int i = lane; i < 256; i += 32)
       dst[i % 16][i / 16] = weight(wv, k + i / 16, blockIdx.x * 16 + i % 16);
   };
