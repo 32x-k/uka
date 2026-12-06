@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 
@@ -70,7 +71,8 @@ def read_ids(stdout):
 
 
 def assert_no_wildcard_cors(headers, label):
-    assert headers.get("Access-Control-Allow-Origin") is None, (label, headers)
+    for name in ("Access-Control-Allow-Origin", "Access-Control-Allow-Headers", "Access-Control-Allow-Methods"):
+        assert headers.get(name) is None, (label, name, headers)
 
 
 def test_image_url_policy(fixture, model):
@@ -124,6 +126,61 @@ def test_cors_headers(fixture, model):
         print("PASS no wildcard CORS on JSON, SSE, and preflight responses")
 
 
+def nested_payload(depth):
+    payload = chat_payload("Hello")
+    current = payload
+    for _ in range(depth):
+        current["nested"] = {}
+        current = current["nested"]
+    return payload
+
+
+def test_json_nesting_depth_limit(fixture, model):
+    with server(fixture, model) as (base, stdout):
+        read_ids(stdout)
+        read_ids(stdout)
+
+        status, _, body = request(base, "/v1/chat/completions", nested_payload(63))
+        assert status == 200, (status, body)
+        read_ids(stdout)
+
+        status, _, body = request(base, "/v1/chat/completions", nested_payload(64))
+        assert status == 400, (status, body)
+        assert "Invalid JSON body" in body, body
+        print("PASS deeply nested JSON rejected with HTTP 400")
+
+
+def read_raw_response(sock):
+    response = b""
+    while True:
+        chunk = sock.recv(4096)
+        if not chunk:
+            return response
+        response += chunk
+
+
+def test_concurrent_connection_cap(fixture, model):
+    with server(fixture, model) as (base, stdout):
+        read_ids(stdout)
+        read_ids(stdout)
+        parsed = urllib.parse.urlsplit(base)
+        held = []
+        try:
+            for _ in range(32):
+                sock = socket.create_connection((parsed.hostname, parsed.port), timeout=3)
+                sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n")
+                held.append(sock)
+
+            with socket.create_connection((parsed.hostname, parsed.port), timeout=3) as probe:
+                probe.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                response = read_raw_response(probe)
+            assert response.startswith(b"HTTP/1.1 503 Service Unavailable"), response
+        finally:
+            for sock in held:
+                sock.close()
+        print("PASS concurrent connection cap returns HTTP 503")
+
+
 def test_invalid_bind_host_fails_closed(fixture, model):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -150,6 +207,8 @@ def test_invalid_bind_host_fails_closed(fixture, model):
 def test(fixture, model):
     test_image_url_policy(fixture, model)
     test_cors_headers(fixture, model)
+    test_json_nesting_depth_limit(fixture, model)
+    test_concurrent_connection_cap(fixture, model)
     test_invalid_bind_host_fails_closed(fixture, model)
 
 

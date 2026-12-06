@@ -8,6 +8,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -31,6 +32,9 @@ namespace uka {
 
 namespace {
 
+constexpr int kMaxConcurrentConnections = 32;
+constexpr int kSocketReceiveTimeoutSec = 30;
+
 bool send_all(int fd, const char* data, size_t len) {
     size_t sent = 0;
     while (sent < len) {
@@ -52,12 +56,28 @@ void send_http_json(int fd, int status, const char* status_text, const std::stri
         "HTTP/1.1 %d %s\r\n"
         "Content-Type: application/json; charset=utf-8\r\n"
         "Content-Length: %zu\r\n"
-        "Access-Control-Allow-Headers: *\r\n"
-        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
         "Connection: close\r\n\r\n",
         status, status_text, body.size());
     if (n > 0) send_all(fd, hdr, static_cast<size_t>(n));
     send_str(fd, body);
+}
+
+void send_rejection_and_close(int fd, int status, const char* status_text, const std::string& body) {
+    send_http_json(fd, status, status_text, body);
+    ::shutdown(fd, SHUT_WR);
+
+    char discard[4096];
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+    while (std::chrono::steady_clock::now() < deadline) {
+        pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        const int pr = ::poll(&pfd, 1, 10);
+        if (pr < 0) break;
+        if (pr == 0) continue;
+        if (::recv(fd, discard, sizeof(discard), 0) <= 0) break;
+    }
+    ::close(fd);
 }
 
 struct HttpRequest {
@@ -1096,8 +1116,6 @@ void handle_connection(int cfd, EngineScheduler& scheduler, const ServerConfig& 
     if (req.method == "OPTIONS") {
         const char* resp =
             "HTTP/1.1 204 No Content\r\n"
-            "Access-Control-Allow-Headers: *\r\n"
-            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
             "Connection: close\r\n\r\n";
         send_all(cfd, resp, std::strlen(resp));
         ::close(cfd);
@@ -1184,7 +1202,7 @@ int run_http_server(UkaEngine& engine, const ServerConfig& cfg) {
         ::close(srv_fd);
         return 1;
     }
-    if (::listen(srv_fd, 16) < 0) {
+    if (::listen(srv_fd, 64) < 0) {
         std::fprintf(stderr, "[uka-server] listen() failed\n");
         ::close(srv_fd);
         return 1;
@@ -1198,6 +1216,7 @@ int run_http_server(UkaEngine& engine, const ServerConfig& cfg) {
     EngineScheduler scheduler(engine, cfg);
     scheduler.start();
     std::atomic<uint64_t> req_seq{0};
+    auto active_connections = std::make_shared<std::atomic<int>>(0);
 
     while (!g_stop_server) {
         pollfd pfd{};
@@ -1212,7 +1231,22 @@ int run_http_server(UkaEngine& engine, const ServerConfig& cfg) {
         if (cfd < 0) continue;
         int nodelay = 1;
         ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-        std::thread([cfd, &scheduler, &cfg, &engine, &req_seq] { handle_connection(cfd, scheduler, cfg, engine, req_seq); }).detach();
+        timeval recv_timeout{};
+        recv_timeout.tv_sec = kSocketReceiveTimeoutSec;
+        ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &recv_timeout, sizeof(recv_timeout));
+
+        int active = active_connections->load();
+        while (active < kMaxConcurrentConnections &&
+               !active_connections->compare_exchange_weak(active, active + 1)) {}
+        if (active >= kMaxConcurrentConnections) {
+            send_rejection_and_close(cfd, 503, "Service Unavailable",
+                                     "{\"error\":{\"message\":\"Too many concurrent connections\"}}");
+            continue;
+        }
+        std::thread([cfd, &scheduler, &cfg, &engine, &req_seq, active_connections] {
+            handle_connection(cfd, scheduler, cfg, engine, req_seq);
+            active_connections->fetch_sub(1);
+        }).detach();
     }
 
     scheduler.stop();
