@@ -2514,12 +2514,10 @@ __global__ void gmoe_gemm(const Exl3Expert *experts, const int32_t *tasks,
     auto stage = [&] {
       if (mul1) {
         switch (rate) {
-#if defined(__gfx1201__)
           case 2: gmoe_stage_mul1<2>(w, k, blockIdx.x, lane, tile); return;
           case 3: gmoe_stage_mul1<3>(w, k, blockIdx.x, lane, tile); return;
           case 4: gmoe_stage_mul1<4>(w, k, blockIdx.x, lane, tile); return;
           case 5: gmoe_stage_mul1<5>(w, k, blockIdx.x, lane, tile); return;
-#endif
           case 6: gmoe_stage_mul1<6>(w, k, blockIdx.x, lane, tile); return;
           case 7: gmoe_stage_mul1<7>(w, k, blockIdx.x, lane, tile); return;
           case 8: gmoe_stage_mul1<8>(w, k, blockIdx.x, lane, tile); return;
