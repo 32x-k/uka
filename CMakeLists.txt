@@ -418,6 +418,10 @@ target_compile_options(uka-server-cpu-fixture PRIVATE ${UKA_COMMON_FLAGS})
 target_include_directories(uka-server-cpu-fixture PRIVATE include)
 target_link_libraries(uka-server-cpu-fixture PRIVATE pthread OpenSSL::Crypto uka_ple_ng8)
 
+add_executable(uka-server-format-test src/server_format_test.cpp)
+target_include_directories(uka-server-format-test PRIVATE include)
+target_compile_options(uka-server-format-test PRIVATE ${UKA_COMMON_FLAGS})
+
 add_executable(uka-translate-test src/translate_test.cpp src/translate.cpp)
 target_include_directories(uka-translate-test PRIVATE include)
 target_compile_options(uka-translate-test PRIVATE -O3 -Wall -Wextra -Werror -fno-exceptions)
@@ -478,6 +482,7 @@ set(cpu_fast_tests
     uka-prefill-moe-policy-test
     uka-q6k-cpu-test
     uka-sequoia-tree-test
+    uka-server-format-test
     uka-targetrows-unispec-test
     uka-tokenizer-qwen4-test
     uka-tokenizer-test
@@ -548,7 +553,7 @@ if(Python3_Interpreter_FOUND)
     endif()
 
     if(UKA_TEST_TOKENIZER_GGUF)
-        foreach(test IN ITEMS test_server_cpu test_server_batch_cpu test_translate_sidecar_cpu)
+        foreach(test IN ITEMS test_server_cpu test_server_batch_cpu test_server_tools_cpu test_translate_sidecar_cpu)
             uka_add_test(${test} cpu-integration "${Python3_EXECUTABLE}"
                          "${CMAKE_CURRENT_SOURCE_DIR}/scripts/${test}.py"
                          $<TARGET_FILE:uka-server-cpu-fixture> "${tokenizer_fixture}")

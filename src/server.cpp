@@ -1,4 +1,5 @@
 #include "uka/server.hpp"
+#include "uka/server_format.hpp"
 #include "uka/server_json.hpp"
 
 #include <arpa/inet.h>
@@ -183,7 +184,6 @@ struct InferenceJob {
     int spec_accepted = 0;
     std::vector<int32_t> generated_ids;
     std::string full_text;
-    std::string pending_utf8;
     std::string finish_reason = "length";
     bool client_alive = true;
     bool stream_header_sent = false;
@@ -192,6 +192,10 @@ struct InferenceJob {
     int slot = -1;
     bool translation_active = false;
     std::unique_ptr<StreamingTranslator> output_translator;
+    ChatMarkupParser output_parser;
+    std::string pending_content_utf8;
+    std::string pending_reasoning_utf8;
+    size_t streamed_tool_calls = 0;
 
     std::mutex mu;
     std::condition_variable cv;
@@ -394,11 +398,8 @@ private:
         job->prompt_ids.clear();
         job->vis_injs.clear();
         if (job->chat) {
-            const JsonVal* msgs = root.get("messages");
-            if (!msgs || msgs->type != JsonVal::Array || msgs->arr.empty()) {
-                err = "Missing messages array";
-                return false;
-            }
+            std::vector<PromptRenderPart> parts;
+            if (!render_qwen_chat_prompt(root, parts, err)) return false;
 
             std::string vis_err;
             auto append_text = [&](const std::string& s, bool recognize_thinking_tags = false) {
@@ -406,66 +407,40 @@ private:
                 auto ids = engine_.tokenizer().encode(s, recognize_thinking_tags);
                 job->prompt_ids.insert(job->prompt_ids.end(), ids.begin(), ids.end());
             };
-            for (const auto& m : msgs->arr) {
-                const JsonVal* r = m.get("role");
-                const JsonVal* c = m.get("content");
-                if (!r || r->type != JsonVal::String) continue;
-                append_text("<|im_start|>" + r->sval + "\n");
-                if (c && c->type == JsonVal::String) {
-                    append_text(c->sval);
-                } else if (c && c->type == JsonVal::Array) {
-                    for (const auto& part : c->arr) {
-                        const JsonVal* ptype = part.get("type");
-                        if (ptype && ptype->type == JsonVal::String && ptype->sval == "image_url") {
-                            const JsonVal* iu = part.get("image_url");
-                            const JsonVal* urlv = (iu && iu->type == JsonVal::Object) ? iu->get("url") : iu;
-                            if (urlv && urlv->type == JsonVal::String && !urlv->sval.empty()) {
-                                if (!engine_.has_vision()) {
-                                    vis_err = "Image input requires server started with --mmproj <path>";
-                                    break;
-                                }
-                                VisionInjection inj{};
-                                bool ok = false;
-                                const std::string& u = urlv->sval;
-                                const size_t b64_pos = u.find("base64,");
-                                if (u.rfind("data:", 0) == 0 && b64_pos != std::string::npos) {
-                                    auto raw = decode_base64(u.substr(b64_pos + 7));
-                                    ok = engine_.vision().encode_image_bytes(
-                                        raw.data(), raw.size(), inj.embeds, inj.n_tokens,
-                                        engine_.runtime().primary_stream(), vis_err);
-                                } else {
-                                    ok = engine_.vision().encode_image_file(
-                                        u, inj.embeds, inj.n_tokens,
-                                        engine_.runtime().primary_stream(), vis_err);
-                                }
-                                if (!ok) break;
-                                job->prompt_ids.push_back(VisionEncoder::kVisionStartId);
-                                inj.start_pos = static_cast<int>(job->prompt_ids.size());
-                                job->prompt_ids.insert(job->prompt_ids.end(), inj.n_tokens, VisionEncoder::kImagePadId);
-                                job->prompt_ids.push_back(VisionEncoder::kVisionEndId);
-                                job->vis_injs.push_back(std::move(inj));
-                            }
-                        } else {
-                            const JsonVal* txt = part.get("text");
-                            if (txt && txt->type == JsonVal::String) append_text(txt->sval);
-                        }
-                    }
+            for (const PromptRenderPart& part : parts) {
+                if (!part.image_url) {
+                    append_text(part.text, part.recognize_thinking_tags);
+                    continue;
                 }
-                if (!vis_err.empty()) break;
-                append_text("<|im_end|>\n");
+                if (!engine_.has_vision()) {
+                    vis_err = "Image input requires server started with --mmproj <path>";
+                    break;
+                }
+                VisionInjection inj{};
+                bool ok = false;
+                const std::string& u = part.text;
+                const size_t b64_pos = u.find("base64,");
+                if (u.rfind("data:", 0) == 0 && b64_pos != std::string::npos) {
+                    auto raw = decode_base64(u.substr(b64_pos + 7));
+                    ok = engine_.vision().encode_image_bytes(
+                        raw.data(), raw.size(), inj.embeds, inj.n_tokens,
+                        engine_.runtime().primary_stream(), vis_err);
+                } else {
+                    ok = engine_.vision().encode_image_file(
+                        u, inj.embeds, inj.n_tokens,
+                        engine_.runtime().primary_stream(), vis_err);
+                }
+                if (!ok) break;
+                job->prompt_ids.push_back(VisionEncoder::kVisionStartId);
+                inj.start_pos = static_cast<int>(job->prompt_ids.size());
+                job->prompt_ids.insert(job->prompt_ids.end(), inj.n_tokens, VisionEncoder::kImagePadId);
+                job->prompt_ids.push_back(VisionEncoder::kVisionEndId);
+                job->vis_injs.push_back(std::move(inj));
             }
             if (!vis_err.empty()) {
                 err = vis_err;
                 return false;
             }
-            const JsonVal* template_kwargs = root.get("chat_template_kwargs");
-            const JsonVal* enable_thinking = template_kwargs ? template_kwargs->get("enable_thinking") : nullptr;
-            const JsonVal* reasoning_effort = root.get("reasoning_effort");
-            const bool thinking_off =
-                (enable_thinking && enable_thinking->type == JsonVal::Bool && !enable_thinking->bval) ||
-                (reasoning_effort && reasoning_effort->type == JsonVal::String && reasoning_effort->sval == "none");
-            append_text("<|im_start|>assistant\n");
-            if (thinking_off) append_text("<think>\n\n</think>\n\n", true);
         } else {
             const JsonVal* prompt = root.get("prompt");
             if (!prompt || prompt->type != JsonVal::String) {
@@ -556,35 +531,92 @@ private:
         mark_done(job);
     }
 
-    bool emit_piece(const JobPtr& job, const std::string& piece) {
-        job->full_text += piece;
-        for (const auto& st : job->stops) {
-            if (job->full_text.size() >= st.size() &&
-                job->full_text.compare(job->full_text.size() - st.size(), st.size(), st) == 0) {
-                job->full_text.resize(job->full_text.size() - st.size());
-                job->finish_reason = "stop";
-                return false;
-            }
-        }
-        if (job->stream) {
-            const std::string outbound = job->output_translator ? job->output_translator->feed(piece) : piece;
-            job->pending_utf8 += outbound;
-            const size_t ready = utf8_complete_prefix_len(job->pending_utf8);
-            if (ready > 0) {
-                std::string chunk_txt = job->pending_utf8.substr(0, ready);
-                job->pending_utf8.erase(0, ready);
-                const std::string sse = make_stream_chunk(job, chunk_txt, false);
-                if (!send_str(job->fd, sse)) {
-                    job->client_alive = false;
-                    job->canceled = true;
-                    return false;
-                }
-            }
+    bool send_text_delta(const JobPtr& job, const std::string& text, bool reasoning, bool translate = true) {
+        std::string outbound = text;
+        if (!reasoning && translate && job->output_translator) outbound = job->output_translator->feed(text);
+        std::string& pending = reasoning ? job->pending_reasoning_utf8 : job->pending_content_utf8;
+        pending += outbound;
+        const size_t ready = utf8_complete_prefix_len(pending);
+        if (ready == 0) return true;
+        std::string chunk_txt = pending.substr(0, ready);
+        pending.erase(0, ready);
+        const std::string sse = make_stream_chunk(job, chunk_txt, false, reasoning);
+        if (!send_str(job->fd, sse)) {
+            job->client_alive = false;
+            job->canceled = true;
+            return false;
         }
         return true;
     }
 
-    std::string make_stream_chunk(const JobPtr& job, const std::string& text, bool final) const {
+    bool flush_text_delta(const JobPtr& job, bool reasoning) {
+        std::string& pending = reasoning ? job->pending_reasoning_utf8 : job->pending_content_utf8;
+        if (pending.empty()) return true;
+        const std::string sse = make_stream_chunk(job, pending, false, reasoning);
+        pending.clear();
+        if (!send_str(job->fd, sse)) {
+            job->client_alive = false;
+            job->canceled = true;
+            return false;
+        }
+        return true;
+    }
+
+    bool send_tool_deltas(const JobPtr& job, const ParsedToolCall& tool) {
+        const std::string first = make_tool_stream_chunk(job, tool, true);
+        const std::string second = make_tool_stream_chunk(job, tool, false);
+        if (!send_str(job->fd, first) || (!tool.arguments.empty() && !send_str(job->fd, second))) {
+            job->client_alive = false;
+            job->canceled = true;
+            return false;
+        }
+        ++job->streamed_tool_calls;
+        return true;
+    }
+
+    bool emit_output_event(const JobPtr& job, const ChatOutputEvent& event) {
+        if (event.type == ChatOutputEvent::Content) return send_text_delta(job, event.text, false);
+        if (event.type == ChatOutputEvent::Reasoning) return send_text_delta(job, event.text, true);
+        return send_tool_deltas(job, event.tool);
+    }
+
+    bool emit_output_events(const JobPtr& job, const std::vector<ChatOutputEvent>& events) {
+        for (const ChatOutputEvent& event : events) {
+            if (!emit_output_event(job, event)) return false;
+        }
+        return true;
+    }
+
+    bool emit_piece(const JobPtr& job, const std::string& piece) {
+        const size_t previous_size = job->full_text.size();
+        job->full_text += piece;
+        size_t accepted = piece.size();
+        bool stopped = false;
+        for (const auto& st : job->stops) {
+            if (job->full_text.size() >= st.size() &&
+                job->full_text.compare(job->full_text.size() - st.size(), st.size(), st) == 0) {
+                const size_t keep = job->full_text.size() - st.size();
+                accepted = keep > previous_size ? keep - previous_size : 0;
+                job->full_text.resize(keep);
+                job->finish_reason = "stop";
+                stopped = true;
+                break;
+            }
+        }
+        if (job->stream && accepted > 0) {
+            const std::string visible = piece.substr(0, accepted);
+            if (job->chat && !job->output_translator) {
+                std::vector<ChatOutputEvent> events;
+                job->output_parser.feed(visible, events);
+                if (!emit_output_events(job, events)) return false;
+            } else if (!send_text_delta(job, visible, false)) {
+                return false;
+            }
+        }
+        return !stopped;
+    }
+
+    std::string make_stream_chunk(const JobPtr& job, const std::string& text, bool final, bool reasoning = false) const {
         const auto created_ts = std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
         std::string out = "data: {\"id\":\"" + completion_id(job) +
@@ -593,6 +625,7 @@ private:
             ",\"model\":\"" + json_escape(cfg_.model_id) + "\",\"choices\":[{\"index\":0,";
         if (job->chat) {
             if (final) out += "\"delta\":{}";
+            else if (reasoning) out += "\"delta\":{\"reasoning_content\":\"" + json_escape(text) + "\"}";
             else out += "\"delta\":{\"content\":\"" + json_escape(text) + "\"}";
         } else {
             out += "\"text\":\"" + json_escape(final ? std::string() : text) + "\"";
@@ -624,6 +657,37 @@ private:
         return out;
     }
 
+    std::string tool_call_id(const JobPtr& job, const ParsedToolCall& tool) const {
+        return "call_uka-" + std::to_string(job->seq) + "_" + std::to_string(tool.index);
+    }
+
+    std::string tool_call_object_json(const JobPtr& job, const ParsedToolCall& tool, bool streaming_index) const {
+        std::string out = "{";
+        if (streaming_index) out += "\"index\":" + std::to_string(tool.index) + ",";
+        out += "\"id\":\"" + json_escape(tool_call_id(job, tool)) +
+            "\",\"type\":\"function\",\"function\":{\"name\":\"" + json_escape(tool.name) +
+            "\",\"arguments\":\"" + json_escape(tool.arguments) + "\"}}";
+        return out;
+    }
+
+    std::string make_tool_stream_chunk(const JobPtr& job, const ParsedToolCall& tool, bool metadata) const {
+        const auto created_ts = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        std::string out = "data: {\"id\":\"" + completion_id(job) +
+            "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created_ts) +
+            ",\"model\":\"" + json_escape(cfg_.model_id) + "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{";
+        out += "\"index\":" + std::to_string(tool.index);
+        if (metadata) {
+            out += ",\"id\":\"" + json_escape(tool_call_id(job, tool)) +
+                "\",\"type\":\"function\",\"function\":{\"name\":\"" + json_escape(tool.name) +
+                "\",\"arguments\":\"\"}";
+        } else {
+            out += ",\"function\":{\"arguments\":\"" + json_escape(tool.arguments) + "\"}";
+        }
+        out += "}]},\"finish_reason\":null}]}\n\n";
+        return out;
+    }
+
     std::string completion_id(const JobPtr& job) const {
         return std::string(job->chat ? "chatcmpl-uka-" : "cmpl-uka-") + std::to_string(job->seq);
     }
@@ -637,11 +701,17 @@ private:
     void finish_job(const JobPtr& job) {
         if (!job->canceled && job->client_alive && send_stream_header(job)) {
             if (job->stream) {
-                if (job->output_translator) job->pending_utf8 += job->output_translator->finish();
-                if (!job->pending_utf8.empty()) {
-                    send_str(job->fd, make_stream_chunk(job, job->pending_utf8, false));
-                    job->pending_utf8.clear();
+                if (job->chat && !job->output_translator) {
+                    std::vector<ChatOutputEvent> events;
+                    job->output_parser.finish(events);
+                    emit_output_events(job, events);
                 }
+                if (job->output_translator) {
+                    send_text_delta(job, job->output_translator->finish(), false, false);
+                }
+                flush_text_delta(job, false);
+                flush_text_delta(job, true);
+                if (job->streamed_tool_calls > 0) job->finish_reason = "tool_calls";
                 std::string done_chunk = make_stream_chunk(job, "", true) + "data: [DONE]\n\n";
                 send_str(job->fd, done_chunk);
             } else if (!job->stream_header_sent) {
@@ -678,11 +748,31 @@ private:
                 }
                 std::string resp;
                 if (job->chat) {
+                    ParsedChatOutput parsed;
+                    if (job->translation_active) parsed.content = response_text;
+                    else parsed = parse_chat_output(response_text);
+                    std::string finish_reason = job->finish_reason;
+                    if (!parsed.tool_calls.empty()) finish_reason = "tool_calls";
+                    std::string message = "{\"role\":\"assistant\",\"content\":";
+                    if (parsed.content.empty() && !parsed.tool_calls.empty()) message += "null";
+                    else message += "\"" + json_escape(parsed.content) + "\"";
+                    if (!parsed.reasoning_content.empty()) {
+                        message += ",\"reasoning_content\":\"" + json_escape(parsed.reasoning_content) + "\"";
+                    }
+                    if (!parsed.tool_calls.empty()) {
+                        message += ",\"tool_calls\":[";
+                        for (size_t i = 0; i < parsed.tool_calls.size(); ++i) {
+                            if (i) message += ',';
+                            message += tool_call_object_json(job, parsed.tool_calls[i], false);
+                        }
+                        message += ']';
+                    }
+                    message += '}';
                     resp = "{\"id\":\"" + completion_id(job) +
                         "\",\"object\":\"chat.completion\",\"created\":" + std::to_string(created_ts) +
                         ",\"model\":\"" + json_escape(cfg_.model_id) +
-                        "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" +
-                        json_escape(response_text) + "\"},\"finish_reason\":\"" + job->finish_reason +
+                        "\",\"choices\":[{\"index\":0,\"message\":" + message +
+                        ",\"finish_reason\":\"" + finish_reason +
                         "\"}],\"usage\":" + usage_json(job) + ",\"timings\":" + tbuf + token_ids_json + "}";
                 } else {
                     resp = "{\"id\":\"" + completion_id(job) +
