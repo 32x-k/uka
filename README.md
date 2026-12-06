@@ -16,69 +16,14 @@ Zero-dependency C++23 + Native HIP LLM / VLM inference engine built for AMD GPUs
 
 ## Verified Benchmarks
 
-### EXL3 (R9700 + 8060S)
+Average throughput with strict lossless speculative decoding (256/256 exact greedy parity). See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for long-context (32K–256K), per-prompt, multi-session batching, tokenizer/loader, and Native AMD Runtime microbenchmarks.
 
-#### Primary: `Vemloir-125B-EXL3-4.05bpw-H8` + Native `NG8` PLE
-
-| Benchmark | Speed / Latency |
-| :--- | :--- |
-| **Short/Mid Speculative Decode** (Calibrated 4bpw EVICT LUT, 256/256 exact) | EN **58.49** / JP **50.14** / CODE **68.65** / Mean **59.09 tok/s** |
-| **4K / 16K Prefill** (Mixed-rate grouped WMMA) | **802.1 / 761.4 tok/s** |
-| **32K / 64K / 128K Long-Context** (`hot=180`, `--kv-int8`, Tree-8) | Prefill **643.6 / 641.7 / 637.6** · Decode **45.25 / 45.08 / 44.32 tok/s** |
-| **256K Long-Context** (`262,144` max, `hot=160`, `--kv-int8`, Tree-8) | Prefill **625.9 tok/s** · Decode **36.17 tok/s** (VRAM 29.53 GiB) |
-
-#### `Qwen3.8-Flash-Next-EXL3-2.18bpw` & Shared Optimizations
-
-| Benchmark | Speed / Latency |
-| :--- | :--- |
-| **Dual-GPU Full-Layer HIP Graph** (Plain M=1) | Plain Decode **45+ tok/s** (host sync 49 → 1/tok, GraphLaunch 193 → 2/tok) |
-| **DForkTree + EVICT Adaptive Tree** (Lossless) | 8-prompt avg **70.6–72.5 tok/s**, code refactor **93 tok/s**, 64K Decode **+3.73%** |
-| **16K Plain Prefill** (`UKA_PF_CASCADE_CHUNKS=2`, median of 3 runs) | **1,130.1 tok/s** |
-| **O(N log N) BPE Tokenizer** (16K / 32K / 128K) | **12.7 ms** (2,680×) / **38.9 ms** (4,793×) / **218.7 ms** (0.22 s, ~14,000×) |
-| **O_DIRECT Model Loader** (`UKA_DIRECT_LOAD=1`, cold) | **29.4 s** (**3.17×** faster vs 93.2 s) |
-| **QSA Indexer Wave32 Shuffle** | Decode Top-K **-40.8%**, 32K Plain Decode **+3.6%** |
-
-The `strata-bench` generation suite on `main@35da359` (`Qwen3.8-Flash-Next-EXL3-2.18bpw`) ran with `--tree-spec 8`, `UKA_PF_CASCADE_CHUNKS=2`, and `--hot-experts 320`.
-
-| Context | TTFT | Prefill (engine) | Decode (client) |
-| :--- | ---: | ---: | ---: |
-| 32K | 37.00 s | 853.2 tok/s | 80.64 tok/s |
-| 64K | 74.45 s | 861.1 tok/s | 75.70 tok/s |
-| 128K | 148.70 s | 864.2 tok/s | 66.14 tok/s |
-
-With `UKA_PREFIX_CHECKPOINT=1`, exact-prefix recurrent checkpoint reuse was strictly lossless. Second-turn warm TTFT was **601.9 ms** at 16K (**33.01×** faster than cold) and **1,276.8 ms** at 64K (**63.22×**).
-
-### GGUF (`Qwen3.8-Flash-Next-UD-Q4_K_XL`, `--kv-int8`)
-
-| Benchmark | Speed / Latency |
-| :--- | :--- |
-| **Model Load** (125B, warm cache) | **11.9〜12.3 s** |
-| **2K Prefill** (Unseen text) | **1,584.5 tok/s** (1.29 s) |
-| **8K Prefill** (Unseen text) | **1,698.4 tok/s** (4.82 s) |
-| **16K Prefill** (Unseen text, INT8 / FP16 KV) | **1,649.9 / 1,621.9 tok/s** (9.93 / 10.10 s) |
-| **36K Prefill** (Unseen text, `--hot-experts 155`) | **1,405.0 tok/s** (26.24 s) |
-| **128K Prefill** (Unseen text, `--hot-experts 150`) | **655.8 tok/s** (199.9 s) |
-| **128K Base Decode** (`--hot-experts 150`) | **31.79 tok/s** |
-| **Short Base Decode** (Unseen Rust / JA) | **49.74 / 47.90 tok/s** |
-| **Short MTP Decode** (Unseen Rust) | **69.42 tok/s** |
-| **Short DFlash2 Decode** (Rust Burst-15 / JA `--ban-zh`) | **61.71 / 58.98 tok/s** |
-| **Vision Encode** (`1414×2000 → 640×896`, 560 tokens) | **621.6 ms** |
-
-### Qwen4-35B-A3B (`UD-Q4_K_M`, Single R9700 All-Expert Resident)
-
-| Benchmark | Speed / Latency |
-| :--- | :--- |
-| **4K / 16K Prefill** (`prefill-35b-d2h-elide`) | **976.7 / 971.1 tok/s** |
-| **Plain Decode** | **94.6 tok/s** |
-| **DFlash2 Adaptive Tree** (`P3` Q5_K/IQ4_XS reuse + `P3-C` GDN Commit, 256/256 exact) | **122.92 tok/s** (EN) + **`P3-C` +5.22% median** (+1.55 to +11.95 tok/s) |
-
-### Multi-Session Batching & Native AMD Runtime (Standalone)
-
-| Benchmark | Speed / Latency |
-| :--- | :--- |
-| **Multi-Session Batching (`B=4`, 125B EXL3)** | Plain **77.32 tok/s** (+65.3%) · HTTP E2E **61.89 tok/s** (100% exact) |
-| **Native AMD Runtime P2 (HCQ Replay, 0 HIP/ROCr deps)** | CPU submit **0.36 / 0.44 µs** · 8060S E2E **8.34 µs** (**2.3×** vs HIP prebuilt graph) |
-| **Native AMD Runtime P3 (Cross-GPU SDMA 16 KiB, 0 HIP/ROCr deps)** | 8060S → R9700 **30.10 µs** (**1.91×** vs HIP 57.35 µs, 6/6 SHA-256 exact) |
+| Model (Quantization) | Setup | Prefill (tok/s) | Decode avg (tok/s) |
+| :--- | :--- | ---: | ---: |
+| **`Vemloir-125B-EXL3-4.05bpw-H8`** + Native `NG8` PLE *(Primary)* | R9700 + 8060S | **761.4** (16K) / **802.1** (4K) | **59.1** |
+| **`Qwen3.8-Flash-Next-EXL3-2.18bpw`** | R9700 + 8060S | **1,094.8** (16K) | **71.5** |
+| **`Qwen3.8-Flash-Next-UD-Q4_K_XL`** (GGUF) | R9700 + 8060S | **1,649.9** (16K) | **60.3** |
+| **`Qwen4-35B-A3B-UD-Q4_K_M`** (GGUF) | Single R9700 | **971.1** (16K) / **976.7** (4K) | **122.9+** *(+5.2% with GDN Commit)* |
 
 ---
 

@@ -13,69 +13,14 @@ uka は **AMD Strix Halo（`gfx1151` UMA）** および **RDNA 4（`gfx1201`）*
 
 ## 実測ベンチマーク
 
-### EXL3（R9700 + 8060S）
+厳密ロスレス投機デコード有効時の平均スループットです（256/256 完全一致）。長文（32K〜256K）・プロンプト別・マルチセッション（`B=4`）・トークナイザ／ローダ・Native AMD Runtime 単体ベンチの詳細は [docs/BENCHMARKS.md](docs/BENCHMARKS.md) を参照してください。
 
-#### メイン構成：`Vemloir-125B-EXL3-4.05bpw-H8` + Native `NG8` PLE
-
-| 項目 | 速度・レイテンシ |
-| :--- | :--- |
-| **短〜中コンテキスト Speculative Decode**（4bpw EVICT LUT、256/256 一致） | EN **58.49** / JP **50.14** / CODE **68.65** / 平均 **59.09 tok/s** |
-| **4K / 16K Prefill**（mixed-rate grouped WMMA） | **802.1 / 761.4 tok/s** |
-| **32K / 64K / 128K 長文**（`hot=180`、`--kv-int8`、Tree-8） | Prefill **643.6 / 641.7 / 637.6** · Decode **45.25 / 45.08 / 44.32 tok/s** |
-| **256K 超長文**（`262,144` 上限、`hot=160`、`--kv-int8`、Tree-8） | Prefill **625.9 tok/s** · Decode **36.17 tok/s**（VRAM 29.53 GiB） |
-
-#### `Qwen3.8-Flash-Next-EXL3-2.18bpw` および共通最適化
-
-| 項目 | 速度・レイテンシ |
-| :--- | :--- |
-| **Dual-GPU 全層 HIP Graph**（Plain M=1） | Plain Decode **45+ tok/s**（ホスト同期 49 → 1 回/tok、GraphLaunch 193 → 2 回/tok） |
-| **DForkTree + EVICT 適応ツリー**（厳密ロスレス） | 8 プロンプト平均 **70.6〜72.5 tok/s**、コードリファクタ **93 tok/s**、64K Decode **+3.73%** |
-| **16K Plain Prefill**（`UKA_PF_CASCADE_CHUNKS=2`、3 回の中央値） | **1,130.1 tok/s** |
-| **O(N log N) BPE トークナイザ**（16K / 32K / 128K） | **12.7 ms**（2,680×） / **38.9 ms**（4,793×） / **218.7 ms**（0.22 秒、約 14,000×） |
-| **O_DIRECT モデルローダ**（`UKA_DIRECT_LOAD=1`、コールド） | **29.4 秒**（93.2 秒から **3.17×** 高速化） |
-| **QSA Indexer Wave32 Shuffle** | Decode Top-K **-40.8%**、32K Plain Decode **+3.6%** |
-
-`main@35da359` の `strata-bench` 生成ベンチマーク（`Qwen3.8-Flash-Next-EXL3-2.18bpw`）は、`--tree-spec 8`、`UKA_PF_CASCADE_CHUNKS=2`、`--hot-experts 320` で実行しました。
-
-| コンテキスト | TTFT | Prefill（エンジン計測） | Decode（クライアント計測） |
-| :--- | ---: | ---: | ---: |
-| 32K | 37.00 s | 853.2 tok/s | 80.64 tok/s |
-| 64K | 74.45 s | 861.1 tok/s | 75.70 tok/s |
-| 128K | 148.70 s | 864.2 tok/s | 66.14 tok/s |
-
-`UKA_PREFIX_CHECKPOINT=1` による完全一致プレフィックスのリカレント状態復元は厳密ロスレスです。2 ターン目のウォーム TTFT は、16K で **601.9 ms**（コールド比 **33.01×**）、64K で **1,276.8 ms**（**63.22×**）でした。
-
-### GGUF（`Qwen3.8-Flash-Next-UD-Q4_K_XL`、`--kv-int8`）
-
-| 項目 | 速度・レイテンシ |
-| :--- | :--- |
-| **モデルロード**（125B、ウォームキャッシュ） | **11.9〜12.3 秒** |
-| **2K Prefill**（未見テキスト） | **1,584.5 tok/s**（1.29 秒） |
-| **8K Prefill**（未見テキスト） | **1,698.4 tok/s**（4.82 秒） |
-| **16K Prefill**（未見テキスト、INT8 / FP16 KV） | **1,649.9 / 1,621.9 tok/s**（9.93 / 10.10 秒） |
-| **36K Prefill**（未見テキスト、`--hot-experts 155`） | **1,405.0 tok/s**（26.24 秒） |
-| **128K Prefill**（未見テキスト、`--hot-experts 150`） | **655.8 tok/s**（199.9 秒） |
-| **128K Base Decode**（`--hot-experts 150`） | **31.79 tok/s** |
-| **短文 Base Decode**（未見 Rust / 日本語） | **49.74 / 47.90 tok/s** |
-| **短文 MTP Decode**（未見 Rust） | **69.42 tok/s** |
-| **短文 DFlash2 Decode**（Rust Burst-15 / 日本語 `--ban-zh`） | **61.71 / 58.98 tok/s** |
-| **Vision Encode**（`1414×2000 → 640×896`、560 トークン） | **621.6 ms** |
-
-### Qwen4-35B-A3B（`UD-Q4_K_M`、R9700 単機・全エキスパート常駐）
-
-| 項目 | 速度・レイテンシ |
-| :--- | :--- |
-| **4K / 16K Prefill**（未使用 D2H 削除後） | **976.7 / 971.1 tok/s** |
-| **Plain Decode** | **94.6 tok/s** |
-| **DFlash2 Adaptive Tree**（`P3` 重み再利用＋`P3-C` GDN Commit、256/256 一致） | **122.92 tok/s**（EN）＋ **`P3-C` 中央値 +5.22%**（+1.55〜+11.95 tok/s） |
-
-### マルチセッションバッチ & Native AMD Runtime（単体ベンチ）
-
-| 項目 | 速度・レイテンシ |
-| :--- | :--- |
-| **マルチセッション（`B=4`、125B EXL3）** | Plain **77.32 tok/s**（+65.3%）· HTTP E2E **61.89 tok/s**（完全一致） |
-| **Native AMD Runtime P2（HCQ、HIP/ROCr 依存 0）** | CPU 投入 **0.36 / 0.44 µs** · 8060S E2E **8.34 µs**（HIP prebuilt graph 比 **2.3×**） |
-| **Native AMD Runtime P3（Cross-GPU SDMA 16 KiB、依存 0）** | 8060S → R9700 **30.10 µs**（HIP 57.35 µs 比 **1.91×**、6/6 SHA-256 一致） |
+| モデル（量子化） | 構成 | Prefill (tok/s) | Decode 平均 (tok/s) |
+| :--- | :--- | ---: | ---: |
+| **`Vemloir-125B-EXL3-4.05bpw-H8`** + Native `NG8` PLE *(メイン)* | R9700 + 8060S | **761.4** (16K) / **802.1** (4K) | **59.1** |
+| **`Qwen3.8-Flash-Next-EXL3-2.18bpw`** | R9700 + 8060S | **1,094.8** (16K) | **71.5** |
+| **`Qwen3.8-Flash-Next-UD-Q4_K_XL`** (GGUF) | R9700 + 8060S | **1,649.9** (16K) | **60.3** |
+| **`Qwen4-35B-A3B-UD-Q4_K_M`** (GGUF) | R9700 単機 | **971.1** (16K) / **976.7** (4K) | **122.9+** *(GDN Commit で +5.2%)* |
 
 ## 技術概要
 - **デュアル GPU 異種 MoE 実行**：Hot Expert を R9700 VRAM に層別常駐させ、Cold Expert を Strix Halo（8060S）UMA 上で並列実行することで、推論時の OCuLink 重み転送をゼロにします。
