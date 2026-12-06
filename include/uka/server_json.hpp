@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -80,6 +81,45 @@ struct JsonVal {
         return nullptr;
     }
 };
+
+inline std::string json_canonical(const JsonVal& v) {
+    switch (v.type) {
+        case JsonVal::Null: return "null";
+        case JsonVal::Bool: return v.bval ? "true" : "false";
+        case JsonVal::Number: {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%.17g", v.nval);
+            return buf;
+        }
+        case JsonVal::String: return "\"" + json_escape(v.sval) + "\"";
+        case JsonVal::Array: {
+            std::string out = "[";
+            for (size_t i = 0; i < v.arr.size(); ++i) {
+                if (i) out += ',';
+                out += json_canonical(v.arr[i]);
+            }
+            out += ']';
+            return out;
+        }
+        case JsonVal::Object: {
+            std::vector<size_t> order(v.obj_keys.size());
+            for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+            std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                return v.obj_keys[a] < v.obj_keys[b];
+            });
+            std::string out = "{";
+            bool first = true;
+            for (size_t i : order) {
+                if (!first) out += ',';
+                first = false;
+                out += "\"" + json_escape(v.obj_keys[i]) + "\":" + json_canonical(v.obj_vals[i]);
+            }
+            out += '}';
+            return out;
+        }
+    }
+    return "null";
+}
 
 struct JsonParser {
     const char* p = nullptr;

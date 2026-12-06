@@ -7,7 +7,7 @@
 namespace uka {
 
 struct ServerConfig {
-    std::string host = "0.0.0.0";
+    std::string host = "127.0.0.1";
     int port = 8080;
     std::string model_id = "qwen3.8-flash-next";
     SamplingParams default_sampling{};
