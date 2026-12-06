@@ -845,6 +845,7 @@ private:
         kernels::MoeWmmaTask* htasks = nullptr;
         float* dflash_cap = nullptr;
         SharedBuffer shared;
+        hipEvent_t gguf_router_ready = nullptr;
         void *pfs_d0 = nullptr, *pfs_d1 = nullptr;
         float *c_inter = nullptr, *c_out_f32 = nullptr;
         // EXL3-only extras (allocated when exl3_ is set):
