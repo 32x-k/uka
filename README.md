@@ -72,6 +72,15 @@ The `strata-bench` generation suite on `main@35da359` ran with `--tree-spec 8`, 
 
 With `UKA_PREFIX_CHECKPOINT=1`, exact-prefix recurrent checkpoint reuse was strictly lossless. Second-turn warm TTFT was **601.9 ms** at 16K (**33.01×** faster than cold) and **1,276.8 ms** at 64K (**63.22×**).
 
+#### Vemloir 125B EXL3 4.05bpw H8 + Native `NG8` PLE (R9700 + 8060S)
+
+| Benchmark | Speed / Latency |
+| :--- | :--- |
+| **Short/Mid Speculative Decode** (Calibrated 4bpw EVICT LUT, 256/256 exact) | EN **58.49** / JP **50.14** / CODE **68.65** / Mean **59.09 tok/s** |
+| **4K / 16K Prefill** (Mixed-rate grouped WMMA) | **802.1 / 761.4 tok/s** |
+| **32K / 64K / 128K Long-Context** (`hot=180`, `--kv-int8`, Tree-8) | Prefill **643.6 / 641.7 / 637.6** · Decode **45.25 / 45.08 / 44.32 tok/s** |
+| **256K Long-Context** (`262,144` max, `hot=160`, `--kv-int8`, Tree-8) | Prefill **625.9 tok/s** · Decode **36.17 tok/s** (VRAM 29.53 GiB) |
+
 ### GGUF (`Qwen3.8-Flash-Next-UD-Q4_K_XL`, `--kv-int8`)
 
 | Benchmark | Speed / Latency |
@@ -87,15 +96,6 @@ With `UKA_PREFIX_CHECKPOINT=1`, exact-prefix recurrent checkpoint reuse was stri
 | **Short MTP Decode** (Unseen Rust) | **69.42 tok/s** |
 | **Short DFlash2 Decode** (Rust Burst-15 / JA `--ban-zh`) | **61.71 / 58.98 tok/s** |
 | **Vision Encode** (`1414×2000 → 640×896`, 560 tokens) | **621.6 ms** |
-
-### Vemloir 125B EXL3 4.05bpw H8 + Native `NG8` PLE (R9700 + 8060S)
-
-| Benchmark | Speed / Latency |
-| :--- | :--- |
-| **Short/Mid Speculative Decode** (Calibrated 4bpw EVICT LUT, 256/256 exact) | EN **58.49** / JP **50.14** / CODE **68.65** / Mean **59.09 tok/s** |
-| **4K / 16K Prefill** (Mixed-rate grouped WMMA) | **802.1 / 761.4 tok/s** |
-| **32K / 64K / 128K Long-Context** (`hot=180`, `--kv-int8`, Tree-8) | Prefill **643.6 / 641.7 / 637.6** · Decode **45.25 / 45.08 / 44.32 tok/s** |
-| **256K Long-Context** (`262,144` max, `hot=160`, `--kv-int8`, Tree-8) | Prefill **625.9 tok/s** · Decode **36.17 tok/s** (VRAM 29.53 GiB) |
 
 ### Qwen4-35B-A3B (`UD-Q4_K_M`, Single R9700 All-Expert Resident)
 

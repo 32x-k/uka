@@ -48,6 +48,15 @@ uka はデュアル AMD GPU ワークステーション向けに設計した外�
 
 `UKA_PREFIX_CHECKPOINT=1` による完全一致プレフィックスのリカレント状態復元は厳密ロスレスです。2 ターン目のウォーム TTFT は、16K で **601.9 ms**（コールド比 **33.01×**）、64K で **1,276.8 ms**（**63.22×**）でした。
 
+#### Vemloir 125B EXL3 4.05bpw H8 + Native `NG8` PLE（R9700 + 8060S）
+
+| 項目 | 速度・レイテンシ |
+| :--- | :--- |
+| **短〜中コンテキスト Speculative Decode**（4bpw EVICT LUT、256/256 一致） | EN **58.49** / JP **50.14** / CODE **68.65** / 平均 **59.09 tok/s** |
+| **4K / 16K Prefill**（mixed-rate grouped WMMA） | **802.1 / 761.4 tok/s** |
+| **32K / 64K / 128K 長文**（`hot=180`、`--kv-int8`、Tree-8） | Prefill **643.6 / 641.7 / 637.6** · Decode **45.25 / 45.08 / 44.32 tok/s** |
+| **256K 超長文**（`262,144` 上限、`hot=160`、`--kv-int8`、Tree-8） | Prefill **625.9 tok/s** · Decode **36.17 tok/s**（VRAM 29.53 GiB） |
+
 ### GGUF（`Qwen3.8-Flash-Next-UD-Q4_K_XL`、`--kv-int8`）
 
 | 項目 | 速度・レイテンシ |
@@ -63,15 +72,6 @@ uka はデュアル AMD GPU ワークステーション向けに設計した外�
 | **短文 MTP Decode**（未見 Rust） | **69.42 tok/s** |
 | **短文 DFlash2 Decode**（Rust Burst-15 / 日本語 `--ban-zh`） | **61.71 / 58.98 tok/s** |
 | **Vision Encode**（`1414×2000 → 640×896`、560 トークン） | **621.6 ms** |
-
-### Vemloir 125B EXL3 4.05bpw H8 + Native `NG8` PLE（R9700 + 8060S）
-
-| 項目 | 速度・レイテンシ |
-| :--- | :--- |
-| **短〜中コンテキスト Speculative Decode**（4bpw EVICT LUT、256/256 一致） | EN **58.49** / JP **50.14** / CODE **68.65** / 平均 **59.09 tok/s** |
-| **4K / 16K Prefill**（mixed-rate grouped WMMA） | **802.1 / 761.4 tok/s** |
-| **32K / 64K / 128K 長文**（`hot=180`、`--kv-int8`、Tree-8） | Prefill **643.6 / 641.7 / 637.6** · Decode **45.25 / 45.08 / 44.32 tok/s** |
-| **256K 超長文**（`262,144` 上限、`hot=160`、`--kv-int8`、Tree-8） | Prefill **625.9 tok/s** · Decode **36.17 tok/s**（VRAM 29.53 GiB） |
 
 ### Qwen4-35B-A3B（`UD-Q4_K_M`、R9700 単機・全エキスパート常駐）
 
