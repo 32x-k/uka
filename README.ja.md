@@ -4,8 +4,8 @@
 uka は **AMD Strix Halo（`gfx1151` UMA）** および **RDNA 4（`gfx1201`）** 環境を念頭に設計した、外部ライブラリ非依存の C++23 + Native HIP LLM/VLM 推論エンジンです。外部の推論・BLAS・HTTP・JSON・SYCL ライブラリは不要で、GGUF / EXL3 の両形式で厳密ロスレスに推論できます。
 
 ## 対応モデル
-- **125B MoE（`Qwen3.8-Flash-Next` / `Vemloir 4.05bpw H8`）**：48 層（36 GDN + 12 QSA）、512 エキスパート top-10、Hyper-Connections、PLE（GGUF / EXL3 + Native `NG8` PLE）
-- **35B MoE（`Qwen4-35B-A3B`）**：GGUF（`UD-Q4_K_M`、R9700 単機・全エキスパート常駐）
+- **125B MoE（`Vemloir-125B-EXL3-4.05bpw-H8` / `Qwen3.8-Flash-Next-EXL3-2.18bpw` / `Qwen3.8-Flash-Next-UD-Q4_K_XL`）**：48 層（36 GDN + 12 QSA）、512 エキスパート top-10、Hyper-Connections、PLE（GGUF / EXL3 + Native `NG8` PLE）
+- **35B MoE（`Qwen4-35B-A3B-UD-Q4_K_M`）**：GGUF（R9700 単機・全エキスパート常駐）
 
 ## 開発・検証環境
 - **Primary GPU**: AMD Radeon AI PRO R9700（`gfx1201` / RDNA 4、32 GiB GDDR6、OCuLink 約 7.2 GB/s）
@@ -13,7 +13,18 @@ uka は **AMD Strix Halo（`gfx1151` UMA）** および **RDNA 4（`gfx1201`）*
 
 ## 実測ベンチマーク
 
-### EXL3（`Qwen3.8-Flash-Next-exl3`、R9700 + 8060S）および共通最適化
+### EXL3（R9700 + 8060S）
+
+#### メイン構成：`Vemloir-125B-EXL3-4.05bpw-H8` + Native `NG8` PLE
+
+| 項目 | 速度・レイテンシ |
+| :--- | :--- |
+| **短〜中コンテキスト Speculative Decode**（4bpw EVICT LUT、256/256 一致） | EN **58.49** / JP **50.14** / CODE **68.65** / 平均 **59.09 tok/s** |
+| **4K / 16K Prefill**（mixed-rate grouped WMMA） | **802.1 / 761.4 tok/s** |
+| **32K / 64K / 128K 長文**（`hot=180`、`--kv-int8`、Tree-8） | Prefill **643.6 / 641.7 / 637.6** · Decode **45.25 / 45.08 / 44.32 tok/s** |
+| **256K 超長文**（`262,144` 上限、`hot=160`、`--kv-int8`、Tree-8） | Prefill **625.9 tok/s** · Decode **36.17 tok/s**（VRAM 29.53 GiB） |
+
+#### `Qwen3.8-Flash-Next-EXL3-2.18bpw` および共通最適化
 
 | 項目 | 速度・レイテンシ |
 | :--- | :--- |
@@ -24,7 +35,7 @@ uka は **AMD Strix Halo（`gfx1151` UMA）** および **RDNA 4（`gfx1201`）*
 | **O_DIRECT モデルローダ**（`UKA_DIRECT_LOAD=1`、コールド） | **29.4 秒**（93.2 秒から **3.17×** 高速化） |
 | **QSA Indexer Wave32 Shuffle** | Decode Top-K **-40.8%**、32K Plain Decode **+3.6%** |
 
-`main@35da359` の `strata-bench` 生成ベンチマークは、`--tree-spec 8`、`UKA_PF_CASCADE_CHUNKS=2`、`--hot-experts 320` で実行しました。
+`main@35da359` の `strata-bench` 生成ベンチマーク（`Qwen3.8-Flash-Next-EXL3-2.18bpw`）は、`--tree-spec 8`、`UKA_PF_CASCADE_CHUNKS=2`、`--hot-experts 320` で実行しました。
 
 | コンテキスト | TTFT | Prefill（エンジン計測） | Decode（クライアント計測） |
 | :--- | ---: | ---: | ---: |
@@ -33,15 +44,6 @@ uka は **AMD Strix Halo（`gfx1151` UMA）** および **RDNA 4（`gfx1201`）*
 | 128K | 148.70 s | 864.2 tok/s | 66.14 tok/s |
 
 `UKA_PREFIX_CHECKPOINT=1` による完全一致プレフィックスのリカレント状態復元は厳密ロスレスです。2 ターン目のウォーム TTFT は、16K で **601.9 ms**（コールド比 **33.01×**）、64K で **1,276.8 ms**（**63.22×**）でした。
-
-#### Vemloir 125B EXL3 4.05bpw H8 + Native `NG8` PLE（R9700 + 8060S）
-
-| 項目 | 速度・レイテンシ |
-| :--- | :--- |
-| **短〜中コンテキスト Speculative Decode**（4bpw EVICT LUT、256/256 一致） | EN **58.49** / JP **50.14** / CODE **68.65** / 平均 **59.09 tok/s** |
-| **4K / 16K Prefill**（mixed-rate grouped WMMA） | **802.1 / 761.4 tok/s** |
-| **32K / 64K / 128K 長文**（`hot=180`、`--kv-int8`、Tree-8） | Prefill **643.6 / 641.7 / 637.6** · Decode **45.25 / 45.08 / 44.32 tok/s** |
-| **256K 超長文**（`262,144` 上限、`hot=160`、`--kv-int8`、Tree-8） | Prefill **625.9 tok/s** · Decode **36.17 tok/s**（VRAM 29.53 GiB） |
 
 ### GGUF（`Qwen3.8-Flash-Next-UD-Q4_K_XL`、`--kv-int8`）
 
@@ -76,11 +78,20 @@ uka は **AMD Strix Halo（`gfx1151` UMA）** および **RDNA 4（`gfx1201`）*
 | **Native AMD Runtime P3（Cross-GPU SDMA 16 KiB、依存 0）** | 8060S → R9700 **30.10 µs**（HIP 57.35 µs 比 **1.91×**、6/6 SHA-256 一致） |
 
 ## 技術概要
-- **デュアル GPU 異種 MoE 実行**：Hot Expert を R9700 VRAM、Cold Expert を Strix Halo（8060S）UMA 上で並列実行（推論時の OCuLink 重み転送ゼロ）。
-- **EXL3（`--exl3`）& Native `NG8` PLE**：`2〜8 bpw` 混合 EXL3 と LRU ストリーミング `NG8` PLE（`UKA_PLE_BACKEND` / `UKA_PLE_CACHE_GIB`）、`O_DIRECT` 高速ロード（`UKA_DIRECT_LOAD=1`、**3.17×**）。
-- **全層 HIP Graph & 厳密ロスレス投機デコード**：Dual-GPU HIP Graph（Plain `M=1`）、DForkTree + EVICT 適応ツリー（`N ∈ {2,4,6,8}`）、DFlash2、Native MTP、レジスタ保持 GDN Commit。
-- **RDNA 4 / RDNA 3.5 カーネル**：2-Stage WMMA Chunkwise WY GDN、`64×64` Grouped MoE WMMA、FlashAttention-2、INT8 KV キャッシュ（`--kv-int8`、128K KV 半減）、O(N log N) BPE トークナイザ。
-- **OpenAI 互換 HTTP/SSE サーバー（`--serve`）**：Raw POSIX ソケット（既定 `127.0.0.1`）、Tool Calling（`tools` / `tool_calls`）、`reasoning_content` 分離、`B=1..4` 同時バッチ、完全一致 Radix Prefix Cache（`UKA_PREFIX_CHECKPOINT=1`）、Native HIP Vision エンコーダ（`--mmproj`）。
+- **デュアル GPU 異種 MoE 実行**：Hot Expert を R9700 VRAM に層別常駐させ、Cold Expert を Strix Halo（8060S）UMA 上で並列実行することで、推論時の OCuLink 重み転送をゼロにします。
+- **EXL3 対応（`--exl3`）と高速モデルロード**：`2〜8 bpw` 混合 EXL3（`Vemloir-125B-EXL3-4.05bpw-H8` / `Qwen3.8-Flash-Next-EXL3-2.18bpw`）に対応。GGUF 並列ロード（ウォームキャッシュ約 11.9 秒）に加え、`O_DIRECT` モデルローダ（`UKA_DIRECT_LOAD=1`）でコールドロードを 93.2 秒から 29.4 秒へ 3.17 倍高速化します。
+- **Native EXL3 `NG8` PLE**：`ngram_embedding-*.safetensors` を自動検出し、`UKA_PLE_BACKEND`（`async_io_uring` / `buffered_pread` / `mmap` / `resident_RAM`、Vemloir NG8 は約 48.3 GiB）と `UKA_PLE_CACHE_GIB`（既定 64 MiB）で LRU ストリーミング制御します（`UKA_PLE_SOURCE=gguf` で GGUF 切替可）。
+- **Dual-GPU 全層 HIP Graph（Plain M=1）**：ホスト同期を 49 → 1 回/tok、GraphLaunch を 193 → 2 回/tok へ削減し、Plain Decode で 45+ tok/s を達成します。
+- **DForkTree + EVICT 適応ツリー**：EMA なしの 0〜128K 静的 LUT と confidence から `N ∈ {2,4,6,8}` を動的選択する厳密ロスレス投機デコード（opt-in の `UKA_TREE_SEQUOIA=1`・レジスタ保持 GDN Commit にも対応）。
+- **MTP（`--mtp`）と日本語/CJK 向け DFlash2（`--dflash2`）**：100% R9700 常駐・HIP Graph 化の厳密ロスレス MTP と、`cjk64k` 語彙（170 MiB）・75 カーネル HIP Graph・適応 Burst-15 検証（`T ∈ {2,3,4,6,8,12,16}`）を備えた DFlash2 を利用できます。
+- **16K Prefill 高速化と RDNA 4 / RDNA 3.5 カーネル**：2-Stage WMMA Chunkwise WY GDN、`64×64` Grouped MoE WMMA、ベクトル化 FlashAttention-2 に加え、gfx1151 8060S cold MoE 最適化（+28.1%）、UMA 1 回転送（+4.35%）、R9700 FP8 Dense 64 行重み再利用（+13.9%）、R9700 MoE 重み再利用（+0.9%）を実装。
+- **QSA Indexer Wave32 Shuffle と GDN Decode Fuse**：Wave32 Shuffle で Decode Top-K を -40.8%、32K Plain Decode を +3.6% 高速化し、`UKA_GDN_DECODE_FUSE=1 UKA_GDN_DECODE_FUSE_IO=1` に対応。
+- **EXL3 既定最適化**：`UKA_PF_GEMM_V5`, `UKA_GDN_DECODE_FUSE_IO`, `UKA_TREE_EVICT`, `UKA_TREE_EVICT_COMPACT`, `UKA_TREE_EVICT_ALLOW_N1`, `UKA_TREE_SELECTOR`, `UKA_RDNA4_NT_WEIGHTS`, `UKA_RDNA4_NT_QSA_KV`, `UKA_PF_CASCADE_CHUNKS=2`（`0|1|off|false` で無効化可）。
+- **O(N log N) 高速 BPE トークナイザ**：16K を 12.7 ms（2,680 倍）、32K を 38.9 ms（4,793 倍）、128K を 218.7 ms（約 14,000 倍）で処理。
+- **INT8 KV キャッシュ（`--kv-int8`）**：32 要素ブロック対称 INT8 KV + raw INT8 LDS + `__builtin_amdgcn_sudot4` FlashDecoding で 128K KV の VRAM を 3.00 GiB → 1.59 GiB へ半減。
+- **Native HIP Vision エンコーダ（`--mmproj` / `--image`）**：27 層 Qwen3-VL ViT + 2D Vision RoPE + 2×2 Spatial Patch Merger（`450.5 MiB UKA_Q8`）、PPM ネイティブ・PNG/JPEG/WebP（`ffmpeg`）・OpenAI `image_url`（base64 データ URI のみ）対応。
+- **OpenAI 互換 HTTP/SSE サーバー（`--serve`）**：Raw POSIX ソケット（既定 `127.0.0.1`、`GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`、SSE、`SIGINT`/`SIGTERM` 安全終了）、Tool Calling（`tools` / `tool_calls`）、`reasoning_content` 分離、`B=1..4` 同時バッチ、thinking-off、最終 SSE チャンク `timings` + `usage`（`include_usage=true`）、中国語フィルタ（`--ban-zh` / `--ban-zh-hard` / `--ban-zh-jis2013`）、サンプリング制御、完全一致 Radix Prefix Cache（`UKA_PREFIX_CHECKPOINT=1`）。
+- **オフライン Expert 配置評価**：無効時オーバーヘッドゼロの `--expert-trace <csv>` と `tools/expert_oracle.py`。
 
 ## 導入方法
 
