@@ -250,6 +250,10 @@ add_executable(uka-prefill-gemm-policy-test src/prefill_gemm_policy_test.cpp)
 target_include_directories(uka-prefill-gemm-policy-test PRIVATE include)
 target_compile_options(uka-prefill-gemm-policy-test PRIVATE -O3 -Wall -Wextra -Werror)
 
+add_executable(uka-prefill-moe-policy-test src/prefill_moe_policy_test.cpp)
+target_include_directories(uka-prefill-moe-policy-test PRIVATE include)
+target_compile_options(uka-prefill-moe-policy-test PRIVATE -Wall -Wextra -Werror)
+
 # CASCADE_EP prefill microbatch env/parser, chunk boundary, generation-layout,
 # and token-order invariance test (header-only, CPU-only)
 add_executable(uka-prefill-cascade-test src/prefill_cascade_test.cpp)
@@ -457,6 +461,7 @@ set(cpu_fast_tests
     uka-native-p2-hcq-test
     uka-prefill-cascade-test
     uka-prefill-gemm-policy-test
+    uka-prefill-moe-policy-test
     uka-q6k-cpu-test
     uka-sequoia-tree-test
     uka-targetrows-unispec-test

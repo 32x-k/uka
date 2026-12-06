@@ -4,6 +4,7 @@
 #include "uka/dfly2_export.hpp"
 #include "uka/kernels.hpp"
 #include "uka/prefill_kernels.hpp"
+#include "uka/prefill_moe_policy.hpp"
 #include "uka/qwen4_kernels.hpp"
 #include "uka/quant.hpp"
 #include "uka/tree_evict_lut.hpp"
@@ -51,6 +52,7 @@ void UkaEngine::free_prefill_scratch() {
         hipSetDevice(rt_.primary().id);
         destroy_tree_graphs();
         free_prefill_cold_copy();
+        if (S.gguf_router_ready) hipEventDestroy(S.gguf_router_ready);
         for (void* p : S.vram) hipFree(p);
     }
     if (rt_.has_helper() && rt_.helper().id >= 0) {
@@ -79,6 +81,7 @@ void UkaEngine::free_prefill_scratch() {
     S.hw = nullptr;
     S.htasks = nullptr;
     S.dflash_cap = nullptr;
+    S.gguf_router_ready = nullptr;
     S.pfs_d0 = S.pfs_d1 = nullptr;
     S.c_inter = S.c_out_f32 = nullptr;
     S.exl3_x = S.exl3_xr = S.exl3_xr2 = S.exl3_hh = nullptr;
@@ -468,6 +471,15 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
         for (int l = 0; l < n_layers; ++l) {
             const auto& lw = layers_[l];
             const bool prune_l = ll_prune && (l == n_layers - 1);
+            const bool all_experts_resident = prefill_all_experts_resident(lw.hot_slot, n_exp);
+            if (all_experts_resident && !S.gguf_router_ready) {
+                const auto status = hipEventCreateWithFlags(
+                    &S.gguf_router_ready, hipEventDisableTiming | hipEventReleaseToSystem);
+                if (status != hipSuccess) {
+                    err = std::string("GGUF prefill router event creation: ") + hipGetErrorString(status);
+                    return false;
+                }
+            }
 
             if (lw.has_ple) {
                 // PLE uses sequential ple_hist_dev_ across all T tokens; flush pending cold before modifying b_R
@@ -616,9 +628,25 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
 
             project_dense_rows(lw.ffn_gate_inp, b_mixed, b_rlogits, fT, n_exp, H, ps);
             kernels::launch_router_top10_batch(b_rlogits, to_d0(sh_rids), to_d0(sh_rw), fT, n_exp, k_used, ps);
+            if (all_experts_resident) {
+                // Publish the mapped router IDs and weights before the device-only FP16 work.
+                const auto status = hipEventRecord(S.gguf_router_ready, ps);
+                if (status != hipSuccess) {
+                    err = std::string("GGUF prefill router event record: ") + hipGetErrorString(status);
+                    return false;
+                }
+            }
             kernels::launch_f32_to_fp16_batch(b_mixed, b_xfp16, fT * H, ps);
-            hipMemcpyAsync(f_sh_x, b_xfp16, size_t(fT) * H * sizeof(__half), hipMemcpyDeviceToHost, ps);
-            hipStreamSynchronize(ps);
+            if (all_experts_resident) {
+                const auto status = hipEventSynchronize(S.gguf_router_ready);
+                if (status != hipSuccess) {
+                    err = std::string("GGUF prefill router event wait: ") + hipGetErrorString(status);
+                    return false;
+                }
+            } else {
+                hipMemcpyAsync(f_sh_x, b_xfp16, size_t(fT) * H * sizeof(__half), hipMemcpyDeviceToHost, ps);
+                hipStreamSynchronize(ps);
+            }
             double t3 = prof ? now_ms() : 0.0;
             if (prof) pf_hc2_rt += t3 - t2;
 
