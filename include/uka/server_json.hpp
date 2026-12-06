@@ -188,7 +188,9 @@ struct JsonParser {
         return false;
     }
 
-    bool parse_value(JsonVal& out) {
+    static constexpr int kMaxDepth = 64;
+
+    bool parse_value(JsonVal& out, int depth = 0) {
         skip_ws();
         if (p >= end) return false;
         char c = *p;
@@ -197,6 +199,7 @@ struct JsonParser {
             return parse_string(out.sval);
         }
         if (c == '{') {
+            if (depth >= kMaxDepth) return false;
             ++p;
             out.type = JsonVal::Object;
             skip_ws();
@@ -208,7 +211,7 @@ struct JsonParser {
                 if (p >= end || *p != ':') return false;
                 ++p;
                 JsonVal val;
-                if (!parse_value(val)) return false;
+                if (!parse_value(val, depth + 1)) return false;
                 out.obj_keys.push_back(std::move(key));
                 out.obj_vals.push_back(std::move(val));
                 skip_ws();
@@ -219,13 +222,14 @@ struct JsonParser {
             return false;
         }
         if (c == '[') {
+            if (depth >= kMaxDepth) return false;
             ++p;
             out.type = JsonVal::Array;
             skip_ws();
             if (p < end && *p == ']') { ++p; return true; }
             while (p < end) {
                 JsonVal val;
-                if (!parse_value(val)) return false;
+                if (!parse_value(val, depth + 1)) return false;
                 out.arr.push_back(std::move(val));
                 skip_ws();
                 if (p < end && *p == ',') { ++p; continue; }

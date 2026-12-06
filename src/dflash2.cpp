@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <immintrin.h>
 #include <thread>
 #include <unordered_map>

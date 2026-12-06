@@ -355,22 +355,32 @@ bool VisionEncoder::encode_image_bytes(const uint8_t* data, size_t len, std::vec
         ok = encode_rgb(rgb.data(), w, h, out_embeds, out_n_tokens, ps, err);
     } else {
         // Write to temporary file and decode via ffmpeg
-        std::string tmp_path = "/tmp/uka_img_" + std::to_string(::getpid()) + ".bin";
-        bool wrote = false;
-        {
-            std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
-            if (out) {
-                out.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(len));
-                wrote = true;
-            } else {
-                err = "Failed to create temp image file";
+        char tmp_path[] = "/tmp/uka_img_XXXXXX";
+        const int tmp_fd = ::mkstemp(tmp_path);
+        if (tmp_fd < 0) {
+            err = "Failed to create temp image file";
+        } else {
+            bool wrote = true;
+            size_t off = 0;
+            while (off < len) {
+                const ssize_t n = ::write(tmp_fd, data + off, len - off);
+                if (n <= 0) {
+                    wrote = false;
+                    err = "Failed to write temp image file";
+                    break;
+                }
+                off += static_cast<size_t>(n);
             }
+            if (::close(tmp_fd) != 0 && wrote) {
+                wrote = false;
+                err = "Failed to close temp image file";
+            }
+            if (wrote) {
+                ok = decode_image_via_ffmpeg(tmp_path, rgb, w, h, err) &&
+                     encode_rgb(rgb.data(), w, h, out_embeds, out_n_tokens, ps, err);
+            }
+            ::unlink(tmp_path);
         }
-        if (wrote) {
-            ok = decode_image_via_ffmpeg(tmp_path, rgb, w, h, err) &&
-                 encode_rgb(rgb.data(), w, h, out_embeds, out_n_tokens, ps, err);
-        }
-        std::remove(tmp_path.c_str());
     }
     if (ondemand_) release_gpu();
     return ok;
