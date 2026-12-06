@@ -2,8 +2,7 @@
 #include "native_backend.hpp"
 
 #include "uka/backend_boundary.hpp"
-#include "uka/hip_backend_boundary.hpp"
-#include "uka/exl3.hpp"
+#include "uka/exl3_matrix.hpp"
 
 #include <algorithm>
 #include <array>
@@ -42,7 +41,6 @@ static_assert(HsaArgumentLayout<AlignmentProbe, const void*, int32_t>::offsets[2
 static_assert(HsaArgumentLayout<AlignmentProbe, const void*, int32_t>::size == 28);
 static_assert(!std::is_polymorphic_v<
               uka::amd::NativeKernelLauncher<StaticKernelSpec<int32_t>>>);
-static_assert(!std::is_polymorphic_v<HipKernelLauncher<StaticKernelSpec<int32_t>>>);
 
 std::vector<std::byte> read_binary(const std::string& path) {
     std::ifstream input(path, std::ios::binary);

@@ -298,8 +298,8 @@ files:
   - original_path: "tinygrad/runtime/ops_amd.py"
     original_copyright: ["Copyright (c) 2024, the tiny corp"]
     original_license: "MIT (tinygrad repository notice)"
-    local_destination: null
-    modification_summary: "Reviewed as reference; no import."
+    local_destination: "src/runtime/amd/ref/ring.hpp"
+    modification_summary: "Adapted the scalar ring index from amd_push as a constexpr C++ function and retained the MIT notice. The remaining code was reviewed as reference."
   - original_path: "tinygrad/runtime/support/am/__init__.py"
     original_copyright: ["Copyright (c) 2024, the tiny corp"]
     original_license: "MIT (tinygrad repository notice)"

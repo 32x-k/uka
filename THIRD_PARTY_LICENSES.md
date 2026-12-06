@@ -7,10 +7,10 @@ The following external projects, ABI specifications, and reference implementatio
 ## 1. Linux Kernel UAPI (`kfd_ioctl.h`)
 - **Usage**: Authoritative ABI definitions for AMDKFD ioctl structures and constants in `src/runtime/amd/abi/`.
 - **Source**: https://github.com/torvalds/linux/blob/master/include/uapi/linux/kfd_ioctl.h
-- **License**: `GPL-2.0 WITH Linux-syscall-note` (explicitly permits user-space programs to use Linux UAPI headers/structures without becoming GPL-covered).
+- **License**: MIT, as stated in the file's AMD copyright and permission notice. UKA includes the system header.
 
 ## 2. tinygrad (AMD HCQ / KFD / PM4 / SDMA reference)
-- **Usage**: Execution-flow and hardware-queue reference (`tinygrad@ba6bda71`) for `src/runtime/amd/` (Native AMD GPU Runtime).
+- **Usage**: Execution-flow and hardware-queue reference (`tinygrad@ba6bda71`) for `src/runtime/amd/`. The scalar ring index from `amd_push` is adapted in `src/runtime/amd/ref/ring.hpp` with its MIT notice.
 - **Source**: https://github.com/tinygrad/tinygrad
 - **License**: MIT License.
 

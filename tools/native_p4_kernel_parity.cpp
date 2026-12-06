@@ -2,6 +2,7 @@
 #include "hsaco_audit.hpp"
 #include "native.hpp"
 #include "uka/exl3.hpp"
+#include "uka/hip_backend_boundary.hpp"
 
 #include <algorithm>
 #include <array>
@@ -28,9 +29,13 @@
 #include <system_error>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <type_traits>
 #include <vector>
 
 namespace {
+
+static_assert(!std::is_polymorphic_v<uka::backend::HipKernelLauncher<
+              uka::backend::StaticKernelSpec<int32_t>>>);
 
 using Bytes = std::vector<std::byte>;
 using Clock = std::chrono::steady_clock;

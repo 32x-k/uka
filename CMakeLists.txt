@@ -35,8 +35,6 @@ if(UKA_NATIVE_AMD_ONLY)
     find_program(UKA_NATIVE_HIPCC hipcc HINTS /opt/rocm/bin REQUIRED)
     find_program(UKA_NATIVE_OFFLOAD_BUNDLER clang-offload-bundler
                  HINTS /opt/rocm/lib/llvm/bin /opt/rocm/llvm/bin REQUIRED)
-    find_path(UKA_NATIVE_HIP_INCLUDE_DIR hip/hip_runtime_api.h
-              HINTS /opt/rocm/include REQUIRED)
     set(UKA_NATIVE_P4_HSACO_DIR "${CMAKE_BINARY_DIR}/p4-hsaco" CACHE PATH
         "Directory for standalone gfx1201/gfx1151 production HSACO artifacts")
     set(UKA_NATIVE_P4_HSACO_JOBS 4 CACHE STRING
@@ -67,46 +65,28 @@ if(UKA_NATIVE_AMD_ONLY)
     add_dependencies(uka-native-p4-hsaco-audit uka-native-p4-hsaco)
     uka_add_test(native-hsaco-audit native-isolated uka-native-hsaco-audit
                  --json hsaco_audit.json "${UKA_NATIVE_P4_MANIFEST}")
-    uka_add_test(native-hsaco-audit-linkage native-isolated ${CMAKE_COMMAND}
-                 -DBINARY=$<TARGET_FILE:uka-native-hsaco-audit>
-                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_native_linkage.cmake)
 
     add_executable(uka-native-kernel-layout-test tools/native_kernel_layout_test.cpp)
     target_link_libraries(uka-native-kernel-layout-test PRIVATE uka_native_amd)
-    target_include_directories(uka-native-kernel-layout-test PRIVATE include "${UKA_NATIVE_HIP_INCLUDE_DIR}")
-    target_compile_definitions(uka-native-kernel-layout-test PRIVATE __HIP_PLATFORM_AMD__)
     target_compile_options(uka-native-kernel-layout-test PRIVATE -Wall -Wextra -Werror)
     add_dependencies(uka-native-kernel-layout-test uka-native-p4-hsaco uka-native-p4-hsaco-audit)
     uka_add_test(native-kernel-layout native-isolated uka-native-kernel-layout-test
                  "${UKA_NATIVE_P4_MANIFEST}")
-    uka_add_test(native-kernel-layout-linkage native-isolated ${CMAKE_COMMAND}
-                 -DBINARY=$<TARGET_FILE:uka-native-kernel-layout-test>
-                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_native_linkage.cmake)
     add_executable(uka-native-hsaco-relocation-test tools/native_hsaco_relocation_test.cpp)
     target_link_libraries(uka-native-hsaco-relocation-test PRIVATE uka_native_amd)
     target_compile_options(uka-native-hsaco-relocation-test PRIVATE -Wall -Wextra -Werror)
     add_dependencies(uka-native-hsaco-relocation-test uka-native-p4-hsaco)
     uka_add_test(native-hsaco-relocation native-isolated uka-native-hsaco-relocation-test
                  "${UKA_NATIVE_P4_MANIFEST}")
-    uka_add_test(native-hsaco-relocation-linkage native-isolated ${CMAKE_COMMAND}
-                 -DBINARY=$<TARGET_FILE:uka-native-hsaco-relocation-test>
-                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_native_linkage.cmake)
-    uka_add_test(native-dependency-audit native-isolated ${CMAKE_COMMAND}
-                 -DBINARY_DIR=${CMAKE_BINARY_DIR}
-                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_native_dependencies.cmake)
     find_package(OpenSSL REQUIRED COMPONENTS Crypto)
     add_executable(uka-native-kernel-parity tools/native_kernel_parity.cpp)
     target_link_libraries(uka-native-kernel-parity PRIVATE uka_native_amd OpenSSL::Crypto)
-    uka_add_test(native-kernel-linkage native-isolated ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:uka-native-kernel-parity>
-                     -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_native_linkage.cmake)
     add_executable(uka-native-smoke tools/native_smoke.cpp)
     target_link_libraries(uka-native-smoke PRIVATE uka_native_amd)
     add_executable(uka-native-p1c-stress tools/native_p1c_stress.cpp)
     target_link_libraries(uka-native-p1c-stress PRIVATE uka_native_amd)
     target_compile_options(uka-native-p1c-stress PRIVATE -Wall -Wextra -Werror)
     uka_add_test(native-p1c-cpu native-isolated uka-native-p1c-stress --self-test)
-    uka_add_test(native-p1c-linkage native-isolated ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:uka-native-p1c-stress>
-                     -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_native_linkage.cmake)
     add_executable(uka-native-p2-hcq-test tools/native_p2_hcq_test.cpp)
     target_link_libraries(uka-native-p2-hcq-test PRIVATE uka_native_amd)
     target_compile_options(uka-native-p2-hcq-test PRIVATE -Wall -Wextra -Werror)
@@ -115,8 +95,6 @@ if(UKA_NATIVE_AMD_ONLY)
     target_link_libraries(uka-native-p2-hcq-bench PRIVATE uka_native_amd OpenSSL::Crypto)
     target_compile_options(uka-native-p2-hcq-bench PRIVATE -Wall -Wextra -Werror)
     uka_add_test(native-p2-hcq-bench-cpu native-isolated uka-native-p2-hcq-bench --self-test)
-    uka_add_test(native-p2-hcq-linkage native-isolated ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:uka-native-p2-hcq-bench>
-                     -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_native_linkage.cmake)
     add_executable(uka-native-p3-sdma-test tools/native_p3_sdma_test.cpp)
     target_link_libraries(uka-native-p3-sdma-test PRIVATE uka_native_amd)
     target_compile_options(uka-native-p3-sdma-test PRIVATE -Wall -Wextra -Werror)
@@ -125,8 +103,19 @@ if(UKA_NATIVE_AMD_ONLY)
     target_link_libraries(uka-native-p3-sdma-bench PRIVATE uka_native_amd OpenSSL::Crypto)
     target_compile_options(uka-native-p3-sdma-bench PRIVATE -Wall -Wextra -Werror)
     uka_add_test(native-p3-sdma-bench-cpu native-isolated uka-native-p3-sdma-bench --self-test)
-    uka_add_test(native-p3-sdma-linkage native-isolated ${CMAKE_COMMAND} -DBINARY=$<TARGET_FILE:uka-native-p3-sdma-bench>
-                     -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_native_linkage.cmake)
+    get_property(native_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+    set(native_artifacts "")
+    foreach(target IN LISTS native_targets)
+        get_target_property(type "${target}" TYPE)
+        if(type MATCHES "^(EXECUTABLE|STATIC_LIBRARY|SHARED_LIBRARY|MODULE_LIBRARY)$")
+            string(APPEND native_artifacts "${type}\t$<TARGET_FILE:${target}>\n")
+        endif()
+    endforeach()
+    set(native_artifact_manifest "${CMAKE_CURRENT_BINARY_DIR}/native-artifacts-$<CONFIG>.tsv")
+    file(GENERATE OUTPUT "${native_artifact_manifest}" CONTENT "${native_artifacts}")
+    uka_add_test(native-dependency-audit native-isolated ${CMAKE_COMMAND}
+                 "-DMANIFEST=${native_artifact_manifest}"
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_native_dependencies.cmake)
     return()
 endif()
 
