@@ -237,11 +237,11 @@ __device__ __forceinline__ float dot_q5_k_w32(const BlockQ5_K* row, XLoader lx, 
     return wave32_sum(acc[0]);
 }
 
-template <typename XLoader>
-__device__ __forceinline__ float dot_iq4_xs_w32(const BlockIQ4_XS* __restrict__ row, XLoader lx, int nb, int lane) {
+template <int Rows, typename XLoader>
+__device__ __forceinline__ void accumulate_iq4_xs_w32(
+    const BlockIQ4_XS* __restrict__ row, XLoader lx, int nb, int lane, float (&acc)[Rows]) {
     const int j = lane & 15;
     const bool hi = lane >= 16;
-    float acc = 0.0f;
     for (int b = 0; b < nb; ++b) {
         const BlockIQ4_XS& blk = row[b];
         const float d = fp16_bits_to_f32(blk.d);
@@ -255,10 +255,19 @@ __device__ __forceinline__ float dot_iq4_xs_w32(const BlockIQ4_XS* __restrict__ 
             const uint8_t qb = blk.qs[ib * 16 + j];
             const uint32_t code = hi ? (qb >> 4) : (qb & 0x0Fu);
             const float w = dl * float(kIQ4NLValues[code]);
-            acc = fmaf(w, lx(base_k + ib * 32 + lane), acc);
+            #pragma unroll
+            for (int t = 0; t < Rows; ++t) {
+                acc[t] = fmaf(w, lx(t, base_k + ib * 32 + lane), acc[t]);
+            }
         }
     }
-    return wave32_sum(acc);
+}
+
+template <typename XLoader>
+__device__ __forceinline__ float dot_iq4_xs_w32(const BlockIQ4_XS* row, XLoader lx, int nb, int lane) {
+    float acc[1]{};
+    accumulate_iq4_xs_w32(row, [=](int, int k) { return lx(k); }, nb, lane, acc);
+    return wave32_sum(acc[0]);
 }
 
 template <typename XLoader>
@@ -3600,6 +3609,47 @@ __global__ void grouped_routed_gate_up(
             u = wave32_sum(accumulate_q4_k_q8_dot_block(u1, x + 32, lane, u));
             if (!lane) inter[pair * kGroupedFfn + row] = silu_f(g) * u;
         }
+        return;
+    }
+    // Reuse each unpacked weight across independent FP32 row accumulators.
+    if (gate_type == up_type && (gate_type == TensorType::Q5_K || gate_type == TensorType::IQ4_XS)
+        && group.count >= 2) {
+        auto project = [&]<TensorType Type, int Rows>() {
+            constexpr int blocks = kGroupedHidden / 256;
+            for (int i = 0; i < group.count; i += Rows) {
+                int pair[Rows];
+                const __half* x[Rows];
+                #pragma unroll
+                for (int t = 0; t < Rows; ++t) {
+                    // Pad the last chunk with a valid input row and suppress its extra stores.
+                    pair[t] = group.pairs[min(i + t, group.count - 1)];
+                    x[t] = x_fp16 + (pair[t] / kGroupedSlots) * kGroupedHidden;
+                }
+                auto load = [&](int t, int j) { return __half2float(x[t][j]); };
+                float g[Rows]{};
+                float u[Rows]{};
+                if constexpr (Type == TensorType::Q5_K) {
+                    accumulate_q5_k_w32(reinterpret_cast<const BlockQ5_K*>(gp), load, blocks, lane, g);
+                    accumulate_q5_k_w32(reinterpret_cast<const BlockQ5_K*>(uptr), load, blocks, lane, u);
+                } else {
+                    accumulate_iq4_xs_w32(reinterpret_cast<const BlockIQ4_XS*>(gp), load, blocks, lane, g);
+                    accumulate_iq4_xs_w32(reinterpret_cast<const BlockIQ4_XS*>(uptr), load, blocks, lane, u);
+                }
+                #pragma unroll
+                for (int t = 0; t < Rows; ++t) {
+                    const float gs = wave32_sum(g[t]);
+                    const float us = wave32_sum(u[t]);
+                    if (!lane && i + t < group.count)
+                        inter[pair[t] * kGroupedFfn + row] = silu_f(gs) * us;
+                }
+            }
+        };
+        auto dispatch = [&]<TensorType Type>() {
+            if (group.count <= 2) project.template operator()<Type, 2>();
+            else project.template operator()<Type, 4>();
+        };
+        if (gate_type == TensorType::Q5_K) dispatch.template operator()<TensorType::Q5_K>();
+        else dispatch.template operator()<TensorType::IQ4_XS>();
         return;
     }
     for (int i = 0; i < group.count; ++i) {

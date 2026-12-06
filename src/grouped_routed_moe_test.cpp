@@ -98,7 +98,9 @@ bool compare(TensorType gate_type, TensorType up_type, TensorType down_type) {
     DeviceBuffer<float> contributions(max_rows * slots * hidden);
     DeviceBuffer<__half> expected(input.size()), actual(input.size());
     DeviceBuffer<RoutedMoeGroups> groups(1);
-    for (int rows = 2; rows <= max_rows; ++rows) {
+    const bool check_swiglu = gate_type == up_type &&
+        (gate_type == TensorType::Q5_K || gate_type == TensorType::IQ4_XS);
+    for (int rows = 1; rows <= max_rows; ++rows) {
         std::vector<int32_t> routes(rows * slots);
         std::vector<float> router_weights(routes.size());
         for (int r = 0; r < rows; ++r) {
@@ -115,6 +117,7 @@ bool compare(TensorType gate_type, TensorType up_type, TensorType down_type) {
             gate_type, up_type, down_type, gate.data, up.data, down.data,
             gate_stride, up_stride, down_stride, nullptr, ids.data, weights.data,
             x_q8.data, x_half.data, inter.data, expected.data, hidden, ffn, slots, nullptr, rows, experts);
+        const auto ref_inter = check_swiglu ? inter.download(rows * slots * ffn) : std::vector<float>{};
         check(hipMemset(inter.data, 0xff, rows * slots * ffn * sizeof(float)));
         check(hipMemset(actual.data, 0xff, rows * hidden * sizeof(__half)));
         launch_grouped_routed_moe(
@@ -122,6 +125,19 @@ bool compare(TensorType gate_type, TensorType up_type, TensorType down_type) {
             gate_stride, up_stride, down_stride, ids.data, weights.data, x_q8.data,
             x_half.data, groups.data, inter.data, contributions.data, actual.data, rows, nullptr);
         check(hipGetLastError());
+
+        if (check_swiglu) {
+            const auto result_inter = inter.download(ref_inter.size());
+            for (size_t pair = 0; pair + 1 < routes.size(); ++pair) {
+                const size_t offset = pair * ffn;
+                if (std::memcmp(ref_inter.data() + offset, result_inter.data() + offset,
+                                ffn * sizeof(float)) != 0) {
+                    std::fprintf(stderr, "FP32 SwiGLU mismatch for quant type %d, rows=%d, pair=%zu\n",
+                                 int(gate_type), rows, pair);
+                    return false;
+                }
+            }
+        }
 
         const auto ref = expected.download(rows * hidden);
         const auto result = actual.download(rows * hidden);
@@ -147,5 +163,5 @@ int main() {
                               std::array{Q4_K, Q4_K, Q5_K}, std::array{Q5_K, Q5_K, Q5_K}}) {
         if (!compare(types[0], types[1], types[2])) return 1;
     }
-    std::puts("Grouped routed MoE: all row counts 2–16 bitwise exact");
+    std::puts("Grouped routed MoE: rows 1–16 bitwise exact (FP16 output and Q5_K/IQ4_XS FP32 SwiGLU)");
 }
