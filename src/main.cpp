@@ -14,7 +14,13 @@
 #include <vector>
 
 int main(int argc, char** argv) {
-    std::string model_dir = "/path/to/docs/Strata-data/models/UD-Q4_K_XL";
+    const char* model_env = std::getenv("UKA_MODEL_DIR");
+    const char* home_env = std::getenv("HOME");
+    std::string model_dir = model_env && model_env[0]
+        ? model_env
+        : (home_env && home_env[0]
+               ? std::string(home_env) + "/models/UD-Q4_K_XL"
+               : "models/UD-Q4_K_XL");
     std::string exl3_dir;
     bool hot_explicit = false;
     std::string prompt = "日本の神話における稲荷神について簡潔に説明してください。";

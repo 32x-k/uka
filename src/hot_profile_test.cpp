@@ -1,8 +1,8 @@
 // CPU test for include/uka/hot_profile.hpp — the placement-profile path
 // policy that keeps the parity baseline reproducible:
 //
-//   * default placement = <cwd>/uka-check-baseline/hot_profile.frozen, then
-//     the main-checkout fixture; UKA_HOT_PROFILE always overrides
+//   * default placement = <cwd>/uka-check-baseline/hot_profile.frozen;
+//     UKA_HOT_PROFILE always overrides
 //   * the learned-counts sink (qwen38_hot.learned.bin) is a separate path
 //   * --reset-profile may delete ONLY the learned file — never the frozen
 //     fixture and never whatever UKA_HOT_PROFILE points at
@@ -52,9 +52,8 @@ int main() {
           "empty env treated as unset");
     const std::string bare_def =
         uka::resolve_placement_profile(nullptr, bare.string());
-    check(bare_def == uka::kFrozenProfileAbs
-              || bare_def == (bare / uka::kFrozenProfileRel).string(),
-          "no cwd fixture -> main-checkout fixture or stable default",
+    check(bare_def == (bare / uka::kFrozenProfileRel).string(),
+          "no cwd fixture -> stable relative default",
           bare_def);
     check(uka::resolve_placement_profile(nullptr, bare.string())
               != uka::kLegacyProfilePath,
@@ -68,9 +67,8 @@ int main() {
     check(std::string(uka::kLearnedProfilePath)
               != uka::resolve_placement_profile(nullptr, wt.string()),
           "learned sink != default placement path");
-    check(std::string(uka::kLearnedProfilePath) != uka::kFrozenProfileAbs
-              && std::string(uka::kLearnedProfilePath)
-                     != uka::kLegacyProfilePath,
+    check(std::string(uka::kLearnedProfilePath)
+              != uka::kLegacyProfilePath,
           "learned sink is its own file");
 
     // --- --reset-profile target ------------------------------------------ //
@@ -85,10 +83,6 @@ int main() {
           "reset refuses hot_profile.frozen even under an env override");
     check(uka::reset_profile_target(fx.string(), nullptr, wt.string()).empty(),
           "reset refuses the frozen fixture (default placement)");
-    check(uka::reset_profile_target(uka::kFrozenProfileAbs, nullptr,
-                                    bare.string()).empty() ||
-          !fs::exists(uka::kFrozenProfileAbs),
-          "reset refuses the main-checkout fixture too");
     check(uka::reset_profile_target(uka::kLegacyProfilePath, nullptr,
                                     wt.string())
               == uka::kLegacyProfilePath,

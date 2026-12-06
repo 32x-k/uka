@@ -23,8 +23,8 @@ cd "$ROOT"
 BUILD_DIR=${BUILD_DIR:-/path/to/work/cascade-ep-microbatch/build-hip}
 UKA_BIN=${UKA_BIN:-$BUILD_DIR/uka}
 OUT_ROOT=${OUT_ROOT:-/path/to/work/cascade-ep-microbatch/cascade-gpu-validation}
-MODEL=${MODEL:-/path/to/docs/Strata-data/models/UD-Q4_K_XL}
-EXL3=${EXL3:-/path/to/models/Qwen3.8-Flash-Next-exl3}
+MODEL=${MODEL:-$HOME/models/UD-Q4_K_XL}
+EXL3=${EXL3:-$HOME/models/Qwen3.8-Flash-Next-exl3}
 REPS=${REPS:-3}
 N_TOKENS=${N_TOKENS:-32}
 HOT_EXPERTS=${HOT_EXPERTS:-400}

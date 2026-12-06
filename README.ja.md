@@ -79,9 +79,9 @@ cmake --build build -j16
 
 ```bash
 ./build/uka \
-  --model /path/to/docs/Strata-data/models/UD-Q4_K_XL \
-  --mmproj /path/to/docs/Strata-data/models/mmproj-Qwen3.8-Flash-Next-BF16.gguf \
-  --dflash2 /path/to/projects/uka/models/dflash2 --dflash2-drafts 15 \
+  --model /path/to/models/UD-Q4_K_XL \
+  --mmproj /path/to/models/mmproj-Qwen3.8-Flash-Next-BF16.gguf \
+  --dflash2 /path/to/models/dflash2 --dflash2-drafts 15 \
   --ban-zh --kv-int8 --hot-experts 150 --max-seq 131072 \
   --serve 0.0.0.0:8080
 ```
@@ -103,10 +103,10 @@ UKA_TREE_SPEC=1 UKA_TREE_NODES=8 UKA_TREE_EVICT=1 UKA_TREE_EVICT_COMPACT=1 \
 
 ```bash
 ./build/uka \
-  --model /path/to/docs/Strata-data/models/UD-Q4_K_XL \
-  --mmproj /path/to/docs/Strata-data/models/mmproj-Qwen3.8-Flash-Next-BF16.gguf \
+  --model /path/to/models/UD-Q4_K_XL \
+  --mmproj /path/to/models/mmproj-Qwen3.8-Flash-Next-BF16.gguf \
   --image /path/to/image.jpg \
-  --dflash2 /path/to/projects/uka/models/dflash2 --ban-zh --kv-int8 --hot-experts 150 \
+  --dflash2 /path/to/models/dflash2 --ban-zh --kv-int8 --hot-experts 150 \
   --prompt "この画像の内容を日本語で説明してください。" --max-tokens 256
 ```
 

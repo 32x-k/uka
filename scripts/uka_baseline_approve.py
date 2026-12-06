@@ -33,7 +33,10 @@ from pathlib import Path
 BASELINE_DIR = "uka-check-baseline"
 CANON = "v1.json"
 PROPOSED = "v1.proposed.json"
-DEFAULT_ANCHOR = "/path/to/projects/uka/.uka-baseline-approved"
+DEFAULT_ANCHOR = str(
+    (Path(os.environ["XDG_CONFIG_HOME"]) / "uka" / "baseline-approved")
+    if os.environ.get("XDG_CONFIG_HOME")
+    else (Path.home() / ".config" / "uka" / "baseline-approved"))
 
 REFUSAL_AGENT = (
     "refusing to run: AGENT_ENV / T3_AGENT_SANDBOX_PROFILE is set — "

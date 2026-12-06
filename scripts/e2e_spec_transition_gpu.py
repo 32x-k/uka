@@ -17,7 +17,7 @@ def main():
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
     prompts = [PROMPTS[0], PROMPTS[1]]
     max_tokens = [96, 64]
-    dflash = os.environ.get("UKA_E2E_DFLASH2", "/path/to/projects/uka/models/dflash2")
+    dflash = os.environ.get("UKA_E2E_DFLASH2", str(Path.home() / "models" / "dflash2"))
     with Server(4, ["--dflash2", dflash, "--dflash2-drafts", "7", "--tree-spec", "8"], log_name="server-spec-transition.log") as server:
         references = []
         for prompt, count in zip(prompts, max_tokens):

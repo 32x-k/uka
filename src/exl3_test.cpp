@@ -716,7 +716,14 @@ int main() {
   int count;
   check(hipGetDeviceCount(&count));
   bool found_primary = false, ok = true;
-  const char *ckpt_dir = "/path/to/models/Qwen3.8-Flash-Next-exl3";
+  const char *ckpt_env = std::getenv("UKA_EXL3_DIR");
+  const char *home_env = std::getenv("HOME");
+  const std::string ckpt_fallback = ckpt_env && ckpt_env[0]
+      ? ckpt_env
+      : home_env && home_env[0]
+            ? std::string(home_env) + "/models/Qwen3.8-Flash-Next-exl3"
+            : "models/Qwen3.8-Flash-Next-exl3";
+  const char *ckpt_dir = ckpt_fallback.c_str();
 
   for (int d = 0; d < count; ++d) {
     hipDeviceProp_t props;

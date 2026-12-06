@@ -105,8 +105,8 @@ P4 の局所融合は候補に残る。今回の microbench は layer 内の lau
 
 ```bash
 work=/path/to/work/p0-profile-matrix/repro
-model=/path/to/models/Qwen3.8-Flash-Next-exl3
-draft=/path/to/projects/uka/models/dflash2
+model=/path/to/Qwen3.8-Flash-Next-exl3
+draft=/path/to/dflash2
 rtk bypass mkdir -p "$work"
 rtk bypass python3 scripts/p0_build.py "$work" > "$work/build.log" 2>&1
 rtk bypass gpu-run --lease all --for 60 --queue

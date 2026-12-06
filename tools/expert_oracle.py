@@ -329,7 +329,7 @@ def eval_swap_breakeven_estimate(trace, static_hot_sets, t_swap_us=400.0, overla
 def main():
     ap = argparse.ArgumentParser(description="UKA Offline Expert Placement Simulator / Evaluator")
     ap.add_argument("--trace", required=True, help="Path to --expert-trace CSV")
-    ap.add_argument("--profile", default="/path/to/projects/uka/qwen38_hot.bin", help="Prior frequency profile")
+    ap.add_argument("--profile", default="qwen38_hot.bin", help="Prior frequency profile")
     ap.add_argument("--hot-experts", type=int, default=155, help="Average hot experts per layer")
     ap.add_argument("--swap-us", type=float, default=400.0, help="Raw OCuLink transfer cost per expert (us)")
     ap.add_argument("--overlap", type=float, default=0.0, help="Fraction of OCuLink transfer hidden by compute (0.0..0.95)")
