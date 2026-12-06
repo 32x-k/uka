@@ -63,13 +63,10 @@ constexpr uint32_t set_sh_reg(uint32_t registers) {
   return packet3(0x76, registers + 1);
 }
 
-constexpr std::array<uint32_t, 7> wait_memory_packet(uint64_t va,
-                                                     uint32_t value) {
-  return {packet3(0x3c, 6), (1u << 4) | 3u, uint32_t(va),
-          uint32_t(va >> 32), value, UINT32_MAX, 4};
+constexpr std::array<uint32_t, 2> execution_barrier_packet() {
+  return {packet3(0x46, 1), 7u | (4u << 8)};
 }
-constexpr auto dispatch_packet(Pm4 arch, const ComputeDispatch &d,
-                               uint64_t fence, uint32_t value) {
+constexpr auto dispatch_program_packet(Pm4 arch, const ComputeDispatch &d) {
   const auto &g = d.groups;
   const auto &t = d.threads;
   const uint32_t lds = (d.lds_bytes + 511) / 512;
@@ -118,6 +115,11 @@ constexpr auto dispatch_packet(Pm4 arch, const ComputeDispatch &d,
                             g[1],
                             g[2],
                             wave32_force_start_compute};
+  return dispatch;
+}
+constexpr auto dispatch_packet(Pm4 arch, const ComputeDispatch &d,
+                               uint64_t fence, uint32_t value) {
+  const auto dispatch = dispatch_program_packet(arch, d);
   auto signal = signal_packet(arch, fence, value);
   // Invalidate vector and per-shader caches as well as writing back GL2.
   signal[3] |= (1u << 14) | (1u << 15);

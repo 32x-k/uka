@@ -82,10 +82,11 @@ void test_template(uint32_t arch) {
   require(image.step_count() == steps.size(), "wrong HCQ template step count");
   require(image.dword_count() ==
               steps.size() * hcq::dispatch_dwords +
-                  (steps.size() - 1) * hcq::wait_dwords,
+                  (steps.size() - 1) * hcq::barrier_dwords +
+                  hcq::signal_dwords,
           "wrong HCQ template dword count");
-  require(image.kernarg_bytes() <= hcq::completion_scratch_offset,
-          "HCQ kernarg layout overlaps completion scratch");
+  require(image.kernarg_bytes() <= hcq::kernarg_page_bytes,
+          "HCQ kernarg layout exceeds one page");
   require(image.kernarg_offset(0) == 0 && image.kernarg_offset(1) == 64,
           "HCQ kernarg alignment is incorrect");
   const auto original = image.words();
@@ -106,33 +107,30 @@ void test_template(uint32_t arch) {
     const size_t base = image.packet_offset(step);
     const uint64_t shifted = entries[step] >> 8;
     const uint64_t step_kernarg = kernarg_base + image.kernarg_offset(step);
-    const uint64_t signal_address =
-        step + 1 == steps.size() ? fence_address
-                                 : kernarg_base + hcq::completion_scratch_offset;
+    require(image.packet_dwords(step) ==
+                (step + 1 == steps.size()
+                     ? hcq::dispatch_dwords + hcq::signal_dwords
+                     : hcq::dispatch_dwords + hcq::barrier_dwords),
+            "HCQ step packet stride is incorrect");
     require(ib[base + hcq::entry_lo_dword] == uint32_t(shifted) &&
                 ib[base + hcq::entry_hi_dword] == uint32_t(shifted >> 32),
             "HCQ shader entry relocation is incorrect");
     require(ib[base + hcq::kernarg_lo_dword] == uint32_t(step_kernarg) &&
                 ib[base + hcq::kernarg_hi_dword] == uint32_t(step_kernarg >> 32),
             "HCQ kernarg relocation is incorrect");
-    require(ib[base + hcq::signal_address_lo_dword] == uint32_t(signal_address) &&
-                ib[base + hcq::signal_address_hi_dword] ==
-                    uint32_t(signal_address >> 32),
-            "HCQ signal relocation is incorrect");
-    require(ib[base + hcq::signal_value_dword] ==
-                (step + 1 == steps.size() ? 0 : uint32_t(step + 1)),
-            "HCQ initial signal value is incorrect");
-    if (step + 1 < steps.size()) {
-      const size_t wait = base + hcq::dispatch_dwords;
-      const uint64_t scratch = kernarg_base + hcq::completion_scratch_offset;
-      require(ib[wait] == abi::packet3(0x3c, 6) &&
-                  ib[wait + 1] == ((1u << 4) | 3u) &&
-                  ib[wait + hcq::wait_address_lo_dword] == uint32_t(scratch) &&
-                  ib[wait + hcq::wait_address_lo_dword + 1] ==
-                      uint32_t(scratch >> 32) &&
-                  ib[wait + 4] == uint32_t(step + 1) &&
-                  ib[wait + 5] == 0xffffffffu && ib[wait + 6] == 4,
-              "HCQ dependency wait relocation is incorrect");
+    if (step + 1 == steps.size()) {
+      require(ib[base + hcq::signal_address_lo_dword] ==
+                      uint32_t(fence_address) &&
+                  ib[base + hcq::signal_address_hi_dword] ==
+                      uint32_t(fence_address >> 32),
+              "HCQ completion signal relocation is incorrect");
+      require(ib[base + hcq::signal_value_dword] == 0,
+              "HCQ initial completion value is incorrect");
+    } else {
+      const size_t barrier = base + hcq::dispatch_dwords;
+      require(ib[barrier] == abi::packet3(0x46, 1) &&
+                  ib[barrier + 1] == (7u | (4u << 8)),
+              "HCQ execution barrier is incorrect");
     }
   }
 
@@ -149,12 +147,6 @@ void test_template(uint32_t arch) {
   require(untouched[0] == 0 && untouched[3] == 0,
           "HCQ kernarg patch crossed into another step");
 
-  image.patch_sync_scratch(kernarg, 0xdeadbeefu);
-  require(std::memcmp(kernarg.data() + hcq::completion_scratch_offset,
-                      "\xef\xbe\xad\xde", 4) == 0,
-          "HCQ dependency scratch patch mismatch");
-  image.patch_sync_scratch(kernarg, 0);
-
   image.patch_grid(ib, 1, {3, 2, 1});
   const size_t grid_base = image.packet_offset(1);
   require(ib[grid_base + hcq::grid_x_dword] == 3 &&
@@ -162,7 +154,7 @@ void test_template(uint32_t arch) {
               ib[grid_base + hcq::grid_z_dword] == 1,
           "HCQ dynamic grid patch mismatch");
   for (size_t step = 0; step < steps.size(); ++step)
-    for (size_t word = 0; word < hcq::dispatch_dwords; ++word) {
+    for (size_t word = 0; word < image.packet_dwords(step); ++word) {
       const size_t absolute = image.packet_offset(step) + word;
       const bool patchable = step == 1 && word >= hcq::grid_x_dword &&
                              word <= hcq::grid_z_dword;
@@ -174,8 +166,9 @@ void test_template(uint32_t arch) {
   const size_t last = image.packet_offset(steps.size() - 1);
   require(ib[last + hcq::signal_value_dword] == 77,
           "HCQ completion value patch mismatch");
-  require(ib[image.packet_offset(0) + hcq::signal_value_dword] == 1,
-          "HCQ completion patch mutated an intermediate scratch signal");
+  require(ib[image.packet_offset(0) + hcq::dispatch_dwords] ==
+              abi::packet3(0x46, 1),
+          "HCQ completion patch mutated an intermediate execution barrier");
   require(image.words() == original && image.hash() == original_hash,
           "dynamic patching mutated the immutable HCQ template");
 

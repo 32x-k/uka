@@ -804,7 +804,6 @@ struct NativeHcqChain::Impl {
                         queue.fence_address());
       for (size_t step = 0; step < prepared.arguments.size(); ++step)
         image.patch_arguments(kernarg_bytes, step, prepared.arguments[step]);
-      image.patch_sync_scratch(kernarg_bytes, 0);
       storage.push_back(std::move(slot));
     }
   }
@@ -851,7 +850,6 @@ uint64_t NativeHcqChain::replay(std::span<const HcqReplayStep> updates,
     std::span<std::byte> kernarg_bytes(
         reinterpret_cast<std::byte *>(slot.kernarg->va), 4096);
     std::array<abi::Dimensions, 16> replay_groups{};
-    impl->image.patch_sync_scratch(kernarg_bytes, 0);
     for (size_t step = 0; step < updates.size(); ++step) {
       const auto &update = updates[step];
       if (update.arguments)

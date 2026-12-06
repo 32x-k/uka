@@ -13,9 +13,9 @@
 
 namespace uka::amd::hcq {
 
-inline constexpr size_t dispatch_dwords = 54;
-inline constexpr size_t wait_dwords = 7;
-inline constexpr size_t step_stride_dwords = dispatch_dwords + wait_dwords;
+inline constexpr size_t dispatch_dwords = 44;
+inline constexpr size_t barrier_dwords = 2;
+inline constexpr size_t signal_dwords = 10;
 inline constexpr size_t entry_lo_dword = 10;
 inline constexpr size_t entry_hi_dword = 11;
 inline constexpr size_t kernarg_lo_dword = 37;
@@ -26,9 +26,7 @@ inline constexpr size_t grid_z_dword = 42;
 inline constexpr size_t signal_address_lo_dword = 49;
 inline constexpr size_t signal_address_hi_dword = 50;
 inline constexpr size_t signal_value_dword = 51;
-inline constexpr size_t wait_address_lo_dword = 2;
 inline constexpr size_t kernarg_page_bytes = 4096;
-inline constexpr size_t completion_scratch_offset = 4092;
 
 struct TemplateStep {
   uint64_t entry;
@@ -68,8 +66,8 @@ public:
           step.kernarg_alignment > kernarg_page_bytes)
         throw std::invalid_argument("invalid HCQ kernarg layout");
       kernarg_cursor = align_up(kernarg_cursor, step.kernarg_alignment);
-      if (kernarg_cursor > completion_scratch_offset ||
-          step.kernarg_bytes > completion_scratch_offset - kernarg_cursor)
+      if (kernarg_cursor > kernarg_page_bytes ||
+          step.kernarg_bytes > kernarg_page_bytes - kernarg_cursor)
         throw std::invalid_argument("HCQ kernarg chain exceeds one page");
       kernarg_offsets_.push_back(kernarg_cursor);
       kernarg_cursor += step.kernarg_bytes;
@@ -83,18 +81,21 @@ public:
     const auto traits = abi::pm4(arch);
     for (size_t index = 0; index < steps_.size(); ++index) {
       const auto &step = steps_[index];
-      const auto packet = abi::dispatch_packet(
+      const auto dispatch = abi::dispatch_program_packet(
           traits,
           {step.entry, 0, step.rsrc1, step.rsrc2, step.rsrc3, step.lds_bytes,
-           step.groups, step.threads},
-          0, 0);
-      static_assert(std::tuple_size_v<decltype(packet)> == dispatch_dwords);
+           step.groups, step.threads});
+      static_assert(std::tuple_size_v<decltype(dispatch)> == dispatch_dwords);
       packet_offsets_.push_back(words_.size());
-      words_.insert(words_.end(), packet.begin(), packet.end());
+      words_.insert(words_.end(), dispatch.begin(), dispatch.end());
       if (index + 1 < steps_.size()) {
-        const auto wait = abi::wait_memory_packet(0, uint32_t(index + 1));
-        static_assert(std::tuple_size_v<decltype(wait)> == wait_dwords);
-        words_.insert(words_.end(), wait.begin(), wait.end());
+        const auto barrier = abi::execution_barrier_packet();
+        static_assert(std::tuple_size_v<decltype(barrier)> == barrier_dwords);
+        words_.insert(words_.end(), barrier.begin(), barrier.end());
+      } else {
+        const auto signal = abi::signal_packet(traits, 0, 0);
+        static_assert(std::tuple_size_v<decltype(signal)> == signal_dwords);
+        words_.insert(words_.end(), signal.begin(), signal.end());
       }
     }
   }
@@ -109,11 +110,18 @@ public:
     return kernarg_offsets_.at(index);
   }
   size_t packet_offset(size_t index) const { return packet_offsets_.at(index); }
+  size_t packet_dwords(size_t index) const {
+    if (index >= packet_offsets_.size())
+      throw std::out_of_range("invalid HCQ PM4 packet index");
+    const size_t end = index + 1 < packet_offsets_.size()
+                           ? packet_offsets_[index + 1]
+                           : words_.size();
+    return end - packet_offsets_[index];
+  }
 
   void put32(std::span<uint32_t> image, size_t packet, size_t offset,
              uint32_t value) const {
-    if (packet >= packet_offsets_.size() ||
-        offset >= step_stride_dwords ||
+    if (packet >= packet_offsets_.size() || offset >= packet_dwords(packet) ||
         packet_offsets_[packet] + offset >= image.size())
       throw std::out_of_range("invalid HCQ PM4 patch position");
     image[packet_offsets_[packet] + offset] = value;
@@ -135,25 +143,13 @@ public:
       if ((entry >> 48) || entry % 256)
         throw std::invalid_argument("invalid HCQ shader entry relocation");
       const uint64_t kernarg = kernarg_base + kernarg_offsets_[index];
-      const uint64_t signal_address =
-          index + 1 == steps_.size() ? completion_fence
-                                     : kernarg_base + completion_scratch_offset;
       put64(image, index, entry_lo_dword, entry >> 8);
       put64(image, index, kernarg_lo_dword, kernarg);
-      put64(image, index, signal_address_lo_dword, signal_address);
-      put32(image, index, signal_value_dword,
-            index + 1 == steps_.size() ? 0 : uint32_t(index + 1));
-      if (index + 1 < steps_.size())
-        put64(image, index, dispatch_dwords + wait_address_lo_dword,
-              kernarg_base + completion_scratch_offset);
+      if (index + 1 == steps_.size()) {
+        put64(image, index, signal_address_lo_dword, completion_fence);
+        put32(image, index, signal_value_dword, 0);
+      }
     }
-  }
-
-  void patch_sync_scratch(std::span<std::byte> memory, uint32_t value) const {
-    if (memory.size() < kernarg_page_bytes)
-      throw std::invalid_argument("invalid HCQ scratch patch target");
-    std::memcpy(memory.data() + completion_scratch_offset, &value,
-                sizeof(value));
   }
 
   void patch_grid(std::span<uint32_t> image, size_t step,
