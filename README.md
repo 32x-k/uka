@@ -18,12 +18,12 @@ Zero-dependency C++23 + Native HIP LLM / VLM inference engine built for AMD GPUs
 
 Average throughput with strict lossless speculative decoding (256/256 exact greedy parity). See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for long-context (32K–256K), per-prompt, multi-session batching, tokenizer/loader, and Native AMD Runtime microbenchmarks.
 
-| Model (Quantization) | Setup | Prefill (tok/s) | Decode avg (tok/s) |
+| Model (Quantization) | Setup | Prefill 16K (tok/s) | Decode avg (tok/s) |
 | :--- | :--- | ---: | ---: |
-| **`Vemloir-125B-EXL3-4.05bpw-H8`** + Native `NG8` PLE *(Primary)* | R9700 + 8060S | **761.4** (16K) / **802.1** (4K) | **59.1** |
-| **`Qwen3.8-Flash-Next-EXL3-2.18bpw`** | R9700 + 8060S | **1,094.8** (16K) | **71.5** |
-| **`Qwen3.8-Flash-Next-UD-Q4_K_XL`** (GGUF) | R9700 + 8060S | **1,649.9** (16K) | **60.3** |
-| **`Qwen4-35B-A3B-UD-Q4_K_M`** (GGUF) | Single R9700 | **971.1** (16K) / **976.7** (4K) | **122.9+** *(+5.2% with GDN Commit)* |
+| **`Vemloir-125B-EXL3-4.05bpw-H8`** + Native `NG8` PLE | R9700 + 8060S | **761.4** | **59.1** |
+| **`Qwen3.8-Flash-Next-EXL3-2.18bpw`** | R9700 + 8060S | **1,094.8** | **71.5** |
+| **`Qwen3.8-Flash-Next-UD-Q4_K_XL`** (GGUF) | R9700 + 8060S | **1,649.9** | **60.3** |
+| **`Qwen4-35B-A3B-UD-Q4_K_M`** (GGUF) | Single R9700 | **971.1** | **122.9** |
 
 ---
 

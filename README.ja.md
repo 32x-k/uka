@@ -15,12 +15,12 @@ uka は **AMD Strix Halo（`gfx1151` UMA）** および **RDNA 4（`gfx1201`）*
 
 厳密ロスレス投機デコード有効時の平均スループットです（256/256 完全一致）。長文（32K〜256K）・プロンプト別・マルチセッション（`B=4`）・トークナイザ／ローダ・Native AMD Runtime 単体ベンチの詳細は [docs/BENCHMARKS.md](docs/BENCHMARKS.md) を参照してください。
 
-| モデル（量子化） | 構成 | Prefill (tok/s) | Decode 平均 (tok/s) |
+| モデル（量子化） | 構成 | Prefill 16K (tok/s) | Decode 平均 (tok/s) |
 | :--- | :--- | ---: | ---: |
-| **`Vemloir-125B-EXL3-4.05bpw-H8`** + Native `NG8` PLE *(メイン)* | R9700 + 8060S | **761.4** (16K) / **802.1** (4K) | **59.1** |
-| **`Qwen3.8-Flash-Next-EXL3-2.18bpw`** | R9700 + 8060S | **1,094.8** (16K) | **71.5** |
-| **`Qwen3.8-Flash-Next-UD-Q4_K_XL`** (GGUF) | R9700 + 8060S | **1,649.9** (16K) | **60.3** |
-| **`Qwen4-35B-A3B-UD-Q4_K_M`** (GGUF) | R9700 単機 | **971.1** (16K) / **976.7** (4K) | **122.9+** *(GDN Commit で +5.2%)* |
+| **`Vemloir-125B-EXL3-4.05bpw-H8`** + Native `NG8` PLE | R9700 + 8060S | **761.4** | **59.1** |
+| **`Qwen3.8-Flash-Next-EXL3-2.18bpw`** | R9700 + 8060S | **1,094.8** | **71.5** |
+| **`Qwen3.8-Flash-Next-UD-Q4_K_XL`** (GGUF) | R9700 + 8060S | **1,649.9** | **60.3** |
+| **`Qwen4-35B-A3B-UD-Q4_K_M`** (GGUF) | R9700 単機 | **971.1** | **122.9** |
 
 ## 技術概要
 - **デュアル GPU 異種 MoE 実行**：Hot Expert を R9700 VRAM に層別常駐させ、Cold Expert を Strix Halo（8060S）UMA 上で並列実行することで、推論時の OCuLink 重み転送をゼロにします。
