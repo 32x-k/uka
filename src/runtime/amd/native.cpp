@@ -275,7 +275,7 @@ public:
 
 } // namespace
 
-class detail::AllocationImpl {
+struct detail::AllocationImpl {
 public:
   Memory memory;
   AllocationImpl(std::shared_ptr<detail::DeviceImpl> device, size_t bytes,
@@ -431,6 +431,7 @@ struct DoorbellMapping {
 };
 struct CodeEntry {
   std::vector<std::byte> image;
+  std::vector<ImageRelocation> relocations;
   uint64_t descriptor, entry;
   std::unique_ptr<Memory> memory;
 };
@@ -637,17 +638,27 @@ struct NativeQueue::Impl {
   CodeEntry &code_for(const KernelImage &kernel) {
     for (auto &entry : code_cache)
       if (entry.descriptor == kernel.descriptor && entry.entry == kernel.entry &&
-          entry.image == kernel.image)
+          entry.image == kernel.image && entry.relocations == kernel.relocations)
         return entry;
     if (code_cache.size() >= 8)
       throw std::runtime_error("too many kernels on one native queue");
-    CodeEntry entry{kernel.image, kernel.descriptor, kernel.entry,
+    CodeEntry entry{kernel.image, kernel.relocations, kernel.descriptor,
+                    kernel.entry,
                     std::make_unique<Memory>(device,
                                              page_size(kernel.image.size()),
                                              MemoryDomain::gtt, true,
                                              queue->id)};
     std::memcpy(reinterpret_cast<void *>(entry.memory->va), kernel.image.data(),
                 kernel.image.size());
+    for (const auto relocation : entry.relocations) {
+      if (relocation.target >= entry.image.size() ||
+          entry.memory->va > UINT64_MAX - relocation.target)
+        throw std::runtime_error("invalid internal image relocation");
+      const uint64_t value = entry.memory->va + relocation.target;
+      std::memcpy(reinterpret_cast<std::byte *>(entry.memory->va) +
+                      relocation.offset,
+                  &value, sizeof(value));
+    }
     code_cache.push_back(std::move(entry));
     return code_cache.back();
   }
@@ -976,6 +987,11 @@ void validate_common_kernel(const KernelImage &kernel) {
       ((kernel.rsrc2 >> 1) & 31) != 2 || kernel.entry >= kernel.image.size() ||
       kernel.entry % 256 || kernel.lds_bytes > 65536)
     throw std::invalid_argument("unsupported PM4 kernel ABI");
+  for (const auto relocation : kernel.relocations)
+    if (relocation.offset % 8 || relocation.offset >= kernel.image.size() ||
+        sizeof(uint64_t) > kernel.image.size() - relocation.offset ||
+        relocation.target >= kernel.image.size())
+      throw std::invalid_argument("unsupported kernel image relocation");
 }
 void validate_hcq_kernel(const KernelImage &kernel, size_t argument_words,
                          abi::Dimensions groups, abi::Dimensions threads) {

@@ -312,8 +312,8 @@ void classify_kernel(KernelAudit &kernel, const HsacoAudit &audit) {
     kernel.issues.push_back("kernel function symbol is missing");
   if (!kernel.descriptor_symbol_found)
     kernel.issues.push_back("kernel descriptor symbol is missing");
-  if (audit.relocation_count)
-    kernel.issues.push_back("HSACO contains relocation sections");
+  if (audit.unsupported_relocation_count)
+    kernel.issues.push_back("HSACO contains unsupported relocation sections");
   if (audit.external_dependency_count)
     kernel.issues.push_back("HSACO has external dynamic dependencies");
   if (!audit.unsupported_dynamic_tags.empty())
@@ -327,7 +327,7 @@ void classify_kernel(KernelAudit &kernel, const HsacoAudit &audit) {
                            kernel.private_segment_fixed_size ||
                            kernel.uses_dynamic_stack ||
                            kernel.unsupported_argument_count ||
-                           audit.relocation_count ||
+                           audit.unsupported_relocation_count ||
                            audit.external_dependency_count ||
                            !audit.unsupported_dynamic_tags.empty();
   kernel.readiness = abi_blocker ? "blocked-abi" : "blocked-loader-policy";
@@ -438,6 +438,25 @@ HsacoAudit audit_hsaco(Bytes file, std::string_view target, bool test_loader) {
           audit.unsupported_dynamic_tags.push_back(dynamic_tag_name(dyn.d_tag));
         }
       }
+    }
+
+    bool relocations_supported = false;
+    try {
+      validate_hsaco_relocations(file);
+      relocations_supported = true;
+    } catch (const std::exception &) {
+    }
+    if (relocations_supported) {
+      audit.unsupported_relocation_count = 0;
+      for (auto &relocation : audit.relocations)
+        relocation.supported = true;
+      const auto relocation_tag = [](const std::string &tag) {
+        return tag == "DT_RELA" || tag == "DT_RELASZ" || tag == "DT_RELAENT";
+      };
+      audit.unsupported_dynamic_tags.erase(
+          std::remove_if(audit.unsupported_dynamic_tags.begin(),
+                         audit.unsupported_dynamic_tags.end(), relocation_tag),
+          audit.unsupported_dynamic_tags.end());
     }
 
     std::vector<Symbol> symbols;

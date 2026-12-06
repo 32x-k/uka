@@ -82,6 +82,15 @@ if(UKA_NATIVE_AMD_ONLY)
     uka_add_test(native-kernel-layout-linkage native-isolated ${CMAKE_COMMAND}
                  -DBINARY=$<TARGET_FILE:uka-native-kernel-layout-test>
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_native_linkage.cmake)
+    add_executable(uka-native-hsaco-relocation-test tools/native_hsaco_relocation_test.cpp)
+    target_link_libraries(uka-native-hsaco-relocation-test PRIVATE uka_native_amd)
+    target_compile_options(uka-native-hsaco-relocation-test PRIVATE -Wall -Wextra -Werror)
+    add_dependencies(uka-native-hsaco-relocation-test uka-native-p4-hsaco)
+    uka_add_test(native-hsaco-relocation native-isolated uka-native-hsaco-relocation-test
+                 "${UKA_NATIVE_P4_MANIFEST}")
+    uka_add_test(native-hsaco-relocation-linkage native-isolated ${CMAKE_COMMAND}
+                 -DBINARY=$<TARGET_FILE:uka-native-hsaco-relocation-test>
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_native_linkage.cmake)
     uka_add_test(native-dependency-audit native-isolated ${CMAKE_COMMAND}
                  -DBINARY_DIR=${CMAKE_BINARY_DIR}
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_native_dependencies.cmake)
@@ -511,6 +520,16 @@ add_executable(uka-native-p2-hcq-test tools/native_p2_hcq_test.cpp)
 target_include_directories(uka-native-p2-hcq-test PRIVATE src/runtime/amd)
 target_compile_options(uka-native-p2-hcq-test PRIVATE -Wall -Wextra -Werror)
 
+# P4c real-kernel HIP/native parity harness. It intentionally links HIP because
+# it is a comparison harness, not a native-runtime dependency-audited binary.
+find_library(UKA_P4_LLVM_LIBRARY LLVM REQUIRED)
+add_executable(uka-p4-kernel-parity
+    tools/native_p4_kernel_parity.cpp
+    src/runtime/amd/native.cpp src/runtime/amd/hsaco.cpp src/runtime/amd/hsaco_audit.cpp)
+target_include_directories(uka-p4-kernel-parity PRIVATE src/runtime/amd include)
+target_compile_options(uka-p4-kernel-parity PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(uka-p4-kernel-parity PRIVATE amdhip64 OpenSSL::Crypto ${UKA_P4_LLVM_LIBRARY})
+
 add_executable(uka-ple-ng8-test src/ple_ng8_test.cpp src/checkpoint_disk.cpp)
 target_include_directories(uka-ple-ng8-test PRIVATE include)
 target_compile_options(uka-ple-ng8-test PRIVATE -Wall -Wextra -Werror)
@@ -546,6 +565,7 @@ set(cpu_fast_tests
 foreach(test IN LISTS cpu_fast_tests)
     uka_add_test(${test} cpu-fast ${test})
 endforeach()
+uka_add_test(uka-p4-kernel-parity-selftest cpu-fast uka-p4-kernel-parity --self-test)
 
 foreach(test IN ITEMS uka-treewy-gdn-test uka-tree-qsa-ple-test)
     uka_add_test(${test}-cpu cpu-fast ${test} --cpu-only)
