@@ -228,6 +228,7 @@ bool UkaEngine::ensure_tree_scratch(std::string& err) {
     }
     if (decode_index_enabled_ &&
         (!alloc_v(v_idx_q16_, size_t(kMaxVerifyT) * 4 * 128) ||
+         !alloc_v(v_idx_scores_, size_t(kMaxVerifyT) * ((max_seq_ + 31) / 32)) ||
          !alloc_v(v_idx_tiles_, size_t(kMaxVerifyT) * kernels::kMaxSparseTiles))) {
         free_verify_scratch();
         return false;
@@ -507,20 +508,16 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                 if (!proj_mm(lw.attn_q, vb_mixed_, e_x, vb_qfull_, n_head * 2 * hd, H)) return false;
             }
             const bool tree_index = kv_int8_ && decode_index_enabled_ && decode_index_valid_ && lw.has_indexer &&
-                                    idx_k_cache_[l] && v_idx_qk_[l] && v_idx_q16_ && v_idx_tiles_;
+                                    idx_k_cache_[l] && v_idx_qk_[l] && v_idx_q16_ && v_idx_scores_ && v_idx_tiles_;
             const int idx_top_k = std::min(64, int(cfg.indexer_top_k / 32));
             if (tree_index) {
                 if (!proj_mm(lw.idx_q_proj, vb_mixed_, e_x, v_idx_qk_[l], static_cast<int>((cfg.indexer_head_count + 1) * cfg.indexer_key_length), H)) return false;
                 kernels::launch_qsa_tree_idx_q_norm_rope(
                     v_idx_qk_[l], static_cast<const float*>(lw.idx_q_norm.ptr), v_idx_q16_,
                     static_cast<int>(cfg.rope_dim), d_posids, cfg.rope_freq_base, eps, N, ps);
-                for (int n = 0; n < N; ++n) {
-                    const int n_tiles = spec.position_ids[n] / 32 + 1;
-                    kernels::launch_qsa_decode_select(
-                        v_idx_q16_ + size_t(n) * 4 * 128, idx_k_cache_[l], d_idx_scores_,
-                        v_idx_tiles_ + size_t(n) * kernels::kMaxSparseTiles,
-                        n_tiles, idx_top_k, ps, nullptr);
-                }
+                kernels::launch_qsa_decode_select_batched(
+                    v_idx_q16_, idx_k_cache_[l], v_idx_scores_, (max_seq_ + 31) / 32,
+                    v_idx_tiles_, kernels::kMaxSparseTiles, d_posids, N, idx_top_k, ps);
             }
             // Single-pass tree attention: one batched append fills the
             // per-node ancestor table, then one attention launch gathers

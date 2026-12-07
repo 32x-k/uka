@@ -88,6 +88,7 @@ void UkaEngine::free_verify_scratch() {
     v_qsa_rv_.clear();
     v_idx_qk_.clear();
     v_idx_q16_ = nullptr;
+    v_idx_scores_ = nullptr;
     v_idx_tiles_ = nullptr;
     v_tree_gather_ = nullptr;
     vs_path_ = nullptr;

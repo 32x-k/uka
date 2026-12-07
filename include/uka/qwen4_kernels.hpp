@@ -192,6 +192,12 @@ void launch_qsa_decode_select(const __half* query, const __half* cache, float* s
                               int32_t* ids, int n_tiles, int top_k, hipStream_t stream,
                               const int32_t* pos_ptr = nullptr);
 
+void launch_qsa_decode_select_batched(const __half* queries, const __half* cache,
+                                      float* scores, int score_stride,
+                                      int32_t* ids, int ids_stride,
+                                      const int32_t* pos_arr, int N, int top_k,
+                                      hipStream_t stream);
+
 void launch_qsa_decode_attn_gated_q8(
     const __half* q_fp16, const float* q_full,
     const int8_t* k_q8, const __half* k_sc, const int8_t* v_q8, const __half* v_sc,

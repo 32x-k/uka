@@ -4405,9 +4405,8 @@ __device__ __forceinline__ void bitonic_sort_i32_asc(int32_t* s, int n, int tid)
 }
 
 template<bool WaveTopK>
-__global__ void decode_select_tiles(float* scores, int32_t* ids, int n_tiles, int top_k, int sort_asc,
-                                    const int32_t* pos_ptr) {
-    if (pos_ptr) n_tiles = *pos_ptr / 32 + 1;
+__device__ __forceinline__ void decode_select_tiles_impl(float* scores, int32_t* ids, int n_tiles,
+                                                         int top_k, int sort_asc) {
     const int tid = threadIdx.x;
     if (n_tiles <= 40 + top_k) {
         if (tid < n_tiles) ids[tid] = tid;
@@ -4451,6 +4450,74 @@ __global__ void decode_select_tiles(float* scores, int32_t* ids, int n_tiles, in
     if (sort_asc) bitonic_sort_i32_asc(s_sel, top_k, tid);
     else if constexpr (WaveTopK) __syncthreads();
     for (int i = tid; i < top_k; i += 256) ids[8 + i] = s_sel[i];
+}
+
+template<bool WaveTopK>
+__global__ void decode_select_tiles(float* scores, int32_t* ids, int n_tiles, int top_k, int sort_asc,
+                                    const int32_t* pos_ptr) {
+    if (pos_ptr) n_tiles = *pos_ptr / 32 + 1;
+    decode_select_tiles_impl<WaveTopK>(scores, ids, n_tiles, top_k, sort_asc);
+}
+
+template<bool WaveTopK>
+__global__ void decode_select_tiles_batched(float* scores, int score_stride, int32_t* ids, int ids_stride,
+                                            const int32_t* pos_arr, int top_k, int sort_asc) {
+    const int node = blockIdx.x;
+    const int n_tiles = pos_arr[node] / 32 + 1;
+    decode_select_tiles_impl<WaveTopK>(scores + size_t(node) * score_stride,
+                                       ids + size_t(node) * ids_stride,
+                                       n_tiles, top_k, sort_asc);
+}
+
+__global__ void decode_tile_scores_batched(const __half* queries, const __half* cache, float* scores,
+                                           int score_stride, const int32_t* pos_arr, int N, int top_k) {
+    int max_tiles = 0;
+    for (int n = 0; n < N; ++n) max_tiles = max(max_tiles, pos_arr[n] / 32 + 1);
+    if (max_tiles <= 40 + top_k) return;
+    const int max_end = max_tiles - 32;
+    if (int(blockIdx.x) + 8 >= max_end) return;
+
+    extern __shared__ unsigned char batch_smem[];
+    float* keys = reinterpret_cast<float*>(batch_smem);
+    __half* s_query = reinterpret_cast<__half*>(batch_smem + size_t(N) * 8 * sizeof(float));
+    const int tid = threadIdx.x;
+    const int wave = tid / 32, lane = tid % 32;
+    for (int i = tid; i < N * 4 * 128; i += int(blockDim.x)) s_query[i] = queries[i];
+    __syncthreads();
+
+    for (int tile = int(blockIdx.x) + 8; tile < max_end; tile += int(gridDim.x)) {
+        const __half* key = cache + (size_t(tile) * 8 + wave) * 128;
+        __half keyv[4];
+        #pragma unroll
+        for (int ci = 0; ci < 4; ++ci) keyv[ci] = key[lane + ci * 32];
+        for (int n = 0; n < N; ++n) {
+            const int n_tiles = pos_arr[n] / 32 + 1;
+            if (tile >= n_tiles - 32) continue;
+            const __half* query = s_query + n * 4 * 128;
+            float score = 0;
+            for (int h = 0; h < 4; ++h) {
+                float dot = 0;
+                #pragma unroll
+                for (int ci = 0; ci < 4; ++ci) {
+                    const int c = lane + ci * 32;
+                    dot = fmaf(__half2float(query[h * 128 + c]), __half2float(keyv[ci]), dot);
+                }
+                score += fmaxf(0, wave32_sum(dot));
+            }
+            if (!lane) keys[wave * N + n] = score;
+        }
+        __syncthreads();
+        if (tid < N) {
+            const int n_tiles = pos_arr[tid] / 32 + 1;
+            if (tile < n_tiles - 32) {
+                float best = keys[tid];
+                #pragma unroll
+                for (int w = 1; w < 8; ++w) best = fmaxf(best, keys[w * N + tid]);
+                scores[size_t(tid) * score_stride + tile] = best;
+            }
+        }
+        __syncthreads();
+    }
 }
 
 template<bool Sparse, bool DynamicTiles = false>
@@ -5364,6 +5431,24 @@ void launch_qsa_decode_select(const __half* query, const __half* cache, float* s
         decode_select_tiles<true><<<1, 256, 0, stream>>>(scores, ids, n_tiles, top_k, sort_asc, pos_ptr);
     else
         decode_select_tiles<false><<<1, 256, 0, stream>>>(scores, ids, n_tiles, top_k, sort_asc, pos_ptr);
+}
+
+void launch_qsa_decode_select_batched(const __half* queries, const __half* cache,
+                                      float* scores, int score_stride,
+                                      int32_t* ids, int ids_stride,
+                                      const int32_t* pos_arr, int N, int top_k,
+                                      hipStream_t stream) {
+    static const int sort_asc = (std::getenv("UKA_NO_SPARSE_REORDER") == nullptr);
+    static const bool wave_topk = std::getenv("UKA_QSA_LEGACY_TOPK") == nullptr;
+    const size_t smem = size_t(N) * (8 * sizeof(float) + 4 * 128 * sizeof(__half));
+    decode_tile_scores_batched<<<256, 256, smem, stream>>>(
+        queries, cache, scores, score_stride, pos_arr, N, top_k);
+    if (wave_topk)
+        decode_select_tiles_batched<true><<<N, 256, 0, stream>>>(
+            scores, score_stride, ids, ids_stride, pos_arr, top_k, sort_asc);
+    else
+        decode_select_tiles_batched<false><<<N, 256, 0, stream>>>(
+            scores, score_stride, ids, ids_stride, pos_arr, top_k, sort_asc);
 }
 
 void launch_qsa_decode_attn_gated_q8(

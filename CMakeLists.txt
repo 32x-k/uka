@@ -423,6 +423,10 @@ add_executable(uka-tree-qsa-ple-test src/tree_qsa_ple_test.cpp src/tree_spec.cpp
 target_compile_options(uka-tree-qsa-ple-test PRIVATE ${UKA_COMMON_FLAGS})
 target_link_libraries(uka-tree-qsa-ple-test PRIVATE uka_core)
 
+add_executable(uka-qsa-batched-idxselect-test src/qsa_batched_idxselect_test.cpp)
+target_compile_options(uka-qsa-batched-idxselect-test PRIVATE ${UKA_COMMON_FLAGS})
+target_link_libraries(uka-qsa-batched-idxselect-test PRIVATE uka_core)
+
 # Single-pass tree-verify kernels vs sequential scratch-ring reference
 add_executable(uka-grouped-routed-moe-test src/grouped_routed_moe_test.cpp)
 target_compile_options(uka-grouped-routed-moe-test PRIVATE ${UKA_COMMON_FLAGS})
@@ -565,6 +569,7 @@ foreach(test IN ITEMS uka-treewy-gdn-test uka-tree-qsa-ple-test)
     uka_add_test(${test}-cpu cpu-fast ${test} --cpu-only)
     uka_add_test(${test}-gpu gpu-smoke ${test} --gpu)
 endforeach()
+uka_add_test(uka-qsa-batched-idxselect-test gpu-smoke uka-qsa-batched-idxselect-test)
 
 foreach(test IN ITEMS uka-sample-test uka-gdn-verify-test uka-lmhead-test
                       uka-grouped-routed-moe-test uka-tree-singlepass-test)
