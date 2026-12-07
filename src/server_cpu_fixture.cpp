@@ -46,11 +46,12 @@ void decode_delay() {
     }
 }
 
-void prefill_delay() {
+int prefill_delay_ms() {
     if (const char* value = std::getenv("UKA_FIXTURE_PREFILL_DELAY_MS")) {
         const int ms = std::atoi(value);
-        if (ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        if (ms > 0) return ms;
     }
+    return 0;
 }
 
 void record_batch_width(std::size_t width) {
@@ -62,20 +63,10 @@ void record_batch_width(std::size_t width) {
 } // namespace
 
 void UkaEngine::set_sampling(const SamplingParams&) {}
+double UkaEngine::model_bpw() const { return 0.0; }
 bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& ids, int32_t& next,
                                      int& cache_hit, std::string&, const std::vector<VisionInjection>*,
                                      PrefixCacheObservation* observation) {
-    prefill_delay();
-    print_ids(ids);
-    single_steps = 0;
-    batch_steps.fill(0);
-    if (const char* output = std::getenv("UKA_FIXTURE_OUTPUT"); output && *output) {
-        const auto scripted = tok_.encode(output);
-        next = scripted.empty() ? tok_.eos_id() : scripted.at(0);
-    } else {
-        next = tok_.encode("A").at(0);
-    }
-
     const std::vector<int32_t> prior_cached_ids = cached_tokens_;
     const char* mode = std::getenv("UKA_FIXTURE_CACHE_MODE");
     if (mode && std::string(mode) == "stateful") {
@@ -99,6 +90,31 @@ bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& ids, int32_t& 
             observation->miss_reason = "none";
         }
     }
+
+    const int new_prefill = std::max(0, static_cast<int>(ids.size()) - cache_hit);
+    report_prefill_progress(0, new_prefill);
+    const int delay_ms = prefill_delay_ms();
+    if (delay_ms > 0 && new_prefill > 0) {
+        const int slices = std::min(4, delay_ms);
+        for (int slice = 0; slice < slices; ++slice) {
+            const int slice_ms = delay_ms / slices + (slice < delay_ms % slices ? 1 : 0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(slice_ms));
+            report_prefill_progress((slice + 1) * new_prefill / slices, new_prefill);
+        }
+    } else if (new_prefill > 0) {
+        report_prefill_progress(new_prefill, new_prefill);
+    }
+
+    print_ids(ids);
+    single_steps = 0;
+    batch_steps.fill(0);
+    if (const char* output = std::getenv("UKA_FIXTURE_OUTPUT"); output && *output) {
+        const auto scripted = tok_.encode(output);
+        next = scripted.empty() ? tok_.eos_id() : scripted.at(0);
+    } else {
+        next = tok_.encode("A").at(0);
+    }
+
     cached_tokens_ = ids;
     cur_pos_ = static_cast<int>(ids.size());
     return true;

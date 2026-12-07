@@ -207,6 +207,11 @@ public:
     int cur_pos() const { return cur_pos_; }
     int max_seq() const { return max_seq_; }
 
+    using PrefillProgressCallback = std::function<void(int processed_tokens, int total_tokens)>;
+    void set_prefill_progress_callback(PrefillProgressCallback cb) { prefill_progress_cb_ = std::move(cb); }
+    const char* backend_name() const { return exl3_ ? "exl3" : "gguf"; }
+    double model_bpw() const;
+
     // Host-side cache occupancy snapshot for observability endpoints. This only
     // reads host bookkeeping; it performs no GPU synchronization or copies.
     PrefixCacheRuntimeStats cache_runtime_stats() const {
@@ -368,7 +373,11 @@ private:
     static constexpr int    kHistOpCap = 8192; // staged (token, delta) pairs per flush
     void hist_note_appended(size_t first_idx, size_t count);
     void hist_flush(hipStream_t ps);
+    void report_prefill_progress(int processed_tokens, int total_tokens) {
+        if (prefill_progress_cb_) prefill_progress_cb_(processed_tokens, total_tokens);
+    }
 
+    PrefillProgressCallback prefill_progress_cb_;
     UkaRuntime rt_;
     GgufModel model_;
     GgufModel native_head_;

@@ -505,4 +505,19 @@ bool UkaEngine::record_verify_head(const __half* input, __half* scratch, int tok
     return true;
 }
 
+double UkaEngine::model_bpw() const {
+    if (exl3_) return exl3_->nominal_bpw();
+    long double bits = 0.0L;
+    long double elements = 0.0L;
+    for (const auto& [name, tensor] : model_.tensors()) {
+        (void)name;
+        if (tensor.row_view) continue;
+        uint64_t tensor_elements = 1;
+        for (uint64_t dim : tensor.dims) tensor_elements *= dim;
+        bits += static_cast<long double>(tensor.nbytes) * 8.0L;
+        elements += static_cast<long double>(tensor_elements);
+    }
+    return elements > 0.0L ? static_cast<double>(bits / elements) : 0.0;
+}
+
 } // namespace uka

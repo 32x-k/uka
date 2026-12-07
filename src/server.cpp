@@ -261,6 +261,19 @@ int sse_keepalive_interval_ms() {
     return interval;
 }
 
+int prefill_log_interval_ms() {
+    static const int interval = [] {
+        const char* raw = std::getenv("UKA_PREFILL_LOG_INTERVAL_MS");
+        if (!raw || !*raw) raw = std::getenv("UKA_PREFILL_PROGRESS_INTERVAL_MS");
+        if (!raw || !*raw) return 5000;
+        char* end = nullptr;
+        const long value = std::strtol(raw, &end, 10);
+        if (end == raw || *end != '\0' || value < 0 || value > 3600000) return 5000;
+        return static_cast<int>(value);
+    }();
+    return interval;
+}
+
 bool socket_client_disconnected(int fd) {
     pollfd pfd{};
     pfd.fd = fd;
@@ -677,11 +690,54 @@ private:
     bool prefill_job(const JobPtr& job, std::string& err) {
         engine_.set_sampling(job->sp);
         const auto t_pf0 = std::chrono::steady_clock::now();
+        struct PrefillLogState {
+            bool start_logged = false;
+            std::chrono::steady_clock::time_point last_log{};
+        };
+        auto log_state = std::make_shared<PrefillLogState>();
+        const int interval_ms = prefill_log_interval_ms();
+        engine_.set_prefill_progress_callback(
+            [job, log_state, t_pf0, interval_ms](int processed, int total) {
+                const auto now = std::chrono::steady_clock::now();
+                if (!log_state->start_logged) {
+                    log_state->start_logged = true;
+                    log_state->last_log = t_pf0;
+                    std::fprintf(stderr,
+                                 "[uka-server] #%llu POST %s start | prompt=%d (cache_hit=%d) | new_prefill=%d\n",
+                                 static_cast<unsigned long long>(job->seq),
+                                 job->chat ? "/v1/chat/completions" : "/v1/completions",
+                                 job->prompt_tokens, job->cache_hit, total);
+                    std::fflush(stderr);
+                }
+                if (interval_ms <= 0 || processed <= 0 || total <= 0) return;
+                if (now - log_state->last_log < std::chrono::milliseconds(interval_ms)) return;
+                log_state->last_log = now;
+                const double elapsed_s = std::chrono::duration<double>(now - t_pf0).count();
+                const double tok_s = elapsed_s > 0.0 ? processed / elapsed_s : 0.0;
+                std::fprintf(stderr,
+                             "[uka-server] #%llu prefill progress | prefill=%d/%d tokens | elapsed=%.1fs | rate=%.2f tok/s\n",
+                             static_cast<unsigned long long>(job->seq), processed, total, elapsed_s, tok_s);
+                std::fflush(stderr);
+            });
+        struct PrefillCallbackReset {
+            UkaEngine& engine;
+            ~PrefillCallbackReset() { engine.set_prefill_progress_callback({}); }
+        } callback_reset{engine_};
+
         PrefixCacheObservation cache_observation;
         if (!engine_.prefill_tokens_cached(job->prompt_ids, job->next_tok, job->cache_hit, err,
                                            job->vis_injs.empty() ? nullptr : &job->vis_injs,
                                            &cache_observation)) {
             return false;
+        }
+        if (!log_state->start_logged) {
+            std::fprintf(stderr,
+                         "[uka-server] #%llu POST %s start | prompt=%d (cache_hit=%d) | new_prefill=%d\n",
+                         static_cast<unsigned long long>(job->seq),
+                         job->chat ? "/v1/chat/completions" : "/v1/completions",
+                         job->prompt_tokens, job->cache_hit,
+                         std::max(0, job->prompt_tokens - job->cache_hit));
+            std::fflush(stderr);
         }
         job->cache_first_diff_pos = cache_observation.first_diff_pos;
         job->cache_miss_reason = cache_observation.miss_reason;
@@ -1363,8 +1419,13 @@ void handle_connection(int cfd, EngineScheduler& scheduler, const ServerConfig& 
     }
 
     if (req.method == "GET" && req.path == "/v1/models") {
+        const double bpw = engine.model_bpw();
+        char bpw_json[32] = "null";
+        if (bpw > 0.0) std::snprintf(bpw_json, sizeof(bpw_json), "%.6g", bpw);
         std::string body = "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_escape(cfg.model_id) +
-                           "\",\"object\":\"model\",\"owned_by\":\"uka\"}]}";
+                           "\",\"object\":\"model\",\"owned_by\":\"uka\",\"context_length\":" +
+                           std::to_string(engine.max_seq()) + ",\"backend\":\"" + engine.backend_name() +
+                           "\",\"bpw\":" + bpw_json + "}]}";
         send_http_json(cfd, 200, "OK", body);
         ::close(cfd);
         return;

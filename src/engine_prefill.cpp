@@ -258,13 +258,17 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
         err = "Empty prompt";
         return false;
     }
+    const int n_tot = static_cast<int>(token_ids.size());
+    report_prefill_progress(0, n_tot);
     if (exl3_) {
         if (vis_injs && !vis_injs->empty()) { err = "EXL3 requires a text prompt"; return false; }
         if (token_ids.size() > size_t(max_seq_ - cur_pos_)) { err = "Prompt exceeds context"; return false; }
         return prefill_tokens_exl3(token_ids, next_token, err);
     }
     if (token_ids.size() == 1 && (!vis_injs || vis_injs->empty())) {
-        return forward_token(token_ids[0], next_token, err);
+        if (!forward_token(token_ids[0], next_token, err)) return false;
+        report_prefill_progress(1, 1);
+        return true;
     }
     if (cur_pos_ + static_cast<int>(token_ids.size()) > max_seq_) {
         err = "Prompt exceeds max_seq (" + std::to_string(max_seq_) + ")";
@@ -286,7 +290,6 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
     constexpr int kWmmaMinM = 8;
     constexpr int kWmmaTaskM = 64;
 
-    const int n_tot = static_cast<int>(token_ids.size());
     const int max_T = std::min(kMaxChunk, n_tot);
     const int abs_end_pos = cur_pos_ + n_tot;
 
@@ -468,6 +471,11 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
         };
 
         const bool last_chunk = (offset + T >= n_tot);
+        const int progress_units_total = n_layers * n_mb;
+        auto report_mb_progress = [&](int layer, int mb) {
+            const int units = layer * n_mb + mb + 1;
+            report_prefill_progress(offset + static_cast<int>((int64_t(T) * units) / progress_units_total), n_tot);
+        };
 
         for (int l = 0; l < n_layers; ++l) {
             const auto& lw = layers_[l];
@@ -613,6 +621,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                 // Still flush the previous micro-batch's pending cold MoE so the next
                 // micro-batch's Half 1 (and the next chunk) observe the written rows.
                 finish_pending_cold();
+                report_mb_progress(l, mb);
                 continue;
             }
             float*  f_R      = b_R       + size_t(f_off) * hc_dim;
@@ -810,6 +819,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                 finish_pending_cold();
                 if (prof) { hipStreamSynchronize(ps); pf_moe_cold += now_ms() - t4; }
             }
+            report_mb_progress(l, mb);
             } // end mb loop
         }
         finish_pending_cold();
@@ -850,6 +860,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
         }
 
         cur_pos_ += T;
+        report_prefill_progress(offset + T, n_tot);
         const size_t hist_base = cached_tokens_.size();
         cached_tokens_.insert(cached_tokens_.end(), token_ids.begin() + offset, token_ids.begin() + offset + T);
         hist_note_appended(hist_base, T);
@@ -1297,6 +1308,12 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                 }
             }
             pending.active = false;
+        };
+
+        const int progress_units_total = n_layers * n_mb;
+        auto report_mb_progress = [&](int layer, int mb) {
+            const int units = layer * n_mb + mb + 1;
+            report_prefill_progress(offset + static_cast<int>((int64_t(T) * units) / progress_units_total), n_tot);
         };
 
         for (int l = 0; l < n_layers; ++l) {
@@ -2194,6 +2211,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             }
             }
             pf_mark(pf_ev_moe);
+            report_mb_progress(l, mb);
             } // for mb
             if (state_dump_enabled() && dump_layers_enabled()) {
                 state_dump_line("pfL", pos0 + T, l, b_R, size_t(T) * hc_dim * sizeof(float));
@@ -2236,6 +2254,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
         }
 
         cur_pos_ += T;
+        report_prefill_progress(offset + T, n_tot);
         const size_t hist_base = cached_tokens_.size();
         cached_tokens_.insert(cached_tokens_.end(), token_ids.begin() + offset, token_ids.begin() + offset + T);
         hist_note_appended(hist_base, T);
