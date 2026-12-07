@@ -215,10 +215,11 @@ struct InferenceJob {
     std::vector<int32_t> generated_ids;
     std::string full_text;
     std::string finish_reason = "length";
-    bool client_alive = true;
-    bool stream_header_sent = false;
-    bool terminal = false;
-    bool canceled = false;
+    std::atomic<bool> client_alive{true};
+    std::atomic<bool> stream_header_sent{false};
+    std::atomic<bool> stream_data_started{false};
+    std::atomic<bool> terminal{false};
+    std::atomic<bool> canceled{false};
     int slot = -1;
     bool translation_active = false;
     std::unique_ptr<StreamingTranslator> output_translator;
@@ -227,6 +228,8 @@ struct InferenceJob {
     std::string pending_reasoning_utf8;
     size_t streamed_tool_calls = 0;
 
+    std::mutex write_mu;
+    std::chrono::steady_clock::time_point last_stream_write{};
     std::mutex mu;
     std::condition_variable cv;
     bool done = false;
@@ -240,6 +243,92 @@ void mark_done(const JobPtr& job) {
         job->done = true;
     }
     job->cv.notify_all();
+}
+
+int sse_keepalive_interval_ms() {
+    static const int interval = [] {
+        const char* raw = std::getenv("UKA_SSE_KEEPALIVE_MS");
+        if (!raw || !*raw) return 10000;
+        char* end = nullptr;
+        const long value = std::strtol(raw, &end, 10);
+        if (end == raw || *end != '\0' || value < 0 || value > 3600000) return 10000;
+        return static_cast<int>(value);
+    }();
+    return interval;
+}
+
+bool socket_client_disconnected(int fd) {
+    pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLIN | POLLERR | POLLHUP;
+    const int pr = ::poll(&pfd, 1, 0);
+    if (pr <= 0) return false;
+    if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) return true;
+    if ((pfd.revents & POLLIN) != 0) {
+        char byte;
+        const ssize_t n = ::recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+        return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK);
+    }
+    return false;
+}
+
+void mark_stream_disconnected(const JobPtr& job, bool terminal = false) {
+    job->client_alive = false;
+    job->canceled = true;
+    if (terminal) job->terminal = true;
+}
+
+bool send_sse_header(const JobPtr& job) {
+    if (!job->stream || job->stream_header_sent) return true;
+    std::lock_guard<std::mutex> lock(job->write_mu);
+    if (job->stream_header_sent) return true;
+    const char* sse_hdr =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/event-stream; charset=utf-8\r\n"
+        "Cache-Control: no-cache\r\n"
+        "Connection: close\r\n\r\n";
+    if (!send_all(job->fd, sse_hdr, std::strlen(sse_hdr))) {
+        mark_stream_disconnected(job, true);
+        return false;
+    }
+    job->stream_header_sent = true;
+    job->last_stream_write = std::chrono::steady_clock::now();
+    return true;
+}
+
+bool send_sse_payload(const JobPtr& job, const std::string& payload) {
+    std::lock_guard<std::mutex> lock(job->write_mu);
+    if (!send_str(job->fd, payload)) {
+        mark_stream_disconnected(job);
+        return false;
+    }
+    job->stream_data_started = true;
+    job->last_stream_write = std::chrono::steady_clock::now();
+    return true;
+}
+
+void cancel_stream_job(const JobPtr& job) {
+    mark_stream_disconnected(job, true);
+}
+
+void maybe_send_stream_keepalive(const JobPtr& job) {
+    if (!job->stream || !job->stream_header_sent || job->stream_data_started || !job->client_alive) return;
+    if (socket_client_disconnected(job->fd)) {
+        cancel_stream_job(job);
+        return;
+    }
+    const int interval_ms = sse_keepalive_interval_ms();
+    if (interval_ms <= 0) return;
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(job->write_mu);
+    if (!job->stream_header_sent || job->stream_data_started || !job->client_alive) return;
+    if (now - job->last_stream_write < std::chrono::milliseconds(interval_ms)) return;
+    static constexpr char keepalive[] = ": keepalive\n\n";
+    if (!send_all(job->fd, keepalive, sizeof(keepalive) - 1)) {
+        cancel_stream_job(job);
+        return;
+    }
+    job->last_stream_write = std::chrono::steady_clock::now();
 }
 
 bool parse_options(InferenceJob& job, const ServerConfig& cfg, std::string& err) {
@@ -403,24 +492,11 @@ private:
     }
 
     bool client_disconnected(const InferenceJob& job) const {
-        pollfd pfd{};
-        pfd.fd = job.fd;
-        pfd.events = POLLIN | POLLERR | POLLHUP;
-        const int pr = ::poll(&pfd, 1, 0);
-        if (pr <= 0) return false;
-        if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) return true;
-        if ((pfd.revents & POLLIN) != 0) {
-            char byte;
-            const ssize_t n = ::recv(job.fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
-            return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK);
-        }
-        return false;
+        return socket_client_disconnected(job.fd);
     }
 
     void cancel_job(const JobPtr& job) {
-        job->client_alive = false;
-        job->canceled = true;
-        job->terminal = true;
+        cancel_stream_job(job);
     }
 
     bool prepare_prompt(const JobPtr& job, std::string& err) {
@@ -543,26 +619,17 @@ private:
     }
 
     bool send_stream_header(const JobPtr& job) {
-        if (!job->stream || job->stream_header_sent) return true;
-        const char* sse_hdr =
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: text/event-stream; charset=utf-8\r\n"
-            "Cache-Control: no-cache\r\n"
-            "Connection: close\r\n\r\n";
-        if (!send_all(job->fd, sse_hdr, std::strlen(sse_hdr))) {
-            job->client_alive = false;
-            job->canceled = true;
-            job->terminal = true;
-            return false;
-        }
-        job->stream_header_sent = true;
-        return true;
+        return send_sse_header(job);
     }
 
     void fail_job(const JobPtr& job, const std::string& err, int status = 500, const char* status_text = "Internal Server Error") {
         if (!job->stream_header_sent) {
             send_http_json(job->fd, status, status_text,
                            "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
+        } else if (job->stream && job->client_alive) {
+            if (send_sse_payload(job, "data: {\"error\":{\"message\":\"" + json_escape(err) + "\"}}\n\n")) {
+                send_sse_payload(job, "data: [DONE]\n\n");
+            }
         }
         job->terminal = true;
         mark_done(job);
@@ -578,12 +645,7 @@ private:
         std::string chunk_txt = pending.substr(0, ready);
         pending.erase(0, ready);
         const std::string sse = make_stream_chunk(job, chunk_txt, false, reasoning);
-        if (!send_str(job->fd, sse)) {
-            job->client_alive = false;
-            job->canceled = true;
-            return false;
-        }
-        return true;
+        return send_sse_payload(job, sse);
     }
 
     bool flush_text_delta(const JobPtr& job, bool reasoning) {
@@ -591,20 +653,13 @@ private:
         if (pending.empty()) return true;
         const std::string sse = make_stream_chunk(job, pending, false, reasoning);
         pending.clear();
-        if (!send_str(job->fd, sse)) {
-            job->client_alive = false;
-            job->canceled = true;
-            return false;
-        }
-        return true;
+        return send_sse_payload(job, sse);
     }
 
     bool send_tool_deltas(const JobPtr& job, const ParsedToolCall& tool) {
         const std::string first = make_tool_stream_chunk(job, tool, true);
         const std::string second = make_tool_stream_chunk(job, tool, false);
-        if (!send_str(job->fd, first) || (!tool.arguments.empty() && !send_str(job->fd, second))) {
-            job->client_alive = false;
-            job->canceled = true;
+        if (!send_sse_payload(job, first) || (!tool.arguments.empty() && !send_sse_payload(job, second))) {
             return false;
         }
         ++job->streamed_tool_calls;
@@ -765,7 +820,7 @@ private:
                 flush_text_delta(job, true);
                 if (job->streamed_tool_calls > 0) job->finish_reason = "tool_calls";
                 std::string done_chunk = make_stream_chunk(job, "", true) + "data: [DONE]\n\n";
-                send_str(job->fd, done_chunk);
+                send_sse_payload(job, done_chunk);
             } else if (!job->stream_header_sent) {
                 const auto created_ts = std::chrono::duration_cast<std::chrono::seconds>(
                     std::chrono::system_clock::now().time_since_epoch()).count();
@@ -1174,10 +1229,21 @@ void handle_connection(int cfd, EngineScheduler& scheduler, const ServerConfig& 
         ::close(cfd);
         return;
     }
+    if (!send_sse_header(job)) {
+        ::close(cfd);
+        return;
+    }
     prepare_input_translation(*job, cfg);
     scheduler.submit(job);
+    const int keepalive_ms = sse_keepalive_interval_ms();
+    const auto wait_slice = std::chrono::milliseconds(keepalive_ms > 0 ? std::min(keepalive_ms, 250) : 250);
     std::unique_lock<std::mutex> lock(job->mu);
-    job->cv.wait(lock, [&] { return job->done; });
+    while (!job->done) {
+        if (job->cv.wait_for(lock, wait_slice, [&] { return job->done; })) break;
+        lock.unlock();
+        maybe_send_stream_keepalive(job);
+        lock.lock();
+    }
     ::close(cfd);
 }
 
