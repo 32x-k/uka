@@ -154,6 +154,12 @@ public:
     const GgufTensor* find(const std::string& name) const;
     const std::vector<MmapShard>& shards() const { return shards_; }
 
+    const std::string* metadata_string(const std::string& key) const {
+        const auto it = meta_.find(key);
+        if (it == meta_.end()) return nullptr;
+        return std::get_if<std::string>(&it->second);
+    }
+
     uint64_t total_tensor_bytes() const { return total_tensor_bytes_; }
 
 private:

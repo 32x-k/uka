@@ -13,7 +13,7 @@ import urllib.request
 
 
 @contextlib.contextmanager
-def server(fixture, model, output=None):
+def server(fixture, model, output=None, tool_format=None):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -21,6 +21,8 @@ def server(fixture, model, output=None):
     env = {**os.environ, "UKA_CKPT_AUTOSAVE": "0", "UKA_HTTP_MAX_BATCH": "1"}
     if output is not None:
         env["UKA_FIXTURE_OUTPUT"] = output
+    if tool_format is not None:
+        env["UKA_TOOL_CALL_FORMAT"] = tool_format
     with subprocess.Popen([fixture, model, str(port)], stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, text=True, env=env) as proc:
         try:
@@ -118,6 +120,64 @@ def test_multiple_tools_json(fixture, model):
         assert calls[1]["function"] == {"name": "calc", "arguments": '{"expr":"1+1"}'}
         assert calls[0]["id"] != calls[1]["id"]
         print("PASS non-streaming multiple tool calls")
+
+
+def test_multiple_tools_xml(fixture, model):
+    output = (
+        "<tool_call>\n<function=bash>\n<parameter=command>\nfind . -maxdepth 1\n</parameter>\n</function>\n</tool_call>"
+        "<tool_call>\n<function=complex>\n"
+        "<parameter=count>\n7\n</parameter>\n"
+        "<parameter=enabled>\ntrue\n</parameter>\n"
+        "<parameter=config>\n{\"z\":2,\"a\":1}\n</parameter>\n"
+        "</function>\n</tool_call>"
+    )
+    tools = [
+        {"type": "function", "function": {"name": "bash", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}},
+        {"type": "function", "function": {"name": "complex", "parameters": {"type": "object", "properties": {
+            "count": {"type": "number"},
+            "enabled": {"type": "boolean"},
+            "config": {"type": "object"},
+        }}}},
+    ]
+    with server(fixture, model, output, tool_format="native-xml") as (base, stdout):
+        read_ids(stdout)
+        read_ids(stdout)
+        response = json.loads(complete(base, tools=tools))
+        read_ids(stdout)
+        choice = response["choices"][0]
+        message = choice["message"]
+        assert choice["finish_reason"] == "tool_calls", choice
+        assert message["content"] is None, message
+        calls = message["tool_calls"]
+        assert len(calls) == 2, calls
+        assert calls[0]["function"] == {"name": "bash", "arguments": '{"command":"find . -maxdepth 1"}'}
+        assert calls[1]["function"] == {
+            "name": "complex",
+            "arguments": '{"config":{"a":1,"z":2},"count":7,"enabled":true}',
+        }
+        print("PASS non-streaming native XML tool calls with typed arguments")
+
+
+def test_streaming_xml_typed_tool(fixture, model):
+    output = (
+        "Checking<tool_call>\n<function=complex>\n"
+        "<parameter=count>\n7\n</parameter>\n"
+        "</function>\n</tool_call>"
+    )
+    tools = [{"type": "function", "function": {"name": "complex", "parameters": {"type": "object", "properties": {"count": {"type": "number"}}}}}]
+    with server(fixture, model, output, tool_format="native-xml") as (base, stdout):
+        read_ids(stdout)
+        read_ids(stdout)
+        body = complete(base, stream=True, tools=tools)
+        read_ids(stdout)
+        chunks = parse_sse(body)
+        content, _, streamed_tools = collect_stream(chunks[:-1])
+        assert content == "Checking", content
+        assert len(streamed_tools) == 1, streamed_tools
+        assert streamed_tools[0]["name"] == "complex", streamed_tools
+        assert streamed_tools[0]["arguments"] == '{"count":7}', streamed_tools
+        assert chunks[-1]["choices"][0]["finish_reason"] == "tool_calls", chunks[-1]
+        print("PASS streaming native XML tool call with typed arguments")
 
 
 def test_streaming_reasoning_and_tool(fixture, model):
@@ -222,6 +282,8 @@ def test_history_and_max_completion_tokens(fixture, model):
 def test(fixture, model):
     test_reasoning_json(fixture, model)
     test_multiple_tools_json(fixture, model)
+    test_multiple_tools_xml(fixture, model)
+    test_streaming_xml_typed_tool(fixture, model)
     test_streaming_reasoning_and_tool(fixture, model)
     test_tools_prompt_stability(fixture, model)
     test_history_and_max_completion_tokens(fixture, model)

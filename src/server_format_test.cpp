@@ -28,10 +28,11 @@ uka::JsonVal parse_json(const std::string& text) {
     return root;
 }
 
-std::string render_text(const uka::JsonVal& root) {
+std::string render_text(const uka::JsonVal& root,
+                        uka::ToolCallPromptFormat format = uka::ToolCallPromptFormat::LegacyJson) {
     std::vector<uka::PromptRenderPart> parts;
     std::string err;
-    if (!uka::render_qwen_chat_prompt(root, parts, err)) {
+    if (!uka::render_qwen_chat_prompt(root, parts, err, format)) {
         std::printf("FAIL render_qwen_chat_prompt: %s\n", err.c_str());
         ++failures;
         return {};
@@ -171,6 +172,174 @@ void test_malformed_and_nested_lt() {
           "malformed tool JSON remains ordinary content");
 }
 
+void test_xml_output_parser() {
+    const std::string input =
+        "<tool_call>\n<function=bash>\n<parameter=command>\nfind . -maxdepth 1\n</parameter>\n</function>\n</tool_call>"
+        "<tool_call><function=calc><parameter=expression>1+1</parameter><parameter=mode>fast</parameter></function></tool_call>";
+    const uka::ParsedChatOutput parsed = uka::parse_chat_output(input);
+    check(parsed.content.empty(), "XML tool-only output has no ordinary content");
+    check(parsed.tool_calls.size() == 2, "multiple XML tool calls in one turn are parsed");
+    if (parsed.tool_calls.size() == 2) {
+        check(parsed.tool_calls[0].name == "bash" &&
+              parsed.tool_calls[0].arguments == R"({"command":"find . -maxdepth 1"})",
+              "XML tool call parses a single parameter");
+        check(parsed.tool_calls[1].name == "calc" &&
+              parsed.tool_calls[1].arguments == R"({"expression":"1+1","mode":"fast"})",
+              "XML tool call parses multiple parameters");
+    }
+}
+
+void test_xml_multiline_values() {
+    const std::string input =
+        "<tool_call>\n<function=bash>\n<parameter=command>\n\nfirst\nsecond\n\n</parameter>\n</function>\n</tool_call>";
+    const uka::ParsedChatOutput parsed = uka::parse_chat_output(input);
+    check(parsed.tool_calls.size() == 1 &&
+          parsed.tool_calls[0].arguments == R"({"command":"\nfirst\nsecond\n"})",
+          "XML multiline values trim exactly one outer newline");
+}
+
+void test_xml_schema_typed_parameters() {
+    const uka::JsonVal tools_root = parse_json(R"({"tools":[{"type":"function","function":{"name":"complex","parameters":{"type":"object","properties":{
+        "count":{"type":"number"},
+        "enabled":{"type":"boolean"},
+        "config":{"type":"object"},
+        "items":{"type":"array"},
+        "note":{"type":"string"},
+        "broken":{"type":"object"}
+    }}}}]})");
+    const uka::JsonVal* tools = tools_root.get("tools");
+    const std::string input =
+        "<tool_call>\n<function=complex>\n"
+        "<parameter=count>\n42.5\n</parameter>\n"
+        "<parameter=enabled>\ntrue\n</parameter>\n"
+        "<parameter=config>\n{\"z\":2,\"a\":1}\n</parameter>\n"
+        "<parameter=items>\n[1,\"x\"]\n</parameter>\n"
+        "<parameter=note>\ntrue\n</parameter>\n"
+        "<parameter=broken>\n{not json\n</parameter>\n"
+        "</function>\n</tool_call>";
+    const uka::ParsedChatOutput parsed = uka::parse_chat_output(input, tools);
+    check(parsed.tool_calls.size() == 1 &&
+          parsed.tool_calls[0].arguments == R"({"broken":"{not json","config":{"a":1,"z":2},"count":42.5,"enabled":true,"items":[1,"x"],"note":"true"})",
+          "XML parameters use schema types and keep invalid JSON as strings");
+}
+
+void test_split_streaming_xml_parser() {
+    const uka::JsonVal tools_root = parse_json(R"({"tools":[{"type":"function","function":{"name":"complex","parameters":{"properties":{"count":{"type":"number"}},"type":"object"}}}]})");
+    uka::ChatMarkupParser parser(tools_root.get("tools"));
+    std::vector<uka::ChatOutputEvent> events;
+    for (const std::string piece : {
+             "Run <tool", "_call>\n<func", "tion=complex>\n<param",
+             "eter=count>\n7\n</para", "meter>\n</function>\n</tool", "_call>"}) {
+        parser.feed(piece, events);
+    }
+    parser.finish(events);
+    std::string content;
+    std::vector<uka::ParsedToolCall> tools;
+    for (const auto& event : events) {
+        if (event.type == uka::ChatOutputEvent::Content) content += event.text;
+        if (event.type == uka::ChatOutputEvent::ToolCall) tools.push_back(event.tool);
+    }
+    check(content == "Run ", "split XML tool tags never leak into streamed content");
+    check(tools.size() == 1 && tools[0].name == "complex" && tools[0].arguments == R"({"count":7})",
+          "split XML tool call is parsed after the closing tag");
+}
+
+void test_malformed_xml_fallback() {
+    const std::string unclosed =
+        "<tool_call><function=bash><parameter=command>x</tool_call>";
+    const uka::ParsedChatOutput missing_close = uka::parse_chat_output(unclosed);
+    check(missing_close.tool_calls.empty() && missing_close.content == unclosed,
+          "unclosed XML parameter remains ordinary content");
+    const std::string junk =
+        "<tool_call><function=bash>junk</function></tool_call>";
+    const uka::ParsedChatOutput bad_body = uka::parse_chat_output(junk);
+    check(bad_body.tool_calls.empty() && bad_body.content == junk,
+          "non-parameter XML function content remains ordinary content");
+}
+
+void test_native_xml_tools_prompt() {
+    const uka::JsonVal root = parse_json(R"({
+        "messages":[{"role":"system","content":"  Be precise.  "},{"role":"user","content":"Weather?"}],
+        "tools":[{"type":"function","function":{"name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]
+    })");
+    const std::string expected =
+        "<|im_start|>system\n"
+        "# Tools\n\n"
+        "You have access to the following functions:\n\n"
+        "<tools>\n"
+        "{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get weather\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}\n"
+        "</tools>"
+        "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+        "<tool_call>\n"
+        "<function=example_function_name>\n"
+        "<parameter=example_parameter_1>\n"
+        "value_1\n"
+        "</parameter>\n"
+        "<parameter=example_parameter_2>\n"
+        "This is the value for the second parameter\n"
+        "that can span\n"
+        "multiple lines\n"
+        "</parameter>\n"
+        "</function>\n"
+        "</tool_call>\n\n"
+        "<IMPORTANT>\n"
+        "Reminder:\n"
+        "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
+        "- Required parameters MUST be specified\n"
+        "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
+        "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
+        "</IMPORTANT>\n\n"
+        "Be precise.<|im_end|>\n"
+        "<|im_start|>user\nWeather?<|im_end|>\n"
+        "<|im_start|>assistant\n";
+    const std::string actual = render_text(root, uka::ToolCallPromptFormat::NativeXml);
+    if (actual != expected) std::printf("actual:\n%s\n", actual.c_str());
+    check(actual == expected, "native XML tools system prompt matches the model chat template");
+}
+
+void test_native_xml_history_byte_exact() {
+    const uka::JsonVal root = parse_json(R"({
+        "messages":[
+          {"role":"user","content":"Weather?"},
+          {"role":"assistant","content":"Checking.","tool_calls":[
+            {"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"units\":\"c\",\"city\":\"Paris\",\"details\":{\"wind\":4},\"active\":true}"}},
+            {"id":"call_2","type":"function","function":{"name":"calc","arguments":"{}"}}
+          ]},
+          {"role":"tool","tool_call_id":"call_1","name":"get_weather","content":"72F"},
+          {"role":"user","content":"thanks"}
+        ]
+    })");
+    const std::string expected =
+        "<|im_start|>user\nWeather?<|im_end|>\n"
+        "<|im_start|>assistant\nChecking.\n\n"
+        "<tool_call>\n<function=get_weather>\n"
+        "<parameter=units>\nc\n</parameter>\n"
+        "<parameter=city>\nParis\n</parameter>\n"
+        "<parameter=details>\n{\"wind\": 4}\n</parameter>\n"
+        "<parameter=active>\ntrue\n</parameter>\n"
+        "</function>\n</tool_call>\n"
+        "<tool_call>\n<function=calc>\n"
+        "</function>\n</tool_call><|im_end|>\n"
+        "<|im_start|>user\n<tool_response>\n72F\n</tool_response><|im_end|>\n"
+        "<|im_start|>user\nthanks<|im_end|>\n"
+        "<|im_start|>assistant\n";
+    const std::string first = render_text(root, uka::ToolCallPromptFormat::NativeXml);
+    const std::string second = render_text(root, uka::ToolCallPromptFormat::NativeXml);
+    if (first != expected) std::printf("actual:\n%s\n", first.c_str());
+    check(first == expected, "native XML assistant tool history matches the model chat template bytes");
+    check(second == first, "native XML history rendering is byte-identical across repeated renders");
+}
+
+void test_embedded_chat_template_detection() {
+    const uka::JsonVal root = parse_json(R"({
+        "chat_template":"<function=example>\n<parameter=x>\n</parameter>\n</function>\n</tool_call>\nIf you choose to call a function ONLY reply in the following format with NO suffix\n<IMPORTANT>",
+        "messages":[{"role":"user","content":"Weather?"}],
+        "tools":[{"type":"function","function":{"name":"get_weather","parameters":{}}}]
+    })");
+    check(render_text(root).find("You have access to the following functions:") != std::string::npos,
+          "an embedded native chat template selects the XML prompt path");
+}
+
 } // namespace
 
 int main() {
@@ -183,5 +352,13 @@ int main() {
     test_output_parser();
     test_split_streaming_parser();
     test_malformed_and_nested_lt();
+    test_xml_output_parser();
+    test_xml_multiline_values();
+    test_xml_schema_typed_parameters();
+    test_split_streaming_xml_parser();
+    test_malformed_xml_fallback();
+    test_native_xml_tools_prompt();
+    test_native_xml_history_byte_exact();
+    test_embedded_chat_template_detection();
     return failures == 0 ? 0 : 1;
 }

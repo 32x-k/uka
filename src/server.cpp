@@ -429,7 +429,7 @@ private:
         job->vis_injs.clear();
         if (job->chat) {
             std::vector<PromptRenderPart> parts;
-            if (!render_qwen_chat_prompt(root, parts, err)) return false;
+            if (!render_qwen_chat_prompt(root, parts, err, cfg_.tool_call_format)) return false;
 
             std::string vis_err;
             auto append_text = [&](const std::string& s, bool recognize_thinking_tags = false) {
@@ -791,7 +791,7 @@ private:
                 if (job->chat) {
                     ParsedChatOutput parsed;
                     if (job->translation_active) parsed.content = response_text;
-                    else parsed = parse_chat_output(response_text);
+                    else parsed = parse_chat_output(response_text, job->root.get("tools"));
                     std::string finish_reason = job->finish_reason;
                     if (!parsed.tool_calls.empty()) finish_reason = "tool_calls";
                     std::string message = "{\"role\":\"assistant\",\"content\":";
@@ -1160,6 +1160,7 @@ void handle_connection(int cfd, EngineScheduler& scheduler, const ServerConfig& 
         ::close(cfd);
         return;
     }
+    job->output_parser.set_tools(job->root.get("tools"));
     std::string opt_err;
     if (!parse_options(*job, cfg, opt_err)) {
         send_http_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"" + json_escape(opt_err) + "\"}}");

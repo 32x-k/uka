@@ -286,6 +286,7 @@ public:
     bool speculative_step(int32_t cur_tok, std::vector<int32_t>& out_tokens, int& out_n_draft, int& out_n_acc, std::string& err);
 
     const BpeTokenizer& tokenizer() const { return tok_; }
+    const std::string* model_chat_template() const { return model_.metadata_string("tokenizer.chat_template"); }
     const Qwen4ExpConfig& config() const { return model_.config(); }
     const UkaRuntime& runtime() const { return rt_; }
 

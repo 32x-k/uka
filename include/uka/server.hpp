@@ -1,5 +1,6 @@
 #pragma once
 #include "uka/engine.hpp"
+#include "uka/server_format.hpp"
 #include "uka/translate.hpp"
 
 #include <string>
@@ -13,6 +14,7 @@ struct ServerConfig {
     SamplingParams default_sampling{};
     int default_max_tokens = 2048;
     int max_batch_size = 1;
+    ToolCallPromptFormat tool_call_format = ToolCallPromptFormat::LegacyJson;
     TranslateConfig translate{};
 };
 

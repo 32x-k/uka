@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <chrono>
 #include <fstream>
+#include <string>
 #include <thread>
 
 namespace uka {
@@ -201,6 +202,14 @@ int main(int argc, char** argv) {
     if (const char* host = std::getenv("UKA_FIXTURE_BIND_HOST"); host && *host) cfg.host = host;
     cfg.port = std::atoi(argv[2]);
     if (const char* mb = std::getenv("UKA_HTTP_MAX_BATCH")) cfg.max_batch_size = std::atoi(mb);
+    if (const char* format = std::getenv("UKA_TOOL_CALL_FORMAT")) {
+        const std::string value(format);
+        if (value == "xml" || value == "native" || value == "native-xml") {
+            cfg.tool_call_format = uka::ToolCallPromptFormat::NativeXml;
+        } else if (value == "json" || value == "legacy" || value == "legacy-json") {
+            cfg.tool_call_format = uka::ToolCallPromptFormat::LegacyJson;
+        }
+    }
     cfg.translate = uka::translate_config_from_env();
     return uka::run_http_server(engine, cfg);
 }

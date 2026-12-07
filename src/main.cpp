@@ -9,9 +9,71 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
+
+namespace {
+
+bool read_text_file(const std::filesystem::path& path, std::string& out) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    out.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    return true;
+}
+
+bool template_directory_uses_native_xml_tools(const std::filesystem::path& dir) {
+    std::string text;
+    if (read_text_file(dir / "chat_template.jinja", text) &&
+        uka::chat_template_uses_native_xml_tools(text)) {
+        return true;
+    }
+    if (!read_text_file(dir / "tokenizer_config.json", text)) return false;
+    uka::JsonVal config;
+    if (uka::parse_json_document(text, config)) {
+        const uka::JsonVal* chat_template = config.get("chat_template");
+        if (chat_template && chat_template->type == uka::JsonVal::String) {
+            return uka::chat_template_uses_native_xml_tools(chat_template->sval);
+        }
+        return false;
+    }
+    return uka::chat_template_uses_native_xml_tools(text);
+}
+
+uka::ToolCallPromptFormat resolve_tool_call_prompt_format(const std::string& model_dir,
+                                                          const std::string& exl3_dir,
+                                                          const std::string* embedded_chat_template) {
+    if (const char* override_format = std::getenv("UKA_TOOL_CALL_FORMAT")) {
+        const std::string_view value(override_format);
+        if (value == "xml" || value == "native" || value == "native-xml") {
+            return uka::ToolCallPromptFormat::NativeXml;
+        }
+        if (value == "json" || value == "legacy" || value == "legacy-json") {
+            return uka::ToolCallPromptFormat::LegacyJson;
+        }
+    }
+
+    std::vector<std::filesystem::path> candidates;
+    if (!exl3_dir.empty()) candidates.emplace_back(exl3_dir);
+    const std::filesystem::path model_path(model_dir);
+    std::error_code ec;
+    if (std::filesystem::is_directory(model_path, ec)) {
+        candidates.push_back(model_path);
+    } else if (model_path.has_parent_path()) {
+        candidates.push_back(model_path.parent_path());
+    }
+    for (const auto& candidate : candidates) {
+        if (template_directory_uses_native_xml_tools(candidate)) return uka::ToolCallPromptFormat::NativeXml;
+    }
+    if (embedded_chat_template && uka::chat_template_uses_native_xml_tools(*embedded_chat_template)) {
+        return uka::ToolCallPromptFormat::NativeXml;
+    }
+    return uka::ToolCallPromptFormat::LegacyJson;
+}
+
+}
 
 int main(int argc, char** argv) {
     const char* model_env = std::getenv("UKA_MODEL_DIR");
@@ -294,6 +356,7 @@ int main(int argc, char** argv) {
         scfg.default_sampling = sampling;
         scfg.default_max_tokens = std::max(max_tokens, 512);
         scfg.max_batch_size = max_batch_size;
+        scfg.tool_call_format = resolve_tool_call_prompt_format(model_dir, exl3_dir, engine.model_chat_template());
         scfg.translate = translate_cfg;
         return uka::run_http_server(engine, scfg);
     }

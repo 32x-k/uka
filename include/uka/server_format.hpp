@@ -3,10 +3,31 @@
 #include "uka/server_json.hpp"
 
 #include <cctype>
+#include <charconv>
 #include <string>
 #include <vector>
 
 namespace uka {
+
+enum class ToolCallPromptFormat {
+    LegacyJson,
+    NativeXml,
+};
+
+inline bool chat_template_uses_native_xml_tools(const std::string& chat_template) {
+    return chat_template.find("<function=") != std::string::npos &&
+           chat_template.find("<parameter=") != std::string::npos &&
+           chat_template.find("If you choose to call a function ONLY reply in the following format with NO suffix") != std::string::npos &&
+           chat_template.find("<IMPORTANT>") != std::string::npos;
+}
+
+inline std::string trim_ascii_ws_copy(const std::string& text) {
+    size_t begin = 0;
+    while (begin < text.size() && (text[begin] == ' ' || text[begin] == '\t' || text[begin] == '\r' || text[begin] == '\n')) ++begin;
+    size_t end = text.size();
+    while (end > begin && (text[end - 1] == ' ' || text[end - 1] == '\t' || text[end - 1] == '\r' || text[end - 1] == '\n')) --end;
+    return text.substr(begin, end - begin);
+}
 
 struct PromptRenderPart {
     std::string text;
@@ -67,6 +88,44 @@ inline std::string trim_newlines_copy(std::string text) {
     return text;
 }
 
+inline std::string json_template_number(double value) {
+    char buf[64];
+    const auto result = std::to_chars(buf, buf + sizeof(buf), value);
+    if (result.ec == std::errc()) return std::string(buf, result.ptr);
+    JsonVal scalar;
+    scalar.type = JsonVal::Number;
+    scalar.nval = value;
+    return json_canonical(scalar);
+}
+
+inline std::string json_template_python(const JsonVal& v) {
+    switch (v.type) {
+        case JsonVal::Null: return "null";
+        case JsonVal::Bool: return v.bval ? "true" : "false";
+        case JsonVal::Number: return json_template_number(v.nval);
+        case JsonVal::String: return "\"" + json_escape(v.sval) + "\"";
+        case JsonVal::Array: {
+            std::string out = "[";
+            for (size_t i = 0; i < v.arr.size(); ++i) {
+                if (i) out += ", ";
+                out += json_template_python(v.arr[i]);
+            }
+            out += ']';
+            return out;
+        }
+        case JsonVal::Object: {
+            std::string out = "{";
+            for (size_t i = 0; i < v.obj_keys.size(); ++i) {
+                if (i) out += ", ";
+                out += "\"" + json_escape(v.obj_keys[i]) + "\": " + json_template_python(v.obj_vals[i]);
+            }
+            out += '}';
+            return out;
+        }
+    }
+    return "null";
+}
+
 inline std::string canonical_tools_system_prompt(const JsonVal& tools, const std::string& forced_tool) {
     std::string out =
         "# Tools\n\n"
@@ -91,8 +150,54 @@ inline std::string canonical_tools_system_prompt(const JsonVal& tools, const std
     return out;
 }
 
+inline std::string native_xml_tools_system_prompt(const JsonVal& tools, const std::string& forced_tool) {
+    std::string out =
+        "# Tools\n\n"
+        "You have access to the following functions:\n\n"
+        "<tools>";
+    if (tools.type == JsonVal::Array) {
+        for (const JsonVal& tool : tools.arr) {
+            out += '\n';
+            out += json_template_python(tool);
+        }
+    }
+    out += "\n</tools>";
+    if (!forced_tool.empty()) {
+        out += "\n\nYou must call the function \"" + json_escape(forced_tool) + "\" to assist with the user query.";
+    }
+    out +=
+        "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+        "<tool_call>\n"
+        "<function=example_function_name>\n"
+        "<parameter=example_parameter_1>\n"
+        "value_1\n"
+        "</parameter>\n"
+        "<parameter=example_parameter_2>\n"
+        "This is the value for the second parameter\n"
+        "that can span\n"
+        "multiple lines\n"
+        "</parameter>\n"
+        "</function>\n"
+        "</tool_call>\n\n"
+        "<IMPORTANT>\n"
+        "Reminder:\n"
+        "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
+        "- Required parameters MUST be specified\n"
+        "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
+        "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
+        "</IMPORTANT>";
+    return out;
+}
+
+inline bool parse_json_document(const std::string& text, JsonVal& out) {
+    JsonParser parser{text.data(), text.data() + text.size()};
+    if (!parser.parse_value(out)) return false;
+    parser.skip_ws();
+    return parser.p == parser.end;
+}
+
 inline void append_historical_tool_calls(const JsonVal& message, std::vector<PromptRenderPart>& parts,
-                                         bool has_content) {
+                                         bool has_content, ToolCallPromptFormat format) {
     const JsonVal* tool_calls = message.get("tool_calls");
     if (!tool_calls || tool_calls->type != JsonVal::Array) return;
     bool first = true;
@@ -101,6 +206,37 @@ inline void append_historical_tool_calls(const JsonVal& message, std::vector<Pro
         const JsonVal* source = (function && function->type == JsonVal::Object) ? function : &call;
         const JsonVal* name = source->get("name");
         if (!name || name->type != JsonVal::String || name->sval.empty()) continue;
+
+        if (format == ToolCallPromptFormat::NativeXml) {
+            std::string block;
+            if (first && has_content) block = "\n\n";
+            else if (!first) block = "\n";
+            block += "<tool_call>\n<function=" + name->sval + ">\n";
+            if (const JsonVal* args = source->get("arguments")) {
+                const JsonVal* arguments_object = nullptr;
+                JsonVal parsed_arguments;
+                if (args->type == JsonVal::Object) {
+                    arguments_object = args;
+                } else if (args->type == JsonVal::String && !args->sval.empty() &&
+                           parse_json_document(args->sval, parsed_arguments) &&
+                           parsed_arguments.type == JsonVal::Object) {
+                    arguments_object = &parsed_arguments;
+                }
+                if (arguments_object) {
+                    for (size_t argi = 0; argi < arguments_object->obj_keys.size(); ++argi) {
+                        const JsonVal& value = arguments_object->obj_vals[argi];
+                        block += "<parameter=" + arguments_object->obj_keys[argi] + ">\n";
+                        block += value.type == JsonVal::String ? value.sval : json_template_python(value);
+                        block += "\n</parameter>\n";
+                    }
+                }
+            }
+            block += "</function>\n</tool_call>";
+            append_prompt_text(parts, block);
+            first = false;
+            continue;
+        }
+
         std::string arguments = "{}";
         if (const JsonVal* args = source->get("arguments")) {
             if (args->type == JsonVal::String) arguments = args->sval;
@@ -114,9 +250,16 @@ inline void append_historical_tool_calls(const JsonVal& message, std::vector<Pro
     }
 }
 
-inline bool render_qwen_chat_prompt(const JsonVal& root, std::vector<PromptRenderPart>& parts, std::string& err) {
+inline bool render_qwen_chat_prompt(const JsonVal& root, std::vector<PromptRenderPart>& parts, std::string& err,
+                                    ToolCallPromptFormat tool_format = ToolCallPromptFormat::LegacyJson) {
     parts.clear();
     err.clear();
+    if (const JsonVal* chat_template = root.get("chat_template");
+        chat_template && chat_template->type == JsonVal::String) {
+        tool_format = chat_template_uses_native_xml_tools(chat_template->sval)
+            ? ToolCallPromptFormat::NativeXml
+            : ToolCallPromptFormat::LegacyJson;
+    }
     const JsonVal* messages = root.get("messages");
     if (!messages || messages->type != JsonVal::Array || messages->arr.empty()) {
         err = "Missing messages array";
@@ -141,8 +284,16 @@ inline bool render_qwen_chat_prompt(const JsonVal& root, std::vector<PromptRende
 
     if (use_tools) {
         std::string system = "<|im_start|>system\n";
-        if (first_system) system += chat_content_text(messages->arr.front()) + "\n\n";
-        system += canonical_tools_system_prompt(*tools, forced_tool);
+        if (tool_format == ToolCallPromptFormat::NativeXml) {
+            system += native_xml_tools_system_prompt(*tools, forced_tool);
+            if (first_system) {
+                const std::string content = trim_ascii_ws_copy(chat_content_text(messages->arr.front()));
+                if (!content.empty()) system += "\n\n" + content;
+            }
+        } else {
+            if (first_system) system += chat_content_text(messages->arr.front()) + "\n\n";
+            system += canonical_tools_system_prompt(*tools, forced_tool);
+        }
         system += "<|im_end|>\n";
         append_prompt_text(parts, system);
     } else if (first_system) {
@@ -161,7 +312,9 @@ inline bool render_qwen_chat_prompt(const JsonVal& root, std::vector<PromptRende
             const bool next_tool = i + 1 < messages->arr.size() && chat_role(messages->arr[i + 1]) == "tool";
             if (!prev_tool) append_prompt_text(parts, "<|im_start|>user");
             append_prompt_text(parts, "\n<tool_response>\n");
-            append_prompt_text(parts, chat_content_text(message));
+            const std::string tool_content = chat_content_text(message);
+            append_prompt_text(parts, tool_format == ToolCallPromptFormat::NativeXml
+                ? trim_ascii_ws_copy(tool_content) : tool_content);
             append_prompt_text(parts, "\n</tool_response>");
             if (!next_tool) append_prompt_text(parts, "<|im_end|>\n");
             continue;
@@ -182,11 +335,16 @@ inline bool render_qwen_chat_prompt(const JsonVal& root, std::vector<PromptRende
                     while (!content.empty() && content.front() == '\n') content.erase(0, 1);
                 }
             }
+            if (tool_format == ToolCallPromptFormat::NativeXml) {
+                reasoning = trim_ascii_ws_copy(reasoning);
+                content = trim_ascii_ws_copy(content);
+            }
             if (!reasoning.empty()) {
                 append_prompt_text(parts, "<think>\n" + trim_newlines_copy(reasoning) + "\n</think>\n\n");
             }
             append_prompt_text(parts, content);
-            append_historical_tool_calls(message, parts, !content.empty());
+            const bool has_tool_content = !content.empty();
+            append_historical_tool_calls(message, parts, has_tool_content, tool_format);
             append_prompt_text(parts, "<|im_end|>\n");
             continue;
         }
@@ -219,21 +377,126 @@ struct ChatOutputEvent {
     ParsedToolCall tool;
 };
 
-inline std::string trim_ascii_ws_copy(const std::string& text) {
-    size_t begin = 0;
-    while (begin < text.size() && (text[begin] == ' ' || text[begin] == '\t' || text[begin] == '\r' || text[begin] == '\n')) ++begin;
-    size_t end = text.size();
-    while (end > begin && (text[end - 1] == ' ' || text[end - 1] == '\t' || text[end - 1] == '\r' || text[end - 1] == '\n')) --end;
-    return text.substr(begin, end - begin);
+inline const JsonVal* find_tool_parameters_schema(const JsonVal* tools, const std::string& name) {
+    if (!tools || tools->type != JsonVal::Array) return nullptr;
+    for (const JsonVal& tool : tools->arr) {
+        const JsonVal* function = tool.get("function");
+        const JsonVal* source = (function && function->type == JsonVal::Object) ? function : &tool;
+        const JsonVal* tool_name = source->get("name");
+        if (!tool_name || tool_name->type != JsonVal::String || tool_name->sval != name) continue;
+        const JsonVal* parameters = source->get("parameters");
+        return parameters && parameters->type == JsonVal::Object ? parameters : nullptr;
+    }
+    return nullptr;
 }
 
-inline bool parse_tool_call_payload(const std::string& raw, size_t index, ParsedToolCall& out) {
+inline std::string xml_parameter_schema_type(const JsonVal* tools, const std::string& tool_name,
+                                             const std::string& parameter_name) {
+    const JsonVal* parameters = find_tool_parameters_schema(tools, tool_name);
+    if (!parameters) return {};
+    const JsonVal* properties = parameters->get("properties");
+    if (!properties || properties->type != JsonVal::Object) return {};
+    const JsonVal* property = properties->get(parameter_name.c_str());
+    if (!property || property->type != JsonVal::Object) return {};
+    const JsonVal* type = property->get("type");
+    return type && type->type == JsonVal::String ? type->sval : std::string();
+}
+
+inline bool schema_type_needs_json_parse(const std::string& type) {
+    return type == "number" || type == "integer" || type == "boolean" ||
+           type == "object" || type == "array";
+}
+
+inline JsonVal xml_parameter_json_value(const std::string& value, const std::string& schema_type) {
+    if (schema_type_needs_json_parse(schema_type)) {
+        JsonVal parsed;
+        if (parse_json_document(value, parsed)) return parsed;
+    }
+    JsonVal out;
+    out.type = JsonVal::String;
+    out.sval = value;
+    return out;
+}
+
+inline void set_json_object_member(JsonVal& object, const std::string& key, JsonVal value) {
+    object.type = JsonVal::Object;
+    for (size_t i = 0; i < object.obj_keys.size(); ++i) {
+        if (object.obj_keys[i] == key) {
+            object.obj_vals[i] = std::move(value);
+            return;
+        }
+    }
+    object.obj_keys.push_back(key);
+    object.obj_vals.push_back(std::move(value));
+}
+
+inline bool xml_consume(const std::string& text, size_t& pos, const std::string& literal) {
+    if (text.compare(pos, literal.size(), literal) != 0) return false;
+    pos += literal.size();
+    return true;
+}
+
+inline void xml_skip_ws(const std::string& text, size_t& pos) {
+    while (pos < text.size() &&
+           (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\r' || text[pos] == '\n')) {
+        ++pos;
+    }
+}
+
+inline std::string trim_one_outer_newline_copy(std::string value) {
+    if (value.rfind("\r\n", 0) == 0) value.erase(0, 2);
+    else if (!value.empty() && value.front() == '\n') value.erase(0, 1);
+    if (value.size() >= 2 && value.compare(value.size() - 2, 2, "\r\n") == 0) {
+        value.resize(value.size() - 2);
+    } else if (!value.empty() && value.back() == '\n') value.pop_back();
+    return value;
+}
+
+inline bool parse_xml_tool_call_payload(const std::string& trimmed, size_t index,
+                                        const JsonVal* tools, ParsedToolCall& out) {
+    size_t pos = 0;
+    if (!xml_consume(trimmed, pos, "<function=")) return false;
+    const size_t name_end = trimmed.find('>', pos);
+    if (name_end == std::string::npos) return false;
+    const std::string name = trimmed.substr(pos, name_end - pos);
+    if (name.empty()) return false;
+    pos = name_end + 1;
+
+    JsonVal arguments;
+    arguments.type = JsonVal::Object;
+    while (true) {
+        xml_skip_ws(trimmed, pos);
+        if (xml_consume(trimmed, pos, "</function>")) {
+            xml_skip_ws(trimmed, pos);
+            if (pos != trimmed.size()) return false;
+            out.index = index;
+            out.name = name;
+            out.arguments = json_canonical(arguments);
+            return true;
+        }
+        if (!xml_consume(trimmed, pos, "<parameter=")) return false;
+        const size_t key_end = trimmed.find('>', pos);
+        if (key_end == std::string::npos) return false;
+        const std::string key = trimmed.substr(pos, key_end - pos);
+        if (key.empty()) return false;
+        pos = key_end + 1;
+        const size_t value_end = trimmed.find("</parameter>", pos);
+        if (value_end == std::string::npos) return false;
+        const std::string value = trim_one_outer_newline_copy(trimmed.substr(pos, value_end - pos));
+        pos = value_end + std::string("</parameter>").size();
+        const std::string schema_type = xml_parameter_schema_type(tools, name, key);
+        set_json_object_member(arguments, key, xml_parameter_json_value(value, schema_type));
+    }
+}
+
+inline bool parse_tool_call_payload(const std::string& raw, size_t index, ParsedToolCall& out,
+                                    const JsonVal* tools = nullptr) {
     const std::string trimmed = trim_ascii_ws_copy(raw);
+    if (!trimmed.empty() && trimmed.front() == '<') {
+        return parse_xml_tool_call_payload(trimmed, index, tools, out);
+    }
     JsonVal root;
-    JsonParser parser{trimmed.data(), trimmed.data() + trimmed.size()};
-    if (!parser.parse_value(root) || root.type != JsonVal::Object) return false;
-    parser.skip_ws();
-    if (parser.p != parser.end) return false;
+    if (!parse_json_document(trimmed, root) || root.type != JsonVal::Object) return false;
     const JsonVal* name = root.get("name");
     if (!name || name->type != JsonVal::String || name->sval.empty()) return false;
     out.index = index;
@@ -248,6 +511,12 @@ inline bool parse_tool_call_payload(const std::string& raw, size_t index, Parsed
 
 class ChatMarkupParser {
 public:
+    explicit ChatMarkupParser(const JsonVal* tools = nullptr) : tools_(tools) {}
+
+    void set_tools(const JsonVal* tools) {
+        tools_ = tools;
+    }
+
     void feed(const std::string& piece, std::vector<ChatOutputEvent>& events) {
         for (char c : piece) process_char(c, events);
         flush_text(events);
@@ -288,6 +557,7 @@ private:
     std::string normal_ws_;
     std::string think_buf_;
     std::string tool_raw_;
+    const JsonVal* tools_ = nullptr;
     size_t next_tool_index_ = 0;
     bool emitted_tool_ = false;
     bool suppress_ws_after_think_ = false;
@@ -407,7 +677,7 @@ private:
             look_.clear();
             flush_text(events);
             ParsedToolCall parsed;
-            if (parse_tool_call_payload(tool_raw_, next_tool_index_, parsed)) {
+            if (parse_tool_call_payload(tool_raw_, next_tool_index_, parsed, tools_)) {
                 events.push_back({ChatOutputEvent::ToolCall, {}, parsed});
                 ++next_tool_index_;
                 emitted_tool_ = true;
@@ -429,8 +699,8 @@ struct ParsedChatOutput {
     std::vector<ParsedToolCall> tool_calls;
 };
 
-inline ParsedChatOutput parse_chat_output(const std::string& text) {
-    ChatMarkupParser parser;
+inline ParsedChatOutput parse_chat_output(const std::string& text, const JsonVal* tools = nullptr) {
+    ChatMarkupParser parser(tools);
     std::vector<ChatOutputEvent> events;
     parser.feed(text, events);
     parser.finish(events);
