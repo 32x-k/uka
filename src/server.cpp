@@ -26,6 +26,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace uka {
@@ -180,8 +181,10 @@ size_t inline_image_base64_payload_pos(const std::string& url) {
 }
 
 volatile sig_atomic_t g_stop_server = 0;
+volatile sig_atomic_t g_stop_signal = 0;
 
-void handle_stop_signal(int) {
+void handle_stop_signal(int signo) {
+    g_stop_signal = signo;
     g_stop_server = 1;
 }
 
@@ -411,22 +414,48 @@ public:
         worker_ = std::thread([this] { run(); });
     }
 
-    void stop() {
+    void request_stop() {
         {
             std::lock_guard<std::mutex> lock(mu_);
             if (stopped_) return;
             stopped_ = true;
         }
+        cancel_tracked_jobs();
         cv_.notify_all();
+    }
+
+    void stop() {
+        request_stop();
         if (worker_.joinable()) worker_.join();
+    }
+
+    bool stop_for(std::chrono::milliseconds timeout) {
+        request_stop();
+        bool finished = false;
+        {
+            std::unique_lock<std::mutex> lock(mu_);
+            finished = worker_done_cv_.wait_for(lock, timeout, [&] { return worker_done_; });
+        }
+        if (finished && worker_.joinable()) worker_.join();
+        return finished;
     }
 
     void submit(const JobPtr& job) {
         job->scheduler_accounted.store(true);
         jobs_in_system_.fetch_add(1);
         {
+            std::lock_guard<std::mutex> lock(tracked_mu_);
+            tracked_jobs_.insert(job);
+        }
+        bool reject = false;
+        {
             std::lock_guard<std::mutex> lock(mu_);
-            pending_.push_back(job);
+            if (stopped_) reject = true;
+            else pending_.push_back(job);
+        }
+        if (reject) {
+            discard_job(job);
+            return;
         }
         cv_.notify_one();
     }
@@ -452,8 +481,12 @@ private:
     std::thread worker_;
     std::mutex mu_;
     std::condition_variable cv_;
+    std::condition_variable worker_done_cv_;
     std::deque<JobPtr> pending_;
     bool stopped_ = false;
+    bool worker_done_ = false;
+    std::mutex tracked_mu_;
+    std::unordered_set<JobPtr> tracked_jobs_;
     std::atomic<int> jobs_in_system_{0};
     bool cache_clear_active_ = false;
     bool cache_clear_done_ = false;
@@ -532,7 +565,27 @@ private:
     }
 
     void release_job(const JobPtr& job) {
+        {
+            std::lock_guard<std::mutex> lock(tracked_mu_);
+            tracked_jobs_.erase(job);
+        }
         if (job->scheduler_accounted.exchange(false)) jobs_in_system_.fetch_sub(1);
+    }
+
+    void discard_job(const JobPtr& job) {
+        cancel_stream_job(job);
+        mark_done(job);
+        release_job(job);
+    }
+
+    void cancel_tracked_jobs() {
+        std::vector<JobPtr> jobs;
+        {
+            std::lock_guard<std::mutex> lock(tracked_mu_);
+            jobs.reserve(tracked_jobs_.size());
+            for (const auto& job : tracked_jobs_) jobs.push_back(job);
+        }
+        for (const auto& job : jobs) cancel_stream_job(job);
     }
 
     bool cache_clear_requested() {
@@ -1102,15 +1155,40 @@ private:
         }
     }
 
+    bool shutdown_requested() {
+        std::lock_guard<std::mutex> lock(mu_);
+        return stopped_;
+    }
+
+    void drain_for_shutdown() {
+        if (single_) {
+            cancel_job(single_);
+            finish_job(single_);
+            single_.reset();
+        }
+        for (auto& job : batch_) {
+            if (!job) continue;
+            cancel_job(job);
+            finish_job(job);
+            job.reset();
+        }
+        batch_mode_ = false;
+
+        std::deque<JobPtr> pending;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            pending.swap(pending_);
+        }
+        for (const auto& job : pending) discard_job(job);
+    }
+
     void run() {
-        while (true) {
+        while (!shutdown_requested()) {
             {
                 std::unique_lock<std::mutex> lock(mu_);
-                if (stopped_) return;
                 if (!single_ && !batch_mode_ && pending_.empty() && !cache_clear_active_) {
                     cv_.wait_for(lock, std::chrono::milliseconds(50));
-                    if (stopped_) return;
-                    if (pending_.empty() && !cache_clear_active_) continue;
+                    continue;
                 }
             }
 
@@ -1122,7 +1200,15 @@ private:
             if (!single_ && !batch_mode_) {
                 JobPtr job = pop_pending();
                 if (!job) continue;
+                if (job->canceled) {
+                    discard_job(job);
+                    continue;
+                }
                 if (!prepare_and_prefill(job)) continue;
+                if (shutdown_requested()) {
+                    discard_job(job);
+                    continue;
+                }
                 if (batch_compatible(*job) && have_batchable_pending()) {
                     const int slot = free_batch_slot();
                     if (slot >= 0 && seed_current_job(job, slot)) {
@@ -1157,6 +1243,13 @@ private:
                 continue;
             }
         }
+
+        drain_for_shutdown();
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            worker_done_ = true;
+        }
+        worker_done_cv_.notify_all();
     }
 };
 
@@ -1349,6 +1442,7 @@ void handle_connection(int cfd, EngineScheduler& scheduler, const ServerConfig& 
 
 int run_http_server(UkaEngine& engine, const ServerConfig& cfg) {
     g_stop_server = 0;
+    g_stop_signal = 0;
     ::signal(SIGPIPE, SIG_IGN);
     ::signal(SIGINT, handle_stop_signal);
     ::signal(SIGTERM, handle_stop_signal);
@@ -1421,8 +1515,24 @@ int run_http_server(UkaEngine& engine, const ServerConfig& cfg) {
         }).detach();
     }
 
-    scheduler.stop();
     ::close(srv_fd);
+    const int stop_signal = g_stop_signal;
+    const bool fast_shutdown = stop_signal == SIGTERM;
+    bool scheduler_stopped = true;
+    if (fast_shutdown) {
+        scheduler_stopped = scheduler.stop_for(std::chrono::seconds(2));
+    } else {
+        scheduler.stop();
+    }
+
+    std::fprintf(stderr, "[uka-server] Shutdown complete (signal=%s, scheduler=%s)\n",
+                 stop_signal == SIGTERM ? "SIGTERM" : stop_signal == SIGINT ? "SIGINT" : "unknown",
+                 scheduler_stopped ? "stopped" : "still-draining");
+    std::fflush(stderr);
+    if (fast_shutdown) {
+        std::fflush(nullptr);
+        ::_exit(0);
+    }
     return 0;
 }
 

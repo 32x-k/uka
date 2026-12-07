@@ -638,7 +638,7 @@ if(Python3_Interpreter_FOUND)
     endif()
 
     if(UKA_TEST_SERVER_TOKENIZER_GGUF OR UKA_TEST_TOKENIZER_GGUF)
-        foreach(test IN ITEMS test_server_cpu test_server_batch_cpu test_server_cache_observer_cpu test_server_tools_cpu test_translate_sidecar_cpu test_server_security_cpu test_server_sse_keepalive_cpu)
+        foreach(test IN ITEMS test_server_cpu test_server_batch_cpu test_server_cache_observer_cpu test_server_tools_cpu test_translate_sidecar_cpu test_server_security_cpu test_server_sse_keepalive_cpu test_server_shutdown_cpu)
             uka_add_test(${test} cpu-integration "${Python3_EXECUTABLE}"
                          "${CMAKE_CURRENT_SOURCE_DIR}/scripts/${test}.py"
                          $<TARGET_FILE:uka-server-cpu-fixture> "${server_tokenizer_fixture}")
