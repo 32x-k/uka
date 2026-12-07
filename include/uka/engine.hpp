@@ -591,6 +591,9 @@ private:
     std::vector<SparseGraphNodes> pre_sparse_nodes_;
     hipEvent_t ev_primary_ = nullptr;
     hipEvent_t ev_helper_  = nullptr;
+    hipEvent_t ev_tree_build_ = nullptr;
+    hipEvent_t ev_tree_hot_   = nullptr;
+    hipEvent_t ev_tree_cold_  = nullptr;
     // EXL3 prefill GPU-MoE sync: router-done (host readback), gather-done
     // (primary->helper), cold-done (helper->primary). With the ASAP dual
     // micro-batch pipeline each micro-batch owns slot [mb] so a deferred

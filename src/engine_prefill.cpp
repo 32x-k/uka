@@ -214,8 +214,9 @@ bool UkaEngine::ensure_prefill_scratch(int max_T, std::string& err) {
                    !alloc_tmp(S.moe_exp, n_exp) ||
                    !alloc_tmp(S.dev_hot, n_exp) ||
                    !alloc_tmp(S.dev_exp, n_exp) ||
-                   !alloc_tmp(S.moe_scratch, n_exp + size_t(max_T) +
-                                           17 * n_exp + max_pairs)))) {
+                   !alloc_tmp(S.moe_scratch, std::max(
+                       n_exp + size_t(max_T) + 17 * n_exp + max_pairs,
+                       size_t(n_exp) * 32 + 7 * max_pairs + 8))))) {
         free_prefill_scratch();
         return false;
     }

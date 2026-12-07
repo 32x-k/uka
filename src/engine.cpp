@@ -62,7 +62,15 @@ void UkaEngine::destroy_graphs() {
         hipEventDestroy(ev_primary_);
         ev_primary_ = nullptr;
     }
-    if ((ev_helper_ || m1_cold_graph_) && rt_.has_helper()) {
+    if (ev_tree_build_) {
+        hipEventDestroy(ev_tree_build_);
+        ev_tree_build_ = nullptr;
+    }
+    if (ev_tree_hot_) {
+        hipEventDestroy(ev_tree_hot_);
+        ev_tree_hot_ = nullptr;
+    }
+    if ((ev_helper_ || ev_tree_cold_ || m1_cold_graph_) && rt_.has_helper()) {
         hipSetDevice(rt_.helper().id);
         if (m1_cold_graph_) {
             hipGraphExecDestroy(m1_cold_graph_);
@@ -71,6 +79,10 @@ void UkaEngine::destroy_graphs() {
         if (ev_helper_) {
             hipEventDestroy(ev_helper_);
             ev_helper_ = nullptr;
+        }
+        if (ev_tree_cold_) {
+            hipEventDestroy(ev_tree_cold_);
+            ev_tree_cold_ = nullptr;
         }
         hipSetDevice(rt_.primary().id);
     }

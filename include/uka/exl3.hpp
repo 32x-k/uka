@@ -164,12 +164,44 @@ hipError_t launch_exl3_moe_grouped_gate_up_swiglu(
     const Exl3Expert *experts, const int32_t *off, const int32_t *tok,
     const int32_t *grp, const int32_t *splits, int groups, int pairs,
     int splits_max, int ffn, const _Float16 *x, _Float16 *scratch,
-    hipStream_t stream = nullptr, int max_rows = 32, bool low_rates_only = false);
+    hipStream_t stream = nullptr, int max_rows = 32, bool low_rates_only = false,
+    const int32_t *device_group_count = nullptr, const int32_t *device_pair_count = nullptr);
 hipError_t launch_exl3_moe_grouped_down_weighted(
     const Exl3Expert *experts, const int32_t *off, const int32_t *grp,
     const int32_t *splits, int groups, int pairs, int splits_max, int hidden,
     const _Float16 *scratch, const int32_t *tpair, const float *trw, int T,
-    int k_used, float *y, hipStream_t stream = nullptr, bool low_rates_only = false);
+    int k_used, float *y, hipStream_t stream = nullptr, bool low_rates_only = false,
+    const int32_t *device_group_count = nullptr);
+
+// Device-side low-batch tree MoE routing metadata build. The kernel reproduces
+// the host bucketer's integer metadata exactly: bucket order is first-seen in
+// (token, router-slot) order, each bucket is traversed in reverse insertion
+// order, and groups contain at most 32 rows. counts is written both to
+// counts_device (for primary-device consumers) and counts_pinned (for the
+// helper through zero-copy pinned memory).
+static constexpr int kExl3TreeMoeMaxK = 16;
+enum Exl3TreeMoeCountIndex {
+  kExl3TreeMoeHotGroups = 0,
+  kExl3TreeMoeHotPairs = 1,
+  kExl3TreeMoeColdGroups = 2,
+  kExl3TreeMoeColdPairs = 3,
+  kExl3TreeMoeCountInts = 8,
+};
+struct Exl3TreeMoeSplits {
+  int32_t split_class[kExl3TreeMoeMaxK];
+  int32_t gu[kExl3TreeMoeMaxK];
+  int32_t down[kExl3TreeMoeMaxK];
+};
+hipError_t launch_exl3_tree_moe_group_build(
+    const int32_t *rids, int T, int k_used, int n_exp,
+    const int32_t *hot_slot, const Exl3Expert *experts,
+    Exl3TreeMoeSplits splits, int max_pairs,
+    Exl3Expert *hot_e, int32_t *hot_off, int32_t *hot_tok,
+    int32_t *hot_grp, int32_t *hot_sgu, int32_t *hot_sdn, int32_t *hot_tpair,
+    Exl3Expert *cold_e, int32_t *cold_off, int32_t *cold_tok,
+    int32_t *cold_grp, int32_t *cold_sgu, int32_t *cold_sdn, int32_t *cold_tpair,
+    int32_t *flags, int32_t *counts_device, int32_t *counts_pinned,
+    int32_t *scratch, int scratch_ints, hipStream_t stream);
 // Prefill MoE gather/scatter (slot convention: cold pairs [0,pc) then hot
 // pairs [pc,P); both buffers indexed by slot). gather copies x rows
 // x[pair_src[p]] into cold_x (pinned, 8060S-visible) or hot_x (VRAM);
@@ -292,4 +324,5 @@ hipError_t launch_exl3_moe_meta_build(
 // Must be called before HIP graph capture so no allocation can ever move a
 // pointer baked into captured kernel arguments.
 void exl3_moe_reserve(size_t floats);
+void exl3_moe_reserve2(size_t floats);
 } // namespace uka

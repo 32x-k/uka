@@ -423,9 +423,12 @@ void UkaEngine::build_graphs() {
     destroy_graphs();
     hipSetDevice(rt_.primary().id);
     hipEventCreateWithFlags(&ev_primary_, hipEventDisableTiming);
+    hipEventCreateWithFlags(&ev_tree_build_, hipEventDisableTiming);
+    hipEventCreateWithFlags(&ev_tree_hot_, hipEventDisableTiming);
     if (rt_.has_helper()) {
         hipSetDevice(rt_.helper().id);
         hipEventCreateWithFlags(&ev_helper_, hipEventDisableTiming);
+        hipEventCreateWithFlags(&ev_tree_cold_, hipEventDisableTiming);
         hipSetDevice(rt_.primary().id);
     }
     if (std::getenv("UKA_NO_GRAPH") != nullptr) return;

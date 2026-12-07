@@ -1129,8 +1129,11 @@ __global__ void moe_down_reduce(const float *part, const float *router,
 template <int MaxRows, bool Tuned, bool LowRatesOnly>
 __global__ void gmoe_prep(const Exl3Expert *experts, const int *off,
                           const int *gsplits, const int *tok, const half *x,
-                          float *gu, int pairs, int ffn) {
+                          float *gu, int pairs, int ffn,
+                          const int *device_group_count = nullptr) {
   const int g = blockIdx.y;
+  if (device_group_count && g >= *device_group_count)
+    return;
   Exl3Matrix w = (blockIdx.z & 1) ? experts[g].up : experts[g].gate;
   const int sp = gsplits[g];
   const int split = blockIdx.z >> 1;
@@ -1156,11 +1159,13 @@ __global__ void gmoe_prep(const Exl3Expert *experts, const int *off,
 // Hadamards + svh scales, silu(gate)*up, then rotate into the down domain.
 __global__ void gmoe_swiglu(const Exl3Expert *experts, const int *grp,
                             const int *gsplits, int pairs, int ffn,
-                            const float *gu, half *scratch) {
+                            const float *gu, half *scratch,
+                            const int *device_pair_count = nullptr) {
   int lane = threadIdx.x % 32;
   int tiles = ffn / 128;
   int tile = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
-  if (tile >= pairs * tiles)
+  const int live_pairs = device_pair_count ? *device_pair_count : pairs;
+  if (tile >= live_pairs * tiles)
     return;
   int p = tile / tiles, t = tile % tiles;
   auto &w = experts[grp[p]];
@@ -1198,8 +1203,11 @@ __global__ void gmoe_swiglu(const Exl3Expert *experts, const int *grp,
 template <int MaxRows, bool Tuned, bool LowRatesOnly>
 __global__ void gmoe_down_part(const Exl3Expert *experts, const int *off,
                                const int *gsplits, const half *scratch,
-                               float *part, int pairs, int hidden) {
+                               float *part, int pairs, int hidden,
+                               const int *device_group_count = nullptr) {
   const int g = blockIdx.y;
+  if (device_group_count && g >= *device_group_count)
+    return;
   Exl3Matrix w = experts[g].down;
   const int sp = gsplits[g];
   const int z = blockIdx.z;
@@ -1258,6 +1266,142 @@ __global__ void gmoe_down_reduce(const float *part, const int *tpair,
       acc += w * part[(size_t(s) * pairs + p) * hidden + col];
   }
   y[size_t(t) * hidden + col] = acc;
+}
+
+__global__ void tree_moe_group_build(
+    const int32_t *__restrict__ rids, int T, int k_used, int n_exp,
+    const int32_t *__restrict__ hot_slot, const Exl3Expert *__restrict__ experts,
+    Exl3TreeMoeSplits splits, int max_pairs,
+    Exl3Expert *__restrict__ hot_e, int32_t *__restrict__ hot_off,
+    int32_t *__restrict__ hot_tok, int32_t *__restrict__ hot_grp,
+    int32_t *__restrict__ hot_sgu, int32_t *__restrict__ hot_sdn,
+    int32_t *__restrict__ hot_tpair,
+    Exl3Expert *__restrict__ cold_e, int32_t *__restrict__ cold_off,
+    int32_t *__restrict__ cold_tok, int32_t *__restrict__ cold_grp,
+    int32_t *__restrict__ cold_sgu, int32_t *__restrict__ cold_sdn,
+    int32_t *__restrict__ cold_tpair,
+    int32_t *__restrict__ flags, int32_t *__restrict__ counts_device,
+    int32_t *__restrict__ counts_pinned, int32_t *__restrict__ scratch) {
+  int32_t *b_head = scratch;
+  int32_t *b_active = b_head + size_t(n_exp) * 32;
+  int32_t *b_next = b_active + max_pairs;
+  int32_t *b_tok = b_next + max_pairs;
+  int32_t *b_jdx = b_tok + max_pairs;
+  int32_t *a_len = b_jdx + max_pairs;
+  int32_t *a_pair = a_len + max_pairs;
+  int32_t *a_group = a_pair + max_pairs;
+  __shared__ int sh_nact;
+
+  for (int i = threadIdx.x; i < n_exp * 32; i += blockDim.x) b_head[i] = -1;
+  const int npicks = T * k_used;
+  for (int i = threadIdx.x; i < npicks; i += blockDim.x) {
+    hot_tpair[i] = -1;
+    cold_tpair[i] = -1;
+  }
+  __syncthreads();
+
+  if (threadIdx.x == 0) {
+    int tok_hot[kExl3TreeMoeMaxK], tok_cold[kExl3TreeMoeMaxK];
+    for (int t = 0; t < T; ++t) {
+      int kh = 0, kc = 0;
+      for (int j = 0; j < k_used; ++j) {
+        const int eid = rids[t * k_used + j];
+        if (unsigned(eid) < unsigned(n_exp)) {
+          if (hot_slot[eid] >= 0) ++kh;
+          else ++kc;
+        }
+      }
+      tok_hot[t] = kh;
+      tok_cold[t] = kc;
+      flags[t] = (kh ? 1 : 0) | (kc ? 2 : 0);
+    }
+
+    int n_act = 0, n_p = 0;
+    for (int t = 0; t < T; ++t) {
+      for (int j = 0; j < k_used; ++j) {
+        const int eid = rids[t * k_used + j];
+        if (unsigned(eid) >= unsigned(n_exp)) continue;
+        const bool hot = hot_slot[eid] >= 0;
+        const int cnt = hot ? tok_hot[t] : tok_cold[t];
+        const int key = (eid << 5) | (hot ? 16 : 0) | splits.split_class[cnt];
+        if (b_head[key] < 0) b_active[n_act++] = key;
+        b_tok[n_p] = t;
+        b_jdx[n_p] = j;
+        b_next[n_p] = b_head[key];
+        b_head[key] = n_p++;
+      }
+    }
+
+    int hg = 0, hp = 0, cg = 0, cp = 0;
+    for (int ai = 0; ai < n_act; ++ai) {
+      const int key = b_active[ai];
+      int len = 0;
+      for (int idx = b_head[key]; idx >= 0; idx = b_next[idx]) ++len;
+      const int groups = (len + 31) / 32;
+      a_len[ai] = len;
+      if ((key >> 4) & 1) {
+        a_pair[ai] = hp;
+        a_group[ai] = hg;
+        hp += len;
+        hg += groups;
+      } else {
+        a_pair[ai] = cp;
+        a_group[ai] = cg;
+        cp += len;
+        cg += groups;
+      }
+    }
+    hot_off[0] = 0;
+    cold_off[0] = 0;
+    for (int i = 0; i < kExl3TreeMoeCountInts; ++i) {
+      counts_device[i] = 0;
+      counts_pinned[i] = 0;
+    }
+    counts_device[kExl3TreeMoeHotGroups] = hg;
+    counts_device[kExl3TreeMoeHotPairs] = hp;
+    counts_device[kExl3TreeMoeColdGroups] = cg;
+    counts_device[kExl3TreeMoeColdPairs] = cp;
+    counts_pinned[kExl3TreeMoeHotGroups] = hg;
+    counts_pinned[kExl3TreeMoeHotPairs] = hp;
+    counts_pinned[kExl3TreeMoeColdGroups] = cg;
+    counts_pinned[kExl3TreeMoeColdPairs] = cp;
+    sh_nact = n_act;
+  }
+  __syncthreads();
+
+  for (int ai = threadIdx.x; ai < sh_nact; ai += blockDim.x) {
+    const int key = b_active[ai];
+    const bool hot = (key >> 4) & 1;
+    const int eid = key >> 5;
+    const int cnt = key & 15;
+    const int sgu = splits.gu[cnt];
+    const int sdn = splits.down[cnt];
+    Exl3Expert *ge = hot ? hot_e : cold_e;
+    int32_t *goff = hot ? hot_off : cold_off;
+    int32_t *gtok = hot ? hot_tok : cold_tok;
+    int32_t *ggrp = hot ? hot_grp : cold_grp;
+    int32_t *gsgu = hot ? hot_sgu : cold_sgu;
+    int32_t *gsdn = hot ? hot_sdn : cold_sdn;
+    int32_t *tpair = hot ? hot_tpair : cold_tpair;
+    int idx = b_head[key];
+    int g = a_group[ai];
+    int p = a_pair[ai];
+    while (idx >= 0) {
+      ge[g] = experts[eid];
+      gsgu[g] = sgu;
+      gsdn[g] = sdn;
+      for (int r = 0; r < 32 && idx >= 0; ++r) {
+        const int t = b_tok[idx];
+        gtok[p] = t;
+        ggrp[p] = g;
+        tpair[t * k_used + b_jdx[idx]] = p;
+        ++p;
+        idx = b_next[idx];
+      }
+      goff[g + 1] = p;
+      ++g;
+    }
+  }
 }
 
 template <class F> void dispatch_rate(int bits_x2, F f) {
@@ -1705,6 +1849,33 @@ hipError_t launch(bool multi, Exl3Matrix w, const half *x, float *y,
   return hipGetLastError();
 }
 } // namespace
+hipError_t launch_exl3_tree_moe_group_build(
+    const int32_t *rids, int T, int k_used, int n_exp,
+    const int32_t *hot_slot, const Exl3Expert *experts,
+    Exl3TreeMoeSplits splits, int max_pairs,
+    Exl3Expert *hot_e, int32_t *hot_off, int32_t *hot_tok,
+    int32_t *hot_grp, int32_t *hot_sgu, int32_t *hot_sdn, int32_t *hot_tpair,
+    Exl3Expert *cold_e, int32_t *cold_off, int32_t *cold_tok,
+    int32_t *cold_grp, int32_t *cold_sgu, int32_t *cold_sdn, int32_t *cold_tpair,
+    int32_t *flags, int32_t *counts_device, int32_t *counts_pinned,
+    int32_t *scratch, int scratch_ints, hipStream_t stream) {
+  if (!rids || !hot_slot || !experts || !hot_e || !hot_off || !hot_tok ||
+      !hot_grp || !hot_sgu || !hot_sdn || !hot_tpair || !cold_e || !cold_off ||
+      !cold_tok || !cold_grp || !cold_sgu || !cold_sdn || !cold_tpair ||
+      !flags || !counts_device || !counts_pinned || !scratch || T <= 0 ||
+      T > kExl3TreeMoeMaxK || k_used <= 0 || k_used > kExl3TreeMoeMaxK ||
+      n_exp <= 0 || max_pairs < T * k_used)
+    return hipErrorInvalidValue;
+  const int need = n_exp * 32 + 7 * max_pairs;
+  if (scratch_ints < need) return hipErrorInvalidValue;
+  tree_moe_group_build<<<1, 128, 0, stream>>>(
+      rids, T, k_used, n_exp, hot_slot, experts, splits, max_pairs,
+      hot_e, hot_off, hot_tok, hot_grp, hot_sgu, hot_sdn, hot_tpair,
+      cold_e, cold_off, cold_tok, cold_grp, cold_sgu, cold_sdn, cold_tpair,
+      flags, counts_device, counts_pinned, scratch);
+  return hipGetLastError();
+}
+
 static __global__ void embed_bf16(const uint16_t* row, float* residual, int hidden) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < hidden) residual[blockIdx.y * hidden + i] = __builtin_bit_cast(float, uint32_t(row[i]) << 16);
@@ -1932,17 +2103,18 @@ hipError_t launch_exl3_moe_grouped_gate_up_swiglu(
     const Exl3Expert *experts, const int32_t *off, const int32_t *tok,
     const int32_t *grp, const int32_t *splits, int groups, int pairs,
     int splits_max, int ffn, const _Float16 *x, _Float16 *scratch,
-    hipStream_t stream, int max_rows, bool low_rates_only) {
+    hipStream_t stream, int max_rows, bool low_rates_only,
+    const int32_t *device_group_count, const int32_t *device_pair_count) {
   if (!experts || !off || !tok || !grp || !splits || groups <= 0 || pairs <= 0 ||
       max_rows <= 0 || splits_max <= 0 || ffn <= 0 || ffn % 128 || !x || !scratch)
     return hipErrorInvalidValue;
-  float *gu = moe_buffer(2 * size_t(splits_max) * pairs * ffn);
+  float *gu = moe_buffer2(2 * size_t(splits_max) * pairs * ffn);
   if (!gu)
     return hipErrorMemoryAllocation;
   auto launch = [&]<bool Tuned, int Rows, bool LowRatesOnly>() {
     gmoe_prep<Rows, Tuned, LowRatesOnly><<<dim3(ffn / 128, groups, 2 * splits_max), 1024, 0, stream>>>(
       experts, off, splits, tok, reinterpret_cast<const half *>(x), gu, pairs,
-      ffn);
+      ffn, device_group_count);
   };
   auto dispatch = [&]<bool Tuned, bool LowRatesOnly>() {
     if (max_rows <= 4) launch.template operator()<Tuned, 4, LowRatesOnly>();
@@ -1957,25 +2129,27 @@ hipError_t launch_exl3_moe_grouped_gate_up_swiglu(
   else dispatch_tuning.template operator()<false>();
   int tiles = pairs * (ffn / 128);
   gmoe_swiglu<<<(tiles + 7) / 8, 256, 0, stream>>>(
-      experts, grp, splits, pairs, ffn, gu, reinterpret_cast<half *>(scratch));
+      experts, grp, splits, pairs, ffn, gu, reinterpret_cast<half *>(scratch),
+      device_pair_count);
   return hipGetLastError();
 }
 hipError_t launch_exl3_moe_grouped_down_weighted(
     const Exl3Expert *experts, const int32_t *off, const int32_t *grp,
     const int32_t *splits, int groups, int pairs, int splits_max, int hidden,
     const _Float16 *scratch, const int32_t *tpair, const float *trw, int T,
-    int k_used, float *y, hipStream_t stream, bool low_rates_only) {
+    int k_used, float *y, hipStream_t stream, bool low_rates_only,
+    const int32_t *device_group_count) {
   if (!experts || !off || !grp || !splits || groups <= 0 || pairs <= 0 ||
       splits_max <= 0 || hidden <= 0 || hidden % 128 || !scratch || !tpair ||
       !trw || !y || T <= 0 || k_used <= 0)
     return hipErrorInvalidValue;
-  float *part = moe_buffer(size_t(splits_max) * pairs * hidden);
+  float *part = moe_buffer2(size_t(splits_max) * pairs * hidden);
   if (!part)
     return hipErrorMemoryAllocation;
   auto launch = [&]<bool Tuned, int Rows, bool LowRatesOnly>() {
     gmoe_down_part<Rows, Tuned, LowRatesOnly><<<dim3(hidden / 128, groups, splits_max), 1024, 0, stream>>>(
       experts, off, splits, reinterpret_cast<const half *>(scratch), part,
-      pairs, hidden);
+      pairs, hidden, device_group_count);
   };
   auto dispatch = [&]<bool Tuned, bool LowRatesOnly>() {
     if (T <= 4) launch.template operator()<Tuned, 4, LowRatesOnly>();
@@ -3463,6 +3637,7 @@ hipError_t launch_exl3_moe_meta_build(
 // inside capture (or after pointers were baked into captured kernels) would
 // leave graphs replaying into a stale/moved allocation.
 void exl3_moe_reserve(size_t floats) { (void)moe_buffer(floats); }
+void exl3_moe_reserve2(size_t floats) { (void)moe_buffer2(floats); }
 
 // Fused LM-head + exact argmax (greedy): the logits are never materialized.
 // Emits per-(128-col tile, token) (value, index) partials from the fused<>

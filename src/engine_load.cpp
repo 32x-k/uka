@@ -1706,14 +1706,15 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
             if (!alloc_vram(d_m1_hot_, k, vram_allocs_, err) ||
                 !alloc_vram(d_m1_hot_w_, k, vram_allocs_, err) ||
                 !alloc_vram(d_m1_hot_count_, 2, vram_allocs_, err)) return false;
-            for (auto& lw : layers_) {
-                if (!alloc_vram(lw.m1_experts, n_exp_cfg, vram_allocs_, err) ||
-                    !alloc_vram(lw.m1_hot_slot, n_exp_cfg, vram_allocs_, err) ||
-                    !exl3_status(hipMemcpy(lw.m1_experts, lw.exl3_experts.data(),
-                        size_t(n_exp_cfg) * sizeof(Exl3Expert), hipMemcpyHostToDevice), err) ||
-                    !exl3_status(hipMemcpy(lw.m1_hot_slot, lw.hot_slot.data(),
-                        size_t(n_exp_cfg) * sizeof(int32_t), hipMemcpyHostToDevice), err)) return false;
-            }
+        }
+        for (auto& lw : layers_) {
+            if (lw.m1_experts && lw.m1_hot_slot) continue;
+            if (!alloc_vram(lw.m1_experts, n_exp_cfg, vram_allocs_, err) ||
+                !alloc_vram(lw.m1_hot_slot, n_exp_cfg, vram_allocs_, err) ||
+                !exl3_status(hipMemcpy(lw.m1_experts, lw.exl3_experts.data(),
+                    size_t(n_exp_cfg) * sizeof(Exl3Expert), hipMemcpyHostToDevice), err) ||
+                !exl3_status(hipMemcpy(lw.m1_hot_slot, lw.hot_slot.data(),
+                    size_t(n_exp_cfg) * sizeof(int32_t), hipMemcpyHostToDevice), err)) return false;
         }
         int slots = std::accumulate(layer_n_hot.begin(), layer_n_hot.end(), 0);
         std::fprintf(stderr, "[uka] EXL3 hot experts %d/%d (%.2f%%)\n", slots,
@@ -1730,9 +1731,11 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
             2 * size_t(32) * pairs_max * size_t(FFN),   // grouped gate/up
             size_t(32) * pairs_max * size_t(H));         // grouped down
         exl3_moe_reserve(reserve);
+        exl3_moe_reserve2(reserve);
         if (rt_.has_helper()) {
             hipSetDevice(rt_.helper().id);
             exl3_moe_reserve(reserve);
+            exl3_moe_reserve2(reserve);
             hipSetDevice(rt_.primary().id);
         }
     }
