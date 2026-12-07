@@ -652,6 +652,32 @@ async function fetchRuntimeCache(endpoint: string | undefined): Promise<{ runtim
 	}
 }
 
+function runtimeModelsUrl(cacheEndpoint: string): string | undefined {
+	if (!cacheEndpoint.endsWith("/runtime/cache")) return undefined;
+	return `${cacheEndpoint.slice(0, -"/runtime/cache".length)}/models`;
+}
+
+async function deleteUkaRuntimeCache(cacheEndpoint: string | undefined): Promise<void> {
+	if (!cacheEndpoint) return;
+	const modelsEndpoint = runtimeModelsUrl(cacheEndpoint);
+	if (!modelsEndpoint) return;
+	const controller = new AbortController();
+	const timeout = setTimeout(() => controller.abort(), 2000);
+	try {
+		const modelsResponse = await fetch(modelsEndpoint, { signal: controller.signal });
+		if (!modelsResponse.ok) return;
+		const models: unknown = await modelsResponse.json();
+		const isUka = isObject(models) && Array.isArray(models.data) &&
+			models.data.some((model) => isObject(model) && model.owned_by === "uka");
+		if (!isUka) return;
+		const deleteResponse = await fetch(cacheEndpoint, { method: "DELETE", signal: controller.signal });
+		await deleteResponse.arrayBuffer();
+	} catch {
+	} finally {
+		clearTimeout(timeout);
+	}
+}
+
 function costSummary(timings: CacheTimings | undefined): CacheCostSummary | undefined {
 	if (!timings) return undefined;
 	return {
@@ -992,6 +1018,10 @@ export default function (pi: ExtensionAPI) {
 		if (!timings) return;
 		const request = pending.find((item) => !item.timings);
 		if (request) request.timings = timings;
+	});
+
+	pi.on("session_shutdown", async (_event, ctx) => {
+		await deleteUkaRuntimeCache(loopbackRuntimeCacheUrl(ctx.model?.baseUrl, false));
 	});
 
 	pi.on("message_end", async (event, ctx) => {

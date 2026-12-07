@@ -248,6 +248,20 @@ int main(int argc, char** argv) {
     check(negative.open(headed_root, 4096, head_a_identity, 64) &&
           negative.best_prefix(b.tokens, 0, 4, true).has_value(),
           "matching native-head checkpoint remains accepted");
+    std::ofstream(headed_root / ".uka-prefix-tmp-clear-test") << "interrupted write";
+    check(negative.entry_count() == 1 && negative.total_bytes() > 0,
+          "disk clear starts with occupied cache");
+    check(negative.clear(), "disk clear reports success");
+    check(negative.entry_count() == 0 && negative.total_bytes() == 0 &&
+          !fs::exists(headed_root / ".uka-prefix-tmp-clear-test"),
+          "disk clear removes entry metadata and incomplete writes");
+    bool any_checkpoint_file = false;
+    for (const auto& entry : fs::directory_iterator(headed_root))
+        any_checkpoint_file = any_checkpoint_file || entry.path().extension() == ".uckp";
+    check(!any_checkpoint_file, "disk clear removes checkpoint files");
+    check(negative.save(a, true) && negative.entry_count() == 1 &&
+          negative.best_prefix(a.tokens, 0, 4, true).has_value(),
+          "disk cache remains reusable after clear");
     negative.close();
 
     fs::remove_all(dir);

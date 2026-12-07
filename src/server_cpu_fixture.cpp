@@ -153,6 +153,18 @@ bool UkaEngine::save_checkpoint(const std::string& key, std::string&, int32_t ne
     ck.cache_identity = "fixture";
     return ckpt_store_.put(std::move(ck));
 }
+bool UkaEngine::clear_runtime_cache(std::string& err) {
+    cached_tokens_.clear();
+    cur_pos_ = 0;
+    ckpt_store_.clear();
+    if (ckpt_disk_enabled_ && !ckpt_disk_.clear()) {
+        err = "failed to remove one or more disk checkpoint entries";
+        return false;
+    }
+    single_steps = 0;
+    batch_steps.fill(0);
+    return true;
+}
 bool UkaEngine::speculative_step(int32_t, std::vector<int32_t>&, int&, int&, std::string&) { std::abort(); }
 bool VisionEncoder::encode_image_bytes(const uint8_t*, size_t, std::vector<float>& out_embeds,
                                       int& out_n_tokens, hipStream_t, std::string&) {

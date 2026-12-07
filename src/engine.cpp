@@ -297,4 +297,14 @@ void UkaEngine::reset_state() {
     if (suffix_drafter_) suffix_drafter_->reset();
 }
 
+bool UkaEngine::clear_runtime_cache(std::string& err) {
+    reset_state();
+    ckpt_store_.clear();
+    if (ckpt_disk_enabled_ && !ckpt_disk_.clear()) {
+        err = "failed to remove one or more disk checkpoint entries";
+        return false;
+    }
+    return true;
+}
+
 } // namespace uka

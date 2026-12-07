@@ -223,6 +223,8 @@ public:
         return stats;
     }
 
+    bool clear_runtime_cache(std::string& err);
+
     // Optional MTP Speculative Decoding (loads mtp-q2_0.gguf 100% into R9700 VRAM!)
     bool load_mtp(const std::string& mtp_gguf_path, int n_draft, std::string& err);
 

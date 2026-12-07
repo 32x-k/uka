@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <string>
 #include <string_view>
@@ -460,6 +461,56 @@ void CheckpointDisk::close() {
     entries_.clear();
     if (lock_ >= 0) ::close(lock_);
     lock_ = -1;
+}
+
+bool CheckpointDisk::clear() {
+    if (lock_ < 0) {
+        entries_.clear();
+        return true;
+    }
+    bool ok = true;
+    for (auto it = entries_.begin(); it != entries_.end();) {
+        std::error_code remove_ec;
+        fs::remove(dir_ / it->first, remove_ec);
+        if (remove_ec) {
+            std::fprintf(stderr, "[uka] Disk checkpoint clear failed for %s: %s\n",
+                         (dir_ / it->first).c_str(), remove_ec.message().c_str());
+            ok = false;
+            ++it;
+        } else {
+            it = entries_.erase(it);
+        }
+    }
+
+    std::error_code scan_ec;
+    for (fs::directory_iterator it(dir_, scan_ec), end; !scan_ec && it != end; it.increment(scan_ec)) {
+        const auto name = it->path().filename().string();
+        if (!name.starts_with(".uka-prefix-tmp-")) continue;
+        std::error_code remove_ec;
+        fs::remove(it->path(), remove_ec);
+        if (remove_ec) {
+            std::fprintf(stderr, "[uka] Disk checkpoint temporary-file clear failed for %s: %s\n",
+                         it->path().c_str(), remove_ec.message().c_str());
+            ok = false;
+        }
+    }
+    if (scan_ec) {
+        std::fprintf(stderr, "[uka] Disk checkpoint clear scan failed for %s: %s\n",
+                     dir_.c_str(), scan_ec.message().c_str());
+        ok = false;
+    }
+
+    const int dir_fd = ::open(dir_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir_fd < 0) {
+        ok = false;
+    } else {
+        if (fsync(dir_fd) != 0) {
+            std::fprintf(stderr, "[uka] Disk checkpoint clear directory fsync failed: %s\n", std::strerror(errno));
+            ok = false;
+        }
+        ::close(dir_fd);
+    }
+    return ok && entries_.empty();
 }
 
 void CheckpointDisk::prune(uintmax_t reserve, const std::string& replacing) {

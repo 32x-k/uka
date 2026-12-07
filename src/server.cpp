@@ -220,6 +220,7 @@ struct InferenceJob {
     std::atomic<bool> stream_data_started{false};
     std::atomic<bool> terminal{false};
     std::atomic<bool> canceled{false};
+    std::atomic<bool> scheduler_accounted{false};
     int slot = -1;
     bool translation_active = false;
     std::unique_ptr<StreamingTranslator> output_translator;
@@ -388,6 +389,15 @@ bool parse_options(InferenceJob& job, const ServerConfig& cfg, std::string& err)
     return true;
 }
 
+enum class RuntimeCacheClearStatus { cleared, busy, timeout, failed };
+
+struct RuntimeCacheClearReport {
+    PrefixCacheRuntimeStats before;
+    PrefixCacheRuntimeStats after;
+    bool ok = true;
+    std::string error;
+};
+
 class EngineScheduler {
 public:
     EngineScheduler(UkaEngine& engine, const ServerConfig& cfg)
@@ -412,11 +422,27 @@ public:
     }
 
     void submit(const JobPtr& job) {
+        job->scheduler_accounted.store(true);
+        jobs_in_system_.fetch_add(1);
         {
             std::lock_guard<std::mutex> lock(mu_);
             pending_.push_back(job);
         }
         cv_.notify_one();
+    }
+
+    RuntimeCacheClearStatus clear_runtime_cache(RuntimeCacheClearReport& report) {
+        std::unique_lock<std::mutex> lock(mu_);
+        if (jobs_in_system_.load() != 0 || cache_clear_active_) return RuntimeCacheClearStatus::busy;
+        cache_clear_active_ = true;
+        cache_clear_done_ = false;
+        cv_.notify_one();
+        const bool finished = cache_clear_cv_.wait_for(lock, std::chrono::seconds(30), [&] {
+            return cache_clear_done_;
+        });
+        if (!finished) return RuntimeCacheClearStatus::timeout;
+        report = cache_clear_report_;
+        return report.ok ? RuntimeCacheClearStatus::cleared : RuntimeCacheClearStatus::failed;
     }
 
 private:
@@ -428,6 +454,11 @@ private:
     std::condition_variable cv_;
     std::deque<JobPtr> pending_;
     bool stopped_ = false;
+    std::atomic<int> jobs_in_system_{0};
+    bool cache_clear_active_ = false;
+    bool cache_clear_done_ = false;
+    RuntimeCacheClearReport cache_clear_report_{};
+    std::condition_variable cache_clear_cv_;
     JobPtr single_;
     std::array<JobPtr, kPlainBatchSlots> batch_{};
     bool batch_mode_ = false;
@@ -447,7 +478,7 @@ private:
 
     JobPtr pop_pending() {
         std::lock_guard<std::mutex> lock(mu_);
-        if (pending_.empty()) return nullptr;
+        if (cache_clear_active_ || pending_.empty()) return nullptr;
         JobPtr job = pending_.front();
         pending_.pop_front();
         return job;
@@ -463,6 +494,7 @@ private:
 
     JobPtr pop_batchable_pending() {
         std::lock_guard<std::mutex> lock(mu_);
+        if (cache_clear_active_) return nullptr;
         for (auto it = pending_.begin(); it != pending_.end(); ++it) {
             if (batch_compatible(**it)) {
                 JobPtr job = *it;
@@ -497,6 +529,29 @@ private:
 
     void cancel_job(const JobPtr& job) {
         cancel_stream_job(job);
+    }
+
+    void release_job(const JobPtr& job) {
+        if (job->scheduler_accounted.exchange(false)) jobs_in_system_.fetch_sub(1);
+    }
+
+    bool cache_clear_requested() {
+        std::lock_guard<std::mutex> lock(mu_);
+        return cache_clear_active_;
+    }
+
+    void service_cache_clear() {
+        RuntimeCacheClearReport report;
+        report.before = engine_.cache_runtime_stats();
+        report.ok = engine_.clear_runtime_cache(report.error);
+        report.after = engine_.cache_runtime_stats();
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            cache_clear_report_ = report;
+            cache_clear_active_ = false;
+            cache_clear_done_ = true;
+        }
+        cache_clear_cv_.notify_all();
     }
 
     bool prepare_prompt(const JobPtr& job, std::string& err) {
@@ -633,6 +688,7 @@ private:
         }
         job->terminal = true;
         mark_done(job);
+        release_job(job);
     }
 
     bool send_text_delta(const JobPtr& job, const std::string& text, bool reasoning, bool translate = true) {
@@ -898,6 +954,7 @@ private:
                      job->canceled ? " | canceled=1" : "");
         std::fflush(stderr);
         mark_done(job);
+        release_job(job);
     }
 
     bool emit_current_token(const JobPtr& job) {
@@ -1050,11 +1107,16 @@ private:
             {
                 std::unique_lock<std::mutex> lock(mu_);
                 if (stopped_) return;
-                if (!single_ && !batch_mode_ && pending_.empty()) {
+                if (!single_ && !batch_mode_ && pending_.empty() && !cache_clear_active_) {
                     cv_.wait_for(lock, std::chrono::milliseconds(50));
                     if (stopped_) return;
-                    if (pending_.empty()) continue;
+                    if (pending_.empty() && !cache_clear_active_) continue;
                 }
+            }
+
+            if (!single_ && !batch_mode_ && cache_clear_requested()) {
+                service_cache_clear();
+                continue;
             }
 
             if (!single_ && !batch_mode_) {
@@ -1153,8 +1215,7 @@ void prepare_input_translation(InferenceJob& job, const ServerConfig& cfg) {
     if (any_translated) job.output_translator = std::make_unique<StreamingTranslator>(cfg.translate);
 }
 
-std::string runtime_cache_json(const UkaEngine& engine) {
-    const PrefixCacheRuntimeStats stats = engine.cache_runtime_stats();
+std::string runtime_cache_stats_json(const PrefixCacheRuntimeStats& stats) {
     return std::string("{\"live\":{\"tokens\":") + std::to_string(stats.live_tokens) +
         ",\"kv_tokens\":" + std::to_string(stats.live_tokens) +
         ",\"gdn_tokens\":" + std::to_string(stats.live_tokens) +
@@ -1166,6 +1227,24 @@ std::string runtime_cache_json(const UkaEngine& engine) {
         ",\"entries\":" + std::to_string(stats.disk_entries) +
         ",\"bytes\":" + std::to_string(stats.disk_bytes) +
         ",\"budget_bytes\":" + std::to_string(stats.disk_budget_bytes) + "}}";
+}
+
+std::string runtime_cache_json(const UkaEngine& engine) {
+    return runtime_cache_stats_json(engine.cache_runtime_stats());
+}
+
+std::string runtime_cache_clear_json(const RuntimeCacheClearReport& report) {
+    const uint64_t bytes = uint64_t(report.before.ram_bytes) + report.before.disk_bytes;
+    const uint64_t slots = uint64_t(report.before.ram_slots) + report.before.disk_entries;
+    return std::string("{\"status\":\"cleared\",\"released\":{") +
+        "\"bytes\":" + std::to_string(bytes) +
+        ",\"slots\":" + std::to_string(slots) +
+        ",\"live_tokens\":" + std::to_string(report.before.live_tokens) +
+        ",\"ram_slots\":" + std::to_string(report.before.ram_slots) +
+        ",\"ram_bytes\":" + std::to_string(report.before.ram_bytes) +
+        ",\"disk_entries\":" + std::to_string(report.before.disk_entries) +
+        ",\"disk_bytes\":" + std::to_string(report.before.disk_bytes) +
+        "},\"remaining\":" + runtime_cache_stats_json(report.after) + "}";
 }
 
 void handle_connection(int cfd, EngineScheduler& scheduler, const ServerConfig& cfg, UkaEngine& engine, std::atomic<uint64_t>& req_seq) {
@@ -1200,6 +1279,25 @@ void handle_connection(int cfd, EngineScheduler& scheduler, const ServerConfig& 
 
     if (req.method == "GET" && req.path == "/v1/runtime/cache") {
         send_http_json(cfd, 200, "OK", runtime_cache_json(engine));
+        ::close(cfd);
+        return;
+    }
+
+    if (req.method == "DELETE" && req.path == "/v1/runtime/cache") {
+        RuntimeCacheClearReport report;
+        const RuntimeCacheClearStatus status = scheduler.clear_runtime_cache(report);
+        if (status == RuntimeCacheClearStatus::cleared) {
+            send_http_json(cfd, 200, "OK", runtime_cache_clear_json(report));
+        } else if (status == RuntimeCacheClearStatus::busy) {
+            send_http_json(cfd, 409, "Conflict",
+                           "{\"error\":{\"message\":\"runtime cache clear refused while inference jobs are in flight\"}}");
+        } else if (status == RuntimeCacheClearStatus::failed) {
+            send_http_json(cfd, 500, "Internal Server Error",
+                           "{\"error\":{\"message\":\"" + json_escape(report.error) + "\"}}");
+        } else {
+            send_http_json(cfd, 503, "Service Unavailable",
+                           "{\"error\":{\"message\":\"runtime cache clear timed out waiting for the scheduler\"}}");
+        }
         ::close(cfd);
         return;
     }

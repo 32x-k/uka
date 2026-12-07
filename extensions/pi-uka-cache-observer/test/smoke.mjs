@@ -1,3 +1,4 @@
+import { createServer } from "node:http";
 import { register } from "node:module";
 
 register("./stub-loader.mjs", import.meta.url);
@@ -44,6 +45,25 @@ const bashTool = {
 
 function assert(condition, message) {
 	if (!condition) throw new Error(message);
+}
+
+async function withHttpServer(handler, run) {
+	const server = createServer(handler);
+	await new Promise((resolve, reject) => {
+		server.once("error", reject);
+		server.listen(0, "127.0.0.1", resolve);
+	});
+	try {
+		await run(server.address().port);
+	} finally {
+		server.closeAllConnections();
+		await new Promise((resolve) => server.close(resolve));
+	}
+}
+
+function jsonResponse(res, status, value) {
+	res.writeHead(status, { "content-type": "application/json" });
+	res.end(JSON.stringify(value));
 }
 
 function createHarness() {
@@ -347,6 +367,71 @@ const results = [];
 	assert(restored.clientPrefix.basis === "approximate_hashes", `restore: expected approximate hash basis, got ${restored.clientPrefix.basis}`);
 	assert(restored.clientPrefix.commonMessages === 1, "restore: common message prefix missing");
 	results.push("restored observations remain comparable without raw prompt persistence");
+}
+
+{
+	const deleteRequests = [];
+	await withHttpServer((req, res) => {
+		const url = new URL(req.url, "http://127.0.0.1");
+		if (req.method === "GET" && url.pathname === "/v1/models") {
+			jsonResponse(res, 200, { object: "list", data: [{ id: "uka-test", object: "model", owned_by: "uka" }] });
+			return;
+		}
+		if (req.method === "DELETE" && url.pathname === "/v1/runtime/cache") {
+			deleteRequests.push({ method: req.method, path: url.pathname });
+			jsonResponse(res, 200, { status: "cleared" });
+			return;
+		}
+		jsonResponse(res, 404, { error: "not found" });
+	}, async (port) => {
+		const harness = createHarness();
+		harness.ctx.model.baseUrl = `http://127.0.0.1:${port}/v1`;
+		await harness.emit("session_shutdown");
+	});
+	assert(deleteRequests.length === 1, "session_shutdown: uka provider did not receive DELETE /v1/runtime/cache");
+	results.push("session_shutdown deletes the runtime cache for a uka provider");
+}
+
+{
+	const deleteRequests = [];
+	await withHttpServer((req, res) => {
+		const url = new URL(req.url, "http://127.0.0.1");
+		if (req.method === "GET" && url.pathname === "/v1/models") {
+			jsonResponse(res, 200, { object: "list", data: [{ id: "other", object: "model", owned_by: "other" }] });
+			return;
+		}
+		if (req.method === "DELETE") deleteRequests.push({ method: req.method, path: url.pathname });
+		jsonResponse(res, 404, { error: "not found" });
+	}, async (port) => {
+		const harness = createHarness();
+		harness.ctx.model.baseUrl = `http://127.0.0.1:${port}/v1`;
+		await harness.emit("session_shutdown");
+	});
+	assert(deleteRequests.length === 0, "session_shutdown: non-uka provider received DELETE");
+	results.push("session_shutdown does not delete caches for non-uka providers");
+}
+
+{
+	let deleteSeen = false;
+	await withHttpServer((req, res) => {
+		const url = new URL(req.url, "http://127.0.0.1");
+		if (req.method === "GET" && url.pathname === "/v1/models") {
+			jsonResponse(res, 200, { object: "list", data: [{ id: "uka-test", object: "model", owned_by: "uka" }] });
+			return;
+		}
+		if (req.method === "DELETE" && url.pathname === "/v1/runtime/cache") {
+			deleteSeen = true;
+			req.socket.destroy();
+			return;
+		}
+		jsonResponse(res, 404, { error: "not found" });
+	}, async (port) => {
+		const harness = createHarness();
+		harness.ctx.model.baseUrl = `http://127.0.0.1:${port}/v1`;
+		await harness.emit("session_shutdown");
+	});
+	assert(deleteSeen, "session_shutdown: DELETE error fixture did not run");
+	results.push("session_shutdown ignores DELETE errors fail-open");
 }
 
 console.log(`pi-uka-cache-observer smoke ok (${results.length} scenarios)`);

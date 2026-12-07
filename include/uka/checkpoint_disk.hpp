@@ -43,6 +43,7 @@ public:
     bool open(const std::filesystem::path& dir, size_t budget, std::string identity,
               size_t max_tokens);
     void close();
+    bool clear();
     bool save(const SequenceCheckpoint& ck, bool allow_hint);
     std::optional<SequenceCheckpoint> best_prefix(const std::vector<int32_t>& prompt,
                                                    size_t min_hit, int alignment,

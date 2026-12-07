@@ -8,13 +8,14 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 
 
 @contextlib.contextmanager
-def server(fixture, model):
+def server(fixture, model, extra_env=None):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -25,6 +26,8 @@ def server(fixture, model):
         "UKA_FIXTURE_CACHE_MODE": "stateful",
         "UKA_HTTP_MAX_BATCH": "1",
     }
+    if extra_env:
+        env.update(extra_env)
     with subprocess.Popen([fixture, model, str(port)], stdout=subprocess.PIPE,
                           text=True, env=env) as proc:
         try:
@@ -63,6 +66,16 @@ def get_cache(base):
         return json.loads(response.read().decode())
 
 
+def delete_cache(base):
+    req = urllib.request.Request(base + "/v1/runtime/cache", method="DELETE")
+    try:
+        with urllib.request.urlopen(req, timeout=5) as response:
+            return response.status, json.loads(response.read().decode())
+    except urllib.error.HTTPError as err:
+        raw = err.read().decode()
+        return err.code, json.loads(raw) if raw else {}
+
+
 def common_prefix_len(a, b):
     n = 0
     while n < min(len(a), len(b)) and a[n] == b[n]:
@@ -94,7 +107,7 @@ def assert_timing(timings, hit, prompt_len, reason, first_diff):
 
 
 def test(fixture, model):
-    with server(fixture, model) as (base, stdout):
+    with server(fixture, model, {"UKA_FIXTURE_DECODE_DELAY_MS": "250"}) as (base, stdout):
         read_ids(stdout)  # reference encoding with thinking enabled
         read_ids(stdout)  # reference encoding with thinking disabled
 
@@ -144,6 +157,66 @@ def test(fixture, model):
         assert final["live"]["tokens"] == len(third_ids)
         assert final["ram_checkpoint_store"]["slots"] == 1
         print("PASS prefix mismatch first-diff telemetry and final runtime cache snapshot")
+
+        status, cleared = delete_cache(base)
+        assert status == 200, (status, cleared)
+        assert cleared["status"] == "cleared"
+        released = cleared["released"]
+        assert released["live_tokens"] == len(third_ids)
+        assert released["ram_slots"] == 1
+        assert released["ram_bytes"] == len(first_ids) * 4
+        assert released["disk_entries"] == 0 and released["disk_bytes"] == 0
+        assert released["slots"] == 1
+        assert released["bytes"] == len(first_ids) * 4
+        remaining = cleared["remaining"]
+        assert_cache_endpoint_shape(remaining)
+        assert remaining["live"]["tokens"] == 0
+        assert remaining["ram_checkpoint_store"]["slots"] == 0
+        assert remaining["ram_checkpoint_store"]["bytes"] == 0
+        after_delete = get_cache(base)
+        assert after_delete["live"]["tokens"] == 0
+        assert after_delete["ram_checkpoint_store"]["slots"] == 0
+        assert after_delete["ram_checkpoint_store"]["bytes"] == 0
+        print("PASS DELETE runtime cache releases live and checkpoint state")
+
+        cold_response = post_chat(base, [{"role": "user", "content": "Goodbye"}])
+        cold_ids = read_ids(stdout)
+        assert cold_ids == third_ids
+        assert_timing(cold_response["timings"], 0, len(cold_ids), "cold", None)
+        print("PASS first request after DELETE is a cold cache miss")
+
+        in_flight = {}
+        def run_long_request():
+            try:
+                in_flight["response"] = post_chat(
+                    base,
+                    [{"role": "user", "content": "Long running"}],
+                    max_tokens=3,
+                    checkpoint_key="observer-in-flight",
+                )
+            except Exception as exc:
+                in_flight["error"] = exc
+
+        worker = threading.Thread(target=run_long_request)
+        worker.start()
+        long_ids = read_ids(stdout)
+        assert long_ids
+        status, conflict = delete_cache(base)
+        assert status == 409, (status, conflict)
+        assert "in flight" in conflict["error"]["message"]
+        worker.join(timeout=10)
+        assert not worker.is_alive()
+        assert "error" not in in_flight, in_flight["error"]
+        assert in_flight["response"]["usage"]["completion_tokens"] == 3
+        during_after = get_cache(base)
+        assert during_after["live"]["tokens"] > len(long_ids)
+        assert during_after["ram_checkpoint_store"]["slots"] == 1
+        print("PASS DELETE during in-flight inference returns 409 without corrupting the job")
+
+        status, final_clear = delete_cache(base)
+        assert status == 200, (status, final_clear)
+        assert get_cache(base)["ram_checkpoint_store"]["slots"] == 0
+        print("PASS runtime cache can be cleared after in-flight job completion")
 
 
 if __name__ == "__main__":
