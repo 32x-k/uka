@@ -513,9 +513,16 @@ private:
             return (e && e[0] == '1') || (p && p[0] == '1');
         }();
         if (!job->ckpt_key.empty() || ckpt_autosave) {
-            std::string ck_err;
-            if (!engine_.save_checkpoint(job->ckpt_key, ck_err, job->next_tok, !job->vis_injs.empty())) {
-                std::fprintf(stderr, "[uka-server] checkpoint save failed: %s\n", ck_err.c_str());
+            static std::atomic<bool> identity_unavailable_logged{false};
+            if (!engine_.checkpoint_identity_ready()) {
+                if (!identity_unavailable_logged.exchange(true, std::memory_order_relaxed)) {
+                    std::fprintf(stderr, "[uka-server] checkpoint saves skipped: identity unavailable\n");
+                }
+            } else {
+                std::string ck_err;
+                if (!engine_.save_checkpoint(job->ckpt_key, ck_err, job->next_tok, !job->vis_injs.empty())) {
+                    std::fprintf(stderr, "[uka-server] checkpoint save failed: %s\n", ck_err.c_str());
+                }
             }
         }
         job->decode_start = std::chrono::steady_clock::now();

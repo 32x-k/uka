@@ -3,15 +3,35 @@
 #include "uka/checkpoint_cache.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 
 namespace uka {
 
+struct CheckpointIdentityStats {
+    uint64_t files = 0;
+    uint64_t cache_hits = 0;
+    uint64_t cache_misses = 0;
+    uint64_t bytes_hashed = 0;
+};
+
+struct CheckpointIdentityOptions {
+    bool use_cache = false;
+    bool progress = false;
+    std::filesystem::path cache_dir;
+};
+
+std::filesystem::path default_checkpoint_identity_cache_dir();
+
 // The GGUF shards include the tokenizer metadata. Extra paths cover weights
 // loaded outside GGUF, and config covers the active execution layout.
 std::string checkpoint_identity(const std::vector<std::string>& files,
                                 const std::string& config);
+std::string checkpoint_identity(const std::vector<std::string>& files,
+                                const std::string& config,
+                                const CheckpointIdentityOptions& options,
+                                CheckpointIdentityStats* stats = nullptr);
 
 class CheckpointDisk {
 public:

@@ -192,6 +192,8 @@ public:
     bool save_checkpoint(const std::string& key, std::string& err, int32_t next_token_hint = -1,
                          bool had_vision = false, bool continuation_safe = true);
 
+    bool prepare_prefix_cache_identity(std::string& err);
+    bool checkpoint_identity_ready() const;
     void init_prefix_disk();
 
     // Optional Vision Encoder (Qwen3-VL / Qwen3.8-Flash-Next mmproj GGUF -> UKA_Q8 on R9700 VRAM!)
@@ -400,6 +402,8 @@ private:
     uint64_t ckpt_placement_ = 0;
     std::string ckpt_dflash_file_;
     std::string ckpt_identity_;
+    bool ckpt_identity_prepare_attempted_ = false;
+    std::string ckpt_identity_error_;
     std::string native_head_path_;
     bool hot_uniform_ = false;
     bool ensure_prefix_cache_identity(std::string& err);

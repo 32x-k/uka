@@ -2,10 +2,16 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
+#include <cerrno>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <fcntl.h>
+#include <string>
 #include <string_view>
+#include <vector>
 #include <openssl/evp.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -23,7 +29,10 @@ constexpr uint32_t kMaxBlobs = 4096;
 static_assert(std::endian::native == std::endian::little);
 
 using Digest = std::array<unsigned char, kDigestSize>;
-using File = std::unique_ptr<FILE, decltype(&std::fclose)>;
+struct FileClose {
+    void operator()(FILE* file) const { if (file) std::fclose(file); }
+};
+using File = std::unique_ptr<FILE, FileClose>;
 
 class Sha256 {
     std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx_{
@@ -51,10 +60,10 @@ std::string hex_digest(const Digest& digest) {
 
 File open_checkpoint(const fs::path& path) {
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) return File(nullptr, std::fclose);
+    if (fd < 0) return File();
     FILE* file = fdopen(fd, "rb");
     if (!file) ::close(fd);
-    return File(file, std::fclose);
+    return File(file);
 }
 
 struct Reader {
@@ -141,22 +150,252 @@ bool write_payload(Writer& out, const SequenceCheckpoint& ck, const std::string&
            std::fwrite(digest.data(), 1, digest.size(), out.file) == digest.size();
 }
 
+constexpr std::string_view kIdentityCacheMagic = "uka-checkpoint-identity-cache-v1";
+constexpr uintmax_t kMaxIdentityCacheEntryBytes = 1u << 20;
+
+struct Fd {
+    int fd = -1;
+    explicit Fd(int value = -1) : fd(value) {}
+    ~Fd() { if (fd >= 0) ::close(fd); }
+    Fd(const Fd&) = delete;
+    Fd& operator=(const Fd&) = delete;
+    int release() {
+        const int result = fd;
+        fd = -1;
+        return result;
+    }
+};
+
+std::string hex_encode(const void* data, size_t size) {
+    const auto* bytes = static_cast<const unsigned char*>(data);
+    std::string result;
+    result.reserve(size * 2);
+    constexpr char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < size; ++i) {
+        result += hex[bytes[i] >> 4];
+        result += hex[bytes[i] & 15];
+    }
+    return result;
+}
+
+int hex_value(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+bool decode_digest(std::string_view text, Digest& digest) {
+    if (text.size() != digest.size() * 2) return false;
+    for (size_t i = 0; i < digest.size(); ++i) {
+        const int high = hex_value(text[i * 2]);
+        const int low = hex_value(text[i * 2 + 1]);
+        if (high < 0 || low < 0) return false;
+        digest[i] = static_cast<unsigned char>((high << 4) | low);
+    }
+    return true;
+}
+
+struct FileIdentityKey {
+    fs::path real_path;
+    std::string key;
+    uint64_t size = 0;
+    int64_t mtime_sec = 0;
+    int64_t mtime_nsec = 0;
+};
+
+bool make_file_identity_key(const std::string& path, FileIdentityKey& out) {
+    std::error_code ec;
+    const fs::path real = fs::canonical(path, ec);
+    if (ec || real.empty()) return false;
+    struct stat st {};
+    if (::stat(real.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    const std::string real_string = real.string();
+    out.real_path = real;
+    out.size = static_cast<uint64_t>(st.st_size);
+    out.mtime_sec = static_cast<int64_t>(st.st_mtim.tv_sec);
+    out.mtime_nsec = static_cast<int64_t>(st.st_mtim.tv_nsec);
+    out.key = "uka-file-key-v1\nrealpath_len=" + std::to_string(real_string.size()) + "\n";
+    out.key.append(real_string);
+    out.key += "\nsize=" + std::to_string(out.size);
+    out.key += "\nmtime_sec=" + std::to_string(out.mtime_sec);
+    out.key += "\nmtime_nsec=" + std::to_string(out.mtime_nsec);
+    out.key += "\ndev=" + std::to_string(static_cast<unsigned long long>(st.st_dev));
+    out.key += "\nino=" + std::to_string(static_cast<unsigned long long>(st.st_ino));
+    out.key += "\n";
+    return true;
+}
+
+std::string identity_cache_name(const std::string& key) {
+    Sha256 hash;
+    Digest digest;
+    if (!hash.add(key.data(), key.size()) || !hash.finish(digest)) return {};
+    return hex_digest(digest) + ".uic";
+}
+
+bool read_identity_cache_entry(const fs::path& path, const std::string& key, Digest& digest) {
+    Fd file(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    if (file.fd < 0) return false;
+    struct stat st {};
+    if (::fstat(file.fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        static_cast<uintmax_t>(st.st_size) > kMaxIdentityCacheEntryBytes) return false;
+    std::string content(static_cast<size_t>(st.st_size), '\0');
+    size_t done = 0;
+    while (done < content.size()) {
+        const ssize_t n = ::read(file.fd, content.data() + done, content.size() - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        done += static_cast<size_t>(n);
+    }
+    size_t pos = kIdentityCacheMagic.size();
+    if (content.size() <= pos || content.compare(0, pos, kIdentityCacheMagic) != 0 ||
+        content[pos++] != '\n') return false;
+    const size_t key_end = content.find('\n', pos);
+    if (key_end == std::string::npos) return false;
+    const std::string key_hex = hex_encode(key.data(), key.size());
+    if (content.compare(pos, key_end - pos, key_hex) != 0) return false;
+    pos = key_end + 1;
+    const size_t digest_end = content.find('\n', pos);
+    if (digest_end == std::string::npos || digest_end + 1 != content.size()) return false;
+    return decode_digest(std::string_view(content).substr(pos, digest_end - pos), digest);
+}
+
+bool write_all(int fd, const char* data, size_t size) {
+    while (size) {
+        const ssize_t n = ::write(fd, data, size);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        data += n;
+        size -= static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool write_identity_cache_entry(const fs::path& dir, const std::string& name,
+                                const std::string& key, const Digest& digest) {
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    if (ec) return false;
+    const fs::path final_path = dir / name;
+    static std::atomic<unsigned> counter = 0;
+    const std::string tmp_name = name + ".tmp." + std::to_string(::getpid()) + "." +
+        std::to_string(counter.fetch_add(1, std::memory_order_relaxed));
+    const fs::path tmp_path = dir / tmp_name;
+    Fd file(::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600));
+    if (file.fd < 0) return false;
+    const std::string content = std::string(kIdentityCacheMagic) + "\n" +
+        hex_encode(key.data(), key.size()) + "\n" + hex_encode(digest.data(), digest.size()) + "\n";
+    bool ok = write_all(file.fd, content.data(), content.size()) && ::fsync(file.fd) == 0;
+    const int raw = file.release();
+    if (::close(raw) != 0) ok = false;
+    if (!ok) {
+        ::unlink(tmp_path.c_str());
+        return false;
+    }
+    if (::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
+        ::unlink(tmp_path.c_str());
+        return false;
+    }
+    return true;
+}
+
+bool hash_file_contents(const FileIdentityKey& file_key, Digest& digest,
+                        uint64_t& bytes_hashed, bool progress) {
+    Fd file(::open(file_key.real_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    if (file.fd < 0) return false;
+#ifdef POSIX_FADV_NOREUSE
+    (void)::posix_fadvise(file.fd, 0, 0, POSIX_FADV_NOREUSE);
+#endif
+    constexpr double gib = 1024.0 * 1024.0 * 1024.0;
+    const std::string display_path = file_key.real_path.string();
+    const auto start = std::chrono::steady_clock::now();
+    if (progress) {
+        std::fprintf(stderr, "[uka] checkpoint identity: hashing %s (%.2f GiB)\n",
+                     display_path.c_str(), file_key.size / gib);
+    }
+    Sha256 hash;
+    std::vector<char> buffer(1u << 20);
+    uint64_t done = 0;
+    uint64_t next_report = 1ull << 30;
+    off_t offset = 0;
+    while (true) {
+        const ssize_t n = ::read(file.fd, buffer.data(), buffer.size());
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return false;
+        if (n == 0) break;
+        if (!hash.add(buffer.data(), static_cast<size_t>(n))) return false;
+        (void)::posix_fadvise(file.fd, offset, n, POSIX_FADV_DONTNEED);
+        offset += n;
+        done += static_cast<uint64_t>(n);
+        if (progress && done >= next_report && done < file_key.size) {
+            const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            const double speed = elapsed > 0.0 ? done / gib / elapsed : 0.0;
+            std::fprintf(stderr, "[uka] checkpoint identity: %s %.2f/%.2f GiB (%.2f GiB/s)\n",
+                         display_path.c_str(), done / gib, file_key.size / gib, speed);
+            next_report = done + (1ull << 30);
+        }
+    }
+    struct stat st {};
+    if (::fstat(file.fd, &st) != 0 || static_cast<uint64_t>(st.st_size) != file_key.size ||
+        static_cast<int64_t>(st.st_mtim.tv_sec) != file_key.mtime_sec ||
+        static_cast<int64_t>(st.st_mtim.tv_nsec) != file_key.mtime_nsec) return false;
+    if (!hash.finish(digest)) return false;
+    bytes_hashed = done;
+    if (progress) {
+        const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        const double speed = elapsed > 0.0 ? done / gib / elapsed : 0.0;
+        std::fprintf(stderr, "[uka] checkpoint identity: %s %.2f/%.2f GiB in %.1f s (%.2f GiB/s)\n",
+                     display_path.c_str(), done / gib, file_key.size / gib, elapsed, speed);
+    }
+    return true;
+}
+
 } // namespace
 
+std::filesystem::path default_checkpoint_identity_cache_dir() {
+    if (const char* value = std::getenv("UKA_CKPT_IDENTITY_CACHE_DIR"); value && *value)
+        return fs::path(value);
+    if (const char* value = std::getenv("XDG_CACHE_HOME"); value && *value)
+        return fs::path(value) / "uka" / "checkpoint-identity";
+    if (const char* value = std::getenv("HOME"); value && *value)
+        return fs::path(value) / ".cache" / "uka" / "checkpoint-identity";
+    if (const char* value = std::getenv("UKA_PREFIX_DISK_DIR"); value && *value)
+        return fs::path(value) / ".checkpoint-identity";
+    return {};
+}
+
 std::string checkpoint_identity(const std::vector<std::string>& files, const std::string& config) {
+    CheckpointIdentityOptions options;
+    return checkpoint_identity(files, config, options, nullptr);
+}
+
+std::string checkpoint_identity(const std::vector<std::string>& files, const std::string& config,
+                                const CheckpointIdentityOptions& options,
+                                CheckpointIdentityStats* stats) {
+    if (stats) *stats = CheckpointIdentityStats{};
     Sha256 identity;
-    std::vector<char> buffer(1 << 20);
     for (const auto& path : files) {
-        File file(std::fopen(path.c_str(), "rb"), std::fclose);
-        Sha256 hash;
-        if (!file) return {};
-        size_t n;
-        while ((n = std::fread(buffer.data(), 1, buffer.size(), file.get())) != 0) {
-            if (!hash.add(buffer.data(), n)) return {};
+        FileIdentityKey file_key;
+        if (!make_file_identity_key(path, file_key)) return {};
+        if (stats) ++stats->files;
+        Digest digest{};
+        bool hit = false;
+        std::string cache_name;
+        if (options.use_cache && !options.cache_dir.empty()) {
+            cache_name = identity_cache_name(file_key.key);
+            if (cache_name.empty()) return {};
+            hit = read_identity_cache_entry(options.cache_dir / cache_name, file_key.key, digest);
         }
-        Digest digest;
-        if (std::ferror(file.get()) || !hash.finish(digest) ||
-            !identity.add(digest.data(), digest.size())) return {};
+        if (hit) {
+            if (stats) ++stats->cache_hits;
+        } else {
+            if (stats) ++stats->cache_misses;
+            uint64_t bytes = 0;
+            if (!hash_file_contents(file_key, digest, bytes, options.progress)) return {};
+            if (stats) stats->bytes_hashed += bytes;
+            if (!cache_name.empty())
+                (void)write_identity_cache_entry(options.cache_dir, cache_name, file_key.key, digest);
+        }
+        if (!identity.add(digest.data(), digest.size())) return {};
     }
     Digest result;
     if (!identity.add(config.data(), config.size()) || !identity.finish(result)) return {};

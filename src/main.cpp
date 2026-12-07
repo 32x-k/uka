@@ -333,6 +333,12 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[uka] Prefill scratch alloc failed: %s\n", err.c_str());
         return 1;
     }
+    if (!serve_addr.empty()) {
+        std::string identity_err;
+        if (!engine.prepare_prefix_cache_identity(identity_err)) {
+            std::fprintf(stderr, "[uka] Prefix checkpoint identity unavailable: %s\n", identity_err.c_str());
+        }
+    }
     auto t_load1 = std::chrono::steady_clock::now();
     double load_s = std::chrono::duration<double>(t_load1 - t_load0).count();
     std::fprintf(stderr, "[uka] Loaded in %.2f s\n", load_s);

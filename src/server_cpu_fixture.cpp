@@ -143,6 +143,7 @@ bool UkaEngine::forward_batch_plain(const std::vector<BatchReq>& requests,
     }
     return true;
 }
+bool UkaEngine::checkpoint_identity_ready() const { return true; }
 bool UkaEngine::save_checkpoint(const std::string& key, std::string&, int32_t next_token_hint, bool, bool) {
     SequenceCheckpoint ck;
     ck.key = key.empty() ? "fixture" : key;

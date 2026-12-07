@@ -1,9 +1,12 @@
 #include "uka/checkpoint_disk.hpp"
 
+#include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <fcntl.h>
+#include <sys/stat.h>
 
 namespace fs = std::filesystem;
 using namespace uka;
@@ -52,6 +55,79 @@ int main(int argc, char** argv) {
     check(!no_head_identity.empty() && !head_a_identity.empty() && !head_b_identity.empty() &&
           no_head_identity != head_a_identity && head_a_identity != head_b_identity,
           "native-head file presence and contents change checkpoint identity");
+    check(identity == "9575bd281455b89cc7b022a0fae30a140d3b755b1d0347b18c399a87e90f35d9",
+          "checkpoint identity remains regression-compatible");
+
+    const std::string cache_contents = "cache regression fixture";
+    const auto cache_model = (dir / "cache-model.bin").string();
+    {
+        std::ofstream out(cache_model, std::ios::binary);
+        out << cache_contents;
+    }
+    CheckpointIdentityOptions cache_options;
+    cache_options.use_cache = true;
+    cache_options.cache_dir = dir / "identity-cache";
+    CheckpointIdentityStats stats;
+    const auto cached_identity = checkpoint_identity({cache_model}, "layout-v1", cache_options, &stats);
+    check(cached_identity == "43452c952a252cd219ef4cda32e9e79bf50d6ec7f7b1485b97edb5d3081c5483",
+          "cached checkpoint identity remains regression-compatible");
+    check(stats.files == 1 && stats.cache_hits == 0 && stats.cache_misses == 1 &&
+          stats.bytes_hashed == cache_contents.size(), "cold identity cache miss hashes the file");
+    auto repeat_identity = checkpoint_identity({cache_model}, "layout-v1", cache_options, &stats);
+    check(repeat_identity == cached_identity && stats.cache_hits == 1 && stats.cache_misses == 0 &&
+          stats.bytes_hashed == 0, "warm identity cache hit avoids file reads");
+
+    {
+        std::ofstream out(cache_model, std::ios::binary | std::ios::app);
+        out << 'x';
+    }
+    const auto size_identity = checkpoint_identity({cache_model}, "layout-v1", cache_options, &stats);
+    check(!size_identity.empty() && size_identity != cached_identity && stats.cache_hits == 0 &&
+          stats.cache_misses == 1 && stats.bytes_hashed == cache_contents.size() + 1,
+          "size change invalidates identity cache");
+
+    struct stat cache_stat {};
+    check(::stat(cache_model.c_str(), &cache_stat) == 0, "stat cache fixture");
+    timespec times[2] = {cache_stat.st_atim, cache_stat.st_mtim};
+    times[1].tv_sec += 2;
+    check(::utimensat(AT_FDCWD, cache_model.c_str(), times, 0) == 0, "change cache fixture mtime");
+    const auto mtime_identity = checkpoint_identity({cache_model}, "layout-v1", cache_options, &stats);
+    check(mtime_identity == size_identity && stats.cache_hits == 0 && stats.cache_misses == 1,
+          "mtime-only change invalidates cache without changing content identity");
+    repeat_identity = checkpoint_identity({cache_model}, "layout-v1", cache_options, &stats);
+    check(repeat_identity == mtime_identity && stats.cache_hits == 1 && stats.cache_misses == 0,
+          "mtime-refreshed entry becomes warm");
+
+    const auto extra_file = (dir / "identity-extra.bin").string();
+    {
+        std::ofstream out(extra_file, std::ios::binary);
+        out << "extra shard";
+    }
+    const auto multi_identity = checkpoint_identity({cache_model, extra_file}, "layout-v1",
+                                                    cache_options, &stats);
+    check(!multi_identity.empty() && multi_identity != mtime_identity && stats.cache_hits == 1 &&
+          stats.cache_misses == 1, "file addition changes identity and only hashes the new file");
+
+    const auto replacement = (dir / "cache-model-replacement.bin").string();
+    {
+        std::ofstream out(replacement, std::ios::binary);
+        out << cache_contents << 'x';
+    }
+    std::error_code rename_ec;
+    fs::rename(replacement, cache_model, rename_ec);
+    check(!rename_ec, "replace cache fixture");
+    const auto replaced_identity = checkpoint_identity({cache_model}, "layout-v1", cache_options, &stats);
+    check(replaced_identity == mtime_identity && stats.cache_hits == 0 && stats.cache_misses == 1,
+          "file replacement invalidates cache through inode/metadata key");
+
+    const auto warm_start = std::chrono::steady_clock::now();
+    repeat_identity = checkpoint_identity({cache_model}, "layout-v1", cache_options, &stats);
+    const double warm_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - warm_start).count();
+    check(repeat_identity == replaced_identity && stats.cache_hits == 1 && stats.cache_misses == 0 &&
+          stats.bytes_hashed == 0 && warm_ms < 1000.0,
+          "warm persistent identity computation completes in milliseconds");
+
     const auto a = checkpoint(1);
     const auto b = checkpoint(11);
     CheckpointStore ram(1024, 1);

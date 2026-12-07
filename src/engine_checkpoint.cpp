@@ -63,8 +63,18 @@ bool UkaEngine::ckpt_h2d(void* dst_dev, const uint8_t* src_host, size_t bytes, h
     return true;
 }
 
-bool UkaEngine::ensure_prefix_cache_identity(std::string& err) {
+bool UkaEngine::prepare_prefix_cache_identity(std::string& err) {
     if (!ckpt_identity_.empty()) return true;
+    if (ckpt_identity_prepare_attempted_) {
+        err = ckpt_identity_error_;
+        return false;
+    }
+    ckpt_identity_prepare_attempted_ = true;
+    auto fail = [&](const std::string& message) {
+        err = message;
+        ckpt_identity_error_ = message;
+        return false;
+    };
 
     std::vector<std::string> files{"/proc/self/exe"};
     for (const auto& shard : model_.shards()) files.push_back(shard.path);
@@ -78,19 +88,15 @@ bool UkaEngine::ensure_prefix_cache_identity(std::string& err) {
             if (it->path().extension() == ".safetensors" || it->path().extension() == ".json")
                 shards.push_back(it->path().string());
         }
-        if (ec || shards.empty()) {
-            err = "could not identify EXL3 files for prefix checkpoints";
-            return false;
-        }
+        if (ec || shards.empty())
+            return fail("could not identify EXL3 files for prefix checkpoints");
         std::sort(shards.begin(), shards.end());
         files.insert(files.end(), shards.begin(), shards.end());
     }
     if (!ckpt_dflash_file_.empty()) files.push_back(ckpt_dflash_file_);
     int runtime_version = 0;
-    if (hipRuntimeGetVersion(&runtime_version) != hipSuccess) {
-        err = "could not query HIP runtime version for prefix checkpoints";
-        return false;
-    }
+    if (hipRuntimeGetVersion(&runtime_version) != hipSuccess)
+        return fail("could not query HIP runtime version for prefix checkpoints");
 
     std::string quant_identity = exl3_ ? exl3_->quant_identity() : "gguf";
     if (quant_identity.empty()) quant_identity = "unavailable";
@@ -121,12 +127,35 @@ bool UkaEngine::ensure_prefix_cache_identity(std::string& err) {
         config.append(setting);
     }
 
-    ckpt_identity_ = checkpoint_identity(files, config);
-    if (ckpt_identity_.empty()) {
-        err = "could not hash model/executable prefix-checkpoint identity inputs";
-        return false;
-    }
+    CheckpointIdentityOptions options;
+    options.use_cache = true;
+    options.progress = true;
+    options.cache_dir = default_checkpoint_identity_cache_dir();
+    CheckpointIdentityStats stats;
+    const auto start = std::chrono::steady_clock::now();
+    ckpt_identity_ = checkpoint_identity(files, config, options, &stats);
+    if (ckpt_identity_.empty())
+        return fail("could not hash model/executable prefix-checkpoint identity inputs");
+    const double ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - start).count();
+    constexpr double gib = 1024.0 * 1024.0 * 1024.0;
+    std::fprintf(stderr,
+                 "[uka] checkpoint identity ready in %.1f ms (%llu files, %llu cache hits, %.2f GiB hashed)\n",
+                 ms, static_cast<unsigned long long>(stats.files),
+                 static_cast<unsigned long long>(stats.cache_hits), stats.bytes_hashed / gib);
     return true;
+}
+
+bool UkaEngine::checkpoint_identity_ready() const {
+    return !ckpt_identity_.empty();
+}
+
+bool UkaEngine::ensure_prefix_cache_identity(std::string& err) {
+    if (!ckpt_identity_.empty()) return true;
+    err = ckpt_identity_prepare_attempted_ && !ckpt_identity_error_.empty()
+        ? ckpt_identity_error_
+        : "prefix checkpoint identity was not prepared during startup";
+    return false;
 }
 
 void UkaEngine::init_prefix_disk() {
@@ -149,7 +178,7 @@ void UkaEngine::init_prefix_disk() {
     }
 
     std::string identity_err;
-    if (!ensure_prefix_cache_identity(identity_err)) {
+    if (!prepare_prefix_cache_identity(identity_err)) {
         std::fprintf(stderr, "[uka] Disk checkpoints unavailable: %s\n", identity_err.c_str());
         return;
     }
