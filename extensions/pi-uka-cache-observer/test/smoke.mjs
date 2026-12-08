@@ -323,6 +323,21 @@ const results = [];
 
 {
 	const result = await runCase(
+		"compaction fixed-prefix reuse",
+		{ messages: [...base, assistant("answer"), user("compact me")] },
+		{ messages: [system("stable instructions"), user("summary")] },
+		{ compaction: true, cacheHitTokens: 18 },
+	);
+	expectProtection("compaction fixed-prefix reuse", result, "compaction");
+	assert(result.record.compaction?.post?.cacheHitTokens === 18,
+		"compaction fixed-prefix reuse: positive post-compaction system-prefix hit missing");
+	assert(result.record.alignment.serverCacheHitTokens === 18,
+		"compaction fixed-prefix reuse: server hit not aligned in observation");
+	results.push("compaction system-prefix and post-decode hits remain observable");
+}
+
+{
+	const result = await runCase(
 		"manual dynamic invalidation",
 		{ messages: [system("stable\ntimestamp 2026-01-01T00:00:00Z"), user("one")] },
 		{ messages: [system("stable\ntimestamp 2026-01-01T00:01:00Z"), user("one"), user("two")] },

@@ -60,13 +60,35 @@ void record_batch_width(std::size_t width) {
         out << width << '\n';
     }
 }
+
+bool prefix_checkpoint_autosave_enabled() {
+    const char* legacy = std::getenv("UKA_CKPT_AUTOSAVE");
+    const char* feature = std::getenv("UKA_PREFIX_CHECKPOINT");
+    return (legacy && legacy[0] == '1') || (feature && feature[0] == '1');
+}
+
+void store_fixed_prefix_checkpoint(CheckpointStore& store, const std::vector<int32_t>& ids,
+                                   int fixed_prefix_pos) {
+    if (!prefix_checkpoint_autosave_enabled() || fixed_prefix_pos <= 0 ||
+        fixed_prefix_pos > static_cast<int>(ids.size())) return;
+    SequenceCheckpoint ck;
+    ck.tokens.assign(ids.begin(), ids.begin() + fixed_prefix_pos);
+    ck.cur_pos = fixed_prefix_pos;
+    char auto_key[32];
+    std::snprintf(auto_key, sizeof(auto_key), "auto:%016llx",
+                  static_cast<unsigned long long>(ckpt_hash_tokens(ck.tokens)));
+    ck.key = auto_key;
+    ck.fixed_prefix_boundary = true;
+    ck.cache_identity = "fixture";
+    store.put(std::move(ck));
+}
 } // namespace
 
 void UkaEngine::set_sampling(const SamplingParams&) {}
 double UkaEngine::model_bpw() const { return 0.0; }
 bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& ids, int32_t& next,
                                      int& cache_hit, std::string&, const std::vector<VisionInjection>*,
-                                     PrefixCacheObservation* observation) {
+                                     PrefixCacheObservation* observation, int fixed_prefix_pos) {
     const std::vector<int32_t> prior_cached_ids = cached_tokens_;
     const char* mode = std::getenv("UKA_FIXTURE_CACHE_MODE");
     if (mode && std::string(mode) == "stateful") {
@@ -79,7 +101,7 @@ bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& ids, int32_t& 
 
         size_t ck_hit = 0;
         const SequenceCheckpoint* ck = ckpt_store_.best_prefix_match_aligned(
-            ids, ck_hit, 0, true, "fixture", false);
+            ids, ck_hit, 1024, true, "fixture", false);
         std::string checkpoint_key;
         if (ck && ck_hit > live_hit) checkpoint_key = ck->key;
         cache_hit = static_cast<int>(std::max(live_hit, ck_hit));
@@ -98,6 +120,10 @@ bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& ids, int32_t& 
             observation->first_diff_pos = -1;
             observation->miss_reason = "none";
         }
+    }
+
+    if (fixed_prefix_pos > cache_hit) {
+        store_fixed_prefix_checkpoint(ckpt_store_, ids, fixed_prefix_pos);
     }
 
     const int new_prefill = std::max(0, static_cast<int>(ids.size()) - cache_hit);
@@ -169,7 +195,8 @@ bool UkaEngine::forward_batch_plain(const std::vector<BatchReq>& requests,
     return true;
 }
 bool UkaEngine::checkpoint_identity_ready() const { return true; }
-bool UkaEngine::save_checkpoint(const std::string& key, std::string&, int32_t next_token_hint, bool, bool) {
+bool UkaEngine::save_checkpoint(const std::string& key, std::string&, int32_t next_token_hint, bool,
+                                bool, bool fixed_prefix_boundary, bool decode_produced) {
     SequenceCheckpoint ck;
     if (key.empty()) {
         char auto_key[32];
@@ -182,6 +209,8 @@ bool UkaEngine::save_checkpoint(const std::string& key, std::string&, int32_t ne
     ck.tokens = cached_tokens_;
     ck.cur_pos = cur_pos_;
     ck.next_token_hint = next_token_hint;
+    ck.fixed_prefix_boundary = fixed_prefix_boundary;
+    ck.decode_produced = decode_produced;
     ck.cache_identity = "fixture";
     return ckpt_store_.put(std::move(ck));
 }

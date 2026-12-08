@@ -208,6 +208,23 @@ void test_auto_branch_compaction() {
     check(boundary_store.size() == 2 && boundary_store.find("auto:boundary") != nullptr,
           "aligned boundary checkpoint survives same-branch tail compaction");
 
+    CheckpointStore fixed_store(1u << 30, 8);
+    auto fixed = make_ckpt("auto:fixed", {1, 2});
+    fixed.fixed_prefix_boundary = true;
+    fixed_store.put(fixed);
+    fixed_store.put(make_ckpt("auto:fixed-tail", {1, 2, 3}));
+    check(fixed_store.size() == 2 && fixed_store.find("auto:fixed") != nullptr,
+          "fixed-prefix boundary checkpoint survives same-branch tail compaction");
+
+    CheckpointStore decode_store(1u << 30, 8);
+    auto decode_tail = make_ckpt("auto:decode", {1, 2});
+    decode_tail.decode_produced = true;
+    decode_store.put(decode_tail);
+    decode_store.put(make_ckpt("auto:decode-tail", {1, 2, 3}));
+    check(decode_store.size() == 1 && decode_store.find("auto:decode") == nullptr &&
+          decode_store.find("auto:decode-tail") != nullptr,
+          "unproven post-decode tail follows same-branch compaction policy");
+
     CheckpointStore named(1u << 30, 8);
     named.put(make_ckpt("named-base", {1, 2}));
     named.put(make_ckpt("named-ext", {1, 2, 3}));
@@ -389,6 +406,22 @@ void test_aligned_continuation_match() {
     miss.put(make_ckpt("unaligned-only", {1, 2, 3, 4, 5}));
     check(miss.best_prefix_match_aligned(prompt, hit, 4) == nullptr && hit == 0,
           "unaligned partial checkpoint is not used lossily");
+
+    CheckpointStore fixed_boundary;
+    auto fixed = make_ckpt("fixed-system", {1, 2, 3, 4, 5});
+    fixed.fixed_prefix_boundary = true;
+    fixed_boundary.put(fixed);
+    best = fixed_boundary.best_prefix_match_aligned(prompt, hit, 4);
+    check(best != nullptr && best->key == "fixed-system" && hit == 5,
+          "unaligned fixed-prefix boundary is eligible for strict continuation");
+
+    CheckpointStore decode_boundary;
+    auto decode_tail = make_ckpt("decode-tail", {1, 2, 3, 4, 5});
+    decode_tail.decode_produced = true;
+    decode_boundary.put(decode_tail);
+    best = decode_boundary.best_prefix_match_aligned(prompt, hit, 4);
+    check(best != nullptr && best->key == "decode-tail" && hit == 5,
+          "unaligned post-decode boundary is eligible for strict continuation");
 
     auto decode_produced = make_ckpt("decode-produced", {1, 2, 3, 4});
     decode_produced.continuation_safe = false;

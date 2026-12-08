@@ -215,6 +215,20 @@ int main(int argc, char** argv) {
           disk.best_prefix(b.tokens, 0, 4, true).has_value(), "disk budget evicts old entry");
     disk.close();
 
+    auto boundary = checkpoint(21);
+    boundary.tokens = {21, 2, 3, 4, 5};
+    boundary.cur_pos = 5;
+    boundary.fixed_prefix_boundary = true;
+    boundary.decode_produced = true;
+    check(disk.open(root, 4096, identity, 64), "reopen boundary metadata disk");
+    check(disk.save(boundary, true), "save fixed/decode boundary metadata");
+    disk.close();
+    check(disk.open(root, 4096, identity, 64), "rebuild fixed/decode boundary metadata");
+    restored = disk.best_prefix({21, 2, 3, 4, 5, 6}, 0, 4, false);
+    check(restored && restored->fixed_prefix_boundary && restored->decode_produced,
+          "unaligned fixed/decode boundary metadata survives restart and remains reusable");
+    disk.close();
+
     CheckpointDisk negative;
     const auto nohead_root = dir / "disk-nohead";
     check(negative.open(nohead_root, 4096, no_head_identity, 64), "open no-native-head disk");

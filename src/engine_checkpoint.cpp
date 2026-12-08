@@ -202,13 +202,21 @@ int UkaEngine::prefill_checkpoint_alignment() const {
     return (max_seq_ <= 65536) ? 4096 : 1024;
 }
 
-void UkaEngine::maybe_save_aligned_prefill_checkpoint(int abs_end_pos, bool had_vision) {
+void UkaEngine::maybe_save_aligned_prefill_checkpoint(int abs_end_pos, bool had_vision,
+                                                       int fixed_prefix_pos) {
     static const bool enabled = []() {
         const char* e = std::getenv("UKA_CKPT_AUTOSAVE");
         const char* p = std::getenv("UKA_PREFIX_CHECKPOINT");
         return (e && e[0] == '1') || (p && p[0] == '1');
     }();
     if (!enabled && !ckpt_disk_enabled_) return;
+    if (fixed_prefix_pos > 0 && cur_pos_ == fixed_prefix_pos) {
+        std::string ck_err;
+        if (!save_checkpoint("", ck_err, -1, false, true, true)) {
+            std::fprintf(stderr, "[uka] fixed-prefix checkpoint save failed: %s\n", ck_err.c_str());
+        }
+        return;
+    }
     const int alignment = prefill_checkpoint_alignment();
     if (alignment <= 0 || abs_end_pos <= 0 || (abs_end_pos % alignment) == 0) return;
     const int target = (abs_end_pos / alignment) * alignment;
@@ -220,7 +228,8 @@ void UkaEngine::maybe_save_aligned_prefill_checkpoint(int abs_end_pos, bool had_
 }
 
 bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int32_t next_token_hint,
-                                bool had_vision, bool continuation_safe) {
+                                bool had_vision, bool continuation_safe,
+                                bool fixed_prefix_boundary, bool decode_produced) {
     if (layers_.empty()) {
         err = "save_checkpoint requires a loaded model";
         return false;
@@ -257,6 +266,8 @@ bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int
     ck.kv_int8 = kv_int8_;
     ck.next_token_hint = next_token_hint;
     ck.continuation_safe = continuation_safe;
+    ck.fixed_prefix_boundary = fixed_prefix_boundary;
+    ck.decode_produced = decode_produced;
     ck.cache_identity = ckpt_identity_;
     ck.alignment_boundary = cur_pos_ > 0 &&
         (cur_pos_ % prefill_checkpoint_alignment()) == 0;
@@ -357,13 +368,14 @@ bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int
     bool disk_saved = false;
     if (ckpt_disk_enabled_ && !ck.had_vision && ck.continuation_safe && disk_sampling_compatible()) {
         const bool aligned = cur_pos_ > 0 && cur_pos_ % prefill_checkpoint_alignment() == 0;
+        const bool reusable_boundary = aligned || ck.fixed_prefix_boundary || ck.decode_produced;
         const bool ram_fits = bytes <= ckpt_store_.max_bytes() && ckpt_store_.max_slots() > 0;
         const bool explicit_save = !key_in.empty();
-        if (explicit_save || (aligned && !ram_fits)) {
+        if (explicit_save || (reusable_boundary && !ram_fits)) {
             disk_saved = ckpt_disk_.save(ck, true);
             if (!disk_saved) std::fprintf(stderr, "[uka] Disk checkpoint save failed\n");
         }
-        ck.disk_eligible = aligned && !disk_saved;
+        ck.disk_eligible = reusable_boundary && !disk_saved;
     }
     if (!ckpt_store_.put(std::move(ck))) {
         if (disk_saved) return true;
@@ -603,7 +615,8 @@ bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::str
 
 bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& full_prompt_ids, int32_t& next_token, int& out_cache_hit_tokens, std::string& err,
                                       const std::vector<VisionInjection>* vis_injs,
-                                      PrefixCacheObservation* observation) {
+                                      PrefixCacheObservation* observation,
+                                      int fixed_prefix_pos) {
     if (full_prompt_ids.empty()) {
         err = "Empty prompt";
         return false;
@@ -685,7 +698,7 @@ bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& full_prompt_id
                         return true;
                     }
                     std::vector<int32_t> suffix(full_prompt_ids.begin() + hit, full_prompt_ids.end());
-                    return prefill_tokens(suffix, next_token, err, nullptr);
+                    return prefill_tokens(suffix, next_token, err, nullptr, fixed_prefix_pos);
                 }
                 std::fprintf(stderr, "[uka] Disk checkpoint restore failed: %s\n", err.c_str());
                 err.clear();
@@ -704,19 +717,19 @@ bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& full_prompt_id
                 return true;
             }
             std::vector<int32_t> suffix(full_prompt_ids.begin() + ck_hit, full_prompt_ids.end());
-            return prefill_tokens(suffix, next_token, err, nullptr);
+            return prefill_tokens(suffix, next_token, err, nullptr, fixed_prefix_pos);
         }
     }
     if (live_hit > 0) {
         out_cache_hit_tokens = static_cast<int>(live_hit);
         finalize_observation(live_hit);
         std::vector<int32_t> suffix(full_prompt_ids.begin() + live_hit, full_prompt_ids.end());
-        return prefill_tokens(suffix, next_token, err, nullptr);
+        return prefill_tokens(suffix, next_token, err, nullptr, fixed_prefix_pos);
     }
     out_cache_hit_tokens = 0;
     finalize_observation(0);
     reset_state();
-    return prefill_tokens(full_prompt_ids, next_token, err, vis_injs);
+    return prefill_tokens(full_prompt_ids, next_token, err, vis_injs, fixed_prefix_pos);
 }
 
 } // namespace uka

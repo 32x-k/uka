@@ -23,6 +23,25 @@ namespace uka {
 
 using namespace engine_detail;
 
+// Choose the next prefill chunk in absolute token coordinates. Without a
+// protected fixed prefix this is the legacy fixed-size chunker. With one, chunk
+// ends are deterministic: the fixed boundary is materialized exactly, and the
+// following transitional chunk returns to the global checkpoint-alignment grid.
+// Warm and cold runs that share the same boundary therefore use the same batch
+// phase after that boundary.
+static int prefill_chunk_size(int cur_pos, int remaining, int max_chunk,
+                              int fixed_prefix_pos, int alignment) {
+    int count = std::min(max_chunk, remaining);
+    if (fixed_prefix_pos <= 0 || alignment <= 0) return count;
+    int target = cur_pos + count;
+    if (fixed_prefix_pos > cur_pos) target = std::min(target, fixed_prefix_pos);
+    if (cur_pos % alignment != 0) {
+        const int next_aligned = (cur_pos / alignment + 1) * alignment;
+        if (next_aligned > cur_pos) target = std::min(target, next_aligned);
+    }
+    return std::max(1, target - cur_pos);
+}
+
 static bool exl3_prefill_supports_fp8(const std::vector<Exl3Expert>& experts) {
     return !experts.empty() && std::all_of(experts.begin(), experts.end(),
         [](const Exl3Expert& e) {
@@ -252,7 +271,8 @@ bool UkaEngine::warm_prefill_scratch(std::string& err) {
 }
 
 bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& next_token, std::string& err,
-                               const std::vector<VisionInjection>* vis_injs) {
+                               const std::vector<VisionInjection>* vis_injs,
+                               int fixed_prefix_pos) {
     if (ckpt_disk_enabled_ && vis_injs && !vis_injs->empty()) ckpt_live_had_vision_ = true;
     if (token_ids.empty()) {
         err = "Empty prompt";
@@ -263,10 +283,11 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
     if (exl3_) {
         if (vis_injs && !vis_injs->empty()) { err = "EXL3 requires a text prompt"; return false; }
         if (token_ids.size() > size_t(max_seq_ - cur_pos_)) { err = "Prompt exceeds context"; return false; }
-        return prefill_tokens_exl3(token_ids, next_token, err);
+        return prefill_tokens_exl3(token_ids, next_token, err, fixed_prefix_pos);
     }
     if (token_ids.size() == 1 && (!vis_injs || vis_injs->empty())) {
         if (!forward_token(token_ids[0], next_token, err)) return false;
+        maybe_save_aligned_prefill_checkpoint(cur_pos_, false, fixed_prefix_pos);
         report_prefill_progress(1, 1);
         return true;
     }
@@ -384,8 +405,11 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
     // pruning must stay off while exporting.
     const bool ll_prune = ll_prune_enabled && !dflash2_.is_loaded() && !mtp_.is_loaded() && !dfly2_exporter_;
 
-    for (int offset = 0; offset < n_tot; offset += kMaxChunk) {
-        const int T = std::min(kMaxChunk, n_tot - offset);
+    int chunk_len = 0;
+    for (int offset = 0; offset < n_tot; offset += chunk_len) {
+        chunk_len = prefill_chunk_size(cur_pos_, n_tot - offset, kMaxChunk,
+                                       fixed_prefix_pos, prefill_checkpoint_alignment());
+        const int T = chunk_len;
         const int pos0 = cur_pos_;
         if (dfly2_exporter_) for (auto& v : dfly2_tile_segs_) v.clear();
 
@@ -868,7 +892,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
             dfork_.pmi().add_tokens(token_ids.data() + offset, T);
 
         if (suffix_drafter_) suffix_drafter_->append_tokens(token_ids.data() + offset, T);
-        maybe_save_aligned_prefill_checkpoint(abs_end_pos, vis_injs && !vis_injs->empty());
+        maybe_save_aligned_prefill_checkpoint(abs_end_pos, vis_injs && !vis_injs->empty(), fixed_prefix_pos);
 
         // On the final chunk, copy the last token's R[4, H] into d_R_ and run LM Head -> Argmax/Sample!
         if (offset + T >= n_tot) {
@@ -904,7 +928,8 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
 // EXL3 Batched Prefill (Trellis WMMA GEMMs + grouped dual-GPU MoE)
 // ============================================================================
 
-bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32_t& next_token, std::string& err) {
+bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32_t& next_token, std::string& err,
+                                    int fixed_prefix_pos) {
     const auto& cfg = model_.config();
     const ModelGeometry geometry(cfg);
     const int H        = geometry.hidden();
@@ -1135,8 +1160,11 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
         return exl3_status(project_exl3_prefill(w.matrix, x, y, e_xr, m, ps, shared_prefill), err);
     };
 
-    for (int offset = 0; offset < n_tot; offset += kMaxChunk) {
-        const int T = std::min(kMaxChunk, n_tot - offset);
+    int chunk_len = 0;
+    for (int offset = 0; offset < n_tot; offset += chunk_len) {
+        chunk_len = prefill_chunk_size(cur_pos_, n_tot - offset, kMaxChunk,
+                                       fixed_prefix_pos, prefill_checkpoint_alignment());
+        const int T = chunk_len;
         const int pos0 = cur_pos_;
         if (dfly2_exporter_) for (auto& v : dfly2_tile_segs_) v.clear();
 
@@ -2262,7 +2290,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             dfork_.pmi().add_tokens(token_ids.data() + offset, T);
 
         if (suffix_drafter_) suffix_drafter_->append_tokens(token_ids.data() + offset, T);
-        maybe_save_aligned_prefill_checkpoint(abs_end_pos, false);
+        maybe_save_aligned_prefill_checkpoint(abs_end_pos, false, fixed_prefix_pos);
 
         // On the final chunk, copy the last token's R[4, H] into d_R_ and run LM Head -> Argmax/Sample!
         if (offset + T >= n_tot) {

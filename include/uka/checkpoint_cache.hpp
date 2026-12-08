@@ -60,6 +60,15 @@ struct SequenceCheckpoint {
     int32_t next_token_hint = -1;    // prediction after the last token (-1 = unknown)
     int dflash_ctx_next = -1;        // DFlash2 committed high-water mark (-1 = no drafter state)
     bool continuation_safe = true;
+    // True for checkpoints taken at an exact chat fixed-prefix boundary (for
+    // example the end of the system prompt). These boundaries are deliberate
+    // branch points, so they may be reused even when not chunk-aligned and are
+    // protected from same-branch tail compaction.
+    bool fixed_prefix_boundary = false;
+    // True for checkpoints taken after committed decode. Decode-produced state
+    // is the canonical continuation state for a completed generation turn and
+    // may be reused at its exact, unaligned token extent.
+    bool decode_produced = false;
     // Content/configuration identity of the model + execution layout that
     // produced this state. Prefix reuse must compare this value, not tokens alone.
     std::string cache_identity;
@@ -242,7 +251,8 @@ public:
             if (!ck.continuation_safe) continue;
             if (exact && ck.next_token_hint < 0) continue;
             if (!exact && continuation_alignment > 0 &&
-                (ck.cur_pos % continuation_alignment) != 0) continue;
+                (ck.cur_pos % continuation_alignment) != 0 &&
+                !ck.fixed_prefix_boundary && !ck.decode_produced) continue;
             ck.last_used = ++tick_;
             if (count_hit) ++ck.hit_count;
             out_hit = n;
@@ -294,7 +304,8 @@ public:
             if (!ck.continuation_safe) continue;
             if (exact && ck.next_token_hint < 0) continue;
             if (!exact && continuation_alignment > 0 &&
-                (ck.cur_pos % continuation_alignment) != 0) continue;
+                (ck.cur_pos % continuation_alignment) != 0 &&
+                !ck.fixed_prefix_boundary && !ck.decode_produced) continue;
             if (ck.cache_identity == required_identity) continue;
             out_hit = n;
             return true;
@@ -472,8 +483,8 @@ private:
     // Auto checkpoints are ephemeral content-addressed cache entries. When a
     // new one extends an older auto checkpoint on the same token branch, the
     // older per-turn tail is redundant for the append-only session that just
-    // produced it. Keep aligned boundary checkpoints (shared-prefix
-    // candidates) and entries already proven useful by multiple hits. Named
+    // produced it. Keep aligned and deliberate boundary checkpoints (shared-prefix
+    // or branch-point candidates) and entries already proven useful by multiple hits. Named
     // checkpoints are user-visible handles and are never compacted implicitly.
     void compact_extended_ancestors(const SequenceCheckpoint& incoming) {
         if (!auto_key(incoming.key)) return;
@@ -481,7 +492,7 @@ private:
         for (const auto& item : slots_) {
             const SequenceCheckpoint& existing = item.second;
             if (!auto_key(existing.key) || existing.alignment_boundary ||
-                existing.hit_count > 1 ||
+                existing.fixed_prefix_boundary || existing.hit_count > 1 ||
                 existing.cache_identity != incoming.cache_identity ||
                 existing.had_vision != incoming.had_vision ||
                 existing.kv_int8 != incoming.kv_int8 ||

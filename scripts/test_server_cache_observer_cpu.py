@@ -32,6 +32,8 @@ def server(fixture, model, extra_env=None):
         "UKA_PREFIX_CHECKPOINT_MAX_MB",
         "UKA_CKPT_MAX_MB",
         "UKA_PREFIX_CHECKPOINT",
+        "UKA_PREFIX_CHECKPOINT_POST_DECODE",
+        "UKA_PREFIX_CHECKPOINT_DECODE",
     ):
         env.pop(key, None)
     if extra_env:
@@ -94,6 +96,17 @@ def post_chat_stream_final(base, messages, **extra):
 def get_cache(base):
     with urllib.request.urlopen(base + "/v1/runtime/cache", timeout=5) as response:
         return json.loads(response.read().decode())
+
+
+def wait_for_ram_checkpoint(base, slots, token_len=None, timeout=2.0):
+    deadline = time.monotonic() + timeout
+    while True:
+        ram = get_cache(base)["ram_checkpoint_store"]
+        if ram["slots"] == slots and (token_len is None or ram["bytes"] == token_len * 4):
+            return ram
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"timed out waiting for RAM checkpoint slots={slots}: {ram}")
+        time.sleep(0.01)
 
 
 def delete_cache(base):
@@ -310,6 +323,89 @@ def test_checkpoint_hit_stats(fixture, model):
         print("PASS checkpoint restore hits update runtime statistics and protection")
 
 
+def test_fixed_system_prefix_boundary(fixture, model):
+    extra_env = {
+        "UKA_PREFIX_CHECKPOINT": "1",
+    }
+    with server(fixture, model, extra_env) as (base, stdout):
+        read_ids(stdout)
+        read_ids(stdout)
+        system_message = {
+            "role": "system",
+            "content": "Stable Pi instructions for compaction reuse. Keep this fixed across sessions.",
+        }
+        first_messages = [system_message, {"role": "user", "content": "original history that will be compacted"}]
+        first_response = post_chat(base, first_messages)
+        first_ids = read_ids(stdout)
+        assert first_response["timings"]["cache_hit_tokens"] == 0
+        ram_after_first = get_cache(base)["ram_checkpoint_store"]
+        assert ram_after_first["slots"] == 2
+        print("PASS fixed system boundary and post-prefill checkpoints coexist")
+
+        compacted_messages = [system_message, {"role": "user", "content": "summary of replaced history"}]
+        compacted_response = post_chat(base, compacted_messages)
+        compacted_ids = read_ids(stdout)
+        hit = compacted_response["timings"]["cache_hit_tokens"]
+        assert 0 < hit < len(compacted_ids)
+        assert hit < 1024
+        assert compacted_ids[:hit] == first_ids[:hit]
+        assert hit < common_prefix_len(first_ids, compacted_ids)
+        assert_timing(compacted_response["timings"], hit, len(compacted_ids), "none", hit)
+        print("PASS non-aligned fixed system prefix survives compaction rewrite")
+
+
+def test_post_decode_checkpoint_reuse(fixture, model):
+    extra_env = {
+        "UKA_PREFIX_CHECKPOINT": "1",
+        "UKA_FIXTURE_OUTPUT": "A",
+    }
+    with server(fixture, model, extra_env) as (base, stdout):
+        read_ids(stdout)
+        read_ids(stdout)
+        messages = [{"role": "user", "content": "Hello"}]
+        first_response = post_chat(base, messages, max_tokens=4, return_token_ids=True)
+        first_ids = read_ids(stdout)
+        generated_ids = first_response["token_ids"]
+        assert generated_ids
+        committed_len = len(first_ids) + len(generated_ids)
+        ram_after_first = wait_for_ram_checkpoint(base, 1, committed_len)
+        assert ram_after_first["slots"] == 1
+        assert ram_after_first["bytes"] == committed_len * 4
+        print("PASS post-decode checkpoint replaces redundant post-prefill tail")
+
+        post_chat(base, [{"role": "user", "content": "unrelated branch"}])
+        read_ids(stdout)
+        continuation_messages = [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "A"},
+            {"role": "user", "content": "Next"},
+        ]
+        continuation_response = post_chat(base, continuation_messages)
+        continuation_ids = read_ids(stdout)
+        assert continuation_ids[:committed_len] == (first_ids + generated_ids)
+        assert_timing(continuation_response["timings"], committed_len, len(continuation_ids),
+                      "none", committed_len)
+        print("PASS post-decode checkpoint is reused after live-state divergence")
+
+
+def test_post_decode_checkpoint_opt_out(fixture, model):
+    extra_env = {
+        "UKA_PREFIX_CHECKPOINT": "1",
+        "UKA_PREFIX_CHECKPOINT_POST_DECODE": "0",
+        "UKA_FIXTURE_OUTPUT": "A",
+    }
+    with server(fixture, model, extra_env) as (base, stdout):
+        read_ids(stdout)
+        read_ids(stdout)
+        response = post_chat(base, [{"role": "user", "content": "Hello"}], max_tokens=4)
+        ids = read_ids(stdout)
+        assert response["usage"]["completion_tokens"] == 1
+        ram = get_cache(base)["ram_checkpoint_store"]
+        assert ram["slots"] == 1
+        assert ram["bytes"] == len(ids) * 4
+        print("PASS post-decode checkpoint opt-out retains only post-prefill state")
+
+
 def test_slot_override_and_branch_compaction(fixture, model):
     extra_env = {
         "UKA_PREFIX_CHECKPOINT": "1",
@@ -353,4 +449,7 @@ def test_slot_override_and_branch_compaction(fixture, model):
 if __name__ == "__main__":
     test(*sys.argv[1:])
     test_checkpoint_hit_stats(*sys.argv[1:])
+    test_fixed_system_prefix_boundary(*sys.argv[1:])
+    test_post_decode_checkpoint_reuse(*sys.argv[1:])
+    test_post_decode_checkpoint_opt_out(*sys.argv[1:])
     test_slot_override_and_branch_compaction(*sys.argv[1:])

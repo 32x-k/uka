@@ -205,6 +205,7 @@ struct InferenceJob {
     std::vector<int32_t> prompt_ids;
     std::vector<VisionInjection> vis_injs;
     int prompt_tokens = 0;
+    int fixed_prefix_tokens = 0;
     int32_t next_tok = 0;
     int cache_hit = 0;
     int cache_first_diff_pos = -1;
@@ -620,23 +621,70 @@ private:
         cache_clear_cv_.notify_all();
     }
 
+    static bool prefix_checkpoint_feature_enabled() {
+        static const bool enabled = []() {
+            const char* legacy = std::getenv("UKA_CKPT_AUTOSAVE");
+            const char* feature = std::getenv("UKA_PREFIX_CHECKPOINT");
+            return (legacy && legacy[0] == '1') || (feature && feature[0] == '1');
+        }();
+        return enabled;
+    }
+
+    static bool post_decode_checkpoint_enabled() {
+        if (!prefix_checkpoint_feature_enabled()) return false;
+        static const bool disabled = []() {
+            const char* value = std::getenv("UKA_PREFIX_CHECKPOINT_POST_DECODE");
+            if (!value) value = std::getenv("UKA_PREFIX_CHECKPOINT_DECODE");
+            return value && value[0] == '0';
+        }();
+        return !disabled;
+    }
+
+    void maybe_save_post_decode_checkpoint(const JobPtr& job) {
+        if (!post_decode_checkpoint_enabled() || job->canceled || !job->client_alive ||
+            job->slot >= 0 || job->generated <= 0) {
+            return;
+        }
+        // Length/stop truncation can leave the final emitted token uncommitted;
+        // require at least one committed decode token so a max_tokens=1 response
+        // does not spend a checkpoint slot duplicating the post-prefill state.
+        if (engine_.cur_pos() <= job->prompt_tokens) return;
+        static std::atomic<bool> identity_unavailable_logged{false};
+        if (!engine_.checkpoint_identity_ready()) {
+            if (!identity_unavailable_logged.exchange(true, std::memory_order_relaxed)) {
+                std::fprintf(stderr, "[uka-server] post-decode checkpoint saves skipped: identity unavailable\n");
+            }
+            return;
+        }
+        std::string ck_err;
+        if (!engine_.save_checkpoint("", ck_err, job->next_tok, !job->vis_injs.empty(),
+                                     true, false, true)) {
+            std::fprintf(stderr, "[uka-server] post-decode checkpoint save failed: %s\n", ck_err.c_str());
+        }
+    }
+
     bool prepare_prompt(const JobPtr& job, std::string& err) {
         const JsonVal& root = job->root;
         job->prompt_ids.clear();
         job->vis_injs.clear();
+        job->fixed_prefix_tokens = 0;
         if (job->chat) {
             std::vector<PromptRenderPart> parts;
             if (!render_qwen_chat_prompt(root, parts, err, cfg_.tool_call_format)) return false;
 
             std::string vis_err;
             auto append_text = [&](const std::string& s, bool recognize_thinking_tags = false) {
-                if (s.empty()) return;
+                if (s.empty()) return size_t(0);
                 auto ids = engine_.tokenizer().encode(s, recognize_thinking_tags);
                 job->prompt_ids.insert(job->prompt_ids.end(), ids.begin(), ids.end());
+                return ids.size();
             };
+            bool fixed_prefix_open = true;
             for (const PromptRenderPart& part : parts) {
+                if (!part.fixed_prefix) fixed_prefix_open = false;
                 if (!part.image_url) {
-                    append_text(part.text, part.recognize_thinking_tags);
+                    const size_t added = append_text(part.text, part.recognize_thinking_tags);
+                    if (fixed_prefix_open) job->fixed_prefix_tokens += static_cast<int>(added);
                     continue;
                 }
                 const std::string& u = part.text;
@@ -727,7 +775,7 @@ private:
         PrefixCacheObservation cache_observation;
         if (!engine_.prefill_tokens_cached(job->prompt_ids, job->next_tok, job->cache_hit, err,
                                            job->vis_injs.empty() ? nullptr : &job->vis_injs,
-                                           &cache_observation)) {
+                                           &cache_observation, job->fixed_prefix_tokens)) {
             return false;
         }
         if (!log_state->start_logged) {
@@ -1056,6 +1104,7 @@ private:
             }
         }
 
+        maybe_save_post_decode_checkpoint(job);
         const double dec_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - job->decode_start).count();
         const double tok_s = (dec_ms > 0.0) ? (job->generated * 1000.0 / dec_ms) : 0.0;

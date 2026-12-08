@@ -33,6 +33,7 @@ struct PromptRenderPart {
     std::string text;
     bool image_url = false;
     bool recognize_thinking_tags = false;
+    bool fixed_prefix = false;
 };
 
 inline std::string chat_role(const JsonVal& message) {
@@ -54,9 +55,9 @@ inline std::string chat_content_text(const JsonVal& message) {
 }
 
 inline void append_prompt_text(std::vector<PromptRenderPart>& parts, const std::string& text,
-                               bool recognize_thinking_tags = false) {
+                               bool recognize_thinking_tags = false, bool fixed_prefix = false) {
     if (text.empty()) return;
-    parts.push_back({text, false, recognize_thinking_tags});
+    parts.push_back({text, false, recognize_thinking_tags, fixed_prefix});
 }
 
 inline void append_chat_content_parts(const JsonVal& message, std::vector<PromptRenderPart>& parts) {
@@ -295,11 +296,11 @@ inline bool render_qwen_chat_prompt(const JsonVal& root, std::vector<PromptRende
             system += canonical_tools_system_prompt(*tools, forced_tool);
         }
         system += "<|im_end|>\n";
-        append_prompt_text(parts, system);
+        append_prompt_text(parts, system, false, true);
     } else if (first_system) {
-        append_prompt_text(parts, "<|im_start|>system\n");
-        append_prompt_text(parts, chat_content_text(messages->arr.front()));
-        append_prompt_text(parts, "<|im_end|>\n");
+        append_prompt_text(parts, "<|im_start|>system\n", false, true);
+        append_prompt_text(parts, chat_content_text(messages->arr.front()), false, true);
+        append_prompt_text(parts, "<|im_end|>\n", false, true);
     }
 
     for (size_t i = 0; i < messages->arr.size(); ++i) {

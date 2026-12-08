@@ -73,6 +73,8 @@ private:
     struct Entry {
         std::vector<int32_t> tokens;
         bool has_hint = false;
+        bool fixed_prefix_boundary = false;
+        bool decode_produced = false;
         uintmax_t bytes = 0;
         std::filesystem::file_time_type stamp;
     };

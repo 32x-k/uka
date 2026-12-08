@@ -97,7 +97,7 @@ bool read_prefix(Reader& in, const std::string& identity, size_t max_tokens,
         !in.field(version) || version != kVersion ||
         !in.bytes(id.data(), id.size()) || std::string_view(id.data(), id.size()) != identity ||
         !in.field(count) || count == 0 || count > max_tokens ||
-        !in.field(flags) || flags > 3 ||
+        !in.field(flags) || flags > 15 ||
         !in.field(ck.ple_prev[0]) || !in.field(ck.ple_prev[1]) ||
         !in.field(ck.next_token_hint) || ck.next_token_hint < -1 ||
         !in.field(ck.dflash_ctx_next) || ck.dflash_ctx_next < -1 ||
@@ -105,6 +105,8 @@ bool read_prefix(Reader& in, const std::string& identity, size_t max_tokens,
     ck.cur_pos = static_cast<int>(count);
     ck.decode_index_valid = flags & 1;
     ck.kv_int8 = flags & 2;
+    ck.fixed_prefix_boundary = flags & 4;
+    ck.decode_produced = flags & 8;
     ck.tokens.resize(count);
     return in.bytes(ck.tokens.data(), ck.tokens.size() * sizeof(int32_t));
 }
@@ -134,7 +136,8 @@ bool read_payload(Reader& in, SequenceCheckpoint& ck) {
 
 bool write_payload(Writer& out, const SequenceCheckpoint& ck, const std::string& identity,
                    bool allow_hint) {
-    const uint32_t flags = (ck.decode_index_valid ? 1 : 0) | (ck.kv_int8 ? 2 : 0);
+    const uint32_t flags = (ck.decode_index_valid ? 1 : 0) | (ck.kv_int8 ? 2 : 0) |
+        (ck.fixed_prefix_boundary ? 4 : 0) | (ck.decode_produced ? 8 : 0);
     if (!out.field(kMagic) || !out.field(kVersion) || !out.bytes(identity.data(), identity.size()) ||
         !out.field(uint32_t(ck.tokens.size())) || !out.field(flags) ||
         !out.field(ck.ple_prev[0]) || !out.field(ck.ple_prev[1]) ||
@@ -445,6 +448,8 @@ bool CheckpointDisk::open(const fs::path& dir, size_t budget, std::string identi
             if (read_prefix(in, identity_, max_tokens_, ck)) {
                 entry.tokens = std::move(ck.tokens);
                 entry.has_hint = ck.next_token_hint >= 0;
+                entry.fixed_prefix_boundary = ck.fixed_prefix_boundary;
+                entry.decode_produced = ck.decode_produced;
             }
         }
         entries_.emplace(name, std::move(entry));
@@ -581,7 +586,8 @@ bool CheckpointDisk::save(const SequenceCheckpoint& ck, bool allow_hint) {
         ::unlink(tmp.c_str());
         return false;
     }
-    entries_[name] = {ck.tokens, allow_hint && ck.next_token_hint >= 0, bytes,
+    entries_[name] = {ck.tokens, allow_hint && ck.next_token_hint >= 0,
+                      ck.fixed_prefix_boundary, ck.decode_produced, bytes,
                       fs::file_time_type::clock::now()};
     const int dir_fd = ::open(dir_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dir_fd < 0) return false;
@@ -600,7 +606,8 @@ std::optional<SequenceCheckpoint> CheckpointDisk::best_prefix(
             const size_t n = entry.tokens.size();
             if (n <= hit || n > prompt.size() ||
                 (n == prompt.size() ? !(allow_exact && entry.has_hint)
-                                    : (alignment > 0 && n % alignment != 0)) ||
+                                    : (alignment > 0 && n % alignment != 0 &&
+                                       !entry.fixed_prefix_boundary && !entry.decode_produced)) ||
                 !std::equal(entry.tokens.begin(), entry.tokens.end(), prompt.begin())) continue;
             best = it;
             hit = n;

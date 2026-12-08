@@ -171,7 +171,8 @@ public:
     // Batched prefill for prompt tokens (processes in chunks up to 2048 tokens using WMMA GEMM + grouped MoE)
     // Optional vis_injs injects VisionEncoder [N_vis, 2560] embeddings at <|image_pad|> spans!
     bool prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& next_token, std::string& err,
-                        const std::vector<VisionInjection>* vis_injs = nullptr);
+                        const std::vector<VisionInjection>* vis_injs = nullptr,
+                        int fixed_prefix_pos = 0);
 
     // Pre-allocate the persistent prefill chunk scratch (call after all model parts are loaded,
     // incl. DFlash2). Optional — prefill allocates lazily on first use otherwise.
@@ -181,7 +182,8 @@ public:
     // is a strict prefix of full_prompt_ids; otherwise resets state and prefills from scratch.
     bool prefill_tokens_cached(const std::vector<int32_t>& full_prompt_ids, int32_t& next_token, int& out_cache_hit_tokens, std::string& err,
                                const std::vector<VisionInjection>* vis_injs = nullptr,
-                               PrefixCacheObservation* observation = nullptr);
+                               PrefixCacheObservation* observation = nullptr,
+                               int fixed_prefix_pos = 0);
 
     // Single-Sequence Checkpoint Cache: snapshot the full committed recurrent state
     // (QSA KV/indexer + GDN state/conv + PLE history + DFlash2 hidden/ring-KV +
@@ -195,7 +197,8 @@ public:
     // Entries are LRU-evicted with multiple-hit prefixes protected preferentially;
     // auto-keyed same-branch tail extensions compact their unproven ancestors.
     bool save_checkpoint(const std::string& key, std::string& err, int32_t next_token_hint = -1,
-                         bool had_vision = false, bool continuation_safe = true);
+                         bool had_vision = false, bool continuation_safe = true,
+                         bool fixed_prefix_boundary = false, bool decode_produced = false);
 
     // Apply UKA_PREFIX_CHECKPOINT_SLOTS / UKA_CKPT_MAX_SLOTS and checkpoint
     // MiB budget environment variables to the host-side store. Called by the
@@ -444,7 +447,8 @@ private:
     bool ckpt_h2d(void* dst_dev, const uint8_t* src_host, size_t bytes, hipStream_t ps, std::string& err);
     bool restore_checkpoint_state_(const SequenceCheckpoint& ck, std::string& err);
     int prefill_checkpoint_alignment() const;
-    void maybe_save_aligned_prefill_checkpoint(int abs_end_pos, bool had_vision);
+    void maybe_save_aligned_prefill_checkpoint(int abs_end_pos, bool had_vision,
+                                               int fixed_prefix_pos = 0);
 
     // Global weights on R9700 VRAM
     DeviceTensor w_token_embd_;
@@ -942,7 +946,8 @@ private:
     void free_prefill_cold_copy();
     void free_prefill_scratch();
     bool ensure_prefill_scratch(int max_T, std::string& err);
-    bool prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32_t& next_token, std::string& err);
+    bool prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32_t& next_token, std::string& err,
+                             int fixed_prefix_pos = 0);
     bool init_verify_scratch(int graph_T, std::string& err);
     void build_verify_graphs(int T);
     void destroy_verify_graphs();
