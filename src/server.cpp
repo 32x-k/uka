@@ -965,9 +965,11 @@ private:
     }
 
     std::string usage_json(const JobPtr& job) const {
+        const int cached_tokens = std::clamp(job->cache_hit, 0, job->prompt_tokens);
         return "{\"prompt_tokens\":" + std::to_string(job->prompt_tokens) +
                ",\"completion_tokens\":" + std::to_string(job->generated) +
-               ",\"total_tokens\":" + std::to_string(job->prompt_tokens + job->generated) + "}";
+               ",\"total_tokens\":" + std::to_string(job->prompt_tokens + job->generated) +
+               ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(cached_tokens) + "}}";
     }
 
     void finish_job(const JobPtr& job) {

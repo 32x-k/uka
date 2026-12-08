@@ -61,6 +61,28 @@ def post_chat(base, messages, **extra):
         return json.loads(response.read().decode())
 
 
+def post_chat_stream_final(base, messages, **extra):
+    payload = {
+        "messages": messages,
+        "max_tokens": 1,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        **extra,
+    }
+    req = urllib.request.Request(base + "/v1/chat/completions",
+                                 data=json.dumps(payload).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as response:
+        body = response.read().decode()
+    events = body.strip().split("\n\n")
+    assert events[-1] == "data: [DONE]"
+    chunks = [json.loads(event.removeprefix("data: ")) for event in events[:-1]]
+    final = chunks[-1]
+    assert final["choices"][0]["finish_reason"] == "length"
+    assert "usage" in final
+    return final
+
+
 def get_cache(base):
     with urllib.request.urlopen(base + "/v1/runtime/cache", timeout=5) as response:
         return json.loads(response.read().decode())
@@ -106,6 +128,13 @@ def assert_timing(timings, hit, prompt_len, reason, first_diff):
     assert timings["cache_first_diff_pos"] == first_diff
 
 
+def assert_usage(usage, prompt_len, completion_tokens, cached_tokens):
+    assert usage["prompt_tokens"] == prompt_len
+    assert usage["completion_tokens"] == completion_tokens
+    assert usage["total_tokens"] == prompt_len + completion_tokens
+    assert usage["prompt_tokens_details"] == {"cached_tokens": cached_tokens}
+
+
 def test(fixture, model):
     with server(fixture, model, {"UKA_FIXTURE_DECODE_DELAY_MS": "250"}) as (base, stdout):
         read_ids(stdout)  # reference encoding with thinking enabled
@@ -127,6 +156,7 @@ def test(fixture, model):
         )
         first_ids = read_ids(stdout)
         assert_timing(first_response["timings"], 0, len(first_ids), "cold", None)
+        assert_usage(first_response["usage"], len(first_ids), 1, 0)
         after_first = get_cache(base)
         assert_cache_endpoint_shape(after_first)
         assert after_first["live"]["tokens"] == len(first_ids)
@@ -144,6 +174,7 @@ def test(fixture, model):
         assert second_ids[:len(first_ids)] == first_ids
         assert_timing(second_response["timings"], len(first_ids), len(second_ids),
                       "none", len(first_ids))
+        assert_usage(second_response["usage"], len(second_ids), 1, len(first_ids))
         print("PASS live-prefix reuse telemetry")
 
         third_response = post_chat(base, [{"role": "user", "content": "Goodbye"}])
@@ -152,6 +183,7 @@ def test(fixture, model):
         assert overlap > 0 and overlap < len(third_ids)
         assert_timing(third_response["timings"], 0, len(third_ids),
                       "prefix_mismatch", overlap)
+        assert_usage(third_response["usage"], len(third_ids), 1, 0)
         final = get_cache(base)
         assert_cache_endpoint_shape(final)
         assert final["live"]["tokens"] == len(third_ids)
@@ -183,6 +215,7 @@ def test(fixture, model):
         cold_ids = read_ids(stdout)
         assert cold_ids == third_ids
         assert_timing(cold_response["timings"], 0, len(cold_ids), "cold", None)
+        assert_usage(cold_response["usage"], len(cold_ids), 1, 0)
         print("PASS first request after DELETE is a cold cache miss")
 
         in_flight = {}
@@ -217,6 +250,28 @@ def test(fixture, model):
         assert status == 200, (status, final_clear)
         assert get_cache(base)["ram_checkpoint_store"]["slots"] == 0
         print("PASS runtime cache can be cleared after in-flight job completion")
+
+        stream_cold_final = post_chat_stream_final(
+            base,
+            [{"role": "user", "content": "Stream Hello"}],
+        )
+        stream_cold_ids = read_ids(stdout)
+        assert stream_cold_final["timings"]["cache_hit_tokens"] == 0
+        assert_usage(stream_cold_final["usage"], len(stream_cold_ids), 1, 0)
+        print("PASS streaming cold-miss usage reports zero cached tokens")
+
+        stream_hit_messages = [
+            {"role": "user", "content": "Stream Hello"},
+            {"role": "assistant", "content": "A"},
+            {"role": "user", "content": "Stream Next"},
+        ]
+        stream_hit_final = post_chat_stream_final(base, stream_hit_messages)
+        stream_hit_ids = read_ids(stdout)
+        assert stream_hit_ids[:len(stream_cold_ids)] == stream_cold_ids
+        stream_hit = stream_hit_final["timings"]["cache_hit_tokens"]
+        assert stream_hit > 0
+        assert_usage(stream_hit_final["usage"], len(stream_hit_ids), 1, stream_hit)
+        print("PASS streaming prefix-hit usage reports cached tokens")
 
 
 if __name__ == "__main__":

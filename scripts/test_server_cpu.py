@@ -135,7 +135,10 @@ def test(fixture, model, baseline=None):
             assert ("usage" in final) == expect_usage
             if expect_usage:
                 assert final["usage"] == {"prompt_tokens": len(on_ids), "completion_tokens": 1,
-                                          "total_tokens": len(on_ids) + 1}
+                                          "total_tokens": len(on_ids) + 1,
+                                          "prompt_tokens_details": {
+                                              "cached_tokens": timings["cache_hit_tokens"],
+                                          }}
             print(f"PASS final SSE chunk {options}: timings{', usage' if expect_usage else ''}")
 
     stderr = stderr_parts[0]
