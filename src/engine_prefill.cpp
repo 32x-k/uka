@@ -1055,11 +1055,12 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
         if (e && e[0] == '1') return ColdExchange::LocalSum;
         return ColdExchange::Ordered;
     }();
-    // On dual GPU, EVICT decode measured faster after the scalar combine.
-    // UKA_EXL3_PF_ORDERED_COMBINE=0/1 overrides the mode-specific default.
+    // Ordered combine preserves the per-token accumulation order and lets the
+    // cold-copy path stage helper results into VRAM instead of making the
+    // scatter read pinned memory over the interconnect. UKA_EXL3_PF_ORDERED_COMBINE=0
+    // restores the scalar pinned-read path.
     static const char* combine_env = std::getenv("UKA_EXL3_PF_ORDERED_COMBINE");
-    const bool ordered_combine = combine_env ? combine_env[0] != '0'
-                                             : !(tree_evict_ && rt_.has_helper());
+    const bool ordered_combine = combine_env ? combine_env[0] != '0' : true;
     const bool use_cold_copy = ordered_combine && gpu_moe_enabled &&
         cold_exchange == ColdExchange::Ordered && H % 4 == 0 && rt_.has_helper() &&
         rt_.primary().arch.rfind("gfx1201", 0) == 0;
