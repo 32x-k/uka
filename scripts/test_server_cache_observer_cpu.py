@@ -26,6 +26,14 @@ def server(fixture, model, extra_env=None):
         "UKA_FIXTURE_CACHE_MODE": "stateful",
         "UKA_HTTP_MAX_BATCH": "1",
     }
+    for key in (
+        "UKA_PREFIX_CHECKPOINT_SLOTS",
+        "UKA_CKPT_MAX_SLOTS",
+        "UKA_PREFIX_CHECKPOINT_MAX_MB",
+        "UKA_CKPT_MAX_MB",
+        "UKA_PREFIX_CHECKPOINT",
+    ):
+        env.pop(key, None)
     if extra_env:
         env.update(extra_env)
     with subprocess.Popen([fixture, model, str(port)], stdout=subprocess.PIPE,
@@ -111,7 +119,7 @@ def assert_cache_endpoint_shape(snapshot):
     assert live["tokens"] == live["kv_tokens"] == live["gdn_tokens"]
     assert all(isinstance(live[key], int) and live[key] >= 0 for key in live)
     ram = snapshot["ram_checkpoint_store"]
-    assert set(ram) == {"slots", "bytes", "max_slots", "max_bytes"}
+    assert set(ram) == {"slots", "bytes", "max_slots", "max_bytes", "hits", "protected_slots"}
     assert all(isinstance(ram[key], int) and ram[key] >= 0 for key in ram)
     disk = snapshot["nvme_checkpoint_disk"]
     assert set(disk) == {"enabled", "entries", "bytes", "budget_bytes"}
@@ -144,6 +152,9 @@ def test(fixture, model):
         assert_cache_endpoint_shape(initial)
         assert initial["live"]["tokens"] == 0
         assert initial["ram_checkpoint_store"]["slots"] == 0
+        assert initial["ram_checkpoint_store"]["max_slots"] == 32
+        assert initial["ram_checkpoint_store"]["hits"] == 0
+        assert initial["ram_checkpoint_store"]["protected_slots"] == 0
         assert initial["nvme_checkpoint_disk"] == {
             "enabled": False, "entries": 0, "bytes": 0, "budget_bytes": 0,
         }
@@ -274,5 +285,72 @@ def test(fixture, model):
         print("PASS streaming prefix-hit usage reports cached tokens")
 
 
+def test_checkpoint_hit_stats(fixture, model):
+    with server(fixture, model) as (base, stdout):
+        read_ids(stdout)
+        read_ids(stdout)
+        messages = [{"role": "user", "content": "Hello"}]
+        first_response = post_chat(base, messages, checkpoint_key="shared-root")
+        first_ids = read_ids(stdout)
+        assert first_response["timings"]["cache_hit_tokens"] == 0
+        assert get_cache(base)["ram_checkpoint_store"]["hits"] == 0
+
+        for content in ("Goodbye", "Another branch"):
+            post_chat(base, [{"role": "user", "content": content}])
+            read_ids(stdout)
+            repeat_response = post_chat(base, messages)
+            repeat_ids = read_ids(stdout)
+            assert repeat_ids == first_ids
+            assert_timing(repeat_response["timings"], len(first_ids), len(first_ids), "none", None)
+            assert_usage(repeat_response["usage"], len(first_ids), 1, len(first_ids))
+
+        ram = get_cache(base)["ram_checkpoint_store"]
+        assert ram["hits"] == 2
+        assert ram["protected_slots"] == 1
+        print("PASS checkpoint restore hits update runtime statistics and protection")
+
+
+def test_slot_override_and_branch_compaction(fixture, model):
+    extra_env = {
+        "UKA_PREFIX_CHECKPOINT": "1",
+        "UKA_PREFIX_CHECKPOINT_SLOTS": "5",
+    }
+    with server(fixture, model, extra_env) as (base, stdout):
+        read_ids(stdout)
+        read_ids(stdout)
+        initial = get_cache(base)["ram_checkpoint_store"]
+        assert initial["max_slots"] == 5
+
+        messages = [{"role": "user", "content": "Hello"}]
+        post_chat(base, messages)
+        first_ids = read_ids(stdout)
+        assert get_cache(base)["ram_checkpoint_store"]["slots"] == 1
+
+        messages = [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "A"},
+            {"role": "user", "content": "Next"},
+        ]
+        post_chat(base, messages)
+        second_ids = read_ids(stdout)
+        assert second_ids[:len(first_ids)] == first_ids
+        ram_after_second = get_cache(base)["ram_checkpoint_store"]
+        assert ram_after_second["slots"] == 1
+        assert ram_after_second["bytes"] == len(second_ids) * 4
+
+        messages += [
+            {"role": "assistant", "content": "A"},
+            {"role": "user", "content": "Third"},
+        ]
+        post_chat(base, messages)
+        third_ids = read_ids(stdout)
+        ram_after_third = get_cache(base)["ram_checkpoint_store"]
+        assert ram_after_third["slots"] == 1
+        assert ram_after_third["bytes"] == len(third_ids) * 4
+        print("PASS slot override and auto same-branch checkpoint compaction")
+
+
 if __name__ == "__main__":
     test(*sys.argv[1:])
+    test_checkpoint_hit_stats(*sys.argv[1:])
+    test_slot_override_and_branch_compaction(*sys.argv[1:])

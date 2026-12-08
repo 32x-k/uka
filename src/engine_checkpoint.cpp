@@ -258,6 +258,8 @@ bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int
     ck.next_token_hint = next_token_hint;
     ck.continuation_safe = continuation_safe;
     ck.cache_identity = ckpt_identity_;
+    ck.alignment_boundary = cur_pos_ > 0 &&
+        (cur_pos_ % prefill_checkpoint_alignment()) == 0;
 
     char name[64];
     // Contiguous single-tensor dump
@@ -662,7 +664,7 @@ bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& full_prompt_id
         size_t ck_hit = 0;
         const bool disk_compatible = ckpt_disk_enabled_ && disk_sampling_compatible();
         const SequenceCheckpoint* ck = ckpt_store_.best_prefix_match_aligned(
-            full_prompt_ids, ck_hit, prefill_checkpoint_alignment(), disk_compatible, ckpt_identity_);
+            full_prompt_ids, ck_hit, prefill_checkpoint_alignment(), disk_compatible, ckpt_identity_, false);
         if (disk_compatible) {
             auto disk = ckpt_disk_.best_prefix(full_prompt_ids, std::max(live_hit, ck_hit),
                                                prefill_checkpoint_alignment(), true);
@@ -670,8 +672,11 @@ bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& full_prompt_id
                 const size_t hit = disk->tokens.size();
                 const int32_t hint = disk->next_token_hint;
                 disk->disk_origin = true;
+                disk->alignment_boundary = hit > 0 &&
+                    (hit % static_cast<size_t>(prefill_checkpoint_alignment())) == 0;
+                const std::string promoted_key = disk->key;
                 if (restore_checkpoint_state_(*disk, err)) {
-                    ckpt_store_.put(std::move(*disk));
+                    if (ckpt_store_.put(std::move(*disk))) ckpt_store_.note_hit(promoted_key);
                     out_cache_hit_tokens = static_cast<int>(hit);
                     std::fprintf(stderr, "[uka] Restored disk checkpoint: pos=%zu\n", hit);
                     finalize_observation(hit);
@@ -689,7 +694,9 @@ bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& full_prompt_id
         }
         if (ck && ck_hit > live_hit) {
             const int32_t hint = ck->next_token_hint;
+            const std::string hit_key = ck->key;
             if (!restore_checkpoint_state_(*ck, err)) return false;
+            ckpt_store_.note_hit(hit_key);
             out_cache_hit_tokens = static_cast<int>(ck_hit);
             finalize_observation(ck_hit);
             if (ck_hit == full_prompt_ids.size()) {

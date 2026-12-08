@@ -15,8 +15,11 @@
 // immutable. Restore copies bytes into the live device state (copy-on-write),
 // so a divergent branch can never mutate the checkpoint it was forked from.
 
+#include <algorithm>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <memory>
@@ -65,15 +68,62 @@ struct SequenceCheckpoint {
     bool disk_eligible = false;
     bool disk_origin = false;
 
+    // True for checkpoints taken at the engine's aligned prefill boundary.
+    // These are the shared-prefix candidates produced while a long prompt is
+    // being prefilled; unlike per-turn tail checkpoints they are not compacted
+    // away merely because a longer auto checkpoint extends the same branch.
+    bool alignment_boundary = false;
+
     // Bookkeeping maintained by CheckpointStore.
     size_t total_bytes = 0;
     uint64_t last_used = 0;
+    uint64_t hit_count = 0;
 };
 
 class CheckpointStore {
 public:
     static constexpr size_t kDefaultMaxBytes = size_t(8) << 30; // 8 GiB
-    static constexpr size_t kDefaultMaxSlots = 8;
+    static constexpr size_t kDefaultMaxSlots = 32;
+
+    struct BudgetConfig {
+        size_t max_bytes = kDefaultMaxBytes;
+        size_t max_slots = kDefaultMaxSlots;
+    };
+
+    static bool parse_size_value(std::string_view text, size_t& out) {
+        if (text.empty()) return false;
+        const char* first = text.data();
+        const char* last = first + text.size();
+        const auto parsed = std::from_chars(first, last, out);
+        return parsed.ec == std::errc{} && parsed.ptr == last;
+    }
+
+    // Resolve the RAM checkpoint budget. UKA_PREFIX_CHECKPOINT_SLOTS is the
+    // preferred slot override; UKA_CKPT_MAX_SLOTS remains as the legacy alias.
+    // Zero is a valid hard-off value for either dimension.
+    static BudgetConfig budget_from_env() {
+        BudgetConfig out;
+        size_t value = 0;
+        if (const char* env = std::getenv("UKA_PREFIX_CHECKPOINT_SLOTS");
+            env && parse_size_value(env, value)) {
+            out.max_slots = value;
+        } else if (const char* legacy = std::getenv("UKA_CKPT_MAX_SLOTS");
+                   legacy && parse_size_value(legacy, value)) {
+            out.max_slots = value;
+        }
+
+        size_t mb = 0;
+        bool have_mb = false;
+        if (const char* env = std::getenv("UKA_PREFIX_CHECKPOINT_MAX_MB");
+            env && parse_size_value(env, mb)) {
+            have_mb = true;
+        } else if (const char* legacy = std::getenv("UKA_CKPT_MAX_MB");
+                   legacy && parse_size_value(legacy, mb)) {
+            have_mb = true;
+        }
+        if (have_mb && mb <= (SIZE_MAX >> 20)) out.max_bytes = mb << 20;
+        return out;
+    }
 
     explicit CheckpointStore(size_t max_bytes = kDefaultMaxBytes,
                              size_t max_slots = kDefaultMaxSlots)
@@ -88,6 +138,20 @@ public:
     size_t size() const { return slots_.size(); }
     size_t total_bytes() const { return total_bytes_; }
 
+    // Resident hit statistics. Hits are counted only for successful key or
+    // prefix lookups (the engine deliberately reports a hit only after the
+    // checkpoint wins over the live prefix and restores successfully).
+    uint64_t total_hits() const {
+        uint64_t total = 0;
+        for (const auto& item : slots_) total += item.second.hit_count;
+        return total;
+    }
+    size_t protected_slots() const {
+        size_t count = 0;
+        for (const auto& item : slots_) count += item.second.hit_count > 1;
+        return count;
+    }
+
     void set_max_bytes(size_t b) {
         max_bytes_ = b;
         evict_until_fits(0);
@@ -97,10 +161,13 @@ public:
         evict_until_fits(0);
     }
 
-    // Insert or replace a checkpoint. Evicts least-recently-used entries until
-    // the store fits the RAM + slot budgets. Returns false (nothing stored) if
-    // the checkpoint itself exceeds the byte budget, or if its metadata is
-    // incoherent (tokens.size() != cur_pos).
+    // Insert or replace a checkpoint. Auto-keyed strict-prefix extensions
+    // compact their unproven per-turn ancestors so one append-only session
+    // cannot spend a slot on every turn; aligned boundary checkpoints and
+    // prefixes with more than one hit are kept. Evicts least-recently-used
+    // entries until the store fits the RAM + slot budgets. Returns false
+    // (nothing stored) if the checkpoint itself exceeds the byte budget, or
+    // if its metadata is incoherent (tokens.size() != cur_pos).
     bool put(SequenceCheckpoint ck) {
         if (ck.cur_pos < 0 || ck.tokens.size() != static_cast<size_t>(ck.cur_pos)) {
             return false;
@@ -114,7 +181,8 @@ public:
             total_bytes_ -= it->second.total_bytes;
             slots_.erase(it);
         }
-        evict_until_fits(ck.total_bytes);
+        compact_extended_ancestors(ck);
+        evict_until_fits(ck.total_bytes, true);
         ck.last_used = ++tick_;
         total_bytes_ += ck.total_bytes;
         const std::string key = ck.key;
@@ -123,11 +191,22 @@ public:
         return true;
     }
 
-    // Lookup by key. Counts as a use for LRU.
+    // Mark a successful checkpoint use. Lookup-by-key callers count as uses;
+    // prefix lookup callers may use this to defer counting until the winning
+    // checkpoint has actually restored successfully.
+    bool note_hit(const std::string& key) {
+        auto it = slots_.find(key);
+        if (it == slots_.end()) return false;
+        it->second.last_used = ++tick_;
+        ++it->second.hit_count;
+        return true;
+    }
+
+    // Lookup by key. Counts as a use for LRU and hit protection.
     const SequenceCheckpoint* find(const std::string& key) {
         auto it = slots_.find(key);
         if (it == slots_.end()) return nullptr;
-        it->second.last_used = ++tick_;
+        note_hit(key);
         return &it->second;
     }
 
@@ -147,7 +226,8 @@ public:
                                                         size_t& out_hit,
                                                         int continuation_alignment,
                                                         bool allow_disk_origin = true,
-                                                        std::string_view required_identity = {}) {
+                                                        std::string_view required_identity = {},
+                                                        bool count_hit = true) {
         out_hit = 0;
         const auto keys = radix_terminal_keys(prompt);
         for (auto kit = keys.rbegin(); kit != keys.rend(); ++kit) {
@@ -164,6 +244,7 @@ public:
             if (!exact && continuation_alignment > 0 &&
                 (ck.cur_pos % continuation_alignment) != 0) continue;
             ck.last_used = ++tick_;
+            if (count_hit) ++ck.hit_count;
             out_hit = n;
             return &ck;
         }
@@ -369,22 +450,77 @@ private:
         return keys;
     }
 
-    void evict_until_fits(size_t incoming) {
-        while (!slots_.empty() &&
-               (total_bytes_ + incoming > max_bytes_ ||
-                slots_.size() + (incoming ? 1 : 0) > max_slots_)) {
-            auto victim = slots_.begin();
-            for (auto it = slots_.begin(); it != slots_.end(); ++it) {
-                if (it->second.last_used < victim->second.last_used) victim = it;
+    static bool auto_key(const std::string& key) {
+        return key.starts_with("auto:");
+    }
+
+    static bool strict_prefix(const std::vector<int32_t>& prefix,
+                              const std::vector<int32_t>& full) {
+        return prefix.size() < full.size() &&
+               std::equal(prefix.begin(), prefix.end(), full.begin());
+    }
+
+    using SlotMap = std::unordered_map<std::string, SequenceCheckpoint>;
+
+    void remove_entry(SlotMap::iterator it, bool notify) {
+        if (notify && on_evict_) on_evict_(it->second);
+        radix_remove(it->second.tokens, it->second.key);
+        total_bytes_ -= it->second.total_bytes;
+        slots_.erase(it);
+    }
+
+    // Auto checkpoints are ephemeral content-addressed cache entries. When a
+    // new one extends an older auto checkpoint on the same token branch, the
+    // older per-turn tail is redundant for the append-only session that just
+    // produced it. Keep aligned boundary checkpoints (shared-prefix
+    // candidates) and entries already proven useful by multiple hits. Named
+    // checkpoints are user-visible handles and are never compacted implicitly.
+    void compact_extended_ancestors(const SequenceCheckpoint& incoming) {
+        if (!auto_key(incoming.key)) return;
+        std::vector<std::string> victims;
+        for (const auto& item : slots_) {
+            const SequenceCheckpoint& existing = item.second;
+            if (!auto_key(existing.key) || existing.alignment_boundary ||
+                existing.hit_count > 1 ||
+                existing.cache_identity != incoming.cache_identity ||
+                existing.had_vision != incoming.had_vision ||
+                existing.kv_int8 != incoming.kv_int8 ||
+                !strict_prefix(existing.tokens, incoming.tokens)) {
+                continue;
             }
-            if (on_evict_) on_evict_(victim->second);
-            radix_remove(victim->second.tokens, victim->second.key);
-            total_bytes_ -= victim->second.total_bytes;
-            slots_.erase(victim);
+            victims.push_back(existing.key);
+        }
+        for (const std::string& key : victims) {
+            auto it = slots_.find(key);
+            if (it != slots_.end()) remove_entry(it, true);
         }
     }
 
-    std::unordered_map<std::string, SequenceCheckpoint> slots_;
+    void evict_until_fits(size_t incoming, bool incoming_occupies_slot = false) {
+        while (!slots_.empty() &&
+               (total_bytes_ + incoming > max_bytes_ ||
+                slots_.size() + (incoming_occupies_slot ? 1 : 0) > max_slots_)) {
+            auto victim = slots_.end();
+            for (auto it = slots_.begin(); it != slots_.end(); ++it) {
+                if (it->second.hit_count <= 1 &&
+                    (victim == slots_.end() || it->second.last_used < victim->second.last_used)) {
+                    victim = it;
+                }
+            }
+            // Hit protection is a preference, not a license to exceed the hard
+            // RAM/slot budget: if every resident is protected, fall back to the
+            // least-recently-used protected entry.
+            if (victim == slots_.end()) {
+                victim = slots_.begin();
+                for (auto it = slots_.begin(); it != slots_.end(); ++it) {
+                    if (it->second.last_used < victim->second.last_used) victim = it;
+                }
+            }
+            remove_entry(victim, true);
+        }
+    }
+
+    SlotMap slots_;
     RadixNode radix_root_;
     size_t total_bytes_ = 0;
     size_t max_bytes_;

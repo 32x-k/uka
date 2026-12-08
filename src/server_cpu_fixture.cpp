@@ -75,12 +75,21 @@ bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& ids, int32_t& 
         while (overlap < limit && prior_cached_ids[overlap] == ids[overlap]) ++overlap;
         const bool reusable = !prior_cached_ids.empty() &&
             prior_cached_ids.size() < ids.size() && overlap == prior_cached_ids.size();
-        cache_hit = reusable ? static_cast<int>(prior_cached_ids.size()) : 0;
+        const size_t live_hit = reusable ? prior_cached_ids.size() : 0;
+
+        size_t ck_hit = 0;
+        const SequenceCheckpoint* ck = ckpt_store_.best_prefix_match_aligned(
+            ids, ck_hit, 0, true, "fixture", false);
+        std::string checkpoint_key;
+        if (ck && ck_hit > live_hit) checkpoint_key = ck->key;
+        cache_hit = static_cast<int>(std::max(live_hit, ck_hit));
+        if (!checkpoint_key.empty()) ckpt_store_.note_hit(checkpoint_key);
         if (observation) {
-            observation->first_diff_pos = !prior_cached_ids.empty() && overlap < ids.size()
-                ? static_cast<int>(overlap) : -1;
+            observation->first_diff_pos = cache_hit > 0
+                ? (static_cast<size_t>(cache_hit) < ids.size() ? cache_hit : -1)
+                : (!prior_cached_ids.empty() && overlap < ids.size() ? static_cast<int>(overlap) : -1);
             if (cache_hit > 0) observation->miss_reason = "none";
-            else if (prior_cached_ids.empty()) observation->miss_reason = "cold";
+            else if (prior_cached_ids.empty() && ckpt_store_.size() == 0) observation->miss_reason = "cold";
             else observation->miss_reason = "prefix_mismatch";
         }
     } else {
@@ -162,7 +171,14 @@ bool UkaEngine::forward_batch_plain(const std::vector<BatchReq>& requests,
 bool UkaEngine::checkpoint_identity_ready() const { return true; }
 bool UkaEngine::save_checkpoint(const std::string& key, std::string&, int32_t next_token_hint, bool, bool) {
     SequenceCheckpoint ck;
-    ck.key = key.empty() ? "fixture" : key;
+    if (key.empty()) {
+        char auto_key[32];
+        std::snprintf(auto_key, sizeof(auto_key), "auto:%016llx",
+                      static_cast<unsigned long long>(ckpt_hash_tokens(cached_tokens_)));
+        ck.key = auto_key;
+    } else {
+        ck.key = key;
+    }
     ck.tokens = cached_tokens_;
     ck.cur_pos = cur_pos_;
     ck.next_token_hint = next_token_hint;
@@ -196,6 +212,7 @@ bool VisionEncoder::encode_image_file(const std::string&, std::vector<float>&, i
 int main(int argc, char** argv) {
     if (argc != 3) return 2;
     uka::UkaEngine engine;
+    engine.configure_prefix_checkpoint_store_from_env();
     auto& tokenizer = const_cast<uka::BpeTokenizer&>(engine.tokenizer());
     std::string err;
     if (!tokenizer.load_from_gguf(argv[1], err)) {

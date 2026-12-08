@@ -75,6 +75,8 @@ struct PrefixCacheRuntimeStats {
     size_t ram_bytes = 0;
     size_t ram_max_slots = 0;
     size_t ram_max_bytes = 0;
+    uint64_t ram_hits = 0;
+    size_t ram_protected_slots = 0;
     bool disk_enabled = false;
     size_t disk_entries = 0;
     uint64_t disk_bytes = 0;
@@ -187,10 +189,23 @@ public:
     // later prompt sharing the prefix can restore via H2D instead of re-prefilling.
     // An empty `key` derives a content-addressed "auto:<hash>" key from the token
     // prefix. `next_token_hint` preserves the post-prefill prediction so an exact
-    // prompt match can skip prefill entirely. RAM budget: UKA_CKPT_MAX_MB (default
-    // 8192) / UKA_CKPT_MAX_SLOTS (default 8); exceeding entries are LRU-evicted.
+    // prompt match can skip prefill entirely. RAM budget: UKA_PREFIX_CHECKPOINT_MAX_MB
+    // or legacy UKA_CKPT_MAX_MB (default 8192) / UKA_PREFIX_CHECKPOINT_SLOTS or
+    // legacy UKA_CKPT_MAX_SLOTS (default 32).
+    // Entries are LRU-evicted with multiple-hit prefixes protected preferentially;
+    // auto-keyed same-branch tail extensions compact their unproven ancestors.
     bool save_checkpoint(const std::string& key, std::string& err, int32_t next_token_hint = -1,
                          bool had_vision = false, bool continuation_safe = true);
+
+    // Apply UKA_PREFIX_CHECKPOINT_SLOTS / UKA_CKPT_MAX_SLOTS and checkpoint
+    // MiB budget environment variables to the host-side store. Called by the
+    // full model loader; CPU fixtures call it explicitly because they do not
+    // run the GPU-backed load path.
+    void configure_prefix_checkpoint_store_from_env() {
+        const CheckpointStore::BudgetConfig budget = CheckpointStore::budget_from_env();
+        ckpt_store_.set_max_bytes(budget.max_bytes);
+        ckpt_store_.set_max_slots(budget.max_slots);
+    }
 
     bool prepare_prefix_cache_identity(std::string& err);
     bool checkpoint_identity_ready() const;
@@ -221,6 +236,8 @@ public:
         stats.ram_bytes = ckpt_store_.total_bytes();
         stats.ram_max_slots = ckpt_store_.max_slots();
         stats.ram_max_bytes = ckpt_store_.max_bytes();
+        stats.ram_hits = ckpt_store_.total_hits();
+        stats.ram_protected_slots = ckpt_store_.protected_slots();
         stats.disk_enabled = ckpt_disk_enabled_;
         stats.disk_entries = ckpt_disk_.entry_count();
         stats.disk_bytes = ckpt_disk_.total_bytes();

@@ -1374,6 +1374,8 @@ std::string runtime_cache_stats_json(const PrefixCacheRuntimeStats& stats) {
         ",\"bytes\":" + std::to_string(stats.ram_bytes) +
         ",\"max_slots\":" + std::to_string(stats.ram_max_slots) +
         ",\"max_bytes\":" + std::to_string(stats.ram_max_bytes) +
+        ",\"hits\":" + std::to_string(stats.ram_hits) +
+        ",\"protected_slots\":" + std::to_string(stats.ram_protected_slots) +
         "},\"nvme_checkpoint_disk\":{\"enabled\":" + (stats.disk_enabled ? "true" : "false") +
         ",\"entries\":" + std::to_string(stats.disk_entries) +
         ",\"bytes\":" + std::to_string(stats.disk_bytes) +

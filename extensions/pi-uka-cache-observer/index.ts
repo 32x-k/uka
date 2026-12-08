@@ -696,10 +696,13 @@ function runtimeCacheSummary(value: unknown): string | undefined {
 	const ram = isObject(value.ram_checkpoint_store) ? value.ram_checkpoint_store : undefined;
 	const disk = isObject(value.nvme_checkpoint_disk) ? value.nvme_checkpoint_disk : undefined;
 	const ramSlots = ram ? numeric(ram.slots) : undefined;
+	const ramMaxSlots = ram ? numeric(ram.max_slots) : undefined;
+	const ramHits = ram ? numeric(ram.hits) : undefined;
 	const ramBytes = ram ? numeric(ram.bytes) : undefined;
 	const diskEntries = disk ? numeric(disk.entries) : undefined;
 	const diskBytes = disk ? numeric(disk.bytes) : undefined;
-	return `live=${live ?? "?"} tok, ram=${ramSlots ?? "?"} slots/${ramBytes ?? "?"} B, nvme=${diskEntries ?? "?"} entries/${diskBytes ?? "?"} B`;
+	const slots = ramMaxSlots === undefined ? `${ramSlots ?? "?"}` : `${ramSlots ?? "?"}/${ramMaxSlots}`;
+	return `live=${live ?? "?"} tok, ram=${slots} slots/${ramBytes ?? "?"} B, hits=${ramHits ?? "?"}, nvme=${diskEntries ?? "?"} entries/${diskBytes ?? "?"} B`;
 }
 
 function formatPercent(value: number | undefined): string {

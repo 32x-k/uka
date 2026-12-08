@@ -138,6 +138,119 @@ void test_prefix_match() {
           "diagnostic overlap covers a branch sharing only one token");
 }
 
+void test_budget_from_env() {
+    size_t parsed = 0;
+    check(CheckpointStore::parse_size_value("32", parsed) && parsed == 32,
+          "decimal budget parse");
+    check(!CheckpointStore::parse_size_value("", parsed) &&
+          !CheckpointStore::parse_size_value("-1", parsed) &&
+          !CheckpointStore::parse_size_value("12x", parsed),
+          "invalid budget values rejected");
+
+    unsetenv("UKA_PREFIX_CHECKPOINT_SLOTS");
+    unsetenv("UKA_CKPT_MAX_SLOTS");
+    unsetenv("UKA_PREFIX_CHECKPOINT_MAX_MB");
+    unsetenv("UKA_CKPT_MAX_MB");
+    CheckpointStore::BudgetConfig budget = CheckpointStore::budget_from_env();
+    check(budget.max_slots == 32 && budget.max_bytes == (size_t(8) << 30),
+          "default checkpoint budget is 32 slots within 8 GiB");
+
+    setenv("UKA_CKPT_MAX_SLOTS", "9", 1);
+    budget = CheckpointStore::budget_from_env();
+    check(budget.max_slots == 9, "legacy slot override");
+    setenv("UKA_PREFIX_CHECKPOINT_SLOTS", "5", 1);
+    budget = CheckpointStore::budget_from_env();
+    check(budget.max_slots == 5, "preferred slot override wins");
+    setenv("UKA_PREFIX_CHECKPOINT_SLOTS", "0", 1);
+    budget = CheckpointStore::budget_from_env();
+    check(budget.max_slots == 0, "zero slot override disables checkpoint RAM store");
+    setenv("UKA_CKPT_MAX_MB", "64", 1);
+    budget = CheckpointStore::budget_from_env();
+    check(budget.max_bytes == size_t(64) << 20, "legacy MiB budget override");
+
+    unsetenv("UKA_PREFIX_CHECKPOINT_SLOTS");
+    unsetenv("UKA_CKPT_MAX_SLOTS");
+    unsetenv("UKA_PREFIX_CHECKPOINT_MAX_MB");
+    unsetenv("UKA_CKPT_MAX_MB");
+}
+
+void test_auto_branch_compaction() {
+    CheckpointStore chain(1u << 30, 8);
+    chain.put(make_ckpt("auto:turn1", {1, 2}, 0, 50));
+    chain.put(make_ckpt("auto:turn2", {1, 2, 3}, 0, 51));
+    check(chain.size() == 1 && chain.find("auto:turn1") == nullptr &&
+          chain.find("auto:turn2") != nullptr,
+          "auto same-branch extension replaces unproven ancestor");
+    // The surviving checkpoint has now been hit once through find(); a single
+    // hit does not protect a per-turn tail from the next same-branch update.
+    chain.put(make_ckpt("auto:turn3", {1, 2, 3, 4}, 0, 52));
+    check(chain.size() == 1 && chain.find("auto:turn2") == nullptr &&
+          chain.find("auto:turn3") != nullptr,
+          "single-hit tail checkpoint remains compactable");
+
+    CheckpointStore proven(1u << 30, 8);
+    proven.put(make_ckpt("auto:shared", {1, 2}));
+    size_t hit = 0;
+    check(proven.best_prefix_match({1, 2, 77}, hit) != nullptr && hit == 2,
+          "first shared-prefix hit");
+    check(proven.best_prefix_match({1, 2, 78}, hit) != nullptr && hit == 2,
+          "second shared-prefix hit");
+    proven.put(make_ckpt("auto:extension", {1, 2, 3}));
+    check(proven.size() == 2 && proven.find("auto:shared") != nullptr &&
+          proven.find("auto:extension") != nullptr,
+          "multiple-hit shared prefix is not compacted");
+
+    CheckpointStore boundary_store(1u << 30, 8);
+    auto boundary = make_ckpt("auto:boundary", {1, 2});
+    boundary.alignment_boundary = true;
+    boundary_store.put(boundary);
+    boundary_store.put(make_ckpt("auto:tail", {1, 2, 3}));
+    check(boundary_store.size() == 2 && boundary_store.find("auto:boundary") != nullptr,
+          "aligned boundary checkpoint survives same-branch tail compaction");
+
+    CheckpointStore named(1u << 30, 8);
+    named.put(make_ckpt("named-base", {1, 2}));
+    named.put(make_ckpt("named-ext", {1, 2, 3}));
+    check(named.size() == 2, "explicitly named checkpoints are not compacted implicitly");
+}
+
+void test_hit_protected_eviction() {
+    CheckpointStore store(1u << 30, 4);
+    store.put(make_ckpt("shared", {1}));
+    size_t hit = 0;
+    check(store.best_prefix_match({1, 90}, hit) != nullptr && hit == 1,
+          "first eviction-protection hit");
+    check(store.best_prefix_match({1, 91}, hit) != nullptr && hit == 1,
+          "second eviction-protection hit");
+    check(store.total_hits() == 2 && store.protected_slots() == 1,
+          "resident hit statistics track protected prefix");
+
+    store.put(make_ckpt("single-a", {2}));
+    store.put(make_ckpt("single-b", {3}));
+    store.put(make_ckpt("single-c", {4}));
+    check(store.size() == 4, "slot cap filled before eviction");
+    store.put(make_ckpt("single-d", {5}));
+    check(store.size() == 4 && store.find("shared") != nullptr &&
+          store.find("single-a") == nullptr,
+          "multiple-hit shared prefix survives single-shot eviction");
+    store.put(make_ckpt("single-e", {6}));
+    check(store.size() == 4 && store.find("shared") != nullptr &&
+          store.find("single-b") == nullptr,
+          "LRU order still applies among unprotected checkpoints");
+
+    CheckpointStore hard_cap(1u << 30, 2);
+    hard_cap.put(make_ckpt("p1", {10}));
+    hard_cap.put(make_ckpt("p2", {11}));
+    check(hard_cap.best_prefix_match({10, 99}, hit) != nullptr &&
+          hard_cap.best_prefix_match({10, 98}, hit) != nullptr &&
+          hard_cap.best_prefix_match({11, 99}, hit) != nullptr &&
+          hard_cap.best_prefix_match({11, 98}, hit) != nullptr,
+          "all residents can become hit-protected");
+    hard_cap.put(make_ckpt("p3", {12}));
+    check(hard_cap.size() == 2,
+          "hard slot cap is enforced even when every resident is protected");
+}
+
 void test_lru_eviction() {
     // Byte-budget eviction: 300-byte store, three 120-byte checkpoints.
     CheckpointStore store(300, 64);
@@ -335,6 +448,9 @@ void test_hash() {
 int main() {
     test_roundtrip_and_metadata();
     test_prefix_match();
+    test_budget_from_env();
+    test_auto_branch_compaction();
+    test_hit_protected_eviction();
     test_lru_eviction();
     test_radix_copy_on_write_and_branch_isolation();
     test_aligned_continuation_match();

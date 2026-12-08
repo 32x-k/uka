@@ -1744,21 +1744,8 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     // into captured kernel args).
     lmhead_ws_ready_ = kernels::reserve_lmhead_argmax_ws(
         static_cast<int>(tok_.vocab_size()), kMaxVerifyT);
-    // Single-Sequence Checkpoint Cache RAM budgets (0 MiB disables checkpoint saves)
-    {
-        size_t ckpt_mb = CheckpointStore::kDefaultMaxBytes >> 20;
-        size_t ckpt_slots = CheckpointStore::kDefaultMaxSlots;
-        if (const char* e = std::getenv("UKA_CKPT_MAX_MB")) {
-            const long v = std::atol(e);
-            ckpt_mb = (v > 0) ? static_cast<size_t>(v) : 0;
-        }
-        if (const char* e = std::getenv("UKA_CKPT_MAX_SLOTS")) {
-            const long v = std::atol(e);
-            if (v > 0) ckpt_slots = static_cast<size_t>(v);
-        }
-        ckpt_store_.set_max_bytes(ckpt_mb << 20);
-        ckpt_store_.set_max_slots(ckpt_slots);
-    }
+    // Single-Sequence Checkpoint Cache RAM budgets (0 MiB or 0 slots disables saves)
+    configure_prefix_checkpoint_store_from_env();
     lt.mark("reserve");
     reset_state();
     lt.mark("reset_state");
