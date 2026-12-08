@@ -26,12 +26,11 @@ The following external projects, ABI specifications, and reference implementatio
   handoff in `src/kernels/qwen4_ops.hip` (last-block ticket/self-clearing fusion).
   The uka implementation is rewritten for F32 activations and uka's exact
   reduction order; TensorFold int8/BF16 arithmetic is not copied.
-- **Source**: https://github.com/ashhart/TensorFold
-- **Referenced upstream commit**: `c05d9ff3b879b94d2c7c0d35967b5b1536eeb7e0`
-- **Referenced files**: `zig/kernels/hip/exl3/router16.hpp`,
+- **Upstream base**: https://github.com/ashhart/TensorFold (commit `c05d9ff3b879b94d2c7c0d35967b5b1536eeb7e0`)
+- **Patch repository**: https://github.com/jayleaton/qwen4-35b-a3b-tensorfold (R9700 HIP patches 0005/0006/0007, author Jay Leaton)
+- **Referenced files (added by the R9700 patches)**: `zig/kernels/hip/exl3/router16.hpp`,
   `zig/kernels/hip/exl3/router_select.hpp`
-- **Patch provenance**: R9700 patches 0005/0006/0007, author Jay Leaton
-- **License**: Apache License 2.0. Copyright remains with the original authors.
+- **License**: Apache License 2.0 (TensorFold & HIP patches) / MIT (recipe repository). Copyright remains with the original authors.
 
 ## 5. Model & Quantization Format Compatibility
 - **GGUF / llama.cpp**: GGUF container format and quantization block layouts (`Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `Q8_0`).

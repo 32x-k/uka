@@ -1753,11 +1753,13 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int32_t* _
 
 
 // Fused multi-row router score + top-K pick for the production 512x2560 F32 router.
-// Structural design adapted from TensorFold's router16 fused decode router
-// (zig/kernels/hip/exl3/router16.hpp and router_select.hpp), upstream commit
-// c05d9ff3b879b94d2c7c0d35967b5b1536eeb7e0 plus R9700 patches 0005/0006/0007
-// by Jay Leaton, Apache-2.0. The arithmetic here is rewritten for uka's F32
-// activations and reproduces gemv_f32_router_kernel followed by
+// Structural design adapted from TensorFold R9700 patches
+// (https://github.com/jayleaton/qwen4-35b-a3b-tensorfold, R9700 HIP patches
+// 0005/0006/0007 by Jay Leaton on top of https://github.com/ashhart/TensorFold
+// commit c05d9ff3b879b94d2c7c0d35967b5b1536eeb7e0, adding
+// zig/kernels/hip/exl3/router16.hpp and router_select.hpp; Apache-2.0). The
+// arithmetic here is rewritten for uka's F32 activations and reproduces
+// gemv_f32_router_kernel followed by
 // router_top10_batch_kernel bit for bit, including reduction grouping and ties.
 template <int Rows>
 __global__ void router16_fused_kernel(const float* __restrict__ W,
