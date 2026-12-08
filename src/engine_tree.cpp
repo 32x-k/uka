@@ -723,8 +723,18 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         const bool host_routes = !grouped || expert_aware_ || save_profile_;
         auto* route_ids = grouped ? vb_routed_ids_ : v_to_d0(vs_rids_);
         auto* route_weights = grouped ? vb_routed_weights_ : v_to_d0(vs_rw_);
-        dense_mm(lw.ffn_gate_inp, vb_mixed_, vb_rlogits_, n_exp, H);
-        kernels::launch_router_top10_batch(vb_rlogits_, route_ids, route_weights, N, n_exp, k_used, ps);
+        const bool fused_router = dense_kernel == DenseRows::Gemv &&
+            std::getenv("UKA_NO_ROUTER16_FUSED") == nullptr &&
+            lw.ffn_gate_inp.type == TensorType::F32 && n_exp == 512 && H == 2560 &&
+            N >= 1 && N <= 8 && k_used <= 32 && vb_router_ctr_ != nullptr;
+        if (fused_router) {
+            kernels::launch_router16_fused(static_cast<const float*>(lw.ffn_gate_inp.ptr),
+                                           vb_mixed_, vb_rlogits_, route_ids, route_weights,
+                                           vb_router_ctr_, N, k_used, ps);
+        } else {
+            dense_mm(lw.ffn_gate_inp, vb_mixed_, vb_rlogits_, n_exp, H);
+            kernels::launch_router_top10_batch(vb_rlogits_, route_ids, route_weights, N, n_exp, k_used, ps);
+        }
         if (!exl3_) {
             kernels::launch_quantize_q8_1(vb_mixed_, vb_xq8_1_, N * H, ps);
             if (grouped && host_routes) {

@@ -21,7 +21,19 @@ The following external projects, ABI specifications, and reference implementatio
   - https://github.com/ROCm/rocm-systems (MIT / NCSA)
   - https://gitlab.freedesktop.org/mesa/mesa (MIT)
 
-## 4. Model & Quantization Format Compatibility
+## 4. TensorFold R9700 HIP Kernel Design
+- **Usage**: Structural reference for the fused multi-row router score + top-K
+  handoff in `src/kernels/qwen4_ops.hip` (last-block ticket/self-clearing fusion).
+  The uka implementation is rewritten for F32 activations and uka's exact
+  reduction order; TensorFold int8/BF16 arithmetic is not copied.
+- **Source**: https://github.com/ashhart/TensorFold
+- **Referenced upstream commit**: `c05d9ff3b879b94d2c7c0d35967b5b1536eeb7e0`
+- **Referenced files**: `zig/kernels/hip/exl3/router16.hpp`,
+  `zig/kernels/hip/exl3/router_select.hpp`
+- **Patch provenance**: R9700 patches 0005/0006/0007, author Jay Leaton
+- **License**: Apache License 2.0. Copyright remains with the original authors.
+
+## 5. Model & Quantization Format Compatibility
 - **GGUF / llama.cpp**: GGUF container format and quantization block layouts (`Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `Q8_0`).
   - Source: https://github.com/ggml-org/llama.cpp (MIT License)
 - **ExLlamaV3 (EXL3)**: EXL3 trellis quantization format and safetensors/NG8 layout compatibility.

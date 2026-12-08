@@ -31,6 +31,14 @@ UKA implements and adapts ideas from the following papers, technical specificati
 - **Qwen Technical Reports** (Qwen Team, Alibaba)  
   https://arxiv.org/abs/2412.15115
 
+## GPU Kernel Design References
+- **TensorFold** — R9700 EXL3 HIP kernel design reference for the fused multi-row
+  router score + top-K handoff adapted in `src/kernels/qwen4_ops.hip`.
+  - Source: https://github.com/ashhart/TensorFold
+  - Referenced upstream commit: `c05d9ff3b879b94d2c7c0d35967b5b1536eeb7e0`
+  - R9700 patches 0005/0006/0007 by Jay Leaton (`zig/kernels/hip/exl3/router16.hpp`,
+    `zig/kernels/hip/exl3/router_select.hpp`)
+
 ## Quantization & Weight Formats
 - **QTIP / EXL3 (Trellis Quantization)** — ExLlamaV3  
   - QTIP: Quantization with Trellises and Incoherence Processing (Tseng et al., 2024): https://arxiv.org/abs/2406.11235

@@ -432,6 +432,11 @@ add_executable(uka-grouped-routed-moe-test src/grouped_routed_moe_test.cpp)
 target_compile_options(uka-grouped-routed-moe-test PRIVATE ${UKA_COMMON_FLAGS})
 target_link_libraries(uka-grouped-routed-moe-test PRIVATE uka_core)
 
+
+add_executable(uka-router16-verify-test src/router16_verify_test.cpp)
+target_compile_options(uka-router16-verify-test PRIVATE ${UKA_COMMON_FLAGS})
+target_link_libraries(uka-router16-verify-test PRIVATE uka_core)
+
 add_executable(uka-tree-singlepass-test src/tree_singlepass_test.cpp)
 target_compile_options(uka-tree-singlepass-test PRIVATE ${UKA_COMMON_FLAGS})
 target_link_libraries(uka-tree-singlepass-test PRIVATE uka_core)
@@ -572,7 +577,8 @@ endforeach()
 uka_add_test(uka-qsa-batched-idxselect-test gpu-smoke uka-qsa-batched-idxselect-test)
 
 foreach(test IN ITEMS uka-sample-test uka-gdn-verify-test uka-lmhead-test
-                      uka-grouped-routed-moe-test uka-tree-singlepass-test)
+                      uka-grouped-routed-moe-test uka-tree-singlepass-test
+                      uka-router16-verify-test)
     uka_add_test(${test} gpu-smoke ${test})
 endforeach()
 uka_add_test(uka-exl3-highbpw-test-gpu gpu-smoke uka-exl3-highbpw-test --gpu)
