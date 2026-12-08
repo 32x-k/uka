@@ -312,6 +312,20 @@ void launch_router_top10(
     int k,
     hipStream_t stream);
 
+
+// Fused multi-row 512x2560 F32 router score + top-K pick for tree verify.
+// supported T values are 1..8; logits is [T,512] and may be consumed by tests.
+void launch_router16_fused(
+    const float* W,
+    const float* x,
+    float* logits,
+    int32_t* ids_out,
+    float* weights_out,
+    unsigned* done_ctr,
+    int T,
+    int k,
+    hipStream_t stream);
+
 void launch_swiglu(const float* gate, const float* up, float* out, int n, hipStream_t stream);
 void launch_swiglu_fp16(const float* gate, const float* up, float* out, __half* out16, int n, hipStream_t stream);
 void launch_shared_gate_scale(const float* x, const float* w_ginp_f32, float* shared_inout, int H, hipStream_t stream);

@@ -819,6 +819,7 @@ private:
     float *vb_routed_weights_ = nullptr, *vb_routed_down_ = nullptr;
     float *vb_hot_inter_ = nullptr, *vb_hot_out_ = nullptr;
     unsigned* vb_gdn_ctr_ = nullptr;      // [h_v] done-counters for fused GDN verify step+norm
+    unsigned* vb_router_ctr_ = nullptr;   // self-clearing ticket for fused tree router16
     bool gdn_vfuse_ = true;               // UKA_NO_GDN_VERIFY_FUSE=1 -> unfused fallback path
     struct VerifyHotMeta {
         const void* hgate[160];

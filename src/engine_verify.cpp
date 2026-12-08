@@ -72,6 +72,7 @@ void UkaEngine::free_verify_scratch() {
     vb_routed_groups_ = nullptr;
     vb_routed_ids_ = nullptr;
     vb_routed_weights_ = vb_routed_down_ = nullptr;
+    vb_router_ctr_ = nullptr;
     gdn_state_snap_.clear();
     gdn_conv_snap_.clear();
     v_gdn_qkv_.clear();
@@ -207,7 +208,14 @@ bool UkaEngine::init_verify_scratch(int graph_T, std::string& err) {
         !alloc_v(vb_hot_inter_,  max_pairs * FFN) ||
         !alloc_v(vb_hot_out_,    size_t(max_T) * H) ||
         !alloc_v(vb_hot_meta_,   1) ||
-        !alloc_v(vb_gdn_ctr_,    size_t(cfg.ssm_time_step_rank))) {
+        !alloc_v(vb_gdn_ctr_,    size_t(cfg.ssm_time_step_rank)) ||
+        !alloc_v(vb_router_ctr_, 1)) {
+        free_verify_scratch();
+        return false;
+    }
+
+    if (hipMemset(vb_router_ctr_, 0, sizeof(unsigned)) != hipSuccess) {
+        err = "hipMemset failed for fused router ticket";
         free_verify_scratch();
         return false;
     }

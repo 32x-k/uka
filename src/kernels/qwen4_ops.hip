@@ -1751,6 +1751,149 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int32_t* _
     if (lane < k) weights[lane] = sel_w / sel_sum;
 }
 
+
+// Fused multi-row router score + top-K pick for the production 512x2560 F32 router.
+// Structural design adapted from TensorFold's router16 fused decode router
+// (zig/kernels/hip/exl3/router16.hpp and router_select.hpp), upstream commit
+// c05d9ff3b879b94d2c7c0d35967b5b1536eeb7e0 plus R9700 patches 0005/0006/0007
+// by Jay Leaton, Apache-2.0. The arithmetic here is rewritten for uka's F32
+// activations and reproduces gemv_f32_router_kernel followed by
+// router_top10_batch_kernel bit for bit, including reduction grouping and ties.
+template <int Rows>
+__global__ void router16_fused_kernel(const float* __restrict__ W,
+                                      const float* __restrict__ x,
+                                      float* __restrict__ logits,
+                                      int32_t* __restrict__ ids_all,
+                                      float* __restrict__ weights_all,
+                                      unsigned* __restrict__ done_ctr,
+                                      int k) {
+    constexpr int input_vectors = 2560 / 4;
+    constexpr int n_expert = 512;
+    __shared__ float sums[Rows][4];
+    __shared__ unsigned is_last;
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const float4* weights = reinterpret_cast<const float4*>(W) + row * input_vectors;
+    const float4* input = reinterpret_cast<const float4*>(x);
+
+    float lo[Rows], hi[Rows];
+    #pragma unroll
+    for (int t = 0; t < Rows; ++t) {
+        lo[t] = 0.0f;
+        hi[t] = 0.0f;
+    }
+
+    #pragma unroll
+    for (int k0 = tid; k0 < input_vectors; k0 += 256) {
+        const float4 wv = weights[k0];
+        #pragma unroll
+        for (int t = 0; t < Rows; ++t) {
+            const float4 xv = input[t * input_vectors + k0];
+            lo[t] = fmaf(wv.x, xv.x, lo[t]);
+            lo[t] = fmaf(wv.y, xv.y, lo[t]);
+            lo[t] = fmaf(wv.z, xv.z, lo[t]);
+            lo[t] = fmaf(wv.w, xv.w, lo[t]);
+        }
+    }
+    #pragma unroll
+    for (int k0 = tid + 128; k0 < input_vectors; k0 += 256) {
+        const float4 wv = weights[k0];
+        #pragma unroll
+        for (int t = 0; t < Rows; ++t) {
+            const float4 xv = input[t * input_vectors + k0];
+            hi[t] = fmaf(wv.x, xv.x, hi[t]);
+            hi[t] = fmaf(wv.y, xv.y, hi[t]);
+            hi[t] = fmaf(wv.z, xv.z, hi[t]);
+            hi[t] = fmaf(wv.w, xv.w, hi[t]);
+        }
+    }
+
+    #pragma unroll
+    for (int t = 0; t < Rows; ++t) {
+        lo[t] = wave32_sum(lo[t]);
+        hi[t] = wave32_sum(hi[t]);
+        if (lane == 0) sums[t][wave] = lo[t] + hi[t];
+    }
+    __syncthreads();
+    if (tid < Rows) {
+        logits[size_t(tid) * n_expert + row] =
+            (sums[tid][0] + sums[tid][2]) + (sums[tid][1] + sums[tid][3]);
+    }
+
+    // Ticket handoff adapted from TensorFold's last-block fused pick. Every
+    // block releases its logits before incrementing; the final block self-clears
+    // the counter so replayed HIP Graphs need no host-side reset.
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        const unsigned prev = atomicAdd(done_ctr, 1u);
+        is_last = (prev == gridDim.x - 1) ? 1u : 0u;
+        if (is_last) *done_ctr = 0u;
+    }
+    __syncthreads();
+    if (!is_last) return;
+    __threadfence();
+
+    for (int t = wave; t < Rows; t += 4) {
+        const float* row_logits = logits + size_t(t) * n_expert;
+        int32_t* ids = ids_all + size_t(t) * k;
+        float* out_w = weights_all + size_t(t) * k;
+        float vals[16];
+        float mx = -1e30f;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const int idx = lane + i * 32;
+            vals[i] = row_logits[idx];
+            mx = fmaxf(mx, vals[i]);
+        }
+        mx = wave32_max(mx);
+
+        float sum = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            vals[i] = expf(vals[i] - mx);
+            sum += vals[i];
+        }
+        const float inv_sum = 1.0f / wave32_sum(sum);
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) vals[i] *= inv_sum;
+
+        uint32_t picked = 0;
+        float sel_w = 0.0f;
+        float sel_sum = 0.0f;
+        for (int rank = 0; rank < k; ++rank) {
+            float best = -1e30f;
+            int best_e = 1 << 20;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                if (((picked >> i) & 1u) == 0 && vals[i] > best) {
+                    best = vals[i];
+                    best_e = lane + i * 32;
+                }
+            }
+            #pragma unroll
+            for (int mask = 16; mask > 0; mask >>= 1) {
+                const float ov = __shfl_xor(best, mask, 32);
+                const int oe = __shfl_xor(best_e, mask, 32);
+                if (ov > best || (ov == best && oe < best_e)) {
+                    best = ov;
+                    best_e = oe;
+                }
+            }
+            if ((best_e & 31) == lane) {
+                picked |= (1u << (best_e >> 5));
+                ids[rank] = best_e;
+                sel_sum += best;
+            }
+            if (rank == lane) sel_w = best;
+        }
+        sel_sum = fmaxf(wave32_sum(sel_sum), 6.103515625e-5f);
+        if (lane < k) out_w[lane] = sel_w / sel_sum;
+    }
+}
+
 __global__ void swiglu_kernel(const float* __restrict__ g, const float* __restrict__ u, float* __restrict__ out, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = silu_f(g[i]) * u[i];
@@ -2921,6 +3064,27 @@ void launch_qsa_decode_attn_gated(
 
 void launch_router_top10(const float* logits, int32_t* ids_out, float* weights_out, int n_expert, int k, hipStream_t stream) {
     hipLaunchKernelGGL(router_top10_kernel, dim3(1), dim3(32), 0, stream, logits, ids_out, weights_out, n_expert, k);
+}
+
+
+void launch_router16_fused(const float* W, const float* x, float* logits,
+                           int32_t* ids_out, float* weights_out, unsigned* done_ctr,
+                           int T, int k, hipStream_t stream) {
+    auto launch = [&]<int Rows>() {
+        hipLaunchKernelGGL(router16_fused_kernel<Rows>, dim3(512), dim3(128), 0, stream,
+                           W, x, logits, ids_out, weights_out, done_ctr, k);
+    };
+    switch (T) {
+        case 1: return launch.template operator()<1>();
+        case 2: return launch.template operator()<2>();
+        case 3: return launch.template operator()<3>();
+        case 4: return launch.template operator()<4>();
+        case 5: return launch.template operator()<5>();
+        case 6: return launch.template operator()<6>();
+        case 7: return launch.template operator()<7>();
+        case 8: return launch.template operator()<8>();
+        default: break;
+    }
 }
 
 void launch_swiglu(const float* gate, const float* up, float* out, int n, hipStream_t stream) {
