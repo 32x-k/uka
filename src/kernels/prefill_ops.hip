@@ -4367,14 +4367,15 @@ void launch_qsa_q_norm_rope_batch(const float* q_full, const float* q_norm, __ha
 
 // Native RDNA 4 (gfx1201) & RDNA 3.5 (gfx1151) WMMA FlashAttention-2 for Prefill (BQ=64 or 4 Q-heads x 16 tokens, BKV=32, HD=256)!
 // 128-bit vectorized LDS loads (ds_load_b128) for Q, K, P, and transposed V_T + 256-thread fast __expf softmax!
-template <bool Gqa4, bool Mix = false>
+template <bool Gqa4, bool Mix = false, bool Window = false>
 __global__ void qsa_prefill_flash_wmma_kernel(
     const __half* __restrict__ q_fp16,
     const float* __restrict__ q_full,
     const __half* __restrict__ k_cache,
     const __half* __restrict__ v_cache,
     float* __restrict__ out_f32,
-    int T, int n_head, int n_kv, int hd, int pos0, int max_seq, float scale) {
+    int T, int n_head, int n_kv, int hd, int pos0, int max_seq, float scale,
+    int start = 0, float* saved_m = nullptr, float* saved_l = nullptr) {
 #if defined(__gfx1201__) || defined(__gfx1200__)
     constexpr bool CacheQ = Mix;
 #else
@@ -4398,6 +4399,11 @@ __global__ void qsa_prefill_flash_wmma_kernel(
     const int wave_m = wave >> 1;   // 0..3 (16 Q rows each -> 64 Q rows total)
     const int wave_k = wave & 1;    // 0..1 (16 KV cols for S, 128 HD cols for O)
 
+    // Window boundaries are multiples of 32. Continue the same online
+    // recurrence, including the unnormalized FP32 output, across launches.
+    if constexpr (Window) {
+        if (pos0 + q0 + min(16, T - q0) <= start) return;
+    }
     // Each wave reuses the same 16 scaled Q fragments for every KV tile.
     static_assert(!CacheQ || Gqa4);
     half8 query[16];
@@ -4436,6 +4442,14 @@ __global__ void qsa_prefill_flash_wmma_kernel(
     if (tid < 64) {
         s_m[tid] = -1e30f;
         s_l[tid] = 0.0f;
+        if constexpr (Window) {
+            const int t = q0 + (tid & 15);
+            if (start && t < T) {
+                const int row = t * n_head + qh0 + (tid >> 4);
+                s_m[tid] = saved_m[row];
+                s_l[tid] = saved_l[row];
+            }
+        }
     }
     __syncthreads();
 
@@ -4454,13 +4468,32 @@ __global__ void qsa_prefill_flash_wmma_kernel(
     [[maybe_unused]] const int wm    = wave_m * 16 + (lane & 15);
     [[maybe_unused]] const int wn_kv = wave_k * 16 + (lane & 15);
 
-    for (int kv0 = 0; kv0 < max_kv; kv0 += 32) {
+    if constexpr (Window) {
+        if (start) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+                const int t = q0 + (lane >> 4) * 8 + i;
+#else
+                const int t = q0 + i * 2 + (lane >> 4);
+#endif
+                if (t < T) {
+                    const int row = t * n_head + qh0 + wave_m;
+                    #pragma unroll
+                    for (int d = 0; d < 8; ++d)
+                        o[d][i] = out_f32[row * 256 + wave_k * 128 + d * 16 + (lane & 15)];
+                }
+            }
+        }
+    }
+    const int limit = Window ? min(max_kv - start, max_seq) : max_kv;
+    for (int kv0 = 0; kv0 < limit; kv0 += 32) {
         // A. Load K[kv0..kv0+31, 0..255] into s_KV (128-bit coalesced)
         for (int idx = tid; idx < 32 * 32; idx += 256) {
             const int r  = idx >> 5;
             const int c8 = (idx & 31) << 3;
             const int ks = kv0 + r;
-            if (ks < max_kv) {
+            if (Window || ks < max_kv) {
                 *reinterpret_cast<uint4*>(&s_KV[r][c8]) =
                     UKA_RDNA4_QSA_KV_LOAD(reinterpret_cast<const uint4*>(k_base + static_cast<size_t>(ks) * hd + c8));
             } else {
@@ -4506,7 +4539,7 @@ __global__ void qsa_prefill_flash_wmma_kernel(
             float local_max = -1e30f;
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const int k_pos = kv0 + c0 + i;
+                const int k_pos = (Window ? start : 0) + kv0 + c0 + i;
                 if (t_loc < n_q_valid && k_pos <= q_pos && k_pos < max_kv) {
                     const float v = s_S[r][c0 + i];
                     sc[i] = v;
@@ -4544,7 +4577,7 @@ __global__ void qsa_prefill_flash_wmma_kernel(
             const int r  = idx >> 5;
             const int c8 = (idx & 31) << 3;
             const int ks = kv0 + r;
-            if (ks < max_kv) {
+            if (Window || ks < max_kv) {
                 *reinterpret_cast<uint4*>(&s_KV[r][c8]) =
                     UKA_RDNA4_QSA_KV_LOAD(reinterpret_cast<const uint4*>(v_base + static_cast<size_t>(ks) * hd + c8));
             } else {
@@ -4595,6 +4628,13 @@ __global__ void qsa_prefill_flash_wmma_kernel(
         __syncthreads();
     }
 
+    const bool more = Window && start + max_seq < max_kv;
+    if (more && tid < 64 && q0 + (tid & 15) < T) {
+        const int row = (q0 + (tid & 15)) * n_head + qh0 + (tid >> 4);
+        saved_m[row] = s_m[tid];
+        saved_l[row] = s_l[tid];
+    }
+
     // 5. Store final gated output: (O / l) * sigmoid(gate)
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -4612,9 +4652,34 @@ __global__ void qsa_prefill_flash_wmma_kernel(
             #pragma unroll
             for (int dt = 0; dt < 8; ++dt) {
                 const int d_col = wave_k * 128 + dt * 16 + (lane & 15);
-                out_row[d_col] = (o[dt][i] * inv_l) * sigmoid_f(gate_row[d_col]);
+                out_row[d_col] = more ? o[dt][i] : (o[dt][i] * inv_l) * sigmoid_f(gate_row[d_col]);
             }
         }
+    }
+}
+
+// Copy one causal prefix window for all Q blocks. Pad the last tile so
+// that the WMMA loop can issue unconditional vector loads even at the tail.
+__global__ void stage_qsa_window(const uint4* k, const uint4* v, uint4* sk, uint4* sv,
+                                 int stride, int window, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int dst = blockIdx.y * window * 32 + i;
+    const int src = blockIdx.y * stride * 32 + i;
+    sk[dst] = i < count * 32 ? k[src] : uint4{};
+    sv[dst] = i < count * 32 ? v[src] : uint4{};
+}
+
+void launch_qsa_prefill_windowed(const __half* q, const float* full, const __half* k, const __half* v,
+                                 float* out, __half* stage_k, __half* stage_v, float* m, float* l,
+                                 int T, int heads, int kv, int pos, int stride, int window, hipStream_t stream) {
+    for (int start = 0; start < pos + T; start += window) {
+        const int count = std::min(pos + T - start, window);
+        stage_qsa_window<<<dim3(((count + 31) / 32) * 4, kv), 256, 0, stream>>>(
+            reinterpret_cast<const uint4*>(k + size_t(start) * 256),
+            reinterpret_cast<const uint4*>(v + size_t(start) * 256),
+            reinterpret_cast<uint4*>(stage_k), reinterpret_cast<uint4*>(stage_v), stride, window, count);
+        qsa_prefill_flash_wmma_kernel<true, true, true><<<dim3(heads / 4, (T + 15) / 16), 256, 0, stream>>>(
+            q, full, stage_k, stage_v, out, T, heads, kv, 256, pos, window, 0.0625f, start, m, l);
     }
 }
 
@@ -4625,13 +4690,13 @@ void launch_qsa_prefill_attn_gated(const __half* q_fp16, const float* q_full, co
             auto launch = [&]<bool Mix>() {
                 hipLaunchKernelGGL((qsa_prefill_flash_wmma_kernel<true, Mix>),
                                    dim3(n_head / 4, (T + 15) / 16), dim3(256), 0, stream,
-                                   q_fp16, q_full, k_cache, v_cache, out_f32, T, n_head, n_kv, hd, pos0, max_seq, scale);
+                                   q_fp16, q_full, k_cache, v_cache, out_f32, T, n_head, n_kv, hd, pos0, max_seq, scale, 0, nullptr, nullptr);
             };
             if (mix) launch.template operator()<true>();
             else launch.template operator()<false>();
         } else {
             hipLaunchKernelGGL((qsa_prefill_flash_wmma_kernel<false>), dim3(n_head, (T + 63) / 64), dim3(256), 0, stream,
-                               q_fp16, q_full, k_cache, v_cache, out_f32, T, n_head, n_kv, hd, pos0, max_seq, scale);
+                               q_fp16, q_full, k_cache, v_cache, out_f32, T, n_head, n_kv, hd, pos0, max_seq, scale, 0, nullptr, nullptr);
         }
         return;
     }

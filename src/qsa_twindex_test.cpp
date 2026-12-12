@@ -120,6 +120,40 @@ int run() {
     Device<__half> dcode1(size_t(rows) * 64), dcode2(size_t(rows) * 64);
     Device<float> dqproj1(4 * 64), dqproj2(4 * 64);
 
+    // A chunk may start and end in the middle of different pools. Compare
+    // every live row to the old per-position append, including FP16 rounding.
+    {
+        constexpr int count = 23, stride = 640, pools = (count + 3) / 4;
+        std::vector<float> raw(count * stride);
+        for (int i = 0; i < count * stride; ++i) raw[i] = __half2float(keys[i]);
+        std::vector<int32_t> positions(count);
+        for (int i = 0; i < count; ++i) positions[i] = i;
+        Device<float> input(raw), norm(std::vector<float>(128, 1.0f));
+        Device<int32_t> pos(positions);
+        Device<__half> serial(pools * 128), batch(pools * 128);
+        int first = 0;
+        for (int end : {1, 7, 8, 10, 21, count}) {
+            for (int i = first; i < end; ++i) {
+                launch_qsa_decode_pool_key(input.p + i * stride, norm.p, serial.p, pos.p + i,
+                                           64, base, 1e-6f, nullptr);
+                launch_qsa_twx_append(serial.p, dmean1.p, dcode1.p, dmean.p, dproj_a.p,
+                                      0, 1, base, nullptr, pos.p + i);
+            }
+            const int live = (end + 3) / 4;
+            launch_qsa_prefill_pool_keys(input.p + first * stride, norm.p, batch.p,
+                                         pos.p + first, end - first, stride, 64, base, 1e-6f, nullptr);
+            launch_qsa_twx_append(batch.p, dmean2.p, dcode2.p, dmean.p, dproj_a.p,
+                                  first / 4, live - first / 4, base, nullptr);
+            if (std::memcmp(serial.get().data(), batch.get().data(), live * 128 * sizeof(__half)) ||
+                std::memcmp(dmean1.get().data(), dmean2.get().data(), live * 128 * sizeof(float)) ||
+                std::memcmp(dcode1.get().data(), dcode2.get().data(), live * 64 * sizeof(__half))) {
+                std::fprintf(stderr, "FAIL TWX batch parity at %d..%d\n", first, end);
+                return 1;
+            }
+            first = end;
+        }
+    }
+
     launch_qsa_twx_append(dkeys.p, dmean1.p, dcode1.p, dmean.p, dproj_a.p, 0, rows, base, nullptr);
     launch_qsa_twx_append(dkeys.p, dmean2.p, dcode2.p, dmean.p, dproj_a.p, 0, rows, base, nullptr);
     launch_qsa_twx_query(dquery.p, dproj_bt.p, dqproj1.p, nullptr);
@@ -166,14 +200,23 @@ int run() {
         return 1;
     }
 
-    Device<float> ds1(tiles), ds2(tiles);
+    // Sink and local tiles bypass scoring. Distinct sentinels expose missing writes.
+    Device<float> ds1(std::vector<float>(tiles, -1.0f));
+    Device<float> ds2(std::vector<float>(tiles, -2.0f));
     launch_qsa_twx_tile_scores(dquery.p, dqproj1.p, dmean1.p, dcode1.p, ds1.p, tiles, nullptr, top_k, nullptr);
     launch_qsa_twx_tile_scores(dquery.p, dqproj2.p, dmean2.p, dcode2.p, ds2.p, tiles, nullptr, top_k, nullptr);
     check(hipDeviceSynchronize());
     const auto s1 = ds1.get(), s2 = ds2.get();
-    if (s1 != s2) {
-        std::fprintf(stderr, "FAIL repeated scan bitwise determinism\n");
-        return 1;
+    for (int t = 0; t < tiles; ++t) {
+        const bool scored = t >= 8 && t < tiles - 32;
+        const bool valid = scored
+            ? std::isfinite(s1[t]) && s1[t] >= 0 && std::memcmp(&s1[t], &s2[t], sizeof(float)) == 0
+            : s1[t] == -1.0f && s2[t] == -2.0f;
+        if (!valid) {
+            std::fprintf(stderr, "FAIL scan %s tile=%d first=%a second=%a\n",
+                         scored ? "determinism" : "guard", t, s1[t], s2[t]);
+            return 1;
+        }
     }
 
     double max_score_err = 0.0;
@@ -203,7 +246,7 @@ int run() {
 
     Device<float> dsel1(tiles), dsel2(tiles);
     dsel1.put(s1); dsel2.put(s1);
-    Device<int32_t> did1(kMaxSparseTiles), did2(kMaxSparseTiles);
+    Device<int32_t> did1(40 + top_k), did2(40 + top_k);
     launch_qsa_decode_select_tiles_only(dsel1.p, did1.p, tiles, top_k, nullptr);
     launch_qsa_decode_select_tiles_only(dsel2.p, did2.p, tiles, top_k, nullptr);
     check(hipDeviceSynchronize());

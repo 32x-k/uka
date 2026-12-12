@@ -457,7 +457,13 @@ bool test_mix_prefill_tiles() {
     for (bool mix : {false, true})
         kernels::launch_qsa_prefill_attn_gated(q.p, full.p, k.p, v.p, mix ? out.p : ref.p,
             rows, heads, kv, hd, pos, stride, .0625f, nullptr, mix);
-    return cmp_dev("MIX1 cached Q", ref, out, n);
+    if (!cmp_dev("MIX1 cached Q", ref, out, n)) return false;
+    constexpr int window = 32;
+    Dev<__half> sk(kv * window * hd), sv(kv * window * hd);
+    Dev<float> m(rows * heads), l(rows * heads);
+    kernels::launch_qsa_prefill_windowed(q.p, full.p, k.p, v.p, out.p, sk.p, sv.p, m.p, l.p,
+        rows, heads, kv, pos, stride, window, nullptr);
+    return cmp_dev("MIX1 windowed QSA", ref, out, n);
 }
 
 bool test_mix(int T, const Inputs& in, hipStream_t st) {

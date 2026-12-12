@@ -1684,7 +1684,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
            !alloc_vram(d_idx_exact_scores_, (max_seq_ + 31) / 32, vram_allocs_, err) ||
            !alloc_vram(d_idx_exact_tiles_, kernels::kMaxSparseTiles, vram_allocs_, err))) ||
          !alloc_vram(d_idx_scores_, (max_seq_ + 31) / 32, vram_allocs_, err) ||
-         !alloc_vram(d_idx_tiles_, kernels::kMaxSparseTiles, vram_allocs_, err))) return false;
+         (!kv_offload_ && !alloc_vram(d_idx_tiles_, kernels::kMaxSparseTiles, vram_allocs_, err)))) return false;
 
     // 3. Allocate R9700 scratch buffers
     if (!alloc_vram(d_x_q8_, gdn_width_, vram_allocs_, err) ||
@@ -1704,10 +1704,12 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         !alloc_vram(d_beta_, cfg.ssm_time_step_rank, vram_allocs_, err) ||
         !alloc_vram(d_gdn_gate_, cfg.ssm_time_step_rank, vram_allocs_, err) ||
         !alloc_vram(d_gdn_decode_ctr_, cfg.ssm_time_step_rank, vram_allocs_, err) ||
-        !alloc_vram(d_q_full_, cfg.head_count * 2 * cfg.key_length, vram_allocs_, err) ||
-        !alloc_vram(d_q_fp16_, cfg.head_count * cfg.key_length, vram_allocs_, err) ||
-        !alloc_vram(d_k_raw_, cfg.head_count_kv * cfg.key_length, vram_allocs_, err) ||
-        !alloc_vram(d_v_raw_, cfg.head_count_kv * cfg.value_length, vram_allocs_, err) ||
+        // Offload uses a single primary allocation matching the UMA exchange.
+        (!kv_offload_ && (
+            !alloc_vram(d_q_full_, cfg.head_count * 2 * cfg.key_length, vram_allocs_, err) ||
+            !alloc_vram(d_q_fp16_, cfg.head_count * cfg.key_length, vram_allocs_, err) ||
+            !alloc_vram(d_k_raw_, cfg.head_count_kv * cfg.key_length, vram_allocs_, err) ||
+            !alloc_vram(d_v_raw_, cfg.head_count_kv * cfg.value_length, vram_allocs_, err))) ||
         !alloc_vram(d_attn_out_, cfg.head_count * cfg.value_length, vram_allocs_, err) ||
         !alloc_vram(d_ple_emb_, H, vram_allocs_, err) ||
         !alloc_vram(d_ple_key_, hc_dim, vram_allocs_, err) ||

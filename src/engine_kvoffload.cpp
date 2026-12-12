@@ -73,9 +73,9 @@ bool UkaEngine::init_kvoffload_runtime(std::string& err) {
     const size_t qfp16_off = reserve(qfp16_bytes);
     const size_t kraw_off = reserve(raw_bytes);
     const size_t vraw_off = reserve(raw_bytes);
+    const size_t tiles_off = reserve(tile_bytes);
     const size_t out_off = reserve(out_bytes);
     const size_t norms_off = reserve(norm_bytes);
-    const size_t tiles_off = reserve(tile_bytes);
     const size_t pos_off = reserve(sizeof(int32_t));
     if (!kvoff_shared_.alloc(total, err)) {
         err = "8060S KV exchange allocation failed: " + err;
@@ -92,6 +92,15 @@ bool UkaEngine::init_kvoffload_runtime(std::string& err) {
     kvoff_pos_ = reinterpret_cast<int32_t*>(base + pos_off);
 
     hipSetDevice(rt_.primary().id);
+    // Project directly into the same 256-byte aligned layout on the
+    // primary. Only the input prefix through the active IDs is transferred.
+    uint8_t* input = nullptr;
+    if (!alloc_vram(input, out_off, vram_allocs_, err)) return false;
+    d_q_full_ = reinterpret_cast<float*>(input + qfull_off);
+    d_q_fp16_ = reinterpret_cast<__half*>(input + qfp16_off);
+    d_k_raw_ = reinterpret_cast<float*>(input + kraw_off);
+    d_v_raw_ = reinterpret_cast<float*>(input + vraw_off);
+    d_idx_tiles_ = reinterpret_cast<int32_t*>(input + tiles_off);
     hipError_t st = hipStreamSynchronize(rt_.primary_stream());
     if (st == hipSuccess) st = hipEventCreateWithFlags(&kvoff_ev_in_, hipEventDisableTiming | hipEventReleaseToSystem);
     if (st != hipSuccess) {
@@ -185,21 +194,13 @@ void UkaEngine::record_kvoffload_attention(int layer, int n_head, int n_kv, int 
     };
     auto& off = *kvoff_layers_[layer];
     const auto& cfg = model_.config();
-    const size_t qfull_bytes = size_t(n_head) * 2 * head_dim * sizeof(float);
-    const size_t qfp16_bytes = size_t(n_head) * head_dim * sizeof(__half);
-    const size_t raw_bytes = size_t(n_kv) * head_dim * sizeof(float);
+    const size_t input_bytes = reinterpret_cast<uint8_t*>(kvoff_tiles_) -
+        static_cast<uint8_t*>(kvoff_shared_.host_ptr) + size_t(active_tiles) * sizeof(int32_t);
     const size_t out_bytes = size_t(n_head) * head_dim * sizeof(float);
     auto hs = rt_.helper_stream();
 
     *kvoff_pos_ = cur_pos_;
-    fail(hipMemcpyAsync(kvoff_qfull_, d_q_full_, qfull_bytes, hipMemcpyDeviceToHost, ps));
-    fail(hipMemcpyAsync(kvoff_qfp16_, d_q_fp16_, qfp16_bytes, hipMemcpyDeviceToHost, ps));
-    fail(hipMemcpyAsync(kvoff_kraw_, d_k_raw_, raw_bytes, hipMemcpyDeviceToHost, ps));
-    fail(hipMemcpyAsync(kvoff_vraw_, d_v_raw_, raw_bytes, hipMemcpyDeviceToHost, ps));
-    if (active_tiles > 0) {
-        fail(hipMemcpyAsync(kvoff_tiles_, d_idx_tiles_, size_t(active_tiles) * sizeof(int32_t),
-                            hipMemcpyDeviceToHost, ps));
-    }
+    fail(hipMemcpyAsync(kvoff_qfull_, d_q_full_, input_bytes, hipMemcpyDeviceToHost, ps));
     fail(hipEventRecord(kvoff_ev_in_, ps));
     if (kvoff_error_ != hipSuccess) return;
 

@@ -605,6 +605,7 @@ void UkaEngine::rebuild_mix_token_graph(hipStream_t ps) {
     mix_token_graph_ = nullptr;
     mix_token_graph_parity_ = -1;
     mix_single_ib_ = false;
+    if (kv_offload_) return; // Remote QSA switches devices and streams.
     const int n_layers = static_cast<int>(layers_.size());
     const char* token_graph_env = std::getenv("UKA_MIX_TOKEN_GRAPH");
     if (mix_ && device_moe_decode_ && (!token_graph_env || std::strcmp(token_graph_env, "0") != 0)) {
@@ -684,7 +685,7 @@ void UkaEngine::build_graphs() {
         hipEventCreateWithFlags(&ev_tree_cold_, hipEventDisableTiming);
         hipSetDevice(rt_.primary().id);
     }
-    if (std::getenv("UKA_NO_GRAPH") != nullptr || kv_offload_) return;
+    if (std::getenv("UKA_NO_GRAPH") != nullptr) return;
     hipStream_t ps = rt_.primary_stream();
     if (s_m1_router_history_) {
         // The expert grids use the same buffers and capacity in every layer.
@@ -714,17 +715,21 @@ void UkaEngine::build_graphs() {
     decode_graphs_parity_ = gdn_parity_;
 
     for (int l = 0; l < n_layers; ++l) {
-        hipGraph_t g = nullptr;
-        if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) != hipSuccess) { destroy_graphs(); return; }
-        record_layer_pre(l, ps, false, false, nullptr, nullptr, nullptr, nullptr, nullptr, device_moe_decode_);
-        if (hipStreamEndCapture(ps, &g) != hipSuccess || !g) { destroy_graphs(); return; }
-        if (hipGraphInstantiate(&pre_graphs_[l], g, nullptr, nullptr, 0) != hipSuccess) {
+        // Keep helper transfers and cross-device events outside capture.
+        const bool local = !kv_offload_ || !layers_[l].is_qsa;
+        if (local) {
+            hipGraph_t g = nullptr;
+            if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) != hipSuccess) { destroy_graphs(); return; }
+            record_layer_pre(l, ps, false, false, nullptr, nullptr, nullptr, nullptr, nullptr, device_moe_decode_);
+            if (hipStreamEndCapture(ps, &g) != hipSuccess || !g) { destroy_graphs(); return; }
+            if (hipGraphInstantiate(&pre_graphs_[l], g, nullptr, nullptr, 0) != hipSuccess) {
+                hipGraphDestroy(g);
+                destroy_graphs();
+                return;
+            }
+            upload_graph_exec(pre_graphs_[l], ps);
             hipGraphDestroy(g);
-            destroy_graphs();
-            return;
         }
-        upload_graph_exec(pre_graphs_[l], ps);
-        hipGraphDestroy(g);
 
         hipGraph_t sg = nullptr;
         if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) != hipSuccess) { destroy_graphs(); return; }
@@ -738,7 +743,7 @@ void UkaEngine::build_graphs() {
         upload_graph_exec(shared_graphs_[l], ps);
         hipGraphDestroy(sg);
 
-        if (device_moe_decode_) {
+        if (local && device_moe_decode_) {
             const auto& cfg = model_.config();
             const ModelGeometry geometry(cfg);
             const auto& lw = layers_[l];
@@ -1174,7 +1179,7 @@ bool UkaEngine::forward_token_impl(int32_t token_id, int32_t& next_token, std::s
             }
             continue;
         }
-        if (use_graphs && !sparse && gdn_g) {
+        if (use_graphs && !sparse && gdn_g && pre_graphs_[l]) {
             const auto status = hipGraphLaunch(pre_graphs_[l], ps);
             if (!gpu_status(status, err)) return false;
         } else if (use_graphs && sparse && pre_sparse_graphs_[l] && gdn_g) {

@@ -442,21 +442,18 @@ void UkaEngine::record_mix_verify_layer(int l, int T, hipStream_t ps, const Sess
             if (maintain_index) {
                 const int idx_cols = static_cast<int>(cfg.indexer_qk_width());
                 project_rows(lw.idx_q_proj, mixed, v_idx_qk_[l], idx_cols, H);
-                if (!twx_enabled_) {
-                    kernels::launch_qsa_prefill_pool_keys(v_idx_qk_[l] + 4 * 128,
-                        static_cast<const float*>(lw.idx_k_norm.ptr), idx_k_cache_[l],
-                        positions, T, idx_cols, cfg.rope_dim, cfg.rope_freq_base, eps, ps);
-                } else {
+                // Each pool still rounds to FP16 after every position. No query
+                // consumes the intermediate TWX codes during dense prefill.
+                kernels::launch_qsa_prefill_pool_keys(v_idx_qk_[l] + 4 * 128,
+                    static_cast<const float*>(lw.idx_k_norm.ptr), idx_k_cache_[l],
+                    positions, T, idx_cols, cfg.rope_dim, cfg.rope_freq_base, eps, ps);
+                if (twx_enabled_) {
                     const int qi = int((uint32_t(l) + 1) / cfg.full_attention_interval) - 1;
-                    for (int t = 0; t < T; ++t) {
-                        // Twindex consumes each partial FP16 pool immediately.
-                        kernels::launch_qsa_decode_pool_key(v_idx_qk_[l] + size_t(t) * idx_cols + 4 * 128,
-                            static_cast<const float*>(lw.idx_k_norm.ptr), idx_k_cache_[l],
-                            positions + t, cfg.rope_dim, cfg.rope_freq_base, eps, ps);
-                        kernels::launch_qsa_twx_append(idx_k_cache_[l], twx_mean_cache_[l], twx_code_cache_[l],
-                            d_twx_mean_ + size_t(qi) * 128, d_twx_proj_a_ + size_t(qi) * 64 * 128,
-                            0, 1, cfg.rope_freq_base, ps, positions + t);
-                    }
+                    const int first = position / 4;
+                    const int rows = (position + T + 3) / 4 - first;
+                    kernels::launch_qsa_twx_append(idx_k_cache_[l], twx_mean_cache_[l], twx_code_cache_[l],
+                        d_twx_mean_ + size_t(qi) * 128, d_twx_proj_a_ + size_t(qi) * 64 * 128,
+                        first, rows, cfg.rope_freq_base, ps);
                 }
             }
             const __half* keys = k_cache_[l];
@@ -480,7 +477,13 @@ void UkaEngine::record_mix_verify_layer(int l, int T, hipStream_t ps, const Sess
                     return;
                 }
             }
-            if (mix_->use_prefill_wmma() && T >= 16) {
+            if (mix_->use_prefill_wmma() && T >= 16 && vb_mix_k_stage_ &&
+                length > kMixPrefillStagedContext && heads % (4 * kv_heads) == 0) {
+                static_assert(kMixQsaRows * kernels::kQsaDecodeSplits >= kMixPrefillRows);
+                kernels::launch_qsa_prefill_windowed(vb_qfp16_, vb_qfull_, keys, values, vb_attn_,
+                    vb_mix_k_stage_, vb_mix_v_stage_, vb_qsa_part_m_, vb_qsa_part_l_,
+                    T, heads, kv_heads, position, stride, kMixPrefillStagedContext, ps);
+            } else if (mix_->use_prefill_wmma() && T >= 16) {
                 kernels::launch_qsa_prefill_attn_gated(vb_qfp16_, vb_qfull_, keys, values,
                     vb_attn_, T, heads, kv_heads, hd, position, stride, 1.0f / std::sqrt(float(hd)), ps, true);
             } else {

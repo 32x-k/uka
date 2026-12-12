@@ -5228,14 +5228,13 @@ __global__ void qsa_twx_query_kernel(const __half* __restrict__ query,
                                      const float* __restrict__ proj_bt,
                                      float* __restrict__ q_proj) {
     const int h = threadIdx.y;
-    if (threadIdx.x != 0 || h >= 4) return;
-    for (int p = 0; p < 64; ++p) {
-        float acc = 0.0f;
-        #pragma unroll
-        for (int d = 0; d < 128; ++d)
-            acc = fmaf(__half2float(query[h * 128 + d]), proj_bt[p * 128 + d], acc);
-        q_proj[h * 64 + p] = acc;
-    }
+    // Independent projections, preserving the ordered 128-term dot.
+    const int p = threadIdx.x;
+    float acc = 0.0f;
+    #pragma unroll
+    for (int d = 0; d < 128; ++d)
+        acc = fmaf(__half2float(query[h * 128 + d]), proj_bt[p * 128 + d], acc);
+    q_proj[h * 64 + p] = acc;
 }
 
 // Twindex coarse scores. This mirrors decode_tile_scores' tiling and reduction
@@ -5256,13 +5255,22 @@ __global__ void qsa_twx_tile_scores_kernel(const __half* __restrict__ query,
         const int key_row = tile * 8 + wave;
         const float* mean_key = mean_rows + size_t(key_row) * 128;
         const __half* code = codes + size_t(key_row) * 64;
+        // Reuse one lane's six key components across all query heads.
+        float m[4], z[2];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) m[i] = mean_key[lane + i * 32];
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) z[i] = __half2float(code[lane + i * 32]);
         float score = 0.0f;
+        #pragma unroll
         for (int h = 0; h < 4; ++h) {
             float dot = 0.0f;
-            for (int c = lane; c < 128; c += 32)
-                dot = fmaf(__half2float(query[h * 128 + c]), mean_key[c], dot);
-            for (int p = lane; p < 64; p += 32)
-                dot = fmaf(q_proj[h * 64 + p], __half2float(code[p]), dot);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                dot = fmaf(__half2float(query[h * 128 + lane + i * 32]), m[i], dot);
+            #pragma unroll
+            for (int i = 0; i < 2; ++i)
+                dot = fmaf(q_proj[h * 64 + lane + i * 32], z[i], dot);
             score += fmaxf(0.0f, wave32_sum(dot));
         }
         if (!lane) keys[wave] = score;
@@ -5293,7 +5301,16 @@ __global__ void qsa_twx_select_candidates_kernel(float* __restrict__ scores,
     if (end <= 8 || cand_count <= 0) return;
     cand_count = min(cand_count, end - 8);
     __shared__ int32_t sel[256];
-    qsa_select_tiles_wave32(scores, 8, end, cand_count, -1.0f, sel);
+    // Lane ownership is fixed throughout selection. Keep rescans in
+    // LDS for up to 256K context, retaining the legacy reduction ties.
+    extern __shared__ float local_scores[];
+    if (end <= 8192) {
+        for (int i = 8 + threadIdx.x; i < end; i += blockDim.x) local_scores[i] = scores[i];
+        qsa_select_tiles_wave32(local_scores, 8, end, cand_count, -1.0f, sel);
+    } else {
+        qsa_select_tiles_wave32(scores, 8, end, cand_count, -1.0f, sel);
+    }
+    __syncthreads();
     for (int i = threadIdx.x; i < cand_count; i += blockDim.x) candidates[i] = sel[i];
 }
 
@@ -6399,7 +6416,8 @@ void launch_qsa_decode_attn_gated_sparse(
 
 void launch_qsa_twx_select_candidates(float* scores, int32_t* candidates, int n_tiles,
                                       int cand_count, hipStream_t stream, const int32_t* pos_ptr) {
-    qsa_twx_select_candidates_kernel<<<1, 256, 0, stream>>>(scores, candidates, n_tiles, cand_count, pos_ptr);
+    const size_t bytes = size_t(std::min(n_tiles, 8192)) * sizeof(float);
+    qsa_twx_select_candidates_kernel<<<1, 256, bytes, stream>>>(scores, candidates, n_tiles, cand_count, pos_ptr);
 }
 
 void launch_qsa_twx_rescore_candidates(const __half* query, const __half* cache,
@@ -6427,7 +6445,7 @@ void launch_qsa_twx_append(const __half* exact_keys, float* mean_rows, __half* c
 
 void launch_qsa_twx_query(const __half* query, const float* proj_bt,
                           float* q_proj, hipStream_t stream) {
-    qsa_twx_query_kernel<<<1, dim3(1, 4), 0, stream>>>(query, proj_bt, q_proj);
+    qsa_twx_query_kernel<<<1, dim3(64, 4), 0, stream>>>(query, proj_bt, q_proj);
 }
 
 void launch_qsa_twx_tile_scores(const __half* query, const float* q_proj,

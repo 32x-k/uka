@@ -236,6 +236,12 @@ void launch_qsa_prefill_attn_gated(
     float scale,
     hipStream_t stream, bool mix = false);
 
+// MIX HD=256, GQA divisible by four. Window is a positive multiple of 32.
+// Stage buffers hold kv * window * 256 halves each, m/l hold T * heads floats.
+void launch_qsa_prefill_windowed(const __half* q, const float* full, const __half* k, const __half* v,
+                                 float* out, __half* stage_k, __half* stage_v, float* m, float* l,
+                                 int T, int heads, int kv, int pos, int stride, int window, hipStream_t stream);
+
 // Device-pos0 variants of QSA batch kernels (for HIP Graph capture of speculative verify!)
 void launch_qsa_k_norm_rope_append_batch_devpos(
     const float* k_raw, const float* v_raw, const float* k_norm,
