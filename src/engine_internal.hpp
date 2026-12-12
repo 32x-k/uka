@@ -12,6 +12,8 @@
 
 namespace uka::engine_detail {
 
+hipError_t wait_verify_batch(hipStream_t stream, hipEvent_t event, bool offload_prefill);
+
 // Capture and dispatch must agree for every layer. A host read cannot
 // observe router output until the recorded kernels have actually run.
 struct Exl3TreeRouting {

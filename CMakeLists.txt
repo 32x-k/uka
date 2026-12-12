@@ -667,7 +667,7 @@ add_executable(uka-mix-e2e-native-test
 target_sources(uka-mix-e2e-native-test PRIVATE src/mix/native_regression.cpp)
 target_compile_definitions(uka-mix-e2e-native-test PRIVATE UKA_TEST_NATIVE_SHIM=1)
 target_link_options(uka-mix-e2e-native-test PRIVATE
-    -Wl,--wrap=hipStreamBeginCapture,--wrap=hipMemcpyAsync,--wrap=hipEventRecord,--wrap=hipEventQuery,--wrap=hipGraphLaunch)
+    -Wl,--wrap=hipStreamBeginCapture,--wrap=hipMemcpyAsync,--wrap=hipEventRecord,--wrap=hipEventQuery,--wrap=hipGraphLaunch,--wrap=hipStreamSynchronize)
 target_include_directories(uka-mix-e2e-native-test PRIVATE include src/runtime/amd)
 target_compile_features(uka-mix-e2e-native-test PRIVATE cxx_std_23)
 target_compile_options(uka-mix-e2e-native-test PRIVATE
@@ -679,6 +679,7 @@ enable_testing()
 
 uka_add_test(uka-mix-e2e gpu-smoke uka-mix-e2e-test)
 set_tests_properties(uka-mix-e2e PROPERTIES TIMEOUT 180)
+uka_add_test(uka-native-offload-wait cpu-fast uka-mix-e2e-native-test --offload-wait)
 uka_add_test(uka-native-capture-guards cpu-fast uka-mix-e2e-native-test --capture-guards)
 uka_add_test(uka-mix-e2e-native gpu-smoke uka-mix-e2e-native-test)
 set_tests_properties(uka-mix-e2e-native PROPERTIES TIMEOUT 180)

@@ -633,11 +633,16 @@ struct CpuModel {
 #ifdef UKA_TEST_NATIVE_SHIM
 extern "C" bool uka_test_capture_guards();
 void check_native_transfers();
+void check_offload_wait();
 void check_native_errors(uka::UkaEngine&, const std::string&);
 #endif
 
 int main(int argc, [[maybe_unused]] char** argv) try {
 #ifdef UKA_TEST_NATIVE_SHIM
+    if (argc == 2 && std::string_view(argv[1]) == "--offload-wait") {
+        check_offload_wait();
+        return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--capture-guards")
         return uka_test_capture_guards() ? 0 : 1;
 #endif

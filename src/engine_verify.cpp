@@ -1008,6 +1008,17 @@ void UkaEngine::build_verify_graphs(int T) {
     gs.ready = true;
 }
 
+hipError_t engine_detail::wait_verify_batch(hipStream_t stream, hipEvent_t event, bool offload_prefill) {
+    // Native EventQuery only samples the timelines. A stalled fence would
+    // spin forever here, bypassing the queue deadlines and KFD fault checks.
+    // At a KV offload chunk boundary we need both compute and SDMA to retire.
+    if (offload_prefill) return hipStreamSynchronize(stream);
+    if (const auto status = hipEventRecord(event, stream); status != hipSuccess) return status;
+    hipError_t status;
+    while ((status = hipEventQuery(event)) == hipErrorNotReady) _mm_pause();
+    return status;
+}
+
 bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vector<int32_t>& out_preds,
                                     std::string& err, bool prefill, bool output) {
     if (!require_valid_state(err)) return false;
@@ -1096,13 +1107,6 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
     float   b_wt[160];
     std::memset(b_head, -1, sizeof(b_head));
 
-    auto spin_wait = [](hipStream_t st, hipEvent_t ev) {
-        if (const auto status = hipEventRecord(ev, st); status != hipSuccess) return status;
-        hipError_t status;
-        while ((status = hipEventQuery(ev)) == hipErrorNotReady) _mm_pause();
-        return status;
-    };
-
     auto capture_tap = [&](int l) {
         if (dflash2_.is_loaded() ||
             (dfly2_ckpt_.loaded && dfly2_ckpt_.cfg.has_tap_fusion)) {
@@ -1118,7 +1122,12 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
         if (decode_order) {
             record_verify_layer_decode_order(l, T, ps, parity_pool_ ? gdn_parity_ : -1, prefill);
             if (!gpu_status(verify_copy_error_, err)) return false;
-            if (prefill && !gpu_status(kvoff_error_, err)) return false;
+            if (prefill && kv_offload_ &&
+                (!gpu_status(kvoff_error_, err) || !check_mix(err) || !gpu_status(hipGetLastError(), err))) {
+                err = "KV offload prefill at position " + std::to_string(cur_pos_) +
+                      ", layer " + std::to_string(l) + ": " + err;
+                return false;
+            }
             continue;
         }
         const auto& lw = layers_[l];
@@ -1128,7 +1137,7 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
             record_verify_layer_pre(l, T, ps, parity_pool_ ? gdn_parity_ : -1);
             if (!gpu_status(verify_copy_error_, err)) return false;
         }
-        if (!gpu_status(spin_wait(ps, ev_primary_), err)) return false;
+        if (!gpu_status(wait_verify_batch(ps, ev_primary_, false), err)) return false;
 
         int n_act = 0;
         int n_p = 0;
@@ -1255,7 +1264,11 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
         }
         last_verify_fused_ = use_vg ? v_graphs_[T].lm_fused : verify_lm_record_fused_;
     }
-    if (!gpu_status(spin_wait(ps, ev_primary_), err) || !check_mix(err)) return false;
+    if (!gpu_status(wait_verify_batch(ps, ev_primary_, prefill && kv_offload_), err) || !check_mix(err)) {
+        if (prefill && kv_offload_)
+            err = "KV offload prefill at position " + std::to_string(cur_pos_) + ": " + err;
+        return false;
+    }
 
     if (decode_order) {
         for (int l = 0; l < n_layers; ++l) {
@@ -1386,12 +1399,6 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
     // same per-row accumulation order as launch_gemv (bit-identical output).
     auto dense_mm = [&](const DeviceTensor& w, const float* x, float* y, int N, int K) {
         project_dense_rows_decode_parity(w, x, y, T, N, K, ps);
-    };
-    auto spin_wait = [](hipStream_t st, hipEvent_t ev) {
-        if (const auto status = hipEventRecord(ev, st); status != hipSuccess) return status;
-        hipError_t status;
-        while ((status = hipEventQuery(ev)) == hipErrorNotReady) _mm_pause();
-        return status;
     };
 
     // Batched verification writes KV without maintaining pooled index keys.
@@ -1841,7 +1848,7 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
     kernels::launch_gr_pre_gated_batch(vb_xn_, vb_gate_hc_, vb_mixed_, T, H, hc, ps);
     kernels::launch_f32_to_fp16_batch(vb_mixed_, e_x, T * H, ps);
     if (!record_verify_head(e_x, e_xr, T, H, v_to_d0(vs_preds_), ps, err)) return false;
-    if (!gpu_status(spin_wait(ps, ev_primary_), err)) return false;
+    if (!gpu_status(wait_verify_batch(ps, ev_primary_, false), err)) return false;
 
     out_preds.resize(T);
     for (int t = 0; t < T; ++t) out_preds[t] = vs_preds_[t];

@@ -514,6 +514,15 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    // Report completed chunks without introducing any extra GPU waits.
+    if (uka::kv_offload_env_enabled() && prompt_ids.size() >= 16384) {
+        engine.set_prefill_progress_callback([next = 16384](int done, int total) mutable {
+            if (done < next && done != total) return;
+            std::fprintf(stderr, "[uka] Prefill progress: %d/%d tokens\n", done, total);
+            next = done + 16384;
+        });
+    }
+
     // Batched Prefill
     auto t_pf0 = std::chrono::steady_clock::now();
     int32_t next_tok = 0;

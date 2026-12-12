@@ -1,7 +1,7 @@
 // Linked only into the native synthetic fixture. Interpose the production
 // calls at link time so fault injection cannot affect the shipped runtime.
 #include "test_fixture.hpp"
-#include "uka/engine.hpp"
+#include "../engine_internal.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -9,7 +9,7 @@
 
 namespace {
 using uka::mix::test::check;
-enum class Fault { none, copy, record, query, launch, capture };
+enum class Fault { none, copy, record, query, launch, capture, sync_ok, sync_timeout };
 Fault fault = Fault::none;
 
 bool inject(Fault operation) {
@@ -22,6 +22,12 @@ bool inject(Fault operation) {
 void fail_next_capture() { fault = Fault::capture; }
 
 extern "C" {
+hipError_t __real_hipStreamSynchronize(hipStream_t);
+hipError_t __wrap_hipStreamSynchronize(hipStream_t stream) {
+    if (inject(Fault::sync_ok)) return hipSuccess;
+    if (inject(Fault::sync_timeout)) return hipErrorUnknown; // Native QueueTimeout
+    return __real_hipStreamSynchronize(stream);
+}
 hipError_t __real_hipStreamBeginCapture(hipStream_t, hipStreamCaptureMode);
 hipError_t __wrap_hipStreamBeginCapture(hipStream_t s, hipStreamCaptureMode mode) {
     if (inject(Fault::capture)) return hipErrorInvalidValue;
@@ -48,6 +54,20 @@ hipError_t __wrap_hipGraphLaunch(hipGraphExec_t g, hipStream_t s) {
     if (inject(Fault::launch)) return hipErrorInvalidValue;
     return __real_hipGraphLaunch(g, s);
 }
+}
+
+void check_offload_wait() {
+    using uka::engine_detail::wait_verify_batch;
+    // No KFD device is needed. A null event also rejects accidental polling.
+    fault = Fault::sync_ok;
+    check(wait_verify_batch(nullptr, nullptr, true) == hipSuccess && fault == Fault::none,
+          "offload prefill must synchronize the stream");
+    fault = Fault::sync_timeout;
+    check(wait_verify_batch(nullptr, nullptr, true) == hipErrorUnknown && fault == Fault::none,
+          "offload prefill must propagate a native queue timeout");
+    fault = Fault::record;
+    check(wait_verify_batch(nullptr, nullptr, false) == hipErrorInvalidValue && fault == Fault::none,
+          "ordinary verify retains event ordering");
 }
 
 void check_native_transfers() {
