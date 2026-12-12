@@ -76,6 +76,7 @@ bool Runtime::init(PrefillWmma wmma, unsigned max_cols, unsigned hidden, unsigne
     }
     if (wmma.mix) {
         if (!load(hc_pack_, "mix_hc_pack") || !load(hc_down_, "mix_hc_down") ||
+            !load(hc_down_silu_, "mix_hc_down_silu") || !load(hc_up_, "mix_hc_up") ||
             !load(fwht_half_, "fwht128_wave32_half") || !load(group_wmma_, "mix_prefill_group_wmma")) return false;
         if (bundle) moe_batch_ = 4 * max_batch;
         std::fprintf(stderr, "[uka] MIX1 MAD1 FP16 WMMA prefill enabled\n");
@@ -146,12 +147,28 @@ void Runtime::launch_project(const DenseMatrix& m, const float* input, float* ou
     }
 }
 
+void Runtime::hc_prefill(const void* down, const void* up, const float* x, float* lo, float* mixed,
+                         float* scratch, unsigned slot, bool first, hipStream_t stream) {
+    // The unused 32 MiB gate buffer holds 16 MiB of activations followed
+    // by two 8 MiB weight pairs (attention and FFN). No cross-layer cache.
+    constexpr size_t matrix = 256 * 8192 / 2; // FP16 in float-sized units
+    auto* packed_down = scratch + 1024 * 8192 / 2 + slot * 2 * matrix;
+    auto* packed_up = packed_down + matrix;
+    if (first) {
+        launch(hc_pack_, 256 / 16, 8192 / 64, stream, down, packed_down, 256u, 8192u);
+        launch(hc_pack_, 8192 / 16, 256 / 64, stream, up, packed_up, 8192u, 256u);
+    }
+    launch(hc_pack_, 1024 / 16, 8192 / 64, stream, x, scratch, 1024u, 8192u);
+    launch(hc_down_silu_, 256 / 16, 1024 / 128, stream, packed_down, scratch, lo);
+    launch(hc_up_, 2048 / 16, 1024 / 128, stream, packed_up, lo, x, mixed);
+}
+
 void Runtime::hc_down(const void* weights, const float* x, float* y, float* scratch, hipStream_t stream) {
     // The unused HC gate buffer holds 1024 x 8192 floats. Packing the
     // activation and weights consumes 16 + 4 MiB of its 32 MiB.
     auto* packed = scratch + 1024 * 8192 / 2;
-    launch(hc_pack_, 256 / 16, 8192 / 64, stream, weights, packed, 256u);
-    launch(hc_pack_, 1024 / 16, 8192 / 64, stream, x, scratch, 1024u);
+    launch(hc_pack_, 256 / 16, 8192 / 64, stream, weights, packed, 256u, 8192u);
+    launch(hc_pack_, 1024 / 16, 8192 / 64, stream, x, scratch, 1024u, 8192u);
     launch(hc_down_, 256 / 16, 1024 / 128, stream, packed, scratch, y);
 }
 

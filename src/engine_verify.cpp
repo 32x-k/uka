@@ -5,6 +5,7 @@
 #include "uka/env_flags.hpp"
 #include "uka/kernels.hpp"
 #include "uka/prefill_kernels.hpp"
+#include "uka/prefill_gemm_policy.hpp"
 #include "uka/qwen4_kernels.hpp"
 #include "uka/quant.hpp"
 
@@ -407,8 +408,15 @@ void UkaEngine::record_mix_verify_layer(int l, int T, hipStream_t ps, const Sess
             static_cast<const float*>(lw.ple_conv1d.ptr), T, H, hc, eps, ps);
     }
 
+    // Only reuse the two weight slots if both HC calls leave the packed
+    // scratch intact throughout the layer's sequence of full chunks.
+    const bool packed_hc = prefill && T == 1024 && mix_->use_prefill_wmma() &&
+        H == 2048 && hc == 4 && geometry.hc_rank() == 256 &&
+        lw.hc_attn_down.type == TensorType::F32 && lw.hc_attn_up.type == TensorType::F32 &&
+        lw.hc_ffn_down.type == TensorType::F32 && lw.hc_ffn_up.type == TensorType::F32 &&
+        kernels::prefill_gemm_v5_env_enabled(std::getenv("UKA_PF_GEMM_V5"));
     record_mix_verify_hc(lw.hc_attn_norm, lw.hc_attn_down, lw.hc_attn_up, &lw.hc_attn_inject,
-                         T, ps, prefill, offset, defer_mix_gr(l - 1, prefill) ? shared : nullptr);
+                         T, ps, prefill, offset, defer_mix_gr(l - 1, prefill) ? shared : nullptr, packed_hc ? 0 : -1);
     if (lw.is_qsa) {
         const int heads = cfg.head_count, kv_heads = cfg.head_count_kv, hd = geometry.attention_head_dim();
         const int q_cols = 2 * heads * hd, kv_cols = kv_heads * hd, out_cols = heads * hd;
@@ -474,7 +482,7 @@ void UkaEngine::record_mix_verify_layer(int l, int T, hipStream_t ps, const Sess
             }
             if (mix_->use_prefill_wmma() && T >= 16) {
                 kernels::launch_qsa_prefill_attn_gated(vb_qfp16_, vb_qfull_, keys, values,
-                    vb_attn_, T, heads, kv_heads, hd, position, stride, 1.0f / std::sqrt(float(hd)), ps);
+                    vb_attn_, T, heads, kv_heads, hd, position, stride, 1.0f / std::sqrt(float(hd)), ps, true);
             } else {
                 // Reuse split-attention scratch on the same stream. Positions
                 // carry the absolute causal limit for each sub-batch.
@@ -539,11 +547,15 @@ void UkaEngine::record_mix_verify_layer(int l, int T, hipStream_t ps, const Sess
                 float_ab ? static_cast<const float*>(lw.ssm_alpha.ptr) : nullptr,
                 float_ab ? static_cast<const float*>(lw.ssm_beta.ptr) : nullptr,
                 mixed, H, bias, decay, gate, beta_out, vb_gdn_ctr_,
-                T, gdn_width_, h_k, h_v, eps, true, ps);
+                T, gdn_width_, h_k, h_v, eps, true, ps, mix_->use_prefill_wmma());
             const auto* norm = static_cast<const float*>(lw.ssm_norm.ptr);
+            // QSA and GDN are mutually exclusive for a layer. Pack two
+            // half matrices in the unused FP32 query buffer when they fit.
+            auto* attention = size_t(cfg.head_count) * 2 * cfg.key_length >= size_t(h_v) * S
+                ? vb_qfull_ : nullptr;
             if (!mix_->use_prefill_wmma() ||
                 !kernels::launch_mix_gdn_wy(state.gdn_state, vb_h_, gate, beta_out, vb_z_, norm,
-                                            vb_y_, qkv, T, gdn_width_, h_k, h_v, eps, ps)) {
+                                            vb_y_, qkv, T, gdn_width_, h_k, h_v, eps, ps, attention)) {
                 kernels::launch_gdn_verify_step_norm(state.gdn_state, state.gdn_state,
                     vb_h_, vb_h_ + qk, vb_h_ + 2 * qk, gdn_width_, h_k,
                     gate, beta_out, vb_z_, norm, vb_y_, vb_gdn_ctr_, T, h_v, S, eps, ps, h_v / h_k);
@@ -574,7 +586,7 @@ void UkaEngine::record_mix_verify_layer(int l, int T, hipStream_t ps, const Sess
     if (!fuse) kernels::launch_gr_write_batch(residual, vb_bout_, vb_inj_ + size_t(offset) * hc, T, H, hc, ps);
 
     record_mix_verify_hc(lw.hc_ffn_norm, lw.hc_ffn_down, lw.hc_ffn_up, &lw.hc_ffn_inject,
-                         T, ps, prefill, offset, fuse ? vb_bout_ : nullptr);
+                         T, ps, prefill, offset, fuse ? vb_bout_ : nullptr, packed_hc ? 1 : -1);
     const int experts = geometry.experts();
     if (!prefill || !project_triple(lw.ffn_gate_inp, lw.ffn_gate_shexp, lw.ffn_up_shexp,
                                     mixed, vb_rlogits_, vb_sh_g_, vb_sh_u_, experts, FFN, FFN, H, ps, T, true)) {

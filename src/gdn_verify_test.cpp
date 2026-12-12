@@ -8,6 +8,7 @@
 //     per-token launch_gdn_step_out_norm.
 //   Compared outputs: conv_state, h (packed / expanded), gate, beta, qkv_save,
 //   y_out, recurrent state — all must be bitwise identical.
+#include "engine_mix.hpp"
 #include "uka/exl3.hpp"
 #include "uka/prefill_kernels.hpp"
 #include "uka/qwen4_kernels.hpp"
@@ -375,6 +376,90 @@ bool test_mix_wy() {
     return cmp_dev("MIX1 WY contiguous state", ref, state, expected.size());
 }
 
+// Compare both RDNA4 specializations to the original WMMA kernels. Include
+// a nonzero recurrent state and a causal tail crossing a partial KV tile.
+bool test_mix_prefill_tiles() {
+    std::mt19937 rng(73);
+    auto values = [&](size_t n, float lo, float hi) {
+        std::vector<float> v(n);
+        std::uniform_real_distribution<float> dist(lo, hi);
+        for (auto& x : v) x = dist(rng);
+        return v;
+    };
+    constexpr int T = 96, hk = 2, hv = 4, width = (2 * hk + hv) * S;
+    constexpr int count = T * hv * S, size = hv * S * S;
+    Dev<float> h(values(T * width, -.15f, .15f)), z(values(count, -1, 1));
+    Dev<float> g(values(T * hv, -.1f, 0)), beta(values(T * hv, 0, 1)), norm(values(S, .5f, 1));
+    const auto initial = values(size, -.1f, .1f);
+    Dev<float> a(initial), b(initial), x(count), y(count), scratch(T * width), pack(count);
+    auto run = [&](float* state, float* out, float* workspace) {
+        return kernels::launch_mix_gdn_wy(state, h.p, g.p, beta.p, z.p, norm.p, out,
+                                         scratch.p, T, width, hk, hv, kEps, nullptr, workspace);
+    };
+    if (!run(a.p, x.p, nullptr) || !run(b.p, y.p, pack.p) ||
+        !cmp_dev("MIX1 packed state", a, b, size) || !cmp_dev("MIX1 packed output", x, y, count))
+        return false;
+
+    {
+        constexpr int hidden = 2048, heads = 32, cols = 8192;
+        const int n = T * heads;
+        Dev<float> conv(values(3 * cols, -1, 1)), cw(values(4 * cols, -1, 1));
+        Dev<float> qkv(values(T * cols, -1, 1)), input(values(T * hidden, -1, 1));
+        Dev<float> wa(values(heads * hidden, -1, 1)), wb(values(heads * hidden, -1, 1));
+        Dev<float> dt(values(heads, -1, 1)), decay(values(heads, -1, 0));
+        Dev<unsigned> ctr(heads);
+        const int total = (T + 3) * cols + 2 * n;
+        Dev<float> ref(total), out(total);
+        for (bool tiled : {false, true}) {
+            float* dst = tiled ? out.p : ref.p;
+            float* gate = dst + (T + 3) * cols;
+            kernels::launch_gdn_verify_prep(conv.p, dst, qkv.p, cw.p, nullptr, dst + 3 * cols, nullptr,
+                nullptr, nullptr, wa.p, wb.p, input.p, hidden, dt.p, decay.p, gate, gate + n, ctr.p,
+                T, cols, 16, heads, kEps, true, nullptr, tiled);
+        }
+        if (!cmp_dev("MIX1 tiled gate and beta", ref, out, total)) return false;
+    }
+    {
+        // Alternate two weight slots, then replay both on a new input.
+        constexpr int rows = 1024, rank = 256, width = 8192, count = rows * width;
+        mix::Runtime runtime;
+        std::string err;
+        std::vector<void*> allocations;
+        if (!runtime.init({true, false, false}, width, 2048, 512, 8, 256, 1, false, allocations, err)) {
+            std::fprintf(stderr, "%s\n", err.c_str());
+            return false;
+        }
+        Dev<float> w(values(rank * width, -.1f, .1f)), u(values(rank * width, -.1f, .1f));
+        Dev<float> input(values(count, -1, 1)), tmp(count), cache(count), lo(rows * rank);
+        Dev<float> ref(count / 4), out(count / 4);
+        bool ok = true;
+        for (int i = 0; i < 4; ++i) {
+            auto* down = i % 2 ? w.p : u.p;
+            auto* up = i % 2 ? u.p : w.p;
+            if (i == 2) HIP_CHECK(hipMemset(input.p, 0x3d, count * sizeof(float)));
+            runtime.hc_down(down, input.p, lo.p, tmp.p, nullptr);
+            kernels::launch_gr_down_silu_batch(lo.p, rows, rank, 4, nullptr);
+            kernels::launch_mix_hc_up_gr(up, lo.p, input.p, ref.p, rows, nullptr);
+            runtime.hc_prefill(down, up, input.p, lo.p, out.p, cache.p, i % 2, i < 2, nullptr);
+            ok &= runtime.check(err) && cmp_dev("MIX1 HC fragments", ref, out, count / 4);
+        }
+        for (auto* p : allocations) HIP_CHECK(hipFree(p));
+        if (!ok) return false;
+    }
+    constexpr int rows = 51, heads = 8, kv = 2, hd = 256, pos = 7, stride = 61;
+    constexpr int n = rows * heads * hd;
+    auto halves = [&](int elements) {
+        const auto v = values(elements, -1, 1);
+        return std::vector<__half>(v.begin(), v.end());
+    };
+    Dev<__half> q(halves(n)), k(halves(kv * stride * hd)), v(halves(kv * stride * hd));
+    Dev<float> full(values(2 * n, -1, 1)), ref(n), out(n);
+    for (bool mix : {false, true})
+        kernels::launch_qsa_prefill_attn_gated(q.p, full.p, k.p, v.p, mix ? out.p : ref.p,
+            rows, heads, kv, hd, pos, stride, .0625f, nullptr, mix);
+    return cmp_dev("MIX1 cached Q", ref, out, n);
+}
+
 bool test_mix(int T, const Inputs& in, hipStream_t st) {
     const size_t tc = size_t(T) * C, th = size_t(T) * HV, tv = size_t(T) * V;
     Dev<float> cr(in.conv0), cf(in.conv0), sr(in.state0), sf(in.state0);
@@ -501,6 +586,7 @@ int main() {
     HIP_CHECK(hipStreamDestroy(stream));
     free_inputs(commit);
     if (!test_mix_wy()) ++g_fail;
+    if (std::strncmp(props.gcnArchName, "gfx1201", 7) == 0 && !test_mix_prefill_tiles()) ++g_fail;
     for (int T : {1, 63, 64, 65, 1024, 2048}) {
         Inputs in = gen_inputs(T, rng);
         if (!test_mix(T, in, nullptr)) ++g_fail;

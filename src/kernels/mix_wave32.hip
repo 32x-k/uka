@@ -1160,10 +1160,10 @@ using Float8 = float __attribute__((ext_vector_type(8)));
 // WMMA fragment per wave so smaller 32x16 tiles can read both operands
 // directly. The FP32 -> FP16 conversion and K order match GEMM v5.
 extern "C" __global__ __launch_bounds__(threads)
-void mix_hc_pack(const Float8* in, Half8* out, unsigned rows) {
+void mix_hc_pack(const Float8* in, Half8* out, unsigned rows, unsigned cols) {
     __shared__ Half8 tile[16][9];
     const unsigned t = threadIdx.x, n = blockIdx.x * 16;
-    const unsigned offset = (n + t / 8) * (8192 / 8) + blockIdx.y * 8 + t % 8;
+    const unsigned offset = (n + t / 8) * (cols / 8) + blockIdx.y * 8 + t % 8;
     tile[t / 8][t % 8] = __builtin_convertvector(in[offset], Half8);
     __syncthreads();
     const unsigned k = blockIdx.y * 4 + t / wave;
@@ -1189,6 +1189,65 @@ void mix_hc_down(const Half8* weights, const Half8* x, float* y) {
         #pragma unroll
         for (unsigned r = 0; r < 8; ++r)
             y[(m + i * 16 + lane / 16 * 8 + r) * 256 + n + lane % 16] = sum[i][r];
+}
+
+// The 16 K steps in HC up consume the down epilogue directly. Swap
+// WMMA operands in down so each lane owns eight consecutive features
+// of one token, already in the fragment layout needed by up.
+extern "C" __global__ __launch_bounds__(threads)
+void mix_hc_down_silu(const Half8* weights, const Half8* x, Half8* lo) {
+    const unsigned m = (blockIdx.y * waves_per_block + threadIdx.x / wave) * 32;
+    const unsigned n = blockIdx.x * 16, lane = lane_id();
+    Float8 sum[2]{};
+    #pragma unroll 4
+    for (unsigned k = 0; k < 8192 / 16; ++k) {
+        const Half8 b = weights[(k * 256 + n) * 2 + lane];
+        #pragma unroll
+        for (unsigned i = 0; i < 2; ++i) {
+            const Half8 a = x[(k * 1024 + m + i * 16) * 2 + lane];
+            sum[i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b, a, sum[i]);
+        }
+    }
+    #pragma unroll
+    for (unsigned i = 0; i < 2; ++i) {
+        #pragma unroll
+        for (unsigned r = 0; r < 8; ++r) {
+            const float v = sum[i][r] * 0.25f;
+            sum[i][r] = v / (1.0f + expf(-v));
+        }
+        lo[(blockIdx.x * 1024 + m + i * 16) * 2 + lane] = __builtin_convertvector(sum[i], Half8);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(threads)
+void mix_hc_up(const Half8* weights, const Half8* lo, const float* xn, float* mixed) {
+    const unsigned m = (blockIdx.y * waves_per_block + threadIdx.x / wave) * 32;
+    const unsigned n = blockIdx.x * 16, lane = lane_id();
+    Float8 sum[2][4]{};
+    #pragma unroll 4
+    for (unsigned k = 0; k < 16; ++k) {
+        const Half8 a0 = lo[(k * 1024 + m) * 2 + lane];
+        const Half8 a1 = lo[(k * 1024 + m + 16) * 2 + lane];
+        #pragma unroll
+        for (unsigned c = 0; c < 4; ++c) {
+            const Half8 b = weights[(k * 8192 + c * 2048 + n) * 2 + lane];
+            sum[0][c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b, sum[0][c]);
+            sum[1][c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b, sum[1][c]);
+        }
+    }
+    #pragma unroll
+    for (unsigned i = 0; i < 2; ++i) {
+        #pragma unroll
+        for (unsigned r = 0; r < 8; ++r) {
+            const unsigned row = m + i * 16 + lane / 16 * 8 + r;
+            const unsigned col = n + lane % 16;
+            float v = 0;
+            #pragma unroll
+            for (unsigned c = 0; c < 4; ++c)
+                v = fmaf(xn[row * 8192 + c * 2048 + col], 1.0f / (1.0f + expf(-sum[i][c][r])), v);
+            mixed[row * 2048 + col] = v * 0.25f;
+        }
+    }
 }
 
 template<unsigned Bits, unsigned R>

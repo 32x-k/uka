@@ -38,6 +38,8 @@ public:
         unsigned rows;
     };
 
+    void hc_prefill(const void* down, const void* up, const float* x, float* lo, float* mixed,
+                    float* scratch, unsigned slot, bool first, hipStream_t stream);
     void hc_down(const void* weights, const float* x, float* y, float* scratch, hipStream_t stream);
     void project(const DenseMatrix& matrix, const float* x, float* y,
                  unsigned tokens, unsigned rows, unsigned cols, hipStream_t stream, bool prefill = false);
@@ -76,6 +78,7 @@ private:
     hipFunction_t i8_tile4_ = nullptr, group_i8_ = nullptr;
     hipFunction_t group_wmma_ = nullptr, fwht_half_ = nullptr;
     hipFunction_t group_routes_ = nullptr, group_project_ = nullptr;
+    hipFunction_t hc_down_silu_ = nullptr, hc_up_ = nullptr;
     hipFunction_t hc_pack_ = nullptr, hc_down_ = nullptr;
     uint8_t* groups_ = nullptr;
     unsigned* group_count_ = nullptr;

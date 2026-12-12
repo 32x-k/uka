@@ -636,11 +636,11 @@ void verify_hc_down(Device& device) {
     auto column = [](unsigned row) { return (row * 83 + 5) % k; };
     for (unsigned i = 0; i < m; ++i) x[i * k + column(i)] = 1;
     auto pack = [&](const std::vector<float>& values, unsigned rows) {
-        using Pack = uka::backend::StaticKernelSpec<const float*, _Float16*, unsigned>;
+        using Pack = uka::backend::StaticKernelSpec<const float*, _Float16*, unsigned, unsigned>;
         auto src = upload(device, bytes_of(values));
         auto dst = device.allocate(values.size() * sizeof(_Float16));
         const Pack::packet_type args(reinterpret_cast<const float*>(src.va()),
-                                     reinterpret_cast<_Float16*>(dst.va()), rows);
+                                     reinterpret_cast<_Float16*>(dst.va()), rows, k);
         device.launch(device.kernel("mix_hc_pack"), args.bytes(), {rows / 16, k / 64, 1});
         device.sync();
         return dst;

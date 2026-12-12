@@ -119,9 +119,11 @@ void launch_gdn_chunk_step_out_norm(
 
 // MIX1 prefill only, S=128 and contiguous value-head groups. Returns
 // false without launching if the chunk or QKV workspace cannot fit WY.
+// On gfx1201, attention may supply T * h_v * 128 idle floats for
+// packed Q and K. Otherwise leave it null for the shared-memory sweep.
 bool launch_mix_gdn_wy(float* state, const float* h, const float* gate, const float* beta,
                        const float* z, const float* norm, float* y, float* dead_qkv,
-                       int T, int C, int h_k, int h_v, float eps, hipStream_t stream);
+                       int T, int C, int h_k, int h_v, float eps, hipStream_t stream, float* attention = nullptr);
 
 // ---- Fused GDN Verify (T <= kMaxVerifyT, S == 128) ----
 // One launch replacing gdn_chunk_conv_silu_par + gdn_chunk_conv_save_state +
@@ -160,7 +162,7 @@ void launch_gdn_verify_prep(
     int h_v,
     float eps,
     bool exl3_conv,
-    hipStream_t stream);
+    hipStream_t stream, bool mix_prefill = false);
 
 // Register-resident GDN verify scan + fused output RMSNorm/sigmoid(z) gate in
 // ONE launch (replaces gdn_chunk_step_kernel + gdn_chunk_out_norm_sigmoid).
@@ -232,7 +234,7 @@ void launch_qsa_prefill_attn_gated(
     int pos0,
     int max_seq,
     float scale,
-    hipStream_t stream);
+    hipStream_t stream, bool mix = false);
 
 // Device-pos0 variants of QSA batch kernels (for HIP Graph capture of speculative verify!)
 void launch_qsa_k_norm_rope_append_batch_devpos(
