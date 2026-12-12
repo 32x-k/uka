@@ -266,27 +266,29 @@ public:
                       w.columns.empty() ? nullptr : reinterpret_cast<const float*>(columns.va()),
                       w.bits, unsigned(w.run / IQR_TILE_ROWS), (1u << w.state) - 1, 1};
         auto experts = upload(device, bytes_of(std::vector<Expert>{{matrix, matrix}}));
-        using Project = uka::backend::StaticKernelSpec<const Expert*, const RoutedGroup*,
-            const unsigned*, const float*, float*, unsigned, unsigned, unsigned, unsigned, bool>;
-        for (bool fast : {false, true}) {
-            const unsigned width = fast ? RoutedGroup::width : RoutedGroup::exact_width;
+        auto verify = [&]<class Group>(bool fast) {
+            using Project = uka::backend::StaticKernelSpec<const Expert*, const Group*,
+                const unsigned*, const float*, float*, unsigned, unsigned, unsigned, unsigned, bool>;
+            const unsigned batch = fast ? WmmaGroup::width : max_batch;
+            const unsigned width = fast ? WmmaGroup::width : RoutedGroup::exact_width;
             constexpr unsigned height = 16;
-            std::vector<RoutedGroup> routes;
+            std::vector<Group> routes;
             // Non-contiguous pair IDs and a partial first group.
-            for (unsigned i = 0; i < max_batch; ++i) {
+            for (unsigned i = 0; i < batch; ++i) {
                 if (i == 0 || (i + 1) % width == 0) routes.emplace_back();
                 auto& route = routes.back();
-                route.pairs[route.count++] = (i * 7) % max_batch;
+                route.pairs[route.count++] = (i * 7) % batch;
             }
             auto groups = upload(device, bytes_of(routes));
             auto count = upload(device, bytes_of(std::vector<unsigned>{unsigned(routes.size())}));
-            auto input = device.allocate(size_t(max_batch) * w.cols * sizeof(float));
+            auto input = device.allocate(size_t(batch) * w.cols * sizeof(float));
             std::vector<float> expected(singles.begin(), singles.end());
             if (fast) {
+                expected.resize(size_t(batch) * w.rows);
                 // With exactly one nonzero K, the WMMA answer must equal
                 // the decoded weight rounded to half for every lane.
-                std::vector<_Float16> onehot(size_t(max_batch) * w.cols);
-                for (unsigned i = 0; i < max_batch; ++i) {
+                std::vector<_Float16> onehot(size_t(batch) * w.cols);
+                for (unsigned i = 0; i < batch; ++i) {
                     const unsigned k = (83 * i + 5) % w.cols;
                     onehot[size_t(i) * w.cols + k] = 1;
                     for (unsigned j = 0; j < w.rows; ++j)
@@ -297,8 +299,8 @@ public:
             }
             std::vector<float> result(expected.size(), std::numeric_limits<float>::quiet_NaN());
             auto output = upload(device, bytes_of(result));
-            const Project::packet_type args(reinterpret_cast<const Expert*>(experts.va()),
-                reinterpret_cast<const RoutedGroup*>(groups.va()), reinterpret_cast<const unsigned*>(count.va()),
+            const typename Project::packet_type args(reinterpret_cast<const Expert*>(experts.va()),
+                reinterpret_cast<const Group*>(groups.va()), reinterpret_cast<const unsigned*>(count.va()),
                 reinterpret_cast<const float*>(fast ? input.va() : x),
                 reinterpret_cast<float*>(output.va()), w.rows, w.groups(), 8u, 1u, true);
             const auto function = device.kernel(fast ? "mix_prefill_group_wmma" :
@@ -323,7 +325,9 @@ public:
             device.sync();
             output.read(result);
             exact(result, expected, fast ? "group WMMA" : "group exact");
-        }
+        };
+        verify.template operator()<RoutedGroup>(false);
+        verify.template operator()<WmmaGroup>(true);
     }
     void launch(uint64_t x, uint64_t y, unsigned batch, bool exact_t2 = false) {
         const auto* input = reinterpret_cast<const float*>(x);
@@ -623,10 +627,45 @@ void verify_decode_fusions(Device& device) {
 }
 
 template<class Device>
+void verify_hc_down(Device& device) {
+    // One-hot rows make the expected value exact, including conversion
+    // to half. Sample across K fragments, both half-waves and all tiles.
+    constexpr unsigned m = 1024, n = 256, k = 8192;
+    std::vector<float> x(m * k);
+    auto w = activations(n * k);
+    auto column = [](unsigned row) { return (row * 83 + 5) % k; };
+    for (unsigned i = 0; i < m; ++i) x[i * k + column(i)] = 1;
+    auto pack = [&](const std::vector<float>& values, unsigned rows) {
+        using Pack = uka::backend::StaticKernelSpec<const float*, _Float16*, unsigned>;
+        auto src = upload(device, bytes_of(values));
+        auto dst = device.allocate(values.size() * sizeof(_Float16));
+        const Pack::packet_type args(reinterpret_cast<const float*>(src.va()),
+                                     reinterpret_cast<_Float16*>(dst.va()), rows);
+        device.launch(device.kernel("mix_hc_pack"), args.bytes(), {rows / 16, k / 64, 1});
+        device.sync();
+        return dst;
+    };
+    auto px = pack(x, m), pw = pack(w, n);
+    std::vector<float> y(m * n, std::numeric_limits<float>::quiet_NaN()), expected(m * n);
+    auto dst = upload(device, bytes_of(y));
+    using Down = uka::backend::StaticKernelSpec<const _Float16*, const _Float16*, float*>;
+    const Down::packet_type args(reinterpret_cast<const _Float16*>(pw.va()),
+        reinterpret_cast<const _Float16*>(px.va()), reinterpret_cast<float*>(dst.va()));
+    device.launch(device.kernel("mix_hc_down"), args.bytes(), {n / 16, m / 128, 1});
+    device.sync();
+    dst.read(y);
+    for (unsigned i = 0; i < m; ++i)
+        for (unsigned j = 0; j < n; ++j)
+            expected[i * n + j] = float(_Float16(w[j * k + column(i)])) + 0.0f;
+    exact(y, expected, "packed HC down");
+}
+
+template<class Device>
 void verify(Device& device) {
     verify_decode_fusions(device);
     self_test();
     verify_int8_prefill(device);
+    verify_hc_down(device);
     rotate(device, activations(7 * BLOCK_K), true);
 
     auto all = tensors();

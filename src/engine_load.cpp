@@ -1741,7 +1741,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     if (mix_) {
         device_moe_decode_ = true;
         if (!mix_->init(prefill_wmma_, std::max({hc_dim, int(cfg.ssm_inner_size), int(cfg.head_count * cfg.value_length)}),
-                        H, FFN, cfg.expert_used_count, kMixPrefillRows,
+                        H, FFN, cfg.expert_used_count, cfg.expert_count, kMixPrefillRows,
                         max_seq_ >= 4 * kMixPrefillRows && max_seq_ <= 65536 && !kv_int8_ &&
                         !twx_enabled_ && !std::getenv("UKA_BATCH_SERIAL"), vram_allocs_, err) ||
             !alloc_vram(exl3_qk_, size_t(2) * cfg.ssm_inner_size, vram_allocs_, err) ||

@@ -855,6 +855,34 @@ __global__ void gr_pre_gated_batch_fp16_kernel(
     mixed16[static_cast<size_t>(t) * H + d] = __float2half(v);
 }
 
+// Preserve the 256-thread grouped RMSNorm reduction tree. Each thread
+// keeps its eight updated residuals through the block reduction.
+__global__ void mix_gr_write_norm_kernel(float* residual, const float* bo, const float* inj,
+                                         const float* gamma, float* y, float eps) {
+    __shared__ float partial[8];
+    const int row = blockIdx.x, tid = threadIdx.x, lane = tid % 32;
+    const int base = row * 2048 + tid;
+    const float w = 2.0f * sigmoid_f(inj[row] * 0.25f);
+    float v[8], sum = 0;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int j = base + i * 256;
+        v[i] = fmaf(bo[(row / 4) * 2048 + tid + i * 256], w, residual[j]);
+        residual[j] = v[i];
+        sum = fmaf(v[i], v[i], sum);
+    }
+    sum = wave32_sum(sum);
+    if (!lane) partial[tid / 32] = sum;
+    __syncthreads();
+    const float total = wave32_sum(lane < 8 ? partial[lane] : 0.0f);
+    const float scale = rsqrtf(total / 2048.0f + eps);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float x = v[i] * scale;
+        y[base + i * 256] = gamma ? x * gamma[(row % 4) * 2048 + tid + i * 256] : x;
+    }
+}
+
 template<int Streams>
 __global__ void gr_write_batch_kernel(
     float* __restrict__ R,
@@ -3653,6 +3681,12 @@ void launch_gr_pre_gated_batch(const float* xn, float* gate, float* mixed, int T
 
 void launch_gr_pre_gated_batch_fp16(const float* xn, float* gate, float* mixed, __half* mixed16, int T, int H, int hc, hipStream_t stream) {
     hipLaunchKernelGGL(gr_pre_gated_batch_fp16_kernel, dim3((H + 255) / 256, T), dim3(256), 0, stream, xn, gate, mixed, mixed16, T, H, hc);
+}
+
+void launch_mix_gr_write_norm(float* residual, const float* bo, const float* inj, const float* gamma,
+                              float* y, int T, float eps, hipStream_t stream) {
+    hipLaunchKernelGGL(mix_gr_write_norm_kernel, dim3(T * 4), dim3(256), 0, stream,
+                       residual, bo, inj, gamma, y, eps);
 }
 
 void launch_gr_write_batch(float* R, const float* block_out, const float* inject, int T, int H, int hc, hipStream_t stream) {

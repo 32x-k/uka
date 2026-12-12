@@ -363,6 +363,15 @@ bool UkaEngine::init_verify_scratch(int graph_T, std::string& err) {
     return true;
 }
 
+// The next chunk reads its own FFN output and injection before reusing
+// those slots. PLE and tap consumers need the updated residual earlier.
+bool UkaEngine::defer_mix_gr(int layer, bool prefill) const {
+    if (!prefill || !mix_->use_prefill_wmma() || layer < 0 || size_t(layer + 1) >= layers_.size() ||
+        layers_[layer + 1].has_ple || dflash2_.is_loaded()) return false;
+    const ModelGeometry geometry(model_.config());
+    return geometry.hidden() == 2048 && geometry.hc_streams() == 4;
+}
+
 void UkaEngine::record_mix_verify_layer(int l, int T, hipStream_t ps, const SessionSlot& slot,
                                         const int32_t* positions, int32_t* ids, float* weights, bool prefill, int offset) {
     const auto& cfg = model_.config();
@@ -398,7 +407,8 @@ void UkaEngine::record_mix_verify_layer(int l, int T, hipStream_t ps, const Sess
             static_cast<const float*>(lw.ple_conv1d.ptr), T, H, hc, eps, ps);
     }
 
-    record_mix_verify_hc(lw.hc_attn_norm, lw.hc_attn_down, lw.hc_attn_up, &lw.hc_attn_inject, T, ps, prefill, offset);
+    record_mix_verify_hc(lw.hc_attn_norm, lw.hc_attn_down, lw.hc_attn_up, &lw.hc_attn_inject,
+                         T, ps, prefill, offset, defer_mix_gr(l - 1, prefill) ? shared : nullptr);
     if (lw.is_qsa) {
         const int heads = cfg.head_count, kv_heads = cfg.head_count_kv, hd = geometry.attention_head_dim();
         const int q_cols = 2 * heads * hd, kv_cols = kv_heads * hd, out_cols = heads * hd;
@@ -560,9 +570,11 @@ void UkaEngine::record_mix_verify_layer(int l, int T, hipStream_t ps, const Sess
         }
         project_rows(lw.ssm_out, vb_y_, vb_bout_, H, V);
     }
-    kernels::launch_gr_write_batch(residual, vb_bout_, vb_inj_ + size_t(offset) * hc, T, H, hc, ps);
+    const bool fuse = prefill && mix_->use_prefill_wmma() && H == 2048 && hc == 4;
+    if (!fuse) kernels::launch_gr_write_batch(residual, vb_bout_, vb_inj_ + size_t(offset) * hc, T, H, hc, ps);
 
-    record_mix_verify_hc(lw.hc_ffn_norm, lw.hc_ffn_down, lw.hc_ffn_up, &lw.hc_ffn_inject, T, ps, prefill, offset);
+    record_mix_verify_hc(lw.hc_ffn_norm, lw.hc_ffn_down, lw.hc_ffn_up, &lw.hc_ffn_inject,
+                         T, ps, prefill, offset, fuse ? vb_bout_ : nullptr);
     const int experts = geometry.experts();
     if (!prefill || !project_triple(lw.ffn_gate_inp, lw.ffn_gate_shexp, lw.ffn_up_shexp,
                                     mixed, vb_rlogits_, vb_sh_g_, vb_sh_u_, experts, FFN, FFN, H, ps, T, true)) {
@@ -683,7 +695,8 @@ void UkaEngine::record_verify_layer_decode_order(int l, int T, hipStream_t ps, i
     }
     if (mix_) {
         record_mix_experts(l, vb_mixed_, mapped(router_ids), mapped(router_weights), vb_sh_out_, T, ps, mix_prefill);
-        kernels::launch_gr_write_batch(vb_R_, vb_sh_out_, vb_inj_, T, H, hc, ps);
+        if (!defer_mix_gr(l, mix_prefill))
+            kernels::launch_gr_write_batch(vb_R_, vb_sh_out_, vb_inj_, T, H, hc, ps);
         if (dflash2_.is_loaded()) {
             const int tap = dflash2_.tap_slot_for_layer(l);
             if (tap >= 0)

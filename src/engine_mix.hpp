@@ -25,7 +25,7 @@ public:
     };
 
     ~Runtime();
-    bool init(PrefillWmma wmma, unsigned max_cols, unsigned hidden, unsigned ffn, unsigned top_k,
+    bool init(PrefillWmma wmma, unsigned max_cols, unsigned hidden, unsigned ffn, unsigned top_k, unsigned experts,
               unsigned max_batch, bool bundle, std::vector<void*>& allocations, std::string& err);
     bool check(std::string& err);
     unsigned moe_batch() const { return moe_batch_; }
@@ -38,6 +38,7 @@ public:
         unsigned rows;
     };
 
+    void hc_down(const void* weights, const float* x, float* y, float* scratch, hipStream_t stream);
     void project(const DenseMatrix& matrix, const float* x, float* y,
                  unsigned tokens, unsigned rows, unsigned cols, hipStream_t stream, bool prefill = false);
     void project_shared(const SharedProjection* projections, unsigned count, const float* x,
@@ -75,7 +76,8 @@ private:
     hipFunction_t i8_tile4_ = nullptr, group_i8_ = nullptr;
     hipFunction_t group_wmma_ = nullptr, fwht_half_ = nullptr;
     hipFunction_t group_routes_ = nullptr, group_project_ = nullptr;
-    RoutedGroup* groups_ = nullptr;
+    hipFunction_t hc_pack_ = nullptr, hc_down_ = nullptr;
+    uint8_t* groups_ = nullptr;
     unsigned* group_count_ = nullptr;
     hipFunction_t g4_ = nullptr, g4_multi_ = nullptr, g4_down_ = nullptr, g4_tile_ = nullptr;
     hipFunction_t swiglu_ = nullptr, swiglu_half_ = nullptr, reduce_ = nullptr;
@@ -84,7 +86,10 @@ private:
     unsigned projection_batch_ = 0, moe_batch_ = 0;
     hipFunction_t i8_quant_ = nullptr, i8_wmma_ = nullptr;
     hipFunction_t i8_pack_ = nullptr, i8_packed_wmma_ = nullptr;
-    int8_t* i8_packed_weights_ = nullptr;
+    hipFunction_t i8_fwht_quant_ = nullptr;
+    static constexpr size_t pack_bytes = 4096u * 2048;
+    std::array<const uint8_t*, 4> packed_codes_{};
+    unsigned pack_slots_ = 0;
     int8_t* i8_activation_ = nullptr;
     float* i8_activation_scales_ = nullptr;
     uint64_t i8_wmma_launches_ = 0;

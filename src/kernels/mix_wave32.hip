@@ -536,12 +536,8 @@ __device__ __forceinline__ void i8_gemv(const float4* x_rot, const int8_t* codes
     }
 }
 
-extern "C" __global__ __launch_bounds__(threads)
-void mix_i8_prefill_quant(const float4* x, int8_t* codes, float* scales, uint64_t groups) {
-    const auto group = wave_index();
-    if (group >= groups) return;
+__device__ __forceinline__ void quantize_group(float4 v, int8_t* codes, float* scales, size_t group) {
     const unsigned lane = lane_id();
-    const float4 v = x[group * wave + lane];
     float max_abs = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
     #pragma unroll
     for (unsigned offset = 16; offset; offset >>= 1)
@@ -554,6 +550,27 @@ void mix_i8_prefill_quant(const float4* x, int8_t* codes, float* scales, uint64_
     };
     const int8_t packed[]{quant(v.x), quant(v.y), quant(v.z), quant(v.w)};
     __builtin_memcpy(codes + group * BLOCK_K + lane * sizeof(packed), packed, sizeof(packed));
+}
+
+extern "C" __global__ __launch_bounds__(threads)
+void mix_i8_prefill_quant(const float4* x, int8_t* codes, float* scales, uint64_t groups) {
+    const auto group = wave_index();
+    if (group < groups) quantize_group(x[group * wave + lane_id()], codes, scales, group);
+}
+
+// FWHT and quantization use the same 128 values in the same wave.
+extern "C" __global__ __launch_bounds__(threads)
+void mix_i8_fwht_quant(const float4* x, const float4* up, int8_t* codes, float* scales, uint64_t groups) {
+    const auto group = wave_index();
+    if (group >= groups) return;
+    const auto i = group * wave + lane_id();
+    float4 v = x[i];
+    if (up) {
+        const float4 u = up[i];
+        auto act = [](float a, float b) { return (a / (1.0f + expf(-a))) * b; };
+        v = {act(v.x, u.x), act(v.y, u.y), act(v.z, u.z), act(v.w, u.w)};
+    }
+    quantize_group(butterfly128(v), codes, scales, group);
 }
 
 // [group][K16][N16][lane][8 bytes]. Each wave can fetch a complete
@@ -581,7 +598,10 @@ __device__ __forceinline__ void i8_prefill_wmma(const int8_t* activations, const
     static_assert(BLOCK_K % 16 == 0 && BLOCK_K * 128 * 128 <= INT32_MAX);
     // Four waves cover 64x64. Coalesced 16-byte loads feed both
     // consumers of each panel. The XOR swizzle distributes K across LDS.
-    __shared__ uint4 panels[Packed ? 1 : 2][64][8];
+    // Alternate LDS buffers for unpacked weights. Packed weights stream
+    // directly to registers and only need one activation panel.
+    constexpr unsigned buffers = Packed ? 1 : 2;
+    __shared__ uint4 panels[buffers][Packed ? 1 : 2][64][8];
     const unsigned tile_n = blockIdx.x * 64;
     const unsigned tile_m = blockIdx.y * 64;
     const unsigned lane = lane_id(), half = lane / 16;
@@ -591,18 +611,23 @@ __device__ __forceinline__ void i8_prefill_wmma(const int8_t* activations, const
     const unsigned token = tile_m + m + (lane & 15);
     const unsigned c = threadIdx.x % 8;
     float accum[2][2][8]{};
-    for (unsigned g = 0; g < groups; ++g) {
+    auto stage = [&](unsigned g) {
         #pragma unroll
         for (unsigned r = 0; r < 4; ++r) {
             const unsigned i = threadIdx.x / 8 + r * 16;
             const size_t ag = size_t(min(tile_m + i, batch - 1)) * groups + g;
-            panels[0][i][c ^ (i & 7)] = reinterpret_cast<const uint4*>(activations)[ag * 8 + c];
+            panels[g % buffers][0][i][c ^ (i & 7)] = reinterpret_cast<const uint4*>(activations)[ag * 8 + c];
             if constexpr (!Packed) {
                 const size_t bg = size_t(min(tile_n + i, rows - 1)) * groups + g;
-                panels[1][i][c ^ (i & 7)] = reinterpret_cast<const uint4*>(weights)[bg * 8 + c];
+                panels[g % buffers][1][i][c ^ (i & 7)] = reinterpret_cast<const uint4*>(weights)[bg * 8 + c];
             }
         }
+    };
+    if (!Packed && groups) stage(0);
+    for (unsigned g = 0; g < groups; ++g) {
+        if constexpr (Packed) stage(g);
         __syncthreads();
+        if (!Packed && g + 1 < groups) stage(g + 1);
         AccI32 partial[2][2]{};
         #pragma unroll
         for (unsigned k = 0; k < 8; ++k) {
@@ -611,12 +636,12 @@ __device__ __forceinline__ void i8_prefill_wmma(const int8_t* activations, const
             for (unsigned i = 0; i < 2; ++i) {
                 const unsigned r = (lane & 15) + i * 16;
                 const unsigned j = k ^ (lane & 7);
-                __builtin_memcpy(&av[i], reinterpret_cast<const char*>(&panels[0][m + r][j]) + half * 8, 8);
+                __builtin_memcpy(&av[i], reinterpret_cast<const char*>(&panels[g % buffers][0][m + r][j]) + half * 8, 8);
                 if constexpr (Packed) {
                     const unsigned panel = (g * 8 + k) * (rows / 16) + (tile_n + n) / 16 + i;
                     __builtin_memcpy(&bv[i], weights + (panel * wave + lane) * 8, 8);
                 } else {
-                    __builtin_memcpy(&bv[i], reinterpret_cast<const char*>(&panels[1][n + r][j]) + half * 8, 8);
+                    __builtin_memcpy(&bv[i], reinterpret_cast<const char*>(&panels[g % buffers][1][n + r][j]) + half * 8, 8);
                 }
             }
             #pragma unroll
@@ -626,7 +651,7 @@ __device__ __forceinline__ void i8_prefill_wmma(const int8_t* activations, const
                     partial[i][j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
                         true, av[i], true, bv[j], partial[i][j], false);
         }
-        __syncthreads();
+        if constexpr (Packed) __syncthreads();
         #pragma unroll
         for (unsigned i = 0; i < 2; ++i) {
             const float scale = activation_scales[size_t(min(token + i * 16, batch - 1)) * groups + g];
@@ -912,6 +937,18 @@ void mix_i8_g128_gemv_wave32_m1r2u4(const float4* x, const int8_t* codes, const 
         i8_gemv_m1_r2u4(x, codes, scales, y, rows, groups);
 }
 
+// Specialize the common unpermuted dense layout used with i8 WMMA prefill.
+extern "C" __global__ __launch_bounds__(threads)
+void mix_i8_g128_gemv_wave32_m1r2u4_dense(const float4* x, const int8_t* codes, const uint16_t* scales,
+                                     float* y, unsigned rows, unsigned groups, unsigned batch) {
+    if (batch) {
+        if (groups == 4 && rows == 2048)
+            i8_gemv_m1_r2u4(x, codes, scales, y, 2048, 4);
+        else
+            i8_gemv_m1_r2u4(x, codes, scales, y, rows, groups);
+    }
+}
+
 
 // Concatenated independent M=1 rows sharing one rotated input.  Row ownership
 // does not affect arithmetic: every selected row uses the same lane-strided
@@ -992,6 +1029,16 @@ void mix_i8_g128_gemv_wave32_m1multi(const float4* x, I8MultiProjection projecti
     i8_multi<false>(x, projections, groups, batch);
 }
 
+// Specialize the common unpermuted dense layout used with i8 WMMA prefill.
+extern "C" __global__ __launch_bounds__(threads)
+void mix_i8_g128_gemv_wave32_m1multi_dense(const float4* x, I8MultiProjection projections,
+                                     unsigned groups, unsigned batch) {
+    if (groups == 16)
+        i8_multi<false>(x, projections, 16, batch);
+    else
+        i8_multi<false>(x, projections, groups, batch);
+}
+
 extern "C" __global__ __launch_bounds__(threads)
 void mix_i8_g4_multi(const float4* x, I8MultiProjection projections, unsigned groups, unsigned batch) {
     i8_multi<true>(x, projections, groups, batch);
@@ -1052,9 +1099,9 @@ void mix_routed_project(const Expert* experts, const int32_t* ids, const float* 
 // Count, reserve contiguous tiles per expert, then scatter original pair
 // IDs. Slot order is immaterial: the final weighted sum still reads top-k
 // pairs in router order. The last bucket handles invalid expert IDs.
-extern "C" __global__ __launch_bounds__(threads)
-void mix_prefill_group_routes(const int32_t* ids, unsigned pairs, unsigned expert_count,
-                              RoutedGroup* groups, unsigned* group_count, unsigned width) {
+template<class Group>
+__device__ __forceinline__ void group_routes(const int32_t* ids, unsigned pairs, unsigned expert_count,
+                                              Group* groups, unsigned* group_count, unsigned width) {
     extern __shared__ unsigned counts[];
     unsigned* bases = counts + expert_count + 1;
     __shared__ unsigned total;
@@ -1086,6 +1133,18 @@ void mix_prefill_group_routes(const int32_t* ids, unsigned pairs, unsigned exper
     }
 }
 
+extern "C" __global__ __launch_bounds__(threads)
+void mix_prefill_group_routes(const int32_t* ids, unsigned pairs, unsigned expert_count,
+                              RoutedGroup* groups, unsigned* group_count, unsigned width) {
+    group_routes(ids, pairs, expert_count, groups, group_count, width);
+}
+
+extern "C" __global__ __launch_bounds__(threads)
+void mix_prefill_wmma_routes(const int32_t* ids, unsigned pairs, unsigned expert_count,
+                             WmmaGroup* groups, unsigned* group_count, unsigned width) {
+    group_routes(ids, pairs, expert_count, groups, group_count, width);
+}
+
 template<unsigned Bits>
 __device__ __forceinline__ void grouped_mad1(const Matrix& m, const float* x, float* y,
                                               unsigned rows, unsigned groups,
@@ -1096,6 +1155,41 @@ __device__ __forceinline__ void grouped_mad1(const Matrix& m, const float* x, fl
 
 using Half8 = _Float16 __attribute__((ext_vector_type(8)));
 using Float8 = float __attribute__((ext_vector_type(8)));
+
+// HC down uses only 32 blocks with the general 64x128 GEMM. Pack one
+// WMMA fragment per wave so smaller 32x16 tiles can read both operands
+// directly. The FP32 -> FP16 conversion and K order match GEMM v5.
+extern "C" __global__ __launch_bounds__(threads)
+void mix_hc_pack(const Float8* in, Half8* out, unsigned rows) {
+    __shared__ Half8 tile[16][9];
+    const unsigned t = threadIdx.x, n = blockIdx.x * 16;
+    const unsigned offset = (n + t / 8) * (8192 / 8) + blockIdx.y * 8 + t % 8;
+    tile[t / 8][t % 8] = __builtin_convertvector(in[offset], Half8);
+    __syncthreads();
+    const unsigned k = blockIdx.y * 4 + t / wave;
+    out[(k * rows + n) * 2 + lane_id()] = tile[t % 16][t / 16 % 2 + t / wave * 2];
+}
+
+extern "C" __global__ __launch_bounds__(threads)
+void mix_hc_down(const Half8* weights, const Half8* x, float* y) {
+    const unsigned m = (blockIdx.y * waves_per_block + threadIdx.x / wave) * 32;
+    const unsigned n = blockIdx.x * 16, lane = lane_id();
+    Float8 sum[2]{};
+    #pragma unroll 4
+    for (unsigned k = 0; k < 8192 / 16; ++k) {
+        const Half8 b = weights[(k * 256 + n) * 2 + lane];
+        #pragma unroll
+        for (unsigned i = 0; i < 2; ++i) {
+            const Half8 a = x[(k * 1024 + m + i * 16) * 2 + lane];
+            sum[i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, sum[i]);
+        }
+    }
+    #pragma unroll
+    for (unsigned i = 0; i < 2; ++i)
+        #pragma unroll
+        for (unsigned r = 0; r < 8; ++r)
+            y[(m + i * 16 + lane / 16 * 8 + r) * 256 + n + lane % 16] = sum[i][r];
+}
 
 template<unsigned Bits, unsigned R>
 __device__ __forceinline__ void stage_mad1_row(const Matrix& m, const IqrLane<Bits>& current,
@@ -1111,12 +1205,12 @@ __device__ __forceinline__ void stage_mad1_row(const Matrix& m, const IqrLane<Bi
 }
 
 // Four waves decode four rows each into one 16x128 LDS tile. Every
-// active wave then consumes the whole tile for a distinct 16-pair panel.
+// active wave then consumes the whole tile for up to two 16-pair panels.
 template <unsigned Bits, unsigned... R>
 __device__ __forceinline__ void grouped_wmma(const Matrix& m, const _Float16* x, float* y, unsigned rows,
-                                             unsigned groups, const RoutedGroup& route, unsigned divisor,
+                                             unsigned groups, const WmmaGroup& route, unsigned divisor,
                                              _Float16* weights, std::integer_sequence<unsigned, R...>) {
-    static_assert(RoutedGroup::width == 16 * waves_per_block);
+    static_assert(WmmaGroup::width == 32 * waves_per_block);
     const unsigned tile = blockIdx.x;
     const unsigned row = tile * tile_rows;
     constexpr unsigned pitch = BLOCK_K + 8;
@@ -1124,8 +1218,12 @@ __device__ __forceinline__ void grouped_wmma(const Matrix& m, const _Float16* x,
     const unsigned lane = lane_id(), col = lane & 15, half = (lane >> 4) * 8;
     const unsigned w = __builtin_amdgcn_readfirstlane(threadIdx.x / wave);
     const unsigned output = row + col;
-    const auto* a = x + size_t(route.pairs[col + w * 16] / divisor) * groups * BLOCK_K + half;
-    Float8 sum{};
+    // A second 16-pair panel amortizes trellis decode and both barriers.
+    const unsigned first = w * 16;
+    const size_t stride = size_t(groups) * BLOCK_K;
+    const auto* a0 = x + (route.pairs[col + first] / divisor) * stride + half;
+    const auto* a1 = x + (route.pairs[col + first + 64] / divisor) * stride + half;
+    Float8 sum[2]{};
     for (unsigned g = 0; g < groups; ++g) {
         if constexpr (Bits == 8) {
             #pragma unroll
@@ -1163,26 +1261,33 @@ __device__ __forceinline__ void grouped_wmma(const Matrix& m, const _Float16* x,
             }
         }
         __syncthreads();
-        if (route.count > w * 16) {
+        #pragma unroll
+        for (unsigned panel = 0; panel < 2; ++panel) {
+            if (route.count <= first + panel * 64) continue;
+            const auto* a = panel ? a1 : a0;
             #pragma unroll
             for (unsigned k = 0; k < BLOCK_K; k += 16) {
                 Half8 av, bv;
                 __builtin_memcpy(&bv, weights + col * pitch + half + k, sizeof(bv));
                 __builtin_memcpy(&av, a + g * BLOCK_K + k, sizeof(av));
-                sum = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av, bv, sum);
+                sum[panel] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av, bv, sum[panel]);
             }
         }
         __syncthreads();
     }
     #pragma unroll
-    for (unsigned j = 0; j < 8; j++) {
-        unsigned idx = w * 16 + half + j;
-        if (idx < route.count && output < rows) y[size_t(route.pairs[idx]) * rows + output] = sum[j];
+    for (unsigned panel = 0; panel < 2; ++panel) {
+        #pragma unroll
+        for (unsigned j = 0; j < 8; j++) {
+            const unsigned idx = first + panel * 64 + half + j;
+            if (idx < route.count && output < rows)
+                y[size_t(route.pairs[idx]) * rows + output] = sum[panel][j];
+        }
     }
 }
 
 extern "C" __global__ __launch_bounds__(threads) void mix_prefill_group_wmma(
-    const Expert* experts, const RoutedGroup* routes, const unsigned* group_count, const _Float16* x,
+    const Expert* experts, const WmmaGroup* routes, const unsigned* group_count, const _Float16* x,
     float* y, unsigned rows, unsigned groups, unsigned top_k, unsigned expert_count, bool down) {
     if (blockIdx.y >= *group_count) return;
     const auto& route = routes[blockIdx.y];

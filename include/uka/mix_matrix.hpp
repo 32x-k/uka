@@ -25,14 +25,19 @@ struct I8MultiProjection {
     unsigned count;
 };
 
-// Up to 64 routes share one weight tile while keeping original pair slots.
-struct RoutedGroup {
+// Preserve the scalar route layout and original pair slots. Only WMMA
+// buckets share a decoded weight tile across two panels per wave.
+template<unsigned Width>
+struct RouteBucket {
     static constexpr unsigned exact_width = 8;
-    static constexpr unsigned width = 64;
+    static constexpr unsigned width = Width;
     unsigned expert;
     unsigned count;
     unsigned pairs[width];
 };
+
+using RoutedGroup = RouteBucket<64>;
+using WmmaGroup = RouteBucket<128>;
 
 struct Expert {
     Matrix gate_up;

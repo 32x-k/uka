@@ -856,8 +856,10 @@ private:
                          const DeviceTensor& inject, int rows, hipStream_t ps);
     void project_mix_verify_rows(const DeviceTensor& w, const float* x, float* y,
                                  int tokens, int rows, int cols, hipStream_t ps, bool prefill = false);
+    bool defer_mix_gr(int layer, bool prefill) const;
     void record_mix_verify_hc(const DeviceTensor& norm, const DeviceTensor& down, const DeviceTensor& up,
-                              const DeviceTensor* inject, int T, hipStream_t ps, bool prefill = false, int offset = 0);
+                              const DeviceTensor* inject, int T, hipStream_t ps, bool prefill = false, int offset = 0,
+                              const float* block_out = nullptr);
     void record_mix_verify_layer(int l, int T, hipStream_t ps, const SessionSlot& slot,
                                  const int32_t* positions, int32_t* ids, float* weights, bool prefill, int offset);
     void record_final_hc(hipStream_t ps, const float* residual = nullptr);

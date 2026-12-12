@@ -47,6 +47,8 @@ void launch_gr_down_silu_batch(float* lo, int T, int hc_lr, int hc, hipStream_t 
 void launch_gr_pre_gated_batch(const float* xn, float* gate, float* mixed, int T, int H, int hc, hipStream_t stream,
                                bool discard_gate = false);
 void launch_gr_pre_gated_batch_fp16(const float* xn, float* gate, float* mixed, __half* mixed16, int T, int H, int hc, hipStream_t stream);
+void launch_mix_gr_write_norm(float* residual, const float* bo, const float* inj, const float* gamma,
+                              float* y, int T, float eps, hipStream_t stream);
 void launch_gr_write_batch(float* R, const float* block_out, const float* inject, int T, int H, int hc, hipStream_t stream);
 
 // Batched PLE (Layer 1)

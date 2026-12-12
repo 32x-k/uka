@@ -488,19 +488,30 @@ void UkaEngine::project_mix_verify_rows(const DeviceTensor& w, const float* x, f
 
 void UkaEngine::record_mix_verify_hc(const DeviceTensor& norm, const DeviceTensor& down,
                                      const DeviceTensor& up, const DeviceTensor* inject,
-                                     int T, hipStream_t ps, bool prefill, int offset) {
+                                     int T, hipStream_t ps, bool prefill, int offset,
+                                     const float* block_out) {
     const auto& cfg = model_.config();
     const ModelGeometry geometry(cfg);
     const int H = geometry.hidden(), hc = geometry.hc_streams();
     const int width = geometry.hc_width(), rank = geometry.hc_rank();
-    kernels::launch_rms_norm_grouped(vb_R_ + size_t(offset) * width, static_cast<const float*>(norm.ptr), vb_xn_,
-                                     H, T * hc, hc, cfg.rms_eps, ps);
+    auto* residual = vb_R_ + size_t(offset) * width;
+    const auto* gamma = static_cast<const float*>(norm.ptr);
+    if (block_out)
+        kernels::launch_mix_gr_write_norm(residual, block_out, vb_inj_ + size_t(offset) * hc,
+                                          gamma, vb_xn_, T, cfg.rms_eps, ps);
+    else
+        kernels::launch_rms_norm_grouped(residual, gamma, vb_xn_, H, T * hc, hc, cfg.rms_eps, ps);
     if (inject && inject->bf16_mirror && down.bf16_mirror &&
         !(prefill && T >= 16 && mix_->use_prefill_wmma())) {
         kernels::launch_gemv_bf16_exact_batch(down.bf16_mirror, inject->bf16_mirror, vb_xn_,
                                               vb_lo_, vb_inj_ + size_t(offset) * hc, rank, hc, width, hc, T, ps);
     } else {
-        project_mix_verify_rows(down, vb_xn_, vb_lo_, T, rank, width, ps, prefill);
+        if (prefill && mix_->use_prefill_wmma() && down.type == TensorType::F32 &&
+            T == 1024 && rank == 256 && width == 8192 &&
+            kernels::prefill_gemm_v5_env_enabled(std::getenv("UKA_PF_GEMM_V5")))
+            mix_->hc_down(down.ptr, vb_xn_, vb_lo_, vb_gate_hc_, ps);
+        else
+            project_mix_verify_rows(down, vb_xn_, vb_lo_, T, rank, width, ps, prefill);
         kernels::launch_gr_down_silu_batch(vb_lo_, T, rank, hc, ps);
         if (inject) project_mix_verify_rows(*inject, vb_xn_, vb_inj_ + size_t(offset) * hc, T, hc, width, ps, prefill);
     }
