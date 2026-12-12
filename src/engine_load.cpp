@@ -837,6 +837,8 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     const int hc = geometry.hc_streams();
     const int hc_dim = geometry.hc_width();
     const int n_layers = static_cast<int>(cfg.block_count);
+    const bool gguf35 = H == 2048 && n_layers == 40 && cfg.expert_count == 256;
+    prefill_wmma_ = exl3_dir.empty() ? PrefillWmma::from_env(bool(mix_), gguf35) : PrefillWmma{};
     gdn_width_ = static_cast<int>(cfg.gdn_qkv_width());
 
     if (!exl3_dir.empty()) {
@@ -1738,7 +1740,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
 
     if (mix_) {
         device_moe_decode_ = true;
-        if (!mix_->init(std::max({hc_dim, int(cfg.ssm_inner_size), int(cfg.head_count * cfg.value_length)}),
+        if (!mix_->init(prefill_wmma_, std::max({hc_dim, int(cfg.ssm_inner_size), int(cfg.head_count * cfg.value_length)}),
                         H, FFN, cfg.expert_used_count, kMixPrefillRows,
                         max_seq_ >= 4 * kMixPrefillRows && max_seq_ <= 65536 && !kv_int8_ &&
                         !twx_enabled_ && !std::getenv("UKA_BATCH_SERIAL"), vram_allocs_, err) ||

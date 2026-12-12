@@ -4915,11 +4915,8 @@ void launch_grouped_moe_experts(
                            gate_ptrs, up_ptrs, group_offsets, pair_tok_idx, X_fp16, inter_buf, n_active, H, FFN, s1_max_m);
     });
 
-    static const bool gguf_pf_s2_wmma_enabled = []() {
-        const char* e = std::getenv("UKA_GGUF_PF_STAGE2_WMMA");
-        return e && e[0] == '1' && e[1] == '\0';
-    }();
-    const bool use_slot_reduce = gguf_pf_s2_wmma_enabled && pair_router_slot && slot_scratch && n_tokens > 0 && top_k > 0;
+    // The engine supplies slot buffers only when Stage 2 WMMA is enabled and eligible.
+    const bool use_slot_reduce = pair_router_slot && slot_scratch && n_tokens > 0 && top_k > 0;
     const bool s2_k_ok = use_slot_reduce &&
                          (down_type == TensorType::Q5_K || down_type == TensorType::Q6_K) && (FFN % 256 == 0);
     const bool use_wmma_s2 = (n_wmma_tasks > 0 && (moe_wmma_stage2_type(down_type) || s2_k_ok));

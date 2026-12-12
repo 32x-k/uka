@@ -167,10 +167,8 @@ bool UkaEngine::ensure_prefill_scratch(int max_T, std::string& err) {
         std::any_of(layers_.begin(), layers_.end(), [](const auto& lw) {
             return exl3_prefill_supports_fp8(lw.exl3_experts);
         });
-    const bool want_slot_scratch = []() {
-        const char* e = std::getenv("UKA_GGUF_PF_STAGE2_WMMA");
-        return e && e[0] == '1' && e[1] == '\0';
-    }();
+    const bool want_slot_scratch = prefill_wmma_.gguf_stage2;
+
 
     if (!gpu_status(hipSetDevice(rt_.primary().id), err)) return false;
     auto alloc_tmp = [&](auto*& p, size_t cnt) -> bool {

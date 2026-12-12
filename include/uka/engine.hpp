@@ -15,6 +15,7 @@
 #include "uka/tree_spec.hpp"
 #include "uka/twx_loader.hpp"
 #include "uka/gguf.hpp"
+#include "uka/env_flags.hpp"
 #include "uka/exl3.hpp"
 #include "uka/hip_runtime.hpp"
 #include "uka/kv_offload.hpp"
@@ -459,6 +460,7 @@ private:
     PrefillProgressCallback prefill_progress_cb_;
     UkaRuntime rt_;
     GgufModel model_;
+    PrefillWmma prefill_wmma_{};
     std::shared_ptr<mix::Runtime> mix_;
     std::optional<TwxModel> twx_model_;
     std::string mix_path_;

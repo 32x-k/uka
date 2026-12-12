@@ -24,16 +24,11 @@ extern const char uka_mix_code_object[];
 
 namespace uka::mix {
 
-Runtime::Runtime() : int8_wmma([] {
-    const char* opt = std::getenv("UKA_INT8_WMMA_PREFILL");
-    return opt && std::strcmp(opt, "1") == 0;
-}()) {}
-
 Runtime::~Runtime() {
     if (module_) hipModuleUnload(module_);
 }
 
-bool Runtime::init(unsigned max_cols, unsigned hidden, unsigned ffn, unsigned top_k,
+bool Runtime::init(PrefillWmma wmma, unsigned max_cols, unsigned hidden, unsigned ffn, unsigned top_k,
                    unsigned max_batch, bool bundle, std::vector<void*>& allocations, std::string& err) {
     if (!engine_detail::exl3_status(hipModuleLoadData(&module_, uka_mix_code_object), err)) return false;
     auto load = [&](hipFunction_t& function, const char* name) {
@@ -63,7 +58,7 @@ bool Runtime::init(unsigned max_cols, unsigned hidden, unsigned ffn, unsigned to
     moe_batch_ = max_batch;
 
     using engine_detail::alloc_vram;
-    if (int8_wmma) {
+    if (wmma.int8) {
         const size_t elements = size_t(max_cols) * projection_batch_;
         if (!load(i8_quant_, "mix_i8_prefill_quant") || !load(i8_wmma_, "mix_i8_prefill_wmma") ||
             !load(i8_pack_, "mix_i8_pack") || !load(i8_packed_wmma_, "mix_i8_prefill_wmma_packed") ||
@@ -72,7 +67,7 @@ bool Runtime::init(unsigned max_cols, unsigned hidden, unsigned ffn, unsigned to
             return false;
         std::fprintf(stderr, "[uka] MIX1 integer WMMA prefill enabled (batch >= 16)\n");
     }
-    if (const char* opt = std::getenv("UKA_MIX_PF_WMMA"); opt && std::strcmp(opt, "1") == 0) {
+    if (wmma.mix) {
         if (!load(fwht_half_, "fwht128_wave32_half") || !load(group_wmma_, "mix_prefill_group_wmma")) return false;
         if (bundle) moe_batch_ = 4 * max_batch;
         std::fprintf(stderr, "[uka] MIX1 MAD1 FP16 WMMA prefill enabled\n");
@@ -758,7 +753,7 @@ bool UkaEngine::upload_mix_tensor(const std::string& name, DeviceTensor& dst, st
         std::vector<uint8_t> packed(bytes);
         // WMMA consumes the original row layout (and stages its own tiles).
         // Transpose only codes, leaving each four-group BF16 scale tuple intact.
-        const bool g4 = !mix_->int8_wmma && layout.matrix.bits == 8 && e->cols % 512 == 0 &&
+        const bool g4 = !prefill_wmma_.int8 && layout.matrix.bits == 8 && e->cols % 512 == 0 &&
             (head || name.ends_with("attn_qkv.weight") || name.ends_with("attn_gate.weight") ||
              name.ends_with("ffn_down_shexp.weight"));
         pack_matrix(reader, *e, layout, packed.data(), 8, g4);

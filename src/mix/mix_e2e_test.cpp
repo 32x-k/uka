@@ -62,6 +62,7 @@ struct MixE2eAccess {
         };
         const auto short_chunks = run(1024);
         const auto bundle = run(4096);
+        check(run(4096) == bundle, "default WMMA prefill must repeat bit-exactly");
         check(short_chunks == bundle, "layer-first logits and state must match separate WMMA chunks");
     }
 
@@ -639,6 +640,8 @@ int main(int argc, [[maybe_unused]] char** argv) try {
         return uka_test_capture_guards() ? 0 : 1;
 #endif
     if (argc != 1) return 2;
+    setenv("UKA_MIX_PF_WMMA", "0", 1);
+    setenv("UKA_INT8_WMMA_PREFILL", "0", 1);
     setenv("UKA_NO_FUSED_LMHEAD", "1", 1);
     const TempFile file, bad_file, ple;
     // The CLI and loader use the .mix extension to select the backend.
@@ -821,8 +824,8 @@ int main(int argc, [[maybe_unused]] char** argv) try {
     check_native_errors(engine, path);
 #endif
     // Keep the approximate route isolated from the exact tests above.
-    setenv("UKA_MIX_PF_WMMA", "1", 1);
-    setenv("UKA_INT8_WMMA_PREFILL", "1", 1);
+    unsetenv("UKA_MIX_PF_WMMA");
+    unsetenv("UKA_INT8_WMMA_PREFILL");
     check(engine.load(path, 4096, 0, err, false, false, {}, {}, ple.path), err);
     engine.set_sampling(SamplingParams{.temperature = 0.0f, .seed = 42});
     long_prompt.resize(4096);

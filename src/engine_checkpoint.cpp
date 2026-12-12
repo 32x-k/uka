@@ -108,6 +108,7 @@ bool UkaEngine::prepare_prefix_cache_identity(std::string& err) {
         "/native-head:" + std::to_string(!native_head_path_.empty()) +
         "/exl3-quant:" + std::to_string(quant_identity.size()) + ":" + quant_identity +
         ple_checkpoint_tag(ple_ng8_.get(), ple_table_type_ == TensorType::Q8_0);
+    config += prefill_wmma_.checkpoint_tag();
     append_mix_identity(files, config, mix_path_, ple_path_);
     if (twx_enabled_) {
         if (!twx_path_.empty()) files.push_back(twx_path_);
@@ -124,6 +125,7 @@ bool UkaEngine::prepare_prefix_cache_identity(std::string& err) {
     std::vector<std::string_view> settings;
     for (char** env = ::environ; *env; ++env) {
         std::string_view setting(*env);
+        if (PrefillWmma::is_setting(setting)) continue;
         if (setting.starts_with("UKA_PLE_BACKEND=") || setting.starts_with("UKA_PLE_CACHE_GIB=") ||
             setting.starts_with("UKA_PLE_SOURCE=")) continue;
         if ((setting.starts_with("UKA_") && !setting.starts_with("UKA_CKPT_") &&

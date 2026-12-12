@@ -24,10 +24,8 @@ public:
         uint32_t cols;
     };
 
-    Runtime();
     ~Runtime();
-    const bool int8_wmma;
-    bool init(unsigned max_cols, unsigned hidden, unsigned ffn, unsigned top_k,
+    bool init(PrefillWmma wmma, unsigned max_cols, unsigned hidden, unsigned ffn, unsigned top_k,
               unsigned max_batch, bool bundle, std::vector<void*>& allocations, std::string& err);
     bool check(std::string& err);
     unsigned moe_batch() const { return moe_batch_; }

@@ -1,4 +1,5 @@
 #include "uka/checkpoint_disk.hpp"
+#include "uka/env_flags.hpp"
 
 #include <chrono>
 #include <cstdlib>
@@ -40,6 +41,30 @@ int main(int argc, char** argv) {
     const auto root = dir / "disk";
     const auto model = (dir / "test-model.gguf").string();
     std::ofstream(model, std::ios::binary) << "weights and tokenizer";
+    // The environment scan must not distinguish an implicit default from explicit ON.
+    for (auto key : {PrefillWmma::mix_key, PrefillWmma::int8_key, PrefillWmma::gguf_key}) {
+        unsetenv(key);
+        check(PrefillWmma::is_setting(std::string(key) + "=1"), "skip raw WMMA setting");
+        check(!PrefillWmma::is_setting(std::string(key) + "_OTHER=1"), "retain other settings");
+    }
+    auto mode_id = [&](bool mix) {
+        return checkpoint_identity({model}, PrefillWmma::from_env(mix, !mix).checkpoint_tag());
+    };
+    const auto mix_on = mode_id(true), gguf_on = mode_id(false);
+    check(!mix_on.empty() && !gguf_on.empty() && !PrefillWmma::from_env(false, false).gguf_stage2,
+          "WMMA defaults scoped to 35B");
+    for (auto key : {PrefillWmma::mix_key, PrefillWmma::int8_key, PrefillWmma::gguf_key}) {
+        const bool mix = key != PrefillWmma::gguf_key;
+        const auto& enabled = mix ? mix_on : gguf_on;
+        for (auto value : {"1", "", "00"}) {
+            setenv(key, value, 1);
+            check(mode_id(mix) == enabled, "nonzero WMMA setting shares default identity");
+        }
+        setenv(key, "0", 1);
+        check(mode_id(mix) != enabled, "disabled WMMA changes checkpoint identity");
+        check(mode_id(!mix) == (mix ? gguf_on : mix_on), "other backend identity unchanged");
+        unsetenv(key);
+    }
     const auto identity = checkpoint_identity({model}, "layout");
     std::ofstream(model, std::ios::binary | std::ios::app) << 'x';
     const auto other_identity = checkpoint_identity({model}, "layout");
