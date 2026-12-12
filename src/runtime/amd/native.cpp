@@ -1416,8 +1416,8 @@ struct PreparedHcqSteps {
   std::vector<const KernelImage *> kernels;
 };
 PreparedHcqSteps prepare_hcq_steps(std::span<const HcqChainStep> input) {
-  if (input.empty() || input.size() > 256)
-    throw std::invalid_argument("HCQ chain must contain 1..256 dispatches");
+  if (input.empty() || input.size() > hcq::max_steps)
+    throw std::invalid_argument("invalid HCQ IB length");
   PreparedHcqSteps prepared;
   prepared.specs.reserve(input.size());
   prepared.arguments.reserve(input.size());
@@ -1458,7 +1458,7 @@ struct NativeHcqChain::Impl {
         image(owner.device->info.arch, prepared.specs),
         generations(slot_count ? slot_count : owner.slots.size()) {
     const size_t count = slot_count ? slot_count : owner.slots.size();
-    if (count > 16 || image.dword_count() > 16384)
+    if (count > 16 || image.dword_count() > hcq::max_ib_dwords)
       throw std::invalid_argument("unsupported HCQ replay geometry");
     entry_points.reserve(prepared.kernels.size());
     for (const auto *kernel : prepared.kernels) {

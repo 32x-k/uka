@@ -690,6 +690,54 @@ void run(int n, int shape, bool q8, bool gpu, std::mt19937 &rng) {
   check(hipDeviceSynchronize());
   compare("GPU PLE device path", dR_device_path.get(), dR.get(), 0.0f);
 
+  if (n_nodes == 8 && shape == 0 && q8) {
+    // Keep every tensor fixed and replace a chain with a binary tree. A
+    // captured TreeSpec would replay the chain's convolution taps twice.
+    hipStream_t stream{};
+    hipGraph_t graph{};
+    hipGraphExec_t exec{};
+    check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+    check(hipStreamBeginCapture(stream, hipStreamCaptureModeRelaxed));
+    launch_tree_ple_conv(dpositions.p, dancestors.p, kMaxTreeNodes,
+                         dR_device_path.p, dgated.p, dnorm.p, dh.p, dcw.p,
+                         n_nodes, HCDIM, stream);
+    check(hipStreamEndCapture(stream, &graph));
+    check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    auto replay = [&]() {
+      dR_device_path.put(a.R);
+      check(hipGraphLaunch(exec, stream));
+      check(hipStreamSynchronize(stream));
+      return dR_device_path.get();
+    };
+    const Vec chain = replay();
+    auto local_rng = rng;
+    std::vector<std::vector<int>> branches;
+    const TreeSpec binary = make_tree(n_nodes, 1, local_rng, branches);
+    for (int i = 0; i < n_nodes; ++i) {
+      positions[i] = binary.position_ids[i];
+      const auto path = path_to(binary, i);
+      std::copy(path.begin(), path.end(), ancestors.begin() + i * kMaxTreeNodes);
+    }
+    dpositions.put(positions);
+    dancestors.put(ancestors);
+    const Vec branched = replay();
+    Device<float> direct(a.R);
+    launch_tree_ple_conv(binary, direct.p, dgated.p, dnorm.p, dh.p, dcw.p,
+                         HCDIM, stream);
+    check(hipStreamSynchronize(stream));
+    const Vec expected = direct.get();
+    const size_t bytes = expected.size() * sizeof(float);
+    if (!std::memcmp(chain.data(), expected.data(), bytes) ||
+        std::memcmp(branched.data(), expected.data(), bytes) ||
+        std::memcmp(chain.data(), dR.get().data(), bytes)) {
+      std::fprintf(stderr, "FAIL same-width PLE graph replay\n");
+      ++fails;
+    }
+    check(hipGraphExecDestroy(exec));
+    check(hipGraphDestroy(graph));
+    check(hipStreamDestroy(stream));
+  }
+
   Device<int32_t> dprev(2);
   dprev.put(std::vector<int32_t>{a.prev[0], a.prev[1]});
   Device<float> dhist(a.hist);

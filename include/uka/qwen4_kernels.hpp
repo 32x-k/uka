@@ -13,6 +13,9 @@ void set_uka_q8_x_scratch(int8_t* x_q, float* x_d);
 
 // Generic quantized GEMV dispatcher: y[N] = W[N, K] * x[K]
 // Supports F32, BF16, Q8_0, Q4_K, Q5_1, Q5_K, Q6_K, UKA_Q8
+// MIX1 BF16 pair layout, 4 streams, H=2048, rank=256.
+void launch_mix_hc_decode(const void* W, const float* lo, const float* xn,
+                          float* gate, float* mixed, hipStream_t stream);
 void launch_gemv_bf16_exact(const void* W, const float* x, float* y, int N, int K, hipStream_t stream);
 // Wi and inject are optional. When present, Y receives SiLU(down / hc).
 void launch_gemv_bf16_exact_batch(const void* W, const void* Wi, const float* x,

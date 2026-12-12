@@ -5,6 +5,7 @@
 #include "uka/kernels.hpp"
 #include "uka/lmhead_fused.hpp"
 #include "uka/prefill_kernels.hpp"
+#include "uka/prefill_gemm_policy.hpp"
 #include "uka/qwen4_kernels.hpp"
 #include "uka/quant.hpp"
 
@@ -346,6 +347,7 @@ void UkaEngine::record_layer_shared(int l, hipStream_t ps, bool reuse_m1_input) 
     const int H = geometry.hidden();
     const int FFN = geometry.expert_hidden();
 
+    bool projected = false;
     if (lw.ffn_gate_shexp.type == TensorType::UKA_Q8 && lw.ffn_up_shexp.type == TensorType::UKA_Q8) {
         kernels::launch_shared_gate_up_swiglu_uka_q8(lw.ffn_gate_shexp.ptr, lw.ffn_up_shexp.ptr,
                                                      d_mixed_, d_sh_gate_, FFN, H, ps);
@@ -386,9 +388,10 @@ void UkaEngine::record_layer_shared(int l, hipStream_t ps, bool reuse_m1_input) 
                 }
             }
         }
-        kernels::launch_swiglu(d_sh_gate_, d_sh_up_, d_sh_gate_, FFN, ps);
+        projected = project_mix_swiglu(lw.ffn_down_shexp, d_sh_gate_, d_sh_up_, d_sh_out_, 1, H, FFN, ps);
+        if (!projected) kernels::launch_swiglu(d_sh_gate_, d_sh_up_, d_sh_gate_, FFN, ps);
     }
-    project(lw.ffn_down_shexp, d_sh_gate_, d_sh_out_, H, FFN, ps);
+    if (!projected) project(lw.ffn_down_shexp, d_sh_gate_, d_sh_out_, H, FFN, ps);
     kernels::launch_shared_gate_scale(d_mixed_, static_cast<const float*>(lw.ffn_gate_inp_shexp.ptr), d_sh_out_, H, ps);
 }
 
@@ -501,8 +504,15 @@ void UkaEngine::record_mix_verify_hc(const DeviceTensor& norm, const DeviceTenso
         kernels::launch_gr_down_silu_batch(vb_lo_, T, rank, hc, ps);
         if (inject) project_mix_verify_rows(*inject, vb_xn_, vb_inj_ + size_t(offset) * hc, T, hc, width, ps, prefill);
     }
+    auto* mixed = vb_mixed_ + size_t(offset) * H;
+    if (prefill && T >= 16 && mix_->use_prefill_wmma() && up.type == TensorType::F32 &&
+        H == 2048 && hc == 4 && rank == 256 &&
+        kernels::prefill_gemm_v5_env_enabled(std::getenv("UKA_PF_GEMM_V5"))) {
+        kernels::launch_mix_hc_up_gr(static_cast<const float*>(up.ptr), vb_lo_, vb_xn_, mixed, T, ps);
+        return;
+    }
     project_mix_verify_rows(up, vb_lo_, vb_gate_hc_, T, width, rank, ps, prefill);
-    kernels::launch_gr_pre_gated_batch(vb_xn_, vb_gate_hc_, vb_mixed_ + size_t(offset) * H, T, H, hc, ps, prefill);
+    kernels::launch_gr_pre_gated_batch(vb_xn_, vb_gate_hc_, mixed, T, H, hc, ps, prefill);
 }
 
 void UkaEngine::record_verify_layer_shared(int l, int T, hipStream_t ps) {

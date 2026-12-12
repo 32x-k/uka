@@ -346,5 +346,6 @@ hipError_t launch_exl3_moe_meta_build(
 // Must be called before HIP graph capture so no allocation can ever move a
 // pointer baked into captured kernel arguments.
 void exl3_moe_reserve(size_t floats);
-void exl3_moe_reserve2(size_t floats);
+// Also initializes the persistent grouped MoE counters on this device.
+hipError_t exl3_moe_reserve2(size_t floats);
 } // namespace uka

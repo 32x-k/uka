@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <immintrin.h>
+#include <sys/mman.h>
 #include <vector>
 
 namespace uka {
@@ -284,6 +285,12 @@ bool MtpDrafter::load(
         err = "MTP device selection failed";
         return false;
     }
+    // GGUF disables readahead for sparsely accessed target experts. MTP
+    // uploads entire tensors, including hundreds of MiB of routed weights.
+    // Restore normal readahead on this private mapping only.
+    for (const auto& shard : m.shards())
+        ::madvise(shard.base, shard.size, MADV_NORMAL);
+    std::fprintf(stderr, "[uka-mtp] Uploading draft weights...\n");
     embedded_nextn_ = false;
     if (nextn) {
         if (!load_embedded_nextn(m, gguf_path, err)) {

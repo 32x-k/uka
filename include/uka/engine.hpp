@@ -354,6 +354,7 @@ public:
 
 private:
     friend struct MixE2eAccess;
+    friend struct TreeVerifyTestAccess;
     std::unique_ptr<Exl3Checkpoint> exl3_;
     bool exl3_low_rates_only_ = true;
     bool exl3_mixed_format_ = false;
@@ -705,6 +706,8 @@ private:
     hipGraphExec_t lm_graph_ = nullptr;
     hipGraphExec_t mix_token_graph_ = nullptr;
     int mix_token_graph_parity_ = -1;
+    bool mix_single_ib_ = false;
+    bool mix_input_busy_ = false;
     // Sparse QSA decode graphs (128K context): same layer-pre sequence as pre_graphs_ but with
     // the sparse indexer + tile-sparse split-K attention path captured. Dynamic per-step values
     // (pos0, n_tiles, tile-score grid, active tile count) are patched in place each token via
@@ -1013,6 +1016,7 @@ private:
     struct TreeGraph {
         hipGraphExec_t exec = nullptr;
         bool capture_attempted = false;
+        bool use_index = false;
     };
     TreeGraph tree_graphs_[kMaxVerifyT + 1][2];
     void destroy_tree_graphs();
@@ -1228,9 +1232,10 @@ private:
     // is touched — tentative KV / GDN rows live in tree scratch until
     // commit_tree_state replays the accepted path.
     bool verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out_preds, std::string& err);
-    // Atomically commit nodes spec.path_indices[0..n_keep-1] (root first):
+    bool wait_tree_predictions(hipStream_t ps, std::string& err);
+    // Commit nodes spec.path_indices[0..n_keep-1] (root first):
     // GDN state+conv (parity-pool OOC), QSA tentative KV, PLE hist + ple_prev_.
-    void commit_tree_state(const TreeSpec& spec, int n_keep, int pos0, hipStream_t ps);
+    bool commit_tree_state(const TreeSpec& spec, int n_keep, int pos0, hipStream_t ps, std::string& err);
     // ---- Expert-aware speculation (UKA_EXPERT_AWARE=1, tree-spec only) ----
     // Predicted 512-bit expert footprints steer DForkTree candidate selection
     // toward draft paths that reuse already-resident experts (EcoSpec-style

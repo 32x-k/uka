@@ -28,6 +28,12 @@ inline constexpr size_t signal_address_hi_dword = 54;
 inline constexpr size_t signal_value_dword = 55;
 inline constexpr size_t kernarg_page_bytes = 4096;
 
+// Bound the executable IB and its separate per-generation kernarg allocation.
+inline constexpr size_t max_ib_dwords = 65536;
+inline constexpr size_t max_kernarg_bytes = 1 << 20;
+inline constexpr size_t max_steps =
+    (max_ib_dwords - signal_dwords) / (dispatch_dwords + barrier_dwords);
+
 struct TemplateStep {
   uint64_t entry;
   uint32_t rsrc1, rsrc2, rsrc3, lds_bytes;
@@ -57,8 +63,8 @@ class TemplateImage {
 
 public:
   TemplateImage(uint32_t arch, std::span<const TemplateStep> steps) {
-    if (steps.empty() || steps.size() > 256)
-      throw std::invalid_argument("HCQ chain must contain 1..256 dispatches");
+    if (steps.empty() || steps.size() > max_steps)
+      throw std::invalid_argument("invalid HCQ IB length");
     size_t kernarg_cursor = 0;
     for (const auto &step : steps) {
       if (!step.kernarg_bytes ||
@@ -66,6 +72,9 @@ public:
           step.kernarg_alignment > kernarg_page_bytes)
         throw std::invalid_argument("invalid HCQ kernarg layout");
       kernarg_cursor = align_up(kernarg_cursor, step.kernarg_alignment);
+      if (kernarg_cursor > max_kernarg_bytes ||
+          step.kernarg_bytes > max_kernarg_bytes - kernarg_cursor)
+        throw std::invalid_argument("HCQ kernarg capacity exceeded");
       kernarg_offsets_.push_back(kernarg_cursor);
       kernarg_cursor += step.kernarg_bytes;
       for (size_t i = 0; i < step.groups.size(); ++i)

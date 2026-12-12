@@ -448,7 +448,7 @@ void verify_int8_prefill(Device& device) {
     const auto wmma = device.kernel("mix_i8_prefill_wmma");
 
     for (const auto [m, n, k] : {std::array{16u, 16u, 128u}, std::array{19u, 67u, 384u},
-                                 std::array{64u, 128u, 4096u}}) {
+                                 std::array{64u, 128u, 4096u}, std::array{65u, 128u, 2048u}}) {
         const unsigned groups = k / BLOCK_K;
         auto x = activations(size_t(m) * k);
         std::fill_n(x.begin(), BLOCK_K, 0.0f);
@@ -512,6 +512,21 @@ void verify_int8_prefill(Device& device) {
             }
         }
         exact(y, expected, "i8 prefill scalar vs WMMA");
+        if (n % 64 == 0) {
+            using Pack = uka::backend::StaticKernelSpec<const int8_t*, int8_t*, unsigned, unsigned>;
+            auto packed = device.allocate(w.size());
+            auto result = upload(device, bytes_of(std::vector<float>(y.size(), std::numeric_limits<float>::quiet_NaN())));
+            const Pack::packet_type pack_args(reinterpret_cast<const int8_t*>(dw.va()),
+                reinterpret_cast<int8_t*>(packed.va()), n, groups);
+            const Wmma::packet_type args(reinterpret_cast<const int8_t*>(da.va()),
+                reinterpret_cast<const float*>(dsx.va()), reinterpret_cast<const int8_t*>(packed.va()),
+                reinterpret_cast<const uint16_t*>(dsw.va()), reinterpret_cast<float*>(result.va()), n, groups, m);
+            device.launch(device.kernel("mix_i8_pack"), pack_args.bytes(), {n / 16, groups, 1});
+            device.launch(device.kernel("mix_i8_prefill_wmma_packed"), args.bytes(), {n / 64, ceil_div(m, 64), 1});
+            device.sync();
+            result.read(y);
+            exact(y, expected, "i8 packed WMMA vs scalar");
+        }
         if constexpr (std::is_same_v<Device, HipDevice>) {
             hipGraph_t graph{};
             hipGraphExec_t exec{};
@@ -532,7 +547,84 @@ void verify_int8_prefill(Device& device) {
 }
 
 template<class Device>
+void verify_decode_fusions(Device& device) {
+    using Swi = uka::backend::StaticKernelSpec<const float*, const float*, float*, unsigned, unsigned>;
+    using Act = uka::backend::StaticKernelSpec<const float*, float*, unsigned>;
+    for (unsigned k : {128u, 512u}) {
+        constexpr unsigned pairs = 8;
+        auto g = upload(device, bytes_of(activations(2 * pairs * k)));
+        auto tmp = device.allocate(pairs * k * sizeof(float));
+        auto y = device.allocate(pairs * k * sizeof(float));
+        auto ref = device.allocate(pairs * k * sizeof(float));
+        const auto* gate = reinterpret_cast<const float*>(g.va());
+        const Act::packet_type act(gate, reinterpret_cast<float*>(tmp.va()), k);
+        const Fwht128Wave32::packet_type rot(reinterpret_cast<const float*>(tmp.va()),
+                                             reinterpret_cast<float*>(ref.va()), pairs * k / BLOCK_K);
+        const Swi::packet_type fused(gate, gate + k, reinterpret_cast<float*>(y.va()), k / 4, k / 2);
+        for (bool half : {false, true}) {
+            device.launch(device.kernel("mix_routed_swiglu"), act.bytes(), {k / 128, pairs, 1});
+            device.launch(device.kernel(half ? "fwht128_wave32_half" : "fwht128_wave32"),
+                          rot.bytes(), {ceil_div(pairs * k, 512), 1, 1});
+            device.launch(device.kernel(half ? "mix_swiglu_fwht_half" : "mix_swiglu_fwht"),
+                          fused.bytes(), {1, pairs, 1});
+            device.sync();
+            std::vector<float> expected(pairs * k / (half ? 2 : 1)), got(expected.size());
+            ref.read(expected);
+            y.read(got);
+            check(!std::memcmp(got.data(), expected.data(), got.size() * sizeof(float)), "SwiGLU + FWHT");
+        }
+    }
+    constexpr unsigned rows = 64, batch = 17;
+    for (unsigned k : {512u, 2048u}) {
+        auto x = upload(device, bytes_of(activations(batch * k)));
+        std::vector<uint8_t> w(rows * k), packed(w.size());
+        for (unsigned i = 0; i < w.size(); ++i) w[i] = uint8_t((i * 71 + i / 123) % 255);
+        repack_i8_g4(w, packed);
+        std::vector<uint16_t> scales(rows * k / BLOCK_K);
+        for (unsigned i = 0; i < scales.size(); ++i) scales[i] = 0x3b00 + i % 512;
+        auto sw = upload(device, bytes_of(scales));
+        auto orig = upload(device, w), g4 = upload(device, packed);
+        auto run = [&](unsigned m, bool use_g4) {
+            std::vector<float> result(rows * m, use_g4 ? 1.0f : -1.0f);
+            auto y = upload(device, bytes_of(result));
+            const MixI8Wave32::packet_type args(reinterpret_cast<const float*>(x.va()),
+                reinterpret_cast<const int8_t*>(use_g4 ? g4.va() : orig.va()),
+                reinterpret_cast<const uint16_t*>(sw.va()), reinterpret_cast<float*>(y.va()), rows, k / 128, m);
+            const bool tile = use_g4 && m >= 16;
+            const bool down = use_g4 && m == 1 && k == 512;
+            const auto kernel = device.kernel(down ? "mix_i8_g4_down" : tile ? "mix_i8_tile4_g4" :
+                                              use_g4 ? "mix_i8_g4" : "mix_i8_g128_gemv_wave32");
+            device.launch(kernel, args.bytes(), {rows / (down ? 8u : tile ? 16u : 4u), ceil_div(m, tile ? 8 : 4), 1});
+            device.sync();
+            y.read(result);
+            return result;
+        };
+        for (unsigned m : {1u, 2u, 3u, 5u, batch})
+            exact(run(m, true), run(m, false), "four-group i8");
+
+        using Multi = uka::backend::StaticKernelSpec<const float*, I8MultiProjection, unsigned, unsigned>;
+        std::vector<float> result(rows, std::numeric_limits<float>::quiet_NaN());
+        auto y = upload(device, bytes_of(result));
+        I8MultiProjection proj{};
+        proj.count = 2;
+        for (unsigned i = 0; i < 2; ++i) {
+            const unsigned offset = i * rows / 2;
+            proj.rows[i] = rows / 2;
+            proj.codes[i] = reinterpret_cast<const uint8_t*>(g4.va()) + offset * k;
+            proj.scales[i] = reinterpret_cast<const uint16_t*>(sw.va()) + offset * k / 128;
+            proj.y[i] = reinterpret_cast<float*>(y.va()) + offset;
+        }
+        const Multi::packet_type args(reinterpret_cast<const float*>(x.va()), proj, k / 128, 1);
+        device.launch(device.kernel("mix_i8_g4_multi"), args.bytes(), {rows / 4, 1, 1});
+        device.sync();
+        y.read(result);
+        exact(result, run(1, false), "four-group multi projection");
+    }
+}
+
+template<class Device>
 void verify(Device& device) {
+    verify_decode_fusions(device);
     self_test();
     verify_int8_prefill(device);
     rotate(device, activations(7 * BLOCK_K), true);

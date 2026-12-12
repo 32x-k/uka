@@ -140,7 +140,7 @@ bool UkaEngine::init_verify_scratch(int graph_T, std::string& err) {
         cfg.head_count_kv * cfg.key_length;
     const size_t max_pairs = size_t(input_rows) * k_used;
 
-    hipSetDevice(rt_.primary().id);
+    if (!gpu_status(hipSetDevice(rt_.primary().id), err)) return false;
     auto alloc_v = [&](auto*& p, size_t cnt) -> bool {
         return alloc_vram(p, cnt, verify_vram_allocs_, err);
     };
@@ -279,18 +279,30 @@ bool UkaEngine::init_verify_scratch(int graph_T, std::string& err) {
     const size_t extra = mix_ ? size_t(input_rows) * H * sizeof(float) +
         max_pairs * (n_layers + 2) * (sizeof(int32_t) + sizeof(float)) : 0;
     if (!v_shared_.alloc(4 * 1024 * 1024 + extra, err)) { free_verify_scratch(); return false; }
-    hipSetDevice(rt_.primary().id);
-    hipHostGetDevicePointer(&vs_d0_, v_shared_.host_ptr, 0);
+    if (!gpu_status(hipSetDevice(rt_.primary().id), err) ||
+        !gpu_status(hipHostGetDevicePointer(&vs_d0_, v_shared_.host_ptr, 0), err)) {
+        free_verify_scratch();
+        return false;
+    }
     if (rt_.has_helper()) {
-        hipSetDevice(rt_.helper().id);
-        hipHostGetDevicePointer(&vs_d1_, v_shared_.host_ptr, 0);
-        hipMalloc(&vc_inter_, max_pairs * FFN * sizeof(float));
-        hipMalloc(&vc_out_f32_, size_t(max_T) * H * sizeof(float));
+        if (!gpu_status(hipSetDevice(rt_.helper().id), err) ||
+            !gpu_status(hipHostGetDevicePointer(&vs_d1_, v_shared_.host_ptr, 0), err)) {
+            free_verify_scratch();
+            return false;
+        }
+        if (!gpu_status(hipMalloc(&vc_inter_, max_pairs * FFN * sizeof(float)), err) ||
+            !gpu_status(hipMalloc(&vc_out_f32_, size_t(max_T) * H * sizeof(float)), err)) {
+            free_verify_scratch();
+            return false;
+        }
         alloc_fill_memset(vc_inter_, max_pairs * FFN * sizeof(float), "vc_inter");
         alloc_fill_memset(vc_out_f32_, size_t(max_T) * H * sizeof(float), "vc_out");
         alloc_log(vc_inter_, max_pairs * FFN * sizeof(float), "vc_inter");
         alloc_log(vc_out_f32_, size_t(max_T) * H * sizeof(float), "vc_out_f32");
-        hipSetDevice(rt_.primary().id);
+        if (!gpu_status(hipSetDevice(rt_.primary().id), err)) {
+            free_verify_scratch();
+            return false;
+        }
     }
 
     uint8_t* psp = static_cast<uint8_t*>(v_shared_.host_ptr);
@@ -554,8 +566,10 @@ void UkaEngine::record_mix_verify_layer(int l, int T, hipStream_t ps, const Sess
         pair(lw.ffn_gate_shexp, lw.ffn_up_shexp, mixed, vb_sh_g_, vb_sh_u_, FFN, FFN);
     }
     kernels::launch_router_top10_batch(vb_rlogits_, ids, weights, T, experts, geometry.experts_per_token(), ps);
-    kernels::launch_swiglu(vb_sh_g_, vb_sh_u_, vb_sh_g_, T * FFN, ps);
-    project_rows(lw.ffn_down_shexp, vb_sh_g_, shared, H, FFN);
+    if (!project_mix_swiglu(lw.ffn_down_shexp, vb_sh_g_, vb_sh_u_, shared, T, H, FFN, ps, prefill)) {
+        kernels::launch_swiglu(vb_sh_g_, vb_sh_u_, vb_sh_g_, T * FFN, ps);
+        project_rows(lw.ffn_down_shexp, vb_sh_g_, shared, H, FFN);
+    }
     kernels::launch_shared_gate_scale_batch(mixed, static_cast<const float*>(lw.ffn_gate_inp_shexp.ptr),
                                            shared, T, H, ps);
 }
@@ -1776,7 +1790,7 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
             sh_flags[t] = (tok_khot[t] > 0 ? 1 : 0) | (tok_kcold[t] > 0 ? 2 : 0);
         kernels::launch_moe_combine_and_gr_write_batch(vb_sh_out_, hot16, cold16,
                                                        to_d0(sh_flags), vb_inj_, vb_R_, T, H, hc, ps);
-        dbg_dump_r("lin", l, "ffn", vb_R_, T, hc_dim, ps);
+        if (!gpu_status(dbg_dump_r("lin", l, "ffn", vb_R_, T, hc_dim, ps), err)) return false;
         if (dflash2_.is_loaded() ||
             (dfly2_ckpt_.loaded && dfly2_ckpt_.cfg.has_tap_fusion)) {
             const int dslot = dflash2_.tap_slot_for_layer(l);

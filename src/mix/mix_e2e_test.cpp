@@ -13,6 +13,7 @@
 
 #ifdef UKA_TEST_NATIVE_SHIM
 void fail_next_capture();
+extern "C" bool uka_test_replayed_fixed_ib(hipGraphExec_t);
 #endif
 
 namespace uka {
@@ -95,6 +96,35 @@ struct MixE2eAccess {
         }
     }
 
+#ifdef UKA_TEST_NATIVE_SHIM
+    static void check_fixed_graph(UkaEngine& engine) {
+        using mix::test::check;
+        std::string err;
+        int32_t next = -1;
+        check(engine.mix_single_ib_, "fixed graph missing after model load");
+        engine.reset_state();
+        check(engine.forward_token(0, next, err), err);
+        check(uka_test_replayed_fixed_ib(engine.mix_token_graph_), "missing first IB replay");
+        const auto reference = logits(engine);
+        engine.reset_state();
+        // MIX1 does not normally alternate pools. Inject a stale captured parity.
+        engine.mix_token_graph_parity_ ^= 1;
+        check(engine.forward_token(0, next, err), err);
+        const auto replay = logits(engine);
+        check(uka_test_replayed_fixed_ib(engine.mix_token_graph_) &&
+              engine.mix_token_graph_parity_ == engine.gdn_parity_ &&
+              !std::memcmp(reference.data(), replay.data(), sizeof(reference)), "stale GDN parity");
+        auto sp = engine.sampling_;
+        fail_next_capture();
+        sp.repeat_penalty = 1.1f;
+        engine.set_sampling(sp);
+        check(!engine.mix_single_ib_ && !engine.mix_token_graph_, "penalty retained stale IB");
+        sp.repeat_penalty = 1.0f;
+        engine.set_sampling(sp);
+        check(engine.mix_single_ib_, "penalty reset did not rebuild IB");
+    }
+#endif
+
     static void check_filter_rebuild(UkaEngine& engine) {
         // The fixture has only ASCII tokens. Mark the greedy winner after
         // configure so replay must use the newly bound mask and penalty.
@@ -107,8 +137,8 @@ struct MixE2eAccess {
         mask[winner] = 1;
         const bool had_graph = engine.mix_token_graph_ != nullptr;
         for (const bool jis2013 : {false, true}) {
-            mix::test::check(engine.configure_zh_filter(false, jis2013, err), err);
-            mix::test::check(engine.configure_zh_filter(true, jis2013, err), err);
+          for (const bool hard : {false, true}) {
+            mix::test::check(engine.configure_zh_filter(hard, jis2013, err), err);
             mix::test::check(!had_graph || engine.mix_token_graph_, "token graph recaptured");
             mix::test::check(hipMemcpy(engine.d_ban_mask_, mask, sizeof(mask), hipMemcpyHostToDevice)
                              == hipSuccess, "fixture mask");
@@ -116,6 +146,7 @@ struct MixE2eAccess {
             int32_t next = -1;
             mix::test::check(engine.forward_token(0, next, err), err);
             mix::test::check(next == 1 - winner, "MIX1 replay ignored updated ban mask");
+          }
         }
 #ifdef UKA_TEST_NATIVE_SHIM
         if (had_graph) {
@@ -597,11 +628,17 @@ struct CpuModel {
 } // namespace
 
 #ifdef UKA_TEST_NATIVE_SHIM
+extern "C" bool uka_test_capture_guards();
 void check_native_transfers();
 void check_native_errors(uka::UkaEngine&, const std::string&);
 #endif
 
-int main() try {
+int main(int argc, [[maybe_unused]] char** argv) try {
+#ifdef UKA_TEST_NATIVE_SHIM
+    if (argc == 2 && std::string_view(argv[1]) == "--capture-guards")
+        return uka_test_capture_guards() ? 0 : 1;
+#endif
+    if (argc != 1) return 2;
     setenv("UKA_NO_FUSED_LMHEAD", "1", 1);
     const TempFile file, bad_file, ple;
     // The CLI and loader use the .mix extension to select the backend.
@@ -763,6 +800,17 @@ int main() try {
     check(engine.cur_pos() == 4096 && !engine.forward_token(pred, pred, err), "4K context bound");
     std::cout << "4K context 3840 prefill + 256 decode\n";
 
+#ifdef UKA_TEST_NATIVE_SHIM
+    if (!std::getenv("UKA_NO_GRAPH")) {
+        setenv("UKA_MIX_SINGLE_IB", "1", 1);
+        check(engine.load(path, 512, 0, err, false, false, {}, {}, ple.path), err);
+        MixE2eAccess::check_fixed_graph(engine);
+        MixE2eAccess::check_filter_rebuild(engine);
+        check(engine.load(path, 1024, 0, err, false, false, {}, {}, ple.path), err);
+        MixE2eAccess::check_fixed_graph(engine);
+        unsetenv("UKA_MIX_SINGLE_IB");
+    }
+#endif
     check(engine.load(path, 512, 0, err), err);
     check(engine.prefill_tokens(prompt, pred, err), err);
     check(engine.forward_token(pred, pred, err), err);

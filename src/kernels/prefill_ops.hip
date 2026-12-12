@@ -371,7 +371,7 @@ __device__ __forceinline__ uint4 zero_u4() {
     return make_uint4(0, 0, 0, 0);
 }
 
-template <int WMode>
+template <int WMode, bool FuseHC>
 __device__ __forceinline__ void load_wmma_v5_tile(
     const void* __restrict__ W,
     const float* __restrict__ X,
@@ -390,7 +390,9 @@ __device__ __forceinline__ void load_wmma_v5_tile(
 
     #pragma unroll
     for (int half_b = 0; half_b < 2; ++half_b) {
-        const int gn = n0 + load_r + half_b * 64;
+        // A fused tile covers the same 32 channels in each of four HC streams.
+        const int gn = FuseHC ? n0 / 4 + load_r % 32 + (load_r / 32 + 2 * half_b) * 2048
+                              : n0 + load_r + half_b * 64;
         const bool valid = gn < N;
         if constexpr (WMode == 3) {
             uint4 raw = zero_u4();
@@ -452,12 +454,12 @@ __device__ __forceinline__ void store_wmma_v5_tile(
 // ordered 16-K WMMA steps per 32-K tile.  The difference is only scheduling:
 // the next tile's global loads are issued before the current tile's WMMAs so
 // their latency overlaps tensor-core work instead of sitting between barriers.
-template <int WMode>
-__global__ void gemm_wmma_64x128x32_v5_kernel(
+template <int WMode, bool FuseHC>
+__device__ __forceinline__ void gemm_v5_tile(
     const void* __restrict__ W,
     const float* __restrict__ X,
     float* __restrict__ Y,
-    int T, int N, int K) {
+    int T, int N, int K, const float* xn) {
     static_assert(WMode == 0 || WMode == 3);
     __shared__ _Float16 s_A[64][40];
     __shared__ _Float16 s_B[128][40];
@@ -465,8 +467,8 @@ __global__ void gemm_wmma_64x128x32_v5_kernel(
     const int tid    = threadIdx.x;
     const int wave   = tid >> 5;
     const int lane   = tid & 31;
-    const int wave_m = wave >> 2;
-    const int wave_n = wave & 3;
+    const int wave_m = FuseHC ? wave >> 1 : wave >> 2;
+    const int wave_n = FuseHC ? wave & 1 : wave & 3;
 
     const int m0 = blockIdx.y * 64;
     const int n0 = blockIdx.x * 128;
@@ -480,7 +482,7 @@ __global__ void gemm_wmma_64x128x32_v5_kernel(
     const int load_c = (tid & 3) << 3;
 
     WmmaV5Tile cur{};
-    load_wmma_v5_tile<WMode>(W, X, T, N, K, m0, n0, load_r, load_c, 0, cur);
+    load_wmma_v5_tile<WMode, FuseHC>(W, X, T, N, K, m0, n0, load_r, load_c, 0, cur);
     store_wmma_v5_tile<WMode>(cur, s_A, s_B, load_r, load_c);
     __syncthreads();
 
@@ -488,35 +490,49 @@ __global__ void gemm_wmma_64x128x32_v5_kernel(
         WmmaV5Tile next{};
         const bool have_next = (k0 + 32) < K;
         if (have_next) {
-            load_wmma_v5_tile<WMode>(W, X, T, N, K, m0, n0, load_r, load_c, k0 + 32, next);
+            load_wmma_v5_tile<WMode, FuseHC>(W, X, T, N, K, m0, n0, load_r, load_c, k0 + 32, next);
         }
 
-        [[maybe_unused]] const int wm0 = wave_m * 32 + (lane & 15);
+        [[maybe_unused]] const int wm0 = wave_m * (FuseHC ? 16 : 32) + (lane & 15);
         [[maybe_unused]] const int wm1 = wm0 + 16;
-        [[maybe_unused]] const int wn0 = wave_n * 32 + (lane & 15);
-        [[maybe_unused]] const int wn1 = wn0 + 16;
+        [[maybe_unused]] const int wn0 = wave_n * (FuseHC ? 16 : 32) + (lane & 15);
+        [[maybe_unused]] const int wn1 = wn0 + (FuseHC ? 32 : 16);
 
         #pragma unroll
         for (int ks = 0; ks < 32; ks += 16) {
 #if defined(__gfx1201__) || defined(__gfx1200__)
             const int kh = ks + ((lane >> 4) << 3);
             const half8 a0 = *reinterpret_cast<const half8*>(&s_A[wm0][kh]);
-            const half8 a1 = *reinterpret_cast<const half8*>(&s_A[wm1][kh]);
             const half8 b0 = *reinterpret_cast<const half8*>(&s_B[wn0][kh]);
             const half8 b1 = *reinterpret_cast<const half8*>(&s_B[wn1][kh]);
             c00 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b0, c00);
             c01 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b1, c01);
-            c10 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b0, c10);
-            c11 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b1, c11);
+            if constexpr (FuseHC) {
+                const half8 b2 = *reinterpret_cast<const half8*>(&s_B[wn0 + 64][kh]);
+                const half8 b3 = *reinterpret_cast<const half8*>(&s_B[wn0 + 96][kh]);
+                c10 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b2, c10);
+                c11 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b3, c11);
+            } else {
+                const half8 a1 = *reinterpret_cast<const half8*>(&s_A[wm1][kh]);
+                c10 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b0, c10);
+                c11 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b1, c11);
+            }
 #elif defined(__gfx1151__) || defined(__gfx1100__)
             const half16 a0 = load_h16(&s_A[wm0][ks]);
-            const half16 a1 = load_h16(&s_A[wm1][ks]);
             const half16 b0 = load_h16(&s_B[wn0][ks]);
             const half16 b1 = load_h16(&s_B[wn1][ks]);
             c00 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, c00);
             c01 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b1, c01);
-            c10 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, c10);
-            c11 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, c11);
+            if constexpr (FuseHC) {
+                const half16 b2 = load_h16(&s_B[wn0 + 64][ks]);
+                const half16 b3 = load_h16(&s_B[wn0 + 96][ks]);
+                c10 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b2, c10);
+                c11 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b3, c11);
+            } else {
+                const half16 a1 = load_h16(&s_A[wm1][ks]);
+                c10 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, c10);
+                c11 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, c11);
+            }
 #endif
         }
         __syncthreads();
@@ -524,6 +540,30 @@ __global__ void gemm_wmma_64x128x32_v5_kernel(
             store_wmma_v5_tile<WMode>(next, s_A, s_B, load_r, load_c);
             __syncthreads();
         }
+    }
+
+    if constexpr (FuseHC) {
+        // One wave owns all four gates. Preserve gr_pre_gated_batch_kernel's
+        // stream order and FP32 sigmoid, without materializing the gate matrix.
+        const int col = n0 / 4 + wave_n * 16 + (lane & 15);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+            const int row = m0 + wave_m * 16 + ((lane >> 4) << 3) + i;
+#else
+            const int row = m0 + wave_m * 16 + i * 2 + (lane >> 4);
+#endif
+            if (row < T) {
+                const auto* x = xn + size_t(row) * 8192 + col;
+                float sum = 0.0f;
+                sum += x[0] * sigmoid_f(c00[i]);
+                sum += x[2048] * sigmoid_f(c01[i]);
+                sum += x[4096] * sigmoid_f(c10[i]);
+                sum += x[6144] * sigmoid_f(c11[i]);
+                Y[size_t(row) * 2048 + col] = sum * 0.25f;
+            }
+        }
+        return;
     }
 
     const int col0 = n0 + wave_n * 32 + (lane & 15);
@@ -545,6 +585,19 @@ __global__ void gemm_wmma_64x128x32_v5_kernel(
             if (col1 < N) Y[static_cast<size_t>(r1) * N + col1] = c11[i];
         }
     }
+}
+
+template <int WMode>
+__global__ void gemm_wmma_64x128x32_v5_kernel(
+    const void* __restrict__ W,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    int T, int N, int K) {
+    gemm_v5_tile<WMode, false>(W, X, Y, T, N, K, nullptr);
+}
+
+__global__ void mix_hc_up_gr_kernel(const float* W, const float* lo, const float* xn, float* mixed, int T) {
+    gemm_v5_tile<0, true>(W, lo, mixed, T, 8192, 256, xn);
 }
 
 // ---- 8-Token Register-Tiled Quantized GEMM: Y[T, N] = X[T, K] * W[N, K]^T ----
@@ -3487,6 +3540,12 @@ static void dispatch_exact_t_gemm(TensorType type, const void* W, const float* X
         hipLaunchKernelGGL((gemm_f32_small_n_t_kernel<kT>), dim3(N), dim3(256), 0, stream,
                            static_cast<const float*>(W), X, Y, N, K);
     }
+}
+
+void launch_mix_hc_up_gr(const float* w, const float* lo, const float* xn, float* mixed,
+                         int T, hipStream_t stream) {
+    hipLaunchKernelGGL(mix_hc_up_gr_kernel, dim3(64, (T + 63) / 64), dim3(256), 0, stream,
+                       w, lo, xn, mixed, T);
 }
 
 void launch_gemm(TensorType type, const void* W, const float* X, float* Y, int T, int N, int K, hipStream_t stream) {

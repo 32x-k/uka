@@ -172,7 +172,7 @@ bool UkaEngine::ensure_prefill_scratch(int max_T, std::string& err) {
         return e && e[0] == '1' && e[1] == '\0';
     }();
 
-    hipSetDevice(rt_.primary().id);
+    if (!gpu_status(hipSetDevice(rt_.primary().id), err)) return false;
     auto alloc_tmp = [&](auto*& p, size_t cnt) -> bool {
         return alloc_vram(p, cnt, S.vram, err);
     };
@@ -255,10 +255,16 @@ bool UkaEngine::ensure_prefill_scratch(int max_T, std::string& err) {
     // Shared pinned exchange buffer for batched MoE (X_fp16, cold_out_fp16, router ids/weights, cold metadata)
     const size_t pf_shared_bytes = 288 * 1024 * 1024; // ~272 MiB for up to T=4096 chunk
     if (!S.shared.alloc(pf_shared_bytes, err)) { free_prefill_scratch(); return false; }
-    hipHostGetDevicePointer(&S.pfs_d0, S.shared.host_ptr, 0);
+    if (!gpu_status(hipHostGetDevicePointer(&S.pfs_d0, S.shared.host_ptr, 0), err)) {
+        free_prefill_scratch();
+        return false;
+    }
     if (rt_.has_helper()) {
-        hipSetDevice(rt_.helper().id);
-        hipHostGetDevicePointer(&S.pfs_d1, S.shared.host_ptr, 0);
+        if (!gpu_status(hipSetDevice(rt_.helper().id), err) ||
+            !gpu_status(hipHostGetDevicePointer(&S.pfs_d1, S.shared.host_ptr, 0), err)) {
+            free_prefill_scratch();
+            return false;
+        }
         if (hipMalloc(&S.c_inter, max_pairs * FFN * sizeof(float)) != hipSuccess ||
             hipMalloc(&S.c_out_f32, size_t(max_T) * H * sizeof(float)) != hipSuccess) {
             hipSetDevice(rt_.primary().id);
@@ -270,7 +276,10 @@ bool UkaEngine::ensure_prefill_scratch(int max_T, std::string& err) {
         alloc_fill_memset(S.c_out_f32, size_t(max_T) * H * sizeof(float), "c_out");
         alloc_log(S.c_inter, max_pairs * FFN * sizeof(float), "c_inter");
         alloc_log(S.c_out_f32, size_t(max_T) * H * sizeof(float), "c_out_f32");
-        hipSetDevice(rt_.primary().id);
+        if (!gpu_status(hipSetDevice(rt_.primary().id), err)) {
+            free_prefill_scratch();
+            return false;
+        }
     }
     S.max_T = max_T;
     S.has_dflash = want_dflash;

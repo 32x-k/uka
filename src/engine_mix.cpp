@@ -24,6 +24,11 @@ extern const char uka_mix_code_object[];
 
 namespace uka::mix {
 
+Runtime::Runtime() : int8_wmma([] {
+    const char* opt = std::getenv("UKA_INT8_WMMA_PREFILL");
+    return opt && std::strcmp(opt, "1") == 0;
+}()) {}
+
 Runtime::~Runtime() {
     if (module_) hipModuleUnload(module_);
 }
@@ -46,7 +51,10 @@ bool Runtime::init(unsigned max_cols, unsigned hidden, unsigned ffn, unsigned to
         !load(i8_m1_r2_, "mix_i8_g128_gemv_wave32_m1r2u4") ||
         !load(i8_m1_multi_, "mix_i8_g128_gemv_wave32_m1multi") ||
         !load(embed_, "mix_embed") || !load(routed_, "mix_routed_project") ||
-        !load(swiglu_, "mix_routed_swiglu") || !load(reduce_, "mix_routed_reduce")) return false;
+        !load(g4_, "mix_i8_g4") || !load(g4_multi_, "mix_i8_g4_multi") ||
+        !load(g4_down_, "mix_i8_g4_down") ||
+        !load(g4_tile_, "mix_i8_tile4_g4") || !load(swiglu_, "mix_swiglu_fwht") ||
+        !load(swiglu_half_, "mix_swiglu_fwht_half") || !load(reduce_, "mix_routed_reduce")) return false;
     for (unsigned bits = 2; bits <= 6; ++bits) {
         const auto name = "mix_mad1_iqr_gemv_wave32_batch_u" + std::to_string(bits);
         if (!load(mad1_[bits - 2], name.c_str())) return false;
@@ -55,9 +63,10 @@ bool Runtime::init(unsigned max_cols, unsigned hidden, unsigned ffn, unsigned to
     moe_batch_ = max_batch;
 
     using engine_detail::alloc_vram;
-    if (const char* opt = std::getenv("UKA_INT8_WMMA_PREFILL"); opt && std::strcmp(opt, "1") == 0) {
+    if (int8_wmma) {
         const size_t elements = size_t(max_cols) * projection_batch_;
         if (!load(i8_quant_, "mix_i8_prefill_quant") || !load(i8_wmma_, "mix_i8_prefill_wmma") ||
+            !load(i8_pack_, "mix_i8_pack") || !load(i8_packed_wmma_, "mix_i8_prefill_wmma_packed") ||
             !alloc_vram(i8_activation_, elements, allocations, err) ||
             !alloc_vram(i8_activation_scales_, elements / BLOCK_K, allocations, err))
             return false;
@@ -77,9 +86,12 @@ bool Runtime::init(unsigned max_cols, unsigned hidden, unsigned ffn, unsigned to
     // Reuse that allocation to bound the four-chunk working set.
     if (!alloc_vram(down_, pairs * std::max(hidden, 2 * ffn), allocations, err)) return false;
     gate_up_ = down_;
+    // Dense projections and routed MoE are serialized on the same stream.
+    // Reuse dead expert scratch for one 8 MiB pack, leaving decode weights intact.
+    if (i8_wmma_ && pairs * std::max(hidden, 2 * ffn) * sizeof(float) >= 4096u * 2048)
+        i8_packed_weights_ = reinterpret_cast<int8_t*>(down_);
     return alloc_vram(rotate_, std::max(size_t(max_cols) * projection_batch_, pairs * ffn),
-                      allocations, err) &&
-           alloc_vram(intermediate_, pairs * ffn, allocations, err);
+                      allocations, err);
 }
 
 bool Runtime::check(std::string& err) {
@@ -92,9 +104,14 @@ void Runtime::rotate(const float* x, float* y, uint64_t groups, hipStream_t stre
     launch(fwht_, (groups + 3) / 4, 1, stream, x, y, groups);
 }
 
-void Runtime::launch_project(const Matrix& m, const float* input, float* output, unsigned count,
+void Runtime::launch_project(const DenseMatrix& m, const float* input, float* output, unsigned count,
                              unsigned rows, unsigned groups, hipStream_t stream) {
-    if (m.bits == 8) {
+    if (m.g4 && count == 1 && groups == 4 && rows % 8 == 0) {
+        launch(g4_down_, rows / 8, 1, stream, input, m.codes, m.group_scale, output, rows, groups, count);
+    } else if (m.g4) {
+        launch(g4_, (rows + 3) / 4, (count + 3) / 4, stream, input, m.codes,
+               m.group_scale, output, rows, groups, count);
+    } else if (m.bits == 8) {
         if (count == 1) {
             if (groups <= 8 && rows >= 1024) {
                 launch(i8_m1_r2_, (rows + 7) / 8, 1, stream, input, m.codes,
@@ -123,14 +140,15 @@ void Runtime::launch_project(const Matrix& m, const float* input, float* output,
     }
 }
 
-void Runtime::project(const Matrix& m, const float* x, float* y, unsigned tokens,
+void Runtime::project(const DenseMatrix& m, const float* x, float* y, unsigned tokens,
                       unsigned rows, unsigned cols, hipStream_t stream, bool prefill) {
     const SharedProjection one{&m, y, rows};
     project_shared(&one, 1, x, tokens, cols, stream, prefill);
 }
 
 void Runtime::project_shared(const SharedProjection* projections, unsigned count, const float* x,
-                             unsigned tokens, unsigned cols, hipStream_t stream, bool prefill) {
+                             unsigned tokens, unsigned cols, hipStream_t stream, bool prefill,
+                             const float* swiglu_up) {
     const unsigned groups = cols / BLOCK_K;
     bool any_rotated = false;
     for (unsigned i = 0; i < count; ++i)
@@ -139,12 +157,19 @@ void Runtime::project_shared(const SharedProjection* projections, unsigned count
         const auto rows_in_batch = std::min(projection_batch_, tokens - off);
         const auto* input = x + size_t(off) * cols;
         if (any_rotated) {
-            rotate(input, rotate_, uint64_t(rows_in_batch) * groups, stream);
+            if (swiglu_up) {
+                launch(swiglu_, (cols + 511) / 512, rows_in_batch, stream, input,
+                       swiglu_up + size_t(off) * cols, rotate_, cols / 4, cols / 4);
+            } else {
+                rotate(input, rotate_, uint64_t(rows_in_batch) * groups, stream);
+            }
             input = rotate_;
         }
         bool fused_i8 = rows_in_batch == 1 && count > 1;
+        const bool g4 = projections[0].matrix->g4;
         unsigned total_rows = 0;
         for (unsigned i = 0; i < count; ++i) {
+            fused_i8 &= projections[i].matrix->g4 == g4;
             fused_i8 &= projections[i].matrix->bits == 8 && projections[i].matrix->rotated;
             total_rows += projections[i].rows;
         }
@@ -157,7 +182,7 @@ void Runtime::project_shared(const SharedProjection* projections, unsigned count
                 multi.y[i] = projections[i].y + size_t(off) * projections[i].rows;
                 multi.rows[i] = projections[i].rows;
             }
-            launch(i8_m1_multi_, (total_rows + 3) / 4, 1, stream,
+            launch(g4 ? g4_multi_ : i8_m1_multi_, (total_rows + 3) / 4, 1, stream,
                    reinterpret_cast<const float4*>(input), multi, groups, rows_in_batch);
         } else {
             const float* quantized = nullptr;
@@ -172,12 +197,19 @@ void Runtime::project_shared(const SharedProjection* projections, unsigned count
                                i8_activation_, i8_activation_scales_, total_groups);
                         quantized = projection_input;
                     }
-                    launch(i8_wmma_, (p.rows + 63) / 64, (rows_in_batch + 63) / 64, stream,
-                           i8_activation_, i8_activation_scales_, p.matrix->codes,
+                    const bool pack = i8_packed_weights_ && rows_in_batch == 1024 &&
+                        ((p.rows == 4096 && cols == 2048) || (p.rows == 2048 && cols == 4096));
+                    const auto* codes = p.matrix->codes;
+                    if (pack) {
+                        launch(i8_pack_, p.rows / 16, groups, stream, codes, i8_packed_weights_, p.rows, groups);
+                        codes = reinterpret_cast<const uint8_t*>(i8_packed_weights_);
+                    }
+                    launch(pack ? i8_packed_wmma_ : i8_wmma_, (p.rows + 63) / 64, (rows_in_batch + 63) / 64, stream,
+                           i8_activation_, i8_activation_scales_, codes,
                            p.matrix->group_scale, output, p.rows, groups, rows_in_batch);
                     if (status_ == hipSuccess) ++i8_wmma_launches_;
                 } else if (prefill && p.matrix->bits == 8 && rows_in_batch >= 16 && p.rows % 16 == 0) {
-                    launch(i8_tile4_, p.rows / 16, (rows_in_batch + 7) / 8, stream, projection_input,
+                    launch(p.matrix->g4 ? g4_tile_ : i8_tile4_, p.rows / 16, (rows_in_batch + 7) / 8, stream, projection_input,
                            p.matrix->codes, p.matrix->group_scale, output, p.rows, groups, rows_in_batch);
                 } else {
                     launch_project(*p.matrix, projection_input, output, rows_in_batch, p.rows, groups, stream);
@@ -228,8 +260,8 @@ void Runtime::moe(const Expert* experts, const float* x, const int32_t* ids, con
         };
         rotate_input(x + size_t(off) * hidden, uint64_t(count) * (hidden / BLOCK_K));
         project(2 * ffn, hidden, gate_up_, false);
-        launch(swiglu_, (ffn + 127) / 128, pairs, stream, gate_up_, intermediate_, ffn);
-        rotate_input(intermediate_, uint64_t(pairs) * (ffn / BLOCK_K));
+        launch(grouped && group_wmma_ ? swiglu_half_ : swiglu_, (ffn + 511) / 512, pairs, stream,
+               gate_up_, gate_up_ + ffn, rotate_, ffn / 4, ffn / 2);
         project(hidden, ffn, down_, true);
         launch(reduce_, (hidden + 127) / 128, count, stream, down_, weights + size_t(off) * top_k,
                shared + size_t(off) * hidden, hidden, top_k);
@@ -403,7 +435,7 @@ PackedMatrix layout_matrix(const MixReader& reader, const MixEntry& e, size_t& s
 }
 
 void pack_matrix(const MixReader& reader, const MixEntry& e, const PackedMatrix& layout,
-                 uint8_t* buffer, unsigned workers = 1) {
+                 uint8_t* buffer, unsigned workers = 1, bool g4 = false) {
     const auto& enc = reader.encoding(e.index);
     const bool i8 = layout.matrix.bits == 8;
     for (int i = 0; i < enc.n_planes; ++i) {
@@ -425,7 +457,9 @@ void pack_matrix(const MixReader& reader, const MixEntry& e, const PackedMatrix&
                     throw MixError("invalid MIX1 scale in " + std::string(e.name));
             }
         }
-        if (!i8 && i == 0) {
+        if (g4 && i == 0) {
+            repack_i8_g4(bytes, {buffer + layout.offsets[i], bytes.size()});
+        } else if (!i8 && i == 0) {
             auto tile = repack_mad1_to_iqr_tile(bytes, e.rows, e.cols, layout.matrix.bits, workers);
             std::memcpy(buffer + layout.offsets[i], tile.bytes().data(), tile.bytes().size());
         } else {
@@ -722,10 +756,15 @@ bool UkaEngine::upload_mix_tensor(const std::string& name, DeviceTensor& dst, st
         size_t bytes = 0;
         const auto layout = layout_matrix(reader, *e, bytes);
         std::vector<uint8_t> packed(bytes);
-        pack_matrix(reader, *e, layout, packed.data(), 8);
+        // WMMA consumes the original row layout (and stages its own tiles).
+        // Transpose only codes, leaving each four-group BF16 scale tuple intact.
+        const bool g4 = !mix_->int8_wmma && layout.matrix.bits == 8 && e->cols % 512 == 0 &&
+            (head || name.ends_with("attn_qkv.weight") || name.ends_with("attn_gate.weight") ||
+             name.ends_with("ffn_down_shexp.weight"));
+        pack_matrix(reader, *e, layout, packed.data(), 8, g4);
         void* dev = nullptr;
         if (!upload_bytes(packed.data(), packed.size(), dev, vram_allocs_, err)) return false;
-        mix_->projections.push_back({device_matrix(reader, *e, layout, static_cast<const uint8_t*>(dev)),
+        mix_->projections.push_back({{device_matrix(reader, *e, layout, static_cast<const uint8_t*>(dev)), g4},
                                      mix_.get(), uint32_t(e->rows), uint32_t(e->cols)});
         dst.ptr = &mix_->projections.back();
         dst.type = TensorType::MIX1;

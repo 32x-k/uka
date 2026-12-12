@@ -54,6 +54,7 @@ void UkaEngine::destroy_graphs() {
         mix_token_graph_ = nullptr;
     }
     mix_token_graph_parity_ = -1;
+    mix_single_ib_ = false;
     for (auto& g : pre_sparse_graphs_) {
         if (g) hipGraphExecDestroy(g);
     }
@@ -130,6 +131,10 @@ void UkaEngine::save_hot_profile() const {
 }
 
 void UkaEngine::unload() {
+    if (mix_input_busy_) {
+        hipSetDevice(rt_.primary().id);
+        hipStreamSynchronize(rt_.primary_stream());
+    }
     if (twx_recall_total_) {
         std::fprintf(stderr, "[uka] Twindex middle Top-K recall: %llu/%llu (%.2f%%), Top-1 agreement: %llu/%llu (%.2f%%)\n",
                      (unsigned long long)twx_recall_hits_, (unsigned long long)twx_recall_total_,
@@ -286,6 +291,7 @@ void UkaEngine::unload() {
     native_head_.close();
     model_.close();
     rt_.shutdown();
+    mix_input_busy_ = false;
 }
 
 void UkaEngine::note_ngram_tokens(const int32_t* tokens, size_t count) {

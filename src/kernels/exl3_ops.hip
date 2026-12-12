@@ -4484,7 +4484,14 @@ hipError_t launch_exl3_moe_meta_build(
 // inside capture (or after pointers were baked into captured kernels) would
 // leave graphs replaying into a stale/moved allocation.
 void exl3_moe_reserve(size_t floats) { (void)moe_buffer(floats); }
-void exl3_moe_reserve2(size_t floats) { (void)moe_buffer2(floats); }
+hipError_t exl3_moe_reserve2(size_t floats) {
+  if (!moe_buffer2(floats)) return hipErrorMemoryAllocation;
+  // A native helper can first enter the persistent path during tree capture.
+  // Its queue needs a synchronous, one-time zero before recording begins.
+  if (grouped_moe_persistent_enabled(true) && !moe_persistent_queue())
+    return hipErrorMemoryAllocation;
+  return hipSuccess;
+}
 
 // Fused LM-head + exact argmax (greedy): the logits are never materialized.
 // Emits per-(128-col tile, token) (value, index) partials from the fused<>

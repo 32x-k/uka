@@ -181,6 +181,38 @@ void test_template(uint32_t arch) {
   require(rejected, "HCQ grid patch accepted a zero dimension");
 }
 
+void test_long_chain() {
+  for (size_t n : {255u, 256u, 257u, 1358u}) {
+    std::vector<hcq::TemplateStep> steps(n, test_step(0));
+    hcq::TemplateImage image(120001, steps);
+    require(image.dword_count() == n * 48 + 10, "long chain length");
+    std::vector<uint32_t> ib(image.dword_count() + 1, 0xdeadbeef);
+    image.materialize(ib, std::vector<uint64_t>(n, steps.front().entry), 4096, 8192);
+    auto expected = ib;
+    expected[(n - 1) * 48 + hcq::signal_value_dword] = 42;
+    image.patch_completion(ib, 42);
+    require(expected == ib, "completion crossed packet boundary");
+    std::vector<std::byte> args(image.kernarg_bytes());
+    std::array<uint64_t, 4> words{1, 2, 3, 4};
+    image.patch_arguments(args, n - 1, words);
+    require(!std::memcmp(args.data() + args.size() - sizeof(words), words.data(),
+                         sizeof(words)), "last argument offset");
+    try {
+      image.patch_arguments(args, n, words);
+      require(false, "accepted out-of-range step");
+    } catch (const std::out_of_range &) {}
+  }
+  for (bool oversized_ib : {true, false}) {
+    auto step = test_step(0);
+    if (!oversized_ib) step.kernarg_alignment = 4096;
+    try {
+      hcq::TemplateImage image(120001, std::vector<hcq::TemplateStep>(
+          oversized_ib ? hcq::max_steps + 1 : 1358, step));
+      require(false, "accepted oversized HCQ allocation");
+    } catch (const std::invalid_argument &) {}
+  }
+}
+
 void test_architecture_templates() {
   const auto steps = test_steps();
   hcq::TemplateImage gfx1151(110501, steps), gfx1201(120001, steps);
@@ -201,6 +233,7 @@ void test_architecture_templates() {
 
 int main() try {
   test_generation_slots();
+  test_long_chain();
   test_template(110501);
   test_template(120001);
   test_architecture_templates();

@@ -292,14 +292,7 @@ __device__ __forceinline__ void mad1_batch(
 
 using Half4 = _Float16 __attribute__((ext_vector_type(4)));
 
-template<class T>
-__device__ __forceinline__ void rotate128(const float4* input, T* output, uint64_t blocks) {
-    const size_t block = wave_index();
-    if (block >= blocks)
-        return;
-
-    const size_t index = block * wave + lane_id();
-    const float4 v = input[index];
+__device__ __forceinline__ float4 butterfly128(float4 v) {
     const float a = v.x + v.y, b = v.x - v.y;
     const float c = v.z + v.w, d = v.z - v.w;
     float4 transformed{a + c, b + d, a - c, b - d};
@@ -317,6 +310,17 @@ __device__ __forceinline__ void rotate128(const float4* input, T* output, uint64
             transformed = {transformed.x + peer.x, transformed.y + peer.y,
                            transformed.z + peer.z, transformed.w + peer.w};
     }
+    return transformed;
+}
+
+template<class T>
+__device__ __forceinline__ void rotate128(const float4* input, T* output, uint64_t blocks) {
+    const size_t block = wave_index();
+    if (block >= blocks)
+        return;
+
+    const size_t index = block * wave + lane_id();
+    const float4 transformed = butterfly128(input[index]);
     if constexpr (sizeof(T) == sizeof(float4)) output[index] = transformed;
     else output[index] = Half4{_Float16(transformed.x), _Float16(transformed.y),
                                _Float16(transformed.z), _Float16(transformed.w)};
@@ -332,6 +336,31 @@ void fwht128_wave32(const float4* input, float4* output, uint64_t blocks) {
 extern "C" __global__ __launch_bounds__(threads)
 void fwht128_wave32_half(const float4* input, Half4* output, uint64_t blocks) {
     rotate128(input, output, blocks);
+}
+
+// Gate and up are separate for shared experts, interleaved by row for routed experts.
+template<class T>
+__device__ __forceinline__ void swiglu_rotate(const float4* gate, const float4* up, T* out,
+                                              unsigned width, unsigned stride) {
+    const unsigned i = blockIdx.x * threads + threadIdx.x;
+    if (i >= width) return;
+    const size_t j = size_t(blockIdx.y) * stride + i;
+    const float4 g = gate[j], u = up[j];
+    auto act = [](float x, float y) { return (x / (1.0f + expf(-x))) * y; };
+    const float4 v = butterfly128({act(g.x, u.x), act(g.y, u.y), act(g.z, u.z), act(g.w, u.w)});
+    const size_t dest = size_t(blockIdx.y) * width + i;
+    if constexpr (sizeof(T) == sizeof(float4)) out[dest] = v;
+    else out[dest] = Half4{_Float16(v.x), _Float16(v.y), _Float16(v.z), _Float16(v.w)};
+}
+
+extern "C" __global__ __launch_bounds__(threads)
+void mix_swiglu_fwht(const float4* gate, const float4* up, float4* out, unsigned width, unsigned stride) {
+    swiglu_rotate(gate, up, out, width, stride);
+}
+
+extern "C" __global__ __launch_bounds__(threads)
+void mix_swiglu_fwht_half(const float4* gate, const float4* up, Half4* out, unsigned width, unsigned stride) {
+    swiglu_rotate(gate, up, out, width, stride);
 }
 
 // The single-token entry points use the original grid and argument layout.
@@ -369,6 +398,82 @@ MIX_MAD1_KERNEL(4)
 MIX_MAD1_KERNEL(5)
 MIX_MAD1_KERNEL(6)
 #undef MIX_MAD1_KERNEL
+
+// Four consecutive groups share one aligned vector per lane. Keep the
+// original per-lane FMA order, including for speculative verification.
+template<unsigned M>
+__device__ __forceinline__ void i8_g4(const float4* x, const uint4* codes, const uint16_t* scales,
+                                       float* y, unsigned rows, unsigned groups, unsigned batch, unsigned row) {
+    if (row >= rows) return;
+    const unsigned first = M <= 2 ? 0 : blockIdx.y * M;
+    float acc[M]{};
+    for (unsigned g = 0; g < groups; g += 4) {
+        const size_t index = size_t(row) * groups + g;
+        const uint4 v = codes[index / 4 * wave + lane_id()];
+        const unsigned words[] = {v.x, v.y, v.z, v.w};
+        const ushort4 raw = reinterpret_cast<const ushort4*>(scales)[index / 4];
+        const uint16_t scale[] = {raw.x, raw.y, raw.z, raw.w};
+        #pragma unroll
+        for (unsigned u = 0; u < 4; ++u) {
+            const unsigned w = words[u];
+            const float s = bf16(scale[u]);
+            #pragma unroll
+            for (unsigned m = 0; m < M; ++m) {
+                if (first + m >= batch) continue;
+                const float4 a = x[(size_t(first + m) * groups + g + u) * wave + lane_id()];
+                float z = fmaf(int8_t(w) * s, a.x, acc[m]);
+                z = fmaf(int8_t(w >> 8) * s, a.y, z);
+                z = fmaf(int8_t(w >> 16) * s, a.z, z);
+                acc[m] = fmaf(int8_t(w >> 24) * s, a.w, z);
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned m = 0; m < M; ++m) {
+        const float value = sum_wave(acc[m]);
+        if (!lane_id() && first + m < batch) y[size_t(first + m) * rows + row] = value;
+    }
+}
+
+extern "C" __global__ __launch_bounds__(threads)
+void mix_i8_g4(const float4* x, const uint4* codes, const uint16_t* scales,
+               float* y, unsigned rows, unsigned groups, unsigned batch) {
+    if (batch == 1) i8_g4<1>(x, codes, scales, y, rows, groups, 1, wave_index());
+    else if (batch == 2 && groups == 4) i8_g4<2>(x, codes, scales, y, rows, 4, 2, wave_index());
+    else if (batch == 2 && groups == 16) i8_g4<2>(x, codes, scales, y, rows, 16, 2, wave_index());
+    else i8_g4<4>(x, codes, scales, y, rows, groups, batch, wave_index());
+}
+
+// Shared down has exactly four groups and rows divisible by eight.
+// Reuse the input across two rows per wave.
+extern "C" __global__ __launch_bounds__(threads)
+void mix_i8_g4_down(const float4* x, const uint4* codes, const ushort4* scales,
+                    float* y, unsigned rows, unsigned, unsigned) {
+    const unsigned row = wave_index() * 2;
+    const unsigned lane = lane_id();
+    float acc[2]{};
+    #pragma unroll
+    for (unsigned i = 0; i < 2; ++i) {
+        const uint4 v = codes[(row + i) * wave + lane];
+        const ushort4 raw = scales[row + i];
+        const unsigned w[] = {v.x, v.y, v.z, v.w};
+        const uint16_t scale[] = {raw.x, raw.y, raw.z, raw.w};
+        #pragma unroll
+        for (unsigned u = 0; u < 4; ++u) {
+            const float4 a = x[u * wave + lane];
+            const float s = bf16(scale[u]);
+            float z = fmaf(int8_t(w[u]) * s, a.x, acc[i]);
+            z = fmaf(int8_t(w[u] >> 8) * s, a.y, z);
+            z = fmaf(int8_t(w[u] >> 16) * s, a.z, z);
+            acc[i] = fmaf(int8_t(w[u] >> 24) * s, a.w, z);
+        }
+    }
+    #pragma unroll
+    for (unsigned i = 0; i < 2; ++i) {
+        const float value = sum_wave(acc[i]);
+        if (!lane && row < rows) y[row + i] = value;
+    }
+}
 
 // A wave reuses each packed i8 word and scale for up to four activations.
 template<unsigned BatchTile, bool Indexed = false>
@@ -451,8 +556,24 @@ void mix_i8_prefill_quant(const float4* x, int8_t* codes, float* scales, uint64_
     __builtin_memcpy(codes + group * BLOCK_K + lane * sizeof(packed), packed, sizeof(packed));
 }
 
+// [group][K16][N16][lane][8 bytes]. Each wave can fetch a complete
+// weight fragment directly. The packed path requires rows divisible by 64.
 extern "C" __global__ __launch_bounds__(threads)
-void mix_i8_prefill_wmma(const int8_t* activations, const float* activation_scales,
+void mix_i8_pack(const int8_t* weights, int8_t* packed, unsigned rows, unsigned groups) {
+    __shared__ uint4 tile[16][9];
+    const unsigned t = threadIdx.x, g = blockIdx.y, n = blockIdx.x * 16;
+    tile[t / 8][t % 8] = reinterpret_cast<const uint4*>(weights)[((n + t / 8) * groups + g) * 8 + t % 8];
+    __syncthreads();
+    #pragma unroll
+    for (unsigned h = 0; h < 2; ++h) {
+        const unsigned i = t + h * threads;
+        const unsigned offset = ((g * 8 + i / wave) * rows + n) * 2 + i % wave;
+        reinterpret_cast<uint2*>(packed)[offset] = reinterpret_cast<uint2*>(&tile[i % 16][i / wave])[i / 16 % 2];
+    }
+}
+
+template<bool Packed>
+__device__ __forceinline__ void i8_prefill_wmma(const int8_t* activations, const float* activation_scales,
                          const int8_t* weights, const uint16_t* weight_scales,
                          float* out, unsigned rows, unsigned groups, unsigned batch) {
     using PackedI8 = int __attribute__((ext_vector_type(2)));
@@ -460,7 +581,7 @@ void mix_i8_prefill_wmma(const int8_t* activations, const float* activation_scal
     static_assert(BLOCK_K % 16 == 0 && BLOCK_K * 128 * 128 <= INT32_MAX);
     // Four waves cover 64x64. Coalesced 16-byte loads feed both
     // consumers of each panel. The XOR swizzle distributes K across LDS.
-    __shared__ uint4 panels[2][64][8];
+    __shared__ uint4 panels[Packed ? 1 : 2][64][8];
     const unsigned tile_n = blockIdx.x * 64;
     const unsigned tile_m = blockIdx.y * 64;
     const unsigned lane = lane_id(), half = lane / 16;
@@ -475,9 +596,11 @@ void mix_i8_prefill_wmma(const int8_t* activations, const float* activation_scal
         for (unsigned r = 0; r < 4; ++r) {
             const unsigned i = threadIdx.x / 8 + r * 16;
             const size_t ag = size_t(min(tile_m + i, batch - 1)) * groups + g;
-            const size_t bg = size_t(min(tile_n + i, rows - 1)) * groups + g;
             panels[0][i][c ^ (i & 7)] = reinterpret_cast<const uint4*>(activations)[ag * 8 + c];
-            panels[1][i][c ^ (i & 7)] = reinterpret_cast<const uint4*>(weights)[bg * 8 + c];
+            if constexpr (!Packed) {
+                const size_t bg = size_t(min(tile_n + i, rows - 1)) * groups + g;
+                panels[1][i][c ^ (i & 7)] = reinterpret_cast<const uint4*>(weights)[bg * 8 + c];
+            }
         }
         __syncthreads();
         AccI32 partial[2][2]{};
@@ -489,7 +612,12 @@ void mix_i8_prefill_wmma(const int8_t* activations, const float* activation_scal
                 const unsigned r = (lane & 15) + i * 16;
                 const unsigned j = k ^ (lane & 7);
                 __builtin_memcpy(&av[i], reinterpret_cast<const char*>(&panels[0][m + r][j]) + half * 8, 8);
-                __builtin_memcpy(&bv[i], reinterpret_cast<const char*>(&panels[1][n + r][j]) + half * 8, 8);
+                if constexpr (Packed) {
+                    const unsigned panel = (g * 8 + k) * (rows / 16) + (tile_n + n) / 16 + i;
+                    __builtin_memcpy(&bv[i], weights + (panel * wave + lane) * 8, 8);
+                } else {
+                    __builtin_memcpy(&bv[i], reinterpret_cast<const char*>(&panels[1][n + r][j]) + half * 8, 8);
+                }
             }
             #pragma unroll
             for (unsigned i = 0; i < 2; ++i)
@@ -526,6 +654,20 @@ void mix_i8_prefill_wmma(const int8_t* activations, const float* activation_scal
 }
 
 extern "C" __global__ __launch_bounds__(threads)
+void mix_i8_prefill_wmma(const int8_t* activations, const float* activation_scales,
+                         const int8_t* weights, const uint16_t* weight_scales,
+                         float* out, unsigned rows, unsigned groups, unsigned batch) {
+    i8_prefill_wmma<false>(activations, activation_scales, weights, weight_scales, out, rows, groups, batch);
+}
+
+extern "C" __global__ __launch_bounds__(threads)
+void mix_i8_prefill_wmma_packed(const int8_t* activations, const float* activation_scales,
+                         const int8_t* weights, const uint16_t* weight_scales,
+                         float* out, unsigned rows, unsigned groups, unsigned batch) {
+    i8_prefill_wmma<true>(activations, activation_scales, weights, weight_scales, out, rows, groups, batch);
+}
+
+extern "C" __global__ __launch_bounds__(threads)
 void mix_i8_g128_gemv_wave32(const float4* x, const int8_t* codes, const uint16_t* scales,
                              float* y, unsigned rows, unsigned groups, unsigned batch) {
     i8_gemv<4>(x, codes, scales, y, rows, groups, batch, blockIdx.y);
@@ -545,7 +687,7 @@ void mix_i8_g128_gemv_wave32_t8(const float4* x, const int8_t* codes, const uint
 }
 // Keep the original lane's four FMAs and reduction tree. Each wave now
 // reuses a token vector across R rows and a decoded weight across 8 tokens.
-template<unsigned R, bool Indexed = false>
+template<unsigned R, bool Indexed = false, bool G4 = false>
 __device__ __forceinline__ void i8_tile(const float4* __restrict__ x,
         const int8_t* __restrict__ codes, const uint16_t* __restrict__ scales,
         float* __restrict__ y, unsigned rows, unsigned groups, unsigned batch,
@@ -559,24 +701,36 @@ __device__ __forceinline__ void i8_tile(const float4* __restrict__ x,
     for (unsigned m = 0; m < M; ++m)
         indices[m] = Indexed ? pairs[m] / divisor : min(first + m, batch - 1);
     float acc[R][M]{};
-    for (unsigned g = 0; g < groups; ++g) {
-        float4 a[M];
-        #pragma unroll
-        for (unsigned m = 0; m < M; ++m)
-            a[m] = x[size_t(indices[m]) * stride + g * wave + lane_id()];
-        #pragma unroll
-        for (unsigned r = 0; r < R; ++r) {
-            const size_t group = size_t(row + r) * groups + g;
-            const unsigned w = reinterpret_cast<const unsigned*>(codes)[group * wave + lane_id()];
-            const float s = bf16(scales[group]);
-            const float u = int8_t(w) * s, v = int8_t(w >> 8) * s;
-            const float p = int8_t(w >> 16) * s, q = int8_t(w >> 24) * s;
+    constexpr unsigned step = G4 ? 4 : 1;
+    for (unsigned base = 0; base < groups; base += step) {
+        using Words = unsigned __attribute__((ext_vector_type(4)));
+        Words packed[R];
+        if constexpr (G4) {
             #pragma unroll
-            for (unsigned m = 0; m < M; ++m) {
-                float z = fmaf(u, a[m].x, acc[r][m]);
-                z = fmaf(v, a[m].y, z);
-                z = fmaf(p, a[m].z, z);
-                acc[r][m] = fmaf(q, a[m].w, z);
+            for (unsigned r = 0; r < R; ++r)
+                packed[r] = reinterpret_cast<const Words*>(codes)[((row + r) * groups + base) / 4 * wave + lane_id()];
+        }
+        #pragma unroll
+        for (unsigned j = 0; j < step; ++j) {
+            const unsigned g = base + j;
+            float4 a[M];
+            #pragma unroll
+            for (unsigned m = 0; m < M; ++m)
+                a[m] = x[size_t(indices[m]) * stride + g * wave + lane_id()];
+            #pragma unroll
+            for (unsigned r = 0; r < R; ++r) {
+                const size_t group = size_t(row + r) * groups + g;
+                const unsigned w = G4 ? packed[r][j] : reinterpret_cast<const unsigned*>(codes)[group * wave + lane_id()];
+                const float s = bf16(scales[group]);
+                const float u = int8_t(w) * s, v = int8_t(w >> 8) * s;
+                const float p = int8_t(w >> 16) * s, q = int8_t(w >> 24) * s;
+                #pragma unroll
+                for (unsigned m = 0; m < M; ++m) {
+                    float z = fmaf(u, a[m].x, acc[r][m]);
+                    z = fmaf(v, a[m].y, z);
+                    z = fmaf(p, a[m].z, z);
+                    acc[r][m] = fmaf(q, a[m].w, z);
+                }
             }
         }
     }
@@ -592,6 +746,12 @@ extern "C" __global__ __launch_bounds__(threads)
 void mix_i8_tile4(const float4* x, const int8_t* codes, const uint16_t* scales,
                   float* y, unsigned rows, unsigned groups, unsigned batch) {
     i8_tile<4>(x, codes, scales, y, rows, groups, batch);
+}
+
+extern "C" __global__ __launch_bounds__(threads)
+void mix_i8_tile4_g4(const float4* x, const int8_t* codes, const uint16_t* scales,
+                     float* y, unsigned rows, unsigned groups, unsigned batch) {
+    i8_tile<4, false, true>(x, codes, scales, y, rows, groups, batch);
 }
 
 // M=1 keeps the same per-lane group order and wave reduction as the batch
@@ -756,8 +916,9 @@ void mix_i8_g128_gemv_wave32_m1r2u4(const float4* x, const int8_t* codes, const 
 // Concatenated independent M=1 rows sharing one rotated input.  Row ownership
 // does not affect arithmetic: every selected row uses the same lane-strided
 // group order, serial FMA chain, and wave reduction as mix_i8_g128_gemv_wave32.
-extern "C" __global__ __launch_bounds__(threads)
-void mix_i8_g128_gemv_wave32_m1multi(const float4* x, I8MultiProjection projections,
+template<bool G4>
+__device__ __forceinline__
+void i8_multi(const float4* x, I8MultiProjection projections,
                                      unsigned groups, unsigned batch) {
     if (!batch)
         return;
@@ -774,6 +935,11 @@ void mix_i8_g128_gemv_wave32_m1multi(const float4* x, I8MultiProjection projecti
     }
     if (segment >= projections.count || row >= projections.rows[segment])
         return;
+    if constexpr (G4) {
+        i8_g4<1>(x, reinterpret_cast<const uint4*>(projections.codes[segment]), projections.scales[segment],
+                 projections.y[segment], projections.rows[segment], groups, 1, row);
+        return;
+    }
     const auto stride = size_t(groups) * wave;
     const auto* activation_base = x + lane_id();
     const auto* w = reinterpret_cast<const uint32_t*>(projections.codes[segment]) + size_t(row) * stride + lane_id();
@@ -818,6 +984,17 @@ void mix_i8_g128_gemv_wave32_m1multi(const float4* x, I8MultiProjection projecti
     const float result = sum_wave(accum);
     if (lane_id() == 0)
         projections.y[segment][row] = result;
+}
+
+extern "C" __global__ __launch_bounds__(threads)
+void mix_i8_g128_gemv_wave32_m1multi(const float4* x, I8MultiProjection projections,
+                                     unsigned groups, unsigned batch) {
+    i8_multi<false>(x, projections, groups, batch);
+}
+
+extern "C" __global__ __launch_bounds__(threads)
+void mix_i8_g4_multi(const float4* x, I8MultiProjection projections, unsigned groups, unsigned batch) {
+    i8_multi<true>(x, projections, groups, batch);
 }
 
 extern "C" __global__ __launch_bounds__(threads)

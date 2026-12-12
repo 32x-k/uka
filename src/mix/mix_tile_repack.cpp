@@ -9,6 +9,18 @@
 #include <thread>
 
 namespace uka::mix {
+
+void repack_i8_g4(Bytes bytes, std::span<uint8_t> out) {
+    if (bytes.size() % 512 || bytes.size() != out.size())
+        throw MixError("invalid i8 four-group code span");
+    // [row][group/4][group%4][lane][4 bytes] -> [...][lane][group%4][4 bytes]
+    for (size_t off = 0; off < bytes.size(); off += 512)
+        for (unsigned lane = 0; lane < 32; ++lane)
+            for (unsigned u = 0; u < 4; ++u)
+                std::memcpy(out.data() + off + lane * 16 + u * 4,
+                            bytes.data() + off + u * 128 + lane * 4, 4);
+}
+
 namespace {
 
 constexpr size_t columns_per_lane = BLOCK_K / IQR_LANES;

@@ -12,6 +12,20 @@
 
 namespace uka::engine_detail {
 
+// Capture and dispatch must agree for every layer. A host read cannot
+// observe router output until the recorded kernels have actually run.
+struct Exl3TreeRouting {
+    bool grouped = !std::getenv("UKA_EXL3_MOE_PERTOKEN");
+    bool device_groups = env_flag_default_on(std::getenv("UKA_EXL3_TREE_DEVICE_GROUP"));
+    bool host_observer = false;
+    bool helper = false;
+
+    bool on_device(const LayerWeights& lw) const {
+        return grouped && device_groups && !host_observer && lw.m1_experts && lw.m1_hot_slot &&
+               (helper || !lw.m1_has_cold);
+    }
+};
+
 // Signed dimensions for engine loops and kernel launch arguments.
 struct ModelGeometry {
     explicit ModelGeometry(const Qwen4ExpConfig& config) : config(config) {}
@@ -171,12 +185,13 @@ inline bool gdn_decode_fuse_io() {
     return env_flag_default_on(std::getenv("UKA_GDN_DECODE_FUSE_IO"));
 }
 
-inline void dbg_dump_r(const char* tag, int l, const char* phase, const float* R,
+inline hipError_t dbg_dump_r(const char* tag, int l, const char* phase, const float* R,
                        int n_rows, int hc_dim, hipStream_t ps) {
-    if (!std::getenv("UKA_TREE_DEBUG")) return;
+    if (!std::getenv("UKA_TREE_DEBUG")) return hipSuccess;
     std::vector<float> h(size_t(n_rows) * hc_dim);
-    hipMemcpyAsync(h.data(), R, h.size() * sizeof(float), hipMemcpyDeviceToHost, ps);
-    hipStreamSynchronize(ps);
+    auto status = hipMemcpyAsync(h.data(), R, h.size() * sizeof(float), hipMemcpyDeviceToHost, ps);
+    if (status == hipSuccess) status = hipStreamSynchronize(ps);
+    if (status != hipSuccess) return status;
     std::fprintf(stderr, "[dbg-R] %s l=%02d %s |", tag, l, phase);
     for (int r = 0; r < n_rows; ++r) {
         double s = 0;
@@ -184,6 +199,7 @@ inline void dbg_dump_r(const char* tag, int l, const char* phase, const float* R
         std::fprintf(stderr, " %.3f", s);
     }
     std::fprintf(stderr, "\n");
+    return hipSuccess;
 }
 
 } // namespace uka::engine_detail

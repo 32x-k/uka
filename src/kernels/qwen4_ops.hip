@@ -501,10 +501,8 @@ __global__ void gemv_bf16_exact_small_n_rows_kernel(const uint16_t* __restrict__
     }
 }
 
-__global__ void gemv_bf16_exact_kernel(const uint16_t* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int N, int K) {
-    const int row = blockIdx.x * kWaves + (threadIdx.x >> 5);
+__device__ __forceinline__ float bf16_exact_dot(const uint16_t* W, const float* x, int row, int K) {
     const int lane = threadIdx.x & 31;
-    if (row >= N) return;
     const int K4 = K >> 2;
     const uint16_t* r = W + static_cast<size_t>(row) * K;
     const float4* x4 = reinterpret_cast<const float4*>(x);
@@ -524,8 +522,38 @@ __global__ void gemv_bf16_exact_kernel(const uint16_t* __restrict__ W, const flo
         acc = fmaf(pair.b.z, xv1.z, acc);
         acc = fmaf(pair.b.w, xv1.w, acc);
     }
-    acc = wave32_sum(acc);
-    if (lane == 0) y[row] = acc;
+    return wave32_sum(acc);
+}
+
+__global__ void gemv_bf16_exact_kernel(const uint16_t* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int N, int K) {
+    const int row = blockIdx.x * kWaves + (threadIdx.x >> 5);
+    if (row >= N) return;
+    const float acc = bf16_exact_dot(W, x, row, K);
+    if ((threadIdx.x & 31) == 0) y[row] = acc;
+}
+
+// One wave per stream, all four waves at the same hidden coordinate.
+__global__ void mix_hc_decode_kernel(const uint16_t* W, const float* lo, const float* xn,
+                                     float* gate, float* mixed) {
+    constexpr int H = 2048;
+    __shared__ float weights[4];
+    const int stream = threadIdx.x / 32;
+    const int row = stream * H + blockIdx.x;
+    const float dot = bf16_exact_dot(W, lo, row, 256);
+    if ((threadIdx.x & 31) == 0) {
+        const float w = sigmoid_f(dot);
+        weights[stream] = w;
+        gate[row] = xn[row] * w;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        // GR contracts each multiply-add. Summing rounded gate values differs.
+        float sum = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+            sum = fmaf(xn[i * H + blockIdx.x], weights[i], sum);
+        mixed[blockIdx.x] = sum * 0.25f;
+    }
 }
 
 __global__ void hc_down_silu_inject_bf16_kernel(const uint16_t* __restrict__ Wd,
@@ -3407,6 +3435,12 @@ void launch_gemv_bf16_exact_batch(const void* W, const void* Wi, const float* x,
         if (T <= 4) launch.template operator()<4, false>(T, x, y, inject);
         else launch.template operator()<8, false>(T, x, y, inject);
     }
+}
+
+void launch_mix_hc_decode(const void* W, const float* lo, const float* xn,
+                          float* gate, float* mixed, hipStream_t stream) {
+    hipLaunchKernelGGL(mix_hc_decode_kernel, dim3(2048), dim3(128), 0, stream,
+                       static_cast<const uint16_t*>(W), lo, xn, gate, mixed);
 }
 
 void launch_gemv_bf16_exact(const void* W, const float* x, float* y, int N, int K, hipStream_t stream) {

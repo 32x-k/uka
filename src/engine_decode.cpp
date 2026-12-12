@@ -17,6 +17,9 @@
 #include <thread>
 #include <unistd.h>
 
+// Only the KFD executable supplies this opt-in for immutable executable nodes.
+extern "C" bool uka_native_fixed_ib(hipGraphExec_t) __attribute__((weak));
+
 namespace uka {
 
 using namespace engine_detail;
@@ -87,8 +90,12 @@ void UkaEngine::record_attention_input(int l, hipStream_t ps, float* residual,
             project(lw.hc_attn_down, d_xn_, d_lo_,      hc_lr,  hc_dim, ps);
             kernels::launch_gr_down_silu(d_lo_, hc_lr, hc, ps);
         }
-        project(lw.hc_attn_up,   d_lo_, d_gate_hc_, hc_dim, hc_lr,  ps);
-        kernels::launch_gr_pre_gated(d_xn_, d_gate_hc_, d_mixed_, H, hc, ps);
+        if (mix_ && lw.hc_attn_up.bf16_mirror && H == 2048 && hc == 4 && hc_lr == 256) {
+            kernels::launch_mix_hc_decode(lw.hc_attn_up.bf16_mirror, d_lo_, d_xn_, d_gate_hc_, d_mixed_, ps);
+        } else {
+            project(lw.hc_attn_up,   d_lo_, d_gate_hc_, hc_dim, hc_lr,  ps);
+            kernels::launch_gr_pre_gated(d_xn_, d_gate_hc_, d_mixed_, H, hc, ps);
+        }
         if (!fused_hc) project(lw.hc_attn_inject, d_xn_, d_inject_, hc, hc_dim, ps);
     }
 }
@@ -440,9 +447,13 @@ void UkaEngine::record_ffn_input(int l, hipStream_t ps, float* residual, bool fu
             project(lw.hc_ffn_down, d_xn_, d_lo_,      hc_lr,  hc_dim, ps);
             kernels::launch_gr_down_silu(d_lo_, hc_lr, hc, ps);
         }
-        project(lw.hc_ffn_up,   d_lo_, d_gate_hc_, hc_dim, hc_lr,  ps);
-        kernels::launch_gr_pre_gated(d_xn_, d_gate_hc_, d_mixed_, H, hc, ps,
-            fuse_activation ? d_x_fp16_ : nullptr, fuse_activation && lw.m1_has_cold ? dev0_ptr(s_x_fp16_) : nullptr);
+        if (!fuse_activation && mix_ && lw.hc_ffn_up.bf16_mirror && H == 2048 && hc == 4 && hc_lr == 256) {
+            kernels::launch_mix_hc_decode(lw.hc_ffn_up.bf16_mirror, d_lo_, d_xn_, d_gate_hc_, d_mixed_, ps);
+        } else {
+            project(lw.hc_ffn_up,   d_lo_, d_gate_hc_, hc_dim, hc_lr,  ps);
+            kernels::launch_gr_pre_gated(d_xn_, d_gate_hc_, d_mixed_, H, hc, ps,
+                fuse_activation ? d_x_fp16_ : nullptr, fuse_activation && lw.m1_has_cold ? dev0_ptr(s_x_fp16_) : nullptr);
+        }
         published_fp16 = fuse_activation;
         if (!fused_hc) project(lw.hc_ffn_inject, d_xn_, d_inject_, hc, hc_dim, ps);
     }
@@ -593,13 +604,16 @@ void UkaEngine::rebuild_mix_token_graph(hipStream_t ps) {
     if (mix_token_graph_) hipGraphExecDestroy(mix_token_graph_);
     mix_token_graph_ = nullptr;
     mix_token_graph_parity_ = -1;
+    mix_single_ib_ = false;
     const int n_layers = static_cast<int>(layers_.size());
     const char* token_graph_env = std::getenv("UKA_MIX_TOKEN_GRAPH");
     if (mix_ && device_moe_decode_ && (!token_graph_env || std::strcmp(token_graph_env, "0") != 0)) {
         hipGraph_t tg = nullptr;
         const bool native_backend = rt_.primary().name.find("native KFD") != std::string::npos;
         bool ple_xfer_graph = native_backend && !model_.config().disable_ple;
-        if (ple_xfer_graph && !ev_ple_ready_)
+        const char* d3 = std::getenv("UKA_MIX_SINGLE_IB");
+        const bool single = ple_xfer_graph && uka_native_fixed_ib && d3 && std::strcmp(d3, "1") == 0;
+        if (!single && ple_xfer_graph && !ev_ple_ready_)
             ple_xfer_graph = hipEventCreateWithFlags(&ev_ple_ready_, hipEventDisableTiming) == hipSuccess;
         if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) == hipSuccess) {
             const ModelGeometry geometry(model_.config());
@@ -607,7 +621,10 @@ void UkaEngine::rebuild_mix_token_graph(hipStream_t ps) {
             const int hc = geometry.hc_streams();
             bool ple_capture_ok = true;
             bool ple_wait_pending = ple_xfer_graph;
-            if (ple_xfer_graph) {
+            if (single) {
+                // The mapped input token is consumed before the LM head writes its successor.
+                embed_mix(dev0_ptr(s_next_tok_), 0, d_R_, 1, ps);
+            } else if (ple_xfer_graph) {
                 hipStream_t xs = rt_.primary_xfer_stream();
                 ple_capture_ok = hipMemcpyAsync(d_ple_emb_, s_ple_emb_host_, H * sizeof(float),
                                                 hipMemcpyHostToDevice, xs) == hipSuccess;
@@ -615,7 +632,12 @@ void UkaEngine::rebuild_mix_token_graph(hipStream_t ps) {
             }
             for (int l = 0; l < n_layers; ++l) {
                 if (ple_wait_pending && layers_[l].has_ple) {
-                    ple_capture_ok = ple_capture_ok && hipStreamWaitEvent(ps, ev_ple_ready_, 0) == hipSuccess;
+                    // Native graph instantiation lowers mapped copies to compute kernels.
+                    if (single)
+                        ple_capture_ok = hipMemcpyAsync(d_ple_emb_, s_ple_emb_host_, H * sizeof(float),
+                                                        hipMemcpyHostToDevice, ps) == hipSuccess;
+                    else
+                        ple_capture_ok = ple_capture_ok && hipStreamWaitEvent(ps, ev_ple_ready_, 0) == hipSuccess;
                     ple_wait_pending = false;
                 }
                 record_layer_pre(l, ps, false, false, nullptr, nullptr, nullptr, nullptr, nullptr, true);
@@ -624,11 +646,21 @@ void UkaEngine::rebuild_mix_token_graph(hipStream_t ps) {
                 kernels::launch_gr_write(d_R_, d_sh_out_, d_inject_, H, hc, ps);
             }
             record_lm_head(ps);
+            if (single)
+                ple_capture_ok = ple_capture_ok && !ple_wait_pending &&
+                    hipMemcpyAsync(s_router_history_, d_router_history_, size_t(n_layers) * 16 * sizeof(int32_t),
+                                   hipMemcpyDeviceToHost, ps) == hipSuccess;
             if (hipStreamEndCapture(ps, &tg) == hipSuccess && tg) {
                 hipGraphExec_t candidate = nullptr;
                 if (ple_capture_ok &&
                     hipGraphInstantiate(&candidate, tg, nullptr, nullptr, 0) == hipSuccess) {
+                    if (single && !uka_native_fixed_ib(candidate)) {
+                        hipGraphExecDestroy(candidate);
+                        hipGraphDestroy(tg);
+                        return;
+                    }
                     mix_token_graph_ = candidate;
+                    mix_single_ib_ = single;
                     mix_token_graph_parity_ = gdn_parity_ ? 1 : 0;
                     upload_graph_exec(mix_token_graph_, ps);
                 } else if (candidate) {
@@ -1026,6 +1058,12 @@ bool UkaEngine::forward_token_impl(int32_t token_id, int32_t& next_token, std::s
 
     if (expert_aware_) expert_pending_.clear(); // run_exl3_experts refills per layer
 
+    // One mapped generation suffices for synchronous M=1. Never recycle
+    // its position, token or PLE after an unconfirmed completion.
+    if (mix_input_busy_) {
+        err = "MIX1 input still in flight";
+        return false;
+    }
     *s_pos_ = cur_pos_;
 
     if (dfly2_exporter_ || dfly2_ckpt_.loaded) {
@@ -1047,18 +1085,21 @@ bool UkaEngine::forward_token_impl(int32_t token_id, int32_t& next_token, std::s
     const bool native_backend = rt_.primary().name.find("native KFD") != std::string::npos;
     const bool m1_graph_eligible = gpu_m1 && use_graphs && !native_backend &&
         (!m1_graph_env || std::strcmp(m1_graph_env, "0") != 0);
+    if (mix_single_ib_ && use_graphs && mix_token_graph_parity_ != m1_parity)
+        rebuild_mix_token_graph(ps);
     const bool whole_token_graph = mix_ && device_moe_decode_ && use_graphs && !prof &&
         !sparse_decode && !dfly2_exporter_ && !dfly2_ckpt_.loaded && !state_dump_enabled() &&
         !d_dflash_cap_ && mix_token_graph_ && mix_token_graph_parity_ == m1_parity;
 
+    const bool single = whole_token_graph && mix_single_ib_;
     // Precompute PLE embedding on CPU (takes ~5 us). On the native backend the
-    // whole-token graph carries a fixed-pointer copy on the independent transfer
+    // fixed IB copies on the compute queue. The original graph uses the transfer
     // queue; in eager native mode issue the same transfer now and join it just
     // before the first PLE-consuming layer. HIP keeps its original stream order.
     if (!compute_ple_host(token_id, s_ple_emb_host_, ple_prev_, err)) return false;
     bool ple_xfer_pending = false;
     if (!cfg.disable_ple) {
-        const bool ple_copy_in_graph = native_backend && whole_token_graph && ev_ple_ready_;
+        const bool ple_copy_in_graph = native_backend && whole_token_graph && (single || ev_ple_ready_);
         bool ple_copy_started = false;
         hipError_t ple_copy_status = hipSuccess;
         if (!ple_copy_in_graph && native_backend && !use_graphs) {
@@ -1080,7 +1121,9 @@ bool UkaEngine::forward_token_impl(int32_t token_id, int32_t& next_token, std::s
     }
 
     // 1. Token embedding -> R[4, 2560]
-    if (mix_) {
+    if (single) {
+        *s_next_tok_ = token_id;
+    } else if (mix_) {
         embed_mix(nullptr, token_id, d_R_, 1, ps);
     } else if (exl3_) launch_exl3_embed(static_cast<const uint16_t*>(w_token_embd_.ptr) + size_t(token_id)*H, d_R_, H, hc, ps);
     else if (w_token_embd_.type == TensorType::Q5_K) kernels::launch_embed_q5_k_to_hc(w_token_embd_.ptr, token_id, d_R_, H, hc, ps);
@@ -1323,6 +1366,10 @@ bool UkaEngine::forward_token_impl(int32_t token_id, int32_t& next_token, std::s
         hist_flush(ps);
     }
     if (whole_token_graph) {
+        if (single) {
+            mix_input_busy_ = true;
+            _mm_sfence(); // Publish write-combined mapped inputs before ringing the doorbell.
+        }
         if (!gpu_status(hipGraphLaunch(mix_token_graph_, ps), err)) return false;
     } else if (m1_graph) {
         if (!gpu_status(hipGraphLaunch(m1_primary_decode_graph_[m1_parity], ps), err)) return false;
@@ -1341,7 +1388,7 @@ bool UkaEngine::forward_token_impl(int32_t token_id, int32_t& next_token, std::s
     } else {
         record_lm_head(ps);
     }
-    if (device_moe_decode_ && !exl3_) {
+    if (!single && device_moe_decode_ && !exl3_) {
         const auto copy = hipMemcpyAsync(s_router_history_, d_router_history_,
                                          size_t(n_layers) * 16 * sizeof(int32_t),
                                          hipMemcpyDeviceToHost, ps);
@@ -1352,6 +1399,7 @@ bool UkaEngine::forward_token_impl(int32_t token_id, int32_t& next_token, std::s
         return false;
     }
     if (!gpu_status(spin_wait(ps, ev_primary_), err) || !check_mix(err)) return false;
+    mix_input_busy_ = false;
     if (gpu_m1) {
         // The LM-head wait also makes every layer's mapped router IDs visible.
         for (int l = 0; l < n_layers; ++l) {

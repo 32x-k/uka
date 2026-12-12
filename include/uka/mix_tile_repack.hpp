@@ -7,6 +7,8 @@
 
 namespace uka::mix {
 
+void repack_i8_g4(Bytes bytes, std::span<uint8_t> out);
+
 inline constexpr size_t IQR_TILE_ROWS = 16;
 inline constexpr size_t IQR_LANES = 32;
 inline constexpr size_t IQR_TILE_ALIGNMENT = 256;

@@ -19,6 +19,10 @@ void launch_gemm(
     int K,
     hipStream_t stream);
 
+// MIX1 WMMA HC up [8192,256] and four-stream gated mix [T,2048].
+void launch_mix_hc_up_gr(const float* w, const float* lo, const float* xn, float* mixed,
+                         int T, hipStream_t stream);
+
 // Batched token embedding (Q8_0) -> R[T, hc, H]
 void launch_embed_q8_0_to_hc_batch(
     const void* token_embd_q8_0,

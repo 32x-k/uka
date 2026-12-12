@@ -1860,12 +1860,13 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
             2 * size_t(32) * pairs_max * size_t(FFN),   // grouped gate/up
             size_t(32) * pairs_max * size_t(H));         // grouped down
         exl3_moe_reserve(reserve);
-        exl3_moe_reserve2(reserve);
+        if (!exl3_status(exl3_moe_reserve2(reserve), err)) return false;
         if (rt_.has_helper()) {
-            hipSetDevice(rt_.helper().id);
+            if (!exl3_status(hipSetDevice(rt_.helper().id), err)) return false;
             exl3_moe_reserve(reserve);
-            exl3_moe_reserve2(reserve);
-            hipSetDevice(rt_.primary().id);
+            const auto status = exl3_moe_reserve2(reserve);
+            const auto restore = hipSetDevice(rt_.primary().id);
+            if (!exl3_status(status, err) || !exl3_status(restore, err)) return false;
         }
     }
     // Pre-reserve the fused LM-head partial workspace BEFORE HIP graph

@@ -3,6 +3,7 @@
 // binary continues to use libamdhip64 unchanged.
 
 #include "native.hpp"
+#include "hcq_template.hpp"
 
 #include <hip/hip_runtime_api.h>
 #if defined(__x86_64__) || defined(__i386__)
@@ -199,6 +200,7 @@ struct ShimGraphExec {
     NativeQueue* hcq_queue = nullptr;
     bool hcq_attempted = false;
     bool hcq_active = false;
+    bool fixed_ib = false;
 };
 
 struct DeviceContext {
@@ -237,8 +239,9 @@ struct State {
     std::unordered_map<hipGraph_t, std::unique_ptr<ShimGraph>> graphs;
     std::unordered_map<hipGraphExec_t, std::unique_ptr<ShimGraphExec>> execs;
     std::array<StreamState, 2> default_streams;
-    bool capture_active = false;
-    hipStream_t capture_stream = nullptr;
+    // The null stream denotes a different default stream on each GPU.
+    // Keep the original owner even when capture switches devices.
+    StreamState* capture_owner = nullptr;
     const bool debug = std::getenv("UKA_NATIVE_DEBUG") != nullptr;
     uint64_t launch_count = 0;
 };
@@ -433,6 +436,11 @@ bool allocation_accessible(const AllocationRecord& record, int device) {
 
 hipError_t synchronize_unlocked(State& s) {
     std::lock_guard lock(s.mutex);
+    // This host wait drains both GPUs, including any capture participant.
+    if (s.capture_owner) {
+        s.capture_owner->capture_invalid = true;
+        return hipErrorStreamCaptureUnsupported;
+    }
     if (!valid_device_locked(s, tls_current_device))
         return fail(hipErrorInvalidDevice, "invalid current native device");
     if (!ensure_device_locked(s, tls_current_device))
@@ -529,17 +537,41 @@ StreamState& stream_state_locked(State& s, hipStream_t stream) {
 }
 
 bool capture_active_locked(const State& s) {
-    return s.capture_active;
+    return s.capture_owner != nullptr;
 }
 
 StreamState& capture_state_locked(State& s) {
-    return stream_state_locked(s, s.capture_stream);
+    return *s.capture_owner;
 }
 
 void push_capture_node_locked(State& s, std::unique_ptr<ShimGraphNode> node) {
     capture_state_locked(s).capture_nodes.push_back(node.release());
 }
 
+
+bool reject_captured_stream_locked(State& s, hipStream_t stream, const StreamState& ss) {
+    if (!capture_active_locked(s)) return false;
+    auto& capture = capture_state_locked(s);
+    if (!ss.capturing && !std::ranges::any_of(capture.capture_nodes, [&](const auto* node) {
+            return node->stream == stream && node->device == ss.device;
+        })) return false;
+    capture.capture_invalid = true;
+    return true;
+}
+
+// A captured record represents future work. Its old fence says nothing
+// about the data a host consumer would read during capture.
+bool reject_captured_event_locked(State& s, hipEvent_t event) {
+    if (!capture_active_locked(s)) return false;
+    auto& capture = capture_state_locked(s);
+    for (const auto* node : capture.capture_nodes) {
+        if (node->kind == ShimGraphNode::Kind::event_record && node->event == event) {
+            capture.capture_invalid = true;
+            return true;
+        }
+    }
+    return false;
+}
 
 uint64_t submit_kernel_with_dependency(State& s, DeviceContext& ctx, StreamState& ss,
                                        const KernelImage& image,
@@ -595,6 +627,34 @@ std::byte* cpu_pointer_locked(State& s, const void* ptr) {
 hipError_t launch_locked(State& s, const void* function, dim3 grid, dim3 block,
                          void** args, size_t shared, hipStream_t stream);
 
+bool capture_access_allowed(State& s, int device, bool synchronous,
+                            const AllocationRecord* dst, const AllocationRecord* src = nullptr) {
+    if (!synchronous && (!dst || allocation_accessible(*dst, device)) &&
+        (!src || allocation_accessible(*src, device))) return true;
+    capture_state_locked(s).capture_invalid = true;
+    return false;
+}
+
+hipError_t capture_copy_locked(State& s, hipStream_t stream, int device, bool synchronous,
+                               void* dst, const void* src, size_t bytes,
+                               const AllocationRecord* dst_record, const AllocationRecord* src_record) {
+    // A CPU mapping of visible VRAM does not imply a peer GPU mapping.
+    // Replay may turn this copy into a shader on the recording device.
+    if (!capture_access_allowed(s, device, synchronous, dst_record, src_record))
+        return fail(hipErrorStreamCaptureUnsupported, "synchronous or unmapped native graph copy");
+    auto node = std::make_unique<ShimGraphNode>();
+    if (dst_record) node->copy_allocations.push_back(dst_record->lifetime);
+    if (src_record) node->copy_allocations.push_back(src_record->lifetime);
+    node->kind = ShimGraphNode::Kind::copy;
+    node->device = device;
+    node->stream = stream;
+    node->copy_dst = dst;
+    node->copy_src = src;
+    node->copy_bytes = bytes;
+    push_capture_node_locked(s, std::move(node));
+    return hipSuccess;
+}
+
 hipError_t copy_memory_impl(State& s, void* dst, const void* src, size_t bytes,
                             hipMemcpyKind kind, hipStream_t stream, bool synchronous) {
     if (!bytes) return hipSuccess;
@@ -609,19 +669,9 @@ hipError_t copy_memory_impl(State& s, void* dst, const void* src, size_t bytes,
             (!dst_record && (kind == hipMemcpyDeviceToDevice || kind == hipMemcpyHostToDevice)) ||
             (!src_record && (kind == hipMemcpyDeviceToDevice || kind == hipMemcpyDeviceToHost)))
             return fail(hipErrorInvalidValue, "native copy outside allocation");
-        if (capture_active_locked(s)) {
-            auto node = std::make_unique<ShimGraphNode>();
-            if (dst_record) node->copy_allocations.push_back(dst_record->lifetime);
-            if (src_record) node->copy_allocations.push_back(src_record->lifetime);
-            node->kind = ShimGraphNode::Kind::copy;
-            node->device = ss.device;
-            node->stream = stream;
-            node->copy_dst = dst;
-            node->copy_src = src;
-            node->copy_bytes = bytes;
-            push_capture_node_locked(s, std::move(node));
-            return hipSuccess;
-        }
+        if (capture_active_locked(s))
+            return capture_copy_locked(s, stream, ss.device, synchronous, dst, src, bytes,
+                                       dst_record, src_record);
         auto& ctx = device_context_locked(s, ss.device);
         if (perf_enabled()) {
             ++perf().copies;
@@ -726,7 +776,7 @@ hipError_t copy_memory_impl(State& s, void* dst, const void* src, size_t bytes,
     }
 }
 
-hipError_t memset_impl(State& s, void* dst, int value, size_t bytes, hipStream_t stream) {
+hipError_t memset_impl(State& s, void* dst, int value, size_t bytes, hipStream_t stream, bool synchronous) {
     if (!bytes) return hipSuccess;
     std::lock_guard lock(s.mutex);
     try {
@@ -737,6 +787,8 @@ hipError_t memset_impl(State& s, void* dst, int value, size_t bytes, hipStream_t
         if (!record || !valid_range(record, dst, bytes))
             return fail(hipErrorInvalidValue, "native memset outside allocation");
         if (capture_active_locked(s)) {
+            if (!capture_access_allowed(s, ss.device, synchronous, record))
+                return fail(hipErrorStreamCaptureUnsupported, "synchronous or unmapped native graph memset");
             auto node = std::make_unique<ShimGraphNode>();
             node->copy_allocations.push_back(record->lifetime);
             node->kind = ShimGraphNode::Kind::memset;
@@ -896,18 +948,30 @@ struct CapturedEventFence {
 };
 using CapturedEventMap = std::unordered_map<hipEvent_t, CapturedEventFence>;
 
+// Replay bypasses submit_kernel_with_dependency. Join earlier async copies
+// on each participating stream, including helper streams and event producers.
+NativeQueue& graph_queue_locked(State& s, StreamState& ss) {
+    auto& queue = stream_queue_locked(s, ss);
+    if (ss.copy_dependency.value()) {
+        queue.submit_wait(ss.copy_dependency, kWaitTimeout);
+        ss.copy_dependency = uka::amd::NativeFence{};
+    }
+    return queue;
+}
+
 NativeQueue& graph_node_queue_locked(State& s, const ShimGraphNode& node,
-                                     hipStream_t launch_stream, NativeQueue& launch_queue) {
-    if (node.stream == launch_stream)
+                                     hipStream_t launch_stream, NativeQueue& launch_queue, int launch_queue_device) {
+    if (node.stream == launch_stream && node.device == launch_queue_device)
         return launch_queue;
     if (!node.stream) {
         auto& ss = s.default_streams[node.device];
         ss.device = node.device;
         ss.queue_index = 0;
-        return stream_queue_locked(s, ss);
+        return graph_queue_locked(s, ss);
     }
     auto& ss = stream_state_locked(s, node.stream);
-    return stream_queue_locked(s, ss);
+    if (ss.device != node.device) throw std::runtime_error("graph stream device changed");
+    return graph_queue_locked(s, ss);
 }
 
 hipError_t execute_graph_node(State& s, ShimGraphNode& node, NativeQueue& queue, int launch_device,
@@ -920,7 +984,7 @@ hipError_t execute_graph_node(State& s, ShimGraphNode& node, NativeQueue& queue,
         const auto packed = pack_kernel_arguments(*node.kernel, node.params.data(),
                                                   node.groups, node.threads, node.dynamic_lds);
         const double submit0 = perf_enabled() ? perf_now_ms() : 0.0;
-        auto& node_queue = graph_node_queue_locked(s, node, launch_stream, queue);
+        auto& node_queue = graph_node_queue_locked(s, node, launch_stream, queue, launch_device);
         // Dynamic LDS belongs to the dispatch. Copying a KernelImage here
         // would also copy the entire code object on every graph replay.
         node_queue.submit_bytes(*node.kernel, packed, node.groups, node.threads,
@@ -931,7 +995,7 @@ hipError_t execute_graph_node(State& s, ShimGraphNode& node, NativeQueue& queue,
         }
         return hipSuccess;
     }
-    auto& node_queue = graph_node_queue_locked(s, node, launch_stream, queue);
+    auto& node_queue = graph_node_queue_locked(s, node, launch_stream, queue, launch_device);
     if (node.kind == ShimGraphNode::Kind::event_record) {
         CapturedEventFence captured;
         captured.queue = &node_queue;
@@ -978,22 +1042,26 @@ std::vector<uint64_t> hcq_words_from_bytes(const std::vector<std::byte>& bytes) 
 
 bool build_hcq_batches_locked(State& s, ShimGraphExec& exec, NativeQueue& queue) {
     const char* env = std::getenv("UKA_NATIVE_HCQ");
-    if (!env || env[0] == '0') return false;
     if (exec.nodes.empty()) return false;
+    // The fixed graph opts in independently of general segmented HCQ.
+    if (env ? env[0] == '0' : !exec.fixed_ib) return false;
+    if (exec.fixed_ib && exec.nodes.size() > uka::amd::hcq::max_steps) return false;
     if (s.debug) {
-        size_t kernels = 0, copies = 0, memsets = 0;
+        size_t kernels = 0, copies = 0, memsets = 0, records = 0, waits = 0;
         for (const auto& node : exec.nodes) {
             if (node->kind == ShimGraphNode::Kind::kernel) ++kernels;
             else if (node->kind == ShimGraphNode::Kind::copy) ++copies;
-            else ++memsets;
+            else if (node->kind == ShimGraphNode::Kind::event_record) ++records;
+            else if (node->kind == ShimGraphNode::Kind::event_wait) ++waits;
+            else if (node->kind == ShimGraphNode::Kind::memset) ++memsets;
         }
-        std::fprintf(stderr, "[native-shim] graph nodes=%zu kernel=%zu copy=%zu memset=%zu\n",
-                     exec.nodes.size(), kernels, copies, memsets);
+        std::fprintf(stderr, "[native-shim] graph nodes=%zu kernel=%zu copy=%zu memset=%zu record=%zu wait=%zu\n",
+                     exec.nodes.size(), kernels, copies, memsets, records, waits);
     }
     for (const auto& node : exec.nodes)
-        if (node->kind != ShimGraphNode::Kind::kernel) return false;
+        if (node->kind != ShimGraphNode::Kind::kernel || node->device != exec.device) return false;
     try {
-        constexpr size_t max_steps = 256;
+        const size_t max_steps = exec.fixed_ib ? uka::amd::hcq::max_steps : 256;
         for (size_t begin = 0; begin < exec.nodes.size(); begin += max_steps) {
             const size_t count = std::min(max_steps, exec.nodes.size() - begin);
             ShimHcqBatch batch;
@@ -1009,14 +1077,18 @@ bool build_hcq_batches_locked(State& s, ShimGraphExec& exec, NativeQueue& queue)
                                                           node.groups, node.threads,
                                                           node.dynamic_lds);
                 auto words = hcq_words_from_bytes(packed);
-                auto image = std::make_unique<KernelImage>(*node.kernel);
-                image->lds_bytes += node.dynamic_lds;
-                batch.images.push_back(std::move(image));
-                steps.push_back({batch.images.back().get(), words, node.groups, node.threads});
+                const auto* kernel = node.kernel;
+                if (node.dynamic_lds) {
+                    auto image = std::make_unique<KernelImage>(*kernel);
+                    image->lds_bytes += node.dynamic_lds;
+                    kernel = image.get();
+                    batch.images.push_back(std::move(image));
+                }
+                steps.push_back({kernel, words, node.groups, node.threads});
                 batch.arguments.push_back(std::move(words));
                 batch.node_indices.push_back(begin + i);
             }
-            batch.chain = std::make_unique<NativeHcqChain>(queue, steps, 8);
+            batch.chain = std::make_unique<NativeHcqChain>(queue, steps, exec.fixed_ib ? 1 : 8);
             batch.updates.resize(count);
             exec.hcq_batches.push_back(std::move(batch));
         }
@@ -1036,6 +1108,12 @@ hipError_t execute_hcq_graph_locked(State& s, ShimGraphExec& exec) {
             if (perf_enabled()) {
                 ++perf().hcq_batches;
                 perf().hcq_steps += batch.node_indices.size();
+            }
+            // Fixed M=1 graphs use mapped token/position/PLE and immutable
+            // node arguments. SetParams invalidates this specialization.
+            if (exec.fixed_ib) {
+                batch.chain->replay(batch.updates, kWaitTimeout);
+                continue;
             }
             for (size_t i = 0; i < batch.node_indices.size(); ++i) {
                 auto& node = *exec.nodes[batch.node_indices[i]];
@@ -1472,6 +1550,8 @@ const char* hipGetErrorString(hipError_t error) {
     case hipErrorInvalidDeviceFunction: return "invalid device function";
     case hipErrorNotSupported: return "operation not supported by native runtime";
     case hipErrorNotReady: return "not ready";
+    case hipErrorStreamCaptureUnsupported: return "unsupported operation during capture";
+    case hipErrorCapturedEvent: return "host wait on a captured event";
     default: return "native runtime error";
     }
 }
@@ -1598,11 +1678,11 @@ hipError_t hipMemcpy2DAsync(void* dst, size_t dpitch, const void* src, size_t sp
 }
 
 hipError_t hipMemset(void* dst, int value, size_t bytes) {
-    return memset_impl(state(), dst, value, bytes, nullptr);
+    return memset_impl(state(), dst, value, bytes, nullptr, true);
 }
 
 hipError_t hipMemsetAsync(void* dst, int value, size_t bytes, hipStream_t stream) {
-    return memset_impl(state(), dst, value, bytes, stream);
+    return memset_impl(state(), dst, value, bytes, stream, false);
 }
 
 hipError_t hipStreamCreate(hipStream_t* stream) {
@@ -1628,6 +1708,7 @@ hipError_t hipStreamDestroy(hipStream_t stream) {
     std::lock_guard lock(s.mutex);
     auto it = s.streams.find(stream);
     if (it == s.streams.end()) return hipErrorInvalidResourceHandle;
+    if (reject_captured_stream_locked(s, stream, *it->second)) return hipErrorStreamCaptureUnsupported;
     try {
         const int device = it->second->device;
         if (ensure_device_locked(s, device)) {
@@ -1650,6 +1731,7 @@ hipError_t hipStreamSynchronize(hipStream_t stream) {
     std::lock_guard lock(s.mutex);
     try {
         auto& ss = stream_state_locked(s, stream);
+        if (reject_captured_stream_locked(s, stream, ss)) return hipErrorStreamCaptureUnsupported;
         if (!ensure_device_locked(s, ss.device))
             return fail(hipErrorNotInitialized, device_context_locked(s, ss.device).init_error.c_str());
         wait_idle_queue(stream_queue_locked(s, ss));
@@ -1776,6 +1858,7 @@ hipError_t hipEventQuery(hipEvent_t event) {
     std::lock_guard lock(s.mutex);
     auto it = s.events.find(event);
     if (it == s.events.end()) return hipErrorInvalidResourceHandle;
+    if (reject_captured_event_locked(s, event)) return hipErrorCapturedEvent;
     if (!it->second->recorded) return hipSuccess;
     if (perf_enabled()) ++perf().event_queries;
     if (!valid_device_locked(s, it->second->device)) return hipErrorInvalidDevice;
@@ -1794,6 +1877,7 @@ hipError_t hipEventSynchronize(hipEvent_t event) {
     std::lock_guard lock(s.mutex);
     auto it = s.events.find(event);
     if (it == s.events.end()) return hipErrorInvalidResourceHandle;
+    if (reject_captured_event_locked(s, event)) return hipErrorCapturedEvent;
     try {
         if (perf_enabled()) ++perf().event_syncs;
         if (it->second->recorded) {
@@ -1826,12 +1910,11 @@ hipError_t hipStreamBeginCapture(hipStream_t stream, hipStreamCaptureMode) {
     std::lock_guard lock(s.mutex);
     try {
         auto& ss = stream_state_locked(s, stream);
-        if (ss.capturing || s.capture_active) return hipErrorStreamCaptureIsolation;
+        if (ss.capturing || capture_active_locked(s)) return hipErrorStreamCaptureIsolation;
         ss.capturing = true;
         ss.capture_invalid = false;
         ss.capture_nodes.clear();
-        s.capture_active = true;
-        s.capture_stream = stream;
+        s.capture_owner = &ss;
         return hipSuccess;
     } catch (...) {
         return hipErrorInvalidResourceHandle;
@@ -1847,8 +1930,7 @@ hipError_t hipStreamEndCapture(hipStream_t stream, hipGraph_t* out) {
         auto& ss = stream_state_locked(s, stream);
         if (!ss.capturing) return hipErrorStreamCaptureInvalidated;
         ss.capturing = false;
-        s.capture_active = false;
-        s.capture_stream = nullptr;
+        s.capture_owner = nullptr;
         std::unordered_set<hipEvent_t> captured_records;
         for (const auto* node : ss.capture_nodes) {
             if (node->kind == ShimGraphNode::Kind::event_record)
@@ -1895,9 +1977,9 @@ void append_value(ShimGraphNode& node, const void* data, size_t bytes) {
 
 bool convert_copy_node_locked(State& s, ShimGraphNode& node) {
     if (node.kind != ShimGraphNode::Kind::copy || !node.copy_bytes) return true;
-    if (!allocation_containing_locked(s, node.copy_dst) ||
-        !allocation_containing_locked(s, node.copy_src))
-        return false;
+    // Only lower endpoints whose mappings and lifetimes were both checked
+    // during capture. A pageable pointer might have been registered since.
+    if (node.copy_allocations.size() != 2) return false;
     try {
         const void* function = reinterpret_cast<const void*>(&uka_native_memcpy_kernel);
         const KernelImage& image = kernel_image_locked(s, function, node.device);
@@ -1948,11 +2030,98 @@ hipError_t hipGraphInstantiate(hipGraphExec_t* out, hipGraph_t graph,
     return hipSuccess;
 }
 
+#ifdef UKA_TEST_NATIVE_SHIM
+// Isolated CPU fixture. No device discovery, allocations or submissions.
+bool uka_test_capture_guards() {
+    State& s = state();
+    if (s.discovery_attempted) return false;
+    s.discovery_attempted = true;
+    hipStream_t stream{};
+    hipEvent_t event{};
+    hipGraph_t graph{};
+    if (hipStreamCreate(&stream) != hipSuccess || hipEventCreate(&event) != hipSuccess) return false;
+    auto begin = [&] { return hipStreamBeginCapture(stream, hipStreamCaptureModeRelaxed) == hipSuccess; };
+    auto rejected = [&] {
+        return hipStreamEndCapture(stream, &graph) == hipErrorStreamCaptureInvalidated && !graph;
+    };
+    if (!begin() || hipStreamSynchronize(stream) != hipErrorStreamCaptureUnsupported || !rejected())
+        return false;
+    if (!begin() || hipDeviceSynchronize() != hipErrorStreamCaptureUnsupported || !rejected())
+        return false;
+    if (!begin() || hipStreamDestroy(stream) != hipErrorStreamCaptureUnsupported || !rejected())
+        return false;
+    uint32_t unmapped = 0;
+    if (!begin() || hipStreamWriteValue32(stream, &unmapped, 1, 0) != hipErrorInvalidValue || !rejected())
+        return false;
+    if (!begin() || hipStreamWaitValue32(stream, &unmapped, 1, hipStreamWaitValueEq, UINT32_MAX)
+                        != hipErrorInvalidValue || !rejected()) return false;
+    for (auto observe : {hipEventQuery, hipEventSynchronize}) {
+        if (!begin() || hipEventRecord(event, stream) != hipSuccess ||
+            observe(event) != hipErrorCapturedEvent || !rejected()) return false;
+    }
+    // A helper record must still belong to the primary default capture.
+    s.devices.resize(2);
+    if (hipStreamBeginCapture(nullptr, hipStreamCaptureModeRelaxed) != hipSuccess ||
+        hipSetDevice(1) != hipSuccess || hipEventRecord(event, nullptr) != hipSuccess ||
+        hipSetDevice(0) != hipSuccess || hipEventQuery(event) != hipErrorCapturedEvent ||
+        hipStreamEndCapture(nullptr, &graph) != hipErrorStreamCaptureInvalidated || graph)
+        return false;
+    s.devices.clear();
+    AllocationRecord primary, shared;
+    primary.device = 0;
+    shared.shared = true;
+    if (!begin() || capture_access_allowed(s, 1, false, &primary) || !rejected()) return false;
+    if (!begin() || capture_access_allowed(s, 0, true, &shared) || !rejected()) return false;
+    if (!begin() || !capture_access_allowed(s, 1, false, &shared) ||
+        hipStreamEndCapture(stream, &graph) != hipSuccess || !graph ||
+        hipGraphDestroy(graph) != hipSuccess) return false;
+    auto copy = [&](int device, bool sync, bool reverse) {
+        return capture_copy_locked(s, stream, device, sync, &shared, &primary, 1,
+                                   reverse ? &primary : &shared, reverse ? &shared : &primary);
+    };
+    for (bool reverse : {false, true}) {
+        if (!begin() || copy(1, false, reverse) != hipErrorStreamCaptureUnsupported || !rejected())
+            return false;
+    }
+    if (!begin() || copy(0, true, false) != hipErrorStreamCaptureUnsupported || !rejected())
+        return false;
+    return begin() && copy(0, false, false) == hipSuccess &&
+           hipEventRecord(event, stream) == hipSuccess && hipStreamWaitEvent(stream, event, 0) == hipSuccess &&
+           hipStreamEndCapture(stream, &graph) == hipSuccess && graph &&
+           hipGraphDestroy(graph) == hipSuccess && hipEventDestroy(event) == hipSuccess &&
+           hipStreamDestroy(stream) == hipSuccess;
+}
+
+bool uka_test_replayed_fixed_ib(hipGraphExec_t exec) {
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    const auto it = s.execs.find(exec);
+    return it != s.execs.end() && it->second->fixed_ib && it->second->hcq_active &&
+           it->second->hcq_batches.size() == 1 &&
+           it->second->hcq_batches.front().chain->stats().replay_count == 1;
+}
+#endif
+
+bool uka_native_fixed_ib(hipGraphExec_t exec) {
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    auto it = s.execs.find(exec);
+    if (it == s.execs.end() || it->second->hcq_attempted) return false;
+    const auto& nodes = it->second->nodes;
+    if (nodes.empty() || nodes.size() > uka::amd::hcq::max_steps) return false;
+    for (const auto& node : nodes)
+        if (node->kind != ShimGraphNode::Kind::kernel ||
+            node->stream != nodes.front()->stream || node->device != it->second->device)
+            return false;
+    it->second->fixed_ib = true;
+    return true;
+}
+
 hipError_t hipGraphUpload(hipGraphExec_t, hipStream_t) {
     return hipSuccess;
 }
 
-hipError_t hipGraphLaunch(hipGraphExec_t exec, hipStream_t stream) {
+hipError_t hipGraphLaunch(hipGraphExec_t exec, hipStream_t stream) try {
     if (!exec) return hipErrorInvalidValue;
     State& s = state();
     std::lock_guard lock(s.mutex);
@@ -1968,15 +2137,7 @@ hipError_t hipGraphLaunch(hipGraphExec_t exec, hipStream_t stream) {
     auto& ss = stream_state_locked(s, stream);
     if (ss.device != graph.device)
         return fail(hipErrorInvalidDevice, "native graph launched on a different device stream");
-    auto& queue = stream_queue_locked(s, ss);
-    if (ss.copy_dependency.value()) {
-        // Captured graph nodes bypass submit_kernel_with_dependency(). Preserve
-        // stream order with respect to asynchronous SDMA copies by putting one
-        // hardware wait at the head of this graph replay; the rest of the
-        // compute queue is in-order behind it.
-        queue.submit_wait(ss.copy_dependency, kWaitTimeout);
-        ss.copy_dependency = uka::amd::NativeFence{};
-    }
+    auto& queue = graph_queue_locked(s, ss);
     const double launch0 = perf_enabled() ? perf_now_ms() : 0.0;
     if (perf_enabled()) {
         ++perf().graph_launches;
@@ -2007,6 +2168,8 @@ hipError_t hipGraphLaunch(hipGraphExec_t exec, hipStream_t stream) {
     }
     if (perf_enabled()) perf().graph_launch_ms += perf_now_ms() - launch0;
     return hipSuccess;
+} catch (const std::exception& e) {
+    return fail_exception(hipErrorUnknown, "native graph launch", e);
 }
 
 hipError_t hipGraphExecDestroy(hipGraphExec_t exec) {
@@ -2094,6 +2257,7 @@ hipError_t hipGraphExecKernelNodeSetParams(hipGraphExec_t exec, hipGraphNode_t n
     if (it == s.execs.end()) return hipErrorInvalidValue;
     auto index = it->second->source_index.find(node);
     if (index == it->second->source_index.end()) return hipErrorInvalidValue;
+    if (it->second->fixed_ib) it->second->hcq_attempted = false;
     return hipGraphKernelNodeSetParams(
         reinterpret_cast<hipGraphNode_t>(it->second->nodes[index->second].get()), params);
 }
@@ -2106,7 +2270,10 @@ hipError_t hipStreamWriteValue32(hipStream_t stream, void* ptr, uint32_t value, 
         auto& ss = stream_state_locked(s, stream);
         if (capture_active_locked(s)) {
             auto node = std::make_unique<ShimGraphNode>();
-            if (!memory_access_valid_locked(s, ptr, ss.device)) return hipErrorInvalidValue;
+            if (!memory_access_valid_locked(s, ptr, ss.device)) {
+                capture_state_locked(s).capture_invalid = true;
+                return hipErrorInvalidValue;
+            }
             node->copy_allocations.push_back(allocation_containing_locked(s, ptr)->lifetime);
             node->kind = ShimGraphNode::Kind::write_value;
             node->device = ss.device;
@@ -2135,7 +2302,10 @@ hipError_t hipStreamWaitValue32(hipStream_t stream, void* ptr, uint32_t value, u
         auto& ss = stream_state_locked(s, stream);
         if (capture_active_locked(s)) {
             auto node = std::make_unique<ShimGraphNode>();
-            if (!memory_access_valid_locked(s, ptr, ss.device)) return hipErrorInvalidValue;
+            if (!memory_access_valid_locked(s, ptr, ss.device)) {
+                capture_state_locked(s).capture_invalid = true;
+                return hipErrorInvalidValue;
+            }
             node->copy_allocations.push_back(allocation_containing_locked(s, ptr)->lifetime);
             node->kind = ShimGraphNode::Kind::wait_value;
             node->device = ss.device;

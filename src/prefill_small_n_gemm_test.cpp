@@ -68,12 +68,43 @@ bool run_case(int T, int N, int K, int seed, hipStream_t stream) {
     return dev_same_bits(ref, got, size_t(T) * N, T, N, K);
 }
 
+bool run_mix_hc(int T, hipStream_t stream) {
+    constexpr int H = 2048, N = H * 4, K = 256;
+    std::mt19937 rng(42 + T);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    auto data = [&](size_t n) {
+        std::vector<float> values(n);
+        for (float& v : values) v = dist(rng);
+        return values;
+    };
+    if (T == 1) {
+        std::vector<uint16_t> weights(N * K);
+        for (auto& w : weights) w = (rng() & 0x807f) | ((120 + rng() % 6) << 7);
+        Dev<uint16_t> w(weights);
+        Dev<float> lo(data(K)), xn(data(N)), gate(N), ref(H), fused(N), got(H);
+        uka::kernels::launch_gemv_bf16_exact(w.p, lo.p, gate.p, N, K, stream);
+        uka::kernels::launch_gr_pre_gated(xn.p, gate.p, ref.p, H, 4, stream);
+        uka::kernels::launch_mix_hc_decode(w.p, lo.p, xn.p, fused.p, got.p, stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+        return dev_same_bits(gate, fused, N, T, N, K) && dev_same_bits(ref, got, H, T, H, K);
+    }
+    Dev<float> w(data(N * K)), lo(data(T * K)), xn(data(T * N));
+    Dev<float> gate(T * N), ref(T * H), got(T * H);
+    HIP_CHECK(hipMemset(got.p, 0xff, T * H * sizeof(float)));
+    uka::kernels::launch_gemm(uka::TensorType::F32, w.p, lo.p, gate.p, T, N, K, stream);
+    uka::kernels::launch_gr_pre_gated_batch(xn.p, gate.p, ref.p, T, H, 4, stream, true);
+    uka::kernels::launch_mix_hc_up_gr(w.p, lo.p, xn.p, got.p, T, stream);
+    HIP_CHECK(hipStreamSynchronize(stream));
+    return dev_same_bits(ref, got, T * H, T, H, K);
+}
+
 } // namespace
 
 int main() {
     hipStream_t stream;
     HIP_CHECK(hipStreamCreate(&stream));
     bool ok = true;
+    for (int T : {1, 16, 63, 64, 65, 1024}) ok &= run_mix_hc(T, stream);
     for (int T : {4, 5, 6, 8}) {
         for (int seed = 1; seed <= 2; ++seed) {
             ok &= run_case(T, 256, 2048, seed * 1000 + T, stream);

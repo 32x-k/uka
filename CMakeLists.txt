@@ -679,6 +679,7 @@ enable_testing()
 
 uka_add_test(uka-mix-e2e gpu-smoke uka-mix-e2e-test)
 set_tests_properties(uka-mix-e2e PROPERTIES TIMEOUT 180)
+uka_add_test(uka-native-capture-guards cpu-fast uka-mix-e2e-native-test --capture-guards)
 uka_add_test(uka-mix-e2e-native gpu-smoke uka-mix-e2e-native-test)
 set_tests_properties(uka-mix-e2e-native PROPERTIES TIMEOUT 180)
 uka_add_test(uka-mix-e2e-native-nograph gpu-smoke uka-mix-e2e-native-test)
@@ -696,6 +697,12 @@ uka_add_test(uka-mix-integration cpu-integration uka-mix-test --integration)
 uka_add_test(uka-mix-smoke-or-bench cpu-integration uka-mix-test --smoke-or-bench)
 set_tests_properties(uka-mix-fast uka-mix-integration PROPERTIES TIMEOUT 30)
 set_tests_properties(uka-mix-smoke-or-bench PROPERTIES TIMEOUT 1800)
+
+add_executable(uka-tree-verify-test src/tree_verify_test.cpp)
+target_link_libraries(uka-tree-verify-test PRIVATE uka_core)
+target_compile_options(uka-tree-verify-test PRIVATE ${UKA_COMMON_FLAGS})
+target_link_options(uka-tree-verify-test PRIVATE
+    -Wl,--wrap=hipEventRecord,--wrap=hipEventQuery,--wrap=hipStreamWaitEvent,--wrap=hipEventSynchronize)
 
 set(cpu_fast_tests
     uka-bandit-test
@@ -725,6 +732,7 @@ set(cpu_fast_tests
     uka-tokenizer-qwen4-test
     uka-tokenizer-test
     uka-tree-evict-n1-test
+    uka-tree-verify-test
     uka-vision-dflash-opt-test)
 foreach(test IN LISTS cpu_fast_tests)
     uka_add_test(${test} cpu-fast ${test})

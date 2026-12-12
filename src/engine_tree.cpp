@@ -375,7 +375,7 @@ bool UkaEngine::ensure_tree_scratch(std::string& err) {
     const int n_kv     = static_cast<int>(cfg.head_count_kv);
     const int hd       = geometry.attention_head_dim();
     const int H        = geometry.hidden();
-    hipSetDevice(rt_.primary().id);
+    if (!gpu_status(hipSetDevice(rt_.primary().id), err)) return false;
     auto alloc_v = [&](auto*& p, size_t cnt) -> bool {
         return alloc_vram(p, cnt, verify_vram_allocs_, err);
     };
@@ -430,6 +430,7 @@ bool UkaEngine::ensure_tree_scratch(std::string& err) {
 // history; the committed ring/state/hist stay read-only and commit_tree_state
 // installs the accepted path.
 bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out_preds, std::string& err) {
+    if (!require_valid_state(err)) return false;
     const int N = spec.n_nodes;
     if (N < 1 || N > kMaxVerifyT) { err = "tree verify: bad node count"; return false; }
     if (expert_aware_)
@@ -453,7 +454,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
     const float eps    = cfg.rms_eps;
     const size_t max_pairs = size_t(kMaxVerifyT) * k_used;
 
-    hipSetDevice(rt_.primary().id);
+    if (!gpu_status(hipSetDevice(rt_.primary().id), err)) return false;
     hipStream_t ps = rt_.primary_stream();
     hipStream_t hs = rt_.helper_stream();
     hipStream_t xs = rt_.primary_xfer_stream();
@@ -528,10 +529,6 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         return project_verify_rows(w, x32, x16, y, e_xr, N, rows, cols,
                                    ps, err, bool(exl3_), dense_kernel);
     };
-    auto spin_wait = [](hipStream_t st, hipEvent_t ev) {
-        hipEventRecord(ev, st);
-        while (hipEventQuery(ev) == hipErrorNotReady) _mm_pause();
-    };
     // Tree verify never writes the committed KV ring directly; the accepted
     // path (including indexer pooled keys) is replayed by commit_tree_state.
 
@@ -539,7 +536,8 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
     // committed ple_prev_ exactly like the linear path).
     std::future<bool> speculative_candidate_prefetch;
     auto upload_ple = [&] {
-        hipMemcpyAsync(vb_ple_emb_, vs_ple_host_, size_t(N) * H * sizeof(float), hipMemcpyHostToDevice, ps);
+        return gpu_status(hipMemcpyAsync(vb_ple_emb_, vs_ple_host_, size_t(N) * H * sizeof(float),
+                                         hipMemcpyHostToDevice, ps), err);
     };
     {
         int32_t ctx[kMaxTreeNodes][3];
@@ -554,11 +552,11 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
             if (!cfg.disable_ple) {
                 for (int i = 0; i < N; ++i)
                     if (!lookup_mix_ple(ctx[i], vs_ple_host_ + size_t(i) * H, err)) return false;
-                upload_ple();
+                if (!upload_ple()) return false;
             }
         } else {
             for (int i = 0; i < N; ++i) compute_ple_ctx(ctx[i], vs_ple_host_ + size_t(i) * H);
-            upload_ple();
+            if (!upload_ple()) return false;
         }
     }
     for (int i = 0; i < N; ++i) {
@@ -591,26 +589,30 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
 
     if (speculative_candidate_prefetch.valid()) {
         if (!speculative_candidate_prefetch.get()) return false;
-        upload_ple();
+        if (!upload_ple()) return false;
     }
 
     const bool qwen35b_gguf = !mix_ && !exl3_ && cfg.embedding_length == 2048 &&
         cfg.block_count == 40 && cfg.expert_count == 256;
     const bool native_backend = rt_.primary().name.find("native KFD") != std::string::npos;
+    const Exl3TreeRouting routing{
+        .host_observer = expert_aware_ || save_profile_ || expert_trace_fp_,
+        .helper = rt_.has_helper(),
+    };
     const bool exl3_graph = exl3_ && native_backend && env_flag_default_on(std::getenv("UKA_EXL3_TREE_GRAPH"));
     const bool graph_eligible = (std::getenv("UKA_TREE_GRAPH") || exl3_graph) && !std::getenv("UKA_NO_GRAPH") && (!exl3_ || exl3_graph) &&
         !qwen35b_gguf && !treewy_enabled() && !expert_aware_ && (!save_profile_ || mix_) &&
         !std::getenv("UKA_TREE_DEBUG") && (mix_ || vb_routed_groups_ || exl3_graph) && N > 1 &&
         N <= kernels::RoutedMoeGroups::max_rows &&
         std::all_of(layers_.begin(), layers_.end(), [&](const auto& lw) {
-            return (exl3_graph || mix_ || !(kv_int8_ && decode_index_enabled_ && decode_index_valid_ && lw.has_indexer)) &&
-                (exl3_graph || mix_ || kernels::supports_grouped_routed_moe(lw.exp_gate_type, lw.exp_up_type,
+            if (exl3_) return routing.on_device(lw);
+            return (mix_ || !(kv_int8_ && decode_index_enabled_ && decode_index_valid_ && lw.has_indexer)) &&
+                (mix_ || kernels::supports_grouped_routed_moe(lw.exp_gate_type, lw.exp_up_type,
                                                                             lw.exp_down_type, H, FFN, k_used, n_exp));
         });
     // Record the GPU-only body. Input staging and the sampling head stay
     // outside the graph so they can consume each round's host updates.
     const auto record = [&]() -> bool {
-    const bool moe_grouped = !std::getenv("UKA_EXL3_MOE_PERTOKEN");
     std::vector<int32_t> b_head_vec(size_t(n_exp) * 32, -1);
     int32_t* b_head = b_head_vec.data();
     std::vector<int32_t> b_active(max_pairs), b_next(max_pairs),
@@ -649,10 +651,6 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         tree_splits.gu[c] = gu_splits[c];
         tree_splits.down[c] = down_splits[c];
     }
-    static const bool allow_device_groups = [] {
-        const char* e = std::getenv("UKA_EXL3_TREE_DEVICE_GROUP");
-        return !e || e[0] != '0';
-    }();
     static const bool fused_group_build_env = [] {
         const char* e = std::getenv("UKA_FUSED_GROUP_BUILD");
         return !e || e[0] != '0';
@@ -672,11 +670,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
 
     for (int l = 0; l < n_layers; ++l) {
         const auto& lw = layers_[l];
-        const bool all_hot = std::all_of(lw.hot_slot.begin(), lw.hot_slot.end(),
-                                         [](int32_t slot) { return slot >= 0; });
-        const bool device_groups = exl3_ && moe_grouped && allow_device_groups &&
-            !expert_aware_ && !save_profile_ && !expert_trace_fp_ &&
-            lw.m1_experts && lw.m1_hot_slot && (rt_.has_helper() || all_hot);
+        const bool device_groups = exl3_ && routing.on_device(lw);
         const bool fused_group_build = device_groups && fused_group_build_env &&
             N <= 8 && k_used <= 10;
 
@@ -703,14 +697,11 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                 kernels::launch_rms_norm_grouped(grow, static_cast<const float*>(lw.ple_norm_conv.ptr),
                                                  nrow, H, hc, hc, eps, ps);
             }
-            if (exl3_) {
-                kernels::launch_tree_ple_conv(spec, vb_R_, vb_ple_gated_, v_ple_norm_, ple_hist_dev_,
-                                              static_cast<const float*>(lw.ple_conv1d.ptr), hc_dim, ps);
-            } else {
-                kernels::launch_tree_ple_conv(d_posids, d_ancmap, kMaxTreeNodes,
-                                              vb_R_, vb_ple_gated_, v_ple_norm_, ple_hist_dev_,
-                                              static_cast<const float*>(lw.ple_conv1d.ptr), N, hc_dim, ps);
-            }
+            // Equal widths can have different branches on replay. A by-value
+            // TreeSpec would freeze the capture round's depths and ancestors.
+            kernels::launch_tree_ple_conv(d_posids, d_ancmap, kMaxTreeNodes,
+                                          vb_R_, vb_ple_gated_, v_ple_norm_, ple_hist_dev_,
+                                          static_cast<const float*>(lw.ple_conv1d.ptr), N, hc_dim, ps);
         }
 
         // Half 1: HC read -> GDN or QSA -> HC write
@@ -852,18 +843,19 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                 kernels::launch_gdn_chunk_alpha_beta_gate(vb_alpha_, static_cast<const float*>(lw.ssm_dt_bias.ptr),
                                                           static_cast<const float*>(lw.ssm_a.ptr), vb_beta_, vb_ggate_,
                                                           N, h_v, ps);
-                hipMemcpyAsync(v_gdn_gate_[l], vb_ggate_, size_t(N) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps);
-                hipMemcpyAsync(v_gdn_beta_[l], vb_beta_,  size_t(N) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps);
             } else if (!fuse_ok) {
                 kernels::launch_gdn_fused_ab_gate_batch(static_cast<const float*>(lw.ssm_alpha.ptr),
                                                         static_cast<const float*>(lw.ssm_beta.ptr),
                                                         static_cast<const float*>(lw.ssm_dt_bias.ptr),
                                                         static_cast<const float*>(lw.ssm_a.ptr),
                                                         vb_mixed_, vb_beta_, vb_ggate_, h_v, H, N, ps);
-                // Persist per-layer gate/beta rows (node order) for the commit
-                // replay, which recomputes the accepted path's states.
-                hipMemcpyAsync(v_gdn_gate_[l], vb_ggate_, size_t(N) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps);
-                hipMemcpyAsync(v_gdn_beta_[l], vb_beta_,  size_t(N) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps);
+            }
+            if (!fuse_ok) {
+                // Persist the rows used to replay the accepted path.
+                const size_t bytes = size_t(N) * h_v * sizeof(float);
+                if (!gpu_status(hipMemcpyAsync(v_gdn_gate_[l], vb_ggate_, bytes, hipMemcpyDeviceToDevice, ps), err) ||
+                    !gpu_status(hipMemcpyAsync(v_gdn_beta_[l], vb_beta_, bytes, hipMemcpyDeviceToDevice, ps), err))
+                    return false;
             }
             if (exl3_ && attention_pair_projections) {
                 if (!project_exl3_verify_pair(lw.attn_gate, lw.attn_qkv, e_x, vb_z_, v_gdn_qkv_[l], e_xr, N, ps, err)) return false;
@@ -910,8 +902,8 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
             }
             if ((exl3_ || mix_) && !fuse_ok && !use_treewy) {
                 launch_exl3_expand_qk_batch(vb_h_, v_gdn_exp_[l], h_k, h_v, Sd_l, N, gdn_width_, size_t(Cexp), ps);
-                hipMemcpy2DAsync(v_gdn_exp_[l] + 2 * V, size_t(Cexp) * sizeof(float), vb_h_ + 2 * qk,
-                                 size_t(gdn_width_) * sizeof(float), size_t(V) * sizeof(float), N, hipMemcpyDeviceToDevice, ps);
+                if (!gpu_status(hipMemcpy2DAsync(v_gdn_exp_[l] + 2 * V, size_t(Cexp) * sizeof(float), vb_h_ + 2 * qk,
+                                 size_t(gdn_width_) * sizeof(float), size_t(V) * sizeof(float), N, hipMemcpyDeviceToDevice, ps), err)) return false;
             }
             if (fuse_ok) {
                 // Fused step+norm: staged-state scan + ticket handoff that
@@ -949,7 +941,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         dense_mm(lw.hc_ffn_up,   vb_lo_, vb_gate_hc_, hc_dim, hc_lr);
         kernels::launch_gr_pre_gated_batch_fp16(vb_xn_, vb_gate_hc_, vb_mixed_, vb_xfp16_, N, H, hc, ps);
 
-        const bool grouped = vb_routed_groups_ && N > 1 && N <= kernels::RoutedMoeGroups::max_rows &&
+        const bool grouped = !exl3_ && vb_routed_groups_ && N > 1 && N <= kernels::RoutedMoeGroups::max_rows &&
             kernels::supports_grouped_routed_moe(
                 lw.exp_gate_type, lw.exp_up_type, lw.exp_down_type, H, FFN, k_used, n_exp);
         const bool host_routes = expert_aware_ || (!mix_ && (save_profile_ || !grouped));
@@ -970,8 +962,8 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         if (!exl3_) {
             kernels::launch_quantize_q8_1(vb_mixed_, vb_xq8_1_, N * H, ps);
             if (grouped && host_routes) {
-                hipMemcpyAsync(vs_rids_, route_ids, size_t(N) * k_used * sizeof(int32_t),
-                               hipMemcpyDeviceToHost, ps);
+                if (!gpu_status(hipMemcpyAsync(vs_rids_, route_ids, size_t(N) * k_used * sizeof(int32_t),
+                               hipMemcpyDeviceToHost, ps), err)) return false;
             }
         }
         if (device_groups) {
@@ -1014,9 +1006,9 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
             }
             if (st == hipSuccess)
                 st = hipEventRecord(ev_tree_build_, build_stream);
-            if (!exl3_status(st, err)) return false;
+            if (!gpu_status(st, err)) return false;
         }
-        if (host_routes && !device_groups) hipEventRecord(ev_primary_, ps);
+        if (host_routes && !device_groups && !gpu_status(hipEventRecord(ev_primary_, ps), err)) return false;
         dense_mm(lw.hc_ffn_inject, vb_xn_, vb_inj_, hc, hc_dim);
         const bool sh_gate_uka = !exl3_ && lw.ffn_gate_shexp.type == TensorType::UKA_Q8;
         const bool sh_up_uka   = !exl3_ && lw.ffn_up_shexp.type == TensorType::UKA_Q8;
@@ -1041,7 +1033,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         if (exl3_) kernels::launch_f32_to_fp16_batch(vb_sh_g_, e_x, N * FFN, ps);
         if (!proj_mm(lw.ffn_down_shexp, vb_sh_g_, e_x, vb_sh_out_, H, FFN)) return false;
         kernels::launch_shared_gate_scale_batch(vb_mixed_, static_cast<const float*>(lw.ffn_gate_inp_shexp.ptr), vb_sh_out_, N, H, ps);
-        if (host_routes && !device_groups) hipEventSynchronize(ev_primary_);
+        if (host_routes && !device_groups && !gpu_status(hipEventSynchronize(ev_primary_), err)) return false;
 
         if (mix_) {
             record_mix_experts(l, vb_mixed_, route_ids, route_weights, vb_sh_out_, N, ps);
@@ -1075,9 +1067,9 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         } else {
 
         if (device_groups) {
-            const bool cold_device = rt_.has_helper() && !all_hot;
+            const bool cold_device = lw.m1_has_cold;
             if (cold_device) {
-                hipSetDevice(rt_.helper().id);
+                if (!gpu_status(hipSetDevice(rt_.helper().id), err)) return false;
                 auto cscratch = reinterpret_cast<_Float16*>(vc_inter_);
                 hipError_t st = hipStreamWaitEvent(hs, ev_tree_build_, 0);
                 if (st == hipSuccess)
@@ -1099,8 +1091,8 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                         lw.exl3_down_rate_x2, exl3_mixed_format_);
                 if (st == hipSuccess)
                     st = hipEventRecord(ev_tree_cold_, hs);
-                hipSetDevice(rt_.primary().id);
-                if (!exl3_status(st, err)) return false;
+                const auto restore = hipSetDevice(rt_.primary().id);
+                if (!gpu_status(st, err) || !gpu_status(restore, err)) return false;
             }
 
             auto hscratch = reinterpret_cast<_Float16*>(vb_hot_inter_);
@@ -1128,7 +1120,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                 st = hipStreamWaitEvent(ps, ev_tree_hot_, 0);
             if (st == hipSuccess && cold_device)
                 st = hipStreamWaitEvent(ps, ev_tree_cold_, 0);
-            if (!exl3_status(st, err)) return false;
+            if (!gpu_status(st, err)) return false;
 
             kernels::launch_f32_to_fp16_batch(vb_hot_out_, hot16, N * H, ps);
             if (cold_device)
@@ -1175,7 +1167,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
 
         int gh = 0, ph = 0, gc = 0, pc = 0;
         int gh_smax_gu = 0, gh_smax_dn = 0, gc_smax_gu = 0, gc_smax_dn = 0;
-        if (moe_grouped) {
+        if (routing.grouped) {
             int n_act = 0, n_p = 0;
             for (int t = 0; t < N; ++t) {
                 for (int j = 0; j < k_used; ++j) {
@@ -1240,12 +1232,12 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         }
         if (n_cold_t > 0) {
             if (!rt_.has_helper()) { err = "EXL3 cold experts require the 8060S helper"; return false; }
-            hipSetDevice(rt_.helper().id);
-            // x rows are consumed only by the dev1 cold stages; the copy runs
-            // here (rarely) instead of unconditionally on the primary stream.
-            // ev_primary_ already fired, so vb_xfp16_ is settled and visible.
-            hipMemcpy(sh_x_fp16, vb_xfp16_, size_t(N) * H * sizeof(__half), hipMemcpyDeviceToHost);
-            if (moe_grouped) {
+            // vb_xfp16_ is private to the primary VM. Publish the rows to
+            // shared GTT on their owner before switching to the helper.
+            if (!gpu_status(hipMemcpy(sh_x_fp16, vb_xfp16_, size_t(N) * H * sizeof(__half),
+                                      hipMemcpyDeviceToHost), err) ||
+                !gpu_status(hipSetDevice(rt_.helper().id), err)) return false;
+            if (routing.grouped) {
                 auto cscratch = reinterpret_cast<_Float16*>(vc_inter_);
                 hipError_t st = launch_exl3_moe_grouped_gate_up_swiglu(
                     to_d1(sh_cold_e), to_d1(sh_gcold_off), to_d1(sh_gcold_tok),
@@ -1260,7 +1252,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                         to_d1(sh_gcold_tpair), v_to_d1(vs_rw_), N, k_used,
                         to_d1(sh_cold_out), hs, exl3_low_rates_only_, nullptr,
                         lw.exl3_down_rate_x2, exl3_mixed_format_);
-                if (!exl3_status(st, err)) { hipSetDevice(rt_.primary().id); return false; }
+                if (!gpu_status(st, err)) { hipSetDevice(rt_.primary().id); return false; }
             } else {
                 auto cscratch = reinterpret_cast<_Float16*>(h8060_inter_);
                 for (int t = 0; t < N; ++t) {
@@ -1272,14 +1264,14 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                         st = launch_exl3_moe_down_weighted(
                             to_d1(sh_cold_e + t * k_used), tok_kcold[t], H, cscratch,
                             to_d1(sh_cold_w + t * k_used), to_d1(sh_cold_out) + size_t(t) * H, hs, exl3_low_rates_only_, exl3_mixed_format_);
-                    if (!exl3_status(st, err)) { hipSetDevice(rt_.primary().id); return false; }
+                    if (!gpu_status(st, err)) { hipSetDevice(rt_.primary().id); return false; }
                 }
             }
-            hipSetDevice(rt_.primary().id);
+            if (!gpu_status(hipSetDevice(rt_.primary().id), err)) return false;
         }
 
         if (n_hot_t > 0) {
-            if (moe_grouped) {
+            if (routing.grouped) {
                 auto hscratch = reinterpret_cast<_Float16*>(vb_hot_inter_);
                 hipError_t st = launch_exl3_moe_grouped_gate_up_swiglu(
                     to_d0(sh_hot_e), to_d0(sh_ghot_off), to_d0(sh_ghot_tok),
@@ -1294,7 +1286,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                         to_d0(sh_ghot_tpair), v_to_d0(vs_rw_), N, k_used,
                         vb_hot_out_, ps, exl3_low_rates_only_, nullptr,
                         lw.exl3_down_rate_x2, exl3_mixed_format_);
-                if (!exl3_status(st, err)) return false;
+                if (!gpu_status(st, err)) return false;
             } else {
                 auto hscratch = reinterpret_cast<_Float16*>(d_hot_inter_);
                 for (int t = 0; t < N; ++t) {
@@ -1306,12 +1298,12 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                         st = launch_exl3_moe_down_weighted(
                             to_d0(sh_hot_e + t * k_used), tok_khot[t], H, hscratch,
                             to_d0(sh_hot_w + t * k_used), vb_hot_out_ + size_t(t) * H, ps, exl3_low_rates_only_, exl3_mixed_format_);
-                    if (!exl3_status(st, err)) return false;
+                    if (!gpu_status(st, err)) return false;
                 }
             }
         }
 
-        if (n_cold_t > 0) hipStreamSynchronize(hs);
+        if (n_cold_t > 0 && !gpu_status(hipStreamSynchronize(hs), err)) return false;
 
         // Shared-expert + inject results must land before the combine.
         if (n_hot_t > 0)
@@ -1324,7 +1316,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                                                        to_d0(sh_flags), vb_inj_, vb_R_, N, H, hc, ps);
         }
         }
-        dbg_dump_r("tree", l, "ffn", vb_R_, N, hc_dim, ps);
+        if (!gpu_status(dbg_dump_r("tree", l, "ffn", vb_R_, N, hc_dim, ps), err)) return false;
         if (dflash2_.is_loaded() ||
             (dfly2_ckpt_.loaded && dfly2_ckpt_.cfg.has_tap_fusion)) {
             const int dslot = dflash2_.tap_slot_for_layer(l);
@@ -1335,7 +1327,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
     }
 
     // Final HC collapse -> LM Head -> per-node argmax.
-    hipMemcpyAsync(v_R_out_, vb_R_, size_t(N) * hc_dim * sizeof(float), hipMemcpyDeviceToDevice, ps);
+    if (!gpu_status(hipMemcpyAsync(v_R_out_, vb_R_, size_t(N) * hc_dim * sizeof(float), hipMemcpyDeviceToDevice, ps), err)) return false;
     kernels::launch_rms_norm_grouped(vb_R_, static_cast<const float*>(w_out_hc_norm_.ptr), vb_xn_, H, N * hc, hc, eps, ps);
     dense_mm(w_out_hc_down_, vb_xn_, vb_lo_,     hc_lr,  hc_dim);
     kernels::launch_gr_down_silu_batch(vb_lo_, N, hc_lr, hc, ps);
@@ -1349,8 +1341,14 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
     };
 
     auto& graph = tree_graphs_[N][parity_pool_ ? gdn_parity_ : 0];
+    const bool use_index = kv_int8_ && decode_index_enabled_ && decode_index_valid_;
+    if (graph_eligible && graph.capture_attempted && graph.use_index != use_index) {
+        if (graph.exec && !gpu_status(hipGraphExecDestroy(graph.exec), err)) return false;
+        graph = {};
+    }
     if (graph_eligible && !graph.capture_attempted) {
         graph.capture_attempted = true;
+        graph.use_index = use_index;
         if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) == hipSuccess) {
             const bool recorded = record();
             hipGraph_t captured = nullptr;
@@ -1366,27 +1364,35 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                      graph.exec ? "HIP graph ready" : "HIP graph unavailable, using direct launches");
     }
     if (graph_eligible && graph.exec) {
-        if (!exl3_status(hipGraphLaunch(graph.exec, ps), err)) return false;
+        if (!gpu_status(hipGraphLaunch(graph.exec, ps), err)) return false;
     } else if (!record()) {
         return false;
     }
     if (!record_verify_head(e_x, e_xr, N, H, v_to_d0(vs_preds_), ps, err, true)) return false;
     if (mix_) {
-        if (!exl3_status(hipStreamSynchronize(ps), err) || !check_mix(err)) return false;
+        if (!gpu_status(hipStreamSynchronize(ps), err) || !check_mix(err)) return false;
     } else {
-        spin_wait(ps, ev_primary_);
+        if (!wait_tree_predictions(ps, err)) return false;
     }
 
     out_preds.resize(N);
     for (int i = 0; i < N; ++i) out_preds[i] = vs_preds_[i];
     if (expert_aware_) expert_refresh_step_union(N);
-        return true;
+    return true;
+}
+
+bool UkaEngine::wait_tree_predictions(hipStream_t ps, std::string& err) {
+    if (!gpu_status(hipEventRecord(ev_primary_, ps), err)) return false;
+    hipError_t status;
+    while ((status = hipEventQuery(ev_primary_)) == hipErrorNotReady) _mm_pause();
+    return gpu_status(status, err);
 }
 
 // Replay the accepted path (spec.path_indices[0..n_keep-1], root first) into
 // every committed structure. All writes are exact-replay kernels that consume
 // the tentative values computed by verify_tree_exl3.
-void UkaEngine::commit_tree_state(const TreeSpec& spec, int n_keep, int pos0, hipStream_t ps) {
+bool UkaEngine::commit_tree_state(const TreeSpec& spec, int n_keep, int pos0,
+                                  hipStream_t ps, std::string& err) {
     const auto& cfg = model_.config();
     const ModelGeometry geometry(cfg);
     const int hc_dim   = geometry.hc_width();
@@ -1400,25 +1406,20 @@ void UkaEngine::commit_tree_state(const TreeSpec& spec, int n_keep, int pos0, hi
     hipStream_t cs = ps;
     if (pooled) {
         cs = gdn_commit_stream_;
-        hipEventRecord(ev_gdn_pre_, ps);
-        hipStreamWaitEvent(cs, ev_gdn_pre_, 0);
+        if (!gpu_status(hipEventSynchronize(ev_gdn_commit_), err) ||
+            !gpu_status(hipEventRecord(ev_gdn_pre_, ps), err) ||
+            !gpu_status(hipStreamWaitEvent(cs, ev_gdn_pre_, 0), err)) return false;
     }
 
     if (ple_hist_dev_ && !cfg.disable_ple) {
         kernels::launch_tree_ple_commit(spec, n_keep, v_ple_norm_, ple_hist_dev_,
                                         nullptr, hc_dim, cs);
     }
-    for (int r = 0; r < n_keep; ++r) {
-        ple_prev_[0] = ple_prev_[1];
-        ple_prev_[1] = spec.tokens[spec.path_indices[r]];
-    }
-
     // Commit positions pos0+r for the accepted path (reused by QSA re-append).
     // vs_commit_pos_ is commit-private: vs_posids_ is rewritten by the next
     // step's verify on the host while this commit's kernels may still be in
     // flight on cs. The event sync guarantees the previous commit's kernels
     // finished reading the buffer before we overwrite it.
-    if (pooled) hipEventSynchronize(ev_gdn_commit_);
     for (int r = 0; r < n_keep; ++r) vs_commit_pos_[r] = pos0 + r;
     const int32_t* d_posids = reinterpret_cast<const int32_t*>(
         static_cast<uint8_t*>(vs_d0_) + (reinterpret_cast<uintptr_t>(vs_commit_pos_) -
@@ -1509,12 +1510,17 @@ void UkaEngine::commit_tree_state(const TreeSpec& spec, int n_keep, int pos0, hi
     }
 
     if (pooled) {
-        hipEventRecord(ev_gdn_commit_, cs);
+        if (!gpu_status(hipEventRecord(ev_gdn_commit_, cs), err)) return false;
         // The staging slot now holds the committed state: flip so the next
         // verify/decode sees it as the new base.
         gdn_parity_ ^= 1;
     }
+    for (int r = 0; r < n_keep; ++r) {
+        ple_prev_[0] = ple_prev_[1];
+        ple_prev_[1] = spec.tokens[spec.path_indices[r]];
+    }
     cur_pos_ = pos0 + n_keep;
+    return true;
 }
 
 bool UkaEngine::calibrate_tree_evict(const std::vector<int32_t>& context, std::string& err) {
@@ -1532,7 +1538,7 @@ bool UkaEngine::calibrate_tree_evict(const std::vector<int32_t>& context, std::s
               "(or 16K, 32K, 64K, 128K in compact mode), with room for one verification round";
         return false;
     }
-    hipSetDevice(rt_.primary().id);
+    if (!gpu_status(hipSetDevice(rt_.primary().id), err)) return false;
     const auto stream = rt_.primary_stream();
     if (!ensure_tree_scratch(err) || !dflash2_.pre_capture_per_N(context.front(), stream, err, budgets,
                                   set != TreeEvictSet::Legacy)) return false;
@@ -1604,7 +1610,7 @@ bool UkaEngine::teacher_forced_metrics(const std::vector<int32_t>& prompt_ids,
     const int vocab = static_cast<int>(tok_.vocab_size());
     std::vector<float> ref(size_t(rows + 1) * vocab);
     auto copy_logits = [&](const float* dev, float* dst) {
-        hipStreamSynchronize(rt_.primary_stream());
+        if (!gpu_status(hipStreamSynchronize(rt_.primary_stream()), err)) return false;
         return hipMemcpy(dst, dev, size_t(vocab) * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess;
     };
 
@@ -1633,7 +1639,7 @@ bool UkaEngine::teacher_forced_metrics(const std::vector<int32_t>& prompt_ids,
             std::vector<int32_t> toks(forced_tokens.begin() + base, forced_tokens.begin() + base + T);
             const int32_t ple_prev_snap[2] = {ple_prev_[0], ple_prev_[1]};
             if (!verify_tokens_batch(toks, preds, err)) return false;
-            hipStreamSynchronize(ps);
+            if (!gpu_status(hipStreamSynchronize(ps), err)) return false;
             for (int j = 0; j < T; ++j) {
                 const float* r = ref.data() + size_t(base + j + 1) * vocab;
                 if (hipMemcpy(cand.data(), v_logits_ + size_t(j) * vocab, size_t(vocab) * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) {
@@ -1684,7 +1690,7 @@ bool UkaEngine::teacher_forced_metrics(const std::vector<int32_t>& prompt_ids,
             spec.leaf_mask = uint32_t(1) << (T - 1);
             if (!tree_spec_validate(spec)) { err = "internal chain TreeSpec validation failed"; return false; }
             if (!verify_tree_exl3(spec, preds, err)) return false;
-            hipStreamSynchronize(ps);
+            if (!gpu_status(hipStreamSynchronize(ps), err)) return false;
             for (int j = 0; j < T; ++j) {
                 const float* r = ref.data() + size_t(base + j + 1) * vocab;
                 if (hipMemcpy(cand.data(), v_logits_ + size_t(j) * vocab, size_t(vocab) * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) {
@@ -1710,7 +1716,7 @@ bool UkaEngine::teacher_forced_metrics(const std::vector<int32_t>& prompt_ids,
                 count_abs += vocab;
                 ++compared;
             }
-            commit_tree_state(spec, T, spec.base_pos, ps);
+            if (!commit_tree_state(spec, T, spec.base_pos, ps, err)) return false;
         }
     }
     out.rows = compared;
@@ -1725,7 +1731,7 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
     out_n_acc = 0;
     const int pos0  = cur_pos_;
     const int avail = max_seq_ - cur_pos_;
-    hipSetDevice(rt_.primary().id);
+    if (!gpu_status(hipSetDevice(rt_.primary().id), err)) return false;
     hipStream_t ps = rt_.primary_stream();
 
     const bool prof = prof_enabled();
@@ -1793,8 +1799,8 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
     };
     int32_t root_prediction = 0;
     if (overlap_root) {
-        if (!exl3_status(hipEventRecord(ev_primary_, ps), err) ||
-            !exl3_status(hipStreamWaitEvent(tree_draft_stream_, ev_primary_, 0), err)) return false;
+        if (!gpu_status(hipEventRecord(ev_primary_, ps), err) ||
+            !gpu_status(hipStreamWaitEvent(tree_draft_stream_, ev_primary_, 0), err)) return false;
         if (!dflash2_.begin_draft_marginals(limit, pos0, cur_tok, tree_draft_stream_, err)) return false;
         launch_ngram_lookup();
         const bool root_ok = forward_token_impl(cur_tok, root_prediction, err, false, false);
@@ -1986,7 +1992,7 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
         if (!forward_token(cur_tok, next, err, true)) return false;
         out_tokens.push_back(next);
         if (prof) {
-            hipStreamSynchronize(ps);
+            if (!gpu_status(hipStreamSynchronize(ps), err)) return false;
             std::fprintf(stderr, "\n[uka-tree-prof fallback nodes=1 acc=0/0] draft=%.2fms | verify=%.2f | commit=0.00\n",
                          t1 - t0, now_ms() - t1);
         }
@@ -1998,7 +2004,7 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
         if (expert_aware_) expert_step_union_.clear();
         tr_pending_row_.n = 0;
         if (tree_diag) {
-            hipStreamSynchronize(ps);
+            if (!gpu_status(hipStreamSynchronize(ps), err)) return false;
             const int32_t fallback_path = 0;
             const int32_t fallback_pred = next;
             TreeDiagEvent event;
@@ -2069,8 +2075,15 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
         ngram_exclusive_step = std::max(0, n_keep - baseline_keep);
     }
     double t2 = 0.0;
-    if (prof) { hipStreamSynchronize(ps); t2 = now_ms(); }
+    if (prof) {
+        if (!gpu_status(hipStreamSynchronize(ps), err)) return false;
+        t2 = now_ms();
+    }
     for (int r = 0; r < n_keep; ++r) path_toks[r] = spec.tokens[path[r]];
+    if (!decode_order) {
+        std::memcpy(spec.path_indices, path, size_t(n_keep) * sizeof(int32_t));
+        if (!commit_tree_state(spec, n_keep, pos0, ps, err)) return false;
+    }
     // Off-spine accounting: once the greedy walk descends to any child that
     // is not the first-listed child of its parent, every later accepted token
     // lives on a branch a first-child chain could never have proposed.
@@ -2088,8 +2101,6 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
     out_tokens.push_back(prediction); // bonus token at the terminal node
 
     if (!decode_order) {
-        std::memcpy(spec.path_indices, path, size_t(n_keep) * sizeof(int32_t));
-        commit_tree_state(spec, n_keep, pos0, ps);
         const size_t hist_base = cached_tokens_.size();
         cached_tokens_.insert(cached_tokens_.end(), path_toks, path_toks + n_keep);
         hist_note_appended(hist_base, n_keep);
@@ -2130,13 +2141,13 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
         if (!dflash2_.commit_context(v_tree_gather_, n_keep, pos0, ps, err)) return false;
         if (d_dflash_cap_) {
             const size_t row_elems = size_t(spec_tap_width(ModelGeometry(model_.config()).hidden()));
-            hipMemcpyAsync(d_dflash_cap_, v_tree_gather_ + size_t(n_keep - 1) * row_elems,
-                           row_elems * sizeof(float), hipMemcpyDeviceToDevice, ps);
+            if (!gpu_status(hipMemcpyAsync(d_dflash_cap_, v_tree_gather_ + size_t(n_keep - 1) * row_elems,
+                           row_elems * sizeof(float), hipMemcpyDeviceToDevice, ps), err)) return false;
         }
     }
 
     if (prof) {
-        hipStreamSynchronize(ps);
+        if (!gpu_status(hipStreamSynchronize(ps), err)) return false;
         const double t3 = now_ms();
         static int ts_step_cnt = 0;
         if (++ts_step_cnt <= 8) {
@@ -2147,7 +2158,7 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
     }
 
     if (tree_diag) {
-        hipStreamSynchronize(ps);
+        if (!gpu_status(hipStreamSynchronize(ps), err)) return false;
         TreeDiagEvent event;
         event.round = ++tree_diag_round_;
         event.pos0 = pos0;

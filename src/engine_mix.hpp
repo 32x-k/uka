@@ -12,14 +12,21 @@ namespace uka::mix {
 
 class Runtime {
 public:
+    // Only dense projections can use the four-group layout. Keep routed
+    // descriptors (including their device ABI) unchanged.
+    struct DenseMatrix : Matrix {
+        bool g4 = false;
+    };
     struct Projection {
-        Matrix matrix;
+        DenseMatrix matrix;
         Runtime* runtime;
         uint32_t rows;
         uint32_t cols;
     };
 
+    Runtime();
     ~Runtime();
+    const bool int8_wmma;
     bool init(unsigned max_cols, unsigned hidden, unsigned ffn, unsigned top_k,
               unsigned max_batch, bool bundle, std::vector<void*>& allocations, std::string& err);
     bool check(std::string& err);
@@ -28,15 +35,16 @@ public:
     bool use_int8_wmma(unsigned tokens) const { return i8_wmma_ && tokens >= 16; }
     uint64_t int8_wmma_launches() const { return i8_wmma_launches_; }
     struct SharedProjection {
-        const Matrix* matrix;
+        const DenseMatrix* matrix;
         float* y;
         unsigned rows;
     };
 
-    void project(const Matrix& matrix, const float* x, float* y,
+    void project(const DenseMatrix& matrix, const float* x, float* y,
                  unsigned tokens, unsigned rows, unsigned cols, hipStream_t stream, bool prefill = false);
     void project_shared(const SharedProjection* projections, unsigned count, const float* x,
-                        unsigned tokens, unsigned cols, hipStream_t stream, bool prefill = false);
+                        unsigned tokens, unsigned cols, hipStream_t stream, bool prefill = false,
+                        const float* swiglu_up = nullptr);
     void embed(const Matrix& matrix, const int32_t* ids, int32_t token, float* out,
                unsigned tokens, unsigned hidden, unsigned hc, hipStream_t stream);
     void moe(const Expert* experts, const float* x, const int32_t* ids,
@@ -61,7 +69,7 @@ private:
     }
 
     void rotate(const float* x, float* y, uint64_t groups, hipStream_t stream);
-    void launch_project(const Matrix& m, const float* input, float* output, unsigned count,
+    void launch_project(const DenseMatrix& m, const float* input, float* output, unsigned count,
                         unsigned rows, unsigned groups, hipStream_t stream);
     hipModule_t module_ = nullptr;
     hipFunction_t fwht_ = nullptr, i8_ = nullptr, i8_t2_ = nullptr, i8_t8_ = nullptr, embed_ = nullptr, routed_ = nullptr;
@@ -71,23 +79,37 @@ private:
     hipFunction_t group_routes_ = nullptr, group_project_ = nullptr;
     RoutedGroup* groups_ = nullptr;
     unsigned* group_count_ = nullptr;
-    hipFunction_t swiglu_ = nullptr, reduce_ = nullptr;
+    hipFunction_t g4_ = nullptr, g4_multi_ = nullptr, g4_down_ = nullptr, g4_tile_ = nullptr;
+    hipFunction_t swiglu_ = nullptr, swiglu_half_ = nullptr, reduce_ = nullptr;
     std::array<hipFunction_t, 5> mad1_{};
     hipError_t status_ = hipSuccess;
     unsigned projection_batch_ = 0, moe_batch_ = 0;
     hipFunction_t i8_quant_ = nullptr, i8_wmma_ = nullptr;
+    hipFunction_t i8_pack_ = nullptr, i8_packed_wmma_ = nullptr;
+    int8_t* i8_packed_weights_ = nullptr;
     int8_t* i8_activation_ = nullptr;
     float* i8_activation_scales_ = nullptr;
     uint64_t i8_wmma_launches_ = 0;
     float* rotate_ = nullptr;
     float* gate_up_ = nullptr;
-    float* intermediate_ = nullptr;
     float* down_ = nullptr;
 };
 
 } // namespace uka::mix
 
 namespace uka::engine_detail {
+
+// Only a single rotated projection can consume the fused activation.
+inline bool project_mix_swiglu(const DeviceTensor& w, const float* gate, const float* up,
+                               float* y, unsigned tokens, unsigned rows, unsigned cols,
+                               hipStream_t stream, bool prefill = false) {
+    if (w.type != TensorType::MIX1) return false;
+    const auto& p = *static_cast<const mix::Runtime::Projection*>(w.ptr);
+    if (!p.matrix.rotated) return false;
+    const mix::Runtime::SharedProjection one{&p.matrix, y, rows};
+    p.runtime->project_shared(&one, 1, gate, tokens, cols, stream, prefill, up);
+    return true;
+}
 
 inline void project_mix(const DeviceTensor& w, const float* x, float* y,
                         int tokens, int rows, int cols, hipStream_t stream, bool prefill = false) {
