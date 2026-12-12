@@ -43,7 +43,7 @@ public:
     UkaRuntime(const UkaRuntime&) = delete;
     UkaRuntime& operator=(const UkaRuntime&) = delete;
 
-    bool init(std::string& err);
+    bool init(std::string& err, bool single_gpu = false);
     void shutdown();
 
     const GpuDeviceInfo& primary() const { return primary_; }

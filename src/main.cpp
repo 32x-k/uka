@@ -1,4 +1,5 @@
 #include "uka/engine.hpp"
+#include "uka/native_mtp.hpp"
 #include "uka/hot_profile.hpp"
 #include "uka/server.hpp"
 #include "uka/tree_evict_lut.hpp"
@@ -14,6 +15,13 @@
 #include <string_view>
 #include <system_error>
 #include <vector>
+
+#include <unistd.h>
+
+#ifdef UKA_NATIVE_PROCESS
+extern "C" void uka_native_perf_reset();
+extern "C" void uka_native_perf_dump(int generated_tokens);
+#endif
 
 namespace {
 
@@ -76,6 +84,22 @@ uka::ToolCallPromptFormat resolve_tool_call_prompt_format(const std::string& mod
 }
 
 int main(int argc, char** argv) {
+#ifndef UKA_NATIVE_PROCESS
+    // Split the process before any GPU runtime initialization. libamdhip64 may
+    // be dynamically linked into this launcher, but exec replaces it with a
+    // HIP-free image before a ROCm context or KFD VM is created.
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::string_view(argv[i]) == "--backend" &&
+            std::string_view(argv[i + 1]) == "native") {
+            const std::filesystem::path native_path =
+                std::filesystem::path(argv[0]).parent_path() / "uka-native";
+            execv(native_path.c_str(), argv);
+            std::fprintf(stderr, "[uka] failed to execute %s: %s\n",
+                         native_path.c_str(), std::strerror(errno));
+            return 1;
+        }
+    }
+#endif
     const char* model_env = std::getenv("UKA_MODEL_DIR");
     const char* home_env = std::getenv("HOME");
     std::string model_dir = model_env && model_env[0]
@@ -102,6 +126,9 @@ int main(int argc, char** argv) {
     bool calibrate_tree_evict = false;
     int tree_nodes = 0; // >0: DForkTree speculative decoding with N total nodes
     std::string native_head_path;
+    std::string ple_path;
+    std::string twx_path;
+    bool max_seq_explicit = false;
     std::string mmproj_path;
     std::string image_path;
     bool kv_int8 = false;
@@ -125,10 +152,12 @@ int main(int argc, char** argv) {
     const char* max_batch_env = std::getenv("UKA_HTTP_MAX_BATCH");
     int max_batch_size = max_batch_env ? std::atoi(max_batch_env) : 1;
     uka::TranslateConfig translate_cfg = uka::translate_config_from_env();
+    std::string backend;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if ((a == "-m" || a == "--model") && i + 1 < argc) model_dir = argv[++i];
+        else if (a == "--backend" && i + 1 < argc) backend = argv[++i];
         else if (a == "--native-head-gguf") {
             if (++i >= argc || !*argv[i] || std::string_view(argv[i]).starts_with("--")) {
                 std::fprintf(stderr, "--native-head-gguf requires a GGUF path\n");
@@ -136,13 +165,21 @@ int main(int argc, char** argv) {
             }
             native_head_path = argv[i];
         }
+        else if (a == "--ple") {
+            if (++i >= argc || !*argv[i]) { std::fprintf(stderr, "--ple requires a PLE Q8_0 GGUF file\n"); return 1; }
+            ple_path = argv[i];
+        }
+        else if (a == "--twx") {
+            if (++i >= argc || !*argv[i]) { std::fprintf(stderr, "--twx requires a TWX1 file\n"); return 1; }
+            twx_path = argv[i];
+        }
         else if (a == "--exl3") {
             if (++i >= argc || !*argv[i]) { std::fprintf(stderr, "--exl3 requires a checkpoint directory\n"); return 1; }
             exl3_dir = argv[i];
         }
         else if ((a == "-p" || a == "--prompt") && i + 1 < argc) prompt = argv[++i];
         else if ((a == "-n" || a == "--max-tokens") && i + 1 < argc) max_tokens = std::atoi(argv[++i]);
-        else if (a == "--max-seq" && i + 1 < argc) max_seq = std::atoi(argv[++i]);
+        else if (a == "--max-seq" && i + 1 < argc) { max_seq = std::atoi(argv[++i]); max_seq_explicit = true; }
         else if (a == "--hot-experts" && i + 1 < argc) { hot_experts = std::atoi(argv[++i]); hot_explicit = true; }
         else if (a == "--hot-uniform") hot_uniform = true;
         else if (a == "--hot-profile" && i + 1 < argc) hot_profile_path = argv[++i];
@@ -176,6 +213,7 @@ int main(int argc, char** argv) {
         else if (a == "--mmproj" && i + 1 < argc) mmproj_path = argv[++i];
         else if (a == "--image" && i + 1 < argc) image_path = argv[++i];
         else if (a == "--kv-int8") kv_int8 = true;
+        else if (a == "--kv-offload-8060s") setenv("UKA_KV_OFFLOAD_HELPER", "1", 1);
         else if (a == "--ban-zh") ban_zh = true;
         else if (a == "--ban-zh-hard") { ban_zh = true; ban_zh_hard = true; }
         else if (a == "--ban-zh-jis2013") { ban_zh = true; ban_zh_jis2013 = true; }
@@ -200,6 +238,18 @@ int main(int argc, char** argv) {
         else if (a == "--dfly2" && i + 1 < argc) dfly2_load_dir = argv[++i];
     }
 
+#ifdef UKA_NATIVE_PROCESS
+    if (!backend.empty() && backend != "native") {
+        std::fprintf(stderr, "--backend %s is unavailable in the native executable\n", backend.c_str());
+        return 1;
+    }
+    setenv("UKA_GGUF_PF_ORDERED", "1", 0);
+#else
+    if (!backend.empty() && backend != "hip" && backend != "native") {
+        std::fprintf(stderr, "--backend must be 'hip' or 'native'\n");
+        return 1;
+    }
+#endif
     if (max_batch_size < 1 || max_batch_size > 4) {
         std::fprintf(stderr, "--max-batch-size / UKA_HTTP_MAX_BATCH must be in the range 1..4\n");
         return 1;
@@ -246,7 +296,13 @@ int main(int argc, char** argv) {
     // qwen4exp small-expert variants (notably 40-layer/256-expert Qwen4-35B-A3B)
     // are sized for all-expert R9700 residency. Probe only GGUF metadata here;
     // explicit --hot-experts always wins and the 125B defaults are unchanged.
-    if (!hot_explicit && exl3_dir.empty()) {
+    const bool mix_model = std::filesystem::path(model_dir).extension() == ".mix";
+    if (mix_model && !max_seq_explicit) max_seq = 4096;
+    if (mix_model && mtp_embedded_auto) {
+        std::fprintf(stderr, "MIX1 has no embedded NextN tail; pass --mtp <nextn.gguf>\n");
+        return 1;
+    }
+    if (!mix_model && !hot_explicit && exl3_dir.empty()) {
         uka::GgufModel probe;
         std::string probe_err;
         if (probe.open(model_dir, probe_err)) {
@@ -258,10 +314,32 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Reject incompatible standalone drafts before initializing the target GPU.
+    // The drafter repeats the audit on the mapping it actually uploads.
+    if (!mtp_path.empty()) {
+        uka::GgufModel draft;
+        std::string error;
+        if (!draft.open(mtp_path, error)) {
+            std::fprintf(stderr, "MTP probe failed: %s\n", error.c_str());
+            return 1;
+        }
+        if (!uka::has_nextn_projection(draft)) {
+            uka::GgufModel target;
+            if (mix_model || !exl3_dir.empty() || !target.open(model_dir, error) ||
+                !target.find("token_embd.weight") ||
+                target.find("token_embd.weight")->type != uka::TensorType::Q8_0 ||
+                !uka::audit_standalone_mtp(draft, target.config(), error)) {
+                std::fprintf(stderr, "Standalone MTP: %s\n",
+                             error.empty() ? "requires Q8_0 target embeddings" : error.c_str());
+                return 1;
+            }
+        }
+    }
+
     uka::UkaEngine engine;
     std::string err;
     auto t_load0 = std::chrono::steady_clock::now();
-    if (!engine.load(model_dir, max_seq, hot_experts, err, kv_int8, hot_uniform, exl3_dir, native_head_path)) {
+    if (!engine.load(model_dir, max_seq, hot_experts, err, kv_int8, hot_uniform, exl3_dir, native_head_path, ple_path, twx_path)) {
         std::fprintf(stderr, "[uka] Load failed: %s\n", err.c_str());
         return 1;
     }
@@ -466,6 +544,9 @@ int main(int argc, char** argv) {
     };
 
     // Decode (standard or MTP Speculative Decoding!)
+#ifdef UKA_NATIVE_PROCESS
+    uka_native_perf_reset();
+#endif
     auto t_dec0 = std::chrono::steady_clock::now();
     int generated = 0;
     int total_drafts = 0, total_accepted = 0, spec_steps = 0;
@@ -529,6 +610,9 @@ int main(int argc, char** argv) {
     }
     auto t_dec1 = std::chrono::steady_clock::now();
     double dec_s = std::chrono::duration<double>(t_dec1 - t_dec0).count();
+#ifdef UKA_NATIVE_PROCESS
+    uka_native_perf_dump(generated);
+#endif
 
     if (token_ids_file && std::fclose(token_ids_file) != 0) token_ids_ok = false;
     if (!token_ids_ok) {
@@ -559,6 +643,15 @@ int main(int argc, char** argv) {
                     tag, spec_steps, total_accepted, total_drafts,
                     100.0 * total_accepted / std::max(1, total_drafts),
                     double(total_accepted + spec_steps) / spec_steps);
+        if (const auto* pol = engine.mtp_policy()) {
+            const auto& st = pol->stats();
+            std::printf("MTP policy: %lld plain + %lld spec rounds (gate p>=%.2f), spec accepted %lld/%lld (%.1f%%), "
+                        "spec avg %.2f tok/round\n",
+                        static_cast<long long>(st.plain_rounds), static_cast<long long>(st.spec_rounds),
+                        pol->threshold(), static_cast<long long>(st.accepted),
+                        static_cast<long long>(st.drafts), 100.0 * st.accepted / std::max<int64_t>(1, st.drafts),
+                        double(st.accepted + st.spec_rounds) / std::max<int64_t>(1, st.spec_rounds));
+        }
         if (engine.tree_spec_enabled())
             std::printf("DForkTree off-spine: %d/%d accepted draft tokens reached via non-first-child forks (%.1f%%)\n",
                         engine.tree_offspine_accepted(), total_accepted,

@@ -42,7 +42,7 @@ UkaRuntime::~UkaRuntime() {
     shutdown();
 }
 
-bool UkaRuntime::init(std::string& err) {
+bool UkaRuntime::init(std::string& err, bool single_gpu) {
     shutdown();
 
     int count = 0;
@@ -82,6 +82,7 @@ bool UkaRuntime::init(std::string& err) {
         return false;
     }
 
+    if (single_gpu) helper_ = GpuDeviceInfo{};
     st = hipSetDevice(primary_.id);
     if (st != hipSuccess) {
         err = std::string("hipSetDevice(primary) failed: ") + hipGetErrorString(st);

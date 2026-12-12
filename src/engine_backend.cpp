@@ -1,4 +1,5 @@
 #include "engine_backend.hpp"
+#include "engine_mix.hpp"
 #include "engine_internal.hpp"
 #include "uka/env_flags.hpp"
 #include "uka/kernels.hpp"
@@ -20,7 +21,9 @@ namespace uka::engine_detail {
 
 void project_dense_rows(const DeviceTensor& w, const float* x, float* y,
                         int tokens, int rows, int cols, hipStream_t stream, DenseRows kernel) {
-    if (kernel == DenseRows::Gemv) {
+    if (w.type == TensorType::MIX1) {
+        project_mix(w, x, y, tokens, rows, cols, stream);
+    } else if (kernel == DenseRows::Gemv) {
         kernels::launch_gemv_batch(w.type, w.ptr, x, y, rows, cols, tokens, stream);
     } else {
         kernels::launch_gemm(w.type, w.ptr, x, y, tokens, rows, cols, stream);
@@ -90,6 +93,22 @@ bool project_exl3_verify(const DeviceTensor& w, const __half* x, float* y, __hal
     return true;
 }
 
+bool project_exl3_verify_pair(const DeviceTensor& w0, const DeviceTensor& w1,
+                              const __half* x, float* y0, float* y1, __half* scratch,
+                              int tokens, hipStream_t stream, std::string& err) {
+    for (int off = 0; off < tokens; off += 8) {
+        const int count = std::min(8, tokens - off);
+        const hipError_t status = launch_exl3_gemv_f16_pair(
+            w0.matrix, w1.matrix,
+            reinterpret_cast<const _Float16*>(x) + size_t(off) * w0.matrix.cols,
+            y0 + size_t(off) * w0.matrix.rows,
+            y1 + size_t(off) * w1.matrix.rows,
+            reinterpret_cast<_Float16*>(scratch), count, stream);
+        if (!exl3_status(status, err)) return false;
+    }
+    return true;
+}
+
 bool project_verify_rows(const DeviceTensor& w, const float* x32, const __half* x16,
                          float* y, __half* scratch, int tokens, int rows, int cols,
                          hipStream_t stream, std::string& err, bool exl3, DenseRows kernel) {
@@ -118,11 +137,52 @@ namespace uka {
 using namespace engine_detail;
 
 void UkaEngine::project(const DeviceTensor& w, const float* x, float* y, int rows, int cols, hipStream_t stream) {
+    if (w.bf16_mirror) {
+        kernels::launch_gemv_bf16_exact(w.bf16_mirror, x, y, rows, cols, stream);
+        return;
+    }
     if (exl3_ && w.matrix.valid()) {
         kernels::launch_f32_to_fp16(x, exl3_input_, cols, stream);
         auto input = reinterpret_cast<_Float16*>(exl3_input_);
         launch_exl3_gemv_f16(w.matrix, input, y, input, 1, stream);
+    } else if (w.type == TensorType::MIX1) {
+        project_mix(w, x, y, 1, rows, cols, stream);
     } else kernels::launch_gemv(w.type, w.ptr, x, y, rows, cols, stream);
+}
+
+bool UkaEngine::project_pair(const DeviceTensor& w0, const DeviceTensor& w1, const float* x,
+                             float* y0, float* y1, int rows0, int rows1, int cols, hipStream_t stream, int tokens, bool mix_prefill) {
+    if (w0.type != TensorType::MIX1 || w1.type != TensorType::MIX1)
+        return false;
+    const auto& p0 = *static_cast<const mix::Runtime::Projection*>(w0.ptr);
+    const auto& p1 = *static_cast<const mix::Runtime::Projection*>(w1.ptr);
+    if (p0.runtime != p1.runtime)
+        return false;
+    const mix::Runtime::SharedProjection projections[]{
+        {&p0.matrix, y0, unsigned(rows0)},
+        {&p1.matrix, y1, unsigned(rows1)},
+    };
+    p0.runtime->project_shared(projections, 2, x, tokens, cols, stream, mix_prefill);
+    return true;
+}
+
+bool UkaEngine::project_triple(const DeviceTensor& w0, const DeviceTensor& w1, const DeviceTensor& w2,
+                               const float* x, float* y0, float* y1, float* y2,
+                               int rows0, int rows1, int rows2, int cols, hipStream_t stream, int tokens, bool mix_prefill) {
+    if (w0.type != TensorType::MIX1 || w1.type != TensorType::MIX1 || w2.type != TensorType::MIX1)
+        return false;
+    const auto& p0 = *static_cast<const mix::Runtime::Projection*>(w0.ptr);
+    const auto& p1 = *static_cast<const mix::Runtime::Projection*>(w1.ptr);
+    const auto& p2 = *static_cast<const mix::Runtime::Projection*>(w2.ptr);
+    if (p0.runtime != p1.runtime || p0.runtime != p2.runtime)
+        return false;
+    const mix::Runtime::SharedProjection projections[]{
+        {&p0.matrix, y0, unsigned(rows0)},
+        {&p1.matrix, y1, unsigned(rows1)},
+        {&p2.matrix, y2, unsigned(rows2)},
+    };
+    p0.runtime->project_shared(projections, 3, x, tokens, cols, stream, mix_prefill);
+    return true;
 }
 
 bool UkaEngine::run_exl3_experts(int layer, std::string& err) {
@@ -150,9 +210,9 @@ bool UkaEngine::run_exl3_experts(int layer, std::string& err) {
         hipSetDevice(rt_.helper().id);
         auto scratch = reinterpret_cast<_Float16*>(h8060_inter_);
         auto st = launch_exl3_moe_gate_up_swiglu(dev1_ptr(exl3_cold_args_), cold, f,
-                      reinterpret_cast<_Float16*>(dev1_ptr(s_x_fp16_)), scratch, hs, exl3_low_rates_only_);
+                      reinterpret_cast<_Float16*>(dev1_ptr(s_x_fp16_)), scratch, hs, exl3_low_rates_only_, exl3_mixed_format_);
         if (st == hipSuccess) st = launch_exl3_moe_down_weighted(dev1_ptr(exl3_cold_args_), cold, h,
-                      scratch, dev1_ptr(s_cold_w_), dev1_ptr(exl3_cold_out_), hs, exl3_low_rates_only_);
+                      scratch, dev1_ptr(s_cold_w_), dev1_ptr(exl3_cold_out_), hs, exl3_low_rates_only_, exl3_mixed_format_);
         if (st == hipSuccess) st = hipStreamWriteValue32(hs, dev1_ptr(s_sync_flag_), ++helper_sync_seq_, 0);
         hipSetDevice(rt_.primary().id);
         if (!exl3_status(st, err)) return false;
@@ -162,9 +222,9 @@ bool UkaEngine::run_exl3_experts(int layer, std::string& err) {
     if (hot) {
         auto scratch = reinterpret_cast<_Float16*>(d_hot_inter_);
         if (!exl3_status(launch_exl3_moe_gate_up_swiglu(dev0_ptr(exl3_hot_args_), hot, f,
-                reinterpret_cast<_Float16*>(d_x_fp16_), scratch, ps, exl3_low_rates_only_), err) ||
+                reinterpret_cast<_Float16*>(d_x_fp16_), scratch, ps, exl3_low_rates_only_, exl3_mixed_format_), err) ||
             !exl3_status(launch_exl3_moe_down_weighted(dev0_ptr(exl3_hot_args_), hot, h,
-                scratch, dev0_ptr(s_hot_w_), d_block_out_, ps, exl3_low_rates_only_), err)) return false;
+                scratch, dev0_ptr(s_hot_w_), d_block_out_, ps, exl3_low_rates_only_, exl3_mixed_format_), err)) return false;
         kernels::launch_f32_to_fp16(d_block_out_, d_hot_out_, h, ps);
     }
     if (cold) {
@@ -186,7 +246,7 @@ hipError_t UkaEngine::record_exl3_m1_experts(bool cold) {
         reinterpret_cast<_Float16*>(cold ? dev1_ptr(s_x_fp16_) : d_x_fp16_),
         cold ? reinterpret_cast<_Float16*>(h8060_inter_) : reinterpret_cast<_Float16*>(d_hot_inter_),
         reinterpret_cast<_Float16*>(cold ? dev1_ptr(s_cold_out_) : d_hot_out_),
-        cold ? rt_.helper_stream() : rt_.primary_stream(), exl3_low_rates_only_);
+        cold ? rt_.helper_stream() : rt_.primary_stream(), exl3_low_rates_only_, exl3_mixed_format_);
 }
 
 hipError_t UkaEngine::record_m1_route(int layer) {
@@ -245,17 +305,16 @@ void UkaEngine::record_router(int l, hipStream_t ps, bool fused_m1, bool publish
     const auto& lw = layers_[l];
     const int H = geometry.hidden();
     const int k_used = geometry.experts_per_token();
+    const bool deferred_mix_router = mix_ && device_route && !exl3_ && !logits;
+    if (deferred_mix_router) return;
     if (!logits) {
         project(lw.ffn_gate_inp, d_mixed_, d_router_logits_, geometry.experts(), H, ps);
         logits = d_router_logits_;
     }
     if (device_route && !exl3_) {
-        kernels::launch_router_top10(logits, d_router_ids_, d_router_w_,
-                                     geometry.experts(), k_used, ps);
-        // Preserve exact expert-activation accounting without making decode wait for
-        // router results. The tiny D2H copy is fully asynchronous on the same stream.
-        hipMemcpyAsync(s_router_history_ + size_t(l) * 16, d_router_ids_, size_t(k_used) * sizeof(int32_t),
-                       hipMemcpyDeviceToHost, ps);
+        kernels::launch_router_top10_mirror(logits, d_router_ids_, d_router_w_,
+                                            d_router_history_ + size_t(l) * 16,
+                                            geometry.experts(), k_used, ps);
     } else {
         kernels::launch_router_top10(logits, dev0_ptr(s_router_ids_), dev0_ptr(s_router_w_),
                                      geometry.experts(), k_used, ps);
@@ -269,6 +328,7 @@ void UkaEngine::record_router(int l, hipStream_t ps, bool fused_m1, bool publish
         }
         return;
     }
+    if (mix_) return;
     kernels::launch_quantize_q8_1(d_mixed_, d_x_q8_1_, H, ps);
     if (!device_route) {
         hipMemcpyAsync(s_x_q8_1_, d_x_q8_1_, size_t(H / 32) * sizeof(BlockQ8_1), hipMemcpyDeviceToHost, ps);
@@ -302,8 +362,29 @@ void UkaEngine::record_layer_shared(int l, hipStream_t ps, bool reuse_m1_input) 
                                       input, d_sh_gate_, d_sh_up_,
                                       reinterpret_cast<_Float16*>(exl3_input_), 1, ps);
         } else {
-            project(lw.ffn_gate_shexp, d_mixed_, d_sh_gate_, FFN, H, ps);
-            project(lw.ffn_up_shexp,   d_mixed_, d_sh_up_,   FFN, H, ps);
+            bool fused_router = false;
+            if (mix_ && device_moe_decode_) {
+                fused_router = project_triple(lw.ffn_gate_inp, lw.ffn_gate_shexp, lw.ffn_up_shexp,
+                                              d_mixed_, d_router_logits_, d_sh_gate_, d_sh_up_,
+                                              geometry.experts(), FFN, FFN, H, ps);
+                if (fused_router) {
+                    kernels::launch_router_top10_mirror(d_router_logits_, d_router_ids_, d_router_w_,
+                                                        d_router_history_ + size_t(l) * 16,
+                                                        geometry.experts(), geometry.experts_per_token(), ps);
+                }
+            }
+            if (!fused_router) {
+                if (mix_ && device_moe_decode_) {
+                    project(lw.ffn_gate_inp, d_mixed_, d_router_logits_, geometry.experts(), H, ps);
+                    kernels::launch_router_top10_mirror(d_router_logits_, d_router_ids_, d_router_w_,
+                                                        d_router_history_ + size_t(l) * 16,
+                                                        geometry.experts(), geometry.experts_per_token(), ps);
+                }
+                if (!project_pair(lw.ffn_gate_shexp, lw.ffn_up_shexp, d_mixed_, d_sh_gate_, d_sh_up_, FFN, FFN, H, ps)) {
+                    project(lw.ffn_gate_shexp, d_mixed_, d_sh_gate_, FFN, H, ps);
+                    project(lw.ffn_up_shexp,   d_mixed_, d_sh_up_,   FFN, H, ps);
+                }
+            }
         }
         kernels::launch_swiglu(d_sh_gate_, d_sh_up_, d_sh_gate_, FFN, ps);
     }
@@ -333,7 +414,8 @@ void UkaEngine::record_lm_head(hipStream_t ps) {
         }
     }
     project(w_output_, d_mixed_, d_logits_, static_cast<int>(tok_.vocab_size()), H, ps);
-    kernels::launch_argmax_f32(d_logits_, static_cast<int>(tok_.vocab_size()), dev0_ptr(s_next_tok_), ps, d_ban_mask_, ban_penalty_);
+    kernels::launch_logits_argmax(d_logits_, static_cast<int>(tok_.vocab_size()), d_argmax_parts_,
+                                  dev0_ptr(s_next_tok_), ps, d_ban_mask_, ban_penalty_);
     lm_head_record_fused_ = false;
 }
 
@@ -362,16 +444,65 @@ bool UkaEngine::dispatch_batch_experts(int layer, int row, const float* mixed,
         if (st == hipSuccess) {
             st = launch_exl3_m1_experts(helper.experts, helper.weights, helper.count, k, h, f,
                 reinterpret_cast<const _Float16*>(helper.input), reinterpret_cast<_Float16*>(h8060_inter_),
-                reinterpret_cast<_Float16*>(helper.output), hs, exl3_low_rates_only_);
+                reinterpret_cast<_Float16*>(helper.output), hs, exl3_low_rates_only_, exl3_mixed_format_);
         }
         hipSetDevice(rt_.primary().id);
         if (!exl3_status(st, err)) return false;
     }
     if (!exl3_status(launch_exl3_m1_experts(d_m1_hot_, d_m1_hot_w_, d_m1_hot_count_, k, h, f,
             reinterpret_cast<const _Float16*>(activation), reinterpret_cast<_Float16*>(d_hot_inter_),
-            reinterpret_cast<_Float16*>(batch_.hot + row * h), ps, exl3_low_rates_only_), err)) return false;
+            reinterpret_cast<_Float16*>(batch_.hot + row * h), ps, exl3_low_rates_only_, exl3_mixed_format_), err)) return false;
     return exl3_status(hipMemcpyAsync(batch_.flags + row, d_m1_hot_count_ + 1, sizeof(int),
                                      hipMemcpyDeviceToDevice, ps), err);
+}
+
+void UkaEngine::project_mix_verify_rows(const DeviceTensor& w, const float* x, float* y,
+                                        int tokens, int rows, int cols, hipStream_t ps, bool prefill) {
+    if (prefill && mix_->use_prefill_wmma() && w.type == TensorType::F32 &&
+        tokens >= 16 && rows >= 64 && cols % 32 == 0) {
+        kernels::launch_gemm(w.type, w.ptr, x, y, tokens, rows, cols, ps);
+    } else if (w.bf16_mirror) {
+        kernels::launch_gemv_bf16_exact_batch(w.bf16_mirror, nullptr, x, y, nullptr,
+                                              rows, 0, cols, 1, tokens, ps);
+    } else if (w.type == TensorType::MIX1) {
+        project_mix(w, x, y, tokens, rows, cols, ps, prefill);
+    } else if (prefill && w.type == TensorType::F32 && !(rows == 512 && cols == 2560)) {
+        // The F32 batch kernels use the same lane and split-K trees as
+        // launch_gemv, except for the specialized 512 x 2560 router.
+        int t = 0;
+        if (cols % 4 == 0 && tokens >= 24) {
+            t = tokens / 8 * 8;
+            kernels::launch_gemv_batch(w.type, w.ptr, x, y, rows, cols, t, ps);
+        }
+        for (; t < tokens; t += 8)
+            kernels::launch_gemv_batch(w.type, w.ptr, x + size_t(t) * cols, y + size_t(t) * rows,
+                                       rows, cols, std::min(8, tokens - t), ps);
+    } else {
+        for (int t = 0; t < tokens; ++t)
+            project(w, x + size_t(t) * cols, y + size_t(t) * rows, rows, cols, ps);
+    }
+}
+
+void UkaEngine::record_mix_verify_hc(const DeviceTensor& norm, const DeviceTensor& down,
+                                     const DeviceTensor& up, const DeviceTensor* inject,
+                                     int T, hipStream_t ps, bool prefill, int offset) {
+    const auto& cfg = model_.config();
+    const ModelGeometry geometry(cfg);
+    const int H = geometry.hidden(), hc = geometry.hc_streams();
+    const int width = geometry.hc_width(), rank = geometry.hc_rank();
+    kernels::launch_rms_norm_grouped(vb_R_ + size_t(offset) * width, static_cast<const float*>(norm.ptr), vb_xn_,
+                                     H, T * hc, hc, cfg.rms_eps, ps);
+    if (inject && inject->bf16_mirror && down.bf16_mirror &&
+        !(prefill && T >= 16 && mix_->use_prefill_wmma())) {
+        kernels::launch_gemv_bf16_exact_batch(down.bf16_mirror, inject->bf16_mirror, vb_xn_,
+                                              vb_lo_, vb_inj_ + size_t(offset) * hc, rank, hc, width, hc, T, ps);
+    } else {
+        project_mix_verify_rows(down, vb_xn_, vb_lo_, T, rank, width, ps, prefill);
+        kernels::launch_gr_down_silu_batch(vb_lo_, T, rank, hc, ps);
+        if (inject) project_mix_verify_rows(*inject, vb_xn_, vb_inj_ + size_t(offset) * hc, T, hc, width, ps, prefill);
+    }
+    project_mix_verify_rows(up, vb_lo_, vb_gate_hc_, T, width, rank, ps, prefill);
+    kernels::launch_gr_pre_gated_batch(vb_xn_, vb_gate_hc_, vb_mixed_ + size_t(offset) * H, T, H, hc, ps, prefill);
 }
 
 void UkaEngine::record_verify_layer_shared(int l, int T, hipStream_t ps) {
@@ -408,7 +539,15 @@ void UkaEngine::record_verify_lm(int T, hipStream_t ps) {
     };
 
     const bool fused_t = (T == 2 || T == 3 || T == 4 || T == 6 || T == 8);
-    hipMemcpyAsync(v_R_out_, vb_R_, size_t(T) * hc_dim * sizeof(float), hipMemcpyDeviceToDevice, ps);
+    note_verify_copy(hipMemcpyAsync(v_R_out_, vb_R_, size_t(T) * hc_dim * sizeof(float), hipMemcpyDeviceToDevice, ps));
+    if (mix_ && T >= 2 && T <= 8 && !std::getenv("UKA_BATCH_SERIAL")) {
+        const int vocab = static_cast<int>(tok_.vocab_size());
+        record_mix_verify_hc(w_out_hc_norm_, w_out_hc_down_, w_out_hc_up_, nullptr, T, ps);
+        project_mix_verify_rows(w_output_, vb_mixed_, v_logits_, T, vocab, H, ps);
+        kernels::launch_argmax_f32_batch(v_logits_, T, vocab, to_d0(vs_preds_), ps, d_ban_mask_, ban_penalty_);
+        verify_lm_record_fused_ = false;
+        return;
+    }
     if (use_gguf_decode_order()) {
         verify_lm_record_fused_ = lmhead_verify_fused();
         const int vocab = static_cast<int>(tok_.vocab_size());
@@ -417,10 +556,14 @@ void UkaEngine::record_verify_lm(int T, hipStream_t ps) {
             if (verify_lm_record_fused_) {
                 kernels::launch_lmhead_argmax(w_output_.type, w_output_.ptr, d_mixed_, 1, vocab, H,
                     d_ban_mask_, ban_penalty_, nullptr, 1.0f, to_d0(vs_preds_) + t, ps);
+            } else if (mix_) {
+                note_verify_copy(hipMemcpyAsync(vb_mixed_ + size_t(t) * H, d_mixed_, size_t(H) * sizeof(float),
+                               hipMemcpyDeviceToDevice, ps));
             } else {
                 project(w_output_, d_mixed_, v_logits_ + size_t(t) * vocab, vocab, H, ps);
             }
         }
+        if (mix_) project_dense_rows(w_output_, vb_mixed_, v_logits_, T, vocab, H, ps);
         if (!verify_lm_record_fused_) {
             kernels::launch_argmax_f32_batch(v_logits_, T, vocab, to_d0(vs_preds_), ps, d_ban_mask_, ban_penalty_);
         }

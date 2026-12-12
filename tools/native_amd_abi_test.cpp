@@ -7,7 +7,7 @@ static_assert(arch_traits("gfx1201")->gfx_target_version == 120001);
 static_assert(!arch_traits("gfx1151:xnack+"));
 static_assert(allowed_kernarg_kind("global_buffer"));
 static_assert(allowed_kernarg_kind("by_value"));
-static_assert(!allowed_kernarg_kind("hidden_global_offset_x"));
+static_assert(allowed_kernarg_kind("hidden_global_offset_x"));
 static_assert(allowed({3, true, true, true, false, false, false}));
 static_assert(!allowed({4, true, true, true, false, false, false}));
 static_assert(!allowed({3, true, true, true, true, false, false}));

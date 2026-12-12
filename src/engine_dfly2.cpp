@@ -37,7 +37,7 @@ bool UkaEngine::speculative_step_dfly2(int32_t cur_tok, std::vector<int32_t>& ou
     hipSetDevice(rt_.primary().id);
     hipStream_t ps = rt_.primary_stream();
 
-    const bool prof = (std::getenv("UKA_PROF") != nullptr);
+    const bool prof = prof_enabled();
     auto now_ms = []() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     double t0 = prof ? now_ms() : 0.0;
 
@@ -241,10 +241,11 @@ bool UkaEngine::speculative_step_dfly2(int32_t cur_tok, std::vector<int32_t>& ou
     cached_tokens_.insert(cached_tokens_.end(), verify_toks.begin(), verify_toks.begin() + n_keep);
     hist_note_appended(hist_base, n_keep);
     if (suffix_drafter_) suffix_drafter_->append_tokens(verify_toks.data(), n_keep);
+    note_ngram_tokens(verify_toks.data(), n_keep);
 
     // ---- 4. Rollback / parity commit -----------------------------------------
     if (n_keep < static_cast<int>(verify_toks.size())) {
-        rollback_verified_state(pos0, n_keep, ple_prev_snap, verify_toks, ps);
+        if (!rollback_verified_state(pos0, n_keep, ple_prev_snap, verify_toks, ps, err)) return false;
     } else if (parity_pool_) {
         gdn_parity_ ^= 1;
     }

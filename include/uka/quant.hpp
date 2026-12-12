@@ -32,6 +32,7 @@ enum class TensorType : uint32_t {
     Q2_0    = 42, // Strata custom 2-bit block: 64 elems in 18 bytes (2B fp16 d + 16B qs, val=(code-1)*d)
 
     // Uka environment-specific repacked formats (16-byte aligned, separate scale plane)
+    MIX1    = 101, // Engine-owned MIX1 projection descriptor
     UKA_Q8  = 100, // [N, K] int8 qs_plane (16B aligned) followed by [N, K/32] fp16 scale_plane
 };
 

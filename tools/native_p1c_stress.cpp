@@ -168,11 +168,11 @@ void architecture_model_test(std::ostringstream &report) {
   require(gfx1151.release_event != gfx1201.release_event,
           "architecture-specific release events are not distinct");
   constexpr abi::ComputeDispatch dispatch{
-      0x123456789a00, 0xabcd12345678, 1, 4, 0x40, 513, {4, 1, 1}, {64, 1, 1}};
+      0x123456789a00, 0xabcd12345678, 0, 1, 4, 0x40, 513, {4, 1, 1}, {64, 1, 1}};
   static_assert(abi::packet3(0x10, 59) == 0xc03a1000);
   static_assert(abi::signal_packet(gfx1151, 0x1000, 1).size() == 10);
   static_assert(abi::dispatch_packet(gfx1201, dispatch, 0x1000, 1).size() ==
-                54);
+                58);
   require(parity::target("gfx1151") == 110501 &&
               parity::target("gfx1201") == 120001,
           "stress target mapping does not cover both architectures");

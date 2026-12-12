@@ -1,0 +1,230 @@
+#include "engine_internal.hpp"
+#include "uka/kernels.hpp"
+#include "uka/prefill_kernels.hpp"
+#include "uka/qwen4_kernels.hpp"
+
+#include <algorithm>
+#include <cstring>
+
+namespace uka {
+
+using namespace engine_detail;
+
+namespace {
+constexpr uint32_t kKvoffScratchSlots = 16; // matches UkaEngine::kMaxVerifyT
+
+size_t kvoff_align(size_t x) {
+    return (x + 255) & ~size_t(255);
+}
+} // namespace
+
+bool UkaEngine::alloc_kvoffload_layer(int layer, std::string& err) {
+    const auto& cfg = model_.config();
+    auto entry = std::make_unique<KvOffloadLayer>();
+    entry->layout = make_kvoff_layout(cfg.head_count_kv, uint32_t(max_seq_),
+                                      cfg.key_length, kKvoffScratchSlots);
+    if (!kvoff_layout_disjoint(entry->layout)) {
+        err = "internal error: overlapping 8060S KV offload layout";
+        return false;
+    }
+    entry->storage = std::make_unique<SharedBuffer>();
+    if (!entry->storage->alloc(entry->layout.total_bytes, err)) {
+        err = "8060S UMA KV allocation failed: " + err;
+        return false;
+    }
+    auto* base = static_cast<uint8_t*>(entry->storage->host_ptr);
+    entry->k = reinterpret_cast<__half*>(base + entry->layout.k_offset);
+    entry->v = reinterpret_cast<__half*>(base + entry->layout.v_offset);
+    entry->k_scratch = reinterpret_cast<__half*>(base + entry->layout.k_scratch_offset);
+    entry->v_scratch = reinterpret_cast<__half*>(base + entry->layout.v_scratch_offset);
+    k_cache_[layer] = entry->k;
+    v_cache_[layer] = entry->v;
+    kvoff_layers_[layer] = std::move(entry);
+    return true;
+}
+
+bool UkaEngine::init_kvoffload_runtime(std::string& err) {
+    if (!kv_offload_) return true;
+    if (!rt_.has_helper()) {
+        err = "--kv-offload-8060s requires the integrated 8060S helper GPU";
+        return false;
+    }
+    if (!rt_.helper().arch.starts_with("gfx1151")) {
+        err = "--kv-offload-8060s requires a gfx1151 8060S helper, got " + rt_.helper().arch;
+        return false;
+    }
+
+    const auto& cfg = model_.config();
+    const int n_layers = static_cast<int>(cfg.block_count);
+    const size_t qfull_bytes = size_t(cfg.head_count) * 2 * cfg.key_length * sizeof(float);
+    const size_t qfp16_bytes = size_t(cfg.head_count) * cfg.key_length * sizeof(__half);
+    const size_t raw_bytes = size_t(cfg.head_count_kv) * cfg.key_length * sizeof(float);
+    const size_t out_bytes = size_t(cfg.head_count) * cfg.value_length * sizeof(float);
+    const size_t norm_bytes = size_t(n_layers) * cfg.key_length * sizeof(float);
+    const size_t tile_bytes = size_t(kernels::kMaxSparseTiles) * sizeof(int32_t);
+
+    size_t total = 0;
+    auto reserve = [&](size_t bytes) {
+        const size_t off = kvoff_align(total);
+        total = off + kvoff_align(bytes);
+        return off;
+    };
+    const size_t qfull_off = reserve(qfull_bytes);
+    const size_t qfp16_off = reserve(qfp16_bytes);
+    const size_t kraw_off = reserve(raw_bytes);
+    const size_t vraw_off = reserve(raw_bytes);
+    const size_t out_off = reserve(out_bytes);
+    const size_t norms_off = reserve(norm_bytes);
+    const size_t tiles_off = reserve(tile_bytes);
+    const size_t pos_off = reserve(sizeof(int32_t));
+    if (!kvoff_shared_.alloc(total, err)) {
+        err = "8060S KV exchange allocation failed: " + err;
+        return false;
+    }
+    auto* base = static_cast<uint8_t*>(kvoff_shared_.host_ptr);
+    kvoff_qfull_ = reinterpret_cast<float*>(base + qfull_off);
+    kvoff_qfp16_ = reinterpret_cast<__half*>(base + qfp16_off);
+    kvoff_kraw_ = reinterpret_cast<float*>(base + kraw_off);
+    kvoff_vraw_ = reinterpret_cast<float*>(base + vraw_off);
+    kvoff_attn_out_ = reinterpret_cast<float*>(base + out_off);
+    kvoff_k_norms_ = reinterpret_cast<float*>(base + norms_off);
+    kvoff_tiles_ = reinterpret_cast<int32_t*>(base + tiles_off);
+    kvoff_pos_ = reinterpret_cast<int32_t*>(base + pos_off);
+
+    hipSetDevice(rt_.primary().id);
+    hipError_t st = hipStreamSynchronize(rt_.primary_stream());
+    if (st == hipSuccess) st = hipEventCreateWithFlags(&kvoff_ev_in_, hipEventDisableTiming | hipEventReleaseToSystem);
+    if (st != hipSuccess) {
+        err = std::string("8060S KV primary event init failed: ") + hipGetErrorString(st);
+        return false;
+    }
+    for (int l = 0; l < n_layers; ++l) {
+        if (!kvoff_layers_[l]) continue;
+        st = hipMemcpy(kvoff_k_norms_ + size_t(l) * cfg.key_length,
+                       layers_[l].attn_k_norm.ptr,
+                       size_t(cfg.key_length) * sizeof(float), hipMemcpyDeviceToHost);
+        if (st != hipSuccess) {
+            err = std::string("8060S KV norm staging failed: ") + hipGetErrorString(st);
+            return false;
+        }
+    }
+
+    const size_t part_o_elems = size_t(kernels::kQsaDecodeSplits) * cfg.head_count * cfg.value_length;
+    const size_t part_ml_elems = size_t(kernels::kQsaDecodeSplits) * cfg.head_count;
+    hipSetDevice(rt_.helper().id);
+    st = hipEventCreateWithFlags(&kvoff_ev_out_, hipEventDisableTiming | hipEventReleaseToSystem);
+    if (st == hipSuccess) st = hipMalloc(&kvoff_part_o_, part_o_elems * sizeof(float));
+    if (st == hipSuccess) st = hipMalloc(&kvoff_part_m_, part_ml_elems * sizeof(float));
+    if (st == hipSuccess) st = hipMalloc(&kvoff_part_l_, part_ml_elems * sizeof(float));
+    hipSetDevice(rt_.primary().id);
+    if (st != hipSuccess) {
+        err = std::string("8060S KV helper scratch allocation failed: ") + hipGetErrorString(st);
+        return false;
+    }
+
+    size_t committed = 0, scratch = 0;
+    int qsa_count = 0;
+    for (const auto& layer : kvoff_layers_) {
+        if (!layer) continue;
+        committed += 2 * layer->layout.committed_bytes;
+        scratch += 2 * layer->layout.scratch_bytes;
+        ++qsa_count;
+    }
+    std::fprintf(stderr,
+                 "[uka] 8060S KV offload enabled: layers=%d committed=%.2f GiB UMA + speculative scratch=%.2f MiB (slots=%u/layer)\n",
+                 qsa_count, committed / (1024.0 * 1024.0 * 1024.0),
+                 scratch / (1024.0 * 1024.0), kKvoffScratchSlots);
+    return true;
+}
+
+void UkaEngine::free_kvoffload() {
+    if (rt_.primary().id >= 0) {
+        hipSetDevice(rt_.primary().id);
+        hipStreamSynchronize(rt_.primary_stream());
+    }
+    if (rt_.has_helper()) {
+        hipSetDevice(rt_.helper().id);
+        hipStreamSynchronize(rt_.helper_stream());
+        hipSetDevice(rt_.primary().id);
+    }
+    if (kvoff_ev_in_) {
+        hipEventDestroy(kvoff_ev_in_);
+        kvoff_ev_in_ = nullptr;
+    }
+    if ((kvoff_ev_out_ || kvoff_part_o_ || kvoff_part_m_ || kvoff_part_l_) && rt_.has_helper()) {
+        hipSetDevice(rt_.helper().id);
+        if (kvoff_ev_out_) {
+            hipEventDestroy(kvoff_ev_out_);
+            kvoff_ev_out_ = nullptr;
+        }
+        if (kvoff_part_o_) hipFree(kvoff_part_o_);
+        if (kvoff_part_m_) hipFree(kvoff_part_m_);
+        if (kvoff_part_l_) hipFree(kvoff_part_l_);
+        kvoff_part_o_ = kvoff_part_m_ = kvoff_part_l_ = nullptr;
+    }
+    if (rt_.primary().id >= 0) hipSetDevice(rt_.primary().id);
+    kvoff_layers_.clear();
+    kvoff_shared_.free();
+    kvoff_qfull_ = nullptr;
+    kvoff_qfp16_ = nullptr;
+    kvoff_kraw_ = nullptr;
+    kvoff_vraw_ = nullptr;
+    kvoff_attn_out_ = nullptr;
+    kvoff_k_norms_ = nullptr;
+    kvoff_tiles_ = nullptr;
+    kvoff_pos_ = nullptr;
+    kvoff_error_ = hipSuccess;
+    kv_offload_ = false;
+}
+
+void UkaEngine::record_kvoffload_attention(int layer, int n_head, int n_kv, int head_dim,
+                                           int active_tiles, int dynamic_top_k, hipStream_t ps) {
+    if (kvoff_error_ != hipSuccess) return;
+    auto fail = [&](hipError_t st) {
+        if (st != hipSuccess && kvoff_error_ == hipSuccess) kvoff_error_ = st;
+    };
+    auto& off = *kvoff_layers_[layer];
+    const auto& cfg = model_.config();
+    const size_t qfull_bytes = size_t(n_head) * 2 * head_dim * sizeof(float);
+    const size_t qfp16_bytes = size_t(n_head) * head_dim * sizeof(__half);
+    const size_t raw_bytes = size_t(n_kv) * head_dim * sizeof(float);
+    const size_t out_bytes = size_t(n_head) * head_dim * sizeof(float);
+    auto hs = rt_.helper_stream();
+
+    *kvoff_pos_ = cur_pos_;
+    fail(hipMemcpyAsync(kvoff_qfull_, d_q_full_, qfull_bytes, hipMemcpyDeviceToHost, ps));
+    fail(hipMemcpyAsync(kvoff_qfp16_, d_q_fp16_, qfp16_bytes, hipMemcpyDeviceToHost, ps));
+    fail(hipMemcpyAsync(kvoff_kraw_, d_k_raw_, raw_bytes, hipMemcpyDeviceToHost, ps));
+    fail(hipMemcpyAsync(kvoff_vraw_, d_v_raw_, raw_bytes, hipMemcpyDeviceToHost, ps));
+    if (active_tiles > 0) {
+        fail(hipMemcpyAsync(kvoff_tiles_, d_idx_tiles_, size_t(active_tiles) * sizeof(int32_t),
+                            hipMemcpyDeviceToHost, ps));
+    }
+    fail(hipEventRecord(kvoff_ev_in_, ps));
+    if (kvoff_error_ != hipSuccess) return;
+
+    hipSetDevice(rt_.helper().id);
+    fail(hipStreamWaitEvent(hs, kvoff_ev_in_, 0));
+    kernels::launch_qsa_k_norm_rope_append(kvoff_kraw_, kvoff_vraw_,
+        kvoff_k_norms_ + size_t(layer) * head_dim,
+        off.k, off.v, n_kv, head_dim, int(cfg.rope_dim), kvoff_pos_, max_seq_,
+        cfg.rope_freq_base, cfg.rms_eps, hs);
+    fail(hipGetLastError());
+    if (active_tiles > 0) {
+        kernels::launch_qsa_decode_attn_gated_sparse(kvoff_qfp16_, kvoff_qfull_, off.k, off.v,
+            kvoff_part_o_, kvoff_part_m_, kvoff_part_l_, kvoff_attn_out_,
+            n_head, n_kv, head_dim, kvoff_pos_, max_seq_, 1.0f / std::sqrt(float(head_dim)), hs,
+            kvoff_tiles_, active_tiles, dynamic_top_k);
+    } else {
+        kernels::launch_qsa_decode_attn_gated(kvoff_qfp16_, kvoff_qfull_, off.k, off.v,
+            kvoff_part_o_, kvoff_part_m_, kvoff_part_l_, kvoff_attn_out_,
+            n_head, n_kv, head_dim, kvoff_pos_, max_seq_, 1.0f / std::sqrt(float(head_dim)), hs);
+    }
+    fail(hipGetLastError());
+    fail(hipEventRecord(kvoff_ev_out_, hs));
+    hipSetDevice(rt_.primary().id);
+    fail(hipStreamWaitEvent(ps, kvoff_ev_out_, 0));
+    fail(hipMemcpyAsync(d_attn_out_, kvoff_attn_out_, out_bytes, hipMemcpyHostToDevice, ps));
+}
+
+} // namespace uka

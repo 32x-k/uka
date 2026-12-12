@@ -32,12 +32,19 @@ uint16_t reference_state(const uint32_t *tile, int pos, int rate) {
   return state;
 }
 
-float reference_mul1(uint16_t state) {
-  const uint32_t x = uint32_t(state) * 0x83dcd12du;
-  const int sum = (x & 255) + ((x >> 8) & 255) + ((x >> 16) & 255) + (x >> 24);
-  const double scale = std::bit_cast<_Float16>(uint16_t(0x1eee));
-  const double bias = std::bit_cast<_Float16>(uint16_t(0xc931));
-  return _Float16((1024 + sum) * scale + bias);
+float reference_codeword(uint16_t state, Exl3Codebook cb) {
+  if (cb == Exl3Codebook::MUL1) {
+    const uint32_t x = uint32_t(state) * 0x83dcd12du;
+    const int sum = (x & 255) + ((x >> 8) & 255) + ((x >> 16) & 255) + (x >> 24);
+    const double scale = std::bit_cast<_Float16>(uint16_t(0x1eee));
+    const double bias = std::bit_cast<_Float16>(uint16_t(0xc931));
+    return _Float16((1024 + sum) * scale + bias);
+  }
+  uint32_t x = cb == Exl3Codebook::MCG ? uint32_t(state) * 0xcbac1fed
+                                       : uint32_t(state) * 89226354u + 64248484u;
+  x = (x & 0x8fff8fff) ^ 0x3b603b60;
+  return _Float16(float(std::bit_cast<_Float16>(uint16_t(x))) +
+                  float(std::bit_cast<_Float16>(uint16_t(x >> 16))));
 }
 
 void check_matrix(const Exl3Matrix &w, const std::vector<uint32_t> &words) {
@@ -53,7 +60,7 @@ void check_matrix(const Exl3Matrix &w, const std::vector<uint32_t> &words) {
       const uint64_t pair = uint64_t(tile[win.previous]) << 32 | tile[win.current];
       const uint16_t state = reference_state(tile, pos, rate);
       check(uint16_t(pair >> win.shift) == state, "word window at rate " + std::to_string(rate));
-      raw[n * 128 + k] = reference_mul1(state);
+      raw[n * 128 + k] = reference_codeword(state, w.cb);
     }
   }
   const auto actual = exl3_dequantize(w);
@@ -156,7 +163,8 @@ void check_checkpoint(const std::filesystem::path &dir, bool gpu) {
     svh[i] = i % 2 ? -0.5f : 0.5f;
   }
   constexpr uint32_t multiplier = 0x83dcd12du;
-  for (const auto &[name, rate] : matrices) {
+  for (size_t mi = 0; mi < matrices.size(); ++mi) {
+    const auto &[name, rate] = matrices[mi];
     auto &tile_words = words.emplace_back(64 * rate * 4);
     for (auto &word : tile_words) word = rng();
     tensor(name + ".trellis", name == "lm_head" ? "U16" : "I16",
@@ -164,7 +172,8 @@ void check_checkpoint(const std::filesystem::path &dir, bool gpu) {
            tile_words.data(), tile_words.size() * sizeof(uint32_t));
     tensor(name + ".suh", "F16", "[128]", suh, sizeof(suh));
     tensor(name + ".svh", "F16", "[128]", svh, sizeof(svh));
-    tensor(name + ".mul1", "U32", "[]", &multiplier, sizeof(multiplier));
+    tensor(name + (mi % 3 == 1 ? ".mcg" : ".mul1"), "U32", "[]", &multiplier,
+           sizeof(multiplier));
   }
   header += '}';
   std::ofstream(dir / "quantization_config.json")
@@ -191,8 +200,10 @@ void check_checkpoint(const std::filesystem::path &dir, bool gpu) {
     const auto &[name, rate] = matrices[i];
     Exl3Matrix w;
     check(checkpoint.matrix(name, w, error), name + " loads");
+    const Exl3Codebook expected_cb =
+        i % 3 == 1 ? Exl3Codebook::MCG : Exl3Codebook::MUL1;
     check(w.rows == 128 && w.cols == 128 && w.bits_x2() == rate &&
-          w.cb == Exl3Codebook::MUL1 && exl3_supported_rate(rate), name + " descriptor");
+          w.cb == expected_cb && exl3_supported_rate(rate), name + " descriptor");
     check(w.packed_bytes() == words[i].size() * sizeof(uint32_t) + 512,
           name + " placement bytes");
     check_matrix(w, words[i]);
@@ -231,5 +242,5 @@ int main(int argc, char **argv) {
   check_checkpoint(path, gpu);
   std::filesystem::remove_all(path);
   check_placement();
-  std::puts("exl3-highbpw-test: PASS (H8, mixed descriptors, bit windows, dequantization, placement)");
+  std::puts("exl3-highbpw-test: PASS (H8, mixed rate/codebook descriptors, bit windows, dequantization, placement)");
 }

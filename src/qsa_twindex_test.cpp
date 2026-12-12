@@ -1,0 +1,295 @@
+#include "uka/prefill_kernels.hpp"
+#include "uka/qwen4_kernels.hpp"
+#include "uka/twx_loader.hpp"
+
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <random>
+#include <set>
+#include <vector>
+
+using namespace uka::kernels;
+
+namespace {
+
+void check(hipError_t e) {
+    if (e != hipSuccess) {
+        std::fprintf(stderr, "%s\n", hipGetErrorString(e));
+        std::exit(2);
+    }
+}
+
+template <typename T>
+struct Device {
+    T* p;
+    size_t n;
+    explicit Device(size_t size) : n(size) { check(hipMalloc(&p, n * sizeof(T)));}
+    explicit Device(const std::vector<T>& v) : Device(v.size()) { put(v); }
+    Device(const Device&) = delete;
+    void put(const std::vector<T>& v) { check(hipMemcpy(p, v.data(), n * sizeof(T), hipMemcpyHostToDevice)); }
+    std::vector<T> get() {
+        std::vector<T> v(n);
+        check(hipMemcpy(v.data(), p, n * sizeof(T), hipMemcpyDeviceToHost));
+        return v;
+    }
+    ~Device() { check(hipFree(p)); }
+};
+
+void put_u32(std::vector<uint8_t>& h, size_t off, uint32_t v) {
+    for (int i = 0; i < 4; ++i) h[off + i] = uint8_t((v >> (8 * i)) & 0xff);
+}
+
+bool close(float a, float b, float tol) {
+    return std::fabs(a - b) <= tol * std::max(1.0f, std::max(std::fabs(a), std::fabs(b)));
+}
+
+void mean_rot_cpu(const float* mean, int row, float base, float* out) {
+    for (int i = 0; i < 32; ++i) {
+        const float inv = std::pow(base, -2.0f * float(i) / 64.0f);
+        const float angle = float(row * 4) * inv;
+        const float cs = std::cos(angle), sn = std::sin(angle);
+        out[i] = mean[i] * cs - mean[i + 32] * sn;
+        out[i + 32] = mean[i] * sn + mean[i + 32] * cs;
+    }
+    for (int i = 64; i < 128; ++i) out[i] = mean[i];
+}
+
+int run() {
+    constexpr int rows = 4096;
+    constexpr int tiles = 512;
+    constexpr int top_k = 64;
+    constexpr float base = 10000.0f;
+    std::mt19937 rng(3927);
+    std::uniform_real_distribution<float> dist(-0.35f, 0.35f);
+
+    std::vector<float> mean(128), proj_a(64 * 128), proj_b(128 * 64), proj_bt(64 * 128);
+    for (auto& x : mean) x = dist(rng);
+    for (auto& x : proj_a) x = dist(rng) * 0.2f;
+    for (auto& x : proj_b) x = dist(rng) * 0.2f;
+    for (int d = 0; d < 128; ++d)
+        for (int p = 0; p < 64; ++p) proj_bt[p * 128 + d] = proj_b[d * 64 + p];
+
+    // Write and re-load a minimal synthetic TWX1 file, exercising the same fail-closed parser
+    // used by the engine before the parameters are uploaded to the GPU.
+    std::vector<uint8_t> header(64, 0);
+    std::memcpy(header.data(), "TWX1", 4);
+    put_u32(header, 4, 1);
+    for (int i = 0; i < 32; ++i) header[8 + i] = uint8_t(i);
+    put_u32(header, 40, 1); put_u32(header, 44, 128); put_u32(header, 48, 64);
+    put_u32(header, 52, 64); put_u32(header, 56, 2);
+    {
+        std::ofstream f("uka-qsa-twindex-test.twx", std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char*>(header.data()), header.size());
+        auto write_vec = [&](const std::vector<float>& v) {
+            f.write(reinterpret_cast<const char*>(v.data()), v.size() * sizeof(float));
+        };
+        write_vec(mean); write_vec(proj_a); write_vec(proj_b);
+    }
+    std::array<uint8_t, 32> sha{};
+    for (int i = 0; i < 32; ++i) sha[i] = uint8_t(i);
+    auto twx = uka::TwxModel::load("uka-qsa-twindex-test.twx", {
+        .expected_layers = 1, .expected_dim = 128, .expected_rot = 64,
+        .expected_proj = 64, .expected_flags = 2, .expected_indexer_sha256 = sha,
+    });
+    if (!twx) {
+        std::fprintf(stderr, "FAIL synthetic TWX1 load: %s\n", twx.error().c_str());
+        return 1;
+    }
+    const auto layer = twx->layer(0);
+    if (!layer || std::memcmp(layer->mean.data(), mean.data(), mean.size() * 4) != 0 ||
+        std::memcmp(layer->projection.data(), proj_a.data(), proj_a.size() * 4) != 0 ||
+        std::memcmp(layer->synthesis.data(), proj_b.data(), proj_b.size() * 4) != 0) {
+        std::fprintf(stderr, "FAIL synthetic TWX1 body roundtrip\n");
+        return 1;
+    }
+
+    std::vector<__half> keys(size_t(rows) * 128), query(4 * 128);
+    for (auto& x : keys) x = __float2half(dist(rng));
+    for (auto& x : query) x = __float2half(dist(rng));
+
+    Device<__half> dkeys(keys), dquery(query);
+    Device<float> dmean(mean), dproj_a(proj_a), dproj_bt(proj_bt);
+    Device<float> dmean1(size_t(rows) * 128), dmean2(size_t(rows) * 128);
+    Device<__half> dcode1(size_t(rows) * 64), dcode2(size_t(rows) * 64);
+    Device<float> dqproj1(4 * 64), dqproj2(4 * 64);
+
+    launch_qsa_twx_append(dkeys.p, dmean1.p, dcode1.p, dmean.p, dproj_a.p, 0, rows, base, nullptr);
+    launch_qsa_twx_append(dkeys.p, dmean2.p, dcode2.p, dmean.p, dproj_a.p, 0, rows, base, nullptr);
+    launch_qsa_twx_query(dquery.p, dproj_bt.p, dqproj1.p, nullptr);
+    launch_qsa_twx_query(dquery.p, dproj_bt.p, dqproj2.p, nullptr);
+    check(hipDeviceSynchronize());
+
+    const auto mean1 = dmean1.get(), mean2 = dmean2.get();
+    const auto code1h = dcode1.get(), code2h = dcode2.get();
+    const auto qp1 = dqproj1.get(), qp2 = dqproj2.get();
+    if (mean1 != mean2 || code1h != code2h || qp1 != qp2) {
+        std::fprintf(stderr, "FAIL repeated append/query bitwise determinism\n");
+        return 1;
+    }
+
+    std::vector<float> ref_mean(size_t(rows) * 128), ref_code_f(size_t(rows) * 64);
+    double max_mean_err = 0.0, max_code_err = 0.0;
+    for (int r = 0; r < rows; ++r) {
+        mean_rot_cpu(mean.data(), r, base, ref_mean.data() + size_t(r) * 128);
+        for (int d = 0; d < 128; ++d)
+            max_mean_err = std::max(max_mean_err, double(std::fabs(mean1[size_t(r) * 128 + d] - ref_mean[size_t(r) * 128 + d])));
+        for (int p = 0; p < 64; ++p) {
+            float acc = 0.0f;
+            for (int d = 0; d < 128; ++d)
+                acc += (__half2float(keys[size_t(r) * 128 + d]) - ref_mean[size_t(r) * 128 + d]) * proj_a[p * 128 + d];
+            ref_code_f[size_t(r) * 64 + p] = acc;
+            max_code_err = std::max(max_code_err, double(std::fabs(__half2float(code1h[size_t(r) * 64 + p]) - acc)));
+        }
+    }
+    if (max_mean_err > 2e-4 || max_code_err > 4e-2) {
+        std::fprintf(stderr, "FAIL CPU append parity mean_err=%g code_err=%g\n", max_mean_err, max_code_err);
+        return 1;
+    }
+
+    double max_qp_err = 0.0;
+    std::vector<float> ref_qp(4 * 64);
+    for (int h = 0; h < 4; ++h) for (int p = 0; p < 64; ++p) {
+        float acc = 0.0f;
+        for (int d = 0; d < 128; ++d) acc += __half2float(query[h * 128 + d]) * proj_bt[p * 128 + d];
+        ref_qp[h * 64 + p] = acc;
+        max_qp_err = std::max(max_qp_err, double(std::fabs(qp1[h * 64 + p] - acc)));
+    }
+    if (max_qp_err > 2e-3) {
+        std::fprintf(stderr, "FAIL CPU query projection parity err=%g\n", max_qp_err);
+        return 1;
+    }
+
+    Device<float> ds1(tiles), ds2(tiles);
+    launch_qsa_twx_tile_scores(dquery.p, dqproj1.p, dmean1.p, dcode1.p, ds1.p, tiles, nullptr, top_k, nullptr);
+    launch_qsa_twx_tile_scores(dquery.p, dqproj2.p, dmean2.p, dcode2.p, ds2.p, tiles, nullptr, top_k, nullptr);
+    check(hipDeviceSynchronize());
+    const auto s1 = ds1.get(), s2 = ds2.get();
+    if (s1 != s2) {
+        std::fprintf(stderr, "FAIL repeated scan bitwise determinism\n");
+        return 1;
+    }
+
+    double max_score_err = 0.0;
+    std::vector<float> ref_score(tiles, 0.0f);
+    for (int t = 8; t < tiles - 32; ++t) {
+        float best = -1e30f;
+        for (int kr = 0; kr < 8; ++kr) {
+            const int row = t * 8 + kr;
+            float sum = 0.0f;
+            for (int h = 0; h < 4; ++h) {
+                float dot = 0.0f;
+                for (int d = 0; d < 128; ++d)
+                    dot += __half2float(query[h * 128 + d]) * ref_mean[size_t(row) * 128 + d];
+                for (int p = 0; p < 64; ++p)
+                    dot += ref_qp[h * 64 + p] * __half2float(__float2half(ref_code_f[size_t(row) * 64 + p]));
+                sum += std::max(0.0f, dot);
+            }
+            best = std::max(best, sum);
+        }
+        ref_score[t] = best;
+        max_score_err = std::max(max_score_err, double(std::fabs(s1[t] - best)));
+    }
+    if (max_score_err > 8e-2) {
+        std::fprintf(stderr, "FAIL CPU scan parity err=%g\n", max_score_err);
+        return 1;
+    }
+
+    Device<float> dsel1(tiles), dsel2(tiles);
+    dsel1.put(s1); dsel2.put(s1);
+    Device<int32_t> did1(kMaxSparseTiles), did2(kMaxSparseTiles);
+    launch_qsa_decode_select_tiles_only(dsel1.p, did1.p, tiles, top_k, nullptr);
+    launch_qsa_decode_select_tiles_only(dsel2.p, did2.p, tiles, top_k, nullptr);
+    check(hipDeviceSynchronize());
+    const auto id1 = did1.get(), id2 = did2.get();
+    if (id1 != id2) {
+        std::fprintf(stderr, "FAIL repeated Top-K selection bitwise determinism\n");
+        return 1;
+    }
+    std::set<int> gpu_mid(id1.begin() + 8, id1.begin() + 8 + top_k);
+    std::vector<int> order;
+    for (int t = 8; t < tiles - 32; ++t) order.push_back(t);
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        if (ref_score[a] != ref_score[b]) return ref_score[a] > ref_score[b];
+        return a < b;
+    });
+    std::set<int> cpu_mid(order.begin(), order.begin() + top_k);
+    if (gpu_mid != cpu_mid) {
+        std::fprintf(stderr, "FAIL Top-K selected middle tile set mismatch\n");
+        return 1;
+    }
+
+    // Stage-1 coarse candidates -> stage-2 exact native-indexer rescoring.
+    constexpr int cand_count = 160;
+    Device<float> dcoarse(tiles), dcand_scores(256);
+    dcoarse.put(s1);
+    Device<int32_t> dcandidates(256), dfinal(kMaxSparseTiles);
+    launch_qsa_twx_select_candidates(dcoarse.p, dcandidates.p, tiles, cand_count, nullptr);
+    launch_qsa_twx_rescore_candidates(dquery.p, dkeys.p, dcandidates.p, dcand_scores.p, cand_count, nullptr);
+    launch_qsa_twx_select_final(dcand_scores.p, dcandidates.p, dfinal.p, tiles, top_k, cand_count, nullptr);
+    check(hipDeviceSynchronize());
+    const auto gpu_candidates = dcandidates.get();
+    const auto final_ids = dfinal.get();
+
+    std::vector<float> exact_score(tiles, 0.0f);
+    for (int t = 8; t < tiles - 32; ++t) {
+        float best = -1e30f;
+        for (int kr = 0; kr < 8; ++kr) {
+            const int row = t * 8 + kr;
+            float sum = 0.0f;
+            for (int h = 0; h < 4; ++h) {
+                float dot = 0.0f;
+                for (int d = 0; d < 128; ++d)
+                    dot += __half2float(query[h * 128 + d]) * __half2float(keys[size_t(row) * 128 + d]);
+                sum += std::max(0.0f, dot);
+            }
+            best = std::max(best, sum);
+        }
+        exact_score[t] = best;
+    }
+    std::set<int> cpu_candidates(order.begin(), order.begin() + cand_count);
+    std::vector<int> cand_order;
+    for (int t : cpu_candidates) cand_order.push_back(t);
+    std::sort(cand_order.begin(), cand_order.end(), [&](int a, int b) {
+        if (exact_score[a] != exact_score[b]) return exact_score[a] > exact_score[b];
+        return a < b;
+    });
+    std::set<int> cpu_final(cand_order.begin(), cand_order.begin() + top_k);
+    std::set<int> gpu_final(final_ids.begin() + 8, final_ids.begin() + 8 + top_k);
+    for (int i = 0; i < cand_count; ++i) {
+        if (!cpu_candidates.count(gpu_candidates[i])) {
+            std::fprintf(stderr, "FAIL stage-1 candidate set mismatch\n");
+            return 1;
+        }
+    }
+    if (gpu_final != cpu_final) {
+        std::fprintf(stderr, "FAIL stage-2 exact-rescored tile set mismatch\n");
+        return 1;
+    }
+
+    // Below the sparse tile budget the selector must be an identity mapping, matching
+    // the native exact-indexer path instead of dropping unselected middle tiles.
+    constexpr int small_tiles = 40 + top_k;
+    Device<int32_t> dsmall(kMaxSparseTiles);
+    launch_qsa_twx_select_final(dcand_scores.p, dcandidates.p, dsmall.p, small_tiles, top_k, cand_count, nullptr);
+    check(hipDeviceSynchronize());
+    const auto small_ids = dsmall.get();
+    for (int i = 0; i < small_tiles; ++i) {
+        if (small_ids[i] != i) {
+            std::fprintf(stderr, "FAIL sub-budget identity tile selection\n");
+            return 1;
+        }
+    }
+    std::puts("ALL PASS");
+    return 0;
+}
+
+} // namespace
+
+int main() { return run(); }

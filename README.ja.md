@@ -1,7 +1,7 @@
 # uka（宇迦）
 
 英語版は [README.md](README.md) を参照してください。  
-uka は **AMD Strix Halo（`gfx1151` UMA）** および **RDNA 4（`gfx1201`）** 環境を念頭に設計した、最小依存の C++23 + Native HIP LLM/VLM 推論エンジンです。外部の推論・BLAS・HTTP・JSON・SYCL ライブラリは不要（ビルドに必要なのは ROCm と OpenSSL Crypto のみ）で、GGUF / EXL3 の両形式に対応し、投機的デコード等を有効にしても出力劣化なし（厳密ロスレス）で推論できます。
+uka は **AMD Strix Halo（`gfx1151` UMA）** および **RDNA 4（`gfx1201`）** 環境を念頭に設計した、最小依存の C++23 + Native HIP LLM/VLM 推論エンジンです。ビルドには ROCm、OpenSSL Crypto、json-c、libLLVM を使います。外部の推論・BLAS・HTTP・SYCL ライブラリは不要です。GGUF / EXL3 の両形式に対応し、投機的デコード等を有効にしても出力劣化なし（厳密ロスレス）で推論できます。
 
 ## 対応モデル
 - **125B MoE（`Vemloir-125B-EXL3-4.05bpw-H8` / `Qwen3.8-Flash-Next-EXL3-2.18bpw` / `Qwen3.8-Flash-Next-UD-Q4_K_XL`）**：48 層（36 GDN + 12 QSA）、512 エキスパート top-10、Hyper-Connections、PLE（GGUF / EXL3 + Native `NG8` PLE）
@@ -40,7 +40,7 @@ uka は **AMD Strix Halo（`gfx1151` UMA）** および **RDNA 4（`gfx1201`）*
 
 ## 導入方法
 
-ROCm（`/opt/rocm/bin/hipcc`）、CMake、Ninja、OpenSSL の開発ライブラリを備えた環境で次のコマンドを実行してビルドします。
+ROCm（`/opt/rocm/bin/hipcc`）、CMake、Ninja、OpenSSL Crypto、json-c、LLVM（共有ライブラリ libLLVM を含む）の開発パッケージを備えた環境で次のコマンドを実行してビルドします。
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=/opt/rocm/bin/hipcc
@@ -64,14 +64,38 @@ HTTP バッチングは `--max-batch-size 4`（または `UKA_HTTP_MAX_BATCH=4`�
 
 ### 2. EXL3 + DForkTree + EVICT 適応ツリー推論
 
+トークナイザーとモデル設定を読み込むため、`--model` には EXL3 モデルに対応する GGUF を指定してください。
+
 ```bash
 UKA_DIRECT_LOAD=1 UKA_GDN_DECODE_FUSE=1 UKA_GDN_DECODE_FUSE_IO=1 \
 UKA_TREE_SPEC=1 UKA_TREE_NODES=8 UKA_TREE_EVICT=1 UKA_TREE_EVICT_COMPACT=1 \
 ./build/uka \
+  --model /path/to/models/UD-Q4_K_XL \
   --exl3 /path/to/Qwen3.8-Flash-Next-exl3 \
   --kv-int8 --max-seq 131072 \
   --prompt "日本の四季について教えてください。" --max-tokens 256
 ```
+
+### MIX1 Qwen4-35B-A3B（R9700 単 GPU）
+
+```bash
+./build/uka \
+  --model /path/to/Qwen4-35B-A3B-mix-xl.mix \
+  --ple /path/to/Qwen4-35B-A3B-PLE-Q8_0.gguf \
+  --max-seq 4096 --temp 0 --seed 42 --max-tokens 256 \
+  --prompt "日本の四季について教えてください。"
+```
+
+コンテキスト上限は 4096 トークンで、KV キャッシュは FP16 です。全エキスパートを R9700 に置きます。外部 PLE を使う場合は `--ple` を指定してください。省略すると PLE を無効にします。対応する DFlash2 チェックポイントを使う場合は `--dflash2 /path/to/dflash2 --tree-spec 8` を追加できます。
+
+MIX1 の Prefill は最大 1024 トークンずつ処理します。固定プレフィックスや会話の分岐点ではチャンクを区切ります。既定では従来の積和・加算順を維持します。
+
+| 環境変数 | `1` を指定したときの Prefill |
+|---|---|
+| `UKA_MIX_PF_WMMA` | MAD1・i8 エキスパート、対応する Dense・HC 投影と QSA に FP16 WMMA を使用 |
+| `UKA_INT8_WMMA_PREFILL` | i8 Dense 投影で活性を量子化し、整数 WMMA を使用 |
+
+両方とも既定は無効で、併用できます。どちらも丸めが変わるため、`--temp 0` でも生成トークンが変わることがあります。厳密な再現が必要な場合は両方とも未指定にしてください。
 
 ### 3. Vision CLI 推論
 

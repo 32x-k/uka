@@ -343,7 +343,8 @@ HsacoAudit audit_hsaco(Bytes file, std::string_view target, bool test_loader) {
     require(arch.has_value(), "unsupported target");
     require(file.size() >= sizeof(Elf64_Ehdr), "truncated ELF header");
     auto h = read<Elf64_Ehdr>(file, 0);
-    require(std::memcmp(h.e_ident, "\177ELF\002\001\001\100\003", 9) == 0,
+    require(std::memcmp(h.e_ident, "\177ELF\002\001\001\100", 8) == 0 &&
+                (h.e_ident[EI_ABIVERSION] == 3 || h.e_ident[EI_ABIVERSION] == 4),
             "not a little-endian ELF64 object using the AMDGPU HSA ABI");
     require(h.e_machine == EM_AMDGPU && h.e_type == ET_DYN &&
                 h.e_version == EV_CURRENT,

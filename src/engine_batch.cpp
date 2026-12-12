@@ -22,9 +22,10 @@ namespace uka {
 using namespace engine_detail;
 
 bool UkaEngine::plain_batch_capable() const {
+    if (mix_) return false;
     return exl3_ && kv_int8_ && s_m1_router_history_ && w_output_.matrix.valid() &&
            !dfly2_exporter_ && !expert_aware_ &&
-           !state_dump_enabled() && !std::getenv("UKA_PROF");
+           !state_dump_enabled() && !prof_enabled();
 }
 
 bool UkaEngine::supports_plain_batch() const {
@@ -100,6 +101,7 @@ bool UkaEngine::reset_batch_slot(std::size_t slot_id, std::string& err) {
 }
 
 bool UkaEngine::seed_batch_slot(std::size_t slot_id, std::string& err) {
+    if (!require_valid_state(err)) return false;
     if (!supports_plain_batch() || slot_id >= batch_slots_.size() || cur_pos_ <= 0) {
         err = "Seeding a plain batch slot requires a committed EXL3 sequence and a valid slot";
         return false;
@@ -112,7 +114,7 @@ bool UkaEngine::seed_batch_slot(std::size_t slot_id, std::string& err) {
     const auto& cfg = model_.config();
     const size_t kv = size_t(cfg.head_count_kv) * max_seq_ * cfg.key_length;
     const size_t rec = size_t(cfg.ssm_time_step_rank) * cfg.ssm_state_size * cfg.ssm_state_size;
-    gdn_commit_wait(ps);
+    if (!gdn_commit_wait(ps, err)) return false;
     auto copy = [&](auto* dst, const auto* src, size_t count) {
         return exl3_status(hipMemcpyAsync(dst, src, count * sizeof(*dst), hipMemcpyDeviceToDevice, ps), err);
     };
@@ -232,6 +234,7 @@ void UkaEngine::record_hc_batch(const DeviceTensor& norm, const DeviceTensor& do
 
 bool UkaEngine::forward_batch_plain(const std::vector<BatchReq>& requests,
                                     std::vector<int32_t>& next_tokens, std::string& err) {
+    if (!require_valid_state(err)) return false;
     if (!supports_plain_batch()) {
         err = "Plain batch requires EXL3, INT8 KV and unpenalized greedy decode with the GPU router";
         return false;

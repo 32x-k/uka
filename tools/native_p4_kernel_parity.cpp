@@ -483,8 +483,10 @@ RunResult run_native_case(const PreparedCase &test, uka::amd::NativeDevice &devi
   buffers.reserve(test.fixture.buffers.size());
   addresses.reserve(test.fixture.buffers.size());
   for (const auto &buffer : test.fixture.buffers) {
-    buffers.push_back(device.allocate(buffer.initial.size(),
-                                      uka::amd::MemoryDomain::gtt));
+    const auto domain = device.arch() == 120001
+                            ? uka::amd::MemoryDomain::visible_vram
+                            : uka::amd::MemoryDomain::gtt;
+    buffers.push_back(device.allocate(buffer.initial.size(), domain));
     auto cpu = buffers.back().cpu();
     require(cpu.size() >= buffer.initial.size(),
             "native allocation is smaller than its fixture buffer");

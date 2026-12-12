@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <span>
@@ -154,7 +155,12 @@ inline constexpr std::array kTreeEvictCompactNodes{2, 4, 6, 8};
 inline constexpr std::array kTreeEvictWideNodes{2, 4, 6, 8, 10, 12};
 inline constexpr std::array kTreeEvictN1Nodes{1, 4, 6, 8};
 inline constexpr std::array kTreeEvictCompactN1Nodes{1, 2, 4, 6, 8};
+inline constexpr std::array kTreeEvictMeasuredAllNodes{2, 3, 4, 5, 6, 7, 8};
+inline constexpr std::array kTreeEvictMeasuredAllN1Nodes{1, 2, 3, 4, 5, 6, 7, 8};
 inline constexpr std::array kTreeEvictWideN1Nodes{1, 2, 4, 6, 8, 10, 12};
+inline constexpr std::array<double, 7> kTreeEvict4bpwMeasuredCosts{
+    37.961, 44.169, 49.894, 53.938, 57.891, 63.529, 68.575
+};
 
 template <size_t Width>
 struct TreeEvictCostRow {
@@ -265,10 +271,63 @@ inline bool tree_evict_n1_allowed() {
     return env_flag_default_on(std::getenv("UKA_TREE_EVICT_ALLOW_N1"));
 }
 
+inline int tree_evict_min_nodes() {
+    const char* value = std::getenv("UKA_TREE_EVICT_MIN_NODES");
+    if (!value || !*value) return 1;
+    const int parsed = std::atoi(value);
+    return std::max(1, parsed);
+}
+
+inline double tree_evict_expect_scale() {
+    const char* value = std::getenv("UKA_TREE_EVICT_EXPECT_SCALE");
+    if (!value || !*value) return 1.0;
+    char* end = nullptr;
+    const double parsed = std::strtod(value, &end);
+    if (end == value || *end != '\0' || !std::isfinite(parsed) || parsed < 0.0) return 1.0;
+    return parsed;
+}
+
+inline bool tree_evict_measured_cost_mode() {
+    const char* value = std::getenv("UKA_TREE_EVICT_MODE");
+    if (!value || !*value) return true;
+    return std::string_view(value) == "measured" || std::string_view(value) == "measured-all";
+}
+
+inline bool tree_evict_measured_all_nodes() {
+    const char* value = std::getenv("UKA_TREE_EVICT_MODE");
+    return !value || !*value || std::string_view(value) == "measured-all";
+}
+
+inline double tree_evict_cost_override(int nodes) {
+    const char* value = nullptr;
+    switch (nodes) {
+        case 2: value = std::getenv("UKA_TREE_EVICT_COST_N2"); break;
+        case 3: value = std::getenv("UKA_TREE_EVICT_COST_N3"); break;
+        case 4: value = std::getenv("UKA_TREE_EVICT_COST_N4"); break;
+        case 5: value = std::getenv("UKA_TREE_EVICT_COST_N5"); break;
+        case 6: value = std::getenv("UKA_TREE_EVICT_COST_N6"); break;
+        case 7: value = std::getenv("UKA_TREE_EVICT_COST_N7"); break;
+        case 8: value = std::getenv("UKA_TREE_EVICT_COST_N8"); break;
+        default: return 0.0;
+    }
+    if (!value || !*value) return 0.0;
+    char* end = nullptr;
+    const double parsed = std::strtod(value, &end);
+    if (end == value || *end != '\0' || !std::isfinite(parsed) || parsed <= 0.0) return 0.0;
+    return parsed;
+}
+
+inline double tree_evict_4bpw_measured_cost(int nodes) {
+    if (nodes < 2 || nodes > 8) return 0.0;
+    return kTreeEvict4bpwMeasuredCosts[static_cast<size_t>(nodes - 2)];
+}
+
 inline std::span<const int> tree_evict_verify_nodes(TreeEvictSet set) {
     switch (set) {
         case TreeEvictSet::Qwen35BAllHot: return kTreeEvict35BNodes;
         case TreeEvictSet::Qwen125BExl3_4bpw:
+            if (tree_evict_measured_all_nodes()) return kTreeEvictMeasuredAllNodes;
+            return kTreeEvictCompactNodes;
         case TreeEvictSet::Compact: return kTreeEvictCompactNodes;
         case TreeEvictSet::Wide: return kTreeEvictWideNodes;
         default: return kTreeEvictNodes;
@@ -280,6 +339,8 @@ inline std::span<const int> tree_evict_nodes(TreeEvictSet set) {
         switch (set) {
             case TreeEvictSet::Qwen35BAllHot: return kTreeEvict35BN1Nodes;
             case TreeEvictSet::Qwen125BExl3_4bpw:
+                if (tree_evict_measured_all_nodes()) return kTreeEvictMeasuredAllN1Nodes;
+                return kTreeEvictCompactN1Nodes;
             case TreeEvictSet::Compact: return kTreeEvictCompactN1Nodes;
             case TreeEvictSet::Wide: return kTreeEvictWideN1Nodes;
             default: return kTreeEvictN1Nodes;
@@ -321,6 +382,12 @@ inline double tree_evict_round_cost(TreeEvictSet set, int nodes, int context) {
             return tree_evict_round_cost(kTreeEvict4bpwPlainM1Costs, 0, context) +
                    tree_evict_round_cost(kTreeEvict4bpwDraftCosts, 0, context);
         return tree_evict_plain_m1_cost(context) + kTreeEvictN1DraftMs;
+    }
+    const bool measured_qwen = set == TreeEvictSet::Qwen125BExl3_4bpw && tree_evict_measured_cost_mode();
+    if (measured_qwen) {
+        const double override_cost = tree_evict_cost_override(nodes);
+        if (override_cost > 0.0) return override_cost;
+        return tree_evict_4bpw_measured_cost(nodes);
     }
     const auto widths = tree_evict_verify_nodes(set);
     const auto it = std::find(widths.begin(), widths.end(), nodes);

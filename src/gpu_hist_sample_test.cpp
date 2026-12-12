@@ -7,6 +7,7 @@
 //     top-K/top-P support of the penalized distribution.
 //  5. µs benchmark: GPU penalized pipeline vs the old 248K-logit D2H + CPU path.
 #include "uka/qwen4_kernels.hpp"
+#include "uka/lmhead_fused.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -78,6 +79,7 @@ int cpu_argmax(const std::vector<float>& logits) {
 }
 
 struct Gpu {
+    uka::kernels::LmhPart* parts = nullptr;
     float*   logits = nullptr;
     float*   pen    = nullptr;
     uint32_t* hist  = nullptr;
@@ -89,7 +91,8 @@ struct Gpu {
 
 bool gpu_alloc(Gpu& g, int vocab, int ops_cap) {
     g.vocab = vocab;
-    return hipMalloc(&g.logits, size_t(vocab) * 4) == hipSuccess &&
+    return hipMalloc(&g.parts, uka::kernels::kArgmaxPartials * sizeof(*g.parts)) == hipSuccess &&
+           hipMalloc(&g.logits, size_t(vocab) * 4) == hipSuccess &&
            hipMalloc(&g.pen, size_t(vocab) * 4) == hipSuccess &&
            hipMalloc(&g.hist, size_t(vocab) * 4) == hipSuccess &&
            hipMalloc(&g.ops, size_t(ops_cap) * 8) == hipSuccess &&
@@ -98,8 +101,56 @@ bool gpu_alloc(Gpu& g, int vocab, int ops_cap) {
 }
 
 void gpu_free(Gpu& g) {
+    hipFree(g.parts);
     hipFree(g.logits); hipFree(g.pen); hipFree(g.hist);
     hipFree(g.ops); hipFree(g.ban); hipFree(g.out);
+}
+
+// Replay with changing inputs. Winners span waves and the final partial tile.
+bool check_argmax_graph() {
+    using namespace uka::kernels;
+    constexpr int n = 248077;
+    Gpu g;
+    if (!gpu_alloc(g, n, 1)) return false;
+    hipStream_t stream;
+    if (hipStreamCreate(&stream) != hipSuccess) return false;
+    std::vector<float> x(n, -INFINITY);
+    std::vector<uint8_t> mask(n);
+    mask[37] = 1;
+    if (hipMemcpy(g.ban, mask.data(), n, hipMemcpyHostToDevice) != hipSuccess) return false;
+    for (float penalty : {-8.0f, -1e30f}) {
+        hipGraph_t graph;
+        hipGraphExec_t exec;
+        if (hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal) != hipSuccess) return false;
+        launch_logits_argmax(g.logits, n, g.parts, g.out, stream, g.ban, penalty);
+        if (hipStreamEndCapture(stream, &graph) != hipSuccess ||
+            hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0) != hipSuccess) return false;
+        auto replay = [&](int expected) {
+            int32_t got = -1;
+            return hipMemcpy(g.logits, x.data(), n * sizeof(float), hipMemcpyHostToDevice) == hipSuccess &&
+                   hipGraphLaunch(exec, stream) == hipSuccess &&
+                   hipStreamSynchronize(stream) == hipSuccess &&
+                   hipMemcpy(&got, g.out, sizeof(got), hipMemcpyDeviceToHost) == hipSuccess &&
+                   got == expected;
+        };
+        x[0] = NAN;
+        x[7] = -1e30f;
+        CHECK(replay(0));
+        x[n - 1] = 0.0f;
+        CHECK(replay(n - 1));
+        x[333] = -0.0f;
+        CHECK(replay(333));
+        x[37] = 8.0f;
+        CHECK(replay(penalty == -8.0f ? 37 : 333));
+        x[2048] = x[50001] = INFINITY;
+        CHECK(replay(2048));
+        std::fill(x.begin(), x.end(), -INFINITY);
+        CHECK(replay(0));
+        CHECK(hipGraphExecDestroy(exec) == hipSuccess);
+        CHECK(hipGraphDestroy(graph) == hipSuccess);
+    }
+    gpu_free(g);
+    return hipStreamDestroy(stream) == hipSuccess;
 }
 
 // Drive the hist through the same op stream the engine produces, chunked like the engine.
@@ -200,6 +251,12 @@ bool run_case(int vocab, int n_hist, float rp, bool use_ban, std::mt19937_64& rn
     hipStreamSynchronize(ps);
     CHECK(gpu_am == want_am);
     CHECK(gpu_am_fast == want_am);
+    uka::kernels::launch_logits_argmax(g.logits, vocab, g.parts, g.out, ps,
+                                       use_ban ? g.ban : nullptr, bp, g.hist, rp);
+    int32_t multi = -1;
+    CHECK(hipMemcpyAsync(&multi, g.out, 4, hipMemcpyDeviceToHost, ps) == hipSuccess);
+    CHECK(hipStreamSynchronize(ps) == hipSuccess);
+    CHECK(multi == want_am);
 
     // 4. Top-K/Top-P sample on penalized logits lands inside the exact kept set.
     const int K = std::min(40, vocab);
@@ -285,6 +342,7 @@ void bench(int vocab) {
 } // namespace
 
 int main() {
+    CHECK(check_argmax_graph());
     std::mt19937_64 rng(0x554B41);
     struct { int vocab, hist; float rp; bool ban; } cases[] = {
         {1024,   300, 1.1f, false},
@@ -296,7 +354,7 @@ int main() {
     };
     for (const auto& c : cases) {
         const int before = g_fail;
-        run_case(c.vocab, c.hist, c.rp, c.ban, rng);
+        CHECK(run_case(c.vocab, c.hist, c.rp, c.ban, rng));
         std::fprintf(stderr, "case V=%d hist=%d rp=%.2f ban=%d: %s\n",
                      c.vocab, c.hist, c.rp, int(c.ban), (g_fail == before) ? "OK" : "FAIL");
     }

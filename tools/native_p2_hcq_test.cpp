@@ -81,8 +81,7 @@ void test_template(uint32_t arch) {
   hcq::TemplateImage image(arch, steps);
   require(image.step_count() == steps.size(), "wrong HCQ template step count");
   require(image.dword_count() ==
-              steps.size() * hcq::dispatch_dwords +
-                  (steps.size() - 1) * hcq::barrier_dwords +
+              steps.size() * (hcq::dispatch_dwords + hcq::barrier_dwords) +
                   hcq::signal_dwords,
           "wrong HCQ template dword count");
   require(image.kernarg_bytes() <= hcq::kernarg_page_bytes,
@@ -109,7 +108,7 @@ void test_template(uint32_t arch) {
     const uint64_t step_kernarg = kernarg_base + image.kernarg_offset(step);
     require(image.packet_dwords(step) ==
                 (step + 1 == steps.size()
-                     ? hcq::dispatch_dwords + hcq::signal_dwords
+                     ? hcq::dispatch_dwords + hcq::barrier_dwords + hcq::signal_dwords
                      : hcq::dispatch_dwords + hcq::barrier_dwords),
             "HCQ step packet stride is incorrect");
     require(ib[base + hcq::entry_lo_dword] == uint32_t(shifted) &&
@@ -118,6 +117,8 @@ void test_template(uint32_t arch) {
     require(ib[base + hcq::kernarg_lo_dword] == uint32_t(step_kernarg) &&
                 ib[base + hcq::kernarg_hi_dword] == uint32_t(step_kernarg >> 32),
             "HCQ kernarg relocation is incorrect");
+    require(hcq::kernarg_lo_dword == 37 && hcq::kernarg_hi_dword == 38,
+            "HCQ kernarg relocation no longer targets COMPUTE_USER_DATA_0");
     if (step + 1 == steps.size()) {
       require(ib[base + hcq::signal_address_lo_dword] ==
                       uint32_t(fence_address) &&
@@ -126,12 +127,11 @@ void test_template(uint32_t arch) {
               "HCQ completion signal relocation is incorrect");
       require(ib[base + hcq::signal_value_dword] == 0,
               "HCQ initial completion value is incorrect");
-    } else {
-      const size_t barrier = base + hcq::dispatch_dwords;
-      require(ib[barrier] == abi::packet3(0x46, 1) &&
-                  ib[barrier + 1] == (7u | (4u << 8)),
-              "HCQ execution barrier is incorrect");
     }
+    const size_t barrier = base + hcq::dispatch_dwords;
+    require(ib[barrier] == abi::packet3(0x46, 1) &&
+                ib[barrier + 1] == (7u | (4u << 8)),
+            "HCQ execution barrier is incorrect");
   }
 
   const auto materialized = ib;

@@ -11,31 +11,41 @@
 using namespace uka::amd;
 namespace {
 constexpr abi::ComputeDispatch dispatch_example{
-    0x123456789a00, 0xabcd12345678, 1, 4, 0x40, 513, {4, 3, 2}, {64, 2, 1}};
+    0x123456789a00, 0xabcd12345678, 0, 1, 4, 0x40, 513, {4, 3, 2}, {64, 2, 1}};
 
 // Compare the whole IB against dwords from the GC 11.5 / 12.0 register tables
 // and PM4 definitions, including the shifted program VA and full kernarg VA.
-constexpr std::array<uint32_t, 54> gfx1151_dispatch{
+constexpr std::array<uint32_t, 58> gfx1151_dispatch{
     0xc0065800, 0,          0xffffffff, 0xffffffff, 0,          0,
     0,          0xc3f1,     0xc0027600, 0x20c,      0x3456789a, 0x12,
     0xc0027600, 0x212,      0x100001,   0x10004,    0xc0017600, 0x228,
     0x40,       0xc0017600, 0x215,      0,          0xc0037600, 0x21b,
     0,          0,          0,          0xc0067600, 0x204,      0,
-    0,          0,          64,         2,          1,          0xc0027600,
-    0x240,      0x12345678, 0xabcd,     0xc0031500, 4,          3,
-    2,          0x8005,     0xc0001000, 0,          0xc0064900, 0x0660f514,
+    0,          0,          64,         2,          1,          0xc0047600,
+    0x240,      0x12345678, 0xabcd,     0,          0,          0xc0031500, 4,          3,
+    2,          0x8005,     0xc0004600, 0x407,      0xc0001000, 0,
+    0xc0064900, 0x0660f514,
     0x20000000, 0x87654320, 0x1234,     17,         0,          0};
 constexpr auto gfx1201_dispatch = [] {
   auto words = gfx1151_dispatch;
   words[7] = 0xc3c1;
   words[14] = 1;
-  words[47] = 0x0660c514;
+  words[51] = 0x0660c514;
   return words;
 }();
 static_assert(abi::dispatch_packet(abi::pm4(110501), dispatch_example,
                                    0x123487654320, 17) == gfx1151_dispatch);
 static_assert(abi::dispatch_packet(abi::pm4(120001), dispatch_example,
                                    0x123487654320, 17) == gfx1201_dispatch);
+constexpr abi::ComputeDispatch dispatch_ptr_example{
+    0x123456789a00, 0xabcd12345678, 0xfeedcafe1234, 1, 4, 0x40, 513,
+    {4, 3, 2}, {64, 2, 1}};
+constexpr auto dispatch_ptr_packet =
+    abi::dispatch_packet(abi::pm4(120001), dispatch_ptr_example, 0x123487654320, 17);
+static_assert(dispatch_ptr_packet[37] == 0xcafe1234 &&
+              dispatch_ptr_packet[38] == 0xfeed &&
+              dispatch_ptr_packet[39] == 0x12345678 &&
+              dispatch_ptr_packet[40] == 0xabcd);
 } // namespace
 
 int main(int argc, char **argv) {

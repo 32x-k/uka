@@ -284,6 +284,28 @@ __global__ void lmh_gemm_uka_q8_exact_t_argmax_kernel(
 using half8  = _Float16 __attribute__((ext_vector_type(8)));
 // ------------------------- Stage-2 reduce -----------------------------------
 
+// Materialized logits use the same grid-stride scan as gpu_sample_stats_kernel.
+// Keep float comparisons throughout: packed sortable keys distinguish -0 from +0.
+__global__ void logits_argmax_partials_kernel(
+    const float* __restrict__ logits, int vocab, LmhPart* __restrict__ parts,
+    const uint8_t* __restrict__ ban_mask, float ban_penalty,
+    const uint32_t* __restrict__ tok_hist, float repeat_penalty) {
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    float best = -1e30f;
+    int32_t idx = 0;
+    for (int i = tid; i < vocab; i += kArgmaxPartials * 32) {
+        const float v = lmh_penalize(logits[i], i, ban_mask, ban_penalty, tok_hist, repeat_penalty);
+        if (v > best) { best = v; idx = i; }
+    }
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        const float other = __shfl_xor(best, mask, 32);
+        const int32_t other_idx = __shfl_xor(idx, mask, 32);
+        lmh_best(best, idx, other, other_idx);
+    }
+    if ((tid & 31) == 0) parts[tid >> 5] = {best, idx};
+}
+
 // grid = T blocks, 256 threads: fold the nbx partials of one token with the
 // same tie-break and init semantics as argmax_f32_kernel.
 __global__ void lmh_argmax_reduce_kernel(const LmhPart* __restrict__ part,
@@ -358,6 +380,17 @@ void launch_lmhead_argmax_reduce(const LmhPart* parts, int nbx, int T,
                                  int32_t* out_ids, hipStream_t stream) {
     hipLaunchKernelGGL(lmh_argmax_reduce_kernel, dim3(T), dim3(256), 0, stream,
                        parts, nbx, out_ids);
+}
+
+void launch_logits_argmax(const float* logits, int vocab, LmhPart* parts,
+                          int32_t* out, hipStream_t stream,
+                          const uint8_t* ban_mask, float ban_penalty,
+                          const uint32_t* tok_hist, float repeat_penalty) {
+    static_assert(kArgmaxPartials % kLmhWaves == 0);
+    hipLaunchKernelGGL(logits_argmax_partials_kernel, dim3(kArgmaxPartials / kLmhWaves),
+                       dim3(kLmhWaves * 32), 0, stream,
+                       logits, vocab, parts, ban_mask, ban_penalty, tok_hist, repeat_penalty);
+    launch_lmhead_argmax_reduce(parts, kArgmaxPartials, 1, out, stream);
 }
 
 bool launch_lmhead_argmax(TensorType type, const void* W, const float* X,

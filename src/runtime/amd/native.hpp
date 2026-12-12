@@ -50,6 +50,9 @@ public:
   NativeDevice &operator=(const NativeDevice &) = delete;
   NativeAllocation allocate(size_t bytes, MemoryDomain domain,
                             bool executable = false);
+  // Register an existing page-aligned user range without taking ownership of
+  // its CPU mapping. The caller must keep the range alive until destruction.
+  NativeAllocation register_userptr(void *ptr, size_t bytes);
   NativeAllocation allocate_shared_gtt(size_t bytes, const NativeDevice &other);
   DeviceStats stats() const;
   std::string kfd_version() const;
@@ -85,6 +88,7 @@ struct QueueStats {
   uint64_t write_pointer, submitted, completed, read_pointer, ring_waits, slot_waits;
   uint32_t ring_dwords, publication_dwords, gpu, arch, queue;
   size_t slot_count, slots_in_use;
+  uint64_t host_waits = 0, host_wait_ns = 0;
 };
 struct QueueTimeout final : std::runtime_error {
   uint64_t fence, completed, write_pointer;
@@ -97,7 +101,8 @@ public:
   static constexpr uint32_t default_ring_dwords = 16384;
   NativeQueue(const NativeDevice &device, size_t slot_count = 2,
               uint32_t ring_dwords = default_ring_dwords,
-              uint32_t publication_dwords = 4);
+              uint32_t publication_dwords = 4,
+              const NativeDevice *fence_peer = nullptr);
   ~NativeQueue();
   NativeQueue(const NativeQueue &) = delete;
   NativeQueue &operator=(const NativeQueue &) = delete;
@@ -111,8 +116,11 @@ public:
                         std::array<uint32_t, 3> groups,
                         std::array<uint32_t, 3> threads,
                         std::chrono::milliseconds timeout =
-                            std::chrono::milliseconds(5000));
-  NativeFence published_fence(uint64_t fence) const;
+                            std::chrono::milliseconds(5000),
+                        uint32_t dynamic_lds = 0);
+  NativeFence published_fence(uint64_t fence);
+  void flush(std::chrono::milliseconds timeout =
+                 std::chrono::milliseconds(5000));
   uint64_t submit_after(const NativeFence &dependency, const KernelImage &kernel,
                         std::span<const uint64_t> arguments,
                         std::array<uint32_t, 3> groups,
@@ -128,11 +136,24 @@ public:
                                   std::chrono::milliseconds(5000));
   uint64_t submit_signal(std::chrono::milliseconds timeout =
                              std::chrono::milliseconds(5000));
+  // Hardware-only memory synchronization primitives. Both packets retire in
+  // queue order and publish this queue's ordinary completion fence.
+  uint64_t submit_write32(uint64_t address, uint32_t value,
+                          std::chrono::milliseconds timeout =
+                              std::chrono::milliseconds(5000));
+  uint64_t submit_wait32(uint64_t address, uint32_t value, uint32_t function,
+                         uint32_t mask,
+                         std::chrono::milliseconds timeout =
+                             std::chrono::milliseconds(5000));
+  uint64_t submit_wait(const NativeFence &dependency,
+                       std::chrono::milliseconds timeout =
+                           std::chrono::milliseconds(5000));
   void wait(uint64_t fence, std::chrono::milliseconds timeout =
                                 std::chrono::milliseconds(5000));
   void wait_idle(std::chrono::milliseconds timeout =
                      std::chrono::milliseconds(5000));
   QueueStats stats() const;
+  uint64_t poll_completed();
   uint64_t last_submitted() const;
 
 private:
@@ -156,8 +177,14 @@ public:
                    const NativeFence &dependency = {},
                    std::chrono::milliseconds timeout =
                        std::chrono::milliseconds(5000));
+  NativeFence copy(const NativeAllocation &source, size_t source_offset,
+                   const NativeAllocation &destination, size_t destination_offset,
+                   size_t bytes, const NativeFence &dependency = {},
+                   std::chrono::milliseconds timeout =
+                       std::chrono::milliseconds(5000));
   void wait(const NativeFence &fence, std::chrono::milliseconds timeout =
                                          std::chrono::milliseconds(5000));
+  bool complete(const NativeFence &fence);
 
 private:
   struct Impl;

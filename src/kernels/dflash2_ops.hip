@@ -752,7 +752,7 @@ __global__ void dflash2_q8_gemm_kernel(const uint4* __restrict__ weights,
                                        const int4* __restrict__ input,
                                        const float* __restrict__ input_scales,
                                        float* __restrict__ output,
-                                       int N, int K) {
+                                       int N, int K, int scales_in_shared) {
     extern __shared__ int4 shared_input[];
     const int vec_count = K >> 4;
     const int word_count = K >> 2;
@@ -762,7 +762,9 @@ __global__ void dflash2_q8_gemm_kernel(const uint4* __restrict__ weights,
     const int tid = threadIdx.x;
     const int block_threads = static_cast<int>(blockDim.x);
     for (int i = tid; i < Rows * vec_count; i += block_threads) shared_input[i] = input[i];
-    for (int i = tid; i < Rows * group_count; i += block_threads) ss[i] = input_scales[i];
+    if (scales_in_shared) {
+        for (int i = tid; i < Rows * group_count; i += block_threads) ss[i] = input_scales[i];
+    }
     __syncthreads();
 
     constexpr int kWavesPerBlock = 8;
@@ -785,7 +787,9 @@ __global__ void dflash2_q8_gemm_kernel(const uint4* __restrict__ weights,
                 dot = __builtin_amdgcn_sudot4(true, static_cast<int32_t>(raw.y), true, x[1], dot, false);
                 dot = __builtin_amdgcn_sudot4(true, static_cast<int32_t>(raw.z), true, x[2], dot, false);
                 dot = __builtin_amdgcn_sudot4(true, static_cast<int32_t>(raw.w), true, x[3], dot, false);
-                sums[row] = fmaf(static_cast<float>(dot), sw * ss[row * group_count + group], sums[row]);
+                const float x_scale = scales_in_shared ? ss[row * group_count + group]
+                                                       : input_scales[row * group_count + group];
+                sums[row] = fmaf(static_cast<float>(dot), sw * x_scale, sums[row]);
             }
         }
         #pragma unroll
@@ -816,10 +820,12 @@ static void launch_dflash2_q8_gemm_rows(const void* weights, const int8_t* input
     const int persistent_cap = N >= 65536 ? 256 : (K >= 4096 ? 64 : 192);
     const int blocks = row_blocks < persistent_cap ? row_blocks : persistent_cap;
     const int groups = K / 32;
-    const size_t shared_bytes = static_cast<size_t>(Rows) * K +
-                                static_cast<size_t>(Rows) * groups * sizeof(float);
+    const size_t input_bytes = static_cast<size_t>(Rows) * K;
+    const size_t scale_bytes = static_cast<size_t>(Rows) * groups * sizeof(float);
+    const bool scales_in_shared = input_bytes + scale_bytes <= size_t(64) * 1024;
+    const size_t shared_bytes = input_bytes + (scales_in_shared ? scale_bytes : 0);
     hipLaunchKernelGGL(dflash2_q8_gemm_kernel<Rows>, dim3(blocks), dim3(256), shared_bytes, stream,
-                       w4, ws, x4, input_scales, output, N, K);
+                       w4, ws, x4, input_scales, output, N, K, scales_in_shared ? 1 : 0);
 }
 
 void launch_dflash2_q8_gemm(const void* weights, const int8_t* input, const float* input_scales,

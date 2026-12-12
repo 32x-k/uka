@@ -443,7 +443,8 @@ bool run_moe(const Exl3Expert *real = nullptr, bool mixed = false) {
 // (expert, token's expert count), each <=8-row group sharing one trellis
 // decode. Must reproduce the per-token launches BITWISE — verified here by
 // exact float comparison against per-token calls.
-bool run_moe_grouped(int forced_rows = 0, bool mixed = false) {
+bool run_moe_grouped(int forced_rows = 0, bool mixed = false,
+                     int uniform_gu_rate = 0, int uniform_down_rate = 0) {
   const int hidden = 2560, ffn = 640, n_exp = 24, k_used = 10, random_rows = 12;
   // One dedicated expert per size/rate, in addition to the mixed routes.
   const int sizes[] = {1, 2, 4, 8, 16, 32};
@@ -468,9 +469,10 @@ bool run_moe_grouped(int forced_rows = 0, bool mixed = false) {
       m = w->matrix;
     };
     const int rate = 4 + (e & 1);
-    build(ffn, hidden, experts[e].gate, mixed ? 6 + e % 3 : rate);
-    build(ffn, hidden, experts[e].up, mixed ? 8 : rate);
-    build(hidden, ffn, experts[e].down, mixed ? 10 : rate);
+    const int gu_rate = uniform_gu_rate ? uniform_gu_rate : (mixed ? 6 + e % 3 : rate);
+    build(ffn, hidden, experts[e].gate, gu_rate);
+    build(ffn, hidden, experts[e].up, uniform_gu_rate ? uniform_gu_rate : (mixed ? 8 : rate));
+    build(hidden, ffn, experts[e].down, uniform_down_rate ? uniform_down_rate : (mixed ? 10 : rate));
   }
   // Random hot/cold split so tokens get varying expert counts (split classes).
   std::vector<int> hot_slot(n_exp, -1);
@@ -615,10 +617,10 @@ bool run_moe_grouped(int forced_rows = 0, bool mixed = false) {
   Device<float> drw(rw);
   check(launch_exl3_moe_grouped_gate_up_swiglu(
       dge.p, dgoff.p, dgtok.p, dggrp.p, dgsgu.p, G, P, smax_gu, ffn, dx.p,
-      dscr.p, nullptr, T));
+      dscr.p, nullptr, T, false, nullptr, nullptr, uniform_gu_rate));
   check(launch_exl3_moe_grouped_down_weighted(
       dge.p, dgoff.p, dggrp.p, dgsdn.p, G, P, smax_dn, hidden, dscr.p, dtpair.p,
-      drw.p, T, k_used, dy_out.p));
+      drw.p, T, k_used, dy_out.p, nullptr, false, nullptr, uniform_down_rate));
   check(hipDeviceSynchronize());
   std::vector<float> ref(T * hidden), out(T * hidden);
   check(hipMemcpy(ref.data(), dy_ref.p, ref.size() * 4, hipMemcpyDeviceToHost));
@@ -710,6 +712,189 @@ bool run_checkpoint(const char *directory) {
   }
   return ok;
 }
+
+bool same_matrix(const Exl3Matrix &a, const Exl3Matrix &b) {
+  return a.trellis == b.trellis && a.suh == b.suh && a.svh == b.svh &&
+         a.rows == b.rows && a.cols == b.cols && a.bits == b.bits &&
+         a.half_k == b.half_k && a.cb == b.cb &&
+         a.trellis_bytes == b.trellis_bytes;
+}
+
+bool same_expert(const Exl3Expert &a, const Exl3Expert &b) {
+  return same_matrix(a.gate, b.gate) && same_matrix(a.up, b.up) &&
+         same_matrix(a.down, b.down);
+}
+
+bool tree_group_build_exact() {
+  constexpr int n_exp = 64, max_pairs_cap = 80;
+  std::vector<Exl3Expert> host_experts(n_exp);
+  for (int e = 0; e < n_exp; ++e) {
+    for (Exl3Matrix *m : {&host_experts[e].gate, &host_experts[e].up,
+                          &host_experts[e].down}) {
+      m->trellis = reinterpret_cast<const void *>(uintptr_t(0x10000 + e * 256));
+      m->suh = reinterpret_cast<const void *>(uintptr_t(0x20000 + e * 256));
+      m->svh = reinterpret_cast<const void *>(uintptr_t(0x30000 + e * 256));
+      m->rows = 64 + e;
+      m->cols = 128 + e;
+      m->bits = uint8_t(2 + e % 6);
+      m->half_k = (e & 1) != 0;
+      m->cb = Exl3Codebook::MUL1;
+      m->trellis_bytes = size_t(1024 + e);
+    }
+    host_experts[e].up.rows += 1;
+    host_experts[e].down.rows += 2;
+  }
+  Device<Exl3Expert> experts(host_experts);
+  std::vector<int32_t> hot_host(n_exp, -1);
+  for (int e = 0; e < n_exp; ++e)
+    if ((e * 7) % 5 < 2) hot_host[e] = e % 17;
+  Device<int32_t> hot_slot(hot_host);
+  Exl3TreeMoeSplits splits{};
+  for (int c = 0; c < kExl3TreeMoeMaxK; ++c) {
+    splits.split_class[c] = (c * 3 + 1) & 15;
+    splits.gu[c] = 100 + c * 7;
+    splits.down[c] = 300 + c * 11;
+  }
+
+  Device<int32_t> ref_hot_off(max_pairs_cap + 1), ref_cold_off(max_pairs_cap + 1),
+      fus_hot_off(max_pairs_cap + 1), fus_cold_off(max_pairs_cap + 1);
+  Device<int32_t> ref_hot_tok(max_pairs_cap), ref_cold_tok(max_pairs_cap),
+      fus_hot_tok(max_pairs_cap), fus_cold_tok(max_pairs_cap);
+  Device<int32_t> ref_hot_grp(max_pairs_cap), ref_cold_grp(max_pairs_cap),
+      fus_hot_grp(max_pairs_cap), fus_cold_grp(max_pairs_cap);
+  Device<int32_t> ref_hot_sgu(max_pairs_cap), ref_cold_sgu(max_pairs_cap),
+      fus_hot_sgu(max_pairs_cap), fus_cold_sgu(max_pairs_cap);
+  Device<int32_t> ref_hot_sdn(max_pairs_cap), ref_cold_sdn(max_pairs_cap),
+      fus_hot_sdn(max_pairs_cap), fus_cold_sdn(max_pairs_cap);
+  Device<int32_t> ref_hot_tpair(max_pairs_cap), ref_cold_tpair(max_pairs_cap),
+      fus_hot_tpair(max_pairs_cap), fus_cold_tpair(max_pairs_cap);
+  Device<int32_t> ref_flags(8), fus_flags(8), ref_counts_d(8), fus_counts_d(8);
+  Device<Exl3Expert> ref_hot_e(max_pairs_cap), ref_cold_e(max_pairs_cap),
+      fus_hot_e(max_pairs_cap), fus_cold_e(max_pairs_cap);
+  Device<int32_t> scratch(n_exp * 32 + 7 * max_pairs_cap);
+  int32_t *ref_counts_h = nullptr, *fus_counts_h = nullptr;
+  int32_t *ref_counts_p = nullptr, *fus_counts_p = nullptr;
+  check(hipHostMalloc(&ref_counts_h, 8 * sizeof(int32_t), hipHostMallocMapped));
+  check(hipHostMalloc(&fus_counts_h, 8 * sizeof(int32_t), hipHostMallocMapped));
+  check(hipHostGetDevicePointer(reinterpret_cast<void **>(&ref_counts_p), ref_counts_h, 0));
+  check(hipHostGetDevicePointer(reinterpret_cast<void **>(&fus_counts_p), fus_counts_h, 0));
+
+  auto clear_outputs = [&] {
+    const int32_t byte = 0xa5;
+    for (int32_t *p : {ref_hot_off.p, ref_cold_off.p, fus_hot_off.p, fus_cold_off.p})
+      check(hipMemset(p, byte, (max_pairs_cap + 1) * sizeof(int32_t)));
+    for (int32_t *p : {ref_hot_tok.p, ref_cold_tok.p, fus_hot_tok.p, fus_cold_tok.p,
+                       ref_hot_grp.p, ref_cold_grp.p, fus_hot_grp.p, fus_cold_grp.p,
+                       ref_hot_sgu.p, ref_cold_sgu.p, fus_hot_sgu.p, fus_cold_sgu.p,
+                       ref_hot_sdn.p, ref_cold_sdn.p, fus_hot_sdn.p, fus_cold_sdn.p,
+                       ref_hot_tpair.p, ref_cold_tpair.p, fus_hot_tpair.p, fus_cold_tpair.p})
+      check(hipMemset(p, byte, max_pairs_cap * sizeof(int32_t)));
+    for (int32_t *p : {ref_flags.p, fus_flags.p, ref_counts_d.p, fus_counts_d.p})
+      check(hipMemset(p, byte, 8 * sizeof(int32_t)));
+    for (Exl3Expert *p : {ref_hot_e.p, ref_cold_e.p, fus_hot_e.p, fus_cold_e.p})
+      check(hipMemset(p, byte, max_pairs_cap * sizeof(Exl3Expert)));
+    std::memset(ref_counts_h, byte, 8 * sizeof(int32_t));
+    std::memset(fus_counts_h, byte, 8 * sizeof(int32_t));
+  };
+
+  auto ints_equal = [&](const int32_t *a, const int32_t *b, int n,
+                        const char *name, const char *label) {
+    std::vector<int32_t> ha(n), hb(n);
+    check(hipMemcpy(ha.data(), a, n * sizeof(int32_t), hipMemcpyDeviceToHost));
+    check(hipMemcpy(hb.data(), b, n * sizeof(int32_t), hipMemcpyDeviceToHost));
+    if (!std::memcmp(ha.data(), hb.data(), n * sizeof(int32_t))) return true;
+    int at = 0;
+    while (at < n && ha[at] == hb[at]) ++at;
+    fprintf(stderr, "tree group build mismatch %s[%d]: ref=%d fused=%d (%s)\n",
+            name, at, ha[at], hb[at], label);
+    return false;
+  };
+  auto experts_equal = [&](const Exl3Expert *a, const Exl3Expert *b, int n,
+                           const char *name, const char *label) {
+    std::vector<Exl3Expert> ha(n), hb(n);
+    check(hipMemcpy(ha.data(), a, n * sizeof(Exl3Expert), hipMemcpyDeviceToHost));
+    check(hipMemcpy(hb.data(), b, n * sizeof(Exl3Expert), hipMemcpyDeviceToHost));
+    for (int i = 0; i < n; ++i)
+      if (!same_expert(ha[i], hb[i])) {
+        fprintf(stderr, "tree group build mismatch %s[%d] (%s)\n", name, i, label);
+        return false;
+      }
+    return true;
+  };
+
+  bool ok = true;
+  auto run_case = [&](int T, int k, const std::vector<int32_t> &rids,
+                      const char *label) {
+    const int np = T * k;
+    int32_t *drids = nullptr;
+    check(hipMalloc(&drids, np * sizeof(int32_t)));
+    check(hipMemcpy(drids, rids.data(), np * sizeof(int32_t), hipMemcpyHostToDevice));
+    clear_outputs();
+    check(launch_exl3_tree_moe_group_build(
+        drids, T, k, n_exp, hot_slot.p, experts.p, splits, np,
+        ref_hot_e.p, ref_hot_off.p, ref_hot_tok.p, ref_hot_grp.p,
+        ref_hot_sgu.p, ref_hot_sdn.p, ref_hot_tpair.p,
+        ref_cold_e.p, ref_cold_off.p, ref_cold_tok.p, ref_cold_grp.p,
+        ref_cold_sgu.p, ref_cold_sdn.p, ref_cold_tpair.p,
+        ref_flags.p, ref_counts_d.p, ref_counts_p, scratch.p,
+        n_exp * 32 + 7 * np, nullptr));
+    check(launch_exl3_tree_moe_group_build_fused(
+        drids, T, k, n_exp, hot_slot.p, experts.p, splits, np,
+        fus_hot_e.p, fus_hot_off.p, fus_hot_tok.p, fus_hot_grp.p,
+        fus_hot_sgu.p, fus_hot_sdn.p, fus_hot_tpair.p,
+        fus_cold_e.p, fus_cold_off.p, fus_cold_tok.p, fus_cold_grp.p,
+        fus_cold_sgu.p, fus_cold_sdn.p, fus_cold_tpair.p,
+        fus_flags.p, fus_counts_d.p, fus_counts_p, nullptr));
+    check(hipDeviceSynchronize());
+    check(hipFree(drids));
+
+    bool same = true;
+    same &= ints_equal(ref_hot_off.p, fus_hot_off.p, np + 1, "hot_off", label);
+    same &= ints_equal(ref_cold_off.p, fus_cold_off.p, np + 1, "cold_off", label);
+    same &= ints_equal(ref_hot_tok.p, fus_hot_tok.p, np, "hot_tok", label);
+    same &= ints_equal(ref_cold_tok.p, fus_cold_tok.p, np, "cold_tok", label);
+    same &= ints_equal(ref_hot_grp.p, fus_hot_grp.p, np, "hot_grp", label);
+    same &= ints_equal(ref_cold_grp.p, fus_cold_grp.p, np, "cold_grp", label);
+    same &= ints_equal(ref_hot_sgu.p, fus_hot_sgu.p, np, "hot_sgu", label);
+    same &= ints_equal(ref_cold_sgu.p, fus_cold_sgu.p, np, "cold_sgu", label);
+    same &= ints_equal(ref_hot_sdn.p, fus_hot_sdn.p, np, "hot_sdn", label);
+    same &= ints_equal(ref_cold_sdn.p, fus_cold_sdn.p, np, "cold_sdn", label);
+    same &= ints_equal(ref_hot_tpair.p, fus_hot_tpair.p, np, "hot_tpair", label);
+    same &= ints_equal(ref_cold_tpair.p, fus_cold_tpair.p, np, "cold_tpair", label);
+    same &= ints_equal(ref_flags.p, fus_flags.p, T, "flags", label);
+    same &= ints_equal(ref_counts_d.p, fus_counts_d.p, 8, "counts_device", label);
+    same &= experts_equal(ref_hot_e.p, fus_hot_e.p, np, "hot_e", label);
+    same &= experts_equal(ref_cold_e.p, fus_cold_e.p, np, "cold_e", label);
+    if (std::memcmp(ref_counts_h, fus_counts_h, 8 * sizeof(int32_t))) {
+      fprintf(stderr, "tree group build mismatch counts_pinned (%s)\n", label);
+      same = false;
+    }
+    if (!same)
+      fprintf(stderr, "case T=%d k=%d\n", T, k);
+    ok &= same;
+  };
+
+  std::vector<int32_t> all_invalid(80, -1), all_same(80, 3), mixed(80);
+  for (int i = 0; i < 80; ++i)
+    mixed[i] = i % 11 == 0 ? -1 : (i * 17 + i / 3) % n_exp;
+  run_case(8, 10, all_invalid, "all invalid");
+  run_case(8, 10, all_same, "all same expert");
+  run_case(8, 10, mixed, "deterministic mixed");
+
+  std::mt19937 gen(913);
+  std::uniform_int_distribution<int> random_id(-2, n_exp + 2);
+  for (int T : {1, 2, 3, 8})
+    for (int k : {1, 2, 5, 10}) {
+      std::vector<int32_t> rids(T * k);
+      for (int &x : rids) x = random_id(gen);
+      run_case(T, k, rids, "randomized");
+    }
+
+  check(hipHostFree(ref_counts_h));
+  check(hipHostFree(fus_counts_h));
+  if (ok) puts("Tree group build fused/reference exact PASS");
+  return ok;
+}
 } // namespace
 
 int main() {
@@ -743,6 +928,7 @@ int main() {
     if (primary) {
       found_primary = true;
       ok &= ordered_moe_combine_exact();
+      ok &= tree_group_build_exact();
       for (int rate : {3, 4, 5, 6, 7, 8, 12})
         ok &= run(256, 384, rate, Exl3Codebook::MUL1, false, {65, 128, 129});
       // Enough full tiles to select 128-row shared prefill, with a tail row.
@@ -763,6 +949,8 @@ int main() {
     ok &= run_moe_grouped(0, true);
     for (int m : {1, 2, 4, 8, 0})
       ok &= run_moe_grouped(m);
+    ok &= run_moe_grouped(0, false, 8, 8);
+    ok &= run_moe_grouped(0, false, 6, 10);
   }
   if (!found_primary)
     fprintf(stderr, "gfx1201 device unavailable\n");

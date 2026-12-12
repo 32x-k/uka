@@ -174,6 +174,33 @@ int main(int argc, char **argv) {
   state.require(image.relocations == relocations,
                 "loader does not expose validated relocation metadata");
 
+  // Reusing the parsed module must not reuse another kernel's descriptor,
+  // nor should a failed lookup poison a later load.
+  uka::amd::HsacoModule module(span, "gfx1201");
+  bool missing_rejected = false;
+  try {
+    (void)module.load("missing_exl3_kernel");
+  } catch (const std::invalid_argument &) {
+    missing_rejected = true;
+  }
+  state.require(missing_rejected, "missing kernel accepted by cached module");
+  bool second_loaded = false;
+  for (const auto &kernel : audit.kernels) {
+    if (!kernel.loader_accepted || kernel.name == kernel_name) continue;
+    const auto other = module.load(kernel.name);
+    state.require(other.descriptor == kernel.descriptor_symbol_value &&
+                      other.image == image.image && other.image_hash == image.image_hash &&
+                      other.relocations == relocations,
+                  "cached module returned inconsistent kernel data");
+    second_loaded = true;
+    break;
+  }
+  state.require(second_loaded, "missing second valid kernel");
+  const auto replay = module.load(kernel_name);
+  state.require(replay.entry == image.entry && replay.descriptor == image.descriptor &&
+                    replay.kernarg_size == image.kernarg_size,
+                "cached module changed entry or arguments");
+
   const auto layout = relocation_layout(span);
   auto expect_reject = [&](const std::string &label, auto mutate) {
     auto mutated = bytes;

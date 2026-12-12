@@ -458,6 +458,31 @@ void launch_mtp_moe_q2_0(
                        static_cast<const BlockQ2_0*>(W_down_q2_0), inter_buf, router_ids, router_w, out_accum_add, H, FFN, k_used);
 }
 
+namespace {
+__global__ void top1_prob_f32_kernel(const float* __restrict__ logits, int n, const int32_t* __restrict__ argmax_id,
+                                     float* __restrict__ out_prob) {
+    __shared__ float s_part[32];
+    const int tid = threadIdx.x;
+    const float m = logits[*argmax_id];
+    float sum = 0.0f;
+    for (int i = tid; i < n; i += blockDim.x) sum += __expf(logits[i] - m);
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) sum += __shfl_xor(sum, mask, 32);
+    if ((tid & 31) == 0) s_part[tid >> 5] = sum;
+    __syncthreads();
+    if (tid < 32) {
+        float v = tid < static_cast<int>(blockDim.x >> 5) ? s_part[tid] : 0.0f;
+        #pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) v += __shfl_xor(v, mask, 32);
+        if (tid == 0) *out_prob = 1.0f / v;
+    }
+}
+} // namespace
+
+void launch_top1_prob_f32(const float* logits, int n, const int32_t* argmax_id, float* out_prob, hipStream_t stream) {
+    hipLaunchKernelGGL(top1_prob_f32_kernel, dim3(1), dim3(1024), 0, stream, logits, n, argmax_id, out_prob);
+}
+
 void launch_argmax_f32_batch(const float* logits, int T, int vocab, int32_t* out_ids, hipStream_t stream,
                              const uint8_t* ban_mask, float ban_penalty) {
     hipLaunchKernelGGL(argmax_f32_batch_kernel, dim3(T), dim3(256), 0, stream, logits, T, vocab, out_ids, ban_mask, ban_penalty);

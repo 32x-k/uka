@@ -22,7 +22,11 @@ compile_one() {
   local base=${source##*/}
   base=${base%.hip}
   local stem="$out/${base}.${arch}"
-  "$hipcc" -std=c++23 -O3 -DNDEBUG -fno-exceptions \
+  local extra=()
+  if [[ $base == mix_wave32 ]]; then
+    extra=(-mno-wavefrontsize64 -ffp-contract=off)
+  fi
+  "$hipcc" "${extra[@]}" -std=c++23 -O3 -DNDEBUG -fno-exceptions \
     -Wno-unused-parameter -Wno-unused-result -Wno-unused-value \
     -DUKA_RDNA4_NT_WEIGHTS=1 -DUKA_RDNA4_NT_QSA_KV=1 \
     -mcode-object-version=5 -fuse-cuid=none \
@@ -38,8 +42,13 @@ compile_one() {
 export -f compile_one
 export out hipcc bundler
 
-sources=(src/kernels/*.hip)
 for arch in gfx1201 gfx1151; do
+  sources=()
+  for source in src/kernels/*.hip; do
+    if [[ $source != src/kernels/mix_wave32.hip || $arch == gfx1201 ]]; then
+      sources+=("$source")
+    fi
+  done
   printf '%s\n' "${sources[@]}" | \
     xargs -P "$jobs" -I{} bash -c 'compile_one "$1" "$2"' _ {} "$arch"
   for source in "${sources[@]}"; do

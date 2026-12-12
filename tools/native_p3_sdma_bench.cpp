@@ -38,6 +38,100 @@ void self_test() {
   std::cout << "result=pass\n";
 }
 
+void large_copy_probe(NativeDevice &source, NativeDevice &destination,
+                      NativeSdmaQueue &send) {
+  for (size_t bytes : {size_t(16) << 10, size_t(64) << 20}) {
+    auto input = source.allocate_shared_gtt(bytes, destination);
+    auto device_copy = source.allocate(bytes, MemoryDomain::visible_vram);
+    auto output = source.allocate_shared_gtt(bytes, destination);
+    auto *in = reinterpret_cast<uint32_t *>(input.cpu().data());
+    auto *out = reinterpret_cast<uint32_t *>(output.cpu().data());
+    const size_t words_n = bytes / sizeof(uint32_t);
+    for (unsigned iteration = 0; iteration < 8; ++iteration) {
+      for (size_t i = 0; i < words_n; ++i) {
+        in[i] = uint32_t((i + iteration) * 0x9e3779b9u) ^ uint32_t(i >> 7);
+        out[i] = 0xa5a5a5a5u;
+      }
+      const auto h2d = send.copy(input, device_copy, bytes);
+      send.wait(send.copy(device_copy, output, bytes, h2d));
+      for (size_t i = 0; i < words_n; ++i) {
+        const uint32_t expected =
+            uint32_t((i + iteration) * 0x9e3779b9u) ^ uint32_t(i >> 7);
+        if (out[i] != expected)
+          throw std::runtime_error("large SDMA copy mismatch bytes=" +
+                                   std::to_string(bytes) + " iteration=" +
+                                   std::to_string(iteration) + " word=" +
+                                   std::to_string(i));
+      }
+    }
+    std::cout << "shared_large_copy_bytes_" << bytes << "=pass\n";
+  }
+}
+
+void large_dependency_probe(NativeDevice &source, NativeDevice &destination,
+                            NativeSdmaQueue &send, NativeQueue &producer,
+                            const KernelImage &image) {
+  constexpr size_t bytes = size_t(64) << 20;
+  constexpr size_t tail = p3work::bytes;
+  auto input = source.allocate_shared_gtt(bytes, destination);
+  auto device_copy = source.allocate(bytes, MemoryDomain::visible_vram);
+  auto output = source.allocate(tail, MemoryDomain::visible_vram);
+  auto *in = reinterpret_cast<uint32_t *>(input.cpu().data());
+  auto *out = reinterpret_cast<uint32_t *>(output.cpu().data());
+  constexpr size_t words_n = tail / sizeof(uint32_t);
+  const uint64_t tail_va = device_copy.va() + bytes - tail;
+  const std::array args{tail_va, output.va()};
+  for (unsigned iteration = 0; iteration < 8; ++iteration) {
+    const size_t tail_word = (bytes - tail) / sizeof(uint32_t);
+    for (size_t i = 0; i < bytes / sizeof(uint32_t); ++i)
+      in[i] = uint32_t((i + iteration) * 0x85ebca6bu) ^ 0x1234abcd;
+    for (size_t i = 0; i < words_n; ++i)
+      out[i] = ~p3work::transform(in[tail_word + i], uint32_t(i));
+    const auto copied = send.copy(input, device_copy, bytes);
+    producer.wait(producer.submit_after(copied, image, args, groups, threads));
+    for (size_t i = 0; i < words_n; ++i) {
+      const uint32_t expected =
+          p3work::transform(in[tail_word + i], uint32_t(i));
+      if (out[i] != expected)
+        throw std::runtime_error("large H2D dependency mismatch iteration=" +
+                                 std::to_string(iteration) + " word=" +
+                                 std::to_string(i));
+    }
+  }
+  std::cout << "shared_large_h2d_compute_dependency=pass\n";
+}
+
+void interior_dependency_probe(NativeDevice &source, NativeDevice &destination,
+                               NativeSdmaQueue &send, NativeQueue &producer,
+                               const KernelImage &image) {
+  constexpr size_t arena_bytes = 64 << 10;
+  constexpr size_t src_offset = 0x45c0;
+  auto arena = source.allocate_shared_gtt(arena_bytes, destination);
+  auto device_copy = source.allocate(p3work::bytes, MemoryDomain::visible_vram);
+  auto output = source.allocate(p3work::bytes, MemoryDomain::visible_vram);
+  auto *in = reinterpret_cast<uint32_t *>(
+      static_cast<std::byte *>(arena.cpu().data()) + src_offset);
+  auto *out = reinterpret_cast<uint32_t *>(output.cpu().data());
+  const std::array args{device_copy.va(), output.va()};
+  for (unsigned iteration = 0; iteration < 32; ++iteration) {
+    for (uint32_t i = 0; i < p3work::words; ++i)
+      in[i] = (i + iteration) * 0x85ebca6bu ^ 0x1234abcd;
+    for (uint32_t i = 0; i < p3work::words; ++i)
+      out[i] = ~p3work::transform(in[i], i);
+    const auto copied = send.copy(arena, src_offset, device_copy, 0,
+                                  p3work::bytes, uka::amd::NativeFence{});
+    producer.wait(producer.submit_after(copied, image, args, groups, threads));
+    for (uint32_t i = 0; i < p3work::words; ++i) {
+      const uint32_t expected = p3work::transform(in[i], i);
+      if (out[i] != expected)
+        throw std::runtime_error("interior H2D dependency mismatch iteration=" +
+                                 std::to_string(iteration) + " word=" +
+                                 std::to_string(i));
+    }
+  }
+  std::cout << "shared_interior_h2d_compute_dependency=pass\n";
+}
+
 void benchmark(std::string_view source_arch, std::string_view destination_arch,
                const std::filesystem::path &directory, unsigned count,
                Recorder &history) {
@@ -91,6 +185,18 @@ void benchmark(std::string_view source_arch, std::string_view destination_arch,
     p3work::measure("host", count, words(input), words(output), true, [&] {
       send.wait(send.copy(produced, output, p3work::bytes, produced_fence()));
     });
+    const std::array h2d_compute{produced.va(), copied.va()};
+    p3work::measure("h2d_compute", count, words(input), words(output), true, [&] {
+      const auto h2d = send.copy(input, produced, p3work::bytes);
+      const auto kernel = producer.published_fence(
+          producer.submit_after(h2d, source_image, h2d_compute, groups, threads));
+      send.wait(send.copy(copied, output, p3work::bytes, kernel));
+    });
+  }
+  if (cross) {
+    large_copy_probe(source, destination, send);
+    large_dependency_probe(source, destination, send, producer, source_image);
+    interior_dependency_probe(source, destination, send, producer, source_image);
   }
   std::cout << "result=pass\n";
 }

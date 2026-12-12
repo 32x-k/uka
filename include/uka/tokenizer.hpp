@@ -6,8 +6,11 @@
 
 namespace uka {
 
+namespace mix { struct MixVocab; }
+
 class BpeTokenizer {
 public:
+    bool load_from_mix(const mix::MixVocab& vocab, std::string& err);
     bool load_from_gguf(const std::string& gguf_path, std::string& err);
 
     std::vector<int32_t> encode(const std::string& text, bool recognize_thinking_tags = false) const;

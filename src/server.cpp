@@ -206,6 +206,9 @@ struct InferenceJob {
     std::vector<VisionInjection> vis_injs;
     int prompt_tokens = 0;
     int fixed_prefix_tokens = 0;
+    // Token positions right after each rendered `<|im_start|>assistant\n`
+    // header (history and generation prompt), in increasing order.
+    std::vector<int> branch_points;
     int32_t next_tok = 0;
     int cache_hit = 0;
     int cache_first_diff_pos = -1;
@@ -434,6 +437,7 @@ public:
             if (stopped_) return;
             stopped_ = true;
         }
+        cache_clear_cv_.notify_all();
         cancel_tracked_jobs();
         cv_.notify_all();
     }
@@ -476,13 +480,15 @@ public:
 
     RuntimeCacheClearStatus clear_runtime_cache(RuntimeCacheClearReport& report) {
         std::unique_lock<std::mutex> lock(mu_);
+        if (stopped_) return RuntimeCacheClearStatus::failed;
         if (jobs_in_system_.load() != 0 || cache_clear_active_) return RuntimeCacheClearStatus::busy;
         cache_clear_active_ = true;
         cache_clear_done_ = false;
         cv_.notify_one();
         const bool finished = cache_clear_cv_.wait_for(lock, std::chrono::seconds(30), [&] {
-            return cache_clear_done_;
+            return stopped_ || cache_clear_done_;
         });
+        if (stopped_) return RuntimeCacheClearStatus::failed;
         if (!finished) return RuntimeCacheClearStatus::timeout;
         report = cache_clear_report_;
         return report.ok ? RuntimeCacheClearStatus::cleared : RuntimeCacheClearStatus::failed;
@@ -668,6 +674,7 @@ private:
         job->prompt_ids.clear();
         job->vis_injs.clear();
         job->fixed_prefix_tokens = 0;
+        job->branch_points.clear();
         if (job->chat) {
             std::vector<PromptRenderPart> parts;
             if (!render_qwen_chat_prompt(root, parts, err, cfg_.tool_call_format)) return false;
@@ -685,6 +692,8 @@ private:
                 if (!part.image_url) {
                     const size_t added = append_text(part.text, part.recognize_thinking_tags);
                     if (fixed_prefix_open) job->fixed_prefix_tokens += static_cast<int>(added);
+                    if (part.branch_point && added > 0)
+                        job->branch_points.push_back(static_cast<int>(job->prompt_ids.size()));
                     continue;
                 }
                 const std::string& u = part.text;
@@ -775,7 +784,8 @@ private:
         PrefixCacheObservation cache_observation;
         if (!engine_.prefill_tokens_cached(job->prompt_ids, job->next_tok, job->cache_hit, err,
                                            job->vis_injs.empty() ? nullptr : &job->vis_injs,
-                                           &cache_observation, job->fixed_prefix_tokens)) {
+                                           &cache_observation, job->fixed_prefix_tokens,
+                                           job->branch_points.empty() ? nullptr : &job->branch_points)) {
             return false;
         }
         if (!log_state->start_logged) {
@@ -808,7 +818,14 @@ private:
                 }
             } else {
                 std::string ck_err;
-                if (!engine_.save_checkpoint(job->ckpt_key, ck_err, job->next_tok, !job->vis_injs.empty())) {
+                // A thinking-on generation prompt ends exactly at its assistant
+                // header, so the post-prefill state is the branch point the next
+                // turn shares. Only engines whose prefill chunks honor branch
+                // points can reuse it unaligned without breaking cold parity.
+                const bool branch_end = engine_.prefill_branch_points_supported() &&
+                    !job->branch_points.empty() && job->branch_points.back() == job->prompt_tokens;
+                if (!engine_.save_checkpoint(job->ckpt_key, ck_err, job->next_tok, !job->vis_injs.empty(),
+                                             true, branch_end)) {
                     std::fprintf(stderr, "[uka-server] checkpoint save failed: %s\n", ck_err.c_str());
                 }
             }
@@ -1452,7 +1469,6 @@ std::string runtime_cache_clear_json(const RuntimeCacheClearReport& report) {
 void handle_connection(int cfd, EngineScheduler& scheduler, const ServerConfig& cfg, UkaEngine& engine, std::atomic<uint64_t>& req_seq) {
     HttpRequest req;
     if (!read_http_request(cfd, req)) {
-        ::close(cfd);
         return;
     }
 
@@ -1461,13 +1477,11 @@ void handle_connection(int cfd, EngineScheduler& scheduler, const ServerConfig& 
             "HTTP/1.1 204 No Content\r\n"
             "Connection: close\r\n\r\n";
         send_all(cfd, resp, std::strlen(resp));
-        ::close(cfd);
         return;
     }
 
     if (req.method == "GET" && req.path == "/health") {
         send_http_json(cfd, 200, "OK", "{\"status\":\"ok\"}");
-        ::close(cfd);
         return;
     }
 
@@ -1480,13 +1494,11 @@ void handle_connection(int cfd, EngineScheduler& scheduler, const ServerConfig& 
                            std::to_string(engine.max_seq()) + ",\"backend\":\"" + engine.backend_name() +
                            "\",\"bpw\":" + bpw_json + "}]}";
         send_http_json(cfd, 200, "OK", body);
-        ::close(cfd);
         return;
     }
 
     if (req.method == "GET" && req.path == "/v1/runtime/cache") {
         send_http_json(cfd, 200, "OK", runtime_cache_json(engine));
-        ::close(cfd);
         return;
     }
 
@@ -1505,7 +1517,6 @@ void handle_connection(int cfd, EngineScheduler& scheduler, const ServerConfig& 
             send_http_json(cfd, 503, "Service Unavailable",
                            "{\"error\":{\"message\":\"runtime cache clear timed out waiting for the scheduler\"}}");
         }
-        ::close(cfd);
         return;
     }
 
@@ -1513,7 +1524,6 @@ void handle_connection(int cfd, EngineScheduler& scheduler, const ServerConfig& 
     const bool completion = req.path == "/v1/completions";
     if (req.method != "POST" || (!chat && !completion)) {
         send_http_json(cfd, 404, "Not Found", "{\"error\":{\"message\":\"Not found\"}}");
-        ::close(cfd);
         return;
     }
 
@@ -1524,18 +1534,15 @@ void handle_connection(int cfd, EngineScheduler& scheduler, const ServerConfig& 
     job->chat = chat;
     if (!jp.parse_value(job->root) || job->root.type != JsonVal::Object) {
         send_http_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\"}}");
-        ::close(cfd);
         return;
     }
     job->output_parser.set_tools(job->root.get("tools"));
     std::string opt_err;
     if (!parse_options(*job, cfg, opt_err)) {
         send_http_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"" + json_escape(opt_err) + "\"}}");
-        ::close(cfd);
         return;
     }
     if (!send_sse_header(job)) {
-        ::close(cfd);
         return;
     }
     prepare_input_translation(*job, cfg);
@@ -1549,7 +1556,6 @@ void handle_connection(int cfd, EngineScheduler& scheduler, const ServerConfig& 
         maybe_send_stream_keepalive(job);
         lock.lock();
     }
-    ::close(cfd);
 }
 
 } // namespace
@@ -1596,14 +1602,21 @@ int run_http_server(UkaEngine& engine, const ServerConfig& cfg) {
     EngineScheduler scheduler(engine, cfg);
     scheduler.start();
     std::atomic<uint64_t> req_seq{0};
-    auto active_connections = std::make_shared<std::atomic<int>>(0);
+    struct Connection {
+        int fd = -1;
+        std::thread worker;
+    };
+    std::array<Connection, kMaxConcurrentConnections> connections;
+    // Serialize close with shutdown so a reused fd can never be targeted.
+    std::mutex connections_mu;
+    std::condition_variable connection_done;
 
     while (!g_stop_server) {
         pollfd pfd{};
         pfd.fd = srv_fd;
         pfd.events = POLLIN;
         int pr = ::poll(&pfd, 1, 250);
-        if (pr <= 0) continue;
+        if (pr <= 0 || g_stop_server) continue;
 
         sockaddr_in cli{};
         socklen_t cli_len = sizeof(cli);
@@ -1615,28 +1628,51 @@ int run_http_server(UkaEngine& engine, const ServerConfig& cfg) {
         recv_timeout.tv_sec = kSocketReceiveTimeoutSec;
         ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &recv_timeout, sizeof(recv_timeout));
 
-        int active = active_connections->load();
-        while (active < kMaxConcurrentConnections &&
-               !active_connections->compare_exchange_weak(active, active + 1)) {}
-        if (active >= kMaxConcurrentConnections) {
+        std::unique_lock lock(connections_mu);
+        auto slot = std::find_if(connections.begin(), connections.end(),
+                                 [](const Connection& c) { return c.fd < 0; });
+        if (slot == connections.end()) {
+            lock.unlock();
             send_rejection_and_close(cfd, 503, "Service Unavailable",
                                      "{\"error\":{\"message\":\"Too many concurrent connections\"}}");
             continue;
         }
-        std::thread([cfd, &scheduler, &cfg, &engine, &req_seq, active_connections] {
+        if (slot->worker.joinable()) slot->worker.join();
+        slot->fd = cfd;
+        slot->worker = std::thread([&, slot, cfd] {
             handle_connection(cfd, scheduler, cfg, engine, req_seq);
-            active_connections->fetch_sub(1);
-        }).detach();
+            std::lock_guard done(connections_mu);
+            ::close(cfd);
+            slot->fd = -1;
+            connection_done.notify_one();
+        });
     }
 
     ::close(srv_fd);
+    {
+        std::lock_guard lock(connections_mu);
+        for (auto& c : connections)
+            if (c.fd >= 0) ::shutdown(c.fd, SHUT_RDWR);
+    }
     const int stop_signal = g_stop_signal;
     const bool fast_shutdown = stop_signal == SIGTERM;
     bool scheduler_stopped = true;
     if (fast_shutdown) {
+        // Preserve the SIGTERM deadline even if translation or prefill is
+        // still running. Only the _exit path may leave a live worker.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         scheduler_stopped = scheduler.stop_for(std::chrono::seconds(2));
+        std::unique_lock lock(connections_mu);
+        connection_done.wait_until(lock, deadline, [&] {
+            return std::all_of(connections.begin(), connections.end(),
+                               [](const Connection& c) { return c.fd < 0; });
+        });
+        for (auto& c : connections)
+            if (c.fd < 0 && c.worker.joinable()) c.worker.join();
     } else {
         scheduler.stop();
+        for (auto& c : connections)
+            if (c.worker.joinable()) c.worker.join();
     }
 
     std::fprintf(stderr, "[uka-server] Shutdown complete (signal=%s, scheduler=%s)\n",

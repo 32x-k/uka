@@ -87,6 +87,10 @@ inline bool alloc_log_enabled() {
     static const bool v = std::getenv("UKA_ALLOC_LOG") != nullptr;
     return v;
 }
+inline bool prof_enabled() {
+    const char* v = std::getenv("UKA_PROF");
+    return v && v[0] != '0';
+}
 inline bool state_dump_enabled() {
     static const bool v = std::getenv("UKA_STATE_DUMP") != nullptr;
     return v;
@@ -104,7 +108,8 @@ inline void state_dump_line(const char* what, int pos, int layer, const void* pt
     std::fprintf(stderr, "[sd] pos=%d %s%d=%016llx\n", pos, what, layer, (unsigned long long)h);
     std::fflush(stderr);
     static const char* raw_dir = std::getenv("UKA_STATE_RAW_DIR");
-    if (raw_dir && what[0] == 'p' && what[1] == 'f' && what[2] == 'L') {
+    if (raw_dir && ((what[0] == 'p' && what[1] == 'f' && what[2] == 'L') ||
+                    std::strncmp(what, "pfLogits", 8) == 0)) {
         char path[512];
         std::snprintf(path, sizeof(path), "%s/%s%d_p%d.bin", raw_dir, what, layer, (int)getpid());
         FILE* f = std::fopen(path, "wb");

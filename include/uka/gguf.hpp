@@ -100,6 +100,7 @@ struct Qwen4ExpConfig {
     uint32_t bos_token_id = 248044;
 
     bool fused_tensor_layout = false;
+    bool disable_ple = false;
 
     uint64_t hc_dim() const { return uint64_t(embedding_length) * hc_count; }
     uint64_t gdn_qkv_width() const {
@@ -116,6 +117,7 @@ struct Qwen4ExpConfig {
         return full_attention_interval != 0 && ((layer + 1) % full_attention_interval) == 0;
     }
     bool is_ple_layer(uint32_t layer) const {
+        if (disable_ple) return false;
         if (ple_layers.empty()) return layer == 1; // legacy Qwen3.8 files may omit the array
         for (int64_t v : ple_layers) if (v == int64_t(layer)) return true;
         return false;
@@ -163,6 +165,7 @@ public:
     uint64_t total_tensor_bytes() const { return total_tensor_bytes_; }
 
 private:
+    friend class UkaEngine;
     bool open_impl(const std::string& path, std::string& err,
                    const GgufOpenOptions& options, bool head_only);
     bool parse_shard(uint32_t shard_idx, std::string& err);

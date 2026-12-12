@@ -8,6 +8,81 @@
 
 namespace uka {
 
+struct StandaloneMtpRequirement {
+    const char* name;
+    TensorType type;
+    std::vector<uint64_t> dims; // GGUF order, contiguous dimension first
+
+    bool matches(const GgufTensor& t) const {
+        if (!t.ptr || t.type != type || t.ndims != dims.size()) return false;
+        const auto spec = quant_spec(type);
+        if (!dims[0] || dims[0] % spec.block_elems) return false;
+        uint64_t bytes = spec.block_bytes;
+        for (size_t i = 0; i < dims.size(); ++i) {
+            if (t.dims[i] != dims[i]) return false;
+            const uint64_t n = i ? dims[i] : dims[i] / spec.block_elems;
+            if (!n || bytes > UINT64_MAX / n) return false;
+            bytes *= n;
+        }
+        return t.nbytes == bytes;
+    }
+};
+
+inline std::vector<StandaloneMtpRequirement> standalone_mtp_requirements(const Qwen4ExpConfig& cfg) {
+    const uint64_t H = cfg.embedding_length, C = cfg.hc_count, D = H * C, R = cfg.hc_low_rank;
+    const uint64_t L = cfg.key_length, Q = cfg.head_count * L, K = cfg.head_count_kv * L;
+    const uint64_t E = cfg.expert_count, F = cfg.expert_ffn_length;
+    return {
+        {"mtp.pre_fc_norm_embedding.weight", TensorType::F32, {H}},
+        {"mtp.pre_fc_norm_hidden.weight", TensorType::F32, {D}},
+        {"mtp.fc_embedding.weight", TensorType::BF16, {H, H}},
+        {"mtp.fc_hidden.weight", TensorType::BF16, {H, H}},
+        {"mtp.layers.0.attn_hyper_connection.hc_norm.weight", TensorType::F32, {D}},
+        {"mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight", TensorType::BF16, {D, R}},
+        {"mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight", TensorType::BF16, {R, D}},
+        {"mtp.layers.0.attn_hyper_connection.block_inject_weight.weight", TensorType::BF16, {D, C}},
+        {"mtp.layers.0.self_attn.q_proj.weight", TensorType::BF16, {H, 2 * Q}},
+        {"mtp.layers.0.self_attn.k_proj.weight", TensorType::BF16, {H, K}},
+        {"mtp.layers.0.self_attn.v_proj.weight", TensorType::BF16, {H, K}},
+        {"mtp.layers.0.self_attn.o_proj.weight", TensorType::BF16, {Q, H}},
+        {"mtp.layers.0.self_attn.q_norm.weight", TensorType::F32, {L}},
+        {"mtp.layers.0.self_attn.k_norm.weight", TensorType::F32, {L}},
+        {"mtp.layers.0.mlp_hyper_connection.hc_norm.weight", TensorType::F32, {D}},
+        {"mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight", TensorType::BF16, {D, R}},
+        {"mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight", TensorType::BF16, {R, D}},
+        {"mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight", TensorType::BF16, {D, C}},
+        {"mtp.layers.0.mlp.gate.weight", TensorType::BF16, {H, E}},
+        {"mtp.layers.0.mlp.shared_expert.gate_proj.weight", TensorType::BF16, {H, F}},
+        {"mtp.layers.0.mlp.shared_expert.up_proj.weight", TensorType::BF16, {H, F}},
+        {"mtp.layers.0.mlp.shared_expert.down_proj.weight", TensorType::BF16, {F, H}},
+        {"mtp.layers.0.mlp.shared_expert_gate.weight", TensorType::BF16, {H}},
+        {"mtp.layers.0.mlp.experts.gate_up_proj", TensorType::Q2_0, {H, 2 * F, E}},
+        {"mtp.layers.0.mlp.experts.down_proj", TensorType::Q2_0, {F, H, E}},
+        {"mtp.hyper_connection_mixer.hc_norm.weight", TensorType::F32, {D}},
+        {"mtp.hyper_connection_mixer.input_mix_weight_down.weight", TensorType::BF16, {D, R}},
+        {"mtp.hyper_connection_mixer.input_mix_weight_up.weight", TensorType::BF16, {R, D}},
+    };
+}
+
+inline bool has_nextn_projection(const GgufModel& m) {
+    return m.find("blk." + std::to_string(m.config().block_count) + ".nextn.eh_proj.weight");
+}
+
+inline bool audit_standalone_mtp(const GgufModel& m, const Qwen4ExpConfig& target, std::string& err) {
+    if (target.hc_count != 4) {
+        err = "standalone MTP requires four HC streams";
+        return false;
+    }
+    for (const auto& req : standalone_mtp_requirements(target)) {
+        const auto* t = m.find(req.name);
+        if (!t || !req.matches(*t)) {
+            err = std::string("missing or incompatible standalone MTP tensor: ") + req.name;
+            return false;
+        }
+    }
+    return true;
+}
+
 // CPU-only description of the embedded qwen4exp NextN/MTP tail.  The GGUF
 // stores the draft as one additional trunk-shaped full-attention block at
 // layer `block_count` (blk.40 on Qwen4-35B-A3B), plus its input combiner and

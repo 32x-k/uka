@@ -1,4 +1,5 @@
 #include "engine_internal.hpp"
+#include "engine_mix.hpp"
 #include "uka/env_flags.hpp"
 #include "uka/direct_reader.hpp"
 #include "uka/hot_profile.hpp"
@@ -15,6 +16,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
@@ -455,13 +457,29 @@ bool UkaEngine::upload_exl3_experts(int layer, int hot, int next_hot, std::strin
             if (!exl3_->matrix(prefix + proj, *m, err)) return false;
             bool down = m == &expert.down;
             if (m->rows != (down ? 2560 : 640) || m->cols != (down ? 640 : 2560) ||
-                !exl3_supported_rate(m->bits_x2()) || m->cb != Exl3Codebook::MUL1) {
+                !exl3_supported_rate(m->bits_x2())) {
                 err = "Unsupported expert " + prefix + proj;
                 return false;
             }
-            exl3_low_rates_only_ &= m->bits_x2() == 4 || m->bits_x2() == 5;
+            exl3_low_rates_only_ &= m->cb == Exl3Codebook::MUL1 &&
+                                    (m->bits_x2() == 4 || m->bits_x2() == 5);
             expert_bytes[id] += m->packed_bytes();
         }
+    }
+    if (count > 0) {
+        const int gu_rate = lw.exl3_experts[0].gate.bits_x2();
+        const int dn_rate = lw.exl3_experts[0].down.bits_x2();
+        bool gu_uniform = true, dn_uniform = true;
+        for (int id = 0; id < count; ++id) {
+            const auto& e = lw.exl3_experts[id];
+            gu_uniform &= e.gate.bits_x2() == gu_rate && e.up.bits_x2() == gu_rate &&
+                          e.gate.cb == Exl3Codebook::MUL1 && e.up.cb == Exl3Codebook::MUL1;
+            dn_uniform &= e.down.bits_x2() == dn_rate && e.down.cb == Exl3Codebook::MUL1;
+        }
+        lw.exl3_gate_up_rate_x2 = gu_uniform ? gu_rate : 0;
+        lw.exl3_down_rate_x2 = dn_uniform ? dn_rate : 0;
+        lw.exl3_mixed_format = !lw.exl3_gate_up_rate_x2 || !lw.exl3_down_rate_x2;
+        exl3_mixed_format_ |= lw.exl3_mixed_format;
     }
     for (int j = 0; j < count; ++j) off[j + 1] = off[j] + expert_bytes[order[j]];
     const size_t hot_bytes = off[hot];
@@ -580,6 +598,7 @@ bool UkaEngine::upload_exl3_experts(int layer, int hot, int next_hot, std::strin
 }
 
 bool UkaEngine::upload_tensor(const std::string& name, DeviceTensor& dst, std::string& err) {
+    if (mix_) return upload_mix_tensor(name, dst, err);
     if (exl3_) return upload_exl3_tensor(name, dst, err);
     const GgufTensor* external = name == "output.weight" ? native_head_.find(name) : nullptr;
     const GgufTensor* t = external ? external : model_.find(name);
@@ -706,12 +725,37 @@ bool UkaEngine::open_expert_trace(const std::string& path, std::string& err) {
 }
 
 bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_per_layer, std::string& err, bool kv_int8, bool hot_uniform, const std::string& exl3_dir,
-                     const std::string& native_head_path) {
+                     const std::string& native_head_path, const std::string& ple_path, const std::string& twx_path) {
     unload();
+    const bool mix_model = std::filesystem::path(model_dir).extension() == ".mix";
+    if (!mix_model && !ple_path.empty()) {
+        err = "--ple requires a MIX1 model";
+        return false;
+    }
+    if (!mix_model && !twx_path.empty()) {
+        err = "--twx requires a MIX1 model";
+        return false;
+    }
+    kv_offload_ = mix_model && !kv_int8 && kv_offload_env_enabled();
+    const int mix_max_seq = kv_offload_ ? 1048576 : (twx_path.empty() ? 4096 : 131072);
+    if (mix_model && (max_seq <= 0 || max_seq > mix_max_seq || kv_int8 ||
+                      !exl3_dir.empty() || !native_head_path.empty())) {
+        err = kv_offload_
+            ? "MIX1 8060S KV offload requires FP16 KV, context <=1048576, and a standalone MIX1 model"
+            : (twx_path.empty()
+               ? "MIX1 Phase 3-A requires FP16 KV, context <=4096, and a standalone MIX1 model"
+               : "MIX1 Twindex requires FP16 KV, context <=131072, and a standalone MIX1 model");
+        return false;
+    }
     if (!native_head_path.empty() && !exl3_dir.empty()) {
         err = "--native-head-gguf is only supported with the GGUF backend";
         return false;
     }
+    // A rejected MIX1 checkpoint can leave a prefix of its layers in VRAM.
+    // Release that prefix before returning to the caller.
+    auto release_failed_mix = [](UkaEngine* engine) { engine->unload(); };
+    std::unique_ptr<UkaEngine, decltype(release_failed_mix)> load_guard(
+        mix_model ? this : nullptr, release_failed_mix);
     LoadPhaseTimer lt;
     if (const char* e = std::getenv("UKA_DIRECT_LOAD")) direct_load_ = e[0] != '0';
     if (const char* e = std::getenv("UKA_LOAD_HASH")) load_hash_ = e[0] != '0';
@@ -731,7 +775,11 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         std::fprintf(stderr, "[uka] --hot-uniform: expert frequency profile frozen (no save)\n");
     }
 
-    if (!rt_.init(err)) return false;
+    if (mix_model) {
+        ple_hist_dev_ = nullptr;
+        if (!open_mix(model_dir, ple_path, twx_path, err)) return false;
+    }
+    if (!rt_.init(err, mix_model && !kv_offload_)) return false;
     std::fprintf(stderr, "[uka] Primary: %s (%s, %.2f GiB) | Helper: %s (%s)\n",
                  rt_.primary().name.c_str(), rt_.primary().arch.c_str(),
                  rt_.primary().vram_bytes / (1024.0 * 1024.0 * 1024.0),
@@ -739,9 +787,38 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
                  rt_.has_helper() ? rt_.helper().arch.c_str() : "-");
     lt.mark("rt_init");
 
-    if (!tok_.load_from_gguf(model_dir, err)) return false;
-    lt.mark("tokenizer");
-    if (!model_.open(model_dir, err)) return false;
+    if (mix_) {
+        if (!rt_.primary().arch.starts_with("gfx1201")) {
+            err = "MIX1 requires a gfx1201 device";
+            return false;
+        }
+        if (twx_model_ && !upload_twx(err)) return false;
+        if (twx_enabled_) {
+            if (const char* value = std::getenv("UKA_TWX_M")) {
+                char* end = nullptr;
+                const long parsed = std::strtol(value, &end, 10);
+                if (!end || *end || parsed < 512 || parsed > 2048) {
+                    err = "UKA_TWX_M must be an integer in [512,2048] compressed blocks";
+                    return false;
+                }
+                twx_m_blocks_ = int(parsed);
+            }
+            if (const char* value = std::getenv("UKA_TWX_MIN_SEQ")) {
+                char* end = nullptr;
+                const long parsed = std::strtol(value, &end, 10);
+                if (!end || *end || parsed < 0 || parsed > max_seq_) {
+                    err = "UKA_TWX_MIN_SEQ must be an integer in [0,max-seq]";
+                    return false;
+                }
+                twx_min_seq_ = int(parsed);
+            }
+        }
+        hot_per_layer_ = model_.config().expert_count;
+    } else {
+        if (!tok_.load_from_gguf(model_dir, err)) return false;
+        lt.mark("tokenizer");
+        if (!model_.open(model_dir, err)) return false;
+    }
     if (!native_head_path.empty()) {
         std::error_code ec;
         native_head_path_ = std::filesystem::weakly_canonical(native_head_path, ec).string();
@@ -815,7 +892,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     }
     lt.mark("global_upload", (lt_io_bytes_ - lt_b_global) / kMiB);
 
-    if (!ple_ng8_) {
+    if (!mix_ && !ple_ng8_) {
         const GgufTensor* ple_t = model_.find("per_layer_token_embd.weight");
         if (!ple_t) { err = "Missing per_layer_token_embd.weight"; return false; }
         if (ple_t->type != TensorType::IQ4_NL && ple_t->type != TensorType::Q8_0) {
@@ -894,15 +971,26 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     v_cache_q8_.assign(n_layers, nullptr);
     v_scale_q8_.assign(n_layers, nullptr);
     idx_k_cache_.assign(n_layers, nullptr);
+    kvoff_layers_.clear();
+    kvoff_layers_.resize(n_layers);
+    twx_code_cache_.assign(n_layers, nullptr);
+    twx_mean_cache_.assign(n_layers, nullptr);
     // Placement input: UKA_HOT_PROFILE override, else the frozen committed
     // fixture (never the mutable learned file or the legacy qwen38_hot.bin).
     // Learned counts are written to profile_save_path_ instead.
     const char* pp = std::getenv("UKA_HOT_PROFILE");
-    load_hot_profile(resolve_placement_profile(
-        (pp && pp[0]) ? pp : nullptr,
-        std::filesystem::current_path().string()));
-    profile_save_path_ = kLearnedProfilePath;
-    if (legacy_profile_shadowed(profile_path_)) {
+    if (mix_) {
+        expert_counts_.assign(size_t(n_layers) * cfg.expert_count, 0);
+        profile_path_.clear();
+        profile_sha256_.clear();
+        profile_save_path_.clear();
+    } else {
+        load_hot_profile(resolve_placement_profile(
+            (pp && pp[0]) ? pp : nullptr,
+            std::filesystem::current_path().string()));
+        profile_save_path_ = kLearnedProfilePath;
+    }
+    if (!mix_ && legacy_profile_shadowed(profile_path_)) {
         std::fprintf(stderr,
                      "[uka] WARNING: legacy %s exists but is no longer read; "
                      "placement uses %s (override: UKA_HOT_PROFILE)\n",
@@ -921,7 +1009,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     std::vector<uint64_t> max_end(n_shards, 0);
     std::vector<int> last_layer_for_shard(n_shards, -1);
     size_t uma_reg_bytes = 0;
-    if (!exl3_ && rt_.has_helper()) {
+    if (!mix_ && !exl3_ && rt_.has_helper()) {
         for (const auto& [name, t] : model_.tensors()) {
             if (name.find("_exps.weight") != std::string::npos) {
                 min_off[t.shard_idx] = std::min(min_off[t.shard_idx], t.data_offset);
@@ -1032,7 +1120,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     size_t max_stage_bytes = 0;
     for (int l = 0; l < n_layers; ++l) {
         const int nh = layer_n_hot[l];
-        if (exl3_ || nh <= 0) continue;
+        if (mix_ || exl3_ || nh <= 0) continue;
         std::string pfx = "blk." + std::to_string(l) + ".";
         const GgufTensor* tg = model_.find(pfx + "ffn_gate_exps.weight");
         const GgufTensor* tu = model_.find(pfx + "ffn_up_exps.weight");
@@ -1182,9 +1270,15 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
                 cleanup_load_tmp();
                 return false;
             }
-            if (model_.find(pfx + "indexer.q_proj.weight") != nullptr) {
+            const bool has_indexer_tensor = mix_
+                ? ((twx_enabled_ || kv_offload_ || kv_fp16_index_env_enabled()) &&
+                   mix_->reader->find_entry("model.language_model.layers." + std::to_string(l) +
+                                           ".self_attn.indexer.index_qk_proj.weight") != nullptr)
+                : model_.find(pfx + "indexer.q_proj.weight") != nullptr;
+            if (has_indexer_tensor) {
+                const bool split_indexer = !mix_ && !exl3_;
                 if (!upload_tensor(pfx + "indexer.q_proj.weight", lw.idx_q_proj, err) ||
-                    !upload_tensor(pfx + "indexer.k_proj.weight", lw.idx_k_proj, err) ||
+                    (split_indexer && !upload_tensor(pfx + "indexer.k_proj.weight", lw.idx_k_proj, err)) ||
                     !upload_tensor(pfx + "indexer.q_norm.weight", lw.idx_q_norm, err) ||
                     !upload_tensor(pfx + "indexer.k_norm.weight", lw.idx_k_norm, err)) {
                     for (auto& th : uma_threads) if (th.joinable()) th.join();
@@ -1192,12 +1286,17 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
                     return false;
                 }
                 const size_t idx_k_elems = size_t((max_seq_ + 3) / 4) * cfg.indexer_key_length;
-                if (!alloc_vram(idx_k_cache_[l], idx_k_elems, vram_allocs_, err)) {
+                const size_t twx_elems = size_t((max_seq_ + 3) / 4) * 64;
+                if (!alloc_vram(idx_k_cache_[l], idx_k_elems, vram_allocs_, err) ||
+                    (twx_enabled_ && (!alloc_vram(twx_code_cache_[l], twx_elems, vram_allocs_, err) ||
+                     !alloc_vram(twx_mean_cache_[l], idx_k_elems, vram_allocs_, err)))) {
                     for (auto& th : uma_threads) if (th.joinable()) th.join();
                     cleanup_load_tmp();
                     return false;
                 }
                 lw.has_indexer = true;
+                if (twx_enabled_ && std::getenv("UKA_TWX_RECALL"))
+                    std::fprintf(stderr, "[uka] Twindex indexer weights loaded for layer %d\n", l);
             }
             const size_t kv_elems = size_t(cfg.head_count_kv) * max_seq_ * cfg.key_length;
             if (kv_int8_) {
@@ -1206,6 +1305,12 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
                     !alloc_vram(k_scale_q8_[l], sc_elems, vram_allocs_, err) ||
                     !alloc_vram(v_cache_q8_[l], kv_elems, vram_allocs_, err) ||
                     !alloc_vram(v_scale_q8_[l], sc_elems, vram_allocs_, err)) {
+                    for (auto& th : uma_threads) if (th.joinable()) th.join();
+                    cleanup_load_tmp();
+                    return false;
+                }
+            } else if (kv_offload_) {
+                if (!alloc_kvoffload_layer(l, err)) {
                     for (auto& th : uma_threads) if (th.joinable()) th.join();
                     cleanup_load_tmp();
                     return false;
@@ -1267,6 +1372,10 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
             }
         }
 
+        if (mix_) {
+            if (!upload_mix_experts(l, err)) return false;
+            continue;
+        }
         if (exl3_) {
             const int next_hot = (l + 1 < n_layers) ? layer_n_hot[l + 1] : -1;
             if (!upload_exl3_experts(l, layer_n_hot[l], next_hot, err)) return false;
@@ -1449,7 +1558,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     lt.mark("layer_upload", (lt_io_bytes_ - lt_b_layers) / kMiB);
 
     // Launch any remaining shards that weren't triggered inside the loop, then join all 8060S UMA pin threads
-    if (!exl3_ && rt_.has_helper()) {
+    if (!mix_ && !exl3_ && rt_.has_helper()) {
         for (size_t s = 0; s < n_shards; ++s) {
             launch_shard_uma_pin(s);
         }
@@ -1551,19 +1660,27 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
             }
         }
         device_moe_decode_ = supported;
-        if (device_moe_decode_) {
+        if (device_moe_decode_ && !mix_) {
             std::fprintf(stderr, "[uka] device-dispatched all-hot MoE decode enabled (UKA_DEVICE_MOE=0 disables)\n");
         }
     }
 
     const char* sparse_env = std::getenv("UKA_QSA_SPARSE");
-    decode_index_enabled_ = kv_int8_ && unsigned(max_seq_) > cfg.indexer_top_k &&
+    decode_index_enabled_ = (kv_int8_ || twx_enabled_ || kv_offload_ || kv_fp16_index_env_enabled()) &&
+        unsigned(max_seq_) > cfg.indexer_top_k &&
         (!sparse_env || sparse_env[0] != '0') && cfg.indexer_key_length == 128 &&
         cfg.indexer_head_count == 4 && std::any_of(layers_.begin(), layers_.end(),
             [](const auto& layer) { return layer.has_indexer; });
     if (decode_index_enabled_ &&
         (!alloc_vram(d_idx_raw_, 4 * 128, vram_allocs_, err) ||
+         ((twx_enabled_ || (mix_ && (kv_offload_ || kv_fp16_index_env_enabled()))) &&
+          !alloc_vram(d_idx_fused_, 5 * 128, vram_allocs_, err)) ||
          !alloc_vram(d_idx_query_, 4 * 128, vram_allocs_, err) ||
+         (twx_enabled_ && (!alloc_vram(d_twx_query_, 4 * 64, vram_allocs_, err) ||
+           !alloc_vram(d_twx_candidate_scores_, 256, vram_allocs_, err) ||
+           !alloc_vram(d_twx_candidates_, 256, vram_allocs_, err) ||
+           !alloc_vram(d_idx_exact_scores_, (max_seq_ + 31) / 32, vram_allocs_, err) ||
+           !alloc_vram(d_idx_exact_tiles_, kernels::kMaxSparseTiles, vram_allocs_, err))) ||
          !alloc_vram(d_idx_scores_, (max_seq_ + 31) / 32, vram_allocs_, err) ||
          !alloc_vram(d_idx_tiles_, kernels::kMaxSparseTiles, vram_allocs_, err))) return false;
 
@@ -1600,6 +1717,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         !alloc_vram(d_router_logits_, cfg.expert_count, vram_allocs_, err) ||
         !alloc_vram(d_router_ids_, 16, vram_allocs_, err) ||
         !alloc_vram(d_router_w_, 16, vram_allocs_, err) ||
+        !alloc_vram(d_router_history_, size_t(n_layers) * 16, vram_allocs_, err) ||
         !alloc_vram(d_x_fp16_, H, vram_allocs_, err) ||
         !alloc_vram(d_sh_gate_, FFN, vram_allocs_, err) ||
         !alloc_vram(d_sh_up_, FFN, vram_allocs_, err) ||
@@ -1610,6 +1728,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         !alloc_vram(d_qsa_part_o_, size_t(kernels::kQsaDecodeSplits) * cfg.head_count * cfg.value_length, vram_allocs_, err) ||
         !alloc_vram(d_qsa_part_m_, size_t(kernels::kQsaDecodeSplits) * cfg.head_count, vram_allocs_, err) ||
         !alloc_vram(d_qsa_part_l_, size_t(kernels::kQsaDecodeSplits) * cfg.head_count, vram_allocs_, err) ||
+        !alloc_vram(d_argmax_parts_, kernels::kArgmaxPartials, vram_allocs_, err) ||
         !alloc_vram(d_logits_, tok_.vocab_size(), vram_allocs_, err) ||
         !alloc_vram(d_tok_hist_, tok_.vocab_size(), vram_allocs_, err) ||
         !alloc_vram(d_pen_logits_, tok_.vocab_size(), vram_allocs_, err) ||
@@ -1617,7 +1736,17 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         return false;
     }
 
-    if (device_moe_decode_) {
+    if (mix_) {
+        device_moe_decode_ = true;
+        if (!mix_->init(std::max({hc_dim, int(cfg.ssm_inner_size), int(cfg.head_count * cfg.value_length)}),
+                        H, FFN, cfg.expert_used_count, kMixPrefillRows,
+                        max_seq_ >= 4 * kMixPrefillRows && max_seq_ <= 65536 && !kv_int8_ &&
+                        !twx_enabled_ && !std::getenv("UKA_BATCH_SERIAL"), vram_allocs_, err) ||
+            !alloc_vram(exl3_qk_, size_t(2) * cfg.ssm_inner_size, vram_allocs_, err) ||
+            (!ple_hist_dev_ && !alloc_vram(ple_hist_dev_, size_t(hc_dim) * 9, vram_allocs_, err)))
+            return false;
+        mix_->reader.reset();
+    } else if (device_moe_decode_) {
         if (!alloc_vram(d_hot_slots_all_, size_t(n_layers) * n_exp_cfg, vram_allocs_, err)) return false;
         for (int l = 0; l < n_layers; ++l) {
             const hipError_t cst = hipMemcpy(d_hot_slots_all_ + size_t(l) * n_exp_cfg,
@@ -1745,12 +1874,14 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     lmhead_ws_ready_ = kernels::reserve_lmhead_argmax_ws(
         static_cast<int>(tok_.vocab_size()), kMaxVerifyT);
     // Single-Sequence Checkpoint Cache RAM budgets (0 MiB or 0 slots disables saves)
-    configure_prefix_checkpoint_store_from_env();
+    if (!mix_) configure_prefix_checkpoint_store_from_env();
+    if (!init_kvoffload_runtime(err)) return false;
     lt.mark("reserve");
     reset_state();
     lt.mark("reset_state");
     build_graphs();
     lt.mark("build_graphs");
+    if (!check_mix(err)) return false;
     if (direct_load_) {
         // Direct reads bypass the page cache; drop the few stray buffered
         // pages (un-aligned head/tail, headers) so they don't linger.
@@ -1768,6 +1899,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         hash_loaded_weights();
     }
     std::fprintf(stderr, "[uka] Model ready (HIP Graphs: %s).\n", graphs_ready_ ? "ON" : "OFF");
+    load_guard.release();
     return true;
 }
 

@@ -18,6 +18,8 @@
 #include <sys/mman.h>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
+#include <unordered_set>
 #include <optional>
 #include <vector>
 
@@ -71,6 +73,8 @@ size_t page_size(size_t bytes) {
     throw std::invalid_argument("invalid allocation size");
   return (bytes + 4095) & ~size_t(4095);
 }
+void validate_dimensions(const KernelImage &kernel, abi::Dimensions groups,
+                         abi::Dimensions threads);
 } // namespace
 
 struct detail::DeviceImpl {
@@ -152,7 +156,8 @@ class Memory {
   std::shared_ptr<detail::DeviceImpl> peer;
   std::array<uint32_t, 2> gpu_ids;
   uint32_t mapped_count = 0;
-  bool allocated = false, cpu_visible = false, accounted = false;
+  bool allocated = false, cpu_visible = false, accounted = false,
+       external_userptr = false;
   void release() {
     if (!va)
       return;
@@ -173,7 +178,8 @@ class Memory {
       device->log(Action::free, va, length, queue, 0);
       allocated = false;
     }
-    munmap(reinterpret_cast<void *>(va), length);
+    if (!external_userptr)
+      munmap(reinterpret_cast<void *>(va), length);
     if (accounted) {
       device->live_allocations.fetch_sub(1, std::memory_order_relaxed);
       device->live_bytes.fetch_sub(length, std::memory_order_relaxed);
@@ -186,19 +192,26 @@ public:
   uint64_t va = 0;
   Memory(std::shared_ptr<detail::DeviceImpl> owner, size_t bytes,
          MemoryDomain domain, bool executable, uint32_t queue_id,
-         std::shared_ptr<detail::DeviceImpl> other = {})
+         std::shared_ptr<detail::DeviceImpl> other = {},
+         void *external = nullptr)
       : device(std::move(owner)), length(bytes), queue(queue_id),
         peer(std::move(other)),
-        gpu_ids{device->info.gpu, peer ? peer->info.gpu : 0} {
+        gpu_ids{device->info.gpu, peer ? peer->info.gpu : 0},
+        external_userptr(external != nullptr) {
     if (peer && (device == peer || device->process != peer->process ||
                  domain != MemoryDomain::gtt))
       throw std::invalid_argument("shared GTT requires distinct GPUs in one KFD context");
-    void *reservation =
-        mmap(nullptr, length,
-             domain == MemoryDomain::userptr ? PROT_READ | PROT_WRITE
-                                             : PROT_NONE,
-             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    check(reservation != MAP_FAILED, "reserve GPUVA");
+    if (external_userptr && domain != MemoryDomain::userptr)
+      throw std::invalid_argument("external memory requires the userptr domain");
+    void *reservation = external;
+    if (!external_userptr) {
+      reservation =
+          mmap(nullptr, length,
+               domain == MemoryDomain::userptr ? PROT_READ | PROT_WRITE
+                                               : PROT_NONE,
+               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      check(reservation != MAP_FAILED, "reserve GPUVA");
+    }
     va = uint64_t(reservation);
     try {
       kfd_ioctl_alloc_memory_of_gpu_args args{};
@@ -280,9 +293,10 @@ public:
   Memory memory;
   AllocationImpl(std::shared_ptr<detail::DeviceImpl> device, size_t bytes,
                  MemoryDomain domain, bool executable,
-                 std::shared_ptr<detail::DeviceImpl> peer = {})
+                 std::shared_ptr<detail::DeviceImpl> peer = {},
+                 void *external = nullptr)
       : memory(std::move(device), bytes, domain, executable, 0,
-               std::move(peer)) {}
+               std::move(peer), external) {}
 };
 
 NativeAllocation::NativeAllocation(
@@ -313,6 +327,15 @@ NativeAllocation NativeDevice::allocate(size_t bytes, MemoryDomain domain,
   return NativeAllocation(std::make_shared<detail::AllocationImpl>(
       impl, page_size(bytes), domain, executable));
 }
+NativeAllocation NativeDevice::register_userptr(void *ptr, size_t bytes) {
+  const auto page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
+  if (!ptr || !bytes || reinterpret_cast<uintptr_t>(ptr) % page ||
+      bytes % page)
+    throw std::invalid_argument("userptr registration requires page alignment");
+  return NativeAllocation(std::make_shared<detail::AllocationImpl>(
+      impl, bytes, MemoryDomain::userptr, false, nullptr, ptr));
+}
+
 NativeAllocation NativeDevice::allocate_shared_gtt(size_t bytes,
                                                     const NativeDevice &other) {
   return NativeAllocation(std::make_shared<detail::AllocationImpl>(
@@ -382,6 +405,16 @@ struct ExceptionEvent {
                       ? data.memory_exception_data.va
                       : 0,
                   create.event_type, queue, 0);
+      if (create.event_type == KFD_IOC_EVENT_MEMORY) {
+        const auto &m = data.memory_exception_data;
+        throw std::runtime_error(
+            "KFD queue memory exception va=" + std::to_string(m.va) +
+            " error=" + std::to_string(m.ErrorType) +
+            " notpresent=" + std::to_string(m.failure.NotPresent) +
+            " readonly=" + std::to_string(m.failure.ReadOnly) +
+            " noexec=" + std::to_string(m.failure.NoExecute) +
+            " imprecise=" + std::to_string(m.failure.imprecise));
+      }
       throw std::runtime_error("KFD queue exception");
     }
     if (wait.wait_result == KFD_IOC_WAIT_RESULT_FAIL)
@@ -433,8 +466,74 @@ struct CodeEntry {
   std::vector<std::byte> image;
   std::vector<ImageRelocation> relocations;
   uint64_t descriptor, entry;
+  uint64_t image_hash = 0;
   std::unique_ptr<Memory> memory;
 };
+MemoryDomain queue_local_memory_domain(
+    const std::shared_ptr<detail::DeviceImpl> &device) {
+  return device->info.arch == 120001 ? MemoryDomain::visible_vram
+                                     : MemoryDomain::gtt;
+}
+
+void store16(std::byte *out, uint32_t value) {
+  const uint16_t v = uint16_t(value);
+  std::memcpy(out, &v, sizeof(v));
+}
+void store32(std::byte *out, uint32_t value) {
+  std::memcpy(out, &value, sizeof(value));
+}
+void store64(std::byte *out, uint64_t value) {
+  std::memcpy(out, &value, sizeof(value));
+}
+
+// Kernels compiled with ENABLE_SGPR_DISPATCH_PTR read launch geometry from
+// an HSA kernel-dispatch-packet-shaped record. Direct PM4 has no AQL packet,
+// so materialize the small read-only subset in unused IB storage.
+void write_hsa_dispatch_record(std::byte *out, abi::Dimensions groups,
+                               abi::Dimensions threads, uint32_t lds_bytes,
+                               uint64_t kernarg) {
+  std::memset(out, 0, 64);
+  store16(out + 2, 3); // three-dimensional dispatch setup
+  for (size_t i = 0; i < 3; ++i) {
+    store16(out + 4 + i * 2, threads[i]);
+    store32(out + 12 + i * 4, groups[i] * threads[i]);
+  }
+  store32(out + 24, 0);
+  store32(out + 28, lds_bytes);
+  store64(out + 40, kernarg);
+}
+
+uint32_t experimental_cache_mode() {
+  static const uint32_t mode = [] {
+    const char *env = std::getenv("UKA_NATIVE_CACHE_MODE");
+    if (!env || !std::strcmp(env, "full")) return 0u;
+    if (!std::strcmp(env, "narrow")) return 1u;
+    if (!std::strcmp(env, "minimal")) return 2u;
+    return 0u;
+  }();
+  return mode;
+}
+
+abi::Pm4 submission_pm4(uint32_t arch) {
+  auto traits = abi::pm4(arch);
+  const uint32_t mode = experimental_cache_mode();
+  if (!mode) return traits;
+  if (arch == 120001) {
+    constexpr uint32_t gli = 1u, glk_inv = 1u << 7, glv_inv = 1u << 8;
+    constexpr uint32_t gl2_inv = 1u << 14, gl2_wb = 1u << 15;
+    traits.acquire_gcr = mode == 1 ? (gli | glk_inv | glv_inv)
+                                   : (gli | glk_inv | glv_inv | gl2_inv);
+    traits.release_cache = mode == 1 ? 0 : gl2_wb;
+  } else {
+    constexpr uint32_t gli = 1u, glk_inv = 1u << 7, glv_inv = 1u << 8, gl1_inv = 1u << 9;
+    constexpr uint32_t gl2_inv = 1u << 14, gl2_wb = 1u << 15;
+    traits.acquire_gcr = mode == 1 ? (gli | glk_inv | glv_inv | gl1_inv)
+                                   : (gli | glk_inv | glv_inv | gl1_inv | gl2_inv);
+    traits.release_cache = mode == 1 ? 0 : gl2_wb;
+  }
+  return traits;
+}
+
 struct Slot {
   std::unique_ptr<Memory> ib, kernarg;
   std::shared_ptr<detail::FenceState> dependency;
@@ -449,19 +548,42 @@ struct NativeQueue::Impl {
   std::unique_ptr<Memory> ring, eop, save;
   std::shared_ptr<detail::FenceState> timeline;
   std::vector<CodeEntry> code_cache;
+  std::unordered_map<uint64_t, std::vector<size_t>> code_hash_index;
+  std::unordered_set<uint64_t> validated_kernel_hashes;
   std::vector<Slot> slots;
   std::unique_ptr<ExceptionEvent> fault, hardware;
   std::optional<DoorbellMapping> doorbell;
   std::optional<QueueHandle> queue;
   uint64_t write = 0, completed = 0, next_fence = 0, submitted_count = 0,
-      ring_wait_count = 0, slot_wait_count = 0;
+      ring_wait_count = 0, slot_wait_count = 0, host_wait_count = 0,
+      host_wait_ns = 0;
+  size_t acquire_cursor = 0, retire_cursor = 0, in_use_slots = 0;
+  bool batch_open = false;
+  size_t batch_slot = 0, batch_count = 0, batch_kernarg_used = 0;
+  uint64_t batch_last_fence = 0;
+  uint32_t *batch_end = nullptr;
   static constexpr uint32_t indirect_dwords = 4;
+  const bool batching_enabled = [] {
+    const char *env = std::getenv("UKA_NATIVE_BATCH");
+    return !env || std::string(env) != "0";
+  }();
+  const size_t batch_kernel_limit = [this] {
+    if (!batching_enabled) return size_t(1);
+    const char *env = std::getenv("UKA_NATIVE_BATCH_KERNELS");
+    if (!env) return size_t(8);
+    char *end = nullptr;
+    const unsigned long value = std::strtoul(env, &end, 10);
+    if (!end || *end || value < 1 || value > 16)
+      throw std::invalid_argument("invalid UKA_NATIVE_BATCH_KERNELS");
+    return size_t(value);
+  }();
 
   Impl(std::shared_ptr<detail::DeviceImpl> owner, size_t slot_count,
-       uint32_t capacity, uint32_t publication)
+       uint32_t capacity, uint32_t publication,
+       const std::shared_ptr<detail::DeviceImpl> &peer = {})
       : device(std::move(owner)), ring_dwords(capacity),
         publication_dwords(publication) {
-    if (!slot_count || slot_count > 64 ||
+    if (!slot_count || slot_count > 1024 ||
         !std::has_single_bit(ring_dwords) || ring_dwords < 1024 ||
         ring_dwords > (1u << 20) || ring_dwords * 4 % 4096 ||
         publication_dwords < indirect_dwords || publication_dwords > 512 ||
@@ -469,7 +591,7 @@ struct NativeQueue::Impl {
       throw std::invalid_argument("unsupported queue geometry");
     ring = std::make_unique<Memory>(device, ring_dwords * 4,
                                     MemoryDomain::gtt, true, 0);
-    timeline = std::make_shared<detail::FenceState>(device);
+    timeline = std::make_shared<detail::FenceState>(device, peer);
     eop = std::make_unique<Memory>(device, 4096, MemoryDomain::vram, true, 0);
     save = std::make_unique<Memory>(
         device, (device->info.cwsr + device->info.debug + 4095) & ~uint64_t(4095),
@@ -499,7 +621,8 @@ struct NativeQueue::Impl {
     for (auto &slot : slots) {
       slot.ib = std::make_unique<Memory>(device, 4096, MemoryDomain::gtt, true,
                                          queue->id);
-      slot.kernarg = std::make_unique<Memory>(device, 4096, MemoryDomain::gtt,
+      slot.kernarg = std::make_unique<Memory>(device, 4096,
+                                              queue_local_memory_domain(device),
                                               false, queue->id);
     }
     fault = std::make_unique<ExceptionEvent>(device, queue->id,
@@ -520,11 +643,22 @@ struct NativeQueue::Impl {
     if (observed > completed) {
       completed = observed;
       std::atomic_thread_fence(std::memory_order_seq_cst);
-      for (auto &slot : slots)
-        if (slot.in_use && slot.retirement <= completed) {
+      // Slots are acquired in FIFO circular order and the queue retires in
+      // submission order, so only the contiguous completed prefix needs
+      // inspection. Failed unpublished submissions can leave a trailing hole;
+      // skip it without changing the in-flight count.
+      size_t scanned = 0;
+      while (in_use_slots && scanned < slots.size()) {
+        auto &slot = slots[retire_cursor];
+        if (slot.in_use) {
+          if (slot.retirement > completed) break;
           slot.in_use = false;
           slot.dependency.reset();
+          --in_use_slots;
         }
+        retire_cursor = (retire_cursor + 1) % slots.size();
+        ++scanned;
+      }
       device->log(Action::complete, fence_address(), observed, queue->id,
                   completed);
     }
@@ -544,10 +678,14 @@ struct NativeQueue::Impl {
   void wait_until(uint64_t target,
                   std::chrono::steady_clock::time_point deadline) {
     const auto started = std::chrono::steady_clock::now();
+    ++host_wait_count;
     for (;;) {
       update_completed();
-      if (completed >= target)
+      if (completed >= target) {
+        host_wait_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - started).count());
         return;
+      }
       poll_exceptions();
       const auto now = std::chrono::steady_clock::now();
       if (now >= deadline)
@@ -562,15 +700,26 @@ struct NativeQueue::Impl {
                       std::chrono::steady_clock::time_point deadline) {
     for (;;) {
       update_completed();
-      for (size_t i = 0; i < slots.size(); ++i)
-        if (!slots[i].in_use) {
-          slots[i].in_use = true;
-          slots[i].retirement = fence;
-          return i;
+      if (in_use_slots < slots.size()) {
+        for (size_t n = 0; n < slots.size(); ++n) {
+          const size_t i = acquire_cursor;
+          acquire_cursor = (acquire_cursor + 1) % slots.size();
+          if (!slots[i].in_use) {
+            slots[i].in_use = true;
+            slots[i].retirement = fence;
+            ++in_use_slots;
+            return i;
+          }
         }
+      }
       uint64_t oldest = UINT64_MAX;
-      for (const auto &slot : slots)
-        oldest = std::min(oldest, slot.retirement);
+      for (size_t n = 0; n < slots.size(); ++n) {
+        const auto &slot = slots[(retire_cursor + n) % slots.size()];
+        if (slot.in_use) {
+          oldest = slot.retirement;
+          break;
+        }
+      }
       ++slot_wait_count;
       wait_until(oldest, deadline);
     }
@@ -606,11 +755,11 @@ struct NativeQueue::Impl {
   void publish_indirect(uint64_t ib_va, uint32_t ib_dwords,
                         std::chrono::steady_clock::time_point deadline) {
     wait_ring_space(deadline);
-    std::array<uint32_t, 512> publication{};
+    std::array<uint32_t, 512> publication;
     size_t words = 0;
     if (const uint32_t padding = publication_dwords - indirect_dwords) {
       publication[words++] = abi::packet3(0x10, padding - 1);
-      words = padding;
+      while (words < padding) publication[words++] = 0xffff1002u;
     }
     publication[words++] = 0xc0023f00;
     publication[words++] = uint32_t(ib_va);
@@ -636,17 +785,32 @@ struct NativeQueue::Impl {
     publish_indirect(slots[slot].ib->va, ib_dwords, deadline);
   }
   CodeEntry &code_for(const KernelImage &kernel) {
-    for (auto &entry : code_cache)
-      if (entry.descriptor == kernel.descriptor && entry.entry == kernel.entry &&
-          entry.image == kernel.image && entry.relocations == kernel.relocations)
-        return entry;
-    if (code_cache.size() >= 8)
+    const auto matches = [&](const CodeEntry &entry) {
+      if (entry.descriptor != kernel.descriptor || entry.entry != kernel.entry ||
+          entry.image.size() != kernel.image.size())
+        return false;
+      if (entry.image_hash && kernel.image_hash)
+        return entry.image_hash == kernel.image_hash;
+      return entry.relocations == kernel.relocations && entry.image == kernel.image;
+    };
+    if (kernel.image_hash) {
+      const auto indexed = code_hash_index.find(kernel.image_hash);
+      if (indexed != code_hash_index.end())
+        for (const size_t index : indexed->second)
+          if (matches(code_cache[index]))
+            return code_cache[index];
+    } else {
+      for (auto &entry : code_cache)
+        if (!entry.image_hash && matches(entry))
+          return entry;
+    }
+    if (code_cache.size() >= 512)
       throw std::runtime_error("too many kernels on one native queue");
     CodeEntry entry{kernel.image, kernel.relocations, kernel.descriptor,
-                    kernel.entry,
+                    kernel.entry, kernel.image_hash,
                     std::make_unique<Memory>(device,
                                              page_size(kernel.image.size()),
-                                             MemoryDomain::gtt, true,
+                                             queue_local_memory_domain(device), true,
                                              queue->id)};
     std::memcpy(reinterpret_cast<void *>(entry.memory->va), kernel.image.data(),
                 kernel.image.size());
@@ -659,22 +823,117 @@ struct NativeQueue::Impl {
                       relocation.offset,
                   &value, sizeof(value));
     }
+    if (entry.image_hash)
+      code_hash_index[entry.image_hash].push_back(code_cache.size());
     code_cache.push_back(std::move(entry));
     return code_cache.back();
   }
+  void flush_batch(std::chrono::steady_clock::time_point deadline) {
+    if (!batch_open)
+      return;
+    auto &batch_memory = slots[batch_slot].ib;
+    auto *begin = reinterpret_cast<uint32_t *>(batch_memory->va);
+    const auto signal = abi::completion_signal_packet(
+        submission_pm4(device->info.arch), fence_address(),
+        uint32_t(batch_last_fence));
+    const size_t used = size_t(batch_end - begin);
+    if (used + signal.size() > batch_memory->size() / sizeof(uint32_t))
+      throw std::logic_error("batched indirect buffer overflow");
+    batch_end = std::copy(signal.begin(), signal.end(), batch_end);
+    publish(batch_slot, uint32_t(batch_end - begin), deadline);
+    slots[batch_slot].retirement = batch_last_fence;
+    batch_open = false;
+    batch_end = nullptr;
+    batch_count = 0;
+    batch_kernarg_used = 0;
+    batch_last_fence = 0;
+  }
+
+  static size_t align_offset(size_t value, uint32_t alignment) {
+    return (value + alignment - 1) & ~size_t(alignment - 1);
+  }
+
+  void append_batch(const KernelImage &kernel, std::span<const std::byte> arguments,
+                    uint64_t entry_point, abi::Dimensions groups,
+                    abi::Dimensions threads, uint32_t lds_bytes, uint64_t fence,
+                    std::chrono::steady_clock::time_point deadline) {
+    const auto pm4_traits = submission_pm4(device->info.arch);
+    const size_t completion_dwords = abi::completion_signal_packet(
+                                         pm4_traits, 0, 0)
+                                         .size();
+    for (;;) {
+      if (batch_open) {
+        auto *begin = reinterpret_cast<uint32_t *>(slots[batch_slot].ib->va);
+        const size_t capacity = slots[batch_slot].ib->size() / sizeof(uint32_t);
+        const size_t used = size_t(batch_end - begin);
+        const size_t kernarg_offset = align_offset(batch_kernarg_used,
+                                                   kernel.kernarg_alignment);
+        const size_t execution_dwords = 48;
+        const bool fits = batch_count < batch_kernel_limit &&
+            used + execution_dwords + completion_dwords <= capacity &&
+            kernarg_offset + arguments.size() <= slots[batch_slot].kernarg->size();
+        if (fits) break;
+        flush_batch(deadline);
+      }
+      if (!batch_open) {
+        const size_t slot = acquire_slot(fence, deadline);
+        batch_open = true;
+        batch_slot = slot;
+        batch_end = reinterpret_cast<uint32_t *>(slots[slot].ib->va);
+        batch_count = 0;
+        batch_kernarg_used = 0;
+        batch_last_fence = 0;
+      }
+    }
+    const size_t kernarg_offset = align_offset(batch_kernarg_used,
+                                               kernel.kernarg_alignment);
+    const uint64_t kernarg_va = slots[batch_slot].kernarg->va + kernarg_offset;
+    auto *kernarg = reinterpret_cast<std::byte *>(slots[batch_slot].kernarg->va) +
+                    kernarg_offset;
+    if (!arguments.empty())
+      std::memcpy(kernarg, arguments.data(), arguments.size());
+    const abi::ComputeDispatch dispatch_spec{
+        entry_point, kernarg_va, 0, kernel.rsrc1, kernel.rsrc2,
+        kernel.rsrc3, lds_bytes, groups, threads};
+    const auto execution = abi::dispatch_execution_packet(pm4_traits, dispatch_spec);
+    static_assert(std::tuple_size_v<decltype(execution)> == 48);
+    batch_end = std::copy(execution.begin(), execution.end(), batch_end);
+    batch_kernarg_used = kernarg_offset + arguments.size();
+    ++batch_count;
+    batch_last_fence = fence;
+    device->recorder.add(device->info.gpu, device->info.arch, queue->id,
+                         Action::dispatch, entry_point, fence, completed,
+                         {kernarg_va, fence_address(), groups, threads});
+  }
+
   uint64_t submit_kernel(const KernelImage &kernel,
                          std::span<const std::byte> arguments,
                          abi::Dimensions groups, abi::Dimensions threads,
                          std::chrono::milliseconds timeout,
                          bool packed_buffer_args_only,
                          const std::shared_ptr<detail::FenceState> &dependency = {},
-                         uint32_t wait_value = 0) {
+                         uint32_t wait_value = 0, uint32_t dynamic_lds = 0) {
+    if (kernel.lds_bytes > 65536 || dynamic_lds > 65536 - kernel.lds_bytes)
+      throw std::invalid_argument("unsupported native LDS size");
+    const uint32_t lds_bytes = kernel.lds_bytes + dynamic_lds;
     if (dependency && !dependency->control.accessible(device))
       throw std::invalid_argument("compute fence is outside this GPU VM");
-    if (packed_buffer_args_only)
-      validate_dispatch(kernel, arguments.size() / sizeof(uint64_t), groups, threads);
-    else
-      validate_dispatch_bytes(kernel, arguments.size(), groups, threads);
+    const bool validation_cached =
+        kernel.image_hash && validated_kernel_hashes.count(kernel.image_hash);
+    if (!validation_cached) {
+      if (packed_buffer_args_only)
+        validate_dispatch(kernel, arguments.size() / sizeof(uint64_t), groups, threads);
+      else
+        validate_dispatch_bytes(kernel, arguments.size(), groups, threads);
+      if (kernel.image_hash)
+        validated_kernel_hashes.insert(kernel.image_hash);
+    } else {
+      const size_t expected = arguments.size();
+      if ((packed_buffer_args_only && expected % sizeof(uint64_t)) ||
+          kernel.kernarg_size != expected)
+        throw std::invalid_argument("unsupported native kernarg layout");
+      validate_dimensions(kernel, groups, threads);
+    }
     if (timeout.count() < 0)
       throw std::invalid_argument("negative timeout");
     if (next_fence == UINT32_MAX)
@@ -682,30 +941,62 @@ struct NativeQueue::Impl {
     auto &code = code_for(kernel);
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     const uint64_t fence = next_fence + 1;
+    const uint64_t entry_point = code.memory->va + kernel.entry;
+    if (entry_point >> 48)
+      throw std::runtime_error("shader entry does not fit COMPUTE_PGM_HI");
+    const bool uses_dispatch_ptr = (kernel.properties & 0x2u) != 0;
+    const auto pm4_traits = submission_pm4(device->info.arch);
+    if (batching_enabled && !dependency && !uses_dispatch_ptr) {
+      append_batch(kernel, arguments, entry_point, groups, threads, lds_bytes, fence, deadline);
+      if (batch_count == 1 && in_use_slots == 1)
+        flush_batch(deadline);
+      next_fence = fence;
+      return fence;
+    }
+    flush_batch(deadline);
     const size_t slot = acquire_slot(fence, deadline);
     bool published = false;
     try {
       auto *kernarg = reinterpret_cast<std::byte *>(slots[slot].kernarg->va);
       if (!arguments.empty())
         std::memcpy(kernarg, arguments.data(), arguments.size());
-      const uint64_t entry_point = code.memory->va + kernel.entry;
-      if (entry_point >> 48)
-        throw std::runtime_error("shader entry does not fit COMPUTE_PGM_HI");
+      uint32_t dependency_dwords = 0;
+      std::array<uint32_t, 7> wait{};
+      if (dependency) {
+        wait = abi::wait_memory_packet(dependency->address(), wait_value);
+        dependency_dwords = uint32_t(wait.size());
+      }
+      const abi::ComputeDispatch dispatch_spec{
+          entry_point, slots[slot].kernarg->va, 0, kernel.rsrc1, kernel.rsrc2,
+          kernel.rsrc3, lds_bytes, groups, threads};
+      const auto empty_packet = abi::dispatch_packet(
+          pm4_traits, dispatch_spec, fence_address(), uint32_t(fence));
+      const size_t payload_dwords = dependency_dwords + empty_packet.size();
+      const size_t dispatch_offset = uses_dispatch_ptr
+          ? ((payload_dwords * sizeof(uint32_t)) + 63u) & ~size_t(63u)
+          : size_t(0);
+      if (uses_dispatch_ptr && dispatch_offset + 64 > slots[slot].ib->size())
+        throw std::runtime_error("dispatch record does not fit indirect buffer");
+      const uint64_t dispatch_record =
+          uses_dispatch_ptr ? slots[slot].ib->va + dispatch_offset : 0;
       auto packet = abi::dispatch_packet(
-          abi::pm4(device->info.arch),
-          {entry_point, slots[slot].kernarg->va, kernel.rsrc1, kernel.rsrc2,
-           kernel.rsrc3, kernel.lds_bytes, groups, threads},
+          pm4_traits,
+          {entry_point, slots[slot].kernarg->va, dispatch_record, kernel.rsrc1,
+           kernel.rsrc2, kernel.rsrc3, lds_bytes, groups, threads},
           fence_address(), uint32_t(fence));
       auto *commands = reinterpret_cast<uint32_t *>(slots[slot].ib->va);
       auto *end = commands;
       if (dependency) {
-        const auto wait = abi::wait_memory_packet(dependency->address(), wait_value);
         end = std::copy(wait.begin(), wait.end(), end);
         slots[slot].dependency = dependency;
         device->log(Action::wait_fence, dependency->address(), wait_value,
                     queue->id, completed);
       }
       end = std::copy(packet.begin(), packet.end(), end);
+      if (uses_dispatch_ptr)
+        write_hsa_dispatch_record(
+            reinterpret_cast<std::byte *>(slots[slot].ib->va) + dispatch_offset,
+            groups, threads, lds_bytes, slots[slot].kernarg->va);
       device->recorder.add(device->info.gpu, device->info.arch, queue->id,
                            Action::dispatch, entry_point, fence, completed,
                            {slots[slot].kernarg->va, fence_address(), groups,
@@ -719,16 +1010,23 @@ struct NativeQueue::Impl {
         slots[slot].in_use = false;
         slots[slot].retirement = 0;
         slots[slot].dependency.reset();
+        if (in_use_slots) --in_use_slots;
       }
       throw;
     }
   }
-  uint64_t submit_only_signal(std::chrono::milliseconds timeout) {
+  uint64_t submit_control(std::span<const uint32_t> prefix,
+                          std::chrono::milliseconds timeout,
+                          const std::shared_ptr<detail::FenceState> &dependency = {},
+                          uint32_t dependency_value = 0) {
     if (timeout.count() < 0)
       throw std::invalid_argument("negative timeout");
     if (next_fence == UINT32_MAX)
       throw std::runtime_error("fence counter exhausted");
+    if (dependency && !dependency->control.accessible(device))
+      throw std::invalid_argument("control dependency is outside this GPU VM");
     const auto deadline = std::chrono::steady_clock::now() + timeout;
+    flush_batch(deadline);
     const uint64_t fence = next_fence + 1;
     const size_t slot = acquire_slot(fence, deadline);
     bool published = false;
@@ -736,7 +1034,19 @@ struct NativeQueue::Impl {
       auto packet = abi::signal_packet(abi::pm4(device->info.arch),
                                        fence_address(), uint32_t(fence));
       auto *commands = reinterpret_cast<uint32_t *>(slots[slot].ib->va);
-      auto end = std::copy(packet.begin(), packet.end(), commands);
+      auto *end = commands;
+      if (dependency) {
+        const auto wait = abi::wait_memory_packet(dependency->address(), dependency_value);
+        end = std::copy(wait.begin(), wait.end(), end);
+        slots[slot].dependency = dependency;
+        device->log(Action::wait_fence, dependency->address(), dependency_value,
+                    queue->id, completed);
+      }
+      if (prefix.size() > size_t(1024) ||
+          prefix.size() + size_t(end - commands) + packet.size() > size_t(1024))
+        throw std::invalid_argument("control packet exceeds indirect buffer");
+      end = std::copy(prefix.begin(), prefix.end(), end);
+      end = std::copy(packet.begin(), packet.end(), end);
       publish(slot, uint32_t(end - commands), deadline);
       published = true;
       next_fence = fence;
@@ -745,9 +1055,14 @@ struct NativeQueue::Impl {
       if (!published) {
         slots[slot].in_use = false;
         slots[slot].retirement = 0;
+        slots[slot].dependency.reset();
+        if (in_use_slots) --in_use_slots;
       }
       throw;
     }
+  }
+  uint64_t submit_only_signal(std::chrono::milliseconds timeout) {
+    return submit_control({}, timeout);
   }
   QueueStats snapshot() const {
     return {write,
@@ -762,15 +1077,28 @@ struct NativeQueue::Impl {
             device->info.arch,
             queue->id,
             slots.size(),
-            slots_in_use()};
+            slots_in_use(),
+            host_wait_count,
+            host_wait_ns};
   }
 };
 
 NativeQueue::NativeQueue(const NativeDevice &device, size_t slot_count,
-                         uint32_t ring_dwords, uint32_t publication_dwords)
+                         uint32_t ring_dwords, uint32_t publication_dwords,
+                         const NativeDevice *fence_peer)
     : impl(std::make_unique<Impl>(device.impl, slot_count, ring_dwords,
-                                  publication_dwords)) {}
+                                  publication_dwords,
+                                  fence_peer ? fence_peer->impl : nullptr)) {}
 NativeQueue::~NativeQueue() = default;
+uint64_t NativeQueue::poll_completed() {
+  impl->update_completed();
+  return impl->completed;
+}
+void NativeQueue::flush(std::chrono::milliseconds timeout) {
+  if (timeout.count() < 0)
+    throw std::invalid_argument("negative timeout");
+  impl->flush_batch(std::chrono::steady_clock::now() + timeout);
+}
 uint64_t NativeQueue::submit(const KernelImage &kernel,
                              std::span<const uint64_t> arguments,
                              std::array<uint32_t, 3> groups,
@@ -783,10 +1111,13 @@ uint64_t NativeQueue::submit_bytes(const KernelImage &kernel,
                                    std::span<const std::byte> arguments,
                                    std::array<uint32_t, 3> groups,
                                    std::array<uint32_t, 3> threads,
-                                   std::chrono::milliseconds timeout) {
-  return impl->submit_kernel(kernel, arguments, groups, threads, timeout, false);
+                                   std::chrono::milliseconds timeout,
+                                   uint32_t dynamic_lds) {
+  return impl->submit_kernel(kernel, arguments, groups, threads, timeout, false,
+                             {}, 0, dynamic_lds);
 }
-NativeFence NativeQueue::published_fence(uint64_t fence) const {
+NativeFence NativeQueue::published_fence(uint64_t fence) {
+  impl->flush_batch(std::chrono::steady_clock::now() + std::chrono::milliseconds(5000));
   if (!fence || fence > impl->next_fence)
     throw std::invalid_argument("compute fence has not been published");
   return NativeFence(impl->timeline, uint32_t(fence));
@@ -816,15 +1147,37 @@ uint64_t NativeQueue::submit_after_bytes(const NativeFence &dependency,
 uint64_t NativeQueue::submit_signal(std::chrono::milliseconds timeout) {
   return impl->submit_only_signal(timeout);
 }
+uint64_t NativeQueue::submit_write32(uint64_t address, uint32_t value,
+                                     std::chrono::milliseconds timeout) {
+  const auto packet = abi::write_memory_packet(address, value);
+  return impl->submit_control(packet, timeout);
+}
+uint64_t NativeQueue::submit_wait32(uint64_t address, uint32_t value,
+                                    uint32_t function, uint32_t mask,
+                                    std::chrono::milliseconds timeout) {
+  const auto packet = abi::wait_memory_packet(address, value, function, mask);
+  return impl->submit_control(packet, timeout);
+}
+uint64_t NativeQueue::submit_wait(const NativeFence &dependency,
+                                  std::chrono::milliseconds timeout) {
+  if (!dependency.state)
+    throw std::invalid_argument("missing compute dependency");
+  return impl->submit_control({}, timeout, dependency.state, dependency.generation);
+}
 void NativeQueue::wait(uint64_t fence, std::chrono::milliseconds timeout) {
   if (timeout.count() < 0)
     throw std::invalid_argument("negative timeout");
-  impl->wait_until(fence, std::chrono::steady_clock::now() + timeout);
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  impl->flush_batch(deadline);
+  impl->wait_until(fence, deadline);
 }
 void NativeQueue::wait_idle(std::chrono::milliseconds timeout) {
   wait(impl->next_fence, timeout);
 }
-QueueStats NativeQueue::stats() const { return impl->snapshot(); }
+QueueStats NativeQueue::stats() const {
+  impl->update_completed();
+  return impl->snapshot();
+}
 uint64_t NativeQueue::last_submitted() const { return impl->next_fence; }
 
 struct NativeSdmaQueue::Impl {
@@ -894,13 +1247,18 @@ struct NativeSdmaQueue::Impl {
   }
 
   NativeFence copy(const std::shared_ptr<detail::AllocationImpl> &source,
+                   size_t source_offset,
                    const std::shared_ptr<detail::AllocationImpl> &destination,
-                   size_t bytes, const NativeFence &dependency,
+                   size_t destination_offset, size_t bytes,
+                   const NativeFence &dependency,
                    std::chrono::milliseconds timeout) {
     const auto &src = allocation_memory(source);
     const auto &dst = allocation_memory(destination);
-    if (timeout.count() < 0 || bytes > std::min(src.size(), dst.size()) ||
-        src.va == dst.va || !src.accessible(device) || !dst.accessible(device))
+    if (timeout.count() < 0 || source_offset > src.size() ||
+        destination_offset > dst.size() || bytes > src.size() - source_offset ||
+        bytes > dst.size() - destination_offset ||
+        src.va + source_offset == dst.va + destination_offset ||
+        !src.accessible(device) || !dst.accessible(device))
       throw std::invalid_argument("invalid SDMA copy buffers or timeout");
     if (dependency.state && !dependency.state->control.accessible(device))
       throw std::invalid_argument("SDMA fence is outside this GPU VM");
@@ -910,9 +1268,11 @@ struct NativeSdmaQueue::Impl {
     const uint64_t wait_address = dependency.state ? dependency.state->address() : 0;
     if (sdma_copy_dwords(bytes, wait_address != 0) > capacity / 2)
       throw std::invalid_argument("SDMA submission exceeds ring capacity");
-    const auto packets = sdma_copy_commands(src.va, dst.va, bytes,
+    const auto packets = sdma_copy_commands(src.va + source_offset,
+                                           dst.va + destination_offset, bytes,
                                            timeline->address(), generation,
-                                           wait_address, dependency.value());
+                                           wait_address, dependency.value(),
+                                           device->info.arch == 120001);
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     retire();
     auto plan = plan_sdma_publication(write_bytes, read_pointer(),
@@ -935,7 +1295,8 @@ struct NativeSdmaQueue::Impl {
     if (wait_address)
       device->log(Action::wait_fence, wait_address, dependency.value(),
                   queue->id, completed);
-    device->log(Action::sdma_copy, dst.va, bytes, queue->id, completed);
+    device->log(Action::sdma_copy, dst.va + destination_offset, bytes, queue->id,
+                completed);
     device->log(Action::sdma_signal, timeline->address(), generation, queue->id,
                 completed);
     device->log(Action::submit, ring->va, write_bytes, queue->id, completed);
@@ -953,7 +1314,25 @@ NativeFence NativeSdmaQueue::copy(const NativeAllocation &source,
                                  const NativeAllocation &destination,
                                  size_t bytes, const NativeFence &dependency,
                                  std::chrono::milliseconds timeout) {
-  return impl->copy(source.impl, destination.impl, bytes, dependency, timeout);
+  return impl->copy(source.impl, 0, destination.impl, 0, bytes, dependency,
+                    timeout);
+}
+
+NativeFence NativeSdmaQueue::copy(const NativeAllocation &source,
+                                 size_t source_offset,
+                                 const NativeAllocation &destination,
+                                 size_t destination_offset, size_t bytes,
+                                 const NativeFence &dependency,
+                                 std::chrono::milliseconds timeout) {
+  return impl->copy(source.impl, source_offset, destination.impl,
+                    destination_offset, bytes, dependency, timeout);
+}
+
+bool NativeSdmaQueue::complete(const NativeFence &fence) {
+  if (!fence.state)
+    return true;
+  impl->retire();
+  return impl->completed >= fence.value();
 }
 
 void NativeSdmaQueue::wait(const NativeFence &fence,
@@ -982,11 +1361,23 @@ void validate_dimensions(const KernelImage &kernel, abi::Dimensions groups,
   }
 }
 void validate_common_kernel(const KernelImage &kernel) {
+  auto reject = [&](const char *reason) {
+    throw std::invalid_argument("unsupported PM4 kernel ABI: " +
+                                (kernel.name.empty() ? std::string("<unknown>") : kernel.name) +
+                                ": " + reason);
+  };
   if (!std::has_single_bit(kernel.kernarg_alignment) ||
-      kernel.kernarg_alignment > 4096 || kernel.properties != 0x408 ||
-      ((kernel.rsrc2 >> 1) & 31) != 2 || kernel.entry >= kernel.image.size() ||
-      kernel.entry % 256 || kernel.lds_bytes > 65536)
-    throw std::invalid_argument("unsupported PM4 kernel ABI");
+      kernel.kernarg_alignment > 4096)
+    reject("kernarg alignment");
+  if (kernel.properties != 0x408 && kernel.properties != 0x40a)
+    reject("kernel-code properties");
+  const uint32_t user_sgprs = (kernel.rsrc2 >> 1) & 31;
+  if (user_sgprs != ((kernel.properties & 0x2u) ? 4u : 2u))
+    reject("user SGPR count");
+  if (kernel.entry >= kernel.image.size() || kernel.entry % 256)
+    reject("entry point");
+  if (kernel.lds_bytes > 65536)
+    reject("LDS size");
   for (const auto relocation : kernel.relocations)
     if (relocation.offset % 8 || relocation.offset >= kernel.image.size() ||
         sizeof(uint64_t) > kernel.image.size() - relocation.offset ||
@@ -996,8 +1387,11 @@ void validate_common_kernel(const KernelImage &kernel) {
 void validate_hcq_kernel(const KernelImage &kernel, size_t argument_words,
                          abi::Dimensions groups, abi::Dimensions threads) {
   validate_common_kernel(kernel);
-  if (!argument_words || argument_words > 256 ||
-      kernel.kernarg_size != argument_words * sizeof(uint64_t))
+  if (kernel.properties & 0x2u)
+    throw std::invalid_argument("HCQ templates do not yet support dispatch-pointer kernels");
+  if (!argument_words || argument_words > 256 || !kernel.kernarg_size ||
+      kernel.kernarg_size > argument_words * sizeof(uint64_t) ||
+      argument_words * sizeof(uint64_t) - kernel.kernarg_size >= sizeof(uint64_t))
     throw std::invalid_argument("unsupported HCQ kernarg layout");
   validate_dimensions(kernel, groups, threads);
 }
@@ -1022,8 +1416,8 @@ struct PreparedHcqSteps {
   std::vector<const KernelImage *> kernels;
 };
 PreparedHcqSteps prepare_hcq_steps(std::span<const HcqChainStep> input) {
-  if (input.empty() || input.size() > 16)
-    throw std::invalid_argument("HCQ chain must contain 1..16 dispatches");
+  if (input.empty() || input.size() > 256)
+    throw std::invalid_argument("HCQ chain must contain 1..256 dispatches");
   PreparedHcqSteps prepared;
   prepared.specs.reserve(input.size());
   prepared.arguments.reserve(input.size());
@@ -1064,7 +1458,7 @@ struct NativeHcqChain::Impl {
         image(owner.device->info.arch, prepared.specs),
         generations(slot_count ? slot_count : owner.slots.size()) {
     const size_t count = slot_count ? slot_count : owner.slots.size();
-    if (count > 16 || image.dword_count() > 1024)
+    if (count > 16 || image.dword_count() > 16384)
       throw std::invalid_argument("unsupported HCQ replay geometry");
     entry_points.reserve(prepared.kernels.size());
     for (const auto *kernel : prepared.kernels) {
@@ -1076,16 +1470,16 @@ struct NativeHcqChain::Impl {
     }
     storage.reserve(count);
     for (size_t index = 0; index < count; ++index) {
-      Storage slot{std::make_unique<Memory>(queue.device, 4096,
+      Storage slot{std::make_unique<Memory>(queue.device, page_size(image.dword_count() * 4),
                                             MemoryDomain::gtt, true,
                                             queue.queue->id),
-                   std::make_unique<Memory>(queue.device, 4096,
-                                            MemoryDomain::gtt, false,
+                   std::make_unique<Memory>(queue.device, page_size(image.kernarg_bytes()),
+                                            queue_local_memory_domain(queue.device), false,
                                             queue.queue->id)};
       std::span<uint32_t> ib_words(
-          reinterpret_cast<uint32_t *>(slot.ib->va), 1024);
+          reinterpret_cast<uint32_t *>(slot.ib->va), slot.ib->size() / 4);
       std::span<std::byte> kernarg_bytes(
-          reinterpret_cast<std::byte *>(slot.kernarg->va), 4096);
+          reinterpret_cast<std::byte *>(slot.kernarg->va), slot.kernarg->size());
       image.materialize(ib_words, entry_points, slot.kernarg->va,
                         queue.fence_address());
       for (size_t step = 0; step < prepared.arguments.size(); ++step)
@@ -1111,6 +1505,7 @@ uint64_t NativeHcqChain::replay(std::span<const HcqReplayStep> updates,
   if (queue.next_fence == UINT32_MAX)
     throw std::runtime_error("fence counter exhausted");
   const auto deadline = std::chrono::steady_clock::now() + timeout;
+  queue.flush_batch(deadline);
   const uint64_t fence = queue.next_fence + 1;
 
   std::optional<std::pair<size_t, uint64_t>> acquired;
@@ -1132,10 +1527,10 @@ uint64_t NativeHcqChain::replay(std::span<const HcqReplayStep> updates,
       throw std::logic_error("attempted to patch a non-retired HCQ slot");
     auto &slot = impl->storage[slot_index];
     std::span<uint32_t> ib_words(reinterpret_cast<uint32_t *>(slot.ib->va),
-                                 1024);
+                                 slot.ib->size() / 4);
     std::span<std::byte> kernarg_bytes(
-        reinterpret_cast<std::byte *>(slot.kernarg->va), 4096);
-    std::array<abi::Dimensions, 16> replay_groups{};
+        reinterpret_cast<std::byte *>(slot.kernarg->va), slot.kernarg->size());
+    std::vector<abi::Dimensions> replay_groups(updates.size());
     for (size_t step = 0; step < updates.size(); ++step) {
       const auto &update = updates[step];
       if (update.arguments)

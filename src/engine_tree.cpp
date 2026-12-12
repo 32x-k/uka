@@ -10,10 +10,12 @@
 #include "uka/sequoia_tree.hpp"
 #include "uka/tree_evict_lut.hpp"
 #include "uka/tree_evict_select.hpp"
+#include "uka/tree_indexer_layout.hpp"
 #include "uka/tree_qsa_ple.hpp"
 #include "uka/treewy_gdn.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -33,9 +35,164 @@ static bool treewy_enabled() {
     return enabled;
 }
 
+namespace {
+
+bool tree_diag_enabled() {
+    const char* value = std::getenv("UKA_TREE_DIAG");
+    return value && value[0] && std::strcmp(value, "0") != 0 &&
+           std::strcmp(value, "off") != 0 && std::strcmp(value, "false") != 0;
+}
+
+int tree_diag_child(const TreeSpec& tree, int parent, int32_t token) {
+    for (int child = 1; child < tree.n_nodes; ++child) {
+        if (tree.parent[child] == parent && tree.tokens[child] == token) return child;
+    }
+    return -1;
+}
+
+struct TreeDiagEvent {
+    int round = 0;
+    int pos0 = 0;
+    int draft_k = 0;
+    int selected_nodes = 0;
+    int accepted_drafts = 0;
+    int n_keep = 0;
+    bool fallback = false;
+    double step_ms = 0.0;
+    double selected_expected = 0.0;
+    double selected_cost = 0.0;
+    double oracle_expected = 0.0;
+    int eval_count = 0;
+    int32_t eval_nodes[8] = {};
+    double eval_expected[8] = {};
+    double eval_cost[8] = {};
+    double eval_score[8] = {};
+    const TreeSpec* spec = nullptr;
+    const TreeSpec* oracle = nullptr;
+    const int32_t* path = nullptr;
+    const int32_t* path_preds = nullptr;
+    const DForkCands* cands = nullptr;
+};
+
+void emit_tree_diag(const TreeDiagEvent& e) {
+    if (!e.spec || !e.oracle || !e.path || !e.path_preds || !e.cands) return;
+
+    bool false_evict = false;
+    int false_evict_depth = -1;
+    int oracle_accepted = 0;
+    int selected_node = 0;
+    int oracle_node = 0;
+    for (int r = 0; r < e.n_keep && r < e.draft_k; ++r) {
+        const int32_t target = e.path_preds[r];
+        const int oracle_child = tree_diag_child(*e.oracle, oracle_node, target);
+        if (oracle_child < 0) break;
+        ++oracle_accepted;
+        const int selected_child = e.fallback ? -1 : tree_diag_child(*e.spec, selected_node, target);
+        if (selected_child < 0) {
+            false_evict = true;
+            false_evict_depth = r + 1;
+            break;
+        }
+        selected_node = selected_child;
+        oracle_node = oracle_child;
+    }
+
+    std::string out;
+    out.reserve(12288);
+    auto appendf = [&out](const char* fmt, auto... args) {
+        char buf[192];
+        std::snprintf(buf, sizeof(buf), fmt, args...);
+        out += buf;
+    };
+    auto append_int_array = [&](const char* key, const int32_t* values, int count) {
+        out += ",\"";
+        out += key;
+        out += "\":[";
+        for (int i = 0; i < count; ++i) {
+            if (i) out += ',';
+            appendf("%d", values[i]);
+        }
+        out += ']';
+    };
+    auto append_double_array = [&](const char* key, const double* values, int count) {
+        out += ",\"";
+        out += key;
+        out += "\":[";
+        for (int i = 0; i < count; ++i) {
+            if (i) out += ',';
+            appendf("%.9g", values[i]);
+        }
+        out += ']';
+    };
+
+    appendf("{\"round\":%d,\"pos0\":%d,\"draft_k\":%d", e.round, e.pos0, e.draft_k);
+    appendf(",\"selected_nodes\":%d,\"tree_nodes\":%d,\"accepted_drafts\":%d",
+            e.selected_nodes, e.spec->n_nodes, e.accepted_drafts);
+    appendf(",\"fallback\":%s,\"step_ms\":%.6f", e.fallback ? "true" : "false", e.step_ms);
+    appendf(",\"selected_expected\":%.9g,\"selected_cost\":%.9g",
+            e.selected_expected, e.selected_cost);
+    appendf(",\"oracle_nodes\":%d,\"oracle_expected\":%.9g,\"oracle_accepted\":%d",
+            e.oracle->n_nodes, e.oracle_expected, oracle_accepted);
+    appendf(",\"false_evict\":%s,\"false_evict_depth\":%d",
+            false_evict ? "true" : "false", false_evict_depth);
+
+    out += ",\"depth_events\":[";
+    bool first_event = true;
+    for (int r = 0; r < e.n_keep && r < e.draft_k; ++r) {
+        const int32_t target = e.path_preds[r];
+        int rank = -1;
+        float prob = 0.0f;
+        for (int j = 0; j < e.cands[r].n; ++j) {
+            if (e.cands[r].toks[j] == target) {
+                rank = j;
+                prob = e.cands[r].probs[j];
+                break;
+            }
+        }
+        const bool accepted = !e.fallback && tree_diag_child(*e.spec, e.path[r], target) >= 0;
+        if (!first_event) out += ',';
+        first_event = false;
+        appendf("{\"depth\":%d,\"accepted\":%s,\"gold_token\":%d,\"gold_rank\":%d,\"gold_prob\":%.9g}",
+                r + 1, accepted ? "true" : "false", target, rank, double(prob));
+    }
+    out += ']';
+
+    append_int_array("eval_nodes", e.eval_nodes, e.eval_count);
+    append_double_array("eval_expected", e.eval_expected, e.eval_count);
+    append_double_array("eval_cost", e.eval_cost, e.eval_count);
+    append_double_array("eval_score", e.eval_score, e.eval_count);
+    append_int_array("path", e.path, e.n_keep);
+    append_int_array("path_target", e.path_preds, e.n_keep);
+    append_int_array("spec_tokens", e.spec->tokens, e.spec->n_nodes);
+    append_int_array("spec_parent", e.spec->parent, e.spec->n_nodes);
+    append_int_array("spec_depth", e.spec->depth, e.spec->n_nodes);
+    append_int_array("oracle_tokens", e.oracle->tokens, e.oracle->n_nodes);
+    append_int_array("oracle_parent", e.oracle->parent, e.oracle->n_nodes);
+    append_int_array("oracle_depth", e.oracle->depth, e.oracle->n_nodes);
+
+    out += ",\"cand_toks\":[";
+    for (int pos = 0; pos < e.draft_k; ++pos) {
+        for (int j = 0; j < kMaxBranch; ++j) {
+            if (pos || j) out += ',';
+            appendf("%d", e.cands[pos].toks[j]);
+        }
+    }
+    out += "],\"cand_probs\":[";
+    for (int pos = 0; pos < e.draft_k; ++pos) {
+        for (int j = 0; j < kMaxBranch; ++j) {
+            if (pos || j) out += ',';
+            appendf("%.9g", double(e.cands[pos].probs[j]));
+        }
+    }
+    out += "]}";
+    std::fprintf(stderr, "TREE_DIAG %s\n", out.c_str());
+}
+
+} // namespace
+
 bool UkaEngine::set_tree_spec(int nodes, std::string& err) {
     if (!dflash2_.is_loaded()) { err = "--tree-spec requires --dflash2"; return false; }
-    if (!exl3_ && w_token_embd_.type != TensorType::Q8_0 && w_token_embd_.type != TensorType::Q5_K) {
+    if (!mix_ && !exl3_ && w_token_embd_.type != TensorType::Q8_0 && w_token_embd_.type != TensorType::Q5_K) {
         err = "--tree-spec on GGUF requires a Q8_0 or Q5_K token embedding";
         return false;
     }
@@ -45,7 +202,7 @@ bool UkaEngine::set_tree_spec(int nodes, std::string& err) {
     }
     const bool evict = tree_evict_requested();
     const auto& cfg = model_.config();
-    const bool calibrated_35b = !exl3_ && device_moe_decode_ && !kv_int8_ &&
+    const bool calibrated_35b = !mix_ && !exl3_ && device_moe_decode_ && !kv_int8_ &&
         cfg.embedding_length == 2048 && cfg.block_count == 40 && cfg.expert_count == 256 &&
         rt_.primary().arch.rfind("gfx1201", 0) == 0 &&
         std::getenv("UKA_GGUF_PARALLEL_TREE") && !treewy_enabled() &&
@@ -109,10 +266,23 @@ bool UkaEngine::set_tree_spec(int nodes, std::string& err) {
             }
         }
     }
+    ngram_branch_params_ = NgramBranchParams::from_env();
+    ngram_branch_enabled_ = ngram_branch_params_.enabled;
+    if (ngram_branch_enabled_) {
+        nodes = std::min(nodes, kNgramBranchMaxTreeNodes);
+        ngram_branch_.configure(ngram_branch_params_.min_match);
+    }
     const char* pre_capture = std::getenv("UKA_TREE_PRECAPTURE");
     if (evict || (pre_capture && std::string_view(pre_capture) == "1")) {
         hipSetDevice(rt_.primary().id);
-        if (!dflash2_.pre_capture_per_N(0, rt_.primary_stream(), err, tree_evict_verify_nodes(set),
+        std::span<const int> verify_nodes = tree_evict_verify_nodes(set);
+        std::vector<int> capped_verify_nodes;
+        if (ngram_branch_enabled_) {
+            for (const int n : verify_nodes)
+                if (n <= kNgramBranchMaxTreeNodes) capped_verify_nodes.push_back(n);
+            verify_nodes = capped_verify_nodes;
+        }
+        if (!dflash2_.pre_capture_per_N(0, rt_.primary_stream(), err, verify_nodes,
                                         set != TreeEvictSet::Legacy)) return false;
     }
     tree_evict_ = evict;
@@ -154,6 +324,17 @@ bool UkaEngine::set_tree_spec(int nodes, std::string& err) {
                      dp.jp_graft.static_suffix ? 1 : 0, dp.jp_graft.suffix_tokens.size(),
                      dp.jp_graft.min_count, dp.jp_graft.qscale, dp.jp_graft.static_qscale,
                      dp.jp_graft.static_trigger);
+    }
+    if (ngram_branch_enabled_ && ngram_branch_params_.v2) {
+        std::fprintf(stderr,
+                     "[uka] N-gram v2 chain injection ON (min_match=%d, split_match=%d, tree_cap=%d)\n",
+                     ngram_branch_params_.min_match, ngram_branch_params_.split_match,
+                     kNgramBranchMaxTreeNodes);
+    } else if (ngram_branch_enabled_) {
+        std::fprintf(stderr,
+                     "[uka] N-gram branch injection ON (min_match=%d, max_nodes=%d, conf_thresh=%.2f, tree_cap=%d)\n",
+                     ngram_branch_params_.min_match, ngram_branch_params_.max_nodes,
+                     ngram_branch_params_.conf_thresh, kNgramBranchMaxTreeNodes);
     }
 
     // Expert-aware DForkTree scoring (UKA_EXPERT_AWARE=1; off by default and
@@ -277,7 +458,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
     hipStream_t hs = rt_.helper_stream();
     hipStream_t xs = rt_.primary_xfer_stream();
     // Order behind any in-flight async commit replay.
-    gdn_commit_wait(ps);
+    if (!gdn_commit_wait(ps, err)) return false;
 
     if (!ensure_prefill_scratch(512, err)) return false;
     PfScratch& S = pf_scr_;
@@ -369,6 +550,12 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
             contexts.reserve(N);
             for (int i = 0; i < N; ++i) contexts.push_back({ctx[i][0], ctx[i][1], ctx[i][2]});
             speculative_candidate_prefetch = ahead_of_use_lookup(std::move(contexts), vs_ple_host_, err);
+        } else if (mix_) {
+            if (!cfg.disable_ple) {
+                for (int i = 0; i < N; ++i)
+                    if (!lookup_mix_ple(ctx[i], vs_ple_host_ + size_t(i) * H, err)) return false;
+                upload_ple();
+            }
         } else {
             for (int i = 0; i < N; ++i) compute_ple_ctx(ctx[i], vs_ple_host_ + size_t(i) * H);
             upload_ple();
@@ -391,7 +578,9 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
     const int32_t* d_posids = v_to_d0(vs_posids_);
     const int32_t* d_parent = v_to_d0(vs_parent_);
     const int32_t* d_ancmap = v_to_d0(vs_anc_path_);
-    if (exl3_) {
+    if (mix_) {
+        embed_mix(to_d0(sh_toks), 0, vb_R_, N, ps);
+    } else if (exl3_) {
         launch_exl3_embed_batch_hc(static_cast<const uint16_t*>(w_token_embd_.ptr),
                                    to_d0(sh_toks), vb_R_, N, H, hc, ps);
     } else if (w_token_embd_.type == TensorType::Q5_K) {
@@ -405,16 +594,18 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         upload_ple();
     }
 
-    const bool qwen35b_gguf = !exl3_ && cfg.embedding_length == 2048 &&
+    const bool qwen35b_gguf = !mix_ && !exl3_ && cfg.embedding_length == 2048 &&
         cfg.block_count == 40 && cfg.expert_count == 256;
-    const bool graph_eligible = std::getenv("UKA_TREE_GRAPH") && !std::getenv("UKA_NO_GRAPH") && !exl3_ &&
-        !qwen35b_gguf && !treewy_enabled() && !expert_aware_ && !save_profile_ &&
-        !std::getenv("UKA_TREE_DEBUG") && vb_routed_groups_ && N > 1 &&
+    const bool native_backend = rt_.primary().name.find("native KFD") != std::string::npos;
+    const bool exl3_graph = exl3_ && native_backend && env_flag_default_on(std::getenv("UKA_EXL3_TREE_GRAPH"));
+    const bool graph_eligible = (std::getenv("UKA_TREE_GRAPH") || exl3_graph) && !std::getenv("UKA_NO_GRAPH") && (!exl3_ || exl3_graph) &&
+        !qwen35b_gguf && !treewy_enabled() && !expert_aware_ && (!save_profile_ || mix_) &&
+        !std::getenv("UKA_TREE_DEBUG") && (mix_ || vb_routed_groups_ || exl3_graph) && N > 1 &&
         N <= kernels::RoutedMoeGroups::max_rows &&
         std::all_of(layers_.begin(), layers_.end(), [&](const auto& lw) {
-            return !(kv_int8_ && decode_index_enabled_ && decode_index_valid_ && lw.has_indexer) &&
-                kernels::supports_grouped_routed_moe(lw.exp_gate_type, lw.exp_up_type,
-                                                     lw.exp_down_type, H, FFN, k_used, n_exp);
+            return (exl3_graph || mix_ || !(kv_int8_ && decode_index_enabled_ && decode_index_valid_ && lw.has_indexer)) &&
+                (exl3_graph || mix_ || kernels::supports_grouped_routed_moe(lw.exp_gate_type, lw.exp_up_type,
+                                                                            lw.exp_down_type, H, FFN, k_used, n_exp));
         });
     // Record the GPU-only body. Input staging and the sampling head stay
     // outside the graph so they can consume each round's host updates.
@@ -462,6 +653,19 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         const char* e = std::getenv("UKA_EXL3_TREE_DEVICE_GROUP");
         return !e || e[0] != '0';
     }();
+    static const bool fused_group_build_env = [] {
+        const char* e = std::getenv("UKA_FUSED_GROUP_BUILD");
+        return !e || e[0] != '0';
+    }();
+    static const bool pair_projections = [&] {
+        const char* e = std::getenv("UKA_EXL3_TREE_PAIR");
+        if (e) return e[0] != '0';
+        return native_backend;
+    }();
+    static const bool attention_pair_projections = [] {
+        const char* e = std::getenv("UKA_EXL3_TREE_ATTN_PAIR");
+        return e && e[0] != '0';
+    }();
     const int tree_pair_cap = N * k_used;
     const int tree_build_scratch_ints = n_exp * 32 + 7 * tree_pair_cap;
     int32_t* tree_counts_d = S.moe_scratch + tree_build_scratch_ints;
@@ -473,6 +677,8 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         const bool device_groups = exl3_ && moe_grouped && allow_device_groups &&
             !expert_aware_ && !save_profile_ && !expert_trace_fp_ &&
             lw.m1_experts && lw.m1_hot_slot && (rt_.has_helper() || all_hot);
+        const bool fused_group_build = device_groups && fused_group_build_env &&
+            N <= 8 && k_used <= 10;
 
 
         // Per-node staged PLE history: node n's conv window is the committed
@@ -527,16 +733,33 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
             // is shared across layers and would only hold the last layer's rows.
             if (exl3_ || !project_qsa_qkv_rows(lw, vb_mixed_, vb_qfull_, v_qsa_rk_[l], v_qsa_rv_[l],
                                                N, n_head * 2 * hd, n_kv * hd, H, ps)) {
-                if (!proj_mm(lw.attn_k, vb_mixed_, e_x, v_qsa_rk_[l], n_kv * hd, H) || !proj_mm(lw.attn_v, vb_mixed_, e_x, v_qsa_rv_[l], n_kv * hd, H)) return false;
+                if (exl3_ && pair_projections) {
+                    if (!project_exl3_verify_pair(lw.attn_k, lw.attn_v, e_x, v_qsa_rk_[l], v_qsa_rv_[l], e_xr, N, ps, err)) return false;
+                } else {
+                    if (!proj_mm(lw.attn_k, vb_mixed_, e_x, v_qsa_rk_[l], n_kv * hd, H) || !proj_mm(lw.attn_v, vb_mixed_, e_x, v_qsa_rv_[l], n_kv * hd, H)) return false;
+                }
                 if (!proj_mm(lw.attn_q, vb_mixed_, e_x, vb_qfull_, n_head * 2 * hd, H)) return false;
             }
             const bool tree_index = kv_int8_ && decode_index_enabled_ && decode_index_valid_ && lw.has_indexer &&
                                     idx_k_cache_[l] && v_idx_qk_[l] && v_idx_q16_ && v_idx_scores_ && v_idx_tiles_;
             const int idx_top_k = std::min(64, int(cfg.indexer_top_k / 32));
             if (tree_index) {
-                if (!proj_mm(lw.idx_q_proj, vb_mixed_, e_x, v_idx_qk_[l], static_cast<int>((cfg.indexer_head_count + 1) * cfg.indexer_key_length), H)) return false;
+                const auto idx_layout = tree_indexer_layout(lw.idx_k_proj.ptr != nullptr,
+                                                            cfg.indexer_head_count, cfg.indexer_key_length,
+                                                            kMaxVerifyT);
+                if (idx_layout.split_qk) {
+                    float* idx_q = v_idx_qk_[l];
+                    float* idx_k = idx_q + idx_layout.k_base_offset;
+                    if (exl3_ && attention_pair_projections) {
+                        if (!project_exl3_verify_pair(lw.idx_q_proj, lw.idx_k_proj, e_x, idx_q, idx_k, e_xr, N, ps, err)) return false;
+                    } else if (!proj_mm(lw.idx_q_proj, vb_mixed_, e_x, idx_q, static_cast<int>(idx_layout.q_rows), H) ||
+                        !proj_mm(lw.idx_k_proj, vb_mixed_, e_x, idx_k, static_cast<int>(idx_layout.k_rows), H)) return false;
+                } else {
+                    if (!proj_mm(lw.idx_q_proj, vb_mixed_, e_x, v_idx_qk_[l], static_cast<int>(idx_layout.q_rows + idx_layout.k_rows), H)) return false;
+                }
                 kernels::launch_qsa_tree_idx_q_norm_rope(
                     v_idx_qk_[l], static_cast<const float*>(lw.idx_q_norm.ptr), v_idx_q16_,
+                    static_cast<int>(idx_layout.q_node_stride),
                     static_cast<int>(cfg.rope_dim), d_posids, cfg.rope_freq_base, eps, N, ps);
                 kernels::launch_qsa_decode_select_batched(
                     v_idx_q16_, idx_k_cache_[l], v_idx_scores_, (max_seq_ + 31) / 32,
@@ -604,19 +827,23 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
             const size_t st_elems = size_t(Sd_l) * h_v * Sd_l;
             float* st_stag = v_tree_gdn_;
             float* cv_stag = st_stag + size_t(kMaxVerifyT) * st_elems;
-            static const bool tree_gdn_fuse = std::getenv("UKA_GDN_DECODE_FUSE") != nullptr;
+            static const bool tree_gdn_fuse = [&] {
+                const char* e = std::getenv("UKA_GDN_DECODE_FUSE");
+                return e && e[0] != '0';
+            }();
             // GGUF TreeWy: closed-form triangular tree recurrence. It avoids
             // materializing every node's [h_v,S,S] state, but its reassociated
             // recurrence is not bitwise identical to the target scan; keep it
             // strictly opt-in and use the bit-identical topological scan by default.
-            const bool use_treewy = !exl3_ && treewy_enabled() &&
+            const bool use_treewy = !mix_ && !exl3_ && treewy_enabled() &&
                                     Sd_l == 128 && (h_v == 32 || h_v == 48) &&
                                     gdn_width_ == (2 * h_k + h_v) * Sd_l;
             const bool fuse_ok = exl3_ && !use_treewy && tree_gdn_fuse && Sd_l == 128 &&
                                  (h_v % h_k) == 0 && gdn_width_ == (2 * h_k + h_v) * Sd_l &&
                                  vb_gdn_ctr_ != nullptr;
             const bool fuse_output = fuse_ok && gdn_decode_fuse_io();
-            if (!exl3_) {
+            if (!exl3_ && !(mix_ && lw.ssm_alpha.type == TensorType::F32 &&
+                                      lw.ssm_beta.type == TensorType::F32)) {
                 // GGUF alpha/beta projections are quantized tensors, unlike the
                 // F32 EXL3 fused projection. Transform them with the same
                 // softplus/sigmoid kernel as the linear GGUF verify path.
@@ -638,11 +865,15 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                 hipMemcpyAsync(v_gdn_gate_[l], vb_ggate_, size_t(N) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps);
                 hipMemcpyAsync(v_gdn_beta_[l], vb_beta_,  size_t(N) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps);
             }
-            if (!proj_mm(lw.attn_gate, vb_mixed_, e_x, vb_z_, V, H)) return false;
-            // The QKV GEMV writes the conv-input rows directly: the old
-            // vb_qkv_ -> v_gdn_qkv_ copy is unnecessary since nothing else
-            // consumes vb_qkv_.
-            if (!proj_mm(lw.attn_qkv, vb_mixed_, e_x, v_gdn_qkv_[l], gdn_width_, H)) return false;
+            if (exl3_ && attention_pair_projections) {
+                if (!project_exl3_verify_pair(lw.attn_gate, lw.attn_qkv, e_x, vb_z_, v_gdn_qkv_[l], e_xr, N, ps, err)) return false;
+            } else {
+                if (!proj_mm(lw.attn_gate, vb_mixed_, e_x, vb_z_, V, H)) return false;
+                // The QKV GEMV writes the conv-input rows directly: the old
+                // vb_qkv_ -> v_gdn_qkv_ copy is unnecessary since nothing else
+                // consumes vb_qkv_.
+                if (!proj_mm(lw.attn_qkv, vb_mixed_, e_x, v_gdn_qkv_[l], gdn_width_, H)) return false;
+            }
             if (fuse_ok) {
                 // Fused: conv+silu+L2 + expanded-layout writes + fused
                 // alpha/beta GEMV + gate/beta persist + done_ctr reset in a
@@ -675,9 +906,9 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                     parity_pool_ ? gdn_conv_base(l) : gdn_conv_state_[l],
                     cv_stag, v_gdn_qkv_[l],
                     static_cast<const float*>(lw.ssm_conv1d.ptr),
-                    exl3_ ? vb_h_ : v_gdn_h_[l], d_parent, gdn_width_, h_k, Sd_l, eps, N, ps);
+                    (exl3_ || mix_) ? vb_h_ : v_gdn_h_[l], d_parent, gdn_width_, h_k, Sd_l, eps, N, ps);
             }
-            if (exl3_ && !fuse_ok && !use_treewy) {
+            if ((exl3_ || mix_) && !fuse_ok && !use_treewy) {
                 launch_exl3_expand_qk_batch(vb_h_, v_gdn_exp_[l], h_k, h_v, Sd_l, N, gdn_width_, size_t(Cexp), ps);
                 hipMemcpy2DAsync(v_gdn_exp_[l] + 2 * V, size_t(Cexp) * sizeof(float), vb_h_ + 2 * qk,
                                  size_t(gdn_width_) * sizeof(float), size_t(V) * sizeof(float), N, hipMemcpyDeviceToDevice, ps);
@@ -697,13 +928,14 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                 kernels::launch_gdn_step_out_norm_tree(
                     parity_pool_ ? gdn_state_base(l) : gdn_state_[l],
                     st_stag,
-                    exl3_ ? v_gdn_exp_[l] : v_gdn_h_[l],
-                    exl3_ ? v_gdn_exp_[l] + V : v_gdn_h_[l] + qk,
-                    exl3_ ? vb_h_ + 2 * qk : v_gdn_h_[l] + 2 * qk,
-                    size_t(exl3_ ? Cexp : gdn_width_), size_t(exl3_ ? Cexp : gdn_width_), size_t(gdn_width_),
+                    (exl3_ || mix_) ? v_gdn_exp_[l] : v_gdn_h_[l],
+                    (exl3_ || mix_) ? v_gdn_exp_[l] + V : v_gdn_h_[l] + qk,
+                    (exl3_ || mix_) ? vb_h_ + 2 * qk : v_gdn_h_[l] + 2 * qk,
+                    size_t((exl3_ || mix_) ? Cexp : gdn_width_),
+                    size_t((exl3_ || mix_) ? Cexp : gdn_width_), size_t(gdn_width_),
                     vb_ggate_, vb_beta_, vb_z_,
                     static_cast<const float*>(lw.ssm_norm.ptr),
-                    vb_y_, d_parent, exl3_ ? h_v : h_k, h_v, Sd_l, eps, N, ps);
+                    vb_y_, d_parent, (exl3_ || mix_) ? h_v : h_k, h_v, Sd_l, eps, N, ps);
             }
                         if (exl3_ && !fuse_output) kernels::launch_f32_to_fp16_batch(vb_y_, e_x, N * V, ps);
             if (!proj_mm(lw.ssm_out, vb_y_, e_x, vb_bout_, H, V)) return false;
@@ -720,7 +952,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         const bool grouped = vb_routed_groups_ && N > 1 && N <= kernels::RoutedMoeGroups::max_rows &&
             kernels::supports_grouped_routed_moe(
                 lw.exp_gate_type, lw.exp_up_type, lw.exp_down_type, H, FFN, k_used, n_exp);
-        const bool host_routes = !grouped || expert_aware_ || save_profile_;
+        const bool host_routes = expert_aware_ || (!mix_ && (save_profile_ || !grouped));
         auto* route_ids = grouped ? vb_routed_ids_ : v_to_d0(vs_rids_);
         auto* route_weights = grouped ? vb_routed_weights_ : v_to_d0(vs_rw_);
         const bool fused_router = dense_kernel == DenseRows::Gemv &&
@@ -743,25 +975,45 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
             }
         }
         if (device_groups) {
-            hipError_t st = hipEventRecord(ev_primary_, ps);
-            if (st == hipSuccess)
-                st = hipStreamWaitEvent(xs, ev_primary_, 0);
+            // Native replay can publish both inputs directly from the router
+            // queue. The existing build event fans out to both expert queues.
+            const auto build_stream = native_backend ? ps : xs;
+            hipError_t st = hipSuccess;
+            if (!native_backend) {
+                st = hipEventRecord(ev_primary_, ps);
+                if (st == hipSuccess)
+                    st = hipStreamWaitEvent(xs, ev_primary_, 0);
+            }
             if (st == hipSuccess)
                 st = hipMemcpyAsync(sh_x_fp16, vb_xfp16_, size_t(N) * H * sizeof(__half),
-                                    hipMemcpyDeviceToHost, xs);
+                                    hipMemcpyDeviceToHost, build_stream);
+            if (st == hipSuccess) {
+                if (fused_group_build) {
+                    st = launch_exl3_tree_moe_group_build_fused(
+                        route_ids, N, k_used, n_exp, lw.m1_hot_slot, lw.m1_experts,
+                        tree_splits, tree_pair_cap,
+                        to_d0(sh_hot_e), to_d0(sh_ghot_off), to_d0(sh_ghot_tok),
+                        to_d0(sh_ghot_grp), to_d0(sh_ghot_sgu), to_d0(sh_ghot_sdn),
+                        to_d0(sh_ghot_tpair),
+                        to_d0(sh_cold_e), to_d0(sh_gcold_off), to_d0(sh_gcold_tok),
+                        to_d0(sh_gcold_grp), to_d0(sh_gcold_sgu), to_d0(sh_gcold_sdn),
+                        to_d0(sh_gcold_tpair), to_d0(sh_flags), tree_counts_d,
+                        to_d0(sh_counts), build_stream);
+                } else {
+                    st = launch_exl3_tree_moe_group_build(
+                        route_ids, N, k_used, n_exp, lw.m1_hot_slot, lw.m1_experts,
+                        tree_splits, tree_pair_cap,
+                        to_d0(sh_hot_e), to_d0(sh_ghot_off), to_d0(sh_ghot_tok),
+                        to_d0(sh_ghot_grp), to_d0(sh_ghot_sgu), to_d0(sh_ghot_sdn),
+                        to_d0(sh_ghot_tpair),
+                        to_d0(sh_cold_e), to_d0(sh_gcold_off), to_d0(sh_gcold_tok),
+                        to_d0(sh_gcold_grp), to_d0(sh_gcold_sgu), to_d0(sh_gcold_sdn),
+                        to_d0(sh_gcold_tpair), to_d0(sh_flags), tree_counts_d,
+                        to_d0(sh_counts), S.moe_scratch, tree_build_scratch_ints, build_stream);
+                }
+            }
             if (st == hipSuccess)
-                st = launch_exl3_tree_moe_group_build(
-                    route_ids, N, k_used, n_exp, lw.m1_hot_slot, lw.m1_experts,
-                    tree_splits, tree_pair_cap,
-                    to_d0(sh_hot_e), to_d0(sh_ghot_off), to_d0(sh_ghot_tok),
-                    to_d0(sh_ghot_grp), to_d0(sh_ghot_sgu), to_d0(sh_ghot_sdn),
-                    to_d0(sh_ghot_tpair),
-                    to_d0(sh_cold_e), to_d0(sh_gcold_off), to_d0(sh_gcold_tok),
-                    to_d0(sh_gcold_grp), to_d0(sh_gcold_sgu), to_d0(sh_gcold_sdn),
-                    to_d0(sh_gcold_tpair), to_d0(sh_flags), tree_counts_d,
-                    to_d0(sh_counts), S.moe_scratch, tree_build_scratch_ints, xs);
-            if (st == hipSuccess)
-                st = hipEventRecord(ev_tree_build_, xs);
+                st = hipEventRecord(ev_tree_build_, build_stream);
             if (!exl3_status(st, err)) return false;
         }
         if (host_routes && !device_groups) hipEventRecord(ev_primary_, ps);
@@ -777,7 +1029,11 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                     lw.ffn_gate_shexp.ptr, lw.ffn_up_shexp.ptr, vb_mixed_, vb_sh_g_, N, FFN, H, ps);
             }
         } else {
-            if (!proj_mm(lw.ffn_gate_shexp, vb_mixed_, vb_xfp16_, vb_sh_g_, FFN, H) || !proj_mm(lw.ffn_up_shexp, vb_mixed_, vb_xfp16_, vb_sh_u_, FFN, H)) return false;
+            if (exl3_ && pair_projections) {
+                if (!project_exl3_verify_pair(lw.ffn_gate_shexp, lw.ffn_up_shexp, vb_xfp16_, vb_sh_g_, vb_sh_u_, e_xr, N, ps, err)) return false;
+            } else {
+                if (!proj_mm(lw.ffn_gate_shexp, vb_mixed_, vb_xfp16_, vb_sh_g_, FFN, H) || !proj_mm(lw.ffn_up_shexp, vb_mixed_, vb_xfp16_, vb_sh_u_, FFN, H)) return false;
+            }
             // The fused swiglu_fp16 is NOT bit-identical to swiglu+f32_to_fp16 in
             // practice — use the same unfused pair as the linear path.
             kernels::launch_swiglu(vb_sh_g_, vb_sh_u_, vb_sh_g_, N * FFN, ps);
@@ -787,7 +1043,10 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         kernels::launch_shared_gate_scale_batch(vb_mixed_, static_cast<const float*>(lw.ffn_gate_inp_shexp.ptr), vb_sh_out_, N, H, ps);
         if (host_routes && !device_groups) hipEventSynchronize(ev_primary_);
 
-        if (!exl3_) {
+        if (mix_) {
+            record_mix_experts(l, vb_mixed_, route_ids, route_weights, vb_sh_out_, N, ps);
+            kernels::launch_gr_write_batch(vb_R_, vb_sh_out_, vb_inj_, N, H, hc, ps);
+        } else if (!exl3_) {
             if (host_routes) {
                 for (int t = 0; t < N; ++t) {
                     for (int j = 0; j < k_used; ++j) {
@@ -828,14 +1087,16 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                         tree_smax_gu, FFN, reinterpret_cast<const _Float16*>(to_d1(sh_x_fp16)),
                         cscratch, hs, N, exl3_low_rates_only_,
                         to_d1(sh_counts) + kExl3TreeMoeColdGroups,
-                        to_d1(sh_counts) + kExl3TreeMoeColdPairs);
+                        to_d1(sh_counts) + kExl3TreeMoeColdPairs,
+                        lw.exl3_gate_up_rate_x2, exl3_mixed_format_);
                 if (st == hipSuccess)
                     st = launch_exl3_moe_grouped_down_weighted(
                         to_d1(sh_cold_e), to_d1(sh_gcold_off), to_d1(sh_gcold_grp),
                         to_d1(sh_gcold_sdn), tree_pair_cap, tree_pair_cap, tree_smax_dn,
                         H, cscratch, to_d1(sh_gcold_tpair), v_to_d1(vs_rw_), N, k_used,
                         to_d1(sh_cold_out), hs, exl3_low_rates_only_,
-                        to_d1(sh_counts) + kExl3TreeMoeColdGroups);
+                        to_d1(sh_counts) + kExl3TreeMoeColdGroups,
+                        lw.exl3_down_rate_x2, exl3_mixed_format_);
                 if (st == hipSuccess)
                     st = hipEventRecord(ev_tree_cold_, hs);
                 hipSetDevice(rt_.primary().id);
@@ -851,14 +1112,16 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                     tree_smax_gu, FFN, reinterpret_cast<const _Float16*>(vb_xfp16_),
                     hscratch, xs, N, exl3_low_rates_only_,
                     tree_counts_d + kExl3TreeMoeHotGroups,
-                    tree_counts_d + kExl3TreeMoeHotPairs);
+                    tree_counts_d + kExl3TreeMoeHotPairs,
+                    lw.exl3_gate_up_rate_x2, exl3_mixed_format_);
             if (st == hipSuccess)
                 st = launch_exl3_moe_grouped_down_weighted(
                     to_d0(sh_hot_e), to_d0(sh_ghot_off), to_d0(sh_ghot_grp),
                     to_d0(sh_ghot_sdn), tree_pair_cap, tree_pair_cap, tree_smax_dn,
                     H, hscratch, to_d0(sh_ghot_tpair), v_to_d0(vs_rw_), N, k_used,
                     vb_hot_out_, xs, exl3_low_rates_only_,
-                    tree_counts_d + kExl3TreeMoeHotGroups);
+                    tree_counts_d + kExl3TreeMoeHotGroups,
+                    lw.exl3_down_rate_x2, exl3_mixed_format_);
             if (st == hipSuccess)
                 st = hipEventRecord(ev_tree_hot_, xs);
             if (st == hipSuccess)
@@ -988,13 +1251,15 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                     to_d1(sh_cold_e), to_d1(sh_gcold_off), to_d1(sh_gcold_tok),
                     to_d1(sh_gcold_grp), to_d1(sh_gcold_sgu), gc, pc, gc_smax_gu,
                     FFN, reinterpret_cast<const _Float16*>(to_d1(sh_x_fp16)),
-                    cscratch, hs, N, exl3_low_rates_only_);
+                    cscratch, hs, N, exl3_low_rates_only_, nullptr, nullptr,
+                    lw.exl3_gate_up_rate_x2, exl3_mixed_format_);
                 if (st == hipSuccess)
                     st = launch_exl3_moe_grouped_down_weighted(
                         to_d1(sh_cold_e), to_d1(sh_gcold_off), to_d1(sh_gcold_grp),
                         to_d1(sh_gcold_sdn), gc, pc, gc_smax_dn, H, cscratch,
                         to_d1(sh_gcold_tpair), v_to_d1(vs_rw_), N, k_used,
-                        to_d1(sh_cold_out), hs, exl3_low_rates_only_);
+                        to_d1(sh_cold_out), hs, exl3_low_rates_only_, nullptr,
+                        lw.exl3_down_rate_x2, exl3_mixed_format_);
                 if (!exl3_status(st, err)) { hipSetDevice(rt_.primary().id); return false; }
             } else {
                 auto cscratch = reinterpret_cast<_Float16*>(h8060_inter_);
@@ -1002,11 +1267,11 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                     if (!tok_kcold[t]) continue;
                     hipError_t st = launch_exl3_moe_gate_up_swiglu(
                         to_d1(sh_cold_e + t * k_used), tok_kcold[t], FFN,
-                        reinterpret_cast<const _Float16*>(to_d1(sh_x_fp16) + size_t(t) * H), cscratch, hs, exl3_low_rates_only_);
+                        reinterpret_cast<const _Float16*>(to_d1(sh_x_fp16) + size_t(t) * H), cscratch, hs, exl3_low_rates_only_, exl3_mixed_format_);
                     if (st == hipSuccess)
                         st = launch_exl3_moe_down_weighted(
                             to_d1(sh_cold_e + t * k_used), tok_kcold[t], H, cscratch,
-                            to_d1(sh_cold_w + t * k_used), to_d1(sh_cold_out) + size_t(t) * H, hs, exl3_low_rates_only_);
+                            to_d1(sh_cold_w + t * k_used), to_d1(sh_cold_out) + size_t(t) * H, hs, exl3_low_rates_only_, exl3_mixed_format_);
                     if (!exl3_status(st, err)) { hipSetDevice(rt_.primary().id); return false; }
                 }
             }
@@ -1020,13 +1285,15 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                     to_d0(sh_hot_e), to_d0(sh_ghot_off), to_d0(sh_ghot_tok),
                     to_d0(sh_ghot_grp), to_d0(sh_ghot_sgu), gh, ph, gh_smax_gu,
                     FFN, reinterpret_cast<const _Float16*>(vb_xfp16_),
-                    hscratch, ps, N, exl3_low_rates_only_);
+                    hscratch, ps, N, exl3_low_rates_only_, nullptr, nullptr,
+                    lw.exl3_gate_up_rate_x2, exl3_mixed_format_);
                 if (st == hipSuccess)
                     st = launch_exl3_moe_grouped_down_weighted(
                         to_d0(sh_hot_e), to_d0(sh_ghot_off), to_d0(sh_ghot_grp),
                         to_d0(sh_ghot_sdn), gh, ph, gh_smax_dn, H, hscratch,
                         to_d0(sh_ghot_tpair), v_to_d0(vs_rw_), N, k_used,
-                        vb_hot_out_, ps, exl3_low_rates_only_);
+                        vb_hot_out_, ps, exl3_low_rates_only_, nullptr,
+                        lw.exl3_down_rate_x2, exl3_mixed_format_);
                 if (!exl3_status(st, err)) return false;
             } else {
                 auto hscratch = reinterpret_cast<_Float16*>(d_hot_inter_);
@@ -1034,11 +1301,11 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                     if (!tok_khot[t]) continue;
                     hipError_t st = launch_exl3_moe_gate_up_swiglu(
                         to_d0(sh_hot_e + t * k_used), tok_khot[t], FFN,
-                        reinterpret_cast<const _Float16*>(vb_xfp16_ + size_t(t) * H), hscratch, ps, exl3_low_rates_only_);
+                        reinterpret_cast<const _Float16*>(vb_xfp16_ + size_t(t) * H), hscratch, ps, exl3_low_rates_only_, exl3_mixed_format_);
                     if (st == hipSuccess)
                         st = launch_exl3_moe_down_weighted(
                             to_d0(sh_hot_e + t * k_used), tok_khot[t], H, hscratch,
-                            to_d0(sh_hot_w + t * k_used), vb_hot_out_ + size_t(t) * H, ps, exl3_low_rates_only_);
+                            to_d0(sh_hot_w + t * k_used), vb_hot_out_ + size_t(t) * H, ps, exl3_low_rates_only_, exl3_mixed_format_);
                     if (!exl3_status(st, err)) return false;
                 }
             }
@@ -1104,7 +1371,11 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         return false;
     }
     if (!record_verify_head(e_x, e_xr, N, H, v_to_d0(vs_preds_), ps, err, true)) return false;
-    spin_wait(ps, ev_primary_);
+    if (mix_) {
+        if (!exl3_status(hipStreamSynchronize(ps), err) || !check_mix(err)) return false;
+    } else {
+        spin_wait(ps, ev_primary_);
+    }
 
     out_preds.resize(N);
     for (int i = 0; i < N; ++i) out_preds[i] = vs_preds_[i];
@@ -1133,7 +1404,7 @@ void UkaEngine::commit_tree_state(const TreeSpec& spec, int n_keep, int pos0, hi
         hipStreamWaitEvent(cs, ev_gdn_pre_, 0);
     }
 
-    if (ple_hist_dev_) {
+    if (ple_hist_dev_ && !cfg.disable_ple) {
         kernels::launch_tree_ple_commit(spec, n_keep, v_ple_norm_, ple_hist_dev_,
                                         nullptr, hc_dim, cs);
     }
@@ -1170,9 +1441,11 @@ void UkaEngine::commit_tree_state(const TreeSpec& spec, int n_keep, int pos0, hi
                                                               n_kv, hd, static_cast<int>(cfg.rope_dim),
                                                               d_posids + r, max_seq_, cfg.rope_freq_base, eps, cs);
                     if (decode_index_enabled_ && lw.has_indexer && idx_k_cache_[l] && v_idx_qk_[l]) {
-                        const size_t idx_row = size_t(node) * (cfg.indexer_head_count + 1) * cfg.indexer_key_length;
+                        const auto idx_layout = tree_indexer_layout(lw.idx_k_proj.ptr != nullptr,
+                                                                    cfg.indexer_head_count, cfg.indexer_key_length,
+                                                                    kMaxVerifyT);
                         kernels::launch_qsa_decode_pool_key(
-                            v_idx_qk_[l] + idx_row + size_t(cfg.indexer_head_count) * cfg.indexer_key_length,
+                            v_idx_qk_[l] + tree_indexer_k_offset(idx_layout, size_t(node)),
                             static_cast<const float*>(lw.idx_k_norm.ptr), idx_k_cache_[l],
                             d_posids + r, static_cast<int>(cfg.rope_dim), cfg.rope_freq_base, eps, cs);
                     }
@@ -1199,7 +1472,7 @@ void UkaEngine::commit_tree_state(const TreeSpec& spec, int n_keep, int pos0, hi
                 st_in = st_out = gdn_state_[l];
                 cv_in = cv_out = gdn_conv_state_[l];
             }
-            const bool use_treewy = !exl3_ && treewy_enabled() &&
+            const bool use_treewy = !mix_ && !exl3_ && treewy_enabled() &&
                                     Sd == 128 && (h_v == 32 || h_v == 48) &&
                                     gdn_width_ == (2 * h_k + h_v) * Sd;
             if (use_treewy) {
@@ -1228,9 +1501,9 @@ void UkaEngine::commit_tree_state(const TreeSpec& spec, int n_keep, int pos0, hi
                 kernels::launch_gdn_commit_replay(
                     spec, n_keep, st_in, st_out, cv_in, cv_out,
                     v_gdn_qkv_[l], static_cast<const float*>(lw.ssm_conv1d.ptr),
-                    exl3_ ? v_gdn_exp_[l] : v_gdn_h_[l], v_gdn_gate_[l], v_gdn_beta_[l],
+                    (exl3_ || mix_) ? v_gdn_exp_[l] : v_gdn_h_[l], v_gdn_gate_[l], v_gdn_beta_[l],
                     vb_z_, static_cast<const float*>(lw.ssm_norm.ptr), vb_h_, vb_y_,
-                    gdn_width_, h_k, h_v, Sd, eps, bool(exl3_), cs);
+                    gdn_width_, h_k, h_v, Sd, eps, bool(exl3_ || mix_), cs);
             }
         }
     }
@@ -1366,6 +1639,8 @@ bool UkaEngine::teacher_forced_metrics(const std::vector<int32_t>& prompt_ids,
                 if (hipMemcpy(cand.data(), v_logits_ + size_t(j) * vocab, size_t(vocab) * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) {
                     err = "failed to copy linear verify logits"; return false;
                 }
+                if (std::memcmp(r, cand.data(), size_t(vocab) * sizeof(float)) == 0)
+                    ++out.bitwise_equal_rows;
                 int ra = 0, ca = 0;
                 for (int v = 1; v < vocab; ++v) {
                     if (r[v] > r[ra]) ra = v;
@@ -1373,6 +1648,10 @@ bool UkaEngine::teacher_forced_metrics(const std::vector<int32_t>& prompt_ids,
                 }
                 if (ra == ca) ++out.top1_agree;
                 for (int v = 0; v < vocab; ++v) {
+                    if (!std::isfinite(cand[v]) || !std::isfinite(r[v])) {
+                        err = "nonfinite teacher-forced logits";
+                        return false;
+                    }
                     const double d = std::fabs(double(cand[v]) - double(r[v]));
                     out.max_abs = std::max(out.max_abs, d);
                     sum_abs += d;
@@ -1381,7 +1660,7 @@ bool UkaEngine::teacher_forced_metrics(const std::vector<int32_t>& prompt_ids,
                 ++compared;
             }
             if (T < static_cast<int>(toks.size())) {
-                rollback_verified_state(cur_pos_, T, ple_prev_snap, toks, ps);
+                if (!rollback_verified_state(cur_pos_, T, ple_prev_snap, toks, ps, err)) return false;
             } else if (parity_pool_) {
                 gdn_parity_ ^= 1;
             }
@@ -1411,6 +1690,8 @@ bool UkaEngine::teacher_forced_metrics(const std::vector<int32_t>& prompt_ids,
                 if (hipMemcpy(cand.data(), v_logits_ + size_t(j) * vocab, size_t(vocab) * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) {
                     err = "failed to copy tree verify logits"; return false;
                 }
+                if (std::memcmp(r, cand.data(), size_t(vocab) * sizeof(float)) == 0)
+                    ++out.bitwise_equal_rows;
                 int ra = 0, ca = 0;
                 for (int v = 1; v < vocab; ++v) {
                     if (r[v] > r[ra]) ra = v;
@@ -1418,6 +1699,10 @@ bool UkaEngine::teacher_forced_metrics(const std::vector<int32_t>& prompt_ids,
                 }
                 if (ra == ca) ++out.top1_agree;
                 for (int v = 0; v < vocab; ++v) {
+                    if (!std::isfinite(cand[v]) || !std::isfinite(r[v])) {
+                        err = "nonfinite teacher-forced logits";
+                        return false;
+                    }
                     const double d = std::fabs(double(cand[v]) - double(r[v]));
                     out.max_abs = std::max(out.max_abs, d);
                     sum_abs += d;
@@ -1443,11 +1728,13 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
     hipSetDevice(rt_.primary().id);
     hipStream_t ps = rt_.primary_stream();
 
-    const bool prof = (std::getenv("UKA_PROF") != nullptr);
+    const bool prof = prof_enabled();
+    const bool tree_diag = tree_diag_enabled();
+    const auto diag_start = std::chrono::steady_clock::now();
     auto now_ms = []() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     double t0 = prof ? now_ms() : 0.0;
 
-    const bool decode_order = use_gguf_decode_order() && !expert_aware_ &&
+    const bool decode_order = !mix_ && use_gguf_decode_order() && !expert_aware_ &&
         !std::getenv("UKA_GGUF_PARALLEL_TREE");
     if (!decode_order && !ensure_tree_scratch(err)) return false;
 
@@ -1479,11 +1766,37 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
         hipStreamCreateWithFlags(&tree_draft_stream_, hipStreamNonBlocking);
     }
     const bool overlap_root = overlap_requested && tree_draft_stream_;
+    const bool ngram_on = ngram_branch_enabled_ && limit > 0;
+    std::future<NgramBranchLookup> ngram_future;
+    auto launch_ngram_lookup = [&] {
+        if (!ngram_on || ngram_future.valid()) return;
+        const int32_t order = ngram_branch_params_.min_match;
+        if (cached_tokens_.size() + 1 < static_cast<size_t>(order)) return;
+        if (ngram_branch_params_.v2) {
+            std::vector<int32_t> context;
+            context.reserve(cached_tokens_.size() + 1);
+            context.insert(context.end(), cached_tokens_.begin(), cached_tokens_.end());
+            context.push_back(cur_tok);
+            ngram_future = std::async(std::launch::async, [this, context = std::move(context)] {
+                return ngram_branch_.lookup_chain(context.data(), context.size());
+            });
+            return;
+        }
+        std::array<int32_t, NgramBranchIndex::kMaxOrder> context{};
+        const size_t base = cached_tokens_.size() - static_cast<size_t>(order - 1);
+        for (int32_t i = 0; i < order - 1; ++i) context[i] = cached_tokens_[base + i];
+        context[order - 1] = cur_tok;
+        const int32_t max_nodes = ngram_branch_params_.max_nodes;
+        ngram_future = std::async(std::launch::async, [this, context, order, max_nodes] {
+            return ngram_branch_.lookup(context.data(), static_cast<size_t>(order), max_nodes);
+        });
+    };
     int32_t root_prediction = 0;
     if (overlap_root) {
         if (!exl3_status(hipEventRecord(ev_primary_, ps), err) ||
             !exl3_status(hipStreamWaitEvent(tree_draft_stream_, ev_primary_, 0), err)) return false;
         if (!dflash2_.begin_draft_marginals(limit, pos0, cur_tok, tree_draft_stream_, err)) return false;
+        launch_ngram_lookup();
         const bool root_ok = forward_token_impl(cur_tok, root_prediction, err, false, false);
         std::string draft_err;
         const bool draft_ok = dflash2_.finish_draft_marginals(
@@ -1491,10 +1804,17 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
         if (!root_ok) return false;
         if (!draft_ok) { err = std::move(draft_err); return false; }
         if (!dflash2_.commit_context(d_dflash_cap_, 1, pos0, ps, err)) return false;
-    } else if (limit > 0 && !dflash2_.draft_marginals(limit, pos0, cur_tok, &cand_toks[0][0],
-                                        &cand_probs[0][0], ps, err,
-                                        selector ? &selector_edges : nullptr)) {
-        return false;
+    } else if (limit > 0) {
+        if (ngram_on) {
+            if (!dflash2_.begin_draft_marginals(limit, pos0, cur_tok, ps, err)) return false;
+            launch_ngram_lookup();
+            if (!dflash2_.finish_draft_marginals(limit, &cand_toks[0][0], &cand_probs[0][0], err,
+                                                 selector ? &selector_edges : nullptr)) return false;
+        } else if (!dflash2_.draft_marginals(limit, pos0, cur_tok, &cand_toks[0][0],
+                                             &cand_probs[0][0], ps, err,
+                                             selector ? &selector_edges : nullptr)) {
+            return false;
+        }
     }
     double t1 = prof ? now_ms() : 0.0;
 
@@ -1534,23 +1854,134 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
         target_rows_.rerank_depth1(cached_tokens_.data() + cached_tokens_.size() - tn,
                                    tn, cur_tok, cands[0].toks, cands[0].probs, cands[0].n);
     }
+    NgramBranchLookup ngram_lookup;
+    if (ngram_branch_enabled_ && ngram_future.valid()) ngram_lookup = ngram_future.get();
+    const bool ngram_v2_active = ngram_branch_enabled_ && ngram_branch_params_.v2;
+    const NgramBranchLookup* evict_ngram_lookup = ngram_v2_active ? &ngram_lookup : nullptr;
+    const NgramBranchParams* evict_ngram_params = ngram_v2_active ? &ngram_branch_params_ : nullptr;
+    TreeSpec ngram_baseline_spec;
+    NgramBranchInjectionStats ngram_stats;
+    bool ngram_injected = false;
+
     TreeSpec spec;
     SequoiaTreeBuilder sequoia;
     int selected_nodes = 0;
+    double selected_expected = 0.0;
+    double selected_cost = 0.0;
     if (tree_evict_) {
         const auto choice = tree_evict_select(cur_tok, pos0, draft_nodes, cands, dfork_,
-                                              sequoia_on, tree_evict_set_, selector, limit);
+                                              sequoia_on, tree_evict_set_, selector, limit,
+                                              evict_ngram_lookup, evict_ngram_params);
         spec = choice.spec;
         selected_nodes = choice.nodes;
+        selected_expected = choice.expected;
+        selected_cost = choice.cost;
         tree_last_nodes_ = choice.nodes;
+        ngram_injected = choice.ngram_injected;
+        ngram_stats = choice.ngram_stats;
+        ngram_baseline_spec = choice.pre_ngram_spec;
     } else if (sequoia_on) {
         sequoia.params_mut().max_nodes = dfork_.params().max_nodes;
         sequoia.build(cur_tok, pos0, cands, limit, spec);
     } else {
         dfork_.build(cur_tok, pos0, cands, limit, spec);
     }
+    if (!tree_evict_) selected_nodes = spec.n_nodes;
 
-    if (tree_evict_ && selected_nodes == 1) {
+    TreeSpec oracle;
+    double oracle_expected = 0.0;
+    if (tree_diag) {
+        const int oracle_nodes = std::max(1, std::min(8, draft_nodes));
+        auto& params = dfork_.params_mut();
+        const int original_budget = params.max_nodes;
+        params.max_nodes = oracle_nodes - 1;
+        const int oracle_depth = std::min(oracle_nodes - 1, limit);
+        double oracle_reach = 0.0;
+        if (sequoia_on) {
+            SequoiaTreeBuilder oracle_sequoia;
+            oracle_sequoia.params_mut().max_nodes = params.max_nodes;
+            oracle_sequoia.build(cur_tok, pos0, cands, oracle_depth, oracle, &oracle_reach);
+        } else if (selector) {
+            dfork_.build(cur_tok, pos0, cands, oracle_depth, oracle, &oracle_reach);
+        } else {
+            dfork_.build(cur_tok, pos0, cands, oracle_depth, oracle);
+        }
+        params.max_nodes = original_budget;
+        if (sequoia_on || selector) {
+            oracle_expected = 1.0 + oracle_reach;
+        } else {
+            double reach[kMaxTreeNodes] = {1.0};
+            oracle_expected = 1.0;
+            for (int node = 1; node < oracle.n_nodes; ++node) {
+                const auto& row = cands[oracle.depth[node] - 1];
+                for (int j = 0; j < row.n; ++j) {
+                    if (row.toks[j] == oracle.tokens[node]) {
+                        reach[node] = reach[oracle.parent[node]] * row.probs[j];
+                        break;
+                    }
+                }
+                oracle_expected += reach[node];
+            }
+        }
+    }
+
+    int eval_count = 0;
+    int32_t eval_nodes[8] = {};
+    double eval_expected[8] = {};
+    double eval_cost[8] = {};
+    double eval_score[8] = {};
+    if (tree_diag && tree_evict_) {
+        for (int nodes : tree_evict_nodes(tree_evict_set_)) {
+            if (nodes > draft_nodes || eval_count >= 8) break;
+            const auto evaluated = tree_evict_candidate_choice(cur_tok, pos0, nodes, cands, dfork_,
+                                                               sequoia_on, tree_evict_set_, selector, limit,
+                                                               evict_ngram_lookup, evict_ngram_params);
+            eval_nodes[eval_count] = nodes;
+            eval_expected[eval_count] = evaluated.expected;
+            eval_cost[eval_count] = evaluated.cost;
+            eval_score[eval_count] = evaluated.score;
+            ++eval_count;
+        }
+    }
+
+    if (ngram_branch_enabled_ && (!tree_evict_ || !ngram_v2_active)) {
+        float first_conf = 0.0f;
+        if (limit > 0) {
+            for (int32_t j = 0; j < kMaxBranch; ++j)
+                first_conf = std::max(first_conf, cand_probs[0][j]);
+        }
+        if (ngram_v2_active) ngram_baseline_spec = spec;
+        ngram_injected = ngram_branch_inject(spec, ngram_lookup, first_conf,
+                                             ngram_branch_params_, &ngram_stats);
+    }
+
+    const bool ngram_diag = ngram_v2_active &&
+        env_flag_default_on(std::getenv("UKA_NGRAM_DIAG"));
+    const bool ngram_fired = ngram_v2_active &&
+        ngram_branch_v2_triggered(ngram_lookup, ngram_branch_params_);
+    if (ngram_diag) {
+        ++ngram_diag_total_steps_;
+        if (ngram_fired) ++ngram_diag_fired_steps_;
+        ngram_diag_injected_nodes_ += static_cast<uint64_t>(std::max(0, ngram_stats.injected));
+    }
+    auto emit_ngram_diag = [&](int32_t exclusive_accepted) {
+        if (!ngram_diag) return;
+        ngram_diag_exclusive_accepted_ += static_cast<uint64_t>(std::max(0, exclusive_accepted));
+        std::fprintf(stderr,
+                     "NGRAM_DIAG {\"step\":%llu,\"fired\":%s,\"mode\":%d,\"match_len\":%d,"
+                     "\"injected\":%d,\"chain_nodes\":%d,\"exclusive_accepted\":%d,"
+                     "\"ngram_total_steps\":%llu,\"ngram_fired_steps\":%llu,"
+                     "\"ngram_injected_nodes\":%llu,\"ngram_exclusive_accepted\":%llu}\n",
+                     static_cast<unsigned long long>(ngram_diag_total_steps_),
+                     ngram_fired ? "true" : "false", ngram_stats.mode, ngram_lookup.match_len,
+                     ngram_stats.injected, ngram_stats.chain_nodes, exclusive_accepted,
+                     static_cast<unsigned long long>(ngram_diag_total_steps_),
+                     static_cast<unsigned long long>(ngram_diag_fired_steps_),
+                     static_cast<unsigned long long>(ngram_diag_injected_nodes_),
+                     static_cast<unsigned long long>(ngram_diag_exclusive_accepted_));
+    };
+
+    if (tree_evict_ && selected_nodes == 1 && spec.n_nodes == 1) {
         int32_t next = 0;
         if (!forward_token(cur_tok, next, err, true)) return false;
         out_tokens.push_back(next);
@@ -1566,6 +1997,36 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
         }
         if (expert_aware_) expert_step_union_.clear();
         tr_pending_row_.n = 0;
+        if (tree_diag) {
+            hipStreamSynchronize(ps);
+            const int32_t fallback_path = 0;
+            const int32_t fallback_pred = next;
+            TreeDiagEvent event;
+            event.round = ++tree_diag_round_;
+            event.pos0 = pos0;
+            event.draft_k = limit;
+            event.selected_nodes = selected_nodes;
+            event.accepted_drafts = 0;
+            event.n_keep = 1;
+            event.fallback = true;
+            event.step_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - diag_start).count();
+            event.selected_expected = selected_expected;
+            event.selected_cost = selected_cost;
+            event.oracle_expected = oracle_expected;
+            event.eval_count = eval_count;
+            std::memcpy(event.eval_nodes, eval_nodes, sizeof(eval_nodes));
+            std::memcpy(event.eval_expected, eval_expected, sizeof(eval_expected));
+            std::memcpy(event.eval_cost, eval_cost, sizeof(eval_cost));
+            std::memcpy(event.eval_score, eval_score, sizeof(eval_score));
+            event.spec = &spec;
+            event.oracle = &oracle;
+            event.path = &fallback_path;
+            event.path_preds = &fallback_pred;
+            event.cands = cands;
+            emit_tree_diag(event);
+        }
+        emit_ngram_diag(0);
         return true;
     }
 
@@ -1578,6 +2039,7 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
     // Descend to the child whose token matches the target's prediction.
     int32_t path[kMaxTreeNodes];
     int32_t path_toks[kMaxTreeNodes];
+    int32_t path_preds[kMaxTreeNodes] = {};
     int n_keep = 0;
     int node = 0;
     path[n_keep++] = 0;
@@ -1592,12 +2054,19 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
         } else {
             prediction = preds[node];
         }
+        path_preds[n_keep - 1] = prediction;
         int next = -1;
         for (int c = 1; c < spec.n_nodes; ++c)
             if (spec.parent[c] == node && spec.tokens[c] == prediction) { next = c; break; }
         if (next < 0) break;
         path[n_keep++] = next;
         node = next;
+    }
+    int32_t ngram_exclusive_step = 0;
+    if (ngram_diag && ngram_injected && ngram_baseline_spec.n_nodes > 0) {
+        const int32_t baseline_keep = ngram_branch_baseline_accepted(
+            ngram_baseline_spec, path_preds, n_keep);
+        ngram_exclusive_step = std::max(0, n_keep - baseline_keep);
     }
     double t2 = 0.0;
     if (prof) { hipStreamSynchronize(ps); t2 = now_ms(); }
@@ -1625,6 +2094,7 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
         cached_tokens_.insert(cached_tokens_.end(), path_toks, path_toks + n_keep);
         hist_note_appended(hist_base, n_keep);
         if (suffix_drafter_) suffix_drafter_->append_tokens(path_toks, n_keep);
+        note_ngram_tokens(path_toks, n_keep);
     }
     dfork_.pmi().add_tokens(path_toks, n_keep);
     if (uni_on) {
@@ -1676,6 +2146,35 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
         }
     }
 
+    if (tree_diag) {
+        hipStreamSynchronize(ps);
+        TreeDiagEvent event;
+        event.round = ++tree_diag_round_;
+        event.pos0 = pos0;
+        event.draft_k = limit;
+        event.selected_nodes = selected_nodes;
+        event.accepted_drafts = n_keep - 1;
+        event.n_keep = n_keep;
+        event.fallback = false;
+        event.step_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - diag_start).count();
+        event.selected_expected = selected_expected;
+        event.selected_cost = selected_cost;
+        event.oracle_expected = oracle_expected;
+        event.eval_count = eval_count;
+        std::memcpy(event.eval_nodes, eval_nodes, sizeof(eval_nodes));
+        std::memcpy(event.eval_expected, eval_expected, sizeof(eval_expected));
+        std::memcpy(event.eval_cost, eval_cost, sizeof(eval_cost));
+        std::memcpy(event.eval_score, eval_score, sizeof(eval_score));
+        event.spec = &spec;
+        event.oracle = &oracle;
+        event.path = path;
+        event.path_preds = path_preds;
+        event.cands = cands;
+        emit_tree_diag(event);
+    }
+
+    emit_ngram_diag(ngram_exclusive_step);
     out_n_draft = spec.n_nodes - 1;
     out_n_acc   = n_keep - 1;
     return true;

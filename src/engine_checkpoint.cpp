@@ -108,6 +108,17 @@ bool UkaEngine::prepare_prefix_cache_identity(std::string& err) {
         "/native-head:" + std::to_string(!native_head_path_.empty()) +
         "/exl3-quant:" + std::to_string(quant_identity.size()) + ":" + quant_identity +
         ple_checkpoint_tag(ple_ng8_.get(), ple_table_type_ == TensorType::Q8_0);
+    append_mix_identity(files, config, mix_path_, ple_path_);
+    if (twx_enabled_) {
+        if (!twx_path_.empty()) files.push_back(twx_path_);
+        config += "/twx:1"
+            ":m" + std::to_string(twx_m_blocks_) +
+            ":minseq" + std::to_string(twx_min_seq_) +
+            ":code-fp16" +
+            ":p" + std::to_string(twx_model_ ? twx_model_->proj() : 0) +
+            ":r" + std::to_string(twx_model_ ? twx_model_->rot() : 0) +
+            ":f" + std::to_string(twx_model_ ? twx_model_->flags() : 0);
+    }
     if (!h_ban_mask_.empty())
         config.append(reinterpret_cast<const char*>(h_ban_mask_.data()), h_ban_mask_.size());
     std::vector<std::string_view> settings;
@@ -202,8 +213,12 @@ int UkaEngine::prefill_checkpoint_alignment() const {
     return (max_seq_ <= 65536) ? 4096 : 1024;
 }
 
+bool UkaEngine::prefill_branch_points_supported() const {
+    return mix_ != nullptr;
+}
+
 void UkaEngine::maybe_save_aligned_prefill_checkpoint(int abs_end_pos, bool had_vision,
-                                                       int fixed_prefix_pos) {
+                                                       int fixed_prefix_pos, int branch_pos) {
     static const bool enabled = []() {
         const char* e = std::getenv("UKA_CKPT_AUTOSAVE");
         const char* p = std::getenv("UKA_PREFIX_CHECKPOINT");
@@ -214,6 +229,15 @@ void UkaEngine::maybe_save_aligned_prefill_checkpoint(int abs_end_pos, bool had_
         std::string ck_err;
         if (!save_checkpoint("", ck_err, -1, false, true, true)) {
             std::fprintf(stderr, "[uka] fixed-prefix checkpoint save failed: %s\n", ck_err.c_str());
+        }
+        return;
+    }
+    if (branch_pos > 0 && cur_pos_ == branch_pos && branch_pos < abs_end_pos) {
+        // A chat branch point is a deliberate boundary like the fixed prefix:
+        // the prefill chunker ended a chunk here in every turn that renders it.
+        std::string ck_err;
+        if (!save_checkpoint("", ck_err, -1, had_vision, true, true)) {
+            std::fprintf(stderr, "[uka] branch-point checkpoint save failed: %s\n", ck_err.c_str());
         }
         return;
     }
@@ -230,6 +254,7 @@ void UkaEngine::maybe_save_aligned_prefill_checkpoint(int abs_end_pos, bool had_
 bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int32_t next_token_hint,
                                 bool had_vision, bool continuation_safe,
                                 bool fixed_prefix_boundary, bool decode_produced) {
+    if (!require_valid_state(err)) return false;
     if (layers_.empty()) {
         err = "save_checkpoint requires a loaded model";
         return false;
@@ -249,11 +274,27 @@ bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int
     const size_t pos = static_cast<size_t>(cur_pos_);
 
     SequenceCheckpoint ck;
-    char auto_key[32];
     if (key_in.empty()) {
-        std::snprintf(auto_key, sizeof(auto_key), "auto:%016llx",
-                      static_cast<unsigned long long>(ckpt_hash_tokens(cached_tokens_)));
-        ck.key = auto_key;
+        const uint64_t token_hash = ckpt_hash_tokens(cached_tokens_);
+        if (twx_enabled_ && twx_model_) {
+            char sha_hex[65];
+            for (int i = 0; i < 32; ++i)
+                std::snprintf(sha_hex + 2 * i, 3, "%02x", twx_model_->indexer_sha256()[size_t(i)]);
+            sha_hex[64] = '\0';
+            char auto_key[192];
+            std::snprintf(auto_key, sizeof(auto_key),
+                          "auto:%016llx:twx:%s:m%d:minseq%d:p%u:r%u:f%u:code-fp16",
+                          static_cast<unsigned long long>(token_hash), sha_hex,
+                          twx_m_blocks_, twx_min_seq_, twx_model_->proj(), twx_model_->rot(), twx_model_->flags());
+            ck.key = auto_key;
+        } else {
+            // Keep the legacy no-Twindex key byte-for-byte stable; the Twindex
+            // suffix's presence itself separates otherwise identical prefixes.
+            char auto_key[32];
+            std::snprintf(auto_key, sizeof(auto_key), "auto:%016llx",
+                          static_cast<unsigned long long>(token_hash));
+            ck.key = auto_key;
+        }
     } else {
         ck.key = key_in;
     }
@@ -300,7 +341,7 @@ bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int
 
     // Drain any in-flight async commit, then read the ACTIVE parity slot
     // (the committed state may live in pool slot 1 after verify steps).
-    gdn_commit_wait(ps);
+    if (!gdn_commit_wait(ps, err)) return false;
     for (int l = 0; l < n_layers; ++l) {
         if (gdn_state_[l]) {
             if (!snap("gdn_state[%d]", l, gdn_state_base(l),
@@ -331,6 +372,13 @@ bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int
             const size_t idx_rows = (pos + 3) >> 2; // incl. partial-block running average row
             if (!snap("idx_k[%d]", l, idx_k_cache_[l],
                       idx_rows * cfg.indexer_key_length * sizeof(__half))) {
+                return false;
+            }
+            if (twx_enabled_ &&
+                (!snap("twx_mean[%d]", l, twx_mean_cache_[l],
+                       idx_rows * cfg.indexer_key_length * sizeof(float)) ||
+                 !snap("twx_code[%d]", l, twx_code_cache_[l],
+                       idx_rows * 64 * sizeof(__half)))) {
                 return false;
             }
         }
@@ -444,6 +492,7 @@ private:
 // H2D-restore every committed tensor + rebuild all host-derived state so the
 // engine resumes exactly at ck.cur_pos with zero drift.
 bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::string& err) {
+    if (!require_valid_state(err)) return false;
     if (ck.kv_int8 != kv_int8_) {
         err = "checkpoint KV layout differs from --kv-int8 mode";
         return false;
@@ -534,10 +583,15 @@ bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::str
                     !load_kv("v[%d]", l, v_cache_[l], kv_stride, pos_rows * sizeof(__half), sizeof(__half)))) {
             return false;
         }
-        if (idx_k_cache_[l] &&
-            !load("idx_k[%d]", l, idx_k_cache_[l],
-                  ((pos + 3) >> 2) * cfg.indexer_key_length * sizeof(__half))) {
-            return false;
+        if (idx_k_cache_[l]) {
+            const size_t idx_rows = (pos + 3) >> 2;
+            if (!load("idx_k[%d]", l, idx_k_cache_[l],
+                      idx_rows * cfg.indexer_key_length * sizeof(__half))) return false;
+            if (twx_enabled_ &&
+                (!load("twx_mean[%d]", l, twx_mean_cache_[l],
+                       idx_rows * cfg.indexer_key_length * sizeof(float)) ||
+                 !load("twx_code[%d]", l, twx_code_cache_[l],
+                       idx_rows * 64 * sizeof(__half)))) return false;
         }
     }
     if (ple_hist_dev_ &&
@@ -610,13 +664,20 @@ bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::str
             suffix_drafter_->append_tokens(cached_tokens_.data(), cached_tokens_.size());
         }
     }
+    if (ngram_branch_enabled_) {
+        ngram_branch_.reset();
+        if (!cached_tokens_.empty())
+            ngram_branch_.append_tokens(cached_tokens_.data(), cached_tokens_.size());
+    }
     return true;
 }
 
 bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& full_prompt_ids, int32_t& next_token, int& out_cache_hit_tokens, std::string& err,
                                       const std::vector<VisionInjection>* vis_injs,
                                       PrefixCacheObservation* observation,
-                                      int fixed_prefix_pos) {
+                                      int fixed_prefix_pos,
+                                      const std::vector<int>* branch_points) {
+    if (!require_valid_state(err)) return false;
     if (full_prompt_ids.empty()) {
         err = "Empty prompt";
         return false;
@@ -698,7 +759,7 @@ bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& full_prompt_id
                         return true;
                     }
                     std::vector<int32_t> suffix(full_prompt_ids.begin() + hit, full_prompt_ids.end());
-                    return prefill_tokens(suffix, next_token, err, nullptr, fixed_prefix_pos);
+                    return prefill_tokens(suffix, next_token, err, nullptr, fixed_prefix_pos, branch_points);
                 }
                 std::fprintf(stderr, "[uka] Disk checkpoint restore failed: %s\n", err.c_str());
                 err.clear();
@@ -717,19 +778,19 @@ bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& full_prompt_id
                 return true;
             }
             std::vector<int32_t> suffix(full_prompt_ids.begin() + ck_hit, full_prompt_ids.end());
-            return prefill_tokens(suffix, next_token, err, nullptr, fixed_prefix_pos);
+            return prefill_tokens(suffix, next_token, err, nullptr, fixed_prefix_pos, branch_points);
         }
     }
     if (live_hit > 0) {
         out_cache_hit_tokens = static_cast<int>(live_hit);
         finalize_observation(live_hit);
         std::vector<int32_t> suffix(full_prompt_ids.begin() + live_hit, full_prompt_ids.end());
-        return prefill_tokens(suffix, next_token, err, nullptr, fixed_prefix_pos);
+        return prefill_tokens(suffix, next_token, err, nullptr, fixed_prefix_pos, branch_points);
     }
     out_cache_hit_tokens = 0;
     finalize_observation(0);
     reset_state();
-    return prefill_tokens(full_prompt_ids, next_token, err, vis_injs, fixed_prefix_pos);
+    return prefill_tokens(full_prompt_ids, next_token, err, vis_injs, fixed_prefix_pos, branch_points);
 }
 
 } // namespace uka

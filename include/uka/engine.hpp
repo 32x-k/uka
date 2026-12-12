@@ -13,10 +13,14 @@
 #include "uka/dforktree.hpp"
 #include "uka/direct_reader.hpp"
 #include "uka/tree_spec.hpp"
+#include "uka/twx_loader.hpp"
 #include "uka/gguf.hpp"
 #include "uka/exl3.hpp"
 #include "uka/hip_runtime.hpp"
+#include "uka/kv_offload.hpp"
 #include "uka/mtp.hpp"
+#include "uka/mtp_policy.hpp"
+#include "uka/ngram_branch.hpp"
 #include "uka/prefill_cascade.hpp"
 #include "uka/prefill_kernels.hpp"
 #include "uka/suffix_tree.hpp"
@@ -44,6 +48,7 @@ namespace uka {
 namespace kernels { struct RoutedMoeGroups; }
 
 enum class TreeEvictSet;
+namespace mix { class Runtime; struct Expert; }
 
 struct SamplingParams {
     float    temperature    = 0.0f;  // 0.0 = greedy (fast GPU argmax)
@@ -88,14 +93,29 @@ struct DeviceTensor {
     void* ptr = nullptr;
     TensorType type = TensorType::F32;
     size_t nbytes = 0;
+    void* bf16_mirror = nullptr;
+    size_t bf16_mirror_nbytes = 0;
+};
+
+struct KvOffloadLayer {
+    std::unique_ptr<SharedBuffer> storage;
+    __half* k = nullptr;
+    __half* v = nullptr;
+    __half* k_scratch = nullptr;
+    __half* v_scratch = nullptr;
+    KvOffloadLayout layout{};
 };
 
 struct LayerWeights {
     std::vector<Exl3Expert> exl3_experts;
+    int exl3_gate_up_rate_x2 = 0;
+    int exl3_down_rate_x2 = 0;
+    bool exl3_mixed_format = false;
     Exl3Expert* m1_experts = nullptr;
     int32_t* m1_hot_slot = nullptr;
     bool m1_has_cold = false;
     bool is_qsa = false;
+    mix::Expert* mix_experts = nullptr;
 
     // Hyper-Connections
     DeviceTensor hc_attn_norm, hc_attn_down, hc_attn_up, hc_attn_inject;
@@ -144,7 +164,8 @@ public:
     UkaEngine& operator=(const UkaEngine&) = delete;
 
     bool load(const std::string& model_dir, int max_seq, int hot_experts_per_layer, std::string& err, bool kv_int8 = false, bool hot_uniform = false, const std::string& exl3_dir = {},
-              const std::string& native_head_path = {});
+              const std::string& native_head_path = {}, const std::string& ple_path = {},
+              const std::string& twx_path = {});
     void unload();
 
     // Optional zero-overhead Expert Routing Profiler (--expert-trace <path>); no GPU syncs
@@ -172,7 +193,8 @@ public:
     // Optional vis_injs injects VisionEncoder [N_vis, 2560] embeddings at <|image_pad|> spans!
     bool prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& next_token, std::string& err,
                         const std::vector<VisionInjection>* vis_injs = nullptr,
-                        int fixed_prefix_pos = 0);
+                        int fixed_prefix_pos = 0,
+                        const std::vector<int>* branch_points = nullptr);
 
     // Pre-allocate the persistent prefill chunk scratch (call after all model parts are loaded,
     // incl. DFlash2). Optional — prefill allocates lazily on first use otherwise.
@@ -183,7 +205,15 @@ public:
     bool prefill_tokens_cached(const std::vector<int32_t>& full_prompt_ids, int32_t& next_token, int& out_cache_hit_tokens, std::string& err,
                                const std::vector<VisionInjection>* vis_injs = nullptr,
                                PrefixCacheObservation* observation = nullptr,
-                               int fixed_prefix_pos = 0);
+                               int fixed_prefix_pos = 0,
+                               const std::vector<int>* branch_points = nullptr);
+
+    // Chat branch points (absolute positions right after each assistant header)
+    // passed to prefill are honored by the MIX1 prefill only: it ends a chunk at
+    // every branch point, snapshots the last interior one, and returns to the
+    // 64-row grid afterwards so cold and restored continuations stay bit-exact.
+    // GGUF/EXL3 keep their existing chunking and ignore branch points.
+    bool prefill_branch_points_supported() const;
 
     // Single-Sequence Checkpoint Cache: snapshot the full committed recurrent state
     // (QSA KV/indexer + GDN state/conv + PLE history + DFlash2 hidden/ring-KV +
@@ -258,6 +288,8 @@ public:
     bool enable_suffix_draft(std::string& err);
     bool has_dflash2() const { return dflash2_.is_loaded(); }
     bool has_speculator() const { return mtp_.is_loaded() || dflash2_.is_loaded() || suffix_drafter_ || dfly2_ckpt_.loaded; }
+    // Confidence-gated MTP draft depth, or nullptr when MTP runs at a fixed depth.
+    const MtpConfidenceGate* mtp_policy() const { return mtp_.is_loaded() && mtp_adaptive_ ? &mtp_policy_ : nullptr; }
 
     // Enable DForkTree tree-structured speculative decoding on top of the
     // DFlash2 drafter (EXL3 model only, greedy decode). `nodes` is the total
@@ -298,6 +330,7 @@ public:
     struct TeacherForcedMetrics {
         int rows = 0;
         int top1_agree = 0;
+        int bitwise_equal_rows = 0;
         double max_abs = 0.0;
         double mean_abs = 0.0;
     };
@@ -320,8 +353,10 @@ public:
     const UkaRuntime& runtime() const { return rt_; }
 
 private:
+    friend struct MixE2eAccess;
     std::unique_ptr<Exl3Checkpoint> exl3_;
     bool exl3_low_rates_only_ = true;
+    bool exl3_mixed_format_ = false;
     std::vector<void*> exl3_pinned_;
     __half* exl3_input_ = nullptr;
     float* exl3_qk_ = nullptr;
@@ -370,6 +405,11 @@ private:
     bool run_exl3_m1_gpu(int layer, std::string& err, float* residual = nullptr);
     hipError_t record_exl3_m1_experts(bool cold);
     void project(const DeviceTensor& w, const float* x, float* y, int rows, int cols, hipStream_t stream);
+    bool project_pair(const DeviceTensor& w0, const DeviceTensor& w1, const float* x,
+                      float* y0, float* y1, int rows0, int rows1, int cols, hipStream_t stream, int tokens = 1, bool mix_prefill = false);
+    bool project_triple(const DeviceTensor& w0, const DeviceTensor& w1, const DeviceTensor& w2,
+                        const float* x, float* y0, float* y1, float* y2,
+                        int rows0, int rows1, int rows2, int cols, hipStream_t stream, int tokens = 1, bool mix_prefill = false);
     bool upload_tensor(const std::string& name, DeviceTensor& dst, std::string& err);
     bool compute_ple_host(int32_t token_id, float* out_hidden, int32_t (&prev)[2], std::string& err);
     bool compute_ple_batch(std::span<const int32_t> tokens, float* output, std::string& err);
@@ -378,6 +418,23 @@ private:
                                           std::string& err);
     // PLE table lookup for an explicit 3-gram context (no ple_prev_ mutation) —
     // shared by compute_ple_host and the tree verify's per-node contexts.
+    bool open_mix(const std::string& path, const std::string& ple_path, const std::string& twx_path, std::string& err);
+    bool upload_twx(std::string& err);
+    bool upload_mix_tensor(const std::string& name, DeviceTensor& dst, std::string& err);
+    bool upload_mix_experts(int layer, std::string& err);
+    bool lookup_mix_ple(const int32_t ctx[3], float* output, std::string& err);
+    bool prefill_mix(const std::vector<int32_t>& tokens, int32_t& next, std::string& err,
+                     int fixed_prefix_pos, const std::vector<int>* branch_points);
+    // hc < 0 broadcasts each row to every hyper-connection stream (trunk input).
+    void embed_mix(const int32_t* ids, int32_t token, float* out, int batch, hipStream_t stream, int hc = -1);
+    void record_mix_experts(int layer, const float* x, const int32_t* ids, const float* weights,
+                            float* shared, int batch, hipStream_t stream, bool prefill = false);
+    bool check_mix(std::string& err);
+    bool alloc_kvoffload_layer(int layer, std::string& err);
+    bool init_kvoffload_runtime(std::string& err);
+    void free_kvoffload();
+    void record_kvoffload_attention(int layer, int n_head, int n_kv, int head_dim,
+                                    int active_tiles, int dynamic_top_k, hipStream_t ps);
     void compute_ple_ctx(const int32_t ctx[3], float* out_hidden);
     bool use_host_sampling() const { return sampling_.temperature > 0.0f || sampling_.repeat_penalty > 1.0f; }
     int32_t sample_from_logits(const float* d_logits, int vocab_size, hipStream_t ps);
@@ -392,6 +449,7 @@ private:
     static constexpr size_t kRepeatHistWindow = 128;
     static constexpr int    kHistOpCap = 8192; // staged (token, delta) pairs per flush
     void hist_note_appended(size_t first_idx, size_t count);
+    void note_ngram_tokens(const int32_t* tokens, size_t count);
     void hist_flush(hipStream_t ps);
     void report_prefill_progress(int processed_tokens, int total_tokens) {
         if (prefill_progress_cb_) prefill_progress_cb_(processed_tokens, total_tokens);
@@ -400,6 +458,12 @@ private:
     PrefillProgressCallback prefill_progress_cb_;
     UkaRuntime rt_;
     GgufModel model_;
+    std::shared_ptr<mix::Runtime> mix_;
+    std::optional<TwxModel> twx_model_;
+    std::string mix_path_;
+    std::string ple_path_;
+    std::string twx_path_;
+    bool twx_enabled_ = false;
     GgufModel native_head_;
     BpeTokenizer tok_;
 
@@ -447,8 +511,10 @@ private:
     bool ckpt_h2d(void* dst_dev, const uint8_t* src_host, size_t bytes, hipStream_t ps, std::string& err);
     bool restore_checkpoint_state_(const SequenceCheckpoint& ck, std::string& err);
     int prefill_checkpoint_alignment() const;
+    // `branch_pos` (> 0) is an interior chat branch point to snapshot as a
+    // deliberate boundary once prefill reaches it (MIX1 only; 0 elsewhere).
     void maybe_save_aligned_prefill_checkpoint(int abs_end_pos, bool had_vision,
-                                               int fixed_prefix_pos = 0);
+                                               int fixed_prefix_pos = 0, int branch_pos = 0);
 
     // Global weights on R9700 VRAM
     DeviceTensor w_token_embd_;
@@ -499,10 +565,46 @@ private:
     bool decode_index_enabled_ = false;
     bool decode_index_valid_ = true;
     float* d_idx_raw_ = nullptr;
+    float* d_idx_fused_ = nullptr;
     __half* d_idx_query_ = nullptr;
+    float* d_twx_query_ = nullptr;
+    float* d_twx_mean_ = nullptr;
+    float* d_twx_proj_a_ = nullptr;
+    float* d_twx_proj_bt_ = nullptr;
     float* d_idx_scores_ = nullptr;
     int32_t* d_idx_tiles_ = nullptr;
+    float* d_idx_exact_scores_ = nullptr;
+    int32_t* d_idx_exact_tiles_ = nullptr;
+    float* d_twx_candidate_scores_ = nullptr;
+    int32_t* d_twx_candidates_ = nullptr;
+    int twx_m_blocks_ = 1280;
+    int twx_min_seq_ = 4096;
+    uint64_t twx_recall_hits_ = 0, twx_recall_total_ = 0;
+    uint64_t twx_top1_hits_ = 0, twx_top1_total_ = 0;
     std::vector<__half*> idx_k_cache_;   // per QSA layer: [max_seq / 4, 128] (4-tok compressed indexer K)
+    std::vector<__half*> twx_code_cache_;  // per QSA layer: [max_seq / 4, proj] Twindex low-rank codes
+    std::vector<float*> twx_mean_cache_;   // per QSA layer: [max_seq / 4, 128] rotated shared mean
+
+    // Opt-in 8060S UMA QSA KV offload (MIX1 FP16 only).  Cache storage is
+    // coherent pinned memory so R9700 prefill/indexer and gfx1151 decode
+    // attention can address the same rows without peer-access requirements.
+    bool kv_offload_ = false;
+    std::vector<std::unique_ptr<KvOffloadLayer>> kvoff_layers_;
+    SharedBuffer kvoff_shared_;
+    float* kvoff_qfull_ = nullptr;
+    __half* kvoff_qfp16_ = nullptr;
+    float* kvoff_kraw_ = nullptr;
+    float* kvoff_vraw_ = nullptr;
+    float* kvoff_attn_out_ = nullptr;
+    float* kvoff_k_norms_ = nullptr;
+    int32_t* kvoff_tiles_ = nullptr;
+    int32_t* kvoff_pos_ = nullptr;
+    float* kvoff_part_o_ = nullptr;
+    float* kvoff_part_m_ = nullptr;
+    float* kvoff_part_l_ = nullptr;
+    hipEvent_t kvoff_ev_in_ = nullptr;
+    hipEvent_t kvoff_ev_out_ = nullptr;
+    hipError_t kvoff_error_ = hipSuccess;
     float* ple_hist_dev_ = nullptr;      // [10240, 9]
 
     // Scratch buffers on R9700 VRAM
@@ -550,6 +652,7 @@ private:
     float*  d_router_logits_ = nullptr; // [512]
     int32_t* d_router_ids_ = nullptr;    // [16] device-resident fast-route ids
     float*  d_router_w_ = nullptr;       // [16] device-resident fast-route weights
+    int32_t* d_router_history_ = nullptr; // [layers * 16] device fast-route history
     int32_t* d_hot_slots_all_ = nullptr; // [layers * expert_count] all-hot placement table
     bool    device_moe_decode_ = false;  // all experts hot; zero-host-sync MoE dispatch
     __half* d_x_fp16_ = nullptr;        // [2560] VRAM-local FP16 copy for R9700 Hot Experts (zero OCuLink stall!)
@@ -558,6 +661,7 @@ private:
     float*  d_sh_out_ = nullptr;        // [2560]
     float*  d_hot_inter_ = nullptr;     // [10 * 640]
     __half* d_hot_out_ = nullptr;       // [2560]
+    kernels::LmhPart* d_argmax_parts_ = nullptr;
     float*  d_logits_ = nullptr;        // [vocab]
     float*  d_dflash_cap_ = nullptr;    // [5 * 2560] decode-time DFlash2 hidden-state capture (EXL3 only)
 
@@ -599,6 +703,8 @@ private:
     std::vector<hipGraphExec_t> shared_graphs_;
     std::vector<hipGraphExec_t> decode_layer_graphs_;
     hipGraphExec_t lm_graph_ = nullptr;
+    hipGraphExec_t mix_token_graph_ = nullptr;
+    int mix_token_graph_parity_ = -1;
     // Sparse QSA decode graphs (128K context): same layer-pre sequence as pre_graphs_ but with
     // the sparse indexer + tile-sparse split-K attention path captured. Dynamic per-step values
     // (pos0, n_tiles, tile-score grid, active tile count) are patched in place each token via
@@ -628,6 +734,7 @@ private:
     std::vector<SparseGraphNodes> pre_sparse_nodes_;
     hipEvent_t ev_primary_ = nullptr;
     hipEvent_t ev_helper_  = nullptr;
+    hipEvent_t ev_ple_ready_ = nullptr;
     hipEvent_t ev_tree_build_ = nullptr;
     hipEvent_t ev_tree_hot_   = nullptr;
     hipEvent_t ev_tree_cold_  = nullptr;
@@ -725,6 +832,8 @@ private:
         float* key;
         float* value;
         const float* inject;
+        const float* alpha = nullptr;
+        const float* beta = nullptr;
     };
     void record_layer_pre(int l, hipStream_t ps, bool sparse = false, bool fused_m1 = false,
                           const SessionSlot* slot = nullptr, const int32_t* batch_pos = nullptr,
@@ -740,6 +849,12 @@ private:
                        const float* logits = nullptr, bool device_route = false);
     void record_hc_batch(const DeviceTensor& norm, const DeviceTensor& down, const DeviceTensor& up,
                          const DeviceTensor& inject, int rows, hipStream_t ps);
+    void project_mix_verify_rows(const DeviceTensor& w, const float* x, float* y,
+                                 int tokens, int rows, int cols, hipStream_t ps, bool prefill = false);
+    void record_mix_verify_hc(const DeviceTensor& norm, const DeviceTensor& down, const DeviceTensor& up,
+                              const DeviceTensor* inject, int T, hipStream_t ps, bool prefill = false, int offset = 0);
+    void record_mix_verify_layer(int l, int T, hipStream_t ps, const SessionSlot& slot,
+                                 const int32_t* positions, int32_t* ids, float* weights, bool prefill, int offset);
     void record_final_hc(hipStream_t ps, const float* residual = nullptr);
     void record_layer_shared(int l, hipStream_t ps, bool reuse_m1_input = false);
     hipError_t record_m1_route(int layer);
@@ -761,6 +876,7 @@ private:
     bool lmhead_decode_fused() const;
     bool lmhead_verify_fused() const;
     void rebuild_lm_graphs();
+    void rebuild_mix_token_graph(hipStream_t ps);
     bool lmhead_ws_ready_       = false; // partial workspace reserved pre-capture
     bool lm_head_record_fused_  = false; // what record_lm_head emitted last
     bool verify_lm_record_fused_= false; // what record_verify_lm emitted last
@@ -775,6 +891,13 @@ private:
     int spec_tap_count() const { return dflash2_.is_loaded() ? dflash2_.tap_count() : 5; }
     int spec_tap_width(int target_hidden) const { return spec_tap_count() * target_hidden; }
     std::unique_ptr<SuffixDrafter> suffix_drafter_;
+    NgramBranchIndex ngram_branch_;
+    NgramBranchParams ngram_branch_params_;
+    bool ngram_branch_enabled_ = false;
+    uint64_t ngram_diag_total_steps_ = 0;
+    uint64_t ngram_diag_fired_steps_ = 0;
+    uint64_t ngram_diag_injected_nodes_ = 0;
+    uint64_t ngram_diag_exclusive_accepted_ = 0;
     static constexpr int kSuffixDraftLimit = 7;
     // BanditSpec online (drafter, draft_len) controller for the DFlash2/Suffix
     // path (UKA_BANDIT_SPEC=0 restores the fixed heuristic policy). Learned arm
@@ -784,6 +907,8 @@ private:
     BanditSpecController bandit_spec_;
     VisionEncoder vision_;
     int mtp_n_draft_ = 3;
+    MtpConfidenceGate mtp_policy_{};
+    bool mtp_adaptive_ = false;
     int dflash2_n_draft_ = 7;
     static constexpr int kMaxVerifyT = 16;
     bool verify_ready_ = false;
@@ -867,6 +992,24 @@ private:
         bool lm_fused = false; // lm graph captured with the fused argmax epilogue
     };
     VerifyGraphSet v_graphs_[kMaxVerifyT + 1];
+    // Legacy (non-pooled) MIX1 partial-accept rollback, one graph per n_keep.
+    struct RollbackGraphKey {
+        const void* p[6] = {};
+        RollbackGraphKey() = default;
+        RollbackGraphKey(const void* a, const void* b, const void* c, const void* d, const void* e, const void* f)
+            : p{a, b, c, d, e, f} {}
+        bool operator==(const RollbackGraphKey& o) const {
+            for (int i = 0; i < 6; ++i) if (p[i] != o.p[i]) return false;
+            return true;
+        }
+    };
+    struct RollbackGraph {
+        hipGraphExec_t exec = nullptr;
+        RollbackGraphKey key{};
+        bool failed = false;
+    };
+    RollbackGraph rollback_graphs_[kMaxVerifyT + 1];
+    bool rollback_graph_off_ = false; // UKA_NO_ROLLBACK_GRAPH=1
     struct TreeGraph {
         hipGraphExec_t exec = nullptr;
         bool capture_attempted = false;
@@ -895,8 +1038,26 @@ private:
     float* gdn_state_stag(int l) const { return gdn_parity_ ? gdn_state_[l] : gdn_state_snap_[l]; }
     float* gdn_conv_base(int l)  const { return gdn_parity_ ? gdn_conv_snap_[l]  : gdn_conv_state_[l]; }
     float* gdn_conv_stag(int l)  const { return gdn_parity_ ? gdn_conv_state_[l]  : gdn_conv_snap_[l]; }
-    void gdn_commit_wait(hipStream_t ps) const {
-        if (ev_gdn_commit_) hipStreamWaitEvent(ps, ev_gdn_commit_, 0);
+    // A failed submission may have partially modified KV and recurrent state.
+    // Only unload/reload can reestablish a known-good execution context.
+    bool gpu_failed_ = false;
+    bool require_valid_state(std::string& err) const {
+        if (!gpu_failed_ && !mtp_.failed()) return true;
+        err = "GPU state invalid after failure; reload required";
+        return false;
+    }
+    bool gpu_status(hipError_t status, std::string& err) {
+        if (status == hipSuccess) return true;
+        gpu_failed_ = true;
+        err = std::string("GPU operation failed: ") + hipGetErrorString(status);
+        return false;
+    }
+    bool gdn_commit_wait(hipStream_t ps, std::string& err) {
+        return !ev_gdn_commit_ || gpu_status(hipStreamWaitEvent(ps, ev_gdn_commit_, 0), err);
+    }
+    hipError_t verify_copy_error_ = hipSuccess;
+    void note_verify_copy(hipError_t status) {
+        if (verify_copy_error_ == hipSuccess) verify_copy_error_ = status;
     }
     // Persistent prefill chunk scratch: allocated at first use (sized for the chunk cap),
     // reused across calls. At T=4096 the pinned exchange buffer + VRAM temporaries take
@@ -912,15 +1073,15 @@ private:
         float *alpha = nullptr, *beta = nullptr, *ggate = nullptr;
         float *qfull = nullptr, *kraw = nullptr, *vraw = nullptr, *attn = nullptr;
         __half *qfp16 = nullptr, *xfp16 = nullptr;
-        float *idx_q_raw = nullptr, *idx_k_raw = nullptr;
+        float *idx_q_raw = nullptr, *idx_k_raw = nullptr, *idx_qk_raw = nullptr;
         __half *idx_q_fp16 = nullptr;
         int32_t *idx_tile_ids = nullptr, *idx_tile_cnt = nullptr;
         float *ple_emb = nullptr, *ple_key = nullptr, *ple_qry = nullptr, *ple_val = nullptr;
         float *ple_g = nullptr, *ple_gated = nullptr, *ple_norm = nullptr;
         float *rlogits = nullptr, *sh_g = nullptr, *sh_u = nullptr, *sh_out = nullptr;
-        float *hot_inter = nullptr, *hot_out = nullptr;
+        float *hot_inter = nullptr, *hot_out = nullptr, *hot_slot_scratch = nullptr;
         const void **hgate_p = nullptr, **hup_p = nullptr, **hdown_p = nullptr;
-        int32_t *hoff = nullptr, *htok = nullptr;
+        int32_t *hoff = nullptr, *htok = nullptr, *hslot = nullptr;
         float *hw = nullptr;
         kernels::MoeWmmaTask* htasks = nullptr;
         float* dflash_cap = nullptr;
@@ -954,16 +1115,26 @@ private:
     void destroy_verify_graphs();
     void record_verify_layer_pre(int l, int T, hipStream_t ps, int parity);
     bool use_gguf_decode_order() const {
-        return device_moe_decode_ && !kv_int8_ && w_token_embd_.type == TensorType::Q5_K &&
-               !use_host_sampling() && !expert_trace_fp_;
+        return mix_ || (device_moe_decode_ && !kv_int8_ && w_token_embd_.type == TensorType::Q5_K &&
+               !use_host_sampling() && !expert_trace_fp_);
     }
-    void record_verify_layer_decode_order(int layer, int rows, hipStream_t stream, int parity);
+    // One layer's KV prefix is staged in primary VRAM for batched attention.
+    static constexpr int kMixPrefillStagedContext = 16384;
+    __half* vb_mix_k_stage_ = nullptr;
+    __half* vb_mix_v_stage_ = nullptr;
+    float* vb_mix_gdn_beta_ = nullptr;
+    static constexpr int kMixPrefillRows = 1024;
+    static constexpr int kMixQsaRows = 64;
+    int verify_route_capacity() const;
+    void record_verify_layer_decode_order(int layer, int rows, hipStream_t stream, int parity,
+                                          bool prefill = false);
     void record_verify_layer_shared(int l, int T, hipStream_t ps);
     void record_verify_lm(int T, hipStream_t ps);
     void free_verify_scratch();
-    bool verify_tokens_batch(const std::vector<int32_t>& toks, std::vector<int32_t>& out_preds, std::string& err);
+    bool verify_tokens_batch(const std::vector<int32_t>& toks, std::vector<int32_t>& out_preds, std::string& err,
+                             bool prefill = false, bool output = true);
     bool verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::vector<int32_t>& out_preds, std::string& err);
-    void rollback_verified_state(int pos0, int n_keep, const int32_t ple_prev_snap[2], const std::vector<int32_t>& toks, hipStream_t ps);
+    bool rollback_verified_state(int pos0, int n_keep, const int32_t ple_prev_snap[2], const std::vector<int32_t>& toks, hipStream_t ps, std::string& err);
 
     // ---- DFly2 native drafter checkpoint (--dfly2, host-side weight map) ----
     Dfly2Checkpoint dfly2_ckpt_;
@@ -1119,6 +1290,7 @@ private:
     int  tree_last_nodes_ = 0;
     int  tree_offspine_acc_ = 0;
     int  tree_nodes_ = 16;
+    int  tree_diag_round_ = 0;
     bool tree_evict_ = false;
     TreeEvictSet tree_evict_set_{};
     bool tree_ready_ = false;
@@ -1137,7 +1309,9 @@ private:
     __half* v_qsa_anc_vs_ = nullptr;
     std::vector<float*> v_qsa_rk_;        // [n_layers] QSA only: raw K rows [N, n_kv*hd] for commit re-append
     std::vector<float*> v_qsa_rv_;        // [n_layers] QSA only: raw V rows [N, n_kv*hd]
-    std::vector<float*> v_idx_qk_;        // [n_layers] indexer rows [N, 5*128] for select + commit
+    std::vector<float*> v_idx_qk_;        // [n_layers] fused [N,5*128] or split q/k indexer scratch
+    float* v_idx_k_compact_ = nullptr;       // [verify_route_capacity,128] compact indexer K scratch
+    bool verify_prefill_batch_ = false;
     __half* v_idx_q16_ = nullptr;         // [N, 4*128] normalized indexer queries
     float* v_idx_scores_ = nullptr;       // [N, ceil(max_seq/32)] per-node sparse tile scores
     int32_t* v_idx_tiles_ = nullptr;      // [N, kMaxSparseTiles] per-node sparse tile lists

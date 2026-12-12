@@ -34,6 +34,10 @@ struct PromptRenderPart {
     bool image_url = false;
     bool recognize_thinking_tags = false;
     bool fixed_prefix = false;
+    // The token position right after this part is a chat branch point: the end
+    // of an `<|im_start|>assistant\n` header. The next turn re-renders it
+    // unchanged and only diverges in the historical assistant content.
+    bool branch_point = false;
 };
 
 inline std::string chat_role(const JsonVal& message) {
@@ -55,9 +59,10 @@ inline std::string chat_content_text(const JsonVal& message) {
 }
 
 inline void append_prompt_text(std::vector<PromptRenderPart>& parts, const std::string& text,
-                               bool recognize_thinking_tags = false, bool fixed_prefix = false) {
+                               bool recognize_thinking_tags = false, bool fixed_prefix = false,
+                               bool branch_point = false) {
     if (text.empty()) return;
-    parts.push_back({text, false, recognize_thinking_tags, fixed_prefix});
+    parts.push_back({text, false, recognize_thinking_tags, fixed_prefix, branch_point});
 }
 
 inline void append_chat_content_parts(const JsonVal& message, std::vector<PromptRenderPart>& parts) {
@@ -322,7 +327,7 @@ inline bool render_qwen_chat_prompt(const JsonVal& root, std::vector<PromptRende
         }
 
         if (role == "assistant") {
-            append_prompt_text(parts, "<|im_start|>assistant\n");
+            append_prompt_text(parts, "<|im_start|>assistant\n", false, false, true);
             std::string content = chat_content_text(message);
             std::string reasoning;
             if (const JsonVal* rc = message.get("reasoning_content"); rc && rc->type == JsonVal::String) {
@@ -361,7 +366,7 @@ inline bool render_qwen_chat_prompt(const JsonVal& root, std::vector<PromptRende
     const bool thinking_off =
         (enable_thinking && enable_thinking->type == JsonVal::Bool && !enable_thinking->bval) ||
         (reasoning_effort && reasoning_effort->type == JsonVal::String && reasoning_effort->sval == "none");
-    append_prompt_text(parts, "<|im_start|>assistant\n");
+    append_prompt_text(parts, "<|im_start|>assistant\n", false, false, true);
     if (thinking_off) append_prompt_text(parts, "<think>\n\n</think>\n\n", true);
     return true;
 }

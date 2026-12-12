@@ -6,12 +6,14 @@
 #include <hip/hip_runtime.h>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
 namespace uka {
 
 namespace kernels {
+struct LmhPart;
 
 // Vectorized BF16 GEMV: y[N] = W_bf16[N, K] * x[K]
 void launch_gemv_bf16_vec(const uint16_t* W_bf16, const float* x, float* y, int N, int K, hipStream_t stream);
@@ -60,6 +62,9 @@ void launch_mtp_moe_q2_0(
 void launch_argmax_f32_batch(const float* logits, int T, int vocab, int32_t* out_ids, hipStream_t stream,
                              const uint8_t* ban_mask = nullptr, float ban_penalty = 0.0f);
 
+// Softmax mass of the argmax row: *out_prob = 1 / sum_i exp(logits[i] - logits[*argmax_id]).
+void launch_top1_prob_f32(const float* logits, int n, const int32_t* argmax_id, float* out_prob, hipStream_t stream);
+
 // Scaled BF16 shared expert gate: sh[d] *= sigmoid(dot(x, w_bf16))
 void launch_shared_gate_scale_bf16(const float* x, const uint16_t* w_bf16, float* sh, int H, hipStream_t stream);
 
@@ -79,12 +84,45 @@ public:
               const void* main_output_ptr,
               int vocab_size,
               int primary_dev_id,
-              std::string& err);
+              std::string& err,
+              // Stream the step graphs are captured on and later replayed on.
+              // The native KFD shim binds captured nodes to their capture
+              // stream, so a short-lived temporary stream must not be used.
+              hipStream_t capture_stream = nullptr);
+
+    // Optional target-owned embedding / LM-head kernels. A target whose
+    // token_embd/output tensors are not GGUF-quantized (MIX1) supplies these
+    // so the embedded NextN tail shares the exact target tables instead of
+    // uploading a second copy. Must be set before load(); both are recorded
+    // into the drafter's HIP graphs, so they may only enqueue stream work.
+    struct TargetHooks {
+        // ids: device int32 [T]; out: [T, H] f32 (one row per token, no HC broadcast).
+        std::function<void(const int32_t* ids, float* out, int T, hipStream_t)> embed;
+        // x: [H] f32 mixed hidden; logits: [vocab] f32.
+        std::function<void(const float* x, float* logits, hipStream_t)> lm_head;
+        explicit operator bool() const { return embed && lm_head; }
+    };
+    void set_target_hooks(TargetHooks hooks) { hooks_ = std::move(hooks); }
+
+    // Draft-only gathered LM head: copy the drafter GGUF's own `output.weight`
+    // rows for `token_ids` (sorted, unique) into VRAM and argmax over that
+    // subset instead of the full target head. Drafts outside the subset are
+    // never proposed; verification is unchanged, so output stays lossless.
+    bool gather_draft_head(const std::vector<uint32_t>& token_ids, std::string& err);
+    int draft_vocab() const { return gathered_rows_ ? gathered_rows_ : vocab_size_; }
+    // Compute the softmax mass of every full step's draft (rebuilds the graphs).
+    void enable_draft_prob(bool on, hipStream_t ps);
+    // Softmax mass of the last full step's draft; valid after step(full=true)
+    // returns with enable_draft_prob(true), otherwise 1.
+    float last_draft_prob() const {
+        return draft_prob_ && h_pinned_ ? reinterpret_cast<const float*>(h_pinned_)[3] : 1.0f;
+    }
 
     void unload();
     void reset();
     void set_ban_mask(const uint8_t* ban_mask_dev, float ban_penalty, hipStream_t ps);
 
+    bool failed() const { return failed_; }
     bool is_loaded() const { return loaded_; }
 
     // Run 1 MTP step at sequence position `pos`:
@@ -99,7 +137,11 @@ public:
               int32_t* out_draft_tok, // host output when full == true
               float* out_R_dev,       // optional [4, 2560] output hidden state on GPU for chaining
               hipStream_t ps,
-              std::string& err);
+              std::string& err,
+              // wait == false (KV-sync only) returns without a host sync; the
+              // next step() call orders itself behind it before reusing the
+              // pinned position/token slots.
+              bool wait = true);
 
     // Fast 100%-exact batched prompt KV sync for T tokens at [pos0 .. pos0 + T - 1]
     bool prefill_kv_batch(const int32_t* tok_ids_host,
@@ -120,6 +162,7 @@ private:
     bool upload_weight(const GgufModel& m, const std::string& name, Weight& dst, bool add_one_f32, std::string& err);
     bool load_embedded_nextn(const GgufModel& m, const std::string& gguf_path, std::string& err);
     void record_step_native(bool full, hipStream_t ps);
+    void record_draft_prob(int rows, hipStream_t ps);
 
     bool loaded_ = false;
     bool embedded_nextn_ = false;
@@ -135,6 +178,18 @@ private:
     const void* main_out_ptr_   = nullptr;
     const uint8_t* ban_mask_dev_ = nullptr;
     float ban_penalty_ = 0.0f;
+    TargetHooks hooks_{};
+    bool pending_ = false;
+    bool failed_ = false;
+    hipStream_t pending_stream_ = nullptr;
+    bool complete_pending(std::string& err);
+    bool check_async(hipError_t status, hipStream_t stream, std::string& err);
+    std::string gguf_path_;
+    hipStream_t capture_stream_ = nullptr;
+    void* gathered_head_ = nullptr;      // [gathered_rows_, H] in gathered_type_
+    TensorType gathered_type_ = TensorType::Q8_0;
+    int gathered_rows_ = 0;
+    std::vector<int32_t> gathered_ids_;  // row -> token ID (host; drafts are read on host)
 
     // MTP weights on R9700 VRAM (~889 MB total)
     void* w_pre_fc_norm_emb_  = nullptr; // F32 [2560] (+1)
@@ -221,10 +276,12 @@ private:
     float*   d_sh_u_    = nullptr; // [640]
     float*   d_sh_out_  = nullptr; // [2560]
     float*   d_inter_   = nullptr; // [10 * 640]
+    kernels::LmhPart* d_argmax_parts_ = nullptr;
     float*   d_logits_  = nullptr; // [vocab]
     float*   d_R_in_    = nullptr; // [10240] fixed input buffer for HIP Graph capture
-    int32_t* h_pinned_  = nullptr; // pinned host [pos, tok, out_tok]
+    int32_t* h_pinned_  = nullptr; // pinned host [pos, tok, out_tok, draft prob (float bits)]
     int32_t* d_pinned_  = nullptr;
+    bool draft_prob_ = false;
     hipGraphExec_t full_graph_ = nullptr;
     hipGraphExec_t sync_graph_ = nullptr;
     hipEvent_t     ev_done_    = nullptr;

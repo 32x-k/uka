@@ -9,7 +9,7 @@ constexpr uint32_t end_of_pipe =
     (3u << 25) | (1u << 22) | (1u << 21) | (5u << 8) | 20u;
 constexpr uint32_t glm_writeback_invalidate = (1u << 12) | (1u << 13);
 struct Pm4 {
-  uint32_t gfx, release_event, acquire_gcr, rsrc1_flags;
+  uint32_t gfx, release_event, acquire_gcr, rsrc1_flags, release_cache;
 };
 // Whole-cache acquire for a freshly uploaded code image and CPU-written data.
 constexpr uint32_t acquire_gcr =
@@ -18,9 +18,9 @@ constexpr Pm4 pm4(uint32_t gfx) {
   switch (gfx) {
   case 110501:
     return {110501, end_of_pipe | glm_writeback_invalidate,
-            acquire_gcr | (3u << 4), 1u << 20};
+            acquire_gcr | (3u << 4), 1u << 20, (1u << 14) | (1u << 15)};
   case 120001:
-    return {120001, end_of_pipe, acquire_gcr, 0};
+    return {120001, end_of_pipe, acquire_gcr, 0, (1u << 14) | (1u << 15)};
   default:
     throw std::invalid_argument("unsupported compute architecture");
   }
@@ -41,7 +41,7 @@ constexpr std::array<uint32_t, 10> signal_packet(Pm4 arch, uint64_t va,
 using Dimensions = std::array<uint32_t, 3>;
 
 struct ComputeDispatch {
-  uint64_t entry, kernarg;
+  uint64_t entry, kernarg, dispatch;
   uint32_t rsrc1, rsrc2, rsrc3, lds_bytes;
   Dimensions groups, threads;
 };
@@ -59,10 +59,19 @@ constexpr uint32_t compute_user_data_0 = 0x240;
 constexpr uint32_t packet3(uint32_t opcode, uint32_t payload) {
   return 0xc0000000 | ((payload - 1) << 16) | (opcode << 8);
 }
-constexpr auto wait_memory_packet(uint64_t address, uint32_t value) {
-  // WAIT_REG_MEM, memory space, unsigned greater-than-or-equal.
-  return std::array{packet3(0x3c, 6), (1u << 4) | 5u, uint32_t(address),
-                    uint32_t(address >> 32), value, UINT32_MAX, 4u};
+constexpr auto wait_memory_packet(uint64_t address, uint32_t value,
+                                  uint32_t function = 5u,
+                                  uint32_t mask = UINT32_MAX) {
+  // WAIT_REG_MEM, memory space, configurable unsigned comparison.
+  return std::array{packet3(0x3c, 6), (1u << 4) | function, uint32_t(address),
+                    uint32_t(address >> 32), value, mask, 4u};
+}
+
+// WRITE_DATA, asynchronous memory destination, one 32-bit payload, with write
+// confirmation. This is the user-mode syncvar write form described by hsakmt.
+constexpr auto write_memory_packet(uint64_t address, uint32_t value) {
+  return std::array{packet3(0x37, 4), (5u << 8) | (1u << 20),
+                    uint32_t(address), uint32_t(address >> 32), value};
 }
 constexpr uint32_t set_sh_reg(uint32_t registers) {
   return packet3(0x76, registers + 1);
@@ -111,10 +120,12 @@ constexpr auto dispatch_program_packet(Pm4 arch, const ComputeDispatch &d) {
                             t[0],
                             t[1],
                             t[2],
-                            set_sh_reg(2),
+                            set_sh_reg(4),
                             compute_user_data_0,
-                            uint32_t(d.kernarg),
-                            uint32_t(d.kernarg >> 32),
+                            uint32_t(d.dispatch ? d.dispatch : d.kernarg),
+                            uint32_t((d.dispatch ? d.dispatch : d.kernarg) >> 32),
+                            uint32_t(d.dispatch ? d.kernarg : 0),
+                            uint32_t(d.dispatch ? (d.kernarg >> 32) : 0),
                             packet3(0x15, 4),
                             g[0],
                             g[1],
@@ -122,14 +133,26 @@ constexpr auto dispatch_program_packet(Pm4 arch, const ComputeDispatch &d) {
                             wave32_force_start_compute};
   return dispatch;
 }
+constexpr auto dispatch_execution_packet(Pm4 arch, const ComputeDispatch &d) {
+  const auto dispatch = dispatch_program_packet(arch, d);
+  const auto barrier = execution_barrier_packet();
+  std::array<uint32_t, dispatch.size() + barrier.size()> result{};
+  auto end = std::copy(dispatch.begin(), dispatch.end(), result.begin());
+  std::copy(barrier.begin(), barrier.end(), end);
+  return result;
+}
+constexpr auto completion_signal_packet(Pm4 arch, uint64_t fence,
+                                        uint32_t value) {
+  auto signal = signal_packet(arch, fence, value);
+  signal[3] |= arch.release_cache;
+  return signal;
+}
 constexpr auto dispatch_packet(Pm4 arch, const ComputeDispatch &d,
                                uint64_t fence, uint32_t value) {
-  const auto dispatch = dispatch_program_packet(arch, d);
-  auto signal = signal_packet(arch, fence, value);
-  // Invalidate vector and per-shader caches as well as writing back GL2.
-  signal[3] |= (1u << 14) | (1u << 15);
-  std::array<uint32_t, dispatch.size() + signal.size()> result{};
-  auto end = std::copy(dispatch.begin(), dispatch.end(), result.begin());
+  const auto execution = dispatch_execution_packet(arch, d);
+  const auto signal = completion_signal_packet(arch, fence, value);
+  std::array<uint32_t, execution.size() + signal.size()> result{};
+  auto end = std::copy(execution.begin(), execution.end(), result.begin());
   std::copy(signal.begin(), signal.end(), end);
   return result;
 }

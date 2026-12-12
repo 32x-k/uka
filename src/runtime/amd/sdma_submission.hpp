@@ -36,7 +36,7 @@ constexpr size_t sdma_copy_dwords(size_t bytes, bool wait) {
   if (!bytes)
     throw std::invalid_argument("empty SDMA copy");
   const auto copies = 1 + (bytes - 1) / abi::sdma::max_copy_bytes;
-  return 2 * abi::sdma::cache_sync().size() + abi::sdma::fence(0, 0).size() +
+  return abi::sdma::hdp_flush().size() + 2 * abi::sdma::user_gcr(false).size() + abi::sdma::fence(0, 0).size() +
          copies * abi::sdma::linear_copy(0, 0, 1).size() +
          (wait ? abi::sdma::poll_memory(0, 0).size() : 0);
 }
@@ -44,7 +44,8 @@ constexpr size_t sdma_copy_dwords(size_t bytes, bool wait) {
 inline std::vector<uint32_t>
 sdma_copy_commands(uint64_t source, uint64_t destination, size_t bytes,
                    uint64_t signal, uint32_t generation,
-                   uint64_t wait_address = 0, uint32_t wait_value = 0) {
+                   uint64_t wait_address = 0, uint32_t wait_value = 0,
+                   bool copy_packet_version = false) {
   if (!bytes || bytes - 1 > UINT64_MAX - std::max(source, destination) ||
       !generation || bool(wait_address) != bool(wait_value))
     throw std::invalid_argument("invalid SDMA copy timeline");
@@ -55,16 +56,20 @@ sdma_copy_commands(uint64_t source, uint64_t destination, size_t bytes,
   };
   if (wait_address)
     append(abi::sdma::poll_memory(wait_address, wait_value));
-  append(abi::sdma::cache_sync());
+  append(abi::sdma::hdp_flush());
+  append(abi::sdma::user_gcr(true));
   for (size_t offset = 0; offset < bytes;) {
     const auto count =
         std::min<size_t>(bytes - offset, abi::sdma::max_copy_bytes);
+    (void)copy_packet_version; // User SDMA queues use ROCr's legacy linear form.
     append(abi::sdma::linear_copy(source + offset, destination + offset,
                                   uint32_t(count)));
     offset += count;
   }
-  append(abi::sdma::cache_sync());
-  append(abi::sdma::fence(signal, generation));
+  append(abi::sdma::user_gcr(false));
+  auto completion = abi::sdma::fence(signal, generation);
+  if (copy_packet_version) completion[0] |= 1u << 20; // GFX12 system-memory fence
+  append(completion);
   return result;
 }
 } // namespace uka::amd

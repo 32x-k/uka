@@ -19,8 +19,19 @@ constexpr bool allowed_metadata_target(std::string_view gfx, std::string_view ta
     return false;
 }
 
+constexpr bool supported_hidden_kernarg_kind(std::string_view kind) {
+    return kind == "hidden_block_count_x" || kind == "hidden_block_count_y" ||
+           kind == "hidden_block_count_z" || kind == "hidden_group_size_x" ||
+           kind == "hidden_group_size_y" || kind == "hidden_group_size_z" ||
+           kind == "hidden_remainder_x" || kind == "hidden_remainder_y" ||
+           kind == "hidden_remainder_z" || kind == "hidden_global_offset_x" ||
+           kind == "hidden_global_offset_y" || kind == "hidden_global_offset_z" ||
+           kind == "hidden_grid_dims" || kind == "hidden_dynamic_lds_size";
+}
+
 constexpr bool allowed_kernarg_kind(std::string_view kind) {
-    return kind == "by_value" || kind == "global_buffer";
+    return kind == "by_value" || kind == "global_buffer" ||
+           supported_hidden_kernarg_kind(kind);
 }
 
 // The loader must prove these predicates from validated ELF and metadata.

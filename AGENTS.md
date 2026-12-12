@@ -8,7 +8,7 @@
 - `Co-authored-by` trailers are **allowed and encouraged** whenever external code is quoted, adapted, or co-authored by another contributor.
 
 ## 2. No Machine-Local Absolute Paths in Tracked Files
-- Do **NOT** hardcode machine-local absolute paths (such as `/home/<user>/...` or `/path/to/work/...`) in any tracked source files, scripts, tests, or public documentation.
+- Do **NOT** hardcode machine-local absolute paths (such as `/home/<user>/...` or `/mnt/win/linux-work/...`) in any tracked source files, scripts, tests, or public documentation.
 - Use relative paths, environment variables (e.g., `UKA_MODEL_DIR`, `UKA_WORK_DIR`, `$HOME`), or generic placeholders (e.g., `/path/to/models/...`) instead.
 - Internal working specs and machine-local notes belong under `docs/internal/` (gitignored).
 

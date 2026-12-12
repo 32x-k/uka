@@ -1,5 +1,6 @@
 #include "engine_backend.hpp"
 #include "engine_internal.hpp"
+#include "engine_mix.hpp"
 #include "spec_rollback.hpp"
 #include "uka/env_flags.hpp"
 #include "uka/kernels.hpp"
@@ -34,6 +35,10 @@ void UkaEngine::destroy_verify_graphs() {
         if (gs.lm) { hipGraphExecDestroy(gs.lm); gs.lm = nullptr; }
         gs.ready = false;
         gs.lm_fused = false;
+    }
+    for (auto& g : rollback_graphs_) {
+        if (g.exec) hipGraphExecDestroy(g.exec);
+        g = {};
     }
 }
 
@@ -73,6 +78,8 @@ void UkaEngine::free_verify_scratch() {
     vb_routed_ids_ = nullptr;
     vb_routed_weights_ = vb_routed_down_ = nullptr;
     vb_router_ctr_ = nullptr;
+    vb_mix_k_stage_ = vb_mix_v_stage_ = nullptr;
+    vb_mix_gdn_beta_ = nullptr;
     gdn_state_snap_.clear();
     gdn_conv_snap_.clear();
     v_gdn_qkv_.clear();
@@ -88,6 +95,7 @@ void UkaEngine::free_verify_scratch() {
     v_qsa_rk_.clear();
     v_qsa_rv_.clear();
     v_idx_qk_.clear();
+    v_idx_k_compact_ = nullptr;
     v_idx_q16_ = nullptr;
     v_idx_scores_ = nullptr;
     v_idx_tiles_ = nullptr;
@@ -120,7 +128,17 @@ bool UkaEngine::init_verify_scratch(int graph_T, std::string& err) {
     const int n_exp    = geometry.experts();
     const int n_layers = static_cast<int>(cfg.block_count);
     const int max_T    = kMaxVerifyT;
-    const size_t max_pairs = size_t(max_T) * k_used;
+    const int input_rows = verify_route_capacity();
+    // Only the residual, PLE input, FFN input/output, injection and route
+    // tables span the bundle. Indexing and projection scratch stay local
+    // to a single chunk. DFlash requests also keep the one-chunk API.
+    const int dense_rows = mix_ ? kMixPrefillRows : max_T;
+    const size_t qsa_parts = mix_
+        ? size_t(kMixQsaRows) * kernels::kQsaDecodeSplits
+        : size_t(max_T) * kernels::kVerifyQsaSplits;
+    const size_t kv_stage_elems = size_t(std::min(max_seq_, kMixPrefillStagedContext)) *
+        cfg.head_count_kv * cfg.key_length;
+    const size_t max_pairs = size_t(input_rows) * k_used;
 
     hipSetDevice(rt_.primary().id);
     auto alloc_v = [&](auto*& p, size_t cnt) -> bool {
@@ -156,60 +174,64 @@ bool UkaEngine::init_verify_scratch(int graph_T, std::string& err) {
             if (!alloc_v(v_qsa_rk_[l], size_t(max_T) * cfg.head_count_kv * cfg.key_length) ||
                 !alloc_v(v_qsa_rv_[l], size_t(max_T) * cfg.head_count_kv * cfg.key_length) ||
                 (layers_[l].has_indexer &&
-                 !alloc_v(v_idx_qk_[l], size_t(max_T) * (cfg.indexer_head_count + 1) * cfg.indexer_key_length))) {
+                 !alloc_v(v_idx_qk_[l], size_t(dense_rows) * (cfg.indexer_head_count + 1) * cfg.indexer_key_length))) {
                 free_verify_scratch();
                 return false;
             }
         }
     }
 
-    if (!alloc_v(ple_hist_snap_, size_t(hc_dim) * 9) ||
-        !alloc_v(v_ple_norm_,    size_t(max_T) * hc_dim) ||
+    if ((twx_enabled_ && !alloc_v(v_idx_k_compact_, size_t(input_rows) * cfg.indexer_key_length)) ||
+        !alloc_v(ple_hist_snap_, size_t(hc_dim) * 9) ||
+        !alloc_v(v_ple_norm_,    size_t(dense_rows) * hc_dim) ||
         !alloc_v(v_R_out_,       size_t(max_T) * hc_dim) ||
-        !alloc_v(v_dflash_cap_,  size_t(max_T) * size_t(spec_tap_width(H))) ||
+        !alloc_v(v_dflash_cap_,  size_t(dense_rows) * size_t(spec_tap_width(H))) ||
         !alloc_v(mtp_R_chain_,   size_t(hc_dim)) ||
         !alloc_v(v_logits_,      size_t(max_T) * tok_.vocab_size()) ||
-        !alloc_v(vb_toks_,       max_T) ||
-        !alloc_v(vb_R_,          size_t(max_T) * hc_dim) ||
-        !alloc_v(vb_xn_,         size_t(max_T) * hc_dim) ||
-        !alloc_v(vb_lo_,         size_t(max_T) * hc_lr) ||
-        !alloc_v(vb_gate_hc_,    size_t(max_T) * hc_dim) ||
-        !alloc_v(vb_mixed_,      size_t(max_T) * H) ||
-        !alloc_v(vb_bout_,       size_t(max_T) * H) ||
-        !alloc_v(vb_inj_,        size_t(max_T) * hc) ||
-        !alloc_v(vb_qkv_,        size_t(max_T) * gdn_width_) ||
-        !alloc_v(vb_h_,          size_t(max_T) * gdn_width_) ||
-        !alloc_v(vb_z_,          size_t(max_T) * cfg.ssm_inner_size) ||
-        !alloc_v(vb_y_,          size_t(max_T) * cfg.ssm_inner_size) ||
-        !alloc_v(vb_alpha_,      size_t(max_T) * cfg.ssm_time_step_rank) ||
-        !alloc_v(vb_beta_,       size_t(max_T) * cfg.ssm_time_step_rank) ||
-        !alloc_v(vb_ggate_,      size_t(max_T) * cfg.ssm_time_step_rank) ||
-        !alloc_v(vb_qfull_,      size_t(max_T) * cfg.head_count * 2 * cfg.key_length) ||
-        !alloc_v(vb_qfp16_,      size_t(max_T) * cfg.head_count * cfg.key_length) ||
-        !alloc_v(vb_kraw_,       size_t(max_T) * cfg.head_count_kv * cfg.key_length) ||
-        !alloc_v(vb_vraw_,       size_t(max_T) * cfg.head_count_kv * cfg.value_length) ||
-        !alloc_v(vb_attn_,       size_t(max_T) * cfg.head_count * cfg.value_length) ||
-        !alloc_v(vb_qsa_part_o_, size_t(max_T) * kernels::kVerifyQsaSplits * cfg.head_count * cfg.value_length) ||
-        !alloc_v(vb_qsa_part_m_, size_t(max_T) * kernels::kVerifyQsaSplits * cfg.head_count) ||
-        !alloc_v(vb_qsa_part_l_, size_t(max_T) * kernels::kVerifyQsaSplits * cfg.head_count) ||
+        !alloc_v(vb_toks_,       input_rows) ||
+        !alloc_v(vb_R_,          size_t(input_rows) * hc_dim) ||
+        !alloc_v(vb_xn_,         size_t(dense_rows) * hc_dim) ||
+        !alloc_v(vb_lo_,         size_t(dense_rows) * hc_lr) ||
+        !alloc_v(vb_gate_hc_,    size_t(dense_rows) * hc_dim) ||
+        !alloc_v(vb_mixed_,      size_t(input_rows) * H) ||
+        !alloc_v(vb_bout_,       size_t(dense_rows) * H) ||
+        !alloc_v(vb_inj_,        size_t(input_rows) * hc) ||
+        !alloc_v(vb_qkv_,        size_t(dense_rows) * gdn_width_) ||
+        !alloc_v(vb_h_,          size_t(dense_rows) * gdn_width_) ||
+        !alloc_v(vb_z_,          size_t(dense_rows) * cfg.ssm_inner_size) ||
+        !alloc_v(vb_y_,          size_t(dense_rows) * cfg.ssm_inner_size) ||
+        !alloc_v(vb_alpha_,      size_t(dense_rows) * cfg.ssm_time_step_rank) ||
+        !alloc_v(vb_beta_,       size_t(dense_rows) * cfg.ssm_time_step_rank) ||
+        !alloc_v(vb_ggate_,      size_t(dense_rows) * cfg.ssm_time_step_rank) ||
+        !alloc_v(vb_qfull_,      size_t(dense_rows) * cfg.head_count * 2 * cfg.key_length) ||
+        !alloc_v(vb_qfp16_,      size_t(dense_rows) * cfg.head_count * cfg.key_length) ||
+        !alloc_v(vb_kraw_,       size_t(dense_rows) * cfg.head_count_kv * cfg.key_length) ||
+        !alloc_v(vb_vraw_,       size_t(dense_rows) * cfg.head_count_kv * cfg.value_length) ||
+        !alloc_v(vb_attn_,       size_t(dense_rows) * cfg.head_count * cfg.value_length) ||
+        !alloc_v(vb_qsa_part_o_, qsa_parts * cfg.head_count * cfg.value_length) ||
+        !alloc_v(vb_qsa_part_m_, qsa_parts * cfg.head_count) ||
+        !alloc_v(vb_qsa_part_l_, qsa_parts * cfg.head_count) ||
         !alloc_v(vb_xfp16_,      size_t(max_T) * H) ||
         !alloc_v(vb_xq8_1_,      size_t(max_T) * (H / 32)) ||
-        !alloc_v(vb_ple_emb_,    size_t(max_T) * H) ||
-        !alloc_v(vb_ple_key_,    size_t(max_T) * hc_dim) ||
-        !alloc_v(vb_ple_qry_,    size_t(max_T) * hc_dim) ||
-        !alloc_v(vb_ple_val_,    size_t(max_T) * H) ||
-        !alloc_v(vb_ple_g_,      size_t(max_T) * hc) ||
-        !alloc_v(vb_ple_gated_,  size_t(max_T) * hc_dim) ||
+        !alloc_v(vb_ple_emb_,    size_t(input_rows) * H) ||
+        !alloc_v(vb_ple_key_,    size_t(dense_rows) * hc_dim) ||
+        !alloc_v(vb_ple_qry_,    size_t(dense_rows) * hc_dim) ||
+        !alloc_v(vb_ple_val_,    size_t(dense_rows) * H) ||
+        !alloc_v(vb_ple_g_,      size_t(dense_rows) * hc) ||
+        !alloc_v(vb_ple_gated_,  size_t(dense_rows) * hc_dim) ||
         !alloc_v(vb_ple_norm_,   size_t(max_T) * hc_dim) ||
-        !alloc_v(vb_rlogits_,    size_t(max_T) * n_exp) ||
-        !alloc_v(vb_sh_g_,       size_t(max_T) * FFN) ||
-        !alloc_v(vb_sh_u_,       size_t(max_T) * FFN) ||
-        !alloc_v(vb_sh_out_,     size_t(max_T) * H) ||
-        !alloc_v(vb_hot_inter_,  max_pairs * FFN) ||
+        !alloc_v(vb_rlogits_,    size_t(dense_rows) * n_exp) ||
+        !alloc_v(vb_sh_g_,       size_t(dense_rows) * FFN) ||
+        !alloc_v(vb_sh_u_,       size_t(dense_rows) * FFN) ||
+        !alloc_v(vb_sh_out_,     size_t(input_rows) * H) ||
+        !alloc_v(vb_hot_inter_,  size_t(dense_rows) * k_used * FFN) ||
         !alloc_v(vb_hot_out_,    size_t(max_T) * H) ||
         !alloc_v(vb_hot_meta_,   1) ||
         !alloc_v(vb_gdn_ctr_,    size_t(cfg.ssm_time_step_rank)) ||
-        !alloc_v(vb_router_ctr_, 1)) {
+        !alloc_v(vb_router_ctr_, 1) ||
+        (mix_ && !alloc_v(vb_mix_gdn_beta_, size_t(dense_rows) * cfg.ssm_time_step_rank)) ||
+        (mix_ && kv_offload_ && (!alloc_v(vb_mix_k_stage_, kv_stage_elems) ||
+                                !alloc_v(vb_mix_v_stage_, kv_stage_elems)))) {
         free_verify_scratch();
         return false;
     }
@@ -237,18 +259,26 @@ bool UkaEngine::init_verify_scratch(int graph_T, std::string& err) {
     // Parity State Pool (UKA_NO_PARITY_POOL=1 -> legacy snapshot/restore). The
     // commit stream carries the async partial-accept replay, overlapped with
     // the next draft on the primary stream.
-    parity_pool_ = std::getenv("UKA_NO_PARITY_POOL") == nullptr;
+    parity_pool_ = !mix_ && std::getenv("UKA_NO_PARITY_POOL") == nullptr;
+    rollback_graph_off_ = std::getenv("UKA_NO_ROLLBACK_GRAPH") != nullptr;
     if (parity_pool_ && !gdn_commit_stream_) {
         if (hipStreamCreate(&gdn_commit_stream_) != hipSuccess) {
             gdn_commit_stream_ = nullptr;
             parity_pool_ = false;
         } else {
-            hipEventCreateWithFlags(&ev_gdn_commit_, hipEventDisableTiming);
-            hipEventCreateWithFlags(&ev_gdn_pre_,    hipEventDisableTiming);
+            if (!gpu_status(hipEventCreateWithFlags(&ev_gdn_commit_, hipEventDisableTiming), err) ||
+                !gpu_status(hipEventCreateWithFlags(&ev_gdn_pre_, hipEventDisableTiming), err)) {
+                free_verify_scratch();
+                return false;
+            }
         }
     }
 
-    if (!v_shared_.alloc(4 * 1024 * 1024, err)) { free_verify_scratch(); return false; }
+    // The original slab includes the small verify buffers. Account separately
+    // for the large PLE host batch and the per-layer MIX route table.
+    const size_t extra = mix_ ? size_t(input_rows) * H * sizeof(float) +
+        max_pairs * (n_layers + 2) * (sizeof(int32_t) + sizeof(float)) : 0;
+    if (!v_shared_.alloc(4 * 1024 * 1024 + extra, err)) { free_verify_scratch(); return false; }
     hipSetDevice(rt_.primary().id);
     hipHostGetDevicePointer(&vs_d0_, v_shared_.host_ptr, 0);
     if (rt_.has_helper()) {
@@ -286,12 +316,12 @@ bool UkaEngine::init_verify_scratch(int graph_T, std::string& err) {
     vs_ctok_      = static_cast<int32_t*>(ptake(max_pairs * sizeof(int32_t)));
     vs_cw_        = static_cast<float*>(ptake(max_pairs * sizeof(float)));
     vs_hot_meta_  = static_cast<VerifyHotMeta*>(ptake(sizeof(VerifyHotMeta)));
-    vs_ple_host_  = static_cast<float*>(ptake(size_t(kMaxVerifyT) * H * sizeof(float)));
+    vs_ple_host_  = static_cast<float*>(ptake(size_t(input_rows) * H * sizeof(float)));
     vs_preds_     = static_cast<int32_t*>(ptake(size_t(kMaxVerifyT) * sizeof(int32_t)));
     vs_pos0_      = static_cast<int32_t*>(ptake(sizeof(int32_t)));
     vs_path_      = static_cast<int32_t*>(ptake(size_t(kMaxVerifyT) * sizeof(int32_t)));
     vs_hs_out_    = static_cast<int32_t*>(ptake(64));
-    vs_posids_    = static_cast<int32_t*>(ptake(size_t(kMaxVerifyT) * sizeof(int32_t)));
+    vs_posids_    = static_cast<int32_t*>(ptake(size_t(input_rows) * sizeof(int32_t)));
     vs_commit_pos_ = static_cast<int32_t*>(ptake(size_t(kMaxVerifyT) * sizeof(int32_t)));
     vs_parent_    = static_cast<int32_t*>(ptake(size_t(kMaxVerifyT) * sizeof(int32_t)));
     vs_anc_path_  = static_cast<int32_t*>(ptake(size_t(kMaxVerifyT) * kMaxTreeNodes * sizeof(int32_t)));
@@ -321,10 +351,219 @@ bool UkaEngine::init_verify_scratch(int graph_T, std::string& err) {
     return true;
 }
 
+void UkaEngine::record_mix_verify_layer(int l, int T, hipStream_t ps, const SessionSlot& slot,
+                                        const int32_t* positions, int32_t* ids, float* weights, bool prefill, int offset) {
+    const auto& cfg = model_.config();
+    const ModelGeometry geometry(cfg);
+    const auto& lw = layers_[l];
+    const int H = geometry.hidden(), hc = geometry.hc_streams(), width = geometry.hc_width();
+    const int FFN = geometry.expert_hidden(), h_v = geometry.value_heads();
+    const int V = static_cast<int>(cfg.ssm_inner_size);
+    const float eps = cfg.rms_eps;
+    const int position = cur_pos_ + offset;
+    auto* residual = vb_R_ + size_t(offset) * width;
+    auto* mixed = vb_mixed_ + size_t(offset) * H;
+    auto* shared = vb_sh_out_ + size_t(offset) * H;
+    auto project_rows = [&](const DeviceTensor& w, const float* x, float* y, int N, int K) {
+        project_mix_verify_rows(w, x, y, T, N, K, ps, prefill);
+    };
+    auto pair = [&](const DeviceTensor& w0, const DeviceTensor& w1, const float* x,
+                    float* y0, float* y1, int n0, int n1) {
+        if (!project_pair(w0, w1, x, y0, y1, n0, n1, H, ps, T, prefill)) {
+            project_rows(w0, x, y0, n0, H);
+            project_rows(w1, x, y1, n1, H);
+        }
+    };
+    auto copy = [this, ps](float* dst, const float* src, size_t count) {
+        note_verify_copy(hipMemcpyAsync(dst, src, count * sizeof(float), hipMemcpyDeviceToDevice, ps));
+    };
+
+    if (lw.has_ple) {
+        pair(lw.ple_key, lw.ple_value, vb_ple_emb_ + size_t(offset) * H, vb_ple_key_, vb_ple_val_, width, H);
+        kernels::launch_ple_postops_batch(residual, vb_ple_key_, vb_ple_qry_, vb_ple_val_, vb_ple_g_,
+            vb_ple_gated_, v_ple_norm_, slot.ple_history, static_cast<const float*>(lw.ple_norm_key.ptr),
+            static_cast<const float*>(lw.ple_norm_query.ptr), static_cast<const float*>(lw.ple_norm_conv.ptr),
+            static_cast<const float*>(lw.ple_conv1d.ptr), T, H, hc, eps, ps);
+    }
+
+    record_mix_verify_hc(lw.hc_attn_norm, lw.hc_attn_down, lw.hc_attn_up, &lw.hc_attn_inject, T, ps, prefill, offset);
+    if (lw.is_qsa) {
+        const int heads = cfg.head_count, kv_heads = cfg.head_count_kv, hd = geometry.attention_head_dim();
+        const int q_cols = 2 * heads * hd, kv_cols = kv_heads * hd, out_cols = heads * hd;
+        if (!project_triple(lw.attn_k, lw.attn_v, lw.attn_q, mixed, vb_kraw_, vb_vraw_, vb_qfull_,
+                            kv_cols, kv_cols, q_cols, H, ps, T, prefill)) {
+            project_rows(lw.attn_k, mixed, vb_kraw_, kv_cols, H);
+            project_rows(lw.attn_v, mixed, vb_vraw_, kv_cols, H);
+            project_rows(lw.attn_q, mixed, vb_qfull_, q_cols, H);
+        }
+        const bool maintain_index = decode_index_enabled_ && lw.has_indexer && idx_k_cache_[l] &&
+            (twx_enabled_ || kv_offload_ || kv_fp16_index_env_enabled());
+        const bool batch_attention = prefill && !kv_int8_ && hd == 256;
+        const bool batch_rope = !kv_int8_ && (batch_attention || !maintain_index);
+        if (batch_rope) {
+            kernels::launch_qsa_k_norm_rope_append_batch_devpos(vb_kraw_, vb_vraw_,
+                static_cast<const float*>(lw.attn_k_norm.ptr), k_cache_[l], v_cache_[l],
+                T, kv_heads, hd, cfg.rope_dim, positions, max_seq_, cfg.rope_freq_base, eps, ps);
+            kernels::launch_qsa_q_norm_rope_batch_devpos(vb_qfull_,
+                static_cast<const float*>(lw.attn_q_norm.ptr), vb_qfp16_,
+                T, heads, hd, cfg.rope_dim, positions, cfg.rope_freq_base, eps, ps);
+        }
+        if (batch_attention) {
+            if (maintain_index) {
+                const int idx_cols = static_cast<int>(cfg.indexer_qk_width());
+                project_rows(lw.idx_q_proj, mixed, v_idx_qk_[l], idx_cols, H);
+                if (!twx_enabled_) {
+                    kernels::launch_qsa_prefill_pool_keys(v_idx_qk_[l] + 4 * 128,
+                        static_cast<const float*>(lw.idx_k_norm.ptr), idx_k_cache_[l],
+                        positions, T, idx_cols, cfg.rope_dim, cfg.rope_freq_base, eps, ps);
+                } else {
+                    const int qi = int((uint32_t(l) + 1) / cfg.full_attention_interval) - 1;
+                    for (int t = 0; t < T; ++t) {
+                        // Twindex consumes each partial FP16 pool immediately.
+                        kernels::launch_qsa_decode_pool_key(v_idx_qk_[l] + size_t(t) * idx_cols + 4 * 128,
+                            static_cast<const float*>(lw.idx_k_norm.ptr), idx_k_cache_[l],
+                            positions + t, cfg.rope_dim, cfg.rope_freq_base, eps, ps);
+                        kernels::launch_qsa_twx_append(idx_k_cache_[l], twx_mean_cache_[l], twx_code_cache_[l],
+                            d_twx_mean_ + size_t(qi) * 128, d_twx_proj_a_ + size_t(qi) * 64 * 128,
+                            0, 1, cfg.rope_freq_base, ps, positions + t);
+                    }
+                }
+            }
+            const __half* keys = k_cache_[l];
+            const __half* values = v_cache_[l];
+            int stride = max_seq_;
+            const int length = position + T;
+            if (vb_mix_k_stage_ && length <= kMixPrefillStagedContext) {
+                const size_t bytes = size_t(length) * hd * sizeof(__half);
+                const size_t pitch = size_t(max_seq_) * hd * sizeof(__half);
+                auto status = hipMemcpy2DAsync(vb_mix_k_stage_, bytes, keys, pitch, bytes, kv_heads,
+                                               hipMemcpyDeviceToDevice, ps);
+                if (status == hipSuccess)
+                    status = hipMemcpy2DAsync(vb_mix_v_stage_, bytes, values, pitch, bytes, kv_heads,
+                                              hipMemcpyDeviceToDevice, ps);
+                if (status == hipSuccess) {
+                    keys = vb_mix_k_stage_;
+                    values = vb_mix_v_stage_;
+                    stride = length;
+                } else {
+                    kvoff_error_ = status;
+                    return;
+                }
+            }
+            if (mix_->use_prefill_wmma() && T >= 16) {
+                kernels::launch_qsa_prefill_attn_gated(vb_qfp16_, vb_qfull_, keys, values,
+                    vb_attn_, T, heads, kv_heads, hd, position, stride, 1.0f / std::sqrt(float(hd)), ps);
+            } else {
+                // Reuse split-attention scratch on the same stream. Positions
+                // carry the absolute causal limit for each sub-batch.
+                for (int t = 0; t < T; t += kMixQsaRows) {
+                    kernels::launch_qsa_prefill_decode_order(vb_qfp16_ + size_t(t) * out_cols,
+                        vb_qfull_ + size_t(t) * q_cols, keys, values, vb_qsa_part_o_, vb_qsa_part_m_,
+                        vb_qsa_part_l_, vb_attn_ + size_t(t) * out_cols, std::min(kMixQsaRows, T - t),
+                        heads, kv_heads, hd, positions + t, stride, 1.0f / std::sqrt(float(hd)), ps);
+                }
+            }
+        } else {
+            for (int t = 0; t < T; ++t) {
+                auto* out = vb_attn_ + size_t(t) * out_cols;
+                auto* query = vb_qfull_ + size_t(t) * q_cols;
+                if (batch_rope) {
+                    kernels::launch_qsa_decode_attn_gated(vb_qfp16_ + size_t(t) * out_cols, query,
+                        k_cache_[l], v_cache_[l], d_qsa_part_o_, d_qsa_part_m_, d_qsa_part_l_, out,
+                        heads, kv_heads, hd, positions + t, max_seq_, 1.0f / std::sqrt(float(hd)), ps);
+                } else {
+                    const AttentionInputs inputs{mixed + size_t(t) * H, query,
+                        vb_kraw_ + size_t(t) * kv_cols, vb_vraw_ + size_t(t) * kv_cols, nullptr};
+                    record_attention(l, ps, false, false, &slot, positions + t, &inputs, true);
+                    copy(out, d_attn_out_, out_cols);
+                }
+            }
+        }
+        project_rows(lw.attn_output, vb_attn_, vb_bout_, H, out_cols);
+    } else {
+        auto* qkv = prefill ? vb_qkv_ : v_gdn_qkv_[l];
+        auto* beta = prefill ? vb_beta_ : v_gdn_beta_[l];
+        auto* gate = prefill ? vb_ggate_ : v_gdn_gate_[l];
+        pair(lw.attn_qkv, lw.attn_gate, mixed, qkv, vb_z_, gdn_width_, V);
+        const bool float_ab = lw.ssm_alpha.type == TensorType::F32 && lw.ssm_beta.type == TensorType::F32;
+        const int S = cfg.ssm_state_size, h_k = geometry.key_heads();
+        const bool grouped_heads = S == 128 && h_k > 0 && h_v % h_k == 0 &&
+            gdn_width_ == (2 * h_k + h_v) * S;
+        const bool fused_step = grouped_heads &&
+            lw.ssm_alpha.type == TensorType::MIX1 && lw.ssm_beta.type == TensorType::MIX1;
+        const bool chunked_step = prefill && grouped_heads && (float_ab || fused_step);
+        const auto* bias = static_cast<const float*>(lw.ssm_dt_bias.ptr);
+        const auto* decay = static_cast<const float*>(lw.ssm_a.ptr);
+        if (float_ab && !chunked_step) {
+            kernels::launch_gdn_fused_ab_gate_batch(static_cast<const float*>(lw.ssm_alpha.ptr),
+                static_cast<const float*>(lw.ssm_beta.ptr), bias, decay, mixed,
+                beta, gate, h_v, H, T, ps);
+        } else if (!float_ab) {
+            pair(lw.ssm_alpha, lw.ssm_beta, mixed, vb_alpha_, vb_beta_, h_v, h_v);
+            if (!fused_step) {
+                kernels::launch_gdn_chunk_alpha_beta_gate(vb_alpha_, bias, decay, vb_beta_,
+                    gate, T, h_v, ps);
+                if (!prefill) copy(beta, vb_beta_, size_t(T) * h_v);
+            }
+        }
+        if (chunked_step) {
+            // Keep decode's convolution contraction and contiguous Q/K head groups.
+            auto& state = slot.layers[l];
+            const int qk = h_k * S;
+            auto* beta_out = float_ab ? beta : vb_mix_gdn_beta_;
+            kernels::launch_gdn_verify_prep(state.gdn_conv, state.gdn_conv, qkv,
+                static_cast<const float*>(lw.ssm_conv1d.ptr), nullptr, vb_h_, nullptr,
+                float_ab ? nullptr : vb_alpha_, float_ab ? nullptr : vb_beta_,
+                float_ab ? static_cast<const float*>(lw.ssm_alpha.ptr) : nullptr,
+                float_ab ? static_cast<const float*>(lw.ssm_beta.ptr) : nullptr,
+                mixed, H, bias, decay, gate, beta_out, vb_gdn_ctr_,
+                T, gdn_width_, h_k, h_v, eps, true, ps);
+            kernels::launch_gdn_verify_step_norm(state.gdn_state, state.gdn_state,
+                vb_h_, vb_h_ + qk, vb_h_ + 2 * qk, gdn_width_, h_k,
+                gate, beta_out, vb_z_, static_cast<const float*>(lw.ssm_norm.ptr),
+                vb_y_, vb_gdn_ctr_, T, h_v, S, eps, ps, h_v / h_k);
+        } else {
+            // GDN is recurrent. Keep the single-token update and archive the same
+            // packed convolution rows used by partial-accept rollback.
+            for (int t = 0; t < T; ++t) {
+                const size_t off = size_t(t) * h_v;
+                const AttentionInputs inputs{mixed + size_t(t) * H,
+                    qkv + size_t(t) * gdn_width_, vb_z_ + size_t(t) * V, nullptr, nullptr,
+                    (fused_step ? vb_alpha_ : gate) + off,
+                    (fused_step ? vb_beta_ : beta) + off};
+                record_attention(l, ps, false, false, &slot, positions + t, &inputs, true);
+                copy(vb_y_ + size_t(t) * V, d_y_, V);
+                if (!prefill) {
+                    copy(v_gdn_h_[l] + size_t(t) * gdn_width_, d_h_, gdn_width_);
+                    if (fused_step) {
+                        copy(gate + off, d_gdn_gate_, h_v);
+                        copy(beta + off, d_beta_, h_v);
+                    }
+                }
+            }
+        }
+        project_rows(lw.ssm_out, vb_y_, vb_bout_, H, V);
+    }
+    kernels::launch_gr_write_batch(residual, vb_bout_, vb_inj_ + size_t(offset) * hc, T, H, hc, ps);
+
+    record_mix_verify_hc(lw.hc_ffn_norm, lw.hc_ffn_down, lw.hc_ffn_up, &lw.hc_ffn_inject, T, ps, prefill, offset);
+    const int experts = geometry.experts();
+    if (!prefill || !project_triple(lw.ffn_gate_inp, lw.ffn_gate_shexp, lw.ffn_up_shexp,
+                                    mixed, vb_rlogits_, vb_sh_g_, vb_sh_u_, experts, FFN, FFN, H, ps, T, true)) {
+        project_rows(lw.ffn_gate_inp, mixed, vb_rlogits_, experts, H);
+        pair(lw.ffn_gate_shexp, lw.ffn_up_shexp, mixed, vb_sh_g_, vb_sh_u_, FFN, FFN);
+    }
+    kernels::launch_router_top10_batch(vb_rlogits_, ids, weights, T, experts, geometry.experts_per_token(), ps);
+    kernels::launch_swiglu(vb_sh_g_, vb_sh_u_, vb_sh_g_, T * FFN, ps);
+    project_rows(lw.ffn_down_shexp, vb_sh_g_, shared, H, FFN);
+    kernels::launch_shared_gate_scale_batch(mixed, static_cast<const float*>(lw.ffn_gate_inp_shexp.ptr),
+                                           shared, T, H, ps);
+}
+
 // parity < 0: legacy in-place GDN updates on slot 0 (UKA_NO_PARITY_POOL).
 // parity 0/1: Parity State Pool — reads the committed base pool[parity] and
 // writes pool[parity ^ 1] (captured pointers differ per parity variant).
-void UkaEngine::record_verify_layer_decode_order(int l, int T, hipStream_t ps, int parity) {
+void UkaEngine::record_verify_layer_decode_order(int l, int T, hipStream_t ps, int parity, bool prefill) {
     const auto& cfg = model_.config();
     const ModelGeometry geometry(cfg);
     const auto& lw = layers_[l];
@@ -333,8 +572,8 @@ void UkaEngine::record_verify_layer_decode_order(int l, int T, hipStream_t ps, i
     const int hc_dim = geometry.hc_width();
     const int k = geometry.experts_per_token();
     const int h_v = geometry.value_heads();
-    auto copy = [ps](auto* dst, const auto* src, size_t count) {
-        hipMemcpyAsync(dst, src, count * sizeof(*src), hipMemcpyDeviceToDevice, ps);
+    auto copy = [this, ps](auto* dst, const auto* src, size_t count) {
+        note_verify_copy(hipMemcpyAsync(dst, src, count * sizeof(*src), hipMemcpyDeviceToDevice, ps));
     };
     auto mapped = [&](auto* ptr) {
         const size_t off = reinterpret_cast<uintptr_t>(ptr) - reinterpret_cast<uintptr_t>(v_shared_.host_ptr);
@@ -357,49 +596,89 @@ void UkaEngine::record_verify_layer_decode_order(int l, int T, hipStream_t ps, i
                  conv_size);
         }
     }
-    const size_t route_base = size_t(l) * kMaxVerifyT * k;
+    const size_t route_base = size_t(l) * verify_route_capacity() * k;
     auto* router_ids = vs_verify_router_ids_ + route_base;
     auto* router_weights = vs_verify_router_weights_ + route_base;
     const bool grouped = vb_routed_groups_ && T > 1 && T <= kernels::RoutedMoeGroups::max_rows &&
         kernels::supports_grouped_routed_moe(
             lw.exp_gate_type, lw.exp_up_type, lw.exp_down_type,
             H, cfg.expert_ffn_length, k, cfg.expert_count);
-    for (int t = 0; t < T; ++t) {
-        const size_t off = size_t(t) * H;
-        record_layer_pre(l, ps, false, false, &slot, mapped(vs_posids_) + t,
-                         vb_R_ + size_t(t) * hc_dim, vb_ple_emb_ + off, nullptr, true);
-                if (lw.has_ple) {
-            copy(v_ple_norm_ + size_t(t) * hc_dim, d_ple_norm_, hc_dim);
-                    }
-        if (!lw.is_qsa) {
-            copy(v_gdn_qkv_[l] + size_t(t) * gdn_width_, d_qkv_, gdn_width_);
-            copy(v_gdn_h_[l] + size_t(t) * gdn_width_, d_h_, gdn_width_);
-            copy(v_gdn_gate_[l] + size_t(t) * h_v, d_gdn_gate_, h_v);
-            copy(v_gdn_beta_[l] + size_t(t) * h_v, d_beta_, h_v);
-                    }
-        record_layer_shared(l, ps);
-                copy(vb_sh_out_ + off, d_sh_out_, H);
-        copy(vb_inj_ + size_t(t) * hc, d_inject_, hc);
-        copy(vb_xq8_1_ + off / 32, d_x_q8_1_, H / 32);
-        if (lw.exp_gate_type != TensorType::Q4_K || lw.exp_up_type != TensorType::Q4_K) {
-            copy(vb_xfp16_ + off, d_x_fp16_, H);
+    const bool mix_prefill = prefill && mix_ && T > 1 && !std::getenv("UKA_BATCH_SERIAL");
+    // K=1 MTP also fits the exact small-batch projections. GDN and PLE
+    // still advance in token order and archive each row for rollback.
+    if (mix_prefill || (mix_ && !prefill && T >= 2 && T <= 8 && !std::getenv("UKA_BATCH_SERIAL"))) {
+        if (lw.is_qsa && kv_int8_) {
+            auto& state = slot.layers[l];
+            state.key = k_cache_q8_[l];
+            state.value = v_cache_q8_[l];
+            state.key_scale = k_scale_q8_[l];
+            state.value_scale = v_scale_q8_[l];
+            state.index = idx_k_cache_[l];
         }
-        if (grouped) {
-            copy(vb_routed_ids_ + size_t(t) * k, d_router_ids_, k);
-            copy(vb_routed_weights_ + size_t(t) * k, d_router_w_, k);
-        } else {
-            hipMemcpyAsync(router_ids + size_t(t) * k, d_router_ids_, size_t(k) * sizeof(int32_t),
-                           hipMemcpyDeviceToHost, ps);
-            hipMemcpyAsync(router_weights + size_t(t) * k, d_router_w_, size_t(k) * sizeof(float),
-                           hipMemcpyDeviceToHost, ps);
+        // QSA, GDN and PLE still advance one original chunk at a time.
+        // Only the independent FFN routes are pooled across these chunks.
+        for (int off = 0; off < T; off += kMixPrefillRows) {
+            record_mix_verify_layer(l, std::min(kMixPrefillRows, T - off), ps, slot,
+                                    mapped(vs_posids_) + off, mapped(router_ids) + off * k,
+                                    mapped(router_weights) + off * k, mix_prefill, off);
+            if (mix_prefill && kvoff_error_ != hipSuccess) return;
         }
+    } else {
+        for (int t = 0; t < T; ++t) {
+            const size_t off = size_t(t) * H;
+            record_layer_pre(l, ps, false, false, &slot, mapped(vs_posids_) + t,
+                             vb_R_ + size_t(t) * hc_dim, vb_ple_emb_ + off, nullptr, true);
+            if (!prefill && lw.has_ple) {
+                copy(v_ple_norm_ + size_t(t) * hc_dim, d_ple_norm_, hc_dim);
+            }
+            if (!prefill && !lw.is_qsa) {
+                copy(v_gdn_qkv_[l] + size_t(t) * gdn_width_, d_qkv_, gdn_width_);
+                copy(v_gdn_h_[l] + size_t(t) * gdn_width_, d_h_, gdn_width_);
+                copy(v_gdn_gate_[l] + size_t(t) * h_v, d_gdn_gate_, h_v);
+                copy(v_gdn_beta_[l] + size_t(t) * h_v, d_beta_, h_v);
+            }
+            record_layer_shared(l, ps);
+            copy(vb_sh_out_ + off, d_sh_out_, H);
+            copy(vb_inj_ + size_t(t) * hc, d_inject_, hc);
+            if (mix_) {
+                copy(vb_mixed_ + off, d_mixed_, H);
+                note_verify_copy(hipMemcpyAsync(router_ids + size_t(t) * k, d_router_ids_, size_t(k) * sizeof(int32_t),
+                               hipMemcpyDeviceToHost, ps));
+                note_verify_copy(hipMemcpyAsync(router_weights + size_t(t) * k, d_router_w_, size_t(k) * sizeof(float),
+                               hipMemcpyDeviceToHost, ps));
+                continue;
+            }
+            copy(vb_xq8_1_ + off / 32, d_x_q8_1_, H / 32);
+            if (lw.exp_gate_type != TensorType::Q4_K || lw.exp_up_type != TensorType::Q4_K) {
+                copy(vb_xfp16_ + off, d_x_fp16_, H);
+            }
+            if (grouped) {
+                copy(vb_routed_ids_ + size_t(t) * k, d_router_ids_, k);
+                copy(vb_routed_weights_ + size_t(t) * k, d_router_w_, k);
+            } else {
+                note_verify_copy(hipMemcpyAsync(router_ids + size_t(t) * k, d_router_ids_, size_t(k) * sizeof(int32_t),
+                               hipMemcpyDeviceToHost, ps));
+                note_verify_copy(hipMemcpyAsync(router_weights + size_t(t) * k, d_router_w_, size_t(k) * sizeof(float),
+                               hipMemcpyDeviceToHost, ps));
+            }
+        }
+    }
+    if (mix_) {
+        record_mix_experts(l, vb_mixed_, mapped(router_ids), mapped(router_weights), vb_sh_out_, T, ps, mix_prefill);
+        kernels::launch_gr_write_batch(vb_R_, vb_sh_out_, vb_inj_, T, H, hc, ps);
+        if (dflash2_.is_loaded()) {
+            const int tap = dflash2_.tap_slot_for_layer(l);
+            if (tap >= 0)
+                kernels::launch_dflash2_stream_mean(vb_R_, v_dflash_cap_, T, H, tap, spec_tap_count(), ps);
+        }
+        return;
     }
     auto* hot_out = reinterpret_cast<__half*>(vb_hot_out_);
     if (grouped) {
-        hipMemcpyAsync(router_ids, vb_routed_ids_, size_t(T) * k * sizeof(int32_t),
-                       hipMemcpyDeviceToHost, ps);
-        hipMemcpyAsync(router_weights, vb_routed_weights_, size_t(T) * k * sizeof(float),
-                       hipMemcpyDeviceToHost, ps);
+        note_verify_copy(hipMemcpyAsync(router_ids, vb_routed_ids_, size_t(T) * k * sizeof(int32_t),
+                       hipMemcpyDeviceToHost, ps));
+        note_verify_copy(hipMemcpyAsync(router_weights, vb_routed_weights_, size_t(T) * k * sizeof(float),
+                       hipMemcpyDeviceToHost, ps));
         kernels::launch_grouped_routed_moe(
             lw.exp_gate_type, lw.exp_up_type, lw.exp_down_type,
             lw.hot_gate_vram, lw.hot_up_vram, lw.hot_down_vram,
@@ -451,7 +730,7 @@ void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps, int parity
             static_cast<const float*>(lw.ple_norm_conv.ptr),
             static_cast<const float*>(lw.ple_conv1d.ptr),
             T, H, hc, eps, ps);
-        hipMemcpyAsync(v_ple_norm_, vb_ple_norm_, size_t(T) * hc_dim * sizeof(float), hipMemcpyDeviceToDevice, ps);
+        note_verify_copy(hipMemcpyAsync(v_ple_norm_, vb_ple_norm_, size_t(T) * hc_dim * sizeof(float), hipMemcpyDeviceToDevice, ps));
     }
 
     const bool fused_t = (T == 2 || T == 3 || T == 4 || T == 6 || T == 8);
@@ -500,6 +779,26 @@ void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps, int parity
                                                                 to_d0(vs_pos0_), max_seq_, cfg.rope_freq_base, eps, ps);
             kernels::launch_qsa_q_norm_rope_batch_devpos(vb_qfull_, static_cast<const float*>(lw.attn_q_norm.ptr), vb_qfp16_,
                                                          T, n_head, hd, static_cast<int>(cfg.rope_dim), to_d0(vs_pos0_), cfg.rope_freq_base, eps, ps);
+            if (verify_prefill_batch_ && (twx_enabled_ || kv_offload_ || kv_fp16_index_env_enabled()) &&
+                lw.has_indexer && idx_k_cache_[l] && v_idx_qk_[l]) {
+                const int idx_hd = static_cast<int>(cfg.indexer_key_length);
+                const int idx_nh = static_cast<int>(cfg.indexer_head_count);
+                project_dense_rows(lw.idx_q_proj, vb_mixed_, v_idx_qk_[l], T,
+                                   static_cast<int>(cfg.indexer_qk_width()), H, ps);
+                note_verify_copy(hipMemcpy2DAsync(v_idx_k_compact_, size_t(idx_hd) * 4,
+                                 v_idx_qk_[l] + idx_nh * idx_hd,
+                                 size_t(idx_nh + 1) * idx_hd * 4,
+                                 size_t(idx_hd) * 4, T, hipMemcpyDeviceToDevice, ps));
+                kernels::launch_qsa_idx_k_norm_rope_pool_batch(
+                    v_idx_k_compact_, static_cast<const float*>(lw.idx_k_norm.ptr), idx_k_cache_[l],
+                    T, idx_hd, static_cast<int>(cfg.rope_dim), cur_pos_, cfg.rope_freq_base, eps, ps);
+                if (twx_enabled_) {
+                    const int qi = int((uint32_t(l) + 1) / cfg.full_attention_interval) - 1;
+                    kernels::launch_qsa_twx_append(idx_k_cache_[l], twx_mean_cache_[l], twx_code_cache_[l],
+                        d_twx_mean_ + size_t(qi) * 128, d_twx_proj_a_ + size_t(qi) * 64 * 128,
+                        cur_pos_ >> 2, (T + 3) / 4, cfg.rope_freq_base, ps);
+                }
+            }
             kernels::launch_qsa_verify_attn_gated_splitk_devpos(vb_qfp16_, vb_qfull_, k_cache_[l], v_cache_[l],
                                                                 vb_qsa_part_o_, vb_qsa_part_m_, vb_qsa_part_l_, vb_attn_,
                                                                 T, n_head, n_kv, hd, to_d0(vs_pos0_), max_seq_, 1.0f / std::sqrt(float(hd)), ps);
@@ -544,16 +843,16 @@ void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps, int parity
                                                  static_cast<const float*>(lw.ssm_norm.ptr), vb_y_,
                                                  vb_gdn_ctr_, T, h_v, S, eps, ps);
         } else {
-            hipMemcpyAsync(v_gdn_qkv_[l], vb_qkv_, size_t(T) * gdn_width_ * sizeof(float), hipMemcpyDeviceToDevice, ps);
+            note_verify_copy(hipMemcpyAsync(v_gdn_qkv_[l], vb_qkv_, size_t(T) * gdn_width_ * sizeof(float), hipMemcpyDeviceToDevice, ps));
             kernels::launch_gdn_chunk_conv_silu_l2(cv_in, cv_out, vb_qkv_, static_cast<const float*>(lw.ssm_conv1d.ptr),
                                                    vb_h_, T, gdn_width_, h_k, S, eps, ps);
-            hipMemcpyAsync(v_gdn_h_[l], vb_h_, size_t(T) * gdn_width_ * sizeof(float), hipMemcpyDeviceToDevice, ps);
+            note_verify_copy(hipMemcpyAsync(v_gdn_h_[l], vb_h_, size_t(T) * gdn_width_ * sizeof(float), hipMemcpyDeviceToDevice, ps));
             project_dense_rows(lw.ssm_alpha, vb_mixed_, vb_alpha_, T, h_v,   H, ps);
             project_dense_rows(lw.ssm_beta, vb_mixed_, vb_beta_,  T, h_v,   H, ps);
             kernels::launch_gdn_chunk_alpha_beta_gate(vb_alpha_, static_cast<const float*>(lw.ssm_dt_bias.ptr),
                                                       static_cast<const float*>(lw.ssm_a.ptr), vb_beta_, vb_ggate_, T, h_v, ps);
-            hipMemcpyAsync(v_gdn_gate_[l], vb_ggate_, size_t(T) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps);
-            hipMemcpyAsync(v_gdn_beta_[l], vb_beta_,  size_t(T) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps);
+            note_verify_copy(hipMemcpyAsync(v_gdn_gate_[l], vb_ggate_, size_t(T) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps));
+            note_verify_copy(hipMemcpyAsync(v_gdn_beta_[l], vb_beta_,  size_t(T) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps));
             kernels::launch_gdn_chunk_step_out_norm(st_in, st_out, vb_h_, vb_ggate_, vb_beta_, vb_z_,
                                                     static_cast<const float*>(lw.ssm_norm.ptr), vb_y_,
                                                     T, gdn_width_, h_k, h_v, S, eps, ps);
@@ -580,10 +879,10 @@ void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps, int parity
     project_dense_rows(lw.ffn_gate_inp, vb_mixed_, vb_rlogits_, T, n_exp, H, ps);
     kernels::launch_router_top10_batch(vb_rlogits_, to_d0(vs_rids_), to_d0(vs_rw_), T, n_exp, k_used, ps);
     kernels::launch_quantize_q8_1(vb_mixed_, vb_xq8_1_, T * H, ps);
-    hipMemcpyAsync(vs_x_q8_1_, vb_xq8_1_, size_t(T) * (H / 32) * sizeof(BlockQ8_1), hipMemcpyDeviceToHost, ps);
+    note_verify_copy(hipMemcpyAsync(vs_x_q8_1_, vb_xq8_1_, size_t(T) * (H / 32) * sizeof(BlockQ8_1), hipMemcpyDeviceToHost, ps));
     if (lw.exp_gate_type != TensorType::Q4_K || lw.exp_up_type != TensorType::Q4_K) {
         kernels::launch_f32_to_fp16_batch(vb_mixed_, vb_xfp16_, T * H, ps);
-        hipMemcpyAsync(vs_x_fp16_, vb_xfp16_, size_t(T) * H * sizeof(__half), hipMemcpyDeviceToHost, ps);
+        note_verify_copy(hipMemcpyAsync(vs_x_fp16_, vb_xfp16_, size_t(T) * H * sizeof(__half), hipMemcpyDeviceToHost, ps));
     }
 }
 
@@ -621,6 +920,7 @@ void UkaEngine::build_verify_graphs(int T) {
         for (int l = 0; l < pre_graph_count; ++l) {
             hipGraph_t g = nullptr;
             if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) != hipSuccess) { fail_cleanup(); return; }
+            verify_copy_error_ = hipSuccess;
             if (decode_order) {
                 for (int layer = 0; layer < n_layers; ++layer) {
                     record_verify_layer_decode_order(layer, T, ps, cap_par);
@@ -629,7 +929,8 @@ void UkaEngine::build_verify_graphs(int T) {
                 record_verify_layer_pre(l, T, ps, cap_par);
             }
             if (hipStreamEndCapture(ps, &g) != hipSuccess || !g) { fail_cleanup(); return; }
-            if (hipGraphInstantiate(&gs.pre[p][l], g, nullptr, nullptr, 0) != hipSuccess) {
+            if (verify_copy_error_ != hipSuccess ||
+                hipGraphInstantiate(&gs.pre[p][l], g, nullptr, nullptr, 0) != hipSuccess) {
                 hipGraphDestroy(g); fail_cleanup(); return;
             }
             upload_graph_exec(gs.pre[p][l], ps);
@@ -651,7 +952,8 @@ void UkaEngine::build_verify_graphs(int T) {
     if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) != hipSuccess) { fail_cleanup(); return; }
     record_verify_lm(T, ps);
     if (hipStreamEndCapture(ps, &lg) != hipSuccess || !lg) { fail_cleanup(); return; }
-    if (hipGraphInstantiate(&gs.lm, lg, nullptr, nullptr, 0) != hipSuccess) {
+    if (verify_copy_error_ != hipSuccess ||
+        hipGraphInstantiate(&gs.lm, lg, nullptr, nullptr, 0) != hipSuccess) {
         hipGraphDestroy(lg); fail_cleanup(); return;
     }
     upload_graph_exec(gs.lm, ps);
@@ -660,12 +962,15 @@ void UkaEngine::build_verify_graphs(int T) {
     gs.ready = true;
 }
 
-bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vector<int32_t>& out_preds, std::string& err) {
+bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vector<int32_t>& out_preds,
+                                    std::string& err, bool prefill, bool output) {
+    if (!require_valid_state(err)) return false;
     const int T = static_cast<int>(toks.size());
-    if (T <= 0 || T > kMaxVerifyT || !verify_ready_) {
+    if (T <= 0 || T > (prefill ? verify_route_capacity() : kMaxVerifyT) || !verify_ready_) {
         err = "Invalid verify batch size";
         return false;
     }
+    verify_copy_error_ = hipSuccess;
     if (exl3_) return verify_tokens_batch_exl3(toks, out_preds, err);
 
     const auto& cfg = model_.config();
@@ -678,7 +983,7 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
     const int n_exp    = geometry.experts();
     const int n_layers = static_cast<int>(cfg.block_count);
     const bool decode_order = use_gguf_decode_order();
-    const bool use_vg = v_graphs_[T].ready &&
+    const bool use_vg = !prefill && v_graphs_[T].ready &&
         (v_graphs_[T].sh[0].empty() == decode_order);
     const int vpar     = parity_pool_ ? gdn_parity_ : 0;
 
@@ -687,10 +992,13 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
     hipStream_t hs = rt_.helper_stream();
     // Order behind any in-flight async partial-accept replay: it reads the slot
     // this verify now writes (new scratch = old base) and produces the new base.
-    gdn_commit_wait(ps);
+    if (!gdn_commit_wait(ps, err)) return false;
 
-    // Batched verification writes KV without maintaining pooled index keys.
-    decode_index_valid_ = false;
+    // Speculative verification writes KV without rollback-safe pooled index keys.
+    // MIX prefill is fully accepted, so Twindex index maintenance keeps the cache valid there.
+    verify_prefill_batch_ = prefill;
+    if (!(prefill && (twx_enabled_ || kv_offload_ || kv_fp16_index_env_enabled())))
+        decode_index_valid_ = false;
     *vs_pos0_ = cur_pos_;
     if (decode_order) {
         for (int t = 0; t < T; ++t) vs_posids_[t] = cur_pos_ + t;
@@ -699,19 +1007,19 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
     // Snapshot GDN + PLE recurrent states before mutating (D2D at 640 GB/s = ~0.18 ms!)
     // With the Parity State Pool on, verify reads the immutable base slot and
     // writes the other slot — no per-step GDN snapshots at all (108 MiB saved).
-    if (!parity_pool_) {
+    if (!prefill && !parity_pool_) {
         for (int l = 0; l < n_layers; ++l) {
             if (!layers_[l].is_qsa) {
-                hipMemcpyAsync(gdn_state_snap_[l], gdn_state_[l],
+                if (!gpu_status(hipMemcpyAsync(gdn_state_snap_[l], gdn_state_[l],
                                size_t(cfg.ssm_state_size) * cfg.ssm_time_step_rank * cfg.ssm_state_size * sizeof(float),
-                               hipMemcpyDeviceToDevice, ps);
-                hipMemcpyAsync(gdn_conv_snap_[l], gdn_conv_state_[l],
+                               hipMemcpyDeviceToDevice, ps), err)) return false;
+                if (!gpu_status(hipMemcpyAsync(gdn_conv_snap_[l], gdn_conv_state_[l],
                                size_t(gdn_width_) * (cfg.ssm_conv_kernel - 1) * sizeof(float),
-                               hipMemcpyDeviceToDevice, ps);
+                               hipMemcpyDeviceToDevice, ps), err)) return false;
             }
         }
     }
-    hipMemcpyAsync(ple_hist_snap_, ple_hist_dev_, size_t(hc_dim) * 9 * sizeof(float), hipMemcpyDeviceToDevice, ps);
+    if (!prefill && !gpu_status(hipMemcpyAsync(ple_hist_snap_, ple_hist_dev_, size_t(hc_dim) * 9 * sizeof(float), hipMemcpyDeviceToDevice, ps), err)) return false;
 
     auto to_d0 = [&](auto* hp) {
         auto off = reinterpret_cast<uintptr_t>(hp) - reinterpret_cast<uintptr_t>(v_shared_.host_ptr);
@@ -723,9 +1031,12 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
     };
 
     if (!compute_ple_batch(std::span(toks).first(T), vs_ple_host_, err)) return false;
-    hipMemcpyAsync(vb_ple_emb_, vs_ple_host_, size_t(T) * H * sizeof(float), hipMemcpyHostToDevice, ps);
-    hipMemcpyAsync(vb_toks_, toks.data(), size_t(T) * sizeof(int32_t), hipMemcpyHostToDevice, ps);
-    if (w_token_embd_.type == TensorType::Q5_K) {
+    if (!cfg.disable_ple)
+        if (!gpu_status(hipMemcpyAsync(vb_ple_emb_, vs_ple_host_, size_t(T) * H * sizeof(float), hipMemcpyHostToDevice, ps), err)) return false;
+    if (!gpu_status(hipMemcpyAsync(vb_toks_, toks.data(), size_t(T) * sizeof(int32_t), hipMemcpyHostToDevice, ps), err)) return false;
+    if (mix_) {
+        embed_mix(vb_toks_, 0, vb_R_, T, ps);
+    } else if (w_token_embd_.type == TensorType::Q5_K) {
         kernels::launch_embed_q5_k_to_hc_batch(w_token_embd_.ptr, vb_toks_, vb_R_, T, H, hc, ps);
     } else {
         kernels::launch_embed_q8_0_to_hc_batch(w_token_embd_.ptr, vb_toks_, vb_R_, T, H, hc, ps);
@@ -756,19 +1067,22 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
         }
     };
     if (decode_order && use_vg &&
-        !exl3_status(hipGraphLaunch(v_graphs_[T].pre[vpar][0], ps), err)) return false;
+        !gpu_status(hipGraphLaunch(v_graphs_[T].pre[vpar][0], ps), err)) return false;
     for (int l = 0; l < n_layers && !(decode_order && use_vg); ++l) {
         if (decode_order) {
-            record_verify_layer_decode_order(l, T, ps, parity_pool_ ? gdn_parity_ : -1);
+            record_verify_layer_decode_order(l, T, ps, parity_pool_ ? gdn_parity_ : -1, prefill);
+            if (!gpu_status(verify_copy_error_, err)) return false;
+            if (prefill && !gpu_status(kvoff_error_, err)) return false;
             continue;
         }
         const auto& lw = layers_[l];
         if (use_vg) {
-            hipGraphLaunch(v_graphs_[T].pre[vpar][l], ps);
+            if (!gpu_status(hipGraphLaunch(v_graphs_[T].pre[vpar][l], ps), err)) return false;
         } else {
             record_verify_layer_pre(l, T, ps, parity_pool_ ? gdn_parity_ : -1);
+            if (!gpu_status(verify_copy_error_, err)) return false;
         }
-        if (!exl3_status(spin_wait(ps, ev_primary_), err)) return false;
+        if (!gpu_status(spin_wait(ps, ev_primary_), err)) return false;
 
         int n_act = 0;
         int n_p = 0;
@@ -826,7 +1140,10 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
 
         if (n_cold_g > 0 && rt_.has_helper()) {
             hipSetDevice(rt_.helper().id);
-            hipMemsetAsync(vc_out_f32_, 0, size_t(T) * H * sizeof(float), hs);
+            if (!gpu_status(hipMemsetAsync(vc_out_f32_, 0, size_t(T) * H * sizeof(float), hs), err)) {
+                hipSetDevice(rt_.primary().id);
+                return false;
+            }
             kernels::launch_grouped_moe_experts_t4_q8_1(
                 lw.exp_gate_type, to_d1(vs_cgate_),
                 lw.exp_up_type,   to_d1(vs_cup_),
@@ -838,19 +1155,20 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
             __half* vs_cold_sc = reinterpret_cast<__half*>(vs_cold_q8 + size_t(T) * H);
             kernels::launch_f32_to_q8_32_batch(vc_out_f32_, to_d1(vs_cold_q8), to_d1(vs_cold_sc), T * H, hs);
             const uint32_t sync_seq = ++helper_sync_seq_;
-            hipStreamWriteValue32(hs, dev1_ptr(s_sync_flag_), sync_seq, 0);
+            const auto published = hipStreamWriteValue32(hs, dev1_ptr(s_sync_flag_), sync_seq, 0);
             hipSetDevice(rt_.primary().id);
+            if (!gpu_status(published, err)) return false;
         }
 
         if (use_vg) {
-            hipGraphLaunch(v_graphs_[T].sh[vpar][l], ps);
+            if (!gpu_status(hipGraphLaunch(v_graphs_[T].sh[vpar][l], ps), err)) return false;
         } else {
             record_verify_layer_shared(l, T, ps);
         }
 
         if (n_hot_g > 0) {
-            hipMemcpyAsync(vb_hot_meta_, vs_hot_meta_, sizeof(VerifyHotMeta), hipMemcpyHostToDevice, ps);
-            hipMemsetAsync(vb_hot_out_, 0, size_t(T) * H * sizeof(float), ps);
+            if (!gpu_status(hipMemcpyAsync(vb_hot_meta_, vs_hot_meta_, sizeof(VerifyHotMeta), hipMemcpyHostToDevice, ps), err)) return false;
+            if (!gpu_status(hipMemsetAsync(vb_hot_out_, 0, size_t(T) * H * sizeof(float), ps), err)) return false;
             kernels::launch_grouped_moe_experts_t4_q8_1(
                 lw.exp_gate_type, vb_hot_meta_->hgate,
                 lw.exp_up_type,   vb_hot_meta_->hup,
@@ -862,7 +1180,7 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
         }
 
         if (n_cold_g > 0 && rt_.has_helper()) {
-            hipStreamWaitValue32(ps, dev0_ptr(s_sync_flag_), helper_sync_seq_, hipStreamWaitValueGte);
+            if (!gpu_status(hipStreamWaitValue32(ps, dev0_ptr(s_sync_flag_), helper_sync_seq_, hipStreamWaitValueGte), err)) return false;
             int8_t* vs_cold_q8 = reinterpret_cast<int8_t*>(vs_cold_fp16_);
             __half* vs_cold_sc = reinterpret_cast<__half*>(vs_cold_q8 + size_t(T) * H);
             kernels::launch_q8_32_add_to_fp32(vb_sh_out_, to_d0(vs_cold_q8), to_d0(vs_cold_sc), T * H, ps);
@@ -873,18 +1191,29 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
 
     // The fused lm epilogue consumes d_tok_hist_ inside the (possibly graphed)
     // lm pass — flush staged window updates before it, not after.
-    if (use_vg ? v_graphs_[T].lm_fused : lmhead_verify_fused()) hist_flush(ps);
-    if (use_vg) {
-        hipGraphLaunch(v_graphs_[T].lm, ps);
+    if (prefill) {
+        if (output) {
+            record_final_hc(ps, vb_R_ + size_t(T - 1) * hc_dim);
+            project(w_output_, d_mixed_, d_logits_, int(tok_.vocab_size()), H, ps);
+            kernels::launch_argmax_f32(d_logits_, int(tok_.vocab_size()), dev0_ptr(s_next_tok_),
+                                       ps, d_ban_mask_, ban_penalty_);
+        }
     } else {
-        record_verify_lm(T, ps);
+        if (use_vg ? v_graphs_[T].lm_fused : lmhead_verify_fused()) hist_flush(ps);
+        if (use_vg) {
+            const auto status = hipGraphLaunch(v_graphs_[T].lm, ps);
+            if (!gpu_status(status, err)) return false;
+        } else {
+            record_verify_lm(T, ps);
+            if (!gpu_status(verify_copy_error_, err)) return false;
+        }
+        last_verify_fused_ = use_vg ? v_graphs_[T].lm_fused : verify_lm_record_fused_;
     }
-    last_verify_fused_ = use_vg ? v_graphs_[T].lm_fused : verify_lm_record_fused_;
-    if (!exl3_status(spin_wait(ps, ev_primary_), err)) return false;
+    if (!gpu_status(spin_wait(ps, ev_primary_), err) || !check_mix(err)) return false;
 
     if (decode_order) {
         for (int l = 0; l < n_layers; ++l) {
-            const size_t base = size_t(l) * kMaxVerifyT * k_used;
+            const size_t base = size_t(l) * verify_route_capacity() * k_used;
             for (int i = 0; i < T * k_used; ++i) {
                 const int eid = vs_verify_router_ids_[base + i];
                 const float weight = vs_verify_router_weights_[base + i];
@@ -897,8 +1226,10 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
         }
     }
 
-    out_preds.resize(T);
-    for (int t = 0; t < T; ++t) out_preds[t] = vs_preds_[t];
+    if (!prefill) {
+        out_preds.resize(T);
+        for (int t = 0; t < T; ++t) out_preds[t] = vs_preds_[t];
+    }
     cur_pos_ += T;
     return true;
 }
@@ -943,7 +1274,7 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
     hipStream_t hs = rt_.helper_stream();
     // Order behind any in-flight async partial-accept replay (see
     // verify_tokens_batch).
-    gdn_commit_wait(ps);
+    if (!gdn_commit_wait(ps, err)) return false;
 
     // Reuse the prefill scratch (sized for T<=512 chunks) for fp16 GEMM inputs,
     // expanded GDN rows, and the pinned dual-GPU MoE exchange buffer.
@@ -1011,11 +1342,14 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
         project_dense_rows_decode_parity(w, x, y, T, N, K, ps);
     };
     auto spin_wait = [](hipStream_t st, hipEvent_t ev) {
-        hipEventRecord(ev, st);
-        while (hipEventQuery(ev) == hipErrorNotReady) _mm_pause();
+        if (const auto status = hipEventRecord(ev, st); status != hipSuccess) return status;
+        hipError_t status;
+        while ((status = hipEventQuery(ev)) == hipErrorNotReady) _mm_pause();
+        return status;
     };
 
     // Batched verification writes KV without maintaining pooled index keys.
+    verify_prefill_batch_ = false;
     decode_index_valid_ = false;
     *vs_pos0_ = cur_pos_;
     for (int t = 0; t < T; ++t) sh_pos[t] = cur_pos_ + t;
@@ -1025,19 +1359,19 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
     if (!parity_pool_) {
         for (int l = 0; l < n_layers; ++l) {
             if (!layers_[l].is_qsa) {
-                hipMemcpyAsync(gdn_state_snap_[l], gdn_state_[l],
+                if (!gpu_status(hipMemcpyAsync(gdn_state_snap_[l], gdn_state_[l],
                                size_t(cfg.ssm_state_size) * cfg.ssm_time_step_rank * cfg.ssm_state_size * sizeof(float),
-                               hipMemcpyDeviceToDevice, ps);
-                hipMemcpyAsync(gdn_conv_snap_[l], gdn_conv_state_[l],
+                               hipMemcpyDeviceToDevice, ps), err)) return false;
+                if (!gpu_status(hipMemcpyAsync(gdn_conv_snap_[l], gdn_conv_state_[l],
                                size_t(gdn_width_) * (cfg.ssm_conv_kernel - 1) * sizeof(float),
-                               hipMemcpyDeviceToDevice, ps);
+                               hipMemcpyDeviceToDevice, ps), err)) return false;
             }
         }
     }
-    hipMemcpyAsync(ple_hist_snap_, ple_hist_dev_, size_t(hc_dim) * 9 * sizeof(float), hipMemcpyDeviceToDevice, ps);
+    if (!gpu_status(hipMemcpyAsync(ple_hist_snap_, ple_hist_dev_, size_t(hc_dim) * 9 * sizeof(float), hipMemcpyDeviceToDevice, ps), err)) return false;
 
     if (!compute_ple_batch(std::span(toks).first(T), vs_ple_host_, err)) return false;
-    hipMemcpyAsync(vb_ple_emb_, vs_ple_host_, size_t(T) * H * sizeof(float), hipMemcpyHostToDevice, ps);
+    if (!gpu_status(hipMemcpyAsync(vb_ple_emb_, vs_ple_host_, size_t(T) * H * sizeof(float), hipMemcpyHostToDevice, ps), err)) return false;
     for (int t = 0; t < T; ++t) sh_toks[t] = toks[t];
     launch_exl3_embed_batch_hc(static_cast<const uint16_t*>(w_token_embd_.ptr),
                                to_d0(sh_toks), vb_R_, T, H, hc, ps);
@@ -1099,7 +1433,7 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
                                                vb_ple_norm_ + size_t(t) * hc_dim,
                                                1, H, hc, eps, ps);
             }
-            hipMemcpyAsync(v_ple_norm_, vb_ple_norm_, size_t(T) * hc_dim * sizeof(float), hipMemcpyDeviceToDevice, ps);
+            if (!gpu_status(hipMemcpyAsync(v_ple_norm_, vb_ple_norm_, size_t(T) * hc_dim * sizeof(float), hipMemcpyDeviceToDevice, ps), err)) return false;
         }
 
         // Half 1: HC read -> GDN or QSA -> HC write
@@ -1177,7 +1511,7 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
                                                      static_cast<const float*>(lw.ssm_norm.ptr), vb_y_,
                                                      vb_gdn_ctr_, T, h_v, Sd, eps, ps);
             } else {
-                hipMemcpyAsync(v_gdn_qkv_[l], vb_qkv_, size_t(T) * gdn_width_ * sizeof(float), hipMemcpyDeviceToDevice, ps);
+                if (!gpu_status(hipMemcpyAsync(v_gdn_qkv_[l], vb_qkv_, size_t(T) * gdn_width_ * sizeof(float), hipMemcpyDeviceToDevice, ps), err)) return false;
                 kernels::launch_gdn_fused_ab_gate_batch(static_cast<const float*>(lw.ssm_alpha.ptr),
                                                         static_cast<const float*>(lw.ssm_beta.ptr),
                                                         static_cast<const float*>(lw.ssm_dt_bias.ptr),
@@ -1192,8 +1526,8 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
                 }
                 // Expanded [q|k|v] rows saved for exact state replay on rollback.
                 launch_exl3_expand_qk_batch(vb_h_, v_gdn_exp_[l], h_k, h_v, Sd, T, gdn_width_, size_t(Cexp), ps);
-                hipMemcpy2DAsync(v_gdn_exp_[l] + 2 * V, size_t(Cexp) * sizeof(float), vb_h_ + 2 * qk,
-                                 size_t(gdn_width_) * sizeof(float), size_t(V) * sizeof(float), T, hipMemcpyDeviceToDevice, ps);
+                if (!gpu_status(hipMemcpy2DAsync(v_gdn_exp_[l] + 2 * V, size_t(Cexp) * sizeof(float), vb_h_ + 2 * qk,
+                                 size_t(gdn_width_) * sizeof(float), size_t(V) * sizeof(float), T, hipMemcpyDeviceToDevice, ps), err)) return false;
                 for (int t = 0; t < T; ++t) {
                     const size_t o_c = size_t(t) * gdn_width_;
                     kernels::launch_gdn_step_out_norm(t ? st_out : st_in, st_out,
@@ -1207,8 +1541,8 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
                                                       vb_y_ + size_t(t) * V,
                                                       h_v, h_v, Sd, eps, ps);
                 }
-                hipMemcpyAsync(v_gdn_gate_[l], vb_ggate_, size_t(T) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps);
-                hipMemcpyAsync(v_gdn_beta_[l], vb_beta_,  size_t(T) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps);
+                if (!gpu_status(hipMemcpyAsync(v_gdn_gate_[l], vb_ggate_, size_t(T) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps), err)) return false;
+                if (!gpu_status(hipMemcpyAsync(v_gdn_beta_[l], vb_beta_,  size_t(T) * h_v * sizeof(float), hipMemcpyDeviceToDevice, ps), err)) return false;
             }
             kernels::launch_f32_to_fp16_batch(vb_y_, e_x, T * V, ps);
             if (!exl3_mm(lw.ssm_out, e_x, vb_bout_, T)) return false;
@@ -1232,9 +1566,9 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
                                               hybridspec_ctl_.decide_params(T, k_used),
                                               v_to_d0(vs_hs_out_), ps);
         kernels::launch_f32_to_fp16_batch(vb_mixed_, vb_xfp16_, T * H, ps);
-        hipMemcpyAsync(sh_x_fp16, vb_xfp16_, size_t(T) * H * sizeof(__half), hipMemcpyDeviceToHost, ps);
+        if (!gpu_status(hipMemcpyAsync(sh_x_fp16, vb_xfp16_, size_t(T) * H * sizeof(__half), hipMemcpyDeviceToHost, ps), err)) return false;
 
-        hipEventRecord(ev_primary_, ps);
+        if (!gpu_status(hipEventRecord(ev_primary_, ps), err)) return false;
         // Inject + Shared Expert (EXL3) run while the host gathers expert rows below
         dense_mm(lw.hc_ffn_inject, vb_xn_, vb_inj_, hc, hc_dim);
         if (!exl3_mm(lw.ffn_gate_shexp, vb_xfp16_, vb_sh_g_, T) || !exl3_mm(lw.ffn_up_shexp, vb_xfp16_, vb_sh_u_, T)) return false;
@@ -1242,7 +1576,7 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
         kernels::launch_f32_to_fp16_batch(vb_sh_g_, e_x, T * FFN, ps);
         if (!exl3_mm(lw.ffn_down_shexp, e_x, vb_sh_out_, T)) return false;
         kernels::launch_shared_gate_scale_batch(vb_mixed_, static_cast<const float*>(lw.ffn_gate_inp_shexp.ptr), vb_sh_out_, T, H, ps);
-        hipEventSynchronize(ev_primary_);
+        if (!gpu_status(hipEventSynchronize(ev_primary_), err)) return false;
 
         // HybridSpec router-boundary prune (layer 0 only): shrink the active
         // prefix to the device-decided valid_rows. Rows >= T become dropped
@@ -1373,26 +1707,26 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
                     to_d1(sh_cold_e), to_d1(sh_gcold_off), to_d1(sh_gcold_tok),
                     to_d1(sh_gcold_grp), to_d1(sh_gcold_sgu), gc, pc, gc_smax_gu,
                     FFN, reinterpret_cast<const _Float16*>(to_d1(sh_x_fp16)),
-                    cscratch, hs, T, exl3_low_rates_only_);
+                    cscratch, hs, T, exl3_low_rates_only_, nullptr, nullptr, 0, exl3_mixed_format_);
                 if (st == hipSuccess)
                     st = launch_exl3_moe_grouped_down_weighted(
                         to_d1(sh_cold_e), to_d1(sh_gcold_off), to_d1(sh_gcold_grp),
                         to_d1(sh_gcold_sdn), gc, pc, gc_smax_dn, H, cscratch,
                         to_d1(sh_gcold_tpair), v_to_d1(vs_rw_), T, k_used,
-                        to_d1(sh_cold_out), hs, exl3_low_rates_only_);
-                if (!exl3_status(st, err)) { hipSetDevice(rt_.primary().id); return false; }
+                        to_d1(sh_cold_out), hs, exl3_low_rates_only_, nullptr, 0, exl3_mixed_format_);
+                if (!gpu_status(st, err)) { hipSetDevice(rt_.primary().id); return false; }
             } else {
                 auto cscratch = reinterpret_cast<_Float16*>(h8060_inter_);
                 for (int t = 0; t < T; ++t) {
                     if (!tok_kcold[t]) continue;
                     hipError_t st = launch_exl3_moe_gate_up_swiglu(
                         to_d1(sh_cold_e + t * k_used), tok_kcold[t], FFN,
-                        reinterpret_cast<const _Float16*>(to_d1(sh_x_fp16) + size_t(t) * H), cscratch, hs, exl3_low_rates_only_);
+                        reinterpret_cast<const _Float16*>(to_d1(sh_x_fp16) + size_t(t) * H), cscratch, hs, exl3_low_rates_only_, exl3_mixed_format_);
                     if (st == hipSuccess)
                         st = launch_exl3_moe_down_weighted(
                             to_d1(sh_cold_e + t * k_used), tok_kcold[t], H, cscratch,
-                            to_d1(sh_cold_w + t * k_used), to_d1(sh_cold_out) + size_t(t) * H, hs, exl3_low_rates_only_);
-                    if (!exl3_status(st, err)) { hipSetDevice(rt_.primary().id); return false; }
+                            to_d1(sh_cold_w + t * k_used), to_d1(sh_cold_out) + size_t(t) * H, hs, exl3_low_rates_only_, exl3_mixed_format_);
+                    if (!gpu_status(st, err)) { hipSetDevice(rt_.primary().id); return false; }
                 }
             }
             hipSetDevice(rt_.primary().id);
@@ -1406,31 +1740,31 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
                     to_d0(sh_hot_e), to_d0(sh_ghot_off), to_d0(sh_ghot_tok),
                     to_d0(sh_ghot_grp), to_d0(sh_ghot_sgu), gh, ph, gh_smax_gu,
                     FFN, reinterpret_cast<const _Float16*>(vb_xfp16_),
-                    hscratch, ps, T, exl3_low_rates_only_);
+                    hscratch, ps, T, exl3_low_rates_only_, nullptr, nullptr, 0, exl3_mixed_format_);
                 if (st == hipSuccess)
                     st = launch_exl3_moe_grouped_down_weighted(
                         to_d0(sh_hot_e), to_d0(sh_ghot_off), to_d0(sh_ghot_grp),
                         to_d0(sh_ghot_sdn), gh, ph, gh_smax_dn, H, hscratch,
                         to_d0(sh_ghot_tpair), v_to_d0(vs_rw_), T, k_used,
-                        vb_hot_out_, ps, exl3_low_rates_only_);
-                if (!exl3_status(st, err)) return false;
+                        vb_hot_out_, ps, exl3_low_rates_only_, nullptr, 0, exl3_mixed_format_);
+                if (!gpu_status(st, err)) return false;
             } else {
                 auto hscratch = reinterpret_cast<_Float16*>(d_hot_inter_);
                 for (int t = 0; t < T; ++t) {
                     if (!tok_khot[t]) continue;
                     hipError_t st = launch_exl3_moe_gate_up_swiglu(
                         to_d0(sh_hot_e + t * k_used), tok_khot[t], FFN,
-                        reinterpret_cast<const _Float16*>(vb_xfp16_ + size_t(t) * H), hscratch, ps, exl3_low_rates_only_);
+                        reinterpret_cast<const _Float16*>(vb_xfp16_ + size_t(t) * H), hscratch, ps, exl3_low_rates_only_, exl3_mixed_format_);
                     if (st == hipSuccess)
                         st = launch_exl3_moe_down_weighted(
                             to_d0(sh_hot_e + t * k_used), tok_khot[t], H, hscratch,
-                            to_d0(sh_hot_w + t * k_used), vb_hot_out_ + size_t(t) * H, ps, exl3_low_rates_only_);
-                    if (!exl3_status(st, err)) return false;
+                            to_d0(sh_hot_w + t * k_used), vb_hot_out_ + size_t(t) * H, ps, exl3_low_rates_only_, exl3_mixed_format_);
+                    if (!gpu_status(st, err)) return false;
                 }
             }
         }
 
-        if (n_cold_t > 0) hipStreamSynchronize(hs);
+        if (n_cold_t > 0 && !gpu_status(hipStreamSynchronize(hs), err)) return false;
 
         // fp16-convert both expert sums and fold them into the HC residual exactly
         // like decode's launch_moe_combine_and_gr_write (per token row).
@@ -1453,7 +1787,7 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
     }
 
     // Final HC collapse -> LM Head -> Argmax (batched, bit-identical kernels)
-    hipMemcpyAsync(v_R_out_, vb_R_, size_t(T) * hc_dim * sizeof(float), hipMemcpyDeviceToDevice, ps);
+    if (!gpu_status(hipMemcpyAsync(v_R_out_, vb_R_, size_t(T) * hc_dim * sizeof(float), hipMemcpyDeviceToDevice, ps), err)) return false;
     kernels::launch_rms_norm_grouped(vb_R_, static_cast<const float*>(w_out_hc_norm_.ptr), vb_xn_, H, T * hc, hc, eps, ps);
     dense_mm(w_out_hc_down_, vb_xn_, vb_lo_,     hc_lr,  hc_dim);
     kernels::launch_gr_down_silu_batch(vb_lo_, T, hc_lr, hc, ps);
@@ -1461,7 +1795,7 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
     kernels::launch_gr_pre_gated_batch(vb_xn_, vb_gate_hc_, vb_mixed_, T, H, hc, ps);
     kernels::launch_f32_to_fp16_batch(vb_mixed_, e_x, T * H, ps);
     if (!record_verify_head(e_x, e_xr, T, H, v_to_d0(vs_preds_), ps, err)) return false;
-    spin_wait(ps, ev_primary_);
+    if (!gpu_status(spin_wait(ps, ev_primary_), err)) return false;
 
     out_preds.resize(T);
     for (int t = 0; t < T; ++t) out_preds[t] = vs_preds_[t];
@@ -1483,7 +1817,7 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
     return true;
 }
 
-void UkaEngine::rollback_verified_state(int pos0, int n_keep, const int32_t ple_prev_snap[2], const std::vector<int32_t>& toks, hipStream_t ps) {
+bool UkaEngine::rollback_verified_state(int pos0, int n_keep, const int32_t ple_prev_snap[2], const std::vector<int32_t>& toks, hipStream_t ps, std::string& err) {
     const auto& cfg = model_.config();
     const ModelGeometry geometry(cfg);
     const int hc_dim   = geometry.hc_width();
@@ -1502,82 +1836,128 @@ void UkaEngine::rollback_verified_state(int pos0, int n_keep, const int32_t ple_
     hipStream_t cs = ps;
     if (pooled) {
         cs = gdn_commit_stream_;
-        hipEventRecord(ev_gdn_pre_, ps);
-        hipStreamWaitEvent(cs, ev_gdn_pre_, 0);
+        if (!gpu_status(hipEventRecord(ev_gdn_pre_, ps), err)) return false;
+        if (!gpu_status(hipStreamWaitEvent(cs, ev_gdn_pre_, 0), err)) return false;
     }
 
-    // 1. Restore PLE history + replay n_keep steps
-    hipMemcpyAsync(ple_hist_dev_, ple_hist_snap_, size_t(hc_dim) * 9 * sizeof(float), hipMemcpyDeviceToDevice, cs);
-    for (int t = 0; t < n_keep; ++t) {
-        kernels::launch_ple_history_advance(ple_hist_dev_, v_ple_norm_ + size_t(t) * hc_dim, hc_dim, cs);
+    // Device work only (host PLE token history is restored separately). The
+    // legacy MIX1 decode-order path issues ~(2 + 3 * n_keep) launches per GDN
+    // layer with fixed pointers, so it is captured once per n_keep and
+    // replayed as one graph: identical kernels and order, no launch overhead.
+    auto enqueue = [&] {
+        // 1. Restore PLE history + replay n_keep steps
+        if (!gpu_status(hipMemcpyAsync(ple_hist_dev_, ple_hist_snap_, size_t(hc_dim) * 9 * sizeof(float), hipMemcpyDeviceToDevice, cs), err)) return false;
+        for (int t = 0; !cfg.disable_ple && t < n_keep; ++t) {
+            kernels::launch_ple_history_advance(ple_hist_dev_, v_ple_norm_ + size_t(t) * hc_dim, hc_dim, cs);
+        }
+
+        // 2. GDN conv + recurrent state replay of the exact n_keep accepted steps
+        //    (0 weight reads, ~0.35 ms on the commit stream when pooled).
+        for (int l = 0; l < n_layers; ++l) {
+            if (layers_[l].is_qsa) continue;
+            const float* st_in = gdn_state_[l];
+            float*       st_out = gdn_state_[l];
+            const float* cv_in = gdn_conv_state_[l];
+            float*       cv_out = gdn_conv_state_[l];
+            if (pooled) {
+                st_in  = gdn_state_base(l); st_out = gdn_state_stag(l);
+                cv_in  = gdn_conv_base(l);  cv_out = gdn_conv_stag(l);
+            } else {
+                if (!gpu_status(hipMemcpyAsync(gdn_conv_state_[l], gdn_conv_snap_[l],
+                               size_t(gdn_width_) * (cfg.ssm_conv_kernel - 1) * sizeof(float),
+                               hipMemcpyDeviceToDevice, cs), err)) return false;
+                if (!gpu_status(hipMemcpyAsync(gdn_state_[l], gdn_state_snap_[l],
+                               size_t(S) * h_v * S * sizeof(float),
+                               hipMemcpyDeviceToDevice, cs), err)) return false;
+            }
+            if (exl3_) {
+                // Saved rows are already in the expanded [q(h_v) | k(h_v) | v(h_v)]
+                // layout; replay with the same single-token kernels decode uses.
+                // First token goes base -> scratch; the rest chain in place.
+                for (int t = 0; t < n_keep; ++t) {
+                    kernels::launch_gdn_conv_silu_l2(t ? cv_out : cv_in, cv_out, v_gdn_qkv_[l] + size_t(t) * gdn_width_,
+                                                     static_cast<const float*>(layers_[l].ssm_conv1d.ptr),
+                                                     vb_h_, gdn_width_, h_k, S, eps, cs);
+                    kernels::launch_gdn_step_out_norm(t ? st_out : st_in, st_out,
+                                                      v_gdn_exp_[l] + size_t(t) * 3 * S * h_v,
+                                                      v_gdn_exp_[l] + size_t(t) * 3 * S * h_v + S * h_v,
+                                                      v_gdn_exp_[l] + size_t(t) * 3 * S * h_v + 2 * S * h_v,
+                                                      v_gdn_gate_[l] + size_t(t) * h_v,
+                                                      v_gdn_beta_[l] + size_t(t) * h_v,
+                                                      vb_z_, static_cast<const float*>(layers_[l].ssm_norm.ptr),
+                                                      vb_y_, h_v, h_v, S, eps, cs);
+                }
+            } else if (use_gguf_decode_order()) {
+                const auto& lw = layers_[l];
+                const int qk = S * h_k;
+                for (int t = 0; t < n_keep; ++t) {
+                    const size_t off = size_t(t) * gdn_width_;
+                    const float* packed = v_gdn_h_[l] + off;
+                    kernels::launch_gdn_conv_silu_l2(t ? cv_out : cv_in, cv_out, v_gdn_qkv_[l] + off,
+                        static_cast<const float*>(lw.ssm_conv1d.ptr), vb_h_, gdn_width_, h_k, S, eps, cs);
+                    if (mix_) launch_exl3_expand_qk(packed, exl3_qk_, h_k, h_v, S, cs);
+                    kernels::launch_gdn_step_out_norm(t ? st_out : st_in, st_out,
+                        mix_ ? exl3_qk_ : packed, mix_ ? exl3_qk_ + S * h_v : packed + qk,
+                        packed + 2 * qk, v_gdn_gate_[l] + size_t(t) * h_v, v_gdn_beta_[l] + size_t(t) * h_v,
+                        vb_z_, static_cast<const float*>(lw.ssm_norm.ptr), vb_y_, mix_ ? h_v : h_k, h_v, S, eps, cs);
+                }
+            } else {
+                kernels::launch_gdn_chunk_conv_silu_l2(cv_in, cv_out, v_gdn_qkv_[l],
+                                                       static_cast<const float*>(layers_[l].ssm_conv1d.ptr),
+                                                       vb_h_, n_keep, gdn_width_, h_k, S, eps, cs);
+                kernels::launch_gdn_chunk_step_out_norm(st_in, st_out, v_gdn_h_[l], v_gdn_gate_[l], v_gdn_beta_[l],
+                                                        vb_z_, static_cast<const float*>(layers_[l].ssm_norm.ptr), vb_y_,
+                                                        n_keep, gdn_width_, h_k, h_v, S, eps, cs);
+            }
+        }
+        return true;
+    };
+
+    const bool graphable = !pooled && !exl3_ && mix_ && use_gguf_decode_order() &&
+        n_keep >= 1 && n_keep <= kMaxVerifyT && !rollback_graph_off_;
+    if (graphable) {
+        const RollbackGraphKey key{ple_hist_dev_, v_ple_norm_, exl3_qk_, vb_z_, vb_y_, vb_h_};
+        auto& g = rollback_graphs_[n_keep];
+        if (g.exec && !(g.key == key)) { hipGraphExecDestroy(g.exec); g.exec = nullptr; }
+        if (!g.exec && !g.failed) {
+            hipGraph_t graph = nullptr;
+            hipError_t st = hipStreamBeginCapture(cs, hipStreamCaptureModeRelaxed);
+            if (st == hipSuccess) {
+                const bool recorded = enqueue();
+                st = hipStreamEndCapture(cs, &graph);
+                if (!recorded) {
+                    if (graph) hipGraphDestroy(graph);
+                    return false;
+                }
+            }
+            if (st == hipSuccess) st = hipGraphInstantiate(&g.exec, graph, nullptr, nullptr, 0);
+            if (graph) hipGraphDestroy(graph);
+            if (st == hipSuccess) {
+                upload_graph_exec(g.exec, cs);
+                g.key = key;
+            } else {
+                if (g.exec) hipGraphExecDestroy(g.exec);
+                g.exec = nullptr;
+                g.failed = true;
+                (void)hipGetLastError();
+            }
+        }
+        if (g.exec) {
+            if (!gpu_status(hipGraphLaunch(g.exec, cs), err)) return false;
+        } else if (!enqueue()) return false;
+    } else if (!enqueue()) {
+        return false;
     }
     restore_ple_token_history(ple_prev_, ple_prev_snap, toks, n_keep);
-
-    // 2. GDN conv + recurrent state replay of the exact n_keep accepted steps
-    //    (0 weight reads, ~0.35 ms on the commit stream when pooled).
-    for (int l = 0; l < n_layers; ++l) {
-        if (layers_[l].is_qsa) continue;
-        const float* st_in = gdn_state_[l];
-        float*       st_out = gdn_state_[l];
-        const float* cv_in = gdn_conv_state_[l];
-        float*       cv_out = gdn_conv_state_[l];
-        if (pooled) {
-            st_in  = gdn_state_base(l); st_out = gdn_state_stag(l);
-            cv_in  = gdn_conv_base(l);  cv_out = gdn_conv_stag(l);
-        } else {
-            hipMemcpyAsync(gdn_conv_state_[l], gdn_conv_snap_[l],
-                           size_t(gdn_width_) * (cfg.ssm_conv_kernel - 1) * sizeof(float),
-                           hipMemcpyDeviceToDevice, cs);
-            hipMemcpyAsync(gdn_state_[l], gdn_state_snap_[l],
-                           size_t(S) * h_v * S * sizeof(float),
-                           hipMemcpyDeviceToDevice, cs);
-        }
-        if (exl3_) {
-            // Saved rows are already in the expanded [q(h_v) | k(h_v) | v(h_v)]
-            // layout; replay with the same single-token kernels decode uses.
-            // First token goes base -> scratch; the rest chain in place.
-            for (int t = 0; t < n_keep; ++t) {
-                kernels::launch_gdn_conv_silu_l2(t ? cv_out : cv_in, cv_out, v_gdn_qkv_[l] + size_t(t) * gdn_width_,
-                                                 static_cast<const float*>(layers_[l].ssm_conv1d.ptr),
-                                                 vb_h_, gdn_width_, h_k, S, eps, cs);
-                kernels::launch_gdn_step_out_norm(t ? st_out : st_in, st_out,
-                                                  v_gdn_exp_[l] + size_t(t) * 3 * S * h_v,
-                                                  v_gdn_exp_[l] + size_t(t) * 3 * S * h_v + S * h_v,
-                                                  v_gdn_exp_[l] + size_t(t) * 3 * S * h_v + 2 * S * h_v,
-                                                  v_gdn_gate_[l] + size_t(t) * h_v,
-                                                  v_gdn_beta_[l] + size_t(t) * h_v,
-                                                  vb_z_, static_cast<const float*>(layers_[l].ssm_norm.ptr),
-                                                  vb_y_, h_v, h_v, S, eps, cs);
-            }
-        } else if (use_gguf_decode_order()) {
-            const auto& lw = layers_[l];
-            const int qk = S * h_k;
-            for (int t = 0; t < n_keep; ++t) {
-                const size_t off = size_t(t) * gdn_width_;
-                const float* packed = v_gdn_h_[l] + off;
-                kernels::launch_gdn_conv_silu_l2(t ? cv_out : cv_in, cv_out, v_gdn_qkv_[l] + off,
-                    static_cast<const float*>(lw.ssm_conv1d.ptr), vb_h_, gdn_width_, h_k, S, eps, cs);
-                kernels::launch_gdn_step_out_norm(t ? st_out : st_in, st_out, packed, packed + qk,
-                    packed + 2 * qk, v_gdn_gate_[l] + size_t(t) * h_v, v_gdn_beta_[l] + size_t(t) * h_v,
-                    vb_z_, static_cast<const float*>(lw.ssm_norm.ptr), vb_y_, h_k, h_v, S, eps, cs);
-            }
-        } else {
-            kernels::launch_gdn_chunk_conv_silu_l2(cv_in, cv_out, v_gdn_qkv_[l],
-                                                   static_cast<const float*>(layers_[l].ssm_conv1d.ptr),
-                                                   vb_h_, n_keep, gdn_width_, h_k, S, eps, cs);
-            kernels::launch_gdn_chunk_step_out_norm(st_in, st_out, v_gdn_h_[l], v_gdn_gate_[l], v_gdn_beta_[l],
-                                                    vb_z_, static_cast<const float*>(layers_[l].ssm_norm.ptr), vb_y_,
-                                                    n_keep, gdn_width_, h_k, h_v, S, eps, cs);
-        }
-    }
     if (pooled) {
-        hipEventRecord(ev_gdn_commit_, cs);
+        if (!gpu_status(hipEventRecord(ev_gdn_commit_, cs), err)) return false;
         // The scratch slot now holds the committed state: flip so the next
         // verify/decode sees it as the new base. GDN work on other streams
         // gates on ev_gdn_commit_ via gdn_commit_wait().
         gdn_parity_ ^= 1;
     }
     cur_pos_ = pos0 + n_keep;
+    return true;
 }
 
 ExpertSet UkaEngine::hot_resident_mask() const {

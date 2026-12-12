@@ -40,7 +40,8 @@ void launch_embed_q5_k_to_hc_batch(
 
 // Batched Hyper-Connection ops
 void launch_gr_down_silu_batch(float* lo, int T, int hc_lr, int hc, hipStream_t stream);
-void launch_gr_pre_gated_batch(const float* xn, float* gate, float* mixed, int T, int H, int hc, hipStream_t stream);
+void launch_gr_pre_gated_batch(const float* xn, float* gate, float* mixed, int T, int H, int hc, hipStream_t stream,
+                               bool discard_gate = false);
 void launch_gr_pre_gated_batch_fp16(const float* xn, float* gate, float* mixed, __half* mixed16, int T, int H, int hc, hipStream_t stream);
 void launch_gr_write_batch(float* R, const float* block_out, const float* inject, int T, int H, int hc, hipStream_t stream);
 
@@ -235,6 +236,12 @@ void launch_qsa_q_norm_rope_batch_devpos(
 
 constexpr int kVerifyQsaSplits = 32;
 
+void launch_qsa_prefill_decode_order(
+    const __half* q_fp16, const float* q_full, const __half* k_cache, const __half* v_cache,
+    float* part_o, float* part_m, float* part_l, float* out_f32,
+    int T, int n_head, int n_kv, int hd, const int32_t* pos0_ptr, int max_seq,
+    float scale, hipStream_t stream);
+
 void launch_qsa_verify_attn_gated_splitk_devpos(
     const __half* q_fp16, const float* q_full,
     const __half* k_cache, const __half* v_cache,
@@ -328,6 +335,31 @@ struct MoeWmmaPairTask {
     int32_t g1, p1, m1;  // expert1: rows 32..63 (m1 in 1..32)
 };
 
+
+// GPU test hooks for the K-quant Stage 2 WMMA implementation.
+void launch_test_dequant_q6k_8(
+    const void* w_ptr, size_t blk_idx, __half* out, hipStream_t stream);
+void launch_test_grouped_moe_stage2_wmma_k(
+    TensorType down_type,
+    const void* const* down_ptrs,
+    const MoeWmmaTask* tasks,
+    const int32_t* pair_tok_idx,
+    const float* pair_weights,
+    const float* inter_buf,
+    const int32_t* pair_router_slot,
+    float* slot_scratch,
+    float* out_accum_f32,
+    int n_tasks, int H, int FFN, int n_tokens, int top_k, hipStream_t stream);
+void launch_test_grouped_moe_stage2_scalar(
+    TensorType down_type,
+    const void* const* down_ptrs,
+    const int32_t* group_offsets,
+    const int32_t* pair_tok_idx,
+    const float* pair_weights,
+    const float* inter_buf,
+    float* out_accum_f32,
+    int n_active, int H, int FFN, hipStream_t stream);
+
 // Grouped Batched MoE Expert execution (used on BOTH R9700 Hot and 8060S Cold UMA!):
 // Processes `n_active` unique experts, each with its own contiguous slice [offsets[g]..offsets[g+1])
 // of routed (token_idx, router_weight) pairs!
@@ -351,7 +383,11 @@ void launch_grouped_moe_experts(
     int n_active,
     int H,
     int FFN,
-    hipStream_t stream);
+    hipStream_t stream,
+    const int32_t* pair_router_slot = nullptr,
+    float*         slot_scratch = nullptr,
+    int            n_tokens = 0,
+    int            top_k = 0);
 
 void launch_add_fp32_to_fp32(float* dst, const float* src, int n, hipStream_t stream);
 void launch_f32_to_fp16_batch(const float* src, __half* dst, int n, hipStream_t stream);

@@ -13,6 +13,11 @@ void set_uka_q8_x_scratch(int8_t* x_q, float* x_d);
 
 // Generic quantized GEMV dispatcher: y[N] = W[N, K] * x[K]
 // Supports F32, BF16, Q8_0, Q4_K, Q5_1, Q5_K, Q6_K, UKA_Q8
+void launch_gemv_bf16_exact(const void* W, const float* x, float* y, int N, int K, hipStream_t stream);
+// Wi and inject are optional. When present, Y receives SiLU(down / hc).
+void launch_gemv_bf16_exact_batch(const void* W, const void* Wi, const float* x,
+                                  float* y, float* inject, int N, int ni, int K, int hc,
+                                  int T, hipStream_t stream);
 void launch_gemv(
     TensorType type,
     const void* W,
@@ -158,6 +163,24 @@ void launch_qsa_k_norm_rope_append(
     float eps,
     hipStream_t stream);
 
+// Speculative-decode building blocks for remote KV.  The append variant
+// separates the logical RoPE position from the physical scratch row; the
+// commit kernel copies accepted scratch rows into the committed cache without
+// ever letting rejected rows alias committed positions.
+void launch_qsa_k_norm_rope_append_slot(
+    const float* k_raw, const float* v_raw, const float* k_norm,
+    __half* k_scratch, __half* v_scratch,
+    int n_kv, int head_dim, int n_rot,
+    const int32_t* rope_pos_ptr, const int32_t* scratch_pos_ptr,
+    int scratch_slots, float freq_base, float eps, hipStream_t stream);
+
+void launch_qsa_kv_commit_rows(
+    const __half* k_scratch, const __half* v_scratch,
+    __half* k_cache, __half* v_cache,
+    int scratch_pos, int committed_pos, int rows,
+    int n_kv, int head_dim, int scratch_slots, int max_seq,
+    hipStream_t stream);
+
 // Single-GPU Split-K (32-split, 8-KV-tiled) GQA-Fused FlashDecoding + sigmoid(q_gate) on R9700
 constexpr int kQsaDecodeSplits = 32;
 void launch_qsa_decode_attn_gated(
@@ -184,10 +207,16 @@ void launch_qsa_k_norm_rope_append_q8(
     int n_kv, int head_dim, int n_rot, const int32_t* pos_ptr,
     int max_seq, float freq_base, float eps, hipStream_t stream);
 
+void launch_qsa_prefill_pool_keys(const float* raw, const float* norm, __half* cache,
+                                  const int32_t* positions, int count, int stride, int n_rot,
+                                  float base, float eps, hipStream_t stream);
 void launch_qsa_decode_pool_key(const float* raw, const float* norm, __half* cache,
                                 const int32_t* pos, int n_rot, float base, float eps, hipStream_t stream);
 
 // The list contains min(n_tiles, 8 + top_k + 32) distinct physical tile IDs.
+void launch_qsa_decode_tile_scores_only(const __half* query, const __half* cache, float* scores,
+                                        int n_tiles, int top_k, hipStream_t stream,
+                                        const int32_t* pos_ptr = nullptr);
 void launch_qsa_decode_select(const __half* query, const __half* cache, float* scores,
                               int32_t* ids, int n_tiles, int top_k, hipStream_t stream,
                               const int32_t* pos_ptr = nullptr);
@@ -297,10 +326,43 @@ void launch_qsa_tree_attn_q8_sparse(
     int n_head, int n_kv, int head_dim, const int32_t* pos_arr,
     int max_seq, float scale, int N, hipStream_t stream);
 
-// Tree indexer Q normalization for fused qk rows [N][5,128]; writes [N][4,128].
+// Twindex low-rank indexer support. The append kernel consumes the exact pooled
+// indexer key row, writes the position-dependent shared mean row (fp32) and the
+// fp16 residual code row. rows are absolute pooled 4-token rows starting at row0.
+void launch_qsa_twx_append(const __half* exact_keys, float* mean_rows, __half* codes,
+                           const float* mean, const float* proj_a,
+                           int row0, int rows, float freq_base, hipStream_t stream,
+                           const int32_t* pos_ptr = nullptr);
+void launch_qsa_twx_query(const __half* query, const float* proj_bt,
+                          float* q_proj, hipStream_t stream);
+void launch_qsa_twx_tile_scores(const __half* query, const float* q_proj,
+                                const float* mean_rows, const __half* codes,
+                                float* scores, int n_tiles, const int32_t* pos_ptr, int top_k,
+                                hipStream_t stream);
+void launch_qsa_decode_select_tiles_only(float* scores, int32_t* ids, int n_tiles, int top_k,
+                                         hipStream_t stream, const int32_t* pos_ptr = nullptr);
+void launch_qsa_twx_select_candidates(float* scores, int32_t* candidates, int n_tiles,
+                                      int cand_count, hipStream_t stream,
+                                      const int32_t* pos_ptr = nullptr);
+void launch_qsa_twx_rescore_candidates(const __half* query, const __half* cache,
+                                       const int32_t* candidates, float* exact_scores,
+                                       int cand_count, hipStream_t stream);
+void launch_qsa_twx_select_final(float* exact_scores, const int32_t* candidates, int32_t* ids,
+                                 int n_tiles, int top_k, int cand_count,
+                                 hipStream_t stream, const int32_t* pos_ptr = nullptr);
+void launch_qsa_decode_attn_gated_sparse(
+    const __half* q_fp16, const float* q_full,
+    const __half* k_cache, const __half* v_cache,
+    float* part_o, float* part_m, float* part_l, float* out_f32,
+    int n_head, int n_kv, int head_dim, const int32_t* pos_ptr,
+    int max_seq, float scale, hipStream_t stream,
+    const int32_t* tile_ids, int n_active_tiles, int dynamic_top_k = -1);
+
+// Tree indexer Q normalization. q_node_stride is 5*128 for fused [q|k] rows
+// and 4*128 for split q-only rows; writes [N][4,128].
 void launch_qsa_tree_idx_q_norm_rope(
     const float* qk_raw, const float* q_norm, __half* q_out_fp16,
-    int n_rot, const int32_t* pos_arr, float freq_base, float eps,
+    int q_node_stride, int n_rot, const int32_t* pos_arr, float freq_base, float eps,
     int N, hipStream_t stream);
 
 // MoE ops
@@ -308,6 +370,15 @@ void launch_router_top10(
     const float* logits,   // [512]
     int32_t* ids_out,      // [10]
     float* weights_out,    // [10]
+    int n_expert,
+    int k,
+    hipStream_t stream);
+
+void launch_router_top10_mirror(
+    const float* logits,
+    int32_t* ids_out,
+    float* weights_out,
+    int32_t* mirror_out,
     int n_expert,
     int k,
     hipStream_t stream);
@@ -616,5 +687,9 @@ void launch_fused_cold_moe_generic_q8_1(
     int FFN,
     int k_cold,
     hipStream_t stream);
+
+void launch_hc_down_silu_inject_bf16(const void* Wd, const void* Wi, const float* x,
+                                     float* lo, float* inject, int nd, int ni, int K, int hc,
+                                     hipStream_t stream);
 
 } // namespace uka::kernels

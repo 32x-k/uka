@@ -98,6 +98,10 @@ hipError_t launch_exl3_wave32_repack_probe(Exl3Matrix w, const _Float16 *x,
 hipError_t launch_exl3_gemv_f16_sp(Exl3Matrix w, const _Float16 *x, float *y,
                                    _Float16 *scratch, int m, int splits,
                                    hipStream_t stream = nullptr);
+// Multi-row unsplit projection that shares each decoded trellis tile across
+// rows. DFlash2 draft-only: the output order differs from the split GEMV path.
+hipError_t launch_exl3_gemv_f16_rows(Exl3Matrix w, const _Float16 *x, float *y,
+                                     int m, hipStream_t stream = nullptr);
 hipError_t launch_exl3_gemm_wmma(Exl3Matrix w, const _Float16 *x, float *y,
                                  _Float16 *scratch, int m,
                                  hipStream_t stream = nullptr, bool fp16_only = false);
@@ -123,8 +127,9 @@ hipError_t launch_exl3_gemv_f16_pair(Exl3Matrix w0, Exl3Matrix w1,
                                      _Float16 *scratch, int m,
                                      hipStream_t stream = nullptr);
 // Single-token, active experts in router order. All arrays reside on device.
-// Matrices must use MUL1, gate/up [ffn,hidden], down
-// [hidden,ffn], with dimensions divisible by 128. Scratch holds count*ffn
+// Gate/up [ffn,hidden] and down [hidden,ffn] matrices may mix
+// codebooks/bitrates when mixed_codebook is true. Dimensions must be divisible
+// by 128. Scratch holds count*ffn
 // rotated halves. The second launch overwrites y[hidden] with the weighted
 // expert sum.
 struct Exl3Expert {
@@ -133,12 +138,16 @@ struct Exl3Expert {
 hipError_t launch_exl3_moe_gate_up_swiglu(const Exl3Expert *experts, int count,
                                           int ffn, const _Float16 *x,
                                           _Float16 *scratch,
-                                          hipStream_t stream = nullptr, bool low_rates_only = false);
+                                          hipStream_t stream = nullptr, bool low_rates_only = false,
+                                          bool mixed_codebook = false);
 hipError_t launch_exl3_moe_down_weighted(const Exl3Expert *experts, int count,
                                          int hidden, const _Float16 *scratch,
                                          const float *router, float *y,
-                                         hipStream_t stream = nullptr, bool low_rates_only = false);
-// low_rates_only requires every matrix in the launch to use 2 or 2.5 bpw.
+                                         hipStream_t stream = nullptr, bool low_rates_only = false,
+                                         bool mixed_codebook = false);
+// low_rates_only requires every matrix in the launch to use MUL1 2 or 2.5 bpw.
+// mixed_codebook selects the separate mixed-format instantiations; leave it
+// false for uniform MUL1 models to preserve their original fast path.
 // M=1 fixed grids use capacity for scratch strides and read active counts on-device.
 hipError_t launch_exl3_m1_route(const int32_t* ids, const float* weights, int capacity,
                                int n_experts, const int32_t* hot_slot, const Exl3Expert* experts,
@@ -148,7 +157,8 @@ hipError_t launch_exl3_m1_route(const int32_t* ids, const float* weights, int ca
 hipError_t launch_exl3_m1_experts(const Exl3Expert* experts, const float* weights,
                                  const int* count, int capacity, int hidden, int ffn,
                                  const _Float16* input, _Float16* scratch, _Float16* output,
-                                 hipStream_t stream, bool low_rates_only = false);
+                                 hipStream_t stream, bool low_rates_only = false,
+                                 bool mixed_codebook = false);
 // Expert-Union Grouped MoE for batched verify: pairs (token, expert) are
 // grouped so all rows in a group share one trellis fetch+decode per tile.
 // Each group must have one expert and identical gate/up and down K splits.
@@ -165,13 +175,15 @@ hipError_t launch_exl3_moe_grouped_gate_up_swiglu(
     const int32_t *grp, const int32_t *splits, int groups, int pairs,
     int splits_max, int ffn, const _Float16 *x, _Float16 *scratch,
     hipStream_t stream = nullptr, int max_rows = 32, bool low_rates_only = false,
-    const int32_t *device_group_count = nullptr, const int32_t *device_pair_count = nullptr);
+    const int32_t *device_group_count = nullptr, const int32_t *device_pair_count = nullptr,
+    int rate_x2 = 0, bool mixed_codebook = false);
 hipError_t launch_exl3_moe_grouped_down_weighted(
     const Exl3Expert *experts, const int32_t *off, const int32_t *grp,
     const int32_t *splits, int groups, int pairs, int splits_max, int hidden,
     const _Float16 *scratch, const int32_t *tpair, const float *trw, int T,
     int k_used, float *y, hipStream_t stream = nullptr, bool low_rates_only = false,
-    const int32_t *device_group_count = nullptr);
+    const int32_t *device_group_count = nullptr, int rate_x2 = 0,
+    bool mixed_codebook = false);
 
 // Device-side low-batch tree MoE routing metadata build. The kernel reproduces
 // the host bucketer's integer metadata exactly: bucket order is first-seen in
@@ -202,6 +214,16 @@ hipError_t launch_exl3_tree_moe_group_build(
     int32_t *cold_grp, int32_t *cold_sgu, int32_t *cold_sdn, int32_t *cold_tpair,
     int32_t *flags, int32_t *counts_device, int32_t *counts_pinned,
     int32_t *scratch, int scratch_ints, hipStream_t stream);
+hipError_t launch_exl3_tree_moe_group_build_fused(
+    const int32_t *rids, int T, int k_used, int n_exp,
+    const int32_t *hot_slot, const Exl3Expert *experts,
+    Exl3TreeMoeSplits splits, int max_pairs,
+    Exl3Expert *hot_e, int32_t *hot_off, int32_t *hot_tok,
+    int32_t *hot_grp, int32_t *hot_sgu, int32_t *hot_sdn, int32_t *hot_tpair,
+    Exl3Expert *cold_e, int32_t *cold_off, int32_t *cold_tok,
+    int32_t *cold_grp, int32_t *cold_sgu, int32_t *cold_sdn, int32_t *cold_tpair,
+    int32_t *flags, int32_t *counts_device, int32_t *counts_pinned,
+    hipStream_t stream);
 // Prefill MoE gather/scatter (slot convention: cold pairs [0,pc) then hot
 // pairs [pc,P); both buffers indexed by slot). gather copies x rows
 // x[pair_src[p]] into cold_x (pinned, 8060S-visible) or hot_x (VRAM);
@@ -281,7 +303,7 @@ hipError_t launch_exl3_pf_moe_stage(
     int npairs, int n_exp, int which, int rows, int cols,
     const _Float16 *x, _Float16 *xr, float *y, hipStream_t stream,
     int part_id = 0, unsigned gcap = 128,
-    const int32_t *token_src = nullptr);
+    const int32_t *token_src = nullptr, int rate_x2 = 0);
 // Fused gate+up variant: runs both projections (which 0 -> y_g, 1 -> y_u) in
 // one stage — one rotated-input prep pass over x into xr_g/xr_u (xr_u rows
 // are skipped when an expert's gate.suh == up.suh since the fused gemm

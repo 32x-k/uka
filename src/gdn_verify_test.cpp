@@ -340,6 +340,41 @@ float commit_graph_us(Replay replay, hipStream_t stream) {
     return samples[2];
 }
 
+// MIX1 packs Q/K/V, groups contiguous V heads and updates the history in
+// place. Compare long launches with the original short-chunk path, including
+// a second chunk that must consume the first one's final three samples.
+bool test_mix(int T, const Inputs& in, hipStream_t st) {
+    const size_t tc = size_t(T) * C, th = size_t(T) * HV, tv = size_t(T) * V;
+    Dev<float> cr(in.conv0), cf(in.conv0), sr(in.state0), sf(in.state0);
+    Dev<float> hr(tc), hf(tc), br(th), bf(th), gr(th), gf(th), yr(tv), yf(tv);
+    Dev<unsigned> ctr(HV);
+    auto scan = [&](float* conv, float* state, float* h, float* gate, float* beta, float* y, int step) {
+        for (int t = 0; t < T; t += step) {
+            const int n = std::min(step, T - t);
+            auto* packed = h + size_t(t) * C;
+            auto* g = gate + size_t(t) * HV;
+            auto* b = beta + size_t(t) * HV;
+            kernels::launch_gdn_verify_prep(conv, conv, in.d_qkv->p + size_t(t) * C, in.d_cw->p,
+                nullptr, packed, nullptr, nullptr, nullptr, in.d_wa->p, in.d_wb->p,
+                in.d_xab->p + size_t(t) * H, H, in.d_dt->p, in.d_sa->p, g, b, ctr.p,
+                n, C, HK, HV, kEps, true, st);
+            kernels::launch_gdn_verify_step_norm(state, state, packed, packed + QK, packed + 2 * QK,
+                C, HK, g, b, in.d_z->p + size_t(t) * V, in.d_norm->p, y + size_t(t) * V,
+                ctr.p, n, HV, S, kEps, st, HV / HK);
+        }
+    };
+    scan(cr.p, sr.p, hr.p, gr.p, br.p, yr.p, 32);
+    scan(cf.p, sf.p, hf.p, gf.p, bf.p, yf.p, 1024);
+    HIP_CHECK(hipStreamSynchronize(st));
+    bool ok = cmp_dev("mix conv", cr, cf, size_t(C) * 3);
+    ok &= cmp_dev("mix packed", hr, hf, tc);
+    ok &= cmp_dev("mix gate", gr, gf, th);
+    ok &= cmp_dev("mix beta", br, bf, th);
+    ok &= cmp_dev("mix state", sr, sf, size_t(HV) * S * S);
+    ok &= cmp_dev("mix output", yr, yf, tv);
+    return ok;
+}
+
 bool test_commit(bool expanded, bool pooled, const Inputs& in, hipStream_t stream) {
     const int hv = expanded ? HV : 32;
     const int channels = (2 * HK + hv) * S;
@@ -433,6 +468,11 @@ int main() {
             if (!test_commit(expanded, pooled, commit, stream)) ++g_fail;
     HIP_CHECK(hipStreamDestroy(stream));
     free_inputs(commit);
+    for (int T : {1, 63, 64, 65, 1024, 2048}) {
+        Inputs in = gen_inputs(T, rng);
+        if (!test_mix(T, in, nullptr)) ++g_fail;
+        free_inputs(in);
+    }
     int n_pass = 0, n_fail = 0;
     for (int T : {2, 3, 4, 5, 6, 8, 12, 16}) {
         Inputs in = gen_inputs(T, rng);

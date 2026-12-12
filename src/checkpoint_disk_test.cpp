@@ -230,6 +230,32 @@ int main(int argc, char** argv) {
     disk.close();
 
     CheckpointDisk negative;
+    const auto mix_root = dir / "disk-mix";
+    const auto mix = (dir / "model.mix").string();
+    const auto ple = (dir / "ple.gguf").string();
+    auto open_mix = [&] {
+        negative.close();
+        std::vector<std::string> files;
+        std::string config;
+        append_mix_identity(files, config, mix, ple);
+        const auto id = checkpoint_identity(files, config);
+        check(!id.empty() && negative.open(mix_root, 4096, id, 64), "open non-TWX MIX disk");
+    };
+    std::ofstream(mix) << "MIX A";
+    std::ofstream(ple) << "PLE A";
+    open_mix();
+    check(negative.save(a, true), "save MIX checkpoint");
+    open_mix();
+    check(negative.best_prefix(a.tokens, 0, 4, true).has_value(), "same MIX and PLE hit");
+    std::ofstream(mix) << "MIX B";
+    open_mix();
+    check(!negative.best_prefix(a.tokens, 0, 4, true), "MIX change misses");
+    std::ofstream(mix) << "MIX A";
+    std::ofstream(ple) << "PLE B";
+    open_mix();
+    check(!negative.best_prefix(a.tokens, 0, 4, true), "PLE change misses");
+    negative.close();
+
     const auto nohead_root = dir / "disk-nohead";
     check(negative.open(nohead_root, 4096, no_head_identity, 64), "open no-native-head disk");
     check(negative.save(a, true), "save no-native-head checkpoint");

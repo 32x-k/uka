@@ -76,11 +76,13 @@ void UkaEngine::rebuild_lm_graphs() {
         if (lm_graph_) { hipGraphExecDestroy(lm_graph_); lm_graph_ = nullptr; }
         hipGraph_t lg = nullptr;
         hipStream_t ps = rt_.primary_stream();
+        rebuild_mix_token_graph(ps);
         if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) == hipSuccess) {
             record_lm_head(ps);
             if (hipStreamEndCapture(ps, &lg) == hipSuccess && lg) {
-                hipGraphInstantiate(&lm_graph_, lg, nullptr, nullptr, 0);
-                upload_graph_exec(lm_graph_, ps);
+                if (hipGraphInstantiate(&lm_graph_, lg, nullptr, nullptr, 0) == hipSuccess)
+                    upload_graph_exec(lm_graph_, ps);
+                else lm_graph_ = nullptr;
                 hipGraphDestroy(lg);
             }
         }

@@ -9,6 +9,14 @@
 
 namespace uka {
 
+inline void append_mix_identity(std::vector<std::string>& files, std::string& config,
+                                const std::string& mix, const std::string& ple) {
+    if (mix.empty()) return;
+    config += ple.empty() ? "/mix1:v2:local" : "/mix1:v2:ple";
+    files.push_back(mix);
+    if (!ple.empty()) files.push_back(ple);
+}
+
 struct CheckpointIdentityStats {
     uint64_t files = 0;
     uint64_t cache_hits = 0;

@@ -1,4 +1,6 @@
+#include "engine_mix.hpp"
 #include "uka/dflash2.hpp"
+#include "uka/env_flags.hpp"
 #include "uka/mtp.hpp"
 #include "uka/qwen4_kernels.hpp"
 #include "uka/prefill_kernels.hpp"
@@ -313,6 +315,16 @@ bool DFlash2Drafter::load(
         return false;
     }
     target_hidden_size_ = target_hidden_size > 0 ? target_hidden_size : cfg_.hidden_size;
+    unsigned mix_rows = 0;
+    if (main_embd_type == TensorType::MIX1) {
+        const auto* embedding = static_cast<const mix::Runtime::Projection*>(main_token_embd_q8_0);
+        if (!embedding || embedding->cols != unsigned(cfg_.hidden_size) ||
+            (cfg_.mask_token_id < 0 || unsigned(cfg_.mask_token_id) >= embedding->rows) || unsigned(vocab_size) > embedding->rows) {
+            err = "DFlash2 MIX1 mask token or embedding shape is unsupported";
+            return false;
+        }
+        mix_rows = embedding->rows;
+    }
     rms_eps_   = cfg_.rms_norm_eps;
     rope_theta_ = cfg_.rope_theta;
     layers_.assign(cfg_.num_layers, LayerWeights{});
@@ -391,14 +403,20 @@ bool DFlash2Drafter::load(
         return true;
     };
 
-    auto upload_bf16 = [&](const std::string& name, uint16_t*& dst, size_t expected_elems) -> bool {
+    auto upload_bf16 = [&](const std::string& name, uint16_t*& dst, size_t expected_elems,
+                           bool selector_vocab = false) -> bool {
         auto it = tensors.find(name);
         if (it == tensors.end()) { err = "Missing DFlash2 tensor: " + name; return false; }
         const size_t nbytes = it->second.off_end - it->second.off_beg;
-        if (nbytes != expected_elems * 2) { err = "Shape mismatch for DFlash2 tensor: " + name; return false; }
+        // MIX1 has a logical BPE vocabulary and a padded checkpoint table.
+        const size_t expected_bytes = expected_elems * sizeof(uint16_t);
+        const bool padded = selector_vocab && mix_rows && it->second.shape.size() == 2 &&
+            it->second.shape[0] == mix_rows && it->second.shape[1] == cfg_.selector_rank &&
+            nbytes == size_t(mix_rows) * cfg_.selector_rank * sizeof(uint16_t);
+        if (nbytes != expected_bytes && !padded) { err = "Shape mismatch for DFlash2 tensor: " + name; return false; }
         if (!alloc_dev(dst, expected_elems, vram_allocs_, err)) return false;
-        hipMemcpy(dst, data_base + it->second.off_beg, nbytes, hipMemcpyHostToDevice);
-        total_vram += nbytes;
+        hipMemcpy(dst, data_base + it->second.off_beg, expected_bytes, hipMemcpyHostToDevice);
+        total_vram += expected_bytes;
         return true;
     };
 
@@ -442,8 +460,8 @@ bool DFlash2Drafter::load(
     }
     if (has_sel_proj) {
         if (!upload_uka_q8("candidate_selector.hidden_projection.weight", w_sel_proj_, cfg_.selector_rank, cfg_.hidden_size) ||
-            !upload_bf16("candidate_selector.predecessor_codebook", w_pred_cb_, static_cast<size_t>(vocab_size_) * cfg_.selector_rank) ||
-            !upload_bf16("candidate_selector.successor_codebook", w_succ_cb_, static_cast<size_t>(vocab_size_) * cfg_.selector_rank)) {
+            !upload_bf16("candidate_selector.predecessor_codebook", w_pred_cb_, static_cast<size_t>(vocab_size_) * cfg_.selector_rank, true) ||
+            !upload_bf16("candidate_selector.successor_codebook", w_succ_cb_, static_cast<size_t>(vocab_size_) * cfg_.selector_rank, true)) {
             unmap_file();
             unload();
             return false;
@@ -526,19 +544,41 @@ bool DFlash2Drafter::load(
         return false;
     }
     hipDeviceProp_t device{};
-    if (cfg_.hidden_size == 2048 && cfg_.num_layers == 5 && cfg_.block_size == 8 &&
-        main_out_type_ == TensorType::UKA_Q8 && !std::getenv("UKA_DFLASH2_BASELINE") &&
+    const bool fast_2560 = cfg_.hidden_size == 2560 && env_flag_default_on(std::getenv("UKA_DRAFTER_FAST"));
+    const bool legacy_2048 = cfg_.hidden_size == 2048 && main_out_type_ == TensorType::UKA_Q8;
+    if ((legacy_2048 || fast_2560) && cfg_.num_layers == 5 && cfg_.block_size == 8 &&
+        !std::getenv("UKA_DFLASH2_BASELINE") &&
         hipGetDeviceProperties(&device, primary_dev_id_) == hipSuccess &&
         std::string_view(device.gcnArchName).starts_with("gfx1201")) {
-        if (!alloc_dev(d_attn_splits_, size_t(kMaxBlockRows) * cfg_.num_attention_heads *
-                       kernels::kDFlash2AttentionSplits * kernels::kDFlash2AttentionPartial,
-                       vram_allocs_, err)) return false;
-        if (!std::getenv("UKA_DFLASH2_F32_HEAD")) {
+        if (legacy_2048) {
+            if (!alloc_dev(d_attn_splits_, size_t(kMaxBlockRows) * cfg_.num_attention_heads *
+                           kernels::kDFlash2AttentionSplits * kernels::kDFlash2AttentionPartial,
+                           vram_allocs_, err)) return false;
+            if (!std::getenv("UKA_DFLASH2_F32_HEAD")) {
+                const int q8_width = std::max({cfg_.hidden_size, cfg_.intermediate_size,
+                                               cfg_.num_attention_heads * cfg_.head_dim});
+                if (!alloc_dev(d_head_q_, size_t(kMaxBlockRows) * q8_width, vram_allocs_, err) ||
+                    !alloc_dev(d_head_scale_, size_t(kMaxBlockRows) * (q8_width / 32),
+                               vram_allocs_, err)) return false;
+            }
+        } else {
+            // Reuse the large logits scratch for transient attention partials and
+            // quantized activations. Both are consumed before the LM head writes
+            // logits, so the opt-in 2560 draft path adds no VRAM allocation.
+            auto* scratch = reinterpret_cast<uint8_t*>(d_logits_);
+            const size_t attn_bytes = size_t(kMaxBlockRows) * cfg_.num_attention_heads *
+                kernels::kDFlash2AttentionSplits * kernels::kDFlash2AttentionPartial * sizeof(float);
             const int q8_width = std::max({cfg_.hidden_size, cfg_.intermediate_size,
                                            cfg_.num_attention_heads * cfg_.head_dim});
-            if (!alloc_dev(d_head_q_, size_t(kMaxBlockRows) * q8_width, vram_allocs_, err) ||
-                !alloc_dev(d_head_scale_, size_t(kMaxBlockRows) * (q8_width / 32),
-                           vram_allocs_, err)) return false;
+            const size_t q8_bytes = size_t(kMaxBlockRows) * q8_width;
+            const size_t scale_bytes = size_t(kMaxBlockRows) * (q8_width / 32) * sizeof(float);
+            const size_t scratch_bytes = size_t(15) * vocab_size_ * sizeof(float);
+            if (attn_bytes + q8_bytes + scale_bytes > scratch_bytes) return false;
+            d_attn_splits_ = reinterpret_cast<float*>(scratch);
+            if (!std::getenv("UKA_DFLASH2_F32_HEAD")) {
+                d_head_q_ = reinterpret_cast<int8_t*>(scratch + attn_bytes);
+                d_head_scale_ = reinterpret_cast<float*>(scratch + attn_bytes + q8_bytes);
+            }
         }
     }
 
@@ -634,7 +674,11 @@ bool DFlash2Drafter::submit_draft_(int k, int base_pos, int32_t anchor_id,
             }
         };
         // 1. Embed anchor + (B-1) mask tokens -> initial RMSNorm
-        if (main_embd_bf16_) {
+        if (main_embd_type_ == TensorType::MIX1) {
+            const auto& embedding = *static_cast<const mix::Runtime::Projection*>(main_embd_q8_0_);
+            embedding.runtime->embed(embedding.matrix, d_sel_->blk_toks, 0, d_hid_[0], B,
+                                     cfg_.hidden_size, 1, s);
+        } else if (main_embd_bf16_) {
             launch_exl3_embed_batch(main_embd_bf16_, d_sel_->blk_toks, d_hid_[0], B, cfg_.hidden_size, s);
         } else {
             if (main_embd_type_ == TensorType::Q5_K) {
@@ -695,13 +739,21 @@ bool DFlash2Drafter::submit_draft_(int k, int base_pos, int32_t anchor_id,
             kernels::launch_f32_to_fp16_batch(final_k, d_lm_x_fp16_, k * cfg_.hidden_size, s);
             auto xf  = reinterpret_cast<const _Float16*>(d_lm_x_fp16_);
             auto xr  = reinterpret_cast<_Float16*>(d_lm_xr_);
-            // K-split=4 quadruples the block count on the giant vocab GEMV —
-            // ~2x faster at these tiny m. Re-associates the draft logits, but
-            // draft outputs only steer candidate proposals (verify argmax is
-            // unchanged), so the accepted token stream is unaffected.
-            lm_st = (k < 8) ? launch_exl3_gemv_f16_sp(main_out_exl3_, xf, d_logits_, xr, k, 4, s)
-                            : launch_exl3_gemm_wmma(main_out_exl3_, xf, d_logits_, xr, k, s);
-        } else if (d_head_q_) {
+            // Draft logits only steer candidate proposals (verify argmax is
+            // unchanged), so the accepted token stream is unaffected. The
+            // UKA_DRAFTER_FAST=0 uses K-split=4; the default unsplit
+            // multi-row kernel shares each decoded trellis tile across rows.
+            if (k < 8) {
+                lm_st = env_flag_default_on(std::getenv("UKA_DRAFTER_FAST"))
+                    ? launch_exl3_gemv_f16_rows(main_out_exl3_, xf, d_logits_, k, s)
+                    : launch_exl3_gemv_f16_sp(main_out_exl3_, xf, d_logits_, xr, k, 4, s);
+            } else {
+                lm_st = launch_exl3_gemm_wmma(main_out_exl3_, xf, d_logits_, xr, k, s);
+            }
+        } else if (main_out_type_ == TensorType::MIX1) {
+            const auto& head = *static_cast<const mix::Runtime::Projection*>(active_out_ptr_);
+            head.runtime->project(head.matrix, final_k, d_logits_, k, active_vocab_, cfg_.hidden_size, s);
+        } else if (d_head_q_ && main_out_type_ == TensorType::UKA_Q8) {
             kernels::launch_dflash2_q8_head(active_out_ptr_, final_k, d_logits_, d_head_q_,
                                             d_head_scale_, k, active_vocab_, cfg_.hidden_size, s);
         } else {
@@ -739,6 +791,10 @@ bool DFlash2Drafter::submit_draft_(int k, int base_pos, int32_t anchor_id,
         record_draft(ps);
     }
 
+    if (main_embd_type_ == TensorType::MIX1) {
+        const auto& embedding = *static_cast<const mix::Runtime::Projection*>(main_embd_q8_0_);
+        if (!embedding.runtime->check(err)) return false;
+    }
     const auto status = lm_st == hipSuccess ? hipEventRecord(ev_done_, ps) : lm_st;
     if (status != hipSuccess) {
         hipStreamSynchronize(ps);

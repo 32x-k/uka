@@ -133,14 +133,32 @@ endif()
 
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 
-# Standalone CPU exporter: the same host dequantization used for shared heads.
-add_executable(uka-dfly2-target-init tools/dfly2_target_init.cpp src/gguf.cpp src/dfly2_export.cpp)
-target_include_directories(uka-dfly2-target-init PRIVATE include)
-target_link_libraries(uka-dfly2-target-init PRIVATE json-c OpenSSL::Crypto)
-
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+
+add_library(uka_gguf_index STATIC src/gguf_index.cpp)
+target_include_directories(uka_gguf_index PUBLIC include)
+target_compile_options(uka_gguf_index PRIVATE -Wall -Wextra -Werror)
+
+add_library(uka_ple_q8 STATIC src/ple_q8_loader.cpp)
+target_include_directories(uka_ple_q8 PUBLIC include)
+target_link_libraries(uka_ple_q8 PRIVATE uka_gguf_index)
+target_compile_options(uka_ple_q8 PRIVATE -O3 -Wall -Wextra -Werror -fno-fast-math)
+
+# Standalone CPU exporter: the same host dequantization used for shared heads.
+add_executable(uka-dfly2-target-init tools/dfly2_target_init.cpp src/gguf.cpp src/dfly2_export.cpp)
+target_include_directories(uka-dfly2-target-init PRIVATE include)
+target_link_libraries(uka-dfly2-target-init PRIVATE json-c OpenSSL::Crypto uka_gguf_index)
+
+add_library(uka_mix STATIC
+    src/mix/mix_reader.cpp
+    src/mix/mix_ref_decode.cpp
+    src/mix/mix_tile_repack.cpp
+    src/twx_loader.cpp)
+target_include_directories(uka_mix PUBLIC include)
+target_compile_options(uka_mix PRIVATE -O3 -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off)
+target_link_libraries(uka_mix PUBLIC pthread)
 
 add_library(uka_ple_ng8 STATIC src/ple_ng8.cpp)
 target_include_directories(uka_ple_ng8 PUBLIC include)
@@ -200,6 +218,7 @@ set(UKA_HIP_SOURCES
     src/kernels/dfly2_qsa_ops.hip
     src/kernels/hybridspec_ops.hip
     src/kernels/vision_ops.hip
+    src/kernels/native_runtime_ops.hip
 )
 set_source_files_properties(${UKA_HIP_SOURCES} PROPERTIES LANGUAGE CXX)
 
@@ -217,6 +236,7 @@ add_library(uka_core STATIC
     src/tree_spec.cpp
     src/targetrows_unispec.cpp
     src/suffix_tree.cpp
+    src/ngram_branch.cpp
     src/dfly2_export.cpp
     src/dfly2_loader.cpp
     src/dfly2_draft.cpp
@@ -226,6 +246,8 @@ add_library(uka_core STATIC
     src/checkpoint_disk.cpp
     src/engine.cpp
     src/engine_load.cpp
+    src/engine_kvoffload.cpp
+    src/engine_mix.cpp
     src/engine_backend.cpp
     src/engine_decode.cpp
     src/engine_checkpoint.cpp
@@ -253,12 +275,32 @@ if(UKA_DISABLE_MACHINE_SINK)
     set_property(SOURCE src/kernels/exl3_ops.hip src/kernels/prefill_ops.hip
         APPEND PROPERTY COMPILE_OPTIONS "-mllvm" "-disable-machine-sink")
 endif()
-target_link_libraries(uka_core PUBLIC pthread PRIVATE OpenSSL::Crypto uka_ple_ng8)
+target_link_libraries(uka_core PUBLIC pthread uka_mix uka_ple_q8 PRIVATE OpenSSL::Crypto uka_ple_ng8 uka_gguf_index)
 
 # Main inference CLI
 add_executable(uka src/main.cpp)
 target_compile_options(uka PRIVATE ${UKA_COMMON_FLAGS})
 target_link_libraries(uka PRIVATE uka_core)
+
+# Native KFD/PM4 inference CLI. This deliberately reuses the production host
+# objects while replacing only the HIP host runtime symbols; it must not link
+# libamdhip64 because KFD grants one GPU VM per process.
+find_library(UKA_LLVM_LIBRARY LLVM REQUIRED)
+add_executable(uka-native
+    src/main.cpp
+    src/runtime/amd/native.cpp
+    src/runtime/amd/hsaco.cpp
+    src/runtime/amd/hsaco_audit.cpp
+    src/runtime/amd/hip_shim.cpp
+)
+target_include_directories(uka-native PRIVATE include src/runtime/amd)
+target_compile_definitions(uka-native PRIVATE UKA_NATIVE_PROCESS=1)
+target_compile_features(uka-native PRIVATE cxx_std_23)
+target_compile_options(uka-native PRIVATE
+    -O3 -march=native -Wall -Wextra -Werror
+    -Wno-unused-parameter -Wno-unused-result -Wno-unused-value)
+target_link_options(uka-native PRIVATE -no-hip-rt)
+target_link_libraries(uka-native PRIVATE uka_core OpenSSL::Crypto ${UKA_LLVM_LIBRARY})
 
 # Persistent-process EVICT N=1 comparison harness (one model load per sweep)
 add_executable(uka-evict-n1-bench src/evict_n1_bench.cpp)
@@ -292,6 +334,11 @@ target_include_directories(uka-exl3-highbpw-test PRIVATE include)
 target_compile_options(uka-exl3-highbpw-test PRIVATE -O3 -Wall -Wextra -Werror)
 target_link_libraries(uka-exl3-highbpw-test PRIVATE uka_core)
 
+# Mixed-K / mixed-codebook EXL3 MoE bit-exactness and prefill smoke test.
+add_executable(uka-exl3-mixed-moe-test src/exl3_mixed_moe_test.cpp)
+target_compile_options(uka-exl3-mixed-moe-test PRIVATE ${UKA_COMMON_FLAGS})
+target_link_libraries(uka-exl3-mixed-moe-test PRIVATE uka_core)
+
 # GPU token-histogram repeat-penalty sampling test (vs CPU reference)
 add_executable(uka-sample-test src/gpu_hist_sample_test.cpp)
 target_compile_options(uka-sample-test PRIVATE ${UKA_COMMON_FLAGS})
@@ -311,6 +358,11 @@ target_link_libraries(uka-lmhead-test PRIVATE uka_core)
 add_executable(uka-suffix-test src/suffix_tree_test.cpp src/suffix_tree.cpp)
 target_include_directories(uka-suffix-test PRIVATE include)
 target_compile_options(uka-suffix-test PRIVATE -O3 -Wall -Wextra)
+
+add_executable(uka-ngram-branch-test
+    src/ngram_branch_test.cpp src/ngram_branch.cpp src/dforktree.cpp src/sequoia_tree.cpp src/tree_spec.cpp)
+target_include_directories(uka-ngram-branch-test PRIVATE include)
+target_compile_options(uka-ngram-branch-test PRIVATE -O3 -Wall -Wextra -Werror)
 
 # BanditSpec online speculation controller test (header-only, CPU-only)
 add_executable(uka-bandit-test src/bandit_spec_test.cpp)
@@ -344,7 +396,7 @@ target_include_directories(uka-sequoia-tree-test PRIVATE include)
 target_compile_options(uka-sequoia-tree-test PRIVATE -O3 -Wall -Wextra -Werror)
 
 add_executable(uka-tree-evict-n1-test
-    src/tree_evict_n1_test.cpp src/dforktree.cpp src/sequoia_tree.cpp src/tree_spec.cpp)
+    src/tree_evict_n1_test.cpp src/dforktree.cpp src/sequoia_tree.cpp src/tree_spec.cpp src/ngram_branch.cpp)
 target_include_directories(uka-tree-evict-n1-test PRIVATE include)
 target_compile_options(uka-tree-evict-n1-test PRIVATE -O3 -Wall -Wextra -Werror)
 
@@ -427,15 +479,30 @@ add_executable(uka-qsa-batched-idxselect-test src/qsa_batched_idxselect_test.cpp
 target_compile_options(uka-qsa-batched-idxselect-test PRIVATE ${UKA_COMMON_FLAGS})
 target_link_libraries(uka-qsa-batched-idxselect-test PRIVATE uka_core)
 
+add_executable(uka-qsa-twindex-test src/qsa_twindex_test.cpp src/twx_loader.cpp)
+target_compile_options(uka-qsa-twindex-test PRIVATE ${UKA_COMMON_FLAGS})
+target_link_libraries(uka-qsa-twindex-test PRIVATE uka_core)
+
+add_executable(uka-kv-offload-test src/kv_offload_test.cpp)
+target_compile_options(uka-kv-offload-test PRIVATE ${UKA_COMMON_FLAGS})
+target_link_libraries(uka-kv-offload-test PRIVATE uka_core)
+
 # Single-pass tree-verify kernels vs sequential scratch-ring reference
 add_executable(uka-grouped-routed-moe-test src/grouped_routed_moe_test.cpp)
 target_compile_options(uka-grouped-routed-moe-test PRIVATE ${UKA_COMMON_FLAGS})
 target_link_libraries(uka-grouped-routed-moe-test PRIVATE uka_core)
 
+add_executable(uka-prefill-moe-wmma-k-test src/prefill_moe_wmma_k_test.cpp)
+target_compile_options(uka-prefill-moe-wmma-k-test PRIVATE ${UKA_COMMON_FLAGS})
+target_link_libraries(uka-prefill-moe-wmma-k-test PRIVATE uka_core)
 
 add_executable(uka-router16-verify-test src/router16_verify_test.cpp)
 target_compile_options(uka-router16-verify-test PRIVATE ${UKA_COMMON_FLAGS})
 target_link_libraries(uka-router16-verify-test PRIVATE uka_core)
+
+add_executable(uka-prefill-small-n-gemm-test src/prefill_small_n_gemm_test.cpp)
+target_compile_options(uka-prefill-small-n-gemm-test PRIVATE ${UKA_COMMON_FLAGS})
+target_link_libraries(uka-prefill-small-n-gemm-test PRIVATE uka_core)
 
 add_executable(uka-tree-singlepass-test src/tree_singlepass_test.cpp)
 target_compile_options(uka-tree-singlepass-test PRIVATE ${UKA_COMMON_FLAGS})
@@ -459,6 +526,10 @@ add_executable(uka-draft-calib-test src/draft_calib_test.cpp)
 target_include_directories(uka-draft-calib-test PRIVATE include)
 target_compile_options(uka-draft-calib-test PRIVATE -O3 -Wall -Wextra -Werror)
 
+add_executable(uka-mtp-policy-test src/mtp_policy_test.cpp)
+target_include_directories(uka-mtp-policy-test PRIVATE include)
+target_compile_options(uka-mtp-policy-test PRIVATE -O3 -Wall -Wextra -Werror)
+
 # CPU-only Q6_K scalar oracle and fused-expert type coverage test.
 add_executable(uka-q6k-cpu-test src/q6k_cpu_test.cpp)
 target_include_directories(uka-q6k-cpu-test PRIVATE include)
@@ -480,7 +551,7 @@ target_compile_options(uka-tokenizer-bench PRIVATE -O3 -march=native -Wall -Wext
 # CPU-only HTTP test fixture with real tokenization and stubbed model execution.
 add_executable(uka-server-cpu-fixture
     src/server_cpu_fixture.cpp src/server.cpp src/translate.cpp src/tokenizer.cpp src/direct_reader.cpp src/checkpoint_disk.cpp
-    src/hybridspec.cpp src/targetrows_unispec.cpp src/dforktree.cpp src/tree_spec.cpp)
+    src/hybridspec.cpp src/targetrows_unispec.cpp src/dforktree.cpp src/tree_spec.cpp src/ngram_branch.cpp)
 target_compile_options(uka-server-cpu-fixture PRIVATE ${UKA_COMMON_FLAGS})
 target_include_directories(uka-server-cpu-fixture PRIVATE include)
 target_link_libraries(uka-server-cpu-fixture PRIVATE pthread OpenSSL::Crypto uka_ple_ng8)
@@ -488,6 +559,12 @@ target_link_libraries(uka-server-cpu-fixture PRIVATE pthread OpenSSL::Crypto uka
 add_executable(uka-server-format-test src/server_format_test.cpp)
 target_include_directories(uka-server-format-test PRIVATE include)
 target_compile_options(uka-server-format-test PRIVATE ${UKA_COMMON_FLAGS})
+
+# MIX1 multi-turn prefix reuse: chat branch points, deterministic prefill chunk
+# planner and checkpoint store restore decisions (header-only, CPU-only).
+add_executable(uka-prefill-branch-test src/prefill_branch_test.cpp)
+target_include_directories(uka-prefill-branch-test PRIVATE include)
+target_compile_options(uka-prefill-branch-test PRIVATE ${UKA_COMMON_FLAGS})
 
 add_executable(uka-translate-test src/translate_test.cpp src/translate.cpp)
 target_include_directories(uka-translate-test PRIVATE include)
@@ -513,7 +590,7 @@ add_executable(uka-gguf-qwen4-test
 )
 target_include_directories(uka-gguf-qwen4-test PRIVATE include)
 target_compile_options(uka-gguf-qwen4-test PRIVATE -Wall -Wextra -Werror -fexceptions)
-target_link_libraries(uka-gguf-qwen4-test PRIVATE OpenSSL::Crypto)
+target_link_libraries(uka-gguf-qwen4-test PRIVATE OpenSSL::Crypto uka_gguf_index)
 
 add_executable(uka-native-amd-abi-test tools/native_amd_abi_test.cpp)
 target_include_directories(uka-native-amd-abi-test PRIVATE src)
@@ -537,7 +614,88 @@ target_include_directories(uka-ple-ng8-test PRIVATE include)
 target_compile_options(uka-ple-ng8-test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(uka-ple-ng8-test PRIVATE uka_ple_ng8 json-c OpenSSL::Crypto)
 
+add_executable(uka-mix-test src/mix/mix_test.cpp)
+target_link_libraries(uka-mix-test PRIVATE uka_mix uka_ple_q8)
+# hipcc adds amdhip64 to its link line. The CPU-only test has no HIP symbols.
+target_link_options(uka-mix-test PRIVATE -Wl,--as-needed)
+target_compile_options(uka-mix-test PRIVATE -O3 -Wall -Wextra -Werror -ffp-contract=off)
+
+# Standalone code object shared by the HIP module and native KFD dispatch paths.
+find_program(UKA_MIX_OFFLOAD_BUNDLER clang-offload-bundler
+             HINTS /opt/rocm/lib/llvm/bin /opt/rocm/llvm/bin REQUIRED)
+set(UKA_MIX_HSACO "${CMAKE_CURRENT_BINARY_DIR}/mix_wave32.gfx1201.hsaco")
+add_custom_command(
+    OUTPUT "${UKA_MIX_HSACO}"
+    BYPRODUCTS "${UKA_MIX_HSACO}.bundle"
+    COMMAND "${CMAKE_CXX_COMPILER}" -std=c++23 -O3 -Wall -Wextra -Werror
+            -mno-wavefrontsize64 -ffp-contract=off -mcode-object-version=5
+            --offload-arch=gfx1201 --cuda-device-only -x hip "-I${CMAKE_CURRENT_SOURCE_DIR}/include"
+            -c "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/mix_wave32.hip"
+            -o "${UKA_MIX_HSACO}.bundle"
+    COMMAND "${UKA_MIX_OFFLOAD_BUNDLER}" --type=o
+            --targets=hipv4-amdgcn-amd-amdhsa--gfx1201,host-x86_64-unknown-linux-gnu-
+            --input=${UKA_MIX_HSACO}.bundle --output=${UKA_MIX_HSACO} --output=/dev/null --unbundle
+    DEPENDS src/kernels/mix_wave32.hip src/kernels/reduce_tile.cuh include/uka/mix_abi.hpp include/uka/mix_matrix.hpp
+    VERBATIM)
+add_custom_target(uka-mix-hsaco ALL DEPENDS "${UKA_MIX_HSACO}")
+set_source_files_properties(src/engine_mix.cpp PROPERTIES
+    OBJECT_DEPENDS "${UKA_MIX_HSACO}"
+    COMPILE_OPTIONS "-fexceptions"
+    COMPILE_DEFINITIONS "UKA_MIX_HSACO=\"${UKA_MIX_HSACO}\"")
+
+add_executable(uka-mix-wave32-test
+    src/mix/mix_wave32_test.cpp src/runtime/amd/native.cpp src/runtime/amd/hsaco.cpp)
+target_include_directories(uka-mix-wave32-test PRIVATE src/runtime/amd)
+target_compile_options(uka-mix-wave32-test PRIVATE -O3 -Wall -Wextra -Werror -ffp-contract=off)
+target_link_libraries(uka-mix-wave32-test PRIVATE uka_mix amdhip64 ${UKA_P4_LLVM_LIBRARY})
+add_dependencies(uka-mix-wave32-test uka-mix-hsaco)
+
+add_executable(uka-mix-e2e-test src/mix/mix_e2e_test.cpp)
+target_link_libraries(uka-mix-e2e-test PRIVATE uka_core)
+target_compile_options(uka-mix-e2e-test PRIVATE -O3 -Wall -Wextra -Werror -Wno-unused-value -ffp-contract=off)
+
+# Same synthetic end-to-end fixture, but with the HIP host API replaced by the
+# native KFD/PM4 shim. This exercises the production MIX1 module kernels and
+# graph capture path without linking libamdhip64 into the test process.
+add_executable(uka-mix-e2e-native-test
+    src/mix/mix_e2e_test.cpp
+    src/runtime/amd/native.cpp
+    src/runtime/amd/hsaco.cpp
+    src/runtime/amd/hsaco_audit.cpp
+    src/runtime/amd/hip_shim.cpp
+)
+target_sources(uka-mix-e2e-native-test PRIVATE src/mix/native_regression.cpp)
+target_compile_definitions(uka-mix-e2e-native-test PRIVATE UKA_TEST_NATIVE_SHIM=1)
+target_link_options(uka-mix-e2e-native-test PRIVATE
+    -Wl,--wrap=hipStreamBeginCapture,--wrap=hipMemcpyAsync,--wrap=hipEventRecord,--wrap=hipEventQuery,--wrap=hipGraphLaunch)
+target_include_directories(uka-mix-e2e-native-test PRIVATE include src/runtime/amd)
+target_compile_features(uka-mix-e2e-native-test PRIVATE cxx_std_23)
+target_compile_options(uka-mix-e2e-native-test PRIVATE
+    -O3 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-result -Wno-unused-value -ffp-contract=off)
+target_link_options(uka-mix-e2e-native-test PRIVATE -no-hip-rt)
+target_link_libraries(uka-mix-e2e-native-test PRIVATE uka_core OpenSSL::Crypto ${UKA_LLVM_LIBRARY})
+
 enable_testing()
+
+uka_add_test(uka-mix-e2e gpu-smoke uka-mix-e2e-test)
+set_tests_properties(uka-mix-e2e PROPERTIES TIMEOUT 180)
+uka_add_test(uka-mix-e2e-native gpu-smoke uka-mix-e2e-native-test)
+set_tests_properties(uka-mix-e2e-native PROPERTIES TIMEOUT 180)
+uka_add_test(uka-mix-e2e-native-nograph gpu-smoke uka-mix-e2e-native-test)
+set_tests_properties(uka-mix-e2e-native-nograph PROPERTIES TIMEOUT 180 ENVIRONMENT "UKA_NO_GRAPH=1")
+uka_add_test(uka-mix-wave32-check cpu-fast uka-mix-wave32-test --self-test)
+uka_add_test(uka-mix-wave32-hip gpu-smoke uka-mix-wave32-test --hip "${UKA_MIX_HSACO}")
+uka_add_test(uka-mix-wave32-native gpu-smoke uka-mix-wave32-test --native "${UKA_MIX_HSACO}")
+set_tests_properties(uka-mix-wave32-hip uka-mix-wave32-native PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+uka_add_test(uka-mix-fast cpu-fast uka-mix-test --fast)
+uka_add_test(uka-cpu-loaders cpu-fast uka-mix-test --cpu-loaders)
+uka_add_test(uka-cpu-loaders-real cpu-integration uka-mix-test --cpu-loaders-real)
+set_tests_properties(uka-cpu-loaders PROPERTIES TIMEOUT 30)
+set_tests_properties(uka-cpu-loaders-real PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+uka_add_test(uka-mix-integration cpu-integration uka-mix-test --integration)
+uka_add_test(uka-mix-smoke-or-bench cpu-integration uka-mix-test --smoke-or-bench)
+set_tests_properties(uka-mix-fast uka-mix-integration PROPERTIES TIMEOUT 30)
+set_tests_properties(uka-mix-smoke-or-bench PROPERTIES TIMEOUT 1800)
 
 set(cpu_fast_tests
     uka-bandit-test
@@ -553,10 +711,13 @@ set(cpu_fast_tests
     uka-gguf-qwen4-test
     uka-hot-profile-test
     uka-hybridspec-test
+    uka-mtp-policy-test
     uka-native-p2-hcq-test
+    uka-ngram-branch-test
     uka-prefill-cascade-test
     uka-prefill-gemm-policy-test
     uka-prefill-moe-policy-test
+    uka-prefill-branch-test
     uka-q6k-cpu-test
     uka-sequoia-tree-test
     uka-server-format-test
@@ -575,13 +736,19 @@ foreach(test IN ITEMS uka-treewy-gdn-test uka-tree-qsa-ple-test)
     uka_add_test(${test}-gpu gpu-smoke ${test} --gpu)
 endforeach()
 uka_add_test(uka-qsa-batched-idxselect-test gpu-smoke uka-qsa-batched-idxselect-test)
+uka_add_test(uka-qsa-twindex-test gpu-smoke uka-qsa-twindex-test)
+uka_add_test(uka-kv-offload-selftest cpu-fast uka-kv-offload-test --self-test)
+uka_add_test(uka-kv-offload-test gpu-smoke uka-kv-offload-test --gpu)
 
 foreach(test IN ITEMS uka-sample-test uka-gdn-verify-test uka-lmhead-test
-                      uka-grouped-routed-moe-test uka-tree-singlepass-test
-                      uka-router16-verify-test)
+                      uka-grouped-routed-moe-test uka-prefill-moe-wmma-k-test
+                      uka-tree-singlepass-test uka-router16-verify-test
+                      uka-prefill-small-n-gemm-test)
     uka_add_test(${test} gpu-smoke ${test})
 endforeach()
 uka_add_test(uka-exl3-highbpw-test-gpu gpu-smoke uka-exl3-highbpw-test --gpu)
+uka_add_test(uka-exl3-mixed-moe-test gpu-smoke uka-exl3-mixed-moe-test)
+set_tests_properties(uka-exl3-mixed-moe-test PROPERTIES TIMEOUT 180)
 uka_add_test(uka-exl3-test gpu-full uka-exl3-test)
 
 # The suffix and DForkTree tests also enforce timing bounds.

@@ -88,7 +88,8 @@ void UkaEngine::set_sampling(const SamplingParams&) {}
 double UkaEngine::model_bpw() const { return 0.0; }
 bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& ids, int32_t& next,
                                      int& cache_hit, std::string&, const std::vector<VisionInjection>*,
-                                     PrefixCacheObservation* observation, int fixed_prefix_pos) {
+                                     PrefixCacheObservation* observation, int fixed_prefix_pos,
+                                     const std::vector<int>*) {
     const std::vector<int32_t> prior_cached_ids = cached_tokens_;
     const char* mode = std::getenv("UKA_FIXTURE_CACHE_MODE");
     if (mode && std::string(mode) == "stateful") {
@@ -195,6 +196,8 @@ bool UkaEngine::forward_batch_plain(const std::vector<BatchReq>& requests,
     return true;
 }
 bool UkaEngine::checkpoint_identity_ready() const { return true; }
+// The fixture models the GGUF prefix-cache contract (no branch-point chunking).
+bool UkaEngine::prefill_branch_points_supported() const { return false; }
 bool UkaEngine::save_checkpoint(const std::string& key, std::string&, int32_t next_token_hint, bool,
                                 bool, bool fixed_prefix_boundary, bool decode_produced) {
     SequenceCheckpoint ck;
@@ -286,5 +289,9 @@ int main(int argc, char** argv) {
         }
     }
     cfg.translate = uka::translate_config_from_env();
-    return uka::run_http_server(engine, cfg);
+    const int status = uka::run_http_server(engine, cfg);
+    // Keep the process alive so shutdown tests can distinguish worker
+    // cleanup from the OS closing all descriptors at process exit.
+    if (std::getenv("UKA_FIXTURE_HOLD_AFTER_RETURN")) std::getchar();
+    return status;
 }

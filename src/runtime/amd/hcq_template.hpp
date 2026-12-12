@@ -13,19 +13,19 @@
 
 namespace uka::amd::hcq {
 
-inline constexpr size_t dispatch_dwords = 44;
+inline constexpr size_t dispatch_dwords = 46;
 inline constexpr size_t barrier_dwords = 2;
 inline constexpr size_t signal_dwords = 10;
 inline constexpr size_t entry_lo_dword = 10;
 inline constexpr size_t entry_hi_dword = 11;
 inline constexpr size_t kernarg_lo_dword = 37;
 inline constexpr size_t kernarg_hi_dword = 38;
-inline constexpr size_t grid_x_dword = 40;
-inline constexpr size_t grid_y_dword = 41;
-inline constexpr size_t grid_z_dword = 42;
-inline constexpr size_t signal_address_lo_dword = 49;
-inline constexpr size_t signal_address_hi_dword = 50;
-inline constexpr size_t signal_value_dword = 51;
+inline constexpr size_t grid_x_dword = 42;
+inline constexpr size_t grid_y_dword = 43;
+inline constexpr size_t grid_z_dword = 44;
+inline constexpr size_t signal_address_lo_dword = 53;
+inline constexpr size_t signal_address_hi_dword = 54;
+inline constexpr size_t signal_value_dword = 55;
 inline constexpr size_t kernarg_page_bytes = 4096;
 
 struct TemplateStep {
@@ -57,18 +57,15 @@ class TemplateImage {
 
 public:
   TemplateImage(uint32_t arch, std::span<const TemplateStep> steps) {
-    if (steps.empty() || steps.size() > 16)
-      throw std::invalid_argument("HCQ chain must contain 1..16 dispatches");
+    if (steps.empty() || steps.size() > 256)
+      throw std::invalid_argument("HCQ chain must contain 1..256 dispatches");
     size_t kernarg_cursor = 0;
     for (const auto &step : steps) {
-      if (!step.kernarg_bytes || step.kernarg_bytes % sizeof(uint64_t) ||
+      if (!step.kernarg_bytes ||
           !std::has_single_bit(step.kernarg_alignment) ||
           step.kernarg_alignment > kernarg_page_bytes)
         throw std::invalid_argument("invalid HCQ kernarg layout");
       kernarg_cursor = align_up(kernarg_cursor, step.kernarg_alignment);
-      if (kernarg_cursor > kernarg_page_bytes ||
-          step.kernarg_bytes > kernarg_page_bytes - kernarg_cursor)
-        throw std::invalid_argument("HCQ kernarg chain exceeds one page");
       kernarg_offsets_.push_back(kernarg_cursor);
       kernarg_cursor += step.kernarg_bytes;
       for (size_t i = 0; i < step.groups.size(); ++i)
@@ -83,16 +80,15 @@ public:
       const auto &step = steps_[index];
       const auto dispatch = abi::dispatch_program_packet(
           traits,
-          {step.entry, 0, step.rsrc1, step.rsrc2, step.rsrc3, step.lds_bytes,
-           step.groups, step.threads});
+          {step.entry, 0, 0, step.rsrc1, step.rsrc2, step.rsrc3,
+           step.lds_bytes, step.groups, step.threads});
       static_assert(std::tuple_size_v<decltype(dispatch)> == dispatch_dwords);
       packet_offsets_.push_back(words_.size());
       words_.insert(words_.end(), dispatch.begin(), dispatch.end());
-      if (index + 1 < steps_.size()) {
-        const auto barrier = abi::execution_barrier_packet();
-        static_assert(std::tuple_size_v<decltype(barrier)> == barrier_dwords);
-        words_.insert(words_.end(), barrier.begin(), barrier.end());
-      } else {
+      const auto barrier = abi::execution_barrier_packet();
+      static_assert(std::tuple_size_v<decltype(barrier)> == barrier_dwords);
+      words_.insert(words_.end(), barrier.begin(), barrier.end());
+      if (index + 1 == steps_.size()) {
         const auto signal = abi::signal_packet(traits, 0, 0);
         static_assert(std::tuple_size_v<decltype(signal)> == signal_dwords);
         words_.insert(words_.end(), signal.begin(), signal.end());
@@ -174,8 +170,8 @@ public:
     if (step >= steps_.size())
       throw std::out_of_range("invalid HCQ kernarg patch step");
     const auto &spec = steps_[step];
-    if (arguments.size() * sizeof(uint64_t) != spec.kernarg_bytes ||
-        memory.size() < kernarg_page_bytes)
+    if (arguments.size() * sizeof(uint64_t) < spec.kernarg_bytes ||
+        memory.size() < kernarg_offsets_[step] + spec.kernarg_bytes)
       throw std::invalid_argument("invalid HCQ kernarg patch payload");
     std::memcpy(memory.data() + kernarg_offsets_[step], arguments.data(),
                 spec.kernarg_bytes);

@@ -38,6 +38,21 @@ The following external projects, ABI specifications, and reference implementatio
 - **ExLlamaV3 (EXL3)**: EXL3 trellis quantization format and safetensors/NG8 layout compatibility.
   - Source: https://github.com/turboderp-org/exllamav3 (MIT License)
 
+## 6. MIX1 v1 Format & Trellis Specification
+
+The MIX1 v1 container loader, validator, reference decoder, 16x128
+iqr_tile repacker, and Wave32 decoder kernels in uka are implemented from the specification and
+reference implementation in:
+
+- MistVVK/llm-weight-tools
+- Copyright (c) 2026 MistVVK
+- License: 0BSD
+- https://github.com/MistVVK/llm-weight-tools
+
+The TWX1 loader and XESTRATA_GGUF digest also follow `twindex_fit.py` and
+`mix_quant/quantize_pack.py`. The external PLE loader follows the Q8_0 GGUF
+layout written by `mix_quant/ple_export.py`.
+
 ---
 
 If any attribution is missing or inaccurate, please open an issue or pull request.

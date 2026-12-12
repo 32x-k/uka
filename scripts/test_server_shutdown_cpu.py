@@ -24,6 +24,7 @@ def start_server(fixture, model, extra_env=None):
     }
     proc = subprocess.Popen(
         [fixture, model, str(port)],
+        stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -128,10 +129,44 @@ def test_long_prefill_sigterm(fixture, model):
     print(f"PASS long in-flight prefill SIGTERM exits cleanly in {elapsed:.3f}s")
 
 
+def test_partial_requests_sigint(fixture, model):
+    proc, base = start_server(fixture, model, {
+        "UKA_FIXTURE_HOLD_AFTER_RETURN": "1",
+        "UKA_FIXTURE_DECODE_DELAY_MS": "250",
+    })
+    clients = []
+    try:
+        read_fixture_header(proc)
+        address = ("127.0.0.1", int(base.rsplit(":", 1)[1]))
+        for _ in range(8):
+            client = socket.create_connection(address, timeout=5)
+            clients.append(client)
+            client.sendall(b"POST /v1/completions HTTP/1.1\r\nContent-Length: 99\r\n\r\n{")
+        # The later request proves the accept loop has passed all partial reads.
+        with streaming_request(base) as active:
+            assert active.readline().startswith(b"data: {")
+            with streaming_request(base):
+                proc.send_signal(signal.SIGINT)
+                for client in clients:
+                    assert client.recv(1) == b"", "partial request still open"
+                assert proc.poll() is None
+                proc.stdin.write("\n")
+                proc.stdin.flush()
+                assert proc.wait(timeout=5) == 0
+                assert "signal=SIGINT, scheduler=stopped" in proc.stderr.read()
+    finally:
+        for client in clients:
+            client.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
 def main():
     if len(sys.argv) != 3:
         print(__doc__.strip(), file=sys.stderr)
         return 2
+    test_partial_requests_sigint(sys.argv[1], sys.argv[2])
     test_streaming_sigterm(sys.argv[1], sys.argv[2])
     test_long_prefill_sigterm(sys.argv[1], sys.argv[2])
     return 0

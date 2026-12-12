@@ -1,9 +1,11 @@
 #include "uka/mtp.hpp"
+#include "uka/lmhead_fused.hpp"
 #include "uka/native_mtp.hpp"
 #include "uka/qwen4_kernels.hpp"
 #include "uka/prefill_kernels.hpp"
 #include "uka/kernels.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -33,7 +35,29 @@ MtpDrafter::~MtpDrafter() {
     unload();
 }
 
+bool MtpDrafter::check_async(hipError_t status, hipStream_t stream, std::string& err) {
+    if (status == hipSuccess) return true;
+    failed_ = true;
+    err = std::string("MTP GPU operation failed: ") + hipGetErrorString(status);
+    // A failed record/query does not establish completion of the pinned row.
+    if (hipStreamSynchronize(stream) != hipSuccess) err += " (stream drain failed)";
+    return false;
+}
+
+bool MtpDrafter::complete_pending(std::string& err) {
+    if (failed_) { err = "MTP GPU state invalid; reload required"; return false; }
+    if (!pending_) return true;
+    hipError_t status;
+    while ((status = hipEventQuery(ev_done_)) == hipErrorNotReady) _mm_pause();
+    if (!check_async(status, pending_stream_, err)) return false;
+    pending_ = false;
+    return true;
+}
+
 void MtpDrafter::destroy_graphs() {
+    std::string ignored;
+    if (!complete_pending(ignored)) (void)hipDeviceSynchronize();
+    pending_ = false;
     if (full_graph_) { hipGraphExecDestroy(full_graph_); full_graph_ = nullptr; }
     if (sync_graph_) { hipGraphExecDestroy(sync_graph_); sync_graph_ = nullptr; }
     if (ev_done_)    { hipEventDestroy(ev_done_);        ev_done_    = nullptr; }
@@ -41,6 +65,9 @@ void MtpDrafter::destroy_graphs() {
 
 void MtpDrafter::unload() {
     destroy_graphs();
+    gathered_head_ = nullptr; // owned by vram_allocs_
+    gathered_rows_ = 0;
+    gathered_ids_.clear();
     if (loaded_ || !vram_allocs_.empty() || h_pinned_) {
         hipSetDevice(primary_dev_id_);
         for (void* p : vram_allocs_) hipFree(p);
@@ -52,6 +79,7 @@ void MtpDrafter::unload() {
         }
     }
     loaded_ = false;
+    failed_ = false;
 }
 
 bool MtpDrafter::upload_mtp_tensor(const GgufModel& m, const std::string& name, void*& dst_ptr, bool add_one_f32, std::string& err) {
@@ -188,7 +216,8 @@ bool MtpDrafter::load_embedded_nextn(const GgufModel& m, const std::string& gguf
     }
     if (nw_exp_gate_.type != nw_exp_up_.type ||
         !(nw_exp_gate_.type == TensorType::Q4_K || nw_exp_gate_.type == TensorType::Q5_K ||
-          nw_exp_gate_.type == TensorType::Q6_K || nw_exp_gate_.type == TensorType::IQ4_XS)) {
+          nw_exp_gate_.type == TensorType::Q6_K || nw_exp_gate_.type == TensorType::IQ4_XS ||
+          nw_exp_gate_.type == TensorType::Q8_0)) {
         err = "embedded MTP routed gate/up quantization must be a supported matching pair";
         return false;
     }
@@ -222,9 +251,12 @@ bool MtpDrafter::load(
     const void* main_output_ptr,
     int vocab_size,
     int primary_dev_id,
-    std::string& err) {
+    std::string& err,
+    hipStream_t capture_stream) {
     unload();
     cfg_ = cfg;
+    gguf_path_ = gguf_path;
+    capture_stream_ = capture_stream;
     max_seq_ = max_seq;
     vocab_size_ = vocab_size;
     primary_dev_id_ = primary_dev_id;
@@ -235,16 +267,25 @@ bool MtpDrafter::load(
 
     GgufModel m;
     if (!m.open(gguf_path, err)) return false;
-    if (main_embd_type_ != TensorType::Q8_0 && main_embd_type_ != TensorType::Q5_K) {
+    if (!hooks_ && main_embd_type_ != TensorType::Q8_0 && main_embd_type_ != TensorType::Q5_K) {
         err = std::string("MTP requires a Q8_0 or Q5_K token embedding, got ") + quant_spec(main_embd_type_).name;
         return false;
     }
 
-    hipSetDevice(primary_dev_id_);
-
-    const std::string embedded_prefix = "blk." + std::to_string(m.config().block_count) + ".nextn.eh_proj.weight";
+    const bool nextn = has_nextn_projection(m);
+    if (!nextn) {
+        if (hooks_ || main_embd_type_ != TensorType::Q8_0) {
+            err = "standalone MTP requires a Q8_0 target token embedding";
+            return false;
+        }
+        if (!audit_standalone_mtp(m, cfg_, err)) return false;
+    }
+    if (hipSetDevice(primary_dev_id_) != hipSuccess) {
+        err = "MTP device selection failed";
+        return false;
+    }
     embedded_nextn_ = false;
-    if (m.find(embedded_prefix)) {
+    if (nextn) {
         if (!load_embedded_nextn(m, gguf_path, err)) {
             unload();
             return false;
@@ -282,12 +323,6 @@ bool MtpDrafter::load(
         !upload_mtp_tensor(m, "mtp.hyper_connection_mixer.hc_norm.weight",               w_mixer_norm_, true, err) ||
         !upload_mtp_tensor(m, "mtp.hyper_connection_mixer.input_mix_weight_down.weight", w_mixer_down_, false, err) ||
         !upload_mtp_tensor(m, "mtp.hyper_connection_mixer.input_mix_weight_up.weight",   w_mixer_up_,   false, err)) {
-        unload();
-        return false;
-    }
-
-    if (!embedded_nextn_ && main_embd_type_ != TensorType::Q8_0) {
-        err = "standalone MTP requires a Q8_0 target token embedding";
         unload();
         return false;
     }
@@ -330,6 +365,7 @@ bool MtpDrafter::load(
         !alloc_dev(d_sh_u_, FFN, vram_allocs_, err) ||
         !alloc_dev(d_sh_out_, H, vram_allocs_, err) ||
         !alloc_dev(d_inter_, cfg_.expert_used_count * FFN, vram_allocs_, err) ||
+        !alloc_dev(d_argmax_parts_, kernels::kArgmaxPartials, vram_allocs_, err) ||
         !alloc_dev(d_logits_, vocab_size_, vram_allocs_, err) ||
         !alloc_dev(d_R_in_, hc_dim, vram_allocs_, err)) {
         unload();
@@ -359,26 +395,47 @@ bool MtpDrafter::load(
         unload();
         return false;
     }
-    hipHostGetDevicePointer(reinterpret_cast<void**>(&d_pinned_), h_pinned_, 0);
+    if (hipHostGetDevicePointer(reinterpret_cast<void**>(&d_pinned_), h_pinned_, 0) != hipSuccess) {
+        err = "MTP pinned mapping failed";
+        unload();
+        return false;
+    }
 
     loaded_ = true;
     reset();
-    hipStream_t tmp_s = nullptr;
-    hipStreamCreate(&tmp_s);
-    build_graphs(tmp_s);
-    hipStreamDestroy(tmp_s);
+    if (capture_stream) {
+        build_graphs(capture_stream);
+    } else {
+        hipStream_t tmp_s = nullptr;
+        if (hipStreamCreate(&tmp_s) == hipSuccess) {
+            build_graphs(tmp_s);
+            if (hipStreamDestroy(tmp_s) != hipSuccess) failed_ = true;
+        } else {
+            failed_ = true;
+        }
+    }
+    if (failed_) {
+        err = "MTP cache or completion event initialization failed";
+        unload();
+        return false;
+    }
     std::fprintf(stderr, "[uka-mtp] Loaded %s (%s, 100%% R9700 VRAM resident, HIP Graphs: %s)\n",
-                 gguf_path.c_str(), embedded_nextn_ ? "embedded NextN" : "standalone Q2_0",
+                 gguf_path.c_str(),
+                 !embedded_nextn_ ? "standalone Q2_0" : hooks_ ? "external NextN, shared target embed/LM head" : "embedded NextN",
                  full_graph_ ? "ON" : "OFF");
     return true;
 }
 
 void MtpDrafter::reset() {
     if (!loaded_) return;
-    hipSetDevice(primary_dev_id_);
+    std::string ignored;
+    if (hipSetDevice(primary_dev_id_) != hipSuccess || !complete_pending(ignored)) {
+        failed_ = true;
+        return;
+    }
     const size_t kv_bytes = size_t(cfg_.head_count_kv) * max_seq_ * cfg_.key_length * sizeof(__half);
-    hipMemset(k_cache_, 0, kv_bytes);
-    hipMemset(v_cache_, 0, kv_bytes);
+    if (hipMemset(k_cache_, 0, kv_bytes) != hipSuccess ||
+        hipMemset(v_cache_, 0, kv_bytes) != hipSuccess) failed_ = true;
 }
 
 void MtpDrafter::record_step_native(bool full, hipStream_t ps) {
@@ -398,7 +455,9 @@ void MtpDrafter::record_step_native(bool full, hipStream_t ps) {
     // 1. NextN combiner: per-stream hnorm(h), enorm(embedding), concat, then
     // the checkpoint's fused eh_proj. This is the exact qwen4exp semantics:
     // the combiner runs independently for every hyper-connection stream.
-    if (main_embd_type_ == TensorType::Q5_K) {
+    if (hooks_) {
+        hooks_.embed(d_pinned_ + 1, d_emb_, 1, ps);
+    } else if (main_embd_type_ == TensorType::Q5_K) {
         kernels::launch_embed_q5_k_batch(main_embd_q8_0_, d_pinned_ + 1, d_emb_, 1, H, ps);
     } else {
         kernels::launch_embed_q8_0_devtok(main_embd_q8_0_, d_pinned_ + 1, d_emb_, H, ps);
@@ -475,8 +534,19 @@ void MtpDrafter::record_step_native(bool full, hipStream_t ps) {
     kernels::launch_gemv(nw_head_up_.type, nw_head_up_.ptr, d_lo_, d_gate_hc_, hc_dim, hc_lr, ps);
     kernels::launch_gr_pre_gated(d_xn_, d_gate_hc_, d_mixed_, H, hc, ps);
 
-    kernels::launch_gemv(main_out_type_, main_out_ptr_, d_mixed_, d_logits_, vocab_size_, H, ps);
-    kernels::launch_argmax_f32(d_logits_, vocab_size_, d_pinned_ + 2, ps, ban_mask_dev_, ban_penalty_);
+    if (gathered_head_) {
+        // Row index lands in d_pinned_[2]; step() maps it to a token on host.
+        // The ban mask is token-indexed, so it cannot apply to row indices;
+        // banned drafts are rejected by the (masked) verifier as usual.
+        kernels::launch_gemv(gathered_type_, gathered_head_, d_mixed_, d_logits_, gathered_rows_, H, ps);
+        kernels::launch_logits_argmax(d_logits_, gathered_rows_, d_argmax_parts_, d_pinned_ + 2, ps, nullptr, 0.0f);
+        record_draft_prob(gathered_rows_, ps);
+        return;
+    }
+    if (hooks_) hooks_.lm_head(d_mixed_, d_logits_, ps);
+    else kernels::launch_gemv(main_out_type_, main_out_ptr_, d_mixed_, d_logits_, vocab_size_, H, ps);
+    kernels::launch_logits_argmax(d_logits_, vocab_size_, d_argmax_parts_, d_pinned_ + 2, ps, ban_mask_dev_, ban_penalty_);
+    record_draft_prob(vocab_size_, ps);
 }
 
 void MtpDrafter::record_step(bool full, hipStream_t ps) {
@@ -561,18 +631,88 @@ void MtpDrafter::record_step(bool full, hipStream_t ps) {
     kernels::launch_gr_pre_gated(d_xn_, d_gate_hc_, d_mixed_, H, hc, ps);
 
     kernels::launch_gemv(main_out_type_, main_out_ptr_, d_mixed_, d_logits_, vocab_size_, H, ps);
-    kernels::launch_argmax_f32(d_logits_, vocab_size_, d_pinned_ + 2, ps, ban_mask_dev_, ban_penalty_);
+    kernels::launch_logits_argmax(d_logits_, vocab_size_, d_argmax_parts_, d_pinned_ + 2, ps, ban_mask_dev_, ban_penalty_);
+    record_draft_prob(vocab_size_, ps);
+}
+
+void MtpDrafter::record_draft_prob(int rows, hipStream_t ps) {
+    if (!draft_prob_) return;
+    kernels::launch_top1_prob_f32(d_logits_, rows, d_pinned_ + 2, reinterpret_cast<float*>(d_pinned_ + 3), ps);
+}
+
+void MtpDrafter::enable_draft_prob(bool on, hipStream_t ps) {
+    if (draft_prob_ == on) return;
+    draft_prob_ = on;
+    if (loaded_) build_graphs(capture_stream_ ? capture_stream_ : ps);
 }
 
 void MtpDrafter::set_ban_mask(const uint8_t* ban_mask_dev, float ban_penalty, hipStream_t ps) {
     ban_mask_dev_ = ban_mask_dev;
     ban_penalty_  = ban_penalty;
-    if (loaded_) build_graphs(ps);
+    if (loaded_) build_graphs(capture_stream_ ? capture_stream_ : ps);
+}
+
+bool MtpDrafter::gather_draft_head(const std::vector<uint32_t>& token_ids, std::string& err) {
+    if (!loaded_ || !embedded_nextn_) { err = "gathered MTP head requires a loaded NextN drafter"; return false; }
+    const int n = static_cast<int>(token_ids.size());
+    if (n < 256 || n >= vocab_size_ || !std::is_sorted(token_ids.begin(), token_ids.end()) ||
+        token_ids.back() >= uint32_t(vocab_size_)) {
+        err = "invalid gathered MTP vocabulary";
+        return false;
+    }
+    GgufModel m;
+    if (!m.open(gguf_path_, err)) return false;
+    const GgufTensor* t = m.find("output.weight");
+    const uint64_t H = cfg_.embedding_length;
+    if (!t || t->ndims != 2 || t->dims[0] != H || t->dims[1] < uint64_t(vocab_size_) ||
+        !(t->type == TensorType::Q8_0 || t->type == TensorType::BF16 || t->type == TensorType::F32)) {
+        err = "drafter GGUF has no usable Q8_0/BF16/F32 output.weight for the gathered head";
+        return false;
+    }
+    const size_t row_bytes = tensor_nbytes(t->type, H, 1);
+    std::vector<uint8_t> packed(size_t(n) * row_bytes);
+    const auto* src = static_cast<const uint8_t*>(t->ptr);
+    for (int r = 0; r < n; ++r)
+        std::memcpy(packed.data() + size_t(r) * row_bytes, src + size_t(token_ids[r]) * row_bytes, row_bytes);
+    hipSetDevice(primary_dev_id_);
+    void* dev = nullptr;
+    if (hipMalloc(&dev, packed.size()) != hipSuccess ||
+        hipMemcpy(dev, packed.data(), packed.size(), hipMemcpyHostToDevice) != hipSuccess) {
+        if (dev) hipFree(dev);
+        err = "gathered MTP head upload failed";
+        return false;
+    }
+    vram_allocs_.push_back(dev);
+    gathered_head_ = dev;
+    gathered_type_ = t->type;
+    gathered_rows_ = n;
+    gathered_ids_.assign(token_ids.begin(), token_ids.end());
+    hipStream_t tmp_s = nullptr;
+    if (capture_stream_) {
+        build_graphs(capture_stream_);
+    } else {
+        if (hipStreamCreate(&tmp_s) == hipSuccess) {
+            build_graphs(tmp_s);
+            if (hipStreamDestroy(tmp_s) != hipSuccess) failed_ = true;
+        } else {
+            failed_ = true;
+        }
+    }
+    if (failed_) {
+        err = "MTP graph initialization failed";
+        return false;
+    }
+    std::fprintf(stderr, "[uka-mtp] Gathered draft head: %d/%d rows (%.1f MiB %s)\n",
+                 n, vocab_size_, packed.size() / 1048576.0, quant_spec(t->type).name);
+    return true;
 }
 
 void MtpDrafter::build_graphs(hipStream_t ps) {
     destroy_graphs();
-    hipEventCreateWithFlags(&ev_done_, hipEventDisableTiming);
+    if (failed_ || hipEventCreateWithFlags(&ev_done_, hipEventDisableTiming) != hipSuccess) {
+        failed_ = true;
+        return;
+    }
     if (std::getenv("UKA_NO_GRAPH") != nullptr) return;
     hipGraph_t fg = nullptr, sg = nullptr;
     if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) == hipSuccess) {
@@ -599,29 +739,37 @@ bool MtpDrafter::step(
     int32_t* out_draft_tok,
     float* out_R_dev,
     hipStream_t ps,
-    std::string& err) {
+    std::string& err,
+    bool wait) {
     if (!loaded_) { err = "MTP not loaded"; return false; }
     if (pos >= max_seq_) { err = "MTP max_seq exceeded"; return false; }
+    if (!complete_pending(err)) return false;
 
     const size_t hc_dim = size_t(cfg_.embedding_length) * cfg_.hc_count;
     h_pinned_[0] = pos;
     h_pinned_[1] = tok;
-    hipMemcpyAsync(d_R_in_, R_in_dev, hc_dim * sizeof(float), hipMemcpyDeviceToDevice, ps);
+    if (!check_async(hipMemcpyAsync(d_R_in_, R_in_dev, hc_dim * sizeof(float), hipMemcpyDeviceToDevice, ps), ps, err)) return false;
 
     if (full && full_graph_) {
-        hipGraphLaunch(full_graph_, ps);
+        if (!check_async(hipGraphLaunch(full_graph_, ps), ps, err)) return false;
     } else if (!full && sync_graph_) {
-        hipGraphLaunch(sync_graph_, ps);
+        if (!check_async(hipGraphLaunch(sync_graph_, ps), ps, err)) return false;
     } else {
         record_step(full, ps);
     }
 
     if (full && out_R_dev) {
-        hipMemcpyAsync(out_R_dev, d_R_, hc_dim * sizeof(float), hipMemcpyDeviceToDevice, ps);
+        if (!check_async(hipMemcpyAsync(out_R_dev, d_R_, hc_dim * sizeof(float), hipMemcpyDeviceToDevice, ps), ps, err)) return false;
     }
-    hipEventRecord(ev_done_, ps);
-    while (hipEventQuery(ev_done_) == hipErrorNotReady) _mm_pause();
-    if (full && out_draft_tok) *out_draft_tok = h_pinned_[2];
+    if (!check_async(hipEventRecord(ev_done_, ps), ps, err)) return false;
+    pending_stream_ = ps;
+    pending_ = true;
+    if (!wait && !full) return true;
+    if (!complete_pending(err)) return false;
+    if (full && out_draft_tok) {
+        const int32_t row = h_pinned_[2];
+        *out_draft_tok = gathered_rows_ ? (static_cast<unsigned>(row) < gathered_ids_.size() ? gathered_ids_[row] : 0) : row;
+    }
     return true;
 }
 
@@ -633,6 +781,7 @@ bool MtpDrafter::prefill_kv_batch(
     hipStream_t ps,
     std::string& err) {
     if (!loaded_) { err = "MTP not loaded"; return false; }
+    if (!complete_pending(err)) return false;
     if (T_tot <= 0) return true;
     if (pos0 + T_tot > max_seq_) { err = "MTP max_seq exceeded"; return false; }
 
@@ -676,10 +825,15 @@ bool MtpDrafter::prefill_kv_batch(
     for (int off = 0; off < T_tot; off += kChunk) {
         const int T = std::min(kChunk, T_tot - off);
         const float* R_chunk = R_in_dev + size_t(off) * hc_dim;
-        hipMemcpyAsync(b_toks, tok_ids_host + off, size_t(T) * sizeof(int32_t), hipMemcpyHostToDevice, ps);
+        if (!check_async(hipMemcpyAsync(b_toks, tok_ids_host + off, size_t(T) * sizeof(int32_t), hipMemcpyHostToDevice, ps), ps, err)) {
+            free_tmp();
+            return false;
+        }
 
         if (embedded_nextn_) {
-            if (main_embd_type_ == TensorType::Q5_K) {
+            if (hooks_) {
+                hooks_.embed(b_toks, b_emb, T, ps);
+            } else if (main_embd_type_ == TensorType::Q5_K) {
                 kernels::launch_embed_q5_k_batch(main_embd_q8_0_, b_toks, b_emb, T, H, ps);
             } else {
                 kernels::launch_embed_q8_0_batch(main_embd_q8_0_, b_toks, b_emb, T, H, ps);
@@ -727,9 +881,9 @@ bool MtpDrafter::prefill_kv_batch(
                                                      pos0 + off, max_seq_, cfg_.rope_freq_base, eps, ps);
     }
 
-    hipStreamSynchronize(ps);
+    const bool ok = check_async(hipStreamSynchronize(ps), ps, err);
     free_tmp();
-    return true;
+    return ok;
 }
 
 } // namespace uka

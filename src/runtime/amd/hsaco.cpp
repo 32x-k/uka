@@ -9,10 +9,15 @@
 #include <stdexcept>
 namespace uka::amd {
 namespace {
-void require(bool condition) {
-  if (!condition)
-    throw std::invalid_argument("unsupported or malformed HSACO");
+[[noreturn]] void fail_requirement(const char *condition, int line) {
+  throw std::invalid_argument(std::string("unsupported or malformed HSACO at hsaco.cpp:") +
+                              std::to_string(line) + ": " + condition);
 }
+#define require(condition)                                                                         \
+  do {                                                                                             \
+    if (!(condition))                                                                              \
+      fail_requirement(#condition, __LINE__);                                                      \
+  } while (0)
 using Bytes = std::span<const std::byte>;
 Bytes slice(Bytes bytes, uint64_t offset, uint64_t size) {
   require(offset <= bytes.size() && size <= bytes.size() - offset);
@@ -56,7 +61,8 @@ bool range_inside(uint64_t address, uint64_t size, uint64_t base,
 std::vector<ImageRelocation> validate_hsaco_relocations(Bytes file) {
   require(file.size() >= sizeof(Elf64_Ehdr));
   auto h = read<Elf64_Ehdr>(file, 0);
-  require(std::memcmp(h.e_ident, "\177ELF\002\001\001\100\003", 9) == 0 &&
+  require(std::memcmp(h.e_ident, "\177ELF\002\001\001\100", 8) == 0 &&
+          (h.e_ident[EI_ABIVERSION] == 3 || h.e_ident[EI_ABIVERSION] == 4) &&
           h.e_machine == EM_AMDGPU && h.e_type == ET_DYN &&
           h.e_version == EV_CURRENT);
   require(h.e_phentsize == sizeof(Elf64_Phdr) &&
@@ -209,24 +215,40 @@ std::vector<ImageRelocation> validate_hsaco_relocations(Bytes file) {
   return result;
 }
 
-KernelImage load_hsaco(Bytes file, std::string_view target,
-                       std::string_view kernel) {
+struct HsacoModule::Impl {
+  Bytes file;
+  std::string target;
+  Elf64_Ehdr h;
+  Bytes sh;
+  std::vector<ImageRelocation> image_relocations;
+  std::vector<Elf64_Phdr> segments;
+  llvm::msgpack::Document metadata;
+  std::map<std::string_view, Elf64_Sym> descriptors;
+  std::vector<std::byte> image;
+  uint64_t hash = 14695981039346656037ull;
+
+  Impl(Bytes bytes, std::string_view arch_name);
+  KernelImage load(std::string_view kernel);
+};
+
+HsacoModule::Impl::Impl(Bytes bytes, std::string_view arch_name)
+    : file(bytes), target(arch_name) {
   auto arch = abi::arch_traits(target);
   require(arch.has_value());
-  auto h = read<Elf64_Ehdr>(file, 0);
-  require(std::memcmp(h.e_ident, "\177ELF\002\001\001\100\003", 9) == 0 &&
+  h = read<Elf64_Ehdr>(file, 0);
+  require(std::memcmp(h.e_ident, "\177ELF\002\001\001\100", 8) == 0 &&
+          (h.e_ident[EI_ABIVERSION] == 3 || h.e_ident[EI_ABIVERSION] == 4) &&
           h.e_machine == EM_AMDGPU && h.e_type == ET_DYN &&
           h.e_version == EV_CURRENT &&
           h.e_flags == (target == "gfx1151" ? 0x4au : 0x4eu));
   require(h.e_phentsize == sizeof(Elf64_Phdr) &&
           h.e_shentsize == sizeof(Elf64_Shdr));
-  auto image_relocations = validate_hsaco_relocations(file);
+  image_relocations = validate_hsaco_relocations(file);
   auto ph = slice(file, h.e_phoff, h.e_phnum * sizeof(Elf64_Phdr));
-  auto sh = slice(file, h.e_shoff, h.e_shnum * sizeof(Elf64_Shdr));
+  sh = slice(file, h.e_shoff, h.e_shnum * sizeof(Elf64_Shdr));
   auto section = [&](size_t i) {
     return read<Elf64_Shdr>(sh, i * sizeof(Elf64_Shdr));
   };
-  std::vector<Elf64_Phdr> segments;
   uint64_t extent = 0;
   std::optional<Elf64_Phdr> dynamic_segment, note_segment;
   for (size_t i = 0; i < h.e_phnum; ++i) {
@@ -248,9 +270,7 @@ KernelImage load_hsaco(Bytes file, std::string_view target,
       segments.push_back(p);
     }
   }
-  llvm::msgpack::Document metadata;
   bool found = false, checked_dynamic = false;
-  std::map<std::string_view, Elf64_Sym> descriptors;
   for (unsigned i = 0; i < h.e_shnum; ++i) {
     auto s = section(i);
     if (s.sh_type == SHT_NOBITS)
@@ -321,6 +341,19 @@ KernelImage load_hsaco(Bytes file, std::string_view target,
           number(version[1]) == 2 &&
           abi::allowed_metadata_target(target,
                                        string(field(root, "amdhsa.target"))));
+  image.resize(extent);
+  for (auto p : segments)
+    std::memcpy(image.data() + p.p_vaddr, file.data() + p.p_offset,
+                p.p_filesz);
+  for (const std::byte byte : image) {
+    hash ^= uint8_t(byte);
+    hash *= 1099511628211ull;
+  }
+}
+
+KernelImage HsacoModule::Impl::load(std::string_view kernel) {
+  auto arch = abi::arch_traits(target);
+  auto root = metadata.getRoot();
   std::optional<llvm::msgpack::DocNode> selected;
   for (auto k : array(field(root, "amdhsa.kernels")))
     if (string(field(k, ".name")) == kernel) {
@@ -339,8 +372,9 @@ KernelImage load_hsaco(Bytes file, std::string_view target,
     require(it->second.getKind() == Type::Boolean);
     dynamic = it->second.getBool();
   }
-  uint32_t last = 0;
+  uint32_t last = 0, explicit_last = 0, explicit_count = 0;
   bool packed_buffer_args = true;
+  std::vector<KernelArgument> kernel_arguments;
   if (auto it = k.getMap().find(".args"); it != k.getMap().end())
     for (auto a : array(it->second)) {
       auto offset = number(field(a, ".offset")),
@@ -348,10 +382,22 @@ KernelImage load_hsaco(Bytes file, std::string_view target,
       auto kind = string(field(a, ".value_kind"));
       require(abi::allowed_kernarg_kind(kind) && offset >= last && size > 0 &&
               offset <= block && size <= block - offset);
-      if (kind == "global_buffer")
-        require(offset % 8 == 0 && size == 8 && align >= 8 &&
-                string(field(a, ".address_space")) == "global");
-      packed_buffer_args &= kind == "global_buffer" && offset == last;
+      const bool hidden = kind.starts_with("hidden");
+      if (!hidden) {
+        if (kind == "global_buffer")
+          require(offset % 8 == 0 && size == 8 && align >= 8 &&
+                  string(field(a, ".address_space")) == "global");
+        packed_buffer_args &= kind == "global_buffer" && offset == explicit_last;
+        explicit_last = offset + size;
+        ++explicit_count;
+      }
+      std::string access;
+      if (auto access_it = a.getMap().find(".actual_access");
+          access_it != a.getMap().end() &&
+          access_it->second.getKind() == Type::String)
+        access = std::string(access_it->second.getString());
+      kernel_arguments.push_back(
+          {offset, size, std::string(kind), hidden, std::move(access)});
       last = offset + size;
     }
   require(abi::allowed(
@@ -362,7 +408,7 @@ KernelImage load_hsaco(Bytes file, std::string_view target,
   auto sym = descriptors.at(string(field(k, ".symbol")));
   require(sym.st_size == 64 && sym.st_value % 64 == 0 &&
           sym.st_shndx < h.e_shnum);
-  auto ro = section(sym.st_shndx);
+  auto ro = read<Elf64_Shdr>(sh, sym.st_shndx * sizeof(Elf64_Shdr));
   require(ro.sh_type == SHT_PROGBITS && sym.st_value >= ro.sh_addr);
   auto kd = read<llvm::amdhsa::kernel_descriptor_t>(
       slice(file, ro.sh_offset, ro.sh_size), sym.st_value - ro.sh_addr);
@@ -372,7 +418,7 @@ KernelImage load_hsaco(Bytes file, std::string_view target,
           !(kd.compute_pgm_rsrc2 & 1));
   uint64_t entry = sym.st_value + kd.kernel_code_entry_byte_offset;
   bool descriptor_loaded = false, executable = false;
-  KernelImage result{{},
+  KernelImage result{image,
                      sym.st_value,
                      entry,
                      target == "gfx1151" ? 110501u : 120001u,
@@ -384,12 +430,13 @@ KernelImage load_hsaco(Bytes file, std::string_view target,
                      kd.compute_pgm_rsrc2,
                      kd.compute_pgm_rsrc3,
                      kd.kernel_code_properties,
-                     packed_buffer_args && last == block,
-                     std::move(image_relocations)};
-  result.image.resize(extent);
+                     packed_buffer_args && explicit_last == block,
+                     image_relocations,
+                     std::move(kernel_arguments),
+                     explicit_count,
+                     hash,
+                     std::string(kernel)};
   for (auto p : segments) {
-    std::memcpy(result.image.data() + p.p_vaddr, file.data() + p.p_offset,
-                p.p_filesz);
     if (sym.st_value >= p.p_vaddr && sym.st_value - p.p_vaddr <= p.p_filesz &&
         64 <= p.p_filesz - (sym.st_value - p.p_vaddr))
       descriptor_loaded = p.p_offset + sym.st_value - p.p_vaddr ==
@@ -400,5 +447,18 @@ KernelImage load_hsaco(Bytes file, std::string_view target,
   }
   require(descriptor_loaded && executable);
   return result;
+}
+
+HsacoModule::HsacoModule(Bytes file, std::string_view target)
+    : impl(std::make_unique<Impl>(file, target)) {}
+HsacoModule::~HsacoModule() = default;
+
+KernelImage HsacoModule::load(std::string_view kernel) const {
+  return impl->load(kernel);
+}
+
+KernelImage load_hsaco(Bytes file, std::string_view target,
+                       std::string_view kernel) {
+  return HsacoModule(file, target).load(kernel);
 }
 } // namespace uka::amd

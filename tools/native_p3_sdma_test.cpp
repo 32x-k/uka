@@ -25,7 +25,10 @@ static_assert(sdma::timestamp(fence_address) ==
 static_assert(sdma::poll_memory(fence_address, 7) ==
               std::array{0xd0000008u, 0xabcdef00u, 0x23456789u, 7u, 0xffffffffu,
                          0x0fff0004u});
-static_assert(sdma::cache_sync() == std::array{17u, 0u, 0xc3a10000u, 0u, 0u});
+static_assert(sdma::user_gcr(true) ==
+              std::array{0x111u, 0u, 0xc3c00000u, 0u, 0u});
+static_assert(sdma::user_gcr(false) ==
+              std::array{0x111u, 0u, 0x80400000u, 0u, 0u});
 static_assert(sdma::poll_register(0x1234, 4, 0xf) ==
               std::array{0x30000008u, 0x48d0u, 0u, 4u, 0xfu, 0x0fff000au});
 static_assert(sdma::nop() == 0 && sdma::nop(8) == 0x00070000);
@@ -90,36 +93,37 @@ void test_dependencies() {
   const auto b =
       sdma_copy_commands(destination, source, 16, dma_b, received, dma_a, sent);
   const auto consumer = wait_memory_packet(dma_b, received);
-  require(a.size() == 27 && b.size() == 27, "unexpected SDMA submission size");
+  require(a.size() == 33 && b.size() == 33, "unexpected SDMA submission size");
   require(
       std::ranges::equal(std::span(a).first(6),
                          sdma::poll_memory(fence_address, produced)) &&
-          std::ranges::equal(std::span(a).subspan(6, 5), sdma::cache_sync()) &&
-          std::ranges::equal(std::span(a).subspan(11, 7),
+          std::ranges::equal(std::span(a).subspan(6, 6), sdma::hdp_flush()) &&
+          std::ranges::equal(std::span(a).subspan(12, 5), sdma::user_gcr(true)) &&
+          std::ranges::equal(std::span(a).subspan(17, 7),
                              sdma::linear_copy(source, destination, 16)) &&
-          std::ranges::equal(std::span(a).subspan(18, 5), sdma::cache_sync()) &&
+          std::ranges::equal(std::span(a).subspan(24, 5), sdma::user_gcr(false)) &&
           std::ranges::equal(std::span(a).last(4), sdma::fence(dma_a, sent)),
       "producer wait, cache acquire, copy, cache release and fence ordering");
 
   const auto producer = signal_packet(pm4(120001), fence_address, produced);
   require(a[1] == producer[5] && a[2] == producer[6] && a[3] == producer[7],
           "SDMA wait must target the published compute timeline");
-  require(b[1] == a[24] && b[2] == a[25] && b[3] == a[26],
+  require(b[1] == a[30] && b[2] == a[31] && b[3] == a[32],
           "the receiving SDMA queue must target the sending timeline");
-  require(consumer[2] == b[24] && consumer[3] == b[25] && consumer[4] == b[26],
+  require(consumer[2] == b[30] && consumer[3] == b[31] && consumer[4] == b[32],
           "the consuming compute queue must target the destination timeline");
   require(((b[0] >> 28) & 7u) == 5 && (consumer[1] & 7u) == 5,
           "waits must accept later timeline generations");
   const auto standalone =
       sdma_copy_commands(source, destination, 16, dma_a, sent);
-  require(standalone.size() == 21 && standalone.front() == 17,
+  require(standalone.size() == 27 && standalone.front() == sdma::hdp_flush()[0],
           "standalone copy must omit the dependency poll");
   const auto split = sdma_copy_commands(
       source, destination, size_t(sdma::max_copy_bytes) + 1, dma_a, sent);
-  require(split.size() == 28 && split[6] == sdma::max_copy_bytes - 1 &&
-              split[13] == 0 &&
-              split[15] == uint32_t(source + sdma::max_copy_bytes) &&
-              split[17] == uint32_t(destination + sdma::max_copy_bytes),
+  require(split.size() == 34 && split[12] == sdma::max_copy_bytes - 1 &&
+              split[19] == 0 &&
+              split[21] == uint32_t(source + sdma::max_copy_bytes) &&
+              split[23] == uint32_t(destination + sdma::max_copy_bytes),
           "large copy must split with consecutive ranges");
 }
 

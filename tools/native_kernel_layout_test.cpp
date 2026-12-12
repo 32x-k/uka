@@ -3,6 +3,7 @@
 
 #include "uka/backend_boundary.hpp"
 #include "uka/exl3_matrix.hpp"
+#include "uka/mix_wave32.hpp"
 
 #include <algorithm>
 #include <array>
@@ -268,7 +269,8 @@ int main(int argc, char** argv) {
         audit.source = source;
         audits.push_back(std::move(audit));
     }
-    state.require(audits.size() == 26, "expected 26 production HSACO artifacts");
+    state.require(audits.size() == 29, "expected 29 production HSACO artifacts");
+    unsigned mix_artifacts = 0;
 
     for (const auto& artifact : audits) {
         state.require(artifact.external_dependency_count == 0,
@@ -276,6 +278,29 @@ int main(int argc, char** argv) {
         for (const auto& kernel : artifact.kernels)
             check_generic_kernel(state, artifact, kernel);
 
+        if (artifact.source == "src/kernels/mix_wave32.hip") {
+            using namespace uka::mix;
+            ++mix_artifacts;
+            state.require(artifact.target == "gfx1201", "MIX1 target must be gfx1201");
+            check_kernel_layout<Fwht128Wave32>(state, artifact, "fwht128_wave32", "MIX1 FWHT");
+            check_kernel_layout<MixI8Wave32>(state, artifact, "mix_i8_g128_gemv_wave32", "MIX1 i8");
+            for (unsigned bits = 2; bits <= 6; ++bits) {
+                check_kernel_layout<MixMad1Wave32>(state, artifact,
+                    "mix_mad1_iqr_gemv_wave32_u" + std::to_string(bits), "MIX1 MAD1");
+                check_kernel_layout<MixMad1BatchWave32>(state, artifact,
+                    "mix_mad1_iqr_gemv_wave32_batch_u" + std::to_string(bits), "MIX1 MAD1 batch");
+            }
+            for (const auto& kernel : artifact.kernels) {
+                const auto batch_prefix = std::string_view("mix_mad1_iqr_gemv_wave32_batch_u");
+                const std::string_view name = kernel.name;
+                const unsigned lds = name.starts_with(batch_prefix) ? 256 * unsigned(name.back() - '0') : 0;
+                state.require(kernel.wavefront_size == 32 &&
+                                  kernel.group_segment_fixed_size == lds &&
+                                  kernel.private_segment_fixed_size == 0 &&
+                                  kernel.vgpr_spill_count == 0 && kernel.sgpr_spill_count == 0,
+                              kernel.name + ": MIX1 requires Wave32, the expected LDS, and no scratch");
+            }
+        }
         if (artifact.source == "src/kernels/gemv_q.hip") {
             using Spec = StaticKernelSpec<const void*, const float*, float*, int32_t, int32_t>;
             check_kernel_layout<Spec>(state, artifact, "gemv_q6_k_kernel", "GGUF q6_k GEMV");
@@ -332,6 +357,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    state.require(mix_artifacts == 1, "expected one gfx1201 MIX1 HSACO");
     std::cout << state.checks << " checks, " << state.failures << " failures\n";
     return state.failures ? 1 : 0;
 }

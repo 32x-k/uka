@@ -1,6 +1,7 @@
 #include "uka/gguf.hpp"
 #include "uka/qwen4exp_support.hpp"
 #include "uka/native_mtp.hpp"
+#include "uka/tree_indexer_layout.hpp"
 
 #include <openssl/evp.h>
 
@@ -301,6 +302,40 @@ int test_embedded_mtp_audit() {
     CHECK(attn_down && attn_inject && attn_down->row_view && attn_inject->row_view);
     CHECK(attn_down->dims[0] == 8192 && attn_down->dims[1] == 256);
     CHECK(attn_inject->dims[0] == 8192 && attn_inject->dims[1] == 4);
+    const uka::GgufTensor* idx_q = model.find(p + "indexer.q_proj.weight");
+    const uka::GgufTensor* idx_k = model.find(p + "indexer.k_proj.weight");
+    CHECK(idx_q && idx_k);
+    CHECK(idx_q->dims[1] == model.config().indexer_q_width());
+    CHECK(idx_k->dims[1] == model.config().indexer_key_length);
+
+    std::vector<TestTensor> standalone;
+    const auto requirements = uka::standalone_mtp_requirements(model.config());
+    CHECK(requirements.size() == 28);
+    for (const auto& req : requirements) standalone.push_back({req.name, req.type, req.dims});
+    const auto legacy = dir / "standalone.gguf";
+    write_shard(legacy, standalone);
+    uka::GgufModel draft;
+    CHECK(draft.open(legacy.string(), err));
+    CHECK(uka::audit_standalone_mtp(draft, model.config(), err));
+    for (const auto& req : requirements) {
+        const auto good = *draft.find(req.name);
+        auto bad = good;
+        --bad.ndims;
+        CHECK(!req.matches(bad));
+        bad = good;
+        bad.type = TensorType::Q8_0;
+        CHECK(!req.matches(bad));
+        bad = good;
+        --bad.dims[0];
+        CHECK(!req.matches(bad));
+        bad = good;
+        --bad.nbytes;
+        CHECK(!req.matches(bad));
+    }
+    auto wrong = model.config();
+    wrong.embedding_length *= 2;
+    CHECK(!uka::audit_standalone_mtp(draft, wrong, err));
+    err.clear();
 
     uka::EmbeddedMtpAudit audit;
     CHECK(uka::audit_embedded_mtp(model, audit, err));
@@ -395,6 +430,25 @@ int test_output_head() {
     return 0;
 }
 
+int test_tree_indexer_layout() {
+    constexpr size_t nodes = 16;
+    const auto split = uka::tree_indexer_layout(true, 4, 128, nodes);
+    CHECK(split.q_rows == 512 && split.k_rows == 128);
+    CHECK(split.q_node_stride == 512 && split.k_node_stride == 128);
+    CHECK(split.k_base_offset == nodes * 512);
+    CHECK(split.total_elements == nodes * 640);
+    CHECK(uka::tree_indexer_q_offset(split, nodes - 1) + split.q_rows == split.k_base_offset);
+    CHECK(uka::tree_indexer_k_offset(split, nodes - 1) + split.k_rows == split.total_elements);
+
+    const auto fused = uka::tree_indexer_layout(false, 4, 128, nodes);
+    CHECK(fused.q_rows == 512 && fused.k_rows == 128);
+    CHECK(fused.q_node_stride == 640 && fused.k_node_stride == 640);
+    CHECK(fused.k_base_offset == 512);
+    CHECK(fused.total_elements == nodes * 640);
+    CHECK(uka::tree_indexer_k_offset(fused, nodes - 1) + fused.k_rows == fused.total_elements);
+    return 0;
+}
+
 int test_placement() {
     uka::Qwen4ExpConfig cfg;
     cfg.block_count = 40;
@@ -465,6 +519,7 @@ int main() {
     if (int rc = test_split_gguf()) return rc;
     if (int rc = test_embedded_mtp_audit()) return rc;
     if (int rc = test_output_head()) return rc;
+    if (int rc = test_tree_indexer_layout()) return rc;
     if (int rc = test_placement()) return rc;
     if (int rc = test_router()) return rc;
     std::puts("uka-gguf-qwen4-test: PASS");

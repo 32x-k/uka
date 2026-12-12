@@ -45,8 +45,10 @@ void UkaEngine::record_attention_input(int l, hipStream_t ps, float* residual,
     const float eps = cfg.rms_eps;
     if (lw.has_ple) {
         if (!precomputed_key) {
-            project(lw.ple_key,   ple, d_ple_key_, hc_dim, H, ps);
-            project(lw.ple_value, ple, d_ple_val_, H,      H, ps);
+            if (!project_pair(lw.ple_key, lw.ple_value, ple, d_ple_key_, d_ple_val_, hc_dim, H, H, ps)) {
+                project(lw.ple_key,   ple, d_ple_key_, hc_dim, H, ps);
+                project(lw.ple_value, ple, d_ple_val_, H,      H, ps);
+            }
         }
         auto* key = precomputed_key ? precomputed_key : d_ple_key_;
         const auto* value = precomputed_value ? precomputed_value : d_ple_val_;
@@ -77,11 +79,17 @@ void UkaEngine::record_attention_input(int l, hipStream_t ps, float* residual,
                                                  d_xn_, d_lo_, d_inject_, hc_lr, hc_dim, hc, ps);
         kernels::launch_hc_up_pre_gated_q8_0(lw.hc_attn_up.ptr, d_lo_, d_xn_, d_mixed_, H, hc, hc_lr, ps);
     } else {
-        project(lw.hc_attn_down, d_xn_, d_lo_,      hc_lr,  hc_dim, ps);
-        kernels::launch_gr_down_silu(d_lo_, hc_lr, hc, ps);
+        const bool fused_hc = lw.hc_attn_down.bf16_mirror && lw.hc_attn_inject.bf16_mirror;
+        if (fused_hc) {
+            kernels::launch_hc_down_silu_inject_bf16(lw.hc_attn_down.bf16_mirror, lw.hc_attn_inject.bf16_mirror,
+                                                     d_xn_, d_lo_, d_inject_, hc_lr, hc, hc_dim, hc, ps);
+        } else {
+            project(lw.hc_attn_down, d_xn_, d_lo_,      hc_lr,  hc_dim, ps);
+            kernels::launch_gr_down_silu(d_lo_, hc_lr, hc, ps);
+        }
         project(lw.hc_attn_up,   d_lo_, d_gate_hc_, hc_dim, hc_lr,  ps);
         kernels::launch_gr_pre_gated(d_xn_, d_gate_hc_, d_mixed_, H, hc, ps);
-        project(lw.hc_attn_inject, d_xn_, d_inject_, hc, hc_dim, ps);
+        if (!fused_hc) project(lw.hc_attn_inject, d_xn_, d_inject_, hc, hc_dim, ps);
     }
 }
 
@@ -97,7 +105,12 @@ void UkaEngine::record_layer_pre(int l, hipStream_t ps, bool sparse, bool fused_
     const auto& cfg = model_.config();
     kernels::launch_gr_write(residual, d_block_out_, inputs ? inputs->inject : d_inject_,
                              cfg.embedding_length, cfg.hc_count, ps);
-        record_ffn_input(l, ps, residual, fused_m1, device_route);
+    record_ffn_input(l, ps, residual, fused_m1, device_route);
+}
+
+static bool twx_recall_diag() {
+    static const bool v = std::getenv("UKA_TWX_RECALL") != nullptr;
+    return v;
 }
 
 void UkaEngine::record_attention(int l, hipStream_t ps, bool sparse, bool fused_m1,
@@ -127,9 +140,12 @@ void UkaEngine::record_attention(int l, hipStream_t ps, bool sparse, bool fused_
                                                  lw.attn_k.ptr, key,  n_kv * hd,
                                                  lw.attn_v.ptr, value,  n_kv * hd, mixed, H, ps);
             } else {
-                project(lw.attn_k, mixed, key, n_kv * hd, H, ps);
-                project(lw.attn_v, mixed, value, n_kv * hd, H, ps);
-                project(lw.attn_q, mixed, query, n_head * 2 * hd, H, ps);
+                if (!project_triple(lw.attn_k, lw.attn_v, lw.attn_q, mixed, key, value, query,
+                                    n_kv * hd, n_kv * hd, n_head * 2 * hd, H, ps)) {
+                    project(lw.attn_k, mixed, key, n_kv * hd, H, ps);
+                    project(lw.attn_v, mixed, value, n_kv * hd, H, ps);
+                    project(lw.attn_q, mixed, query, n_head * 2 * hd, H, ps);
+                }
             }
         }
         if (kv_int8_) {
@@ -166,14 +182,128 @@ void UkaEngine::record_attention(int l, hipStream_t ps, bool sparse, bool fused_
                                                      n_head, n_kv, hd, position, max_seq_, 1.0f / std::sqrt(float(hd)), ps,
                                                      active_tiles ? d_idx_tiles_ : nullptr, active_tiles, dynamic_top_k);
         } else {
-            kernels::launch_qsa_k_norm_rope_append(key, value, static_cast<const float*>(lw.attn_k_norm.ptr),
-                                                   k_cache_[l], v_cache_[l], n_kv, hd, static_cast<int>(cfg.rope_dim),
-                                                   position, max_seq_, cfg.rope_freq_base, eps, ps);
+            const bool remote_qsa = kv_offload_ && !slot && !inputs && !fused_m1;
+            if (!remote_qsa) {
+                kernels::launch_qsa_k_norm_rope_append(key, value, static_cast<const float*>(lw.attn_k_norm.ptr),
+                                                       k_cache_[l], v_cache_[l], n_kv, hd, static_cast<int>(cfg.rope_dim),
+                                                       position, max_seq_, cfg.rope_freq_base, eps, ps);
+            }
             kernels::launch_qsa_q_norm_rope(query, static_cast<const float*>(lw.attn_q_norm.ptr), d_q_fp16_,
                                             n_head, hd, static_cast<int>(cfg.rope_dim), position, cfg.rope_freq_base, eps, ps);
-            kernels::launch_qsa_decode_attn_gated(d_q_fp16_, query, k_cache_[l], v_cache_[l],
+            int active_tiles = 0;
+            int dynamic_top_k = -1;
+            if (decode_index_enabled_ && lw.has_indexer && idx_k_cache_[l] && mix_ && !twx_enabled_ &&
+                (kv_offload_ || kv_fp16_index_env_enabled())) {
+                project(lw.idx_q_proj, mixed, d_idx_fused_, static_cast<int>(cfg.indexer_qk_width()), H, ps);
+                auto* index = idx_k_cache_[l];
+                kernels::launch_qsa_decode_pool_key(d_idx_fused_ + 4 * 128, static_cast<const float*>(lw.idx_k_norm.ptr),
+                    index, position, cfg.rope_dim, cfg.rope_freq_base, eps, ps);
+                if (sparse) {
+                    kernels::launch_qsa_idx_q_norm_rope_batch(d_idx_fused_, static_cast<const float*>(lw.idx_q_norm.ptr),
+                        d_idx_query_, 1, 4, 128, cfg.rope_dim, cur_pos_, cfg.rope_freq_base, eps, ps,
+                        fused_m1 ? position : nullptr);
+                    const int tiles = (fused_m1 ? max_seq_ - 1 : cur_pos_) / 32 + 1;
+                    const int top_k = std::min(64, int(cfg.indexer_top_k / 32));
+                    const auto* pos_ptr = fused_m1 ? position : nullptr;
+                    kernels::launch_qsa_decode_select(d_idx_query_, index, d_idx_scores_, d_idx_tiles_,
+                                                      tiles, top_k, ps, pos_ptr);
+                    active_tiles = std::min(tiles, 40 + top_k);
+                    if (fused_m1) dynamic_top_k = top_k;
+                }
+            } else if (decode_index_enabled_ && lw.has_indexer && idx_k_cache_[l] && twx_enabled_) {
+                project(lw.idx_q_proj, mixed, d_idx_fused_, static_cast<int>(cfg.indexer_qk_width()), H, ps);
+                auto* index = idx_k_cache_[l];
+                kernels::launch_qsa_decode_pool_key(d_idx_fused_ + 4 * 128, static_cast<const float*>(lw.idx_k_norm.ptr),
+                    index, position, cfg.rope_dim, cfg.rope_freq_base, eps, ps);
+                const int qi = int((uint32_t(l) + 1) / cfg.full_attention_interval) - 1;
+                kernels::launch_qsa_twx_append(index, twx_mean_cache_[l], twx_code_cache_[l],
+                    d_twx_mean_ + size_t(qi) * 128, d_twx_proj_a_ + size_t(qi) * 64 * 128,
+                    0, 1, cfg.rope_freq_base, ps, position);
+                if (sparse) {
+                    kernels::launch_qsa_idx_q_norm_rope_batch(d_idx_fused_, static_cast<const float*>(lw.idx_q_norm.ptr),
+                        d_idx_query_, 1, 4, 128, cfg.rope_dim, cur_pos_, cfg.rope_freq_base, eps, ps,
+                        fused_m1 ? position : nullptr);
+                    kernels::launch_qsa_twx_query(d_idx_query_, d_twx_proj_bt_ + size_t(qi) * 64 * 128,
+                        d_twx_query_, ps);
+                    const int tiles = (fused_m1 ? max_seq_ - 1 : cur_pos_) / 32 + 1;
+                    const int top_k = std::min(64, int(cfg.indexer_top_k / 32));
+                    const auto* pos_ptr = fused_m1 ? position : nullptr;
+                    const bool coarse = cur_pos_ + 1 > twx_min_seq_;
+                    if (coarse) {
+                        kernels::launch_qsa_twx_tile_scores(d_idx_query_, d_twx_query_, twx_mean_cache_[l], twx_code_cache_[l],
+                            d_idx_scores_, tiles, pos_ptr, top_k, ps);
+                        const int cand_count = std::min({256, (twx_m_blocks_ + 7) / 8, std::max(0, tiles - 40)});
+                        kernels::launch_qsa_twx_select_candidates(d_idx_scores_, d_twx_candidates_,
+                            tiles, cand_count, ps, pos_ptr);
+                        kernels::launch_qsa_twx_rescore_candidates(d_idx_query_, index, d_twx_candidates_,
+                            d_twx_candidate_scores_, cand_count, ps);
+                        kernels::launch_qsa_twx_select_final(d_twx_candidate_scores_, d_twx_candidates_,
+                            d_idx_tiles_, tiles, top_k, cand_count, ps, pos_ptr);
+                    } else {
+                        // Short histories are cheap enough for the native indexer: bypass the
+                        // compressed two-stage path instead of paying approximation error.
+                        kernels::launch_qsa_decode_select(d_idx_query_, index, d_idx_scores_, d_idx_tiles_,
+                                                          tiles, top_k, ps, pos_ptr);
+                    }
+                    if (twx_recall_diag() && coarse && !fused_m1) {
+                        static bool logged = false;
+                        if (!logged) {
+                            std::fprintf(stderr, "[uka] Twindex recall diagnostic active (layer %d, pos %d)\n", l, cur_pos_);
+                            logged = true;
+                        }
+                        kernels::launch_qsa_decode_tile_scores_only(d_idx_query_, index, d_idx_exact_scores_,
+                                                                    tiles, top_k, ps, nullptr);
+                        int32_t approx[kernels::kMaxSparseTiles], exact[kernels::kMaxSparseTiles];
+                        std::vector<float> exact_scores(tiles);
+                        const bool copied_scores = hipMemcpyAsync(exact_scores.data(), d_idx_exact_scores_,
+                                                                  size_t(tiles) * sizeof(float), hipMemcpyDeviceToHost, ps) == hipSuccess;
+                        hipStreamSynchronize(ps);
+                        kernels::launch_qsa_decode_select_tiles_only(d_idx_exact_scores_, d_idx_exact_tiles_,
+                                                                     tiles, top_k, ps, nullptr);
+                        hipStreamSynchronize(ps);
+                        if (copied_scores &&
+                            hipMemcpy(approx, d_idx_tiles_, sizeof(approx), hipMemcpyDeviceToHost) == hipSuccess &&
+                            hipMemcpy(exact, d_idx_exact_tiles_, sizeof(exact), hipMemcpyDeviceToHost) == hipSuccess) {
+                            std::vector<char> in_exact(tiles, 0);
+                            int exact_top1 = -1;
+                            float exact_best = -1e30f;
+                            for (int t = 8; t < tiles - 32; ++t) {
+                                if (exact_scores[t] > exact_best) {
+                                    exact_best = exact_scores[t];
+                                    exact_top1 = t;
+                                }
+                            }
+                            bool approx_has_top1 = false;
+                            for (int i = 0; i < top_k; ++i) {
+                                const int t = exact[8 + i];
+                                if (t >= 0 && t < tiles) in_exact[t] = true;
+                            }
+                            for (int i = 0; i < top_k; ++i) {
+                                const int t = approx[8 + i];
+                                if (t == exact_top1) approx_has_top1 = true;
+                                if (t >= 0 && t < tiles && in_exact[t]) ++twx_recall_hits_;
+                                ++twx_recall_total_;
+                            }
+                            twx_top1_hits_ += approx_has_top1 ? 1 : 0;
+                            ++twx_top1_total_;
+                        }
+                    }
+                    active_tiles = std::min(tiles, 40 + top_k);
+                    if (fused_m1) dynamic_top_k = top_k;
+                }
+            }
+            if (remote_qsa) {
+                record_kvoffload_attention(l, n_head, n_kv, hd, active_tiles, dynamic_top_k, ps);
+            } else if (active_tiles) {
+                kernels::launch_qsa_decode_attn_gated_sparse(d_q_fp16_, query, k_cache_[l], v_cache_[l],
+                                                  d_qsa_part_o_, d_qsa_part_m_, d_qsa_part_l_, d_attn_out_,
+                                                  n_head, n_kv, hd, position, max_seq_, 1.0f / std::sqrt(float(hd)), ps,
+                                                  d_idx_tiles_, active_tiles, dynamic_top_k);
+            } else {
+                kernels::launch_qsa_decode_attn_gated(d_q_fp16_, query, k_cache_[l], v_cache_[l],
                                                   d_qsa_part_o_, d_qsa_part_m_, d_qsa_part_l_, d_attn_out_,
                                                   n_head, n_kv, hd, position, max_seq_, 1.0f / std::sqrt(float(hd)), ps);
+            }
         }
         if (!defer_projection) project(lw.attn_output, d_attn_out_, d_block_out_, H, n_head * hd, ps);
     } else {
@@ -194,14 +324,16 @@ void UkaEngine::record_attention(int l, hipStream_t ps, bool sparse, bool fused_
                 kernels::launch_gemv_q8_0_pair(lw.attn_qkv.ptr, qkv, gdn_width_,
                                                lw.attn_gate.ptr, gate, V, mixed, H, ps);
             } else {
-                project(lw.attn_qkv,  mixed, qkv, gdn_width_, H, ps);
-                project(lw.attn_gate, mixed, gate,   V,     H, ps);
+                if (!project_pair(lw.attn_qkv, lw.attn_gate, mixed, qkv, gate, gdn_width_, V, H, ps)) {
+                    project(lw.attn_qkv,  mixed, qkv, gdn_width_, H, ps);
+                    project(lw.attn_gate, mixed, gate,   V,     H, ps);
+                }
             }
         }
         // The verify kernels also support a single token. Keep this experimental
         // decode path opt-in; the original launches remain the default.
         const char* fuse_env = std::getenv("UKA_GDN_DECODE_FUSE");
-        if (fuse_env && std::strcmp(fuse_env, "1") == 0 && S == 128 &&
+        if (!mix_ && fuse_env && std::strcmp(fuse_env, "1") == 0 && S == 128 &&
             h_k > 0 && h_v % h_k == 0 && gdn_width_ == (2 * h_k + h_v) * S) {
             kernels::launch_gdn_verify_prep(
                 conv, conv, qkv, static_cast<const float*>(lw.ssm_conv1d.ptr),
@@ -218,25 +350,55 @@ void UkaEngine::record_attention(int l, hipStream_t ps, bool sparse, bool fused_
                 static_cast<const float*>(lw.ssm_norm.ptr), d_y_, d_gdn_decode_ctr_,
                 1, h_v, S, eps, ps, exl3_ && !expand_qk ? h_v / h_k : 0);
         } else {
-            kernels::launch_gdn_conv_silu_l2(conv, conv, qkv, static_cast<const float*>(lw.ssm_conv1d.ptr),
-                                             d_h_, gdn_width_, h_k, S, eps, ps);
-            if (lw.ssm_alpha.type == TensorType::F32 && lw.ssm_beta.type == TensorType::F32) {
-                kernels::launch_gdn_fused_ab_gate(static_cast<const float*>(lw.ssm_alpha.ptr),
-                                                  static_cast<const float*>(lw.ssm_beta.ptr),
-                                                  static_cast<const float*>(lw.ssm_dt_bias.ptr),
-                                                  static_cast<const float*>(lw.ssm_a.ptr),
-                                                  mixed, d_beta_, d_gdn_gate_, h_v, H, ps);
+            const bool mix_fused_step = mix_ && S == 128 && h_k > 0 && h_v % h_k == 0 &&
+                                        gdn_width_ == (2 * h_k + h_v) * S &&
+                                        lw.ssm_alpha.type == TensorType::MIX1 &&
+                                        lw.ssm_beta.type == TensorType::MIX1;
+            if (mix_fused_step) {
+                const auto* alpha = inputs ? inputs->alpha : nullptr;
+                const auto* beta = inputs ? inputs->beta : nullptr;
+                if (!alpha && !project_pair(lw.ssm_alpha, lw.ssm_beta, mixed, d_alpha_, d_beta_, h_v, h_v, H, ps)) {
+                    project(lw.ssm_alpha, mixed, d_alpha_, h_v, H, ps);
+                    project(lw.ssm_beta,  mixed, d_beta_,  h_v, H, ps);
+                }
+                kernels::launch_gdn_verify_prep(
+                    conv, conv, qkv, static_cast<const float*>(lw.ssm_conv1d.ptr),
+                    nullptr, alpha ? d_h_ : nullptr, exl3_qk_,
+                    alpha ? alpha : d_alpha_, beta ? beta : d_beta_, nullptr, nullptr,
+                    mixed, H, static_cast<const float*>(lw.ssm_dt_bias.ptr), static_cast<const float*>(lw.ssm_a.ptr),
+                    d_gdn_gate_, d_beta_, d_gdn_decode_ctr_, 1, gdn_width_, h_k, h_v, eps, true, ps);
+                kernels::launch_gdn_verify_step_norm(
+                    recurrent, recurrent, exl3_qk_, exl3_qk_ + V, exl3_qk_ + 2 * V,
+                    size_t(3) * V, h_v, d_gdn_gate_, d_beta_, gate,
+                    static_cast<const float*>(lw.ssm_norm.ptr), d_y_, d_gdn_decode_ctr_,
+                    1, h_v, S, eps, ps, 0);
             } else {
-                project(lw.ssm_alpha, mixed, d_alpha_, h_v, H, ps);
-                project(lw.ssm_beta,  mixed, d_beta_,  h_v, H, ps);
-                kernels::launch_gdn_chunk_alpha_beta_gate(d_alpha_, static_cast<const float*>(lw.ssm_dt_bias.ptr),
-                                                          static_cast<const float*>(lw.ssm_a.ptr), d_beta_, d_gdn_gate_, 1, h_v, ps);
+                kernels::launch_gdn_conv_silu_l2(conv, conv, qkv, static_cast<const float*>(lw.ssm_conv1d.ptr),
+                                                 d_h_, gdn_width_, h_k, S, eps, ps);
+                const bool precomputed = inputs && inputs->alpha;
+                if (!precomputed && lw.ssm_alpha.type == TensorType::F32 && lw.ssm_beta.type == TensorType::F32) {
+                    kernels::launch_gdn_fused_ab_gate(static_cast<const float*>(lw.ssm_alpha.ptr),
+                                                      static_cast<const float*>(lw.ssm_beta.ptr),
+                                                      static_cast<const float*>(lw.ssm_dt_bias.ptr),
+                                                      static_cast<const float*>(lw.ssm_a.ptr),
+                                                      mixed, d_beta_, d_gdn_gate_, h_v, H, ps);
+                } else if (!precomputed) {
+                    if (!project_pair(lw.ssm_alpha, lw.ssm_beta, mixed, d_alpha_, d_beta_, h_v, h_v, H, ps)) {
+                        project(lw.ssm_alpha, mixed, d_alpha_, h_v, H, ps);
+                        project(lw.ssm_beta,  mixed, d_beta_,  h_v, H, ps);
+                    }
+                    kernels::launch_gdn_chunk_alpha_beta_gate(d_alpha_, static_cast<const float*>(lw.ssm_dt_bias.ptr),
+                                                              static_cast<const float*>(lw.ssm_a.ptr), d_beta_, d_gdn_gate_, 1, h_v, ps);
+                }
+                const bool expand_qk = exl3_ || mix_;
+                if (expand_qk) launch_exl3_expand_qk(d_h_, exl3_qk_, h_k, h_v, S, ps);
+                kernels::launch_gdn_step_out_norm(recurrent, recurrent, expand_qk ? exl3_qk_ : d_h_,
+                                                  expand_qk ? exl3_qk_ + V : d_h_ + qk, d_h_ + 2 * qk,
+                                                  precomputed ? inputs->alpha : d_gdn_gate_,
+                                                  precomputed ? inputs->beta : d_beta_, gate,
+                                                  static_cast<const float*>(lw.ssm_norm.ptr),
+                                                  d_y_, expand_qk ? h_v : h_k, h_v, S, eps, ps);
             }
-            if (exl3_) launch_exl3_expand_qk(d_h_, exl3_qk_, h_k, h_v, S, ps);
-            kernels::launch_gdn_step_out_norm(recurrent, recurrent, exl3_ ? exl3_qk_ : d_h_,
-                                              exl3_ ? exl3_qk_ + V : d_h_ + qk, d_h_ + 2 * qk,
-                                              d_gdn_gate_, d_beta_, gate, static_cast<const float*>(lw.ssm_norm.ptr),
-                                              d_y_, exl3_ ? h_v : h_k, h_v, S, eps, ps);
         }
         if (!defer_projection) project(lw.ssm_out, d_y_, d_block_out_, H, V, ps);
     }
@@ -270,13 +432,19 @@ void UkaEngine::record_ffn_input(int l, hipStream_t ps, float* residual, bool fu
                                                  d_xn_, d_lo_, d_inject_, hc_lr, hc_dim, hc, ps);
         kernels::launch_hc_up_pre_gated_q8_0(lw.hc_ffn_up.ptr, d_lo_, d_xn_, d_mixed_, H, hc, hc_lr, ps);
     } else {
-        project(lw.hc_ffn_down, d_xn_, d_lo_,      hc_lr,  hc_dim, ps);
-        kernels::launch_gr_down_silu(d_lo_, hc_lr, hc, ps);
+        const bool fused_hc = lw.hc_ffn_down.bf16_mirror && lw.hc_ffn_inject.bf16_mirror;
+        if (fused_hc) {
+            kernels::launch_hc_down_silu_inject_bf16(lw.hc_ffn_down.bf16_mirror, lw.hc_ffn_inject.bf16_mirror,
+                                                     d_xn_, d_lo_, d_inject_, hc_lr, hc, hc_dim, hc, ps);
+        } else {
+            project(lw.hc_ffn_down, d_xn_, d_lo_,      hc_lr,  hc_dim, ps);
+            kernels::launch_gr_down_silu(d_lo_, hc_lr, hc, ps);
+        }
         project(lw.hc_ffn_up,   d_lo_, d_gate_hc_, hc_dim, hc_lr,  ps);
         kernels::launch_gr_pre_gated(d_xn_, d_gate_hc_, d_mixed_, H, hc, ps,
             fuse_activation ? d_x_fp16_ : nullptr, fuse_activation && lw.m1_has_cold ? dev0_ptr(s_x_fp16_) : nullptr);
         published_fp16 = fuse_activation;
-        project(lw.hc_ffn_inject, d_xn_, d_inject_, hc, hc_dim, ps);
+        if (!fused_hc) project(lw.hc_ffn_inject, d_xn_, d_inject_, hc, hc_dim, ps);
     }
 
     record_router(l, ps, fused_m1, published_fp16, nullptr, device_route);
@@ -419,6 +587,59 @@ void UkaEngine::build_m1_decode_graphs(bool sparse) {
     m1_decode_graph_dflash_[parity] = d_dflash_cap_ != nullptr;
 }
 
+void UkaEngine::rebuild_mix_token_graph(hipStream_t ps) {
+    // Drop the previous LM arguments even if recapture fails. Decode can
+    // always use the layer graphs and the current standalone LM head.
+    if (mix_token_graph_) hipGraphExecDestroy(mix_token_graph_);
+    mix_token_graph_ = nullptr;
+    mix_token_graph_parity_ = -1;
+    const int n_layers = static_cast<int>(layers_.size());
+    const char* token_graph_env = std::getenv("UKA_MIX_TOKEN_GRAPH");
+    if (mix_ && device_moe_decode_ && (!token_graph_env || std::strcmp(token_graph_env, "0") != 0)) {
+        hipGraph_t tg = nullptr;
+        const bool native_backend = rt_.primary().name.find("native KFD") != std::string::npos;
+        bool ple_xfer_graph = native_backend && !model_.config().disable_ple;
+        if (ple_xfer_graph && !ev_ple_ready_)
+            ple_xfer_graph = hipEventCreateWithFlags(&ev_ple_ready_, hipEventDisableTiming) == hipSuccess;
+        if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) == hipSuccess) {
+            const ModelGeometry geometry(model_.config());
+            const int H = geometry.hidden();
+            const int hc = geometry.hc_streams();
+            bool ple_capture_ok = true;
+            bool ple_wait_pending = ple_xfer_graph;
+            if (ple_xfer_graph) {
+                hipStream_t xs = rt_.primary_xfer_stream();
+                ple_capture_ok = hipMemcpyAsync(d_ple_emb_, s_ple_emb_host_, H * sizeof(float),
+                                                hipMemcpyHostToDevice, xs) == hipSuccess;
+                ple_capture_ok = ple_capture_ok && hipEventRecord(ev_ple_ready_, xs) == hipSuccess;
+            }
+            for (int l = 0; l < n_layers; ++l) {
+                if (ple_wait_pending && layers_[l].has_ple) {
+                    ple_capture_ok = ple_capture_ok && hipStreamWaitEvent(ps, ev_ple_ready_, 0) == hipSuccess;
+                    ple_wait_pending = false;
+                }
+                record_layer_pre(l, ps, false, false, nullptr, nullptr, nullptr, nullptr, nullptr, true);
+                record_layer_shared(l, ps);
+                record_mix_experts(l, d_mixed_, d_router_ids_, d_router_w_, d_sh_out_, 1, ps);
+                kernels::launch_gr_write(d_R_, d_sh_out_, d_inject_, H, hc, ps);
+            }
+            record_lm_head(ps);
+            if (hipStreamEndCapture(ps, &tg) == hipSuccess && tg) {
+                hipGraphExec_t candidate = nullptr;
+                if (ple_capture_ok &&
+                    hipGraphInstantiate(&candidate, tg, nullptr, nullptr, 0) == hipSuccess) {
+                    mix_token_graph_ = candidate;
+                    mix_token_graph_parity_ = gdn_parity_ ? 1 : 0;
+                    upload_graph_exec(mix_token_graph_, ps);
+                } else if (candidate) {
+                    hipGraphExecDestroy(candidate);
+                }
+                hipGraphDestroy(tg);
+            }
+        }
+    }
+}
+
 void UkaEngine::build_graphs() {
     destroy_graphs();
     hipSetDevice(rt_.primary().id);
@@ -431,7 +652,7 @@ void UkaEngine::build_graphs() {
         hipEventCreateWithFlags(&ev_tree_cold_, hipEventDisableTiming);
         hipSetDevice(rt_.primary().id);
     }
-    if (std::getenv("UKA_NO_GRAPH") != nullptr) return;
+    if (std::getenv("UKA_NO_GRAPH") != nullptr || kv_offload_) return;
     hipStream_t ps = rt_.primary_stream();
     if (s_m1_router_history_) {
         // The expert grids use the same buffers and capacity in every layer.
@@ -497,10 +718,15 @@ void UkaEngine::build_graphs() {
             if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) != hipSuccess) { destroy_graphs(); return; }
             record_layer_pre(l, ps, false, false, nullptr, nullptr, nullptr, nullptr, nullptr, true);
             record_layer_shared(l, ps);
-            dispatch_gguf_device_experts(lw, d_router_ids_, d_router_w_, d_x_q8_1_, d_x_fp16_,
+            if (mix_) {
+                record_mix_experts(l, d_mixed_, d_router_ids_, d_router_w_, d_sh_out_, 1, ps);
+                kernels::launch_gr_write(d_R_, d_sh_out_, d_inject_, H, hc, ps);
+            } else {
+                dispatch_gguf_device_experts(lw, d_router_ids_, d_router_w_, d_x_q8_1_, d_x_fp16_,
                 d_hot_inter_, d_hot_out_, H, FFN, k_used, ps);
-            kernels::launch_moe_combine_and_gr_write(d_sh_out_, d_hot_out_, dev0_ptr(s_cold_out_),
-                                                     true, false, d_inject_, d_R_, H, hc, ps);
+                kernels::launch_moe_combine_and_gr_write(d_sh_out_, d_hot_out_, dev0_ptr(s_cold_out_),
+                                                         true, false, d_inject_, d_R_, H, hc, ps);
+            }
             if (hipStreamEndCapture(ps, &fg) != hipSuccess || !fg) { destroy_graphs(); return; }
             if (hipGraphInstantiate(&decode_layer_graphs_[l], fg, nullptr, nullptr, 0) != hipSuccess) {
                 hipGraphDestroy(fg);
@@ -524,6 +750,8 @@ void UkaEngine::build_graphs() {
     upload_graph_exec(lm_graph_, ps);
     hipGraphDestroy(lg);
 
+    rebuild_mix_token_graph(ps);
+
     // Capture the sparse QSA decode path (indexer top-K tile selection + tile-sparse split-K
     // attention) into dedicated HIP Graphs for 128K decode. The graph is captured at the max
     // position so every dynamically-sized node exists; per-step values are patched before each
@@ -531,7 +759,9 @@ void UkaEngine::build_graphs() {
     pre_sparse_graphs_.assign(n_layers, nullptr);
     pre_sparse_srcs_.assign(n_layers, nullptr);
     pre_sparse_nodes_.assign(n_layers, SparseGraphNodes{});
-    if (decode_index_enabled_) {
+    const bool fp16_exact_index = mix_ && !kv_int8_ &&
+        (kv_offload_ || kv_fp16_index_env_enabled());
+    if (decode_index_enabled_ && !twx_enabled_ && !fp16_exact_index) {
         const int save_pos = cur_pos_;
         cur_pos_ = max_seq_ - 1;
         for (int l = 0; l < n_layers; ++l) {
@@ -725,7 +955,9 @@ PleNg8::Context UkaEngine::ple_context(int32_t token, const int32_t (&prev)[2]) 
 
 bool UkaEngine::compute_ple_host(int32_t token, float* output, int32_t (&prev)[2], std::string& err) {
     const auto ctx = ple_context(token, prev);
-    if (ple_ng8_) {
+    if (mix_) {
+        if (!lookup_mix_ple(ctx.data(), output, err)) return false;
+    } else if (ple_ng8_) {
         if (!ple_ng8_->lookup(std::span(&ctx, 1), output, err)) return false;
     } else {
         compute_ple_ctx(ctx.data(), output);
@@ -763,6 +995,7 @@ std::future<bool> UkaEngine::ahead_of_use_lookup(std::vector<PleNg8::Context> co
 }
 
 bool UkaEngine::forward_token(int32_t token_id, int32_t& next_token, std::string& err, bool force_m1) {
+    if (!require_valid_state(err)) return false;
     return forward_token_impl(token_id, next_token, err, force_m1, true);
 }
 
@@ -770,6 +1003,11 @@ bool UkaEngine::forward_token_impl(int32_t token_id, int32_t& next_token, std::s
                                    bool force_m1, bool commit_dflash) {
     if (cur_pos_ >= max_seq_) {
         err = "Context limit reached (" + std::to_string(max_seq_) + ")";
+        return false;
+    }
+
+    if (mix_ && (token_id < 0 || unsigned(token_id) >= tok_.vocab_size())) {
+        err = "MIX1 token ID out of vocabulary";
         return false;
     }
 
@@ -784,7 +1022,7 @@ bool UkaEngine::forward_token_impl(int32_t token_id, int32_t& next_token, std::s
     hipSetDevice(rt_.primary().id);
     hipStream_t ps = rt_.primary_stream();
     hipStream_t hs = rt_.helper_stream();
-    gdn_commit_wait(ps);
+    if (!gdn_commit_wait(ps, err)) return false;
 
     if (expert_aware_) expert_pending_.clear(); // run_exl3_experts refills per layer
 
@@ -797,25 +1035,57 @@ bool UkaEngine::forward_token_impl(int32_t token_id, int32_t& next_token, std::s
         dfly2_anchor_valid_ = false;
     }
 
-    // Precompute PLE embedding on CPU (takes ~5 us) and upload async
-    if (!compute_ple_host(token_id, s_ple_emb_host_, ple_prev_, err)) return false;
-    hipMemcpyAsync(d_ple_emb_, s_ple_emb_host_, H * sizeof(float), hipMemcpyHostToDevice, ps);
-
-    // 1. Token embedding -> R[4, 2560]
-    if (exl3_) launch_exl3_embed(static_cast<const uint16_t*>(w_token_embd_.ptr) + size_t(token_id)*H, d_R_, H, hc, ps);
-    else if (w_token_embd_.type == TensorType::Q5_K) kernels::launch_embed_q5_k_to_hc(w_token_embd_.ptr, token_id, d_R_, H, hc, ps);
-    else kernels::launch_embed_q8_0_to_hc(w_token_embd_.ptr, token_id, d_R_, H, hc, ps);
-
-    const bool prof = (std::getenv("UKA_PROF") != nullptr);
+    const bool prof = prof_enabled();
     const bool use_graphs = graphs_ready_;
     const bool gpu_m1 = exl3_ && s_m1_router_history_ && !prof && !expert_aware_ &&
                         (!has_speculator() || force_m1) && !dfly2_exporter_ && !state_dump_enabled();
     const char* m1_graph_env = std::getenv("UKA_M1_DECODE_GRAPH");
     const bool sparse_decode = decode_index_enabled_ && decode_index_valid_ &&
-        unsigned(cur_pos_ + 1) > cfg.indexer_top_k;
+        unsigned(cur_pos_ + 1) > cfg.indexer_top_k &&
+        !(twx_enabled_ && has_speculator());
     const int m1_parity = gdn_parity_ ? 1 : 0;
-    const bool m1_graph_eligible = gpu_m1 && use_graphs &&
+    const bool native_backend = rt_.primary().name.find("native KFD") != std::string::npos;
+    const bool m1_graph_eligible = gpu_m1 && use_graphs && !native_backend &&
         (!m1_graph_env || std::strcmp(m1_graph_env, "0") != 0);
+    const bool whole_token_graph = mix_ && device_moe_decode_ && use_graphs && !prof &&
+        !sparse_decode && !dfly2_exporter_ && !dfly2_ckpt_.loaded && !state_dump_enabled() &&
+        !d_dflash_cap_ && mix_token_graph_ && mix_token_graph_parity_ == m1_parity;
+
+    // Precompute PLE embedding on CPU (takes ~5 us). On the native backend the
+    // whole-token graph carries a fixed-pointer copy on the independent transfer
+    // queue; in eager native mode issue the same transfer now and join it just
+    // before the first PLE-consuming layer. HIP keeps its original stream order.
+    if (!compute_ple_host(token_id, s_ple_emb_host_, ple_prev_, err)) return false;
+    bool ple_xfer_pending = false;
+    if (!cfg.disable_ple) {
+        const bool ple_copy_in_graph = native_backend && whole_token_graph && ev_ple_ready_;
+        bool ple_copy_started = false;
+        hipError_t ple_copy_status = hipSuccess;
+        if (!ple_copy_in_graph && native_backend && !use_graphs) {
+            if (!ev_ple_ready_)
+                (void)hipEventCreateWithFlags(&ev_ple_ready_, hipEventDisableTiming);
+            if (ev_ple_ready_) {
+                ple_copy_status = hipMemcpyAsync(d_ple_emb_, s_ple_emb_host_, H * sizeof(float),
+                                                 hipMemcpyHostToDevice, rt_.primary_xfer_stream());
+                if (ple_copy_status == hipSuccess)
+                    ple_copy_status = hipEventRecord(ev_ple_ready_, rt_.primary_xfer_stream());
+                ple_copy_started = ple_copy_status == hipSuccess;
+                ple_xfer_pending = ple_copy_started;
+            }
+        }
+        if (!ple_copy_in_graph && !ple_copy_started && ple_copy_status == hipSuccess)
+            ple_copy_status = hipMemcpyAsync(d_ple_emb_, s_ple_emb_host_, H * sizeof(float),
+                                             hipMemcpyHostToDevice, ps);
+        if (!gpu_status(ple_copy_status, err)) return false;
+    }
+
+    // 1. Token embedding -> R[4, 2560]
+    if (mix_) {
+        embed_mix(nullptr, token_id, d_R_, 1, ps);
+    } else if (exl3_) launch_exl3_embed(static_cast<const uint16_t*>(w_token_embd_.ptr) + size_t(token_id)*H, d_R_, H, hc, ps);
+    else if (w_token_embd_.type == TensorType::Q5_K) kernels::launch_embed_q5_k_to_hc(w_token_embd_.ptr, token_id, d_R_, H, hc, ps);
+    else kernels::launch_embed_q8_0_to_hc(w_token_embd_.ptr, token_id, d_R_, H, hc, ps);
+
     if (m1_graph_eligible && (!m1_decode_capture_attempted_[m1_parity] ||
                               m1_decode_graph_sparse_[m1_parity] != sparse_decode ||
                               m1_decode_graph_dflash_[m1_parity] != (d_dflash_cap_ != nullptr))) {
@@ -836,27 +1106,37 @@ bool UkaEngine::forward_token_impl(int32_t token_id, int32_t& next_token, std::s
     };
 
     // 2. 48 Transformer blocks (36 GDN + 12 QSA, each with Hyper-Connections + Dual-GPU MoE)
-    for (int l = 0; !m1_graph && l < n_layers; ++l) {
+    for (int l = 0; !m1_graph && !whole_token_graph && l < n_layers; ++l) {
         const auto& lw = layers_[l];
         double tp0 = prof ? now_ms() : 0.0;
 
+        if (ple_xfer_pending && lw.has_ple) {
+            const auto wait_status = hipStreamWaitEvent(ps, ev_ple_ready_, 0);
+            if (!gpu_status(wait_status, err)) return false;
+            ple_xfer_pending = false;
+        }
         const bool sparse = sparse_decode && lw.has_indexer && idx_k_cache_[l];
         // Captured pre graphs bake the GDN pool slot at decode_graphs_parity_;
         // after a parity flip GDN layers fall back to direct launches (QSA
         // layers hold no GDN pointers and stay graph-launched).
         const bool gdn_g = lw.is_qsa || gdn_parity_ == decode_graphs_parity_;
         if (device_moe_decode_ && use_graphs && !sparse && gdn_g && decode_layer_graphs_[l]) {
-            hipGraphLaunch(decode_layer_graphs_[l], ps);
+            const auto status = hipGraphLaunch(decode_layer_graphs_[l], ps);
+            if (!gpu_status(status, err)) return false;
             total_hot += k_used;
             if (d_dflash_cap_) record_dflash_hidden_tap(l, ps);
-            if (prof) { spin_wait(ps, ev_primary_); t_moe_wait += now_ms() - tp0; }
+            if (prof) {
+                if (!gpu_status(spin_wait(ps, ev_primary_), err)) return false;
+                t_moe_wait += now_ms() - tp0;
+            }
             continue;
         }
         if (use_graphs && !sparse && gdn_g) {
-            hipGraphLaunch(pre_graphs_[l], ps);
+            const auto status = hipGraphLaunch(pre_graphs_[l], ps);
+            if (!gpu_status(status, err)) return false;
         } else if (use_graphs && sparse && pre_sparse_graphs_[l] && gdn_g) {
             update_sparse_graph_nodes(l);
-            hipGraphLaunch(pre_sparse_graphs_[l], ps);
+            if (!gpu_status(hipGraphLaunch(pre_sparse_graphs_[l], ps), err)) return false;
         } else {
             record_layer_pre(l, ps, sparse, false, nullptr, nullptr, nullptr, nullptr, nullptr, device_moe_decode_);
         }
@@ -870,18 +1150,23 @@ bool UkaEngine::forward_token_impl(int32_t token_id, int32_t& next_token, std::s
             // layer pre-graph. Router ids/weights never leave the device on the
             // critical path, so there is no per-layer host synchronization.
             if (use_graphs) {
-                hipGraphLaunch(shared_graphs_[l], ps);
+                if (!gpu_status(hipGraphLaunch(shared_graphs_[l], ps), err)) return false;
             } else {
                 record_layer_shared(l, ps);
             }
-            dispatch_gguf_device_experts(lw, d_router_ids_, d_router_w_, d_x_q8_1_, d_x_fp16_,
+            if (mix_) {
+                record_mix_experts(l, d_mixed_, d_router_ids_, d_router_w_, d_sh_out_, 1, ps);
+                kernels::launch_gr_write(d_R_, d_sh_out_, d_inject_, H, hc, ps);
+            } else {
+                dispatch_gguf_device_experts(lw, d_router_ids_, d_router_w_, d_x_q8_1_, d_x_fp16_,
                 d_hot_inter_, d_hot_out_, H, FFN, k_used, ps);
+                kernels::launch_moe_combine_and_gr_write(d_sh_out_, d_hot_out_, dev0_ptr(s_cold_out_),
+                                                         true, false, d_inject_, d_R_, H, hc, ps);
+            }
             total_hot += k_used;
-            kernels::launch_moe_combine_and_gr_write(d_sh_out_, d_hot_out_, dev0_ptr(s_cold_out_),
-                                                     true, false, d_inject_, d_R_, H, hc, ps);
             record_dflash_hidden_tap(l, ps);
             if ((dfly2_exporter_ || dfly2_ckpt_.loaded) && sparse) {
-                spin_wait(ps, ev_primary_);
+                if (!gpu_status(spin_wait(ps, ev_primary_), err)) return false;
                 const int slot = dfly2_pair_slot(l);
                 if (slot >= 0) {
                     const int tiles = cur_pos_ / 32 + 1;
@@ -895,10 +1180,13 @@ bool UkaEngine::forward_token_impl(int32_t token_id, int32_t& next_token, std::s
                     }
                 }
             }
-            if (prof) { spin_wait(ps, ev_primary_); t_moe_wait += now_ms() - tp0; }
+            if (prof) {
+                if (!gpu_status(spin_wait(ps, ev_primary_), err)) return false;
+                t_moe_wait += now_ms() - tp0;
+            }
             continue;
         }
-        spin_wait(ps, ev_primary_);
+        if (!gpu_status(spin_wait(ps, ev_primary_), err)) return false;
         // DFly2: d_idx_tiles_ holds THIS layer's fresh selection only until
         // the next sparse QSA layer overwrites it — grab paired layers now
         // (export path + host drafter's Index Share both consume these).
@@ -922,7 +1210,7 @@ bool UkaEngine::forward_token_impl(int32_t token_id, int32_t& next_token, std::s
         if (exl3_) {
             if (!run_exl3_experts(l, err)) return false;
             if (state_dump_enabled() && dump_layers_enabled()) {
-                spin_wait(ps, ev_primary_);
+                if (!gpu_status(spin_wait(ps, ev_primary_), err)) return false;
                 state_dump_line("R", cur_pos_, l, d_R_, size_t(hc) * H * sizeof(float));
             }
             record_dflash_hidden_tap(l, ps);
@@ -983,13 +1271,14 @@ bool UkaEngine::forward_token_impl(int32_t token_id, int32_t& next_token, std::s
                 dev1_ptr(s_x_q8_1_), dev1_ptr(s_x_fp16_), cold_args, h8060_inter_, dev1_ptr(s_cold_out_),
                 H, FFN, k_cold, hs);
             const uint32_t sync_seq = ++helper_sync_seq_;
-            hipStreamWriteValue32(hs, dev1_ptr(s_sync_flag_), sync_seq, 0);
+            const auto published = hipStreamWriteValue32(hs, dev1_ptr(s_sync_flag_), sync_seq, 0);
             hipSetDevice(rt_.primary().id);
+            if (!gpu_status(published, err)) return false;
         }
 
         // Meanwhile on R9700: Shared Expert (1 HIP Graph launch!) + Hot Experts (hardware sudot4!)
         if (use_graphs) {
-            hipGraphLaunch(shared_graphs_[l], ps);
+            if (!gpu_status(hipGraphLaunch(shared_graphs_[l], ps), err)) return false;
         } else {
             record_layer_shared(l, ps);
         }
@@ -1003,7 +1292,7 @@ bool UkaEngine::forward_token_impl(int32_t token_id, int32_t& next_token, std::s
 
         // GPU-to-GPU direct wait for 8060S cold experts (zero CPU spin!)
         if (k_cold > 0 && rt_.has_helper()) {
-            hipStreamWaitValue32(ps, dev0_ptr(s_sync_flag_), helper_sync_seq_, hipStreamWaitValueGte);
+            if (!gpu_status(hipStreamWaitValue32(ps, dev0_ptr(s_sync_flag_), helper_sync_seq_, hipStreamWaitValueGte), err)) return false;
         }
         total_hot += k_hot; total_cold += k_cold;
         kernels::launch_moe_combine_and_gr_write(d_sh_out_, d_hot_out_, dev0_ptr(s_cold_out_),
@@ -1016,7 +1305,10 @@ bool UkaEngine::forward_token_impl(int32_t token_id, int32_t& next_token, std::s
                 kernels::launch_dflash2_stream_mean(d_R_, d_dflash_cap_, 1, H, dslot, spec_tap_count(), ps);
             }
         }
-        if (prof) { spin_wait(ps, ev_primary_); t_moe_wait += now_ms() - tp1; }
+        if (prof) {
+            if (!gpu_status(spin_wait(ps, ev_primary_), err)) return false;
+            t_moe_wait += now_ms() - tp1;
+        }
     }
 
     double tp_lm0 = prof ? now_ms() : 0.0;
@@ -1030,8 +1322,10 @@ bool UkaEngine::forward_token_impl(int32_t token_id, int32_t& next_token, std::s
         hist_note_appended(cached_tokens_.size() - 1, 1);
         hist_flush(ps);
     }
-    if (m1_graph) {
-        if (!exl3_status(hipGraphLaunch(m1_primary_decode_graph_[m1_parity], ps), err)) return false;
+    if (whole_token_graph) {
+        if (!gpu_status(hipGraphLaunch(mix_token_graph_, ps), err)) return false;
+    } else if (m1_graph) {
+        if (!gpu_status(hipGraphLaunch(m1_primary_decode_graph_[m1_parity], ps), err)) return false;
         if (m1_helper_decode_graph_[m1_parity]) {
             hipSetDevice(rt_.helper().id);
             auto st = hipGraphLaunch(m1_helper_decode_graph_[m1_parity], hs);
@@ -1039,14 +1333,25 @@ bool UkaEngine::forward_token_impl(int32_t token_id, int32_t& next_token, std::s
             // cannot be submitted but its stream can still accept work.
             if (st != hipSuccess) st = record_m1_decode_helper(m1_parity);
             hipSetDevice(rt_.primary().id);
-            if (!exl3_status(st, err)) return false;
+            if (!gpu_status(st, err)) return false;
         }
     } else if (use_graphs && !dfly2_exporter_ && lm_graph_) {
-        hipGraphLaunch(lm_graph_, ps);
+        const auto status = hipGraphLaunch(lm_graph_, ps);
+        if (!gpu_status(status, err)) return false;
     } else {
         record_lm_head(ps);
     }
-    if (!exl3_status(spin_wait(ps, ev_primary_), err)) return false;
+    if (device_moe_decode_ && !exl3_) {
+        const auto copy = hipMemcpyAsync(s_router_history_, d_router_history_,
+                                         size_t(n_layers) * 16 * sizeof(int32_t),
+                                         hipMemcpyDeviceToHost, ps);
+        if (!gpu_status(copy, err)) return false;
+    }
+    if (kvoff_error_ != hipSuccess) {
+        err = std::string("8060S KV offload transfer/attention failed: ") + hipGetErrorString(kvoff_error_);
+        return false;
+    }
+    if (!gpu_status(spin_wait(ps, ev_primary_), err) || !check_mix(err)) return false;
     if (gpu_m1) {
         // The LM-head wait also makes every layer's mapped router IDs visible.
         for (int l = 0; l < n_layers; ++l) {
@@ -1094,6 +1399,7 @@ bool UkaEngine::forward_token_impl(int32_t token_id, int32_t& next_token, std::s
         hist_note_appended(cached_tokens_.size() - 1, 1);
     }
     if (suffix_drafter_) suffix_drafter_->append_tokens(&token_id, 1);
+    note_ngram_tokens(&token_id, 1);
     if (commit_dflash && d_dflash_cap_ && dflash2_.is_loaded()) {
         if (!dflash2_.commit_context(d_dflash_cap_, 1, cur_pos_, ps, err)) return false;
     }

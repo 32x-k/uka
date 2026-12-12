@@ -26,6 +26,9 @@ hipError_t project_exl3_prefill(const Exl3Matrix& w, const __half* x, float* y, 
 
 bool project_exl3_verify(const DeviceTensor& w, const __half* x, float* y, __half* scratch,
                         int tokens, hipStream_t stream, std::string& err);
+bool project_exl3_verify_pair(const DeviceTensor& w0, const DeviceTensor& w1,
+                              const __half* x, float* y0, float* y1, __half* scratch,
+                              int tokens, hipStream_t stream, std::string& err);
 
 bool project_verify_rows(const DeviceTensor& w, const float* x32, const __half* x16,
                          float* y, __half* scratch, int tokens, int rows, int cols,

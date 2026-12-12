@@ -2,7 +2,7 @@
 
 > For Japanese documentation, see [README.ja.md](README.ja.md).
 
-Minimal-dependency C++23 + Native HIP LLM / VLM inference engine built for AMD GPUs, specifically targeting **AMD Strix Halo (`gfx1151` UMA)** and **RDNA 4 (`gfx1201`)** single/dual-GPU workstations. No external inference, BLAS, HTTP, JSON, or SYCL libraries required (only ROCm and OpenSSL Crypto are needed to build).
+Minimal-dependency C++23 + Native HIP LLM / VLM inference engine built for AMD GPUs, specifically targeting **AMD Strix Halo (`gfx1151` UMA)** and **RDNA 4 (`gfx1201`)** single/dual-GPU workstations. The build uses ROCm, OpenSSL Crypto, json-c, and libLLVM. No external inference, BLAS, HTTP, or SYCL libraries are required.
 
 ## Supported Models
 - **125B MoE (`Vemloir-125B-EXL3-4.05bpw-H8` / `Qwen3.8-Flash-Next-EXL3-2.18bpw` / `Qwen3.8-Flash-Next-UD-Q4_K_XL`)**: 48 layers (36 GDN + 12 QSA), 512 experts top-10, Hyper-Connections, PLE (GGUF / EXL3 + Native `NG8` PLE)
@@ -51,7 +51,7 @@ Average throughput with strict lossless speculative decoding (256/256 generated 
 
 ## Build
 
-The build requires the OpenSSL Crypto development library in addition to ROCm.
+Install ROCm, CMake, Ninja, and the development packages for OpenSSL Crypto, json-c, and LLVM (including the shared libLLVM library).
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=/opt/rocm/bin/hipcc
@@ -75,10 +75,14 @@ cmake --build build -j16
 HTTP batching is opt-in with `--max-batch-size 4` (or `UKA_HTTP_MAX_BATCH=4`; valid range 1–4, default 1). A value of 1 preserves the serialized single-request server. With batching enabled, an isolated request still uses the normal single-request decode path (including speculative decoding when configured). Concurrent greedy EXL3/INT8-KV requests are prefilled into independent slots and decoded together with `forward_batch_plain`; sampling requests that need host sampling are serialized rather than batched, so their parameters remain independent and exact.
 
 ### 2. EXL3 + DForkTree + EVICT Adaptive Tree Inference
+
+Use a GGUF checkpoint matching the EXL3 model for the tokenizer and model configuration.
+
 ```bash
 UKA_DIRECT_LOAD=1 UKA_GDN_DECODE_FUSE=1 UKA_GDN_DECODE_FUSE_IO=1 \
 UKA_TREE_SPEC=1 UKA_TREE_NODES=8 UKA_TREE_EVICT=1 UKA_TREE_EVICT_COMPACT=1 \
 ./build/uka \
+  --model /path/to/models/UD-Q4_K_XL \
   --exl3 /path/to/Qwen3.8-Flash-Next-exl3 \
   --kv-int8 --max-seq 131072 \
   --prompt "日本の四季について教えてください。" --max-tokens 256

@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <new>
@@ -25,15 +26,65 @@ namespace uka {
 
 using namespace engine_detail;
 
+namespace {
+std::vector<uint32_t> build_cjk64k_draft_vocab(const BpeTokenizer& tok, size_t target = 65536);
+} // namespace
+
 bool UkaEngine::load_mtp(const std::string& mtp_gguf_path, int n_draft, std::string& err) {
     mtp_n_draft_ = std::max(1, std::min(kMaxVerifyT - 1, n_draft));
+    if (mix_) {
+        // MIX1 has no NextN tail of its own: bind an external GGUF NextN
+        // block to the exact MIX1 token table and LM head (shared, not copied).
+        const int H = static_cast<int>(model_.config().embedding_length);
+        const int V = static_cast<int>(tok_.vocab_size());
+        MtpDrafter::TargetHooks hooks;
+        hooks.embed = [this](const int32_t* ids, float* out, int T, hipStream_t s) {
+            embed_mix(ids, 0, out, T, s, 1);
+        };
+        hooks.lm_head = [this, H, V](const float* x, float* logits, hipStream_t s) {
+            project(w_output_, x, logits, V, H, s);
+        };
+        mtp_.set_target_hooks(std::move(hooks));
+    }
     if (!mtp_.load(mtp_gguf_path, model_.config(), max_seq_,
                    w_token_embd_.ptr, w_token_embd_.type, w_output_.type, w_output_.ptr,
-                   static_cast<int>(tok_.vocab_size()), rt_.primary().id, err)) {
+                   static_cast<int>(tok_.vocab_size()), rt_.primary().id, err,
+                   rt_.primary_stream())) {
         return false;
     }
+    if (mix_ && !env_flag_default_off(std::getenv("UKA_MTP_FULL_VOCAB"))) {
+        // The full 248K-row head dominates each draft step; draft over a
+        // 128K-row cjk subset (verify still scores the full vocabulary). The
+        // 64K DFlash2 subset drops too many code-heavy ASCII tokens.
+        std::string gerr;
+        if (!mtp_.gather_draft_head(build_cjk64k_draft_vocab(tok_, 131072), gerr))
+            std::fprintf(stderr, "[uka-mtp] Warning: gathered draft head unavailable (%s); using the full head\n",
+                         gerr.c_str());
+    }
     if (d_ban_mask_) mtp_.set_ban_mask(d_ban_mask_, ban_penalty_, rt_.primary_stream());
-    return init_verify_scratch(mtp_n_draft_ + 1, err);
+    // MIX1 verify of T rows is ~2x (T=2) to ~3.4x (T=5) a plain step, so a
+    // fixed depth loses whenever acceptance drops; gate each round on the
+    // drafts' softmax confidence (see MtpConfidenceGate). GGUF keeps the
+    // fixed-depth path unless UKA_MTP_ADAPTIVE=1. UKA_MTP_ADAPTIVE=0 forces
+    // fixed depth everywhere; UKA_MTP_CONF_THRESHOLD overrides the gate.
+    const char* adaptive_env = std::getenv("UKA_MTP_ADAPTIVE");
+    mtp_adaptive_ = adaptive_env ? env_flag_default_off(adaptive_env) : static_cast<bool>(mix_);
+    double threshold = MtpConfidenceGate::kDefaultThreshold;
+    if (const char* t = std::getenv("UKA_MTP_CONF_THRESHOLD")) {
+        char* end = nullptr;
+        const double v = std::strtod(t, &end);
+        if (end != t && v >= 0.0 && v <= 1.0) threshold = v;
+    }
+    mtp_policy_.configure(mtp_n_draft_, threshold);
+    mtp_.enable_draft_prob(mtp_adaptive_, rt_.primary_stream());
+    if (!init_verify_scratch(mtp_n_draft_ + 1, err)) return false;
+    // The gate verifies any chain length 1..mtp_n_draft_; graph every width so
+    // shortened rounds do not fall back to eager launches.
+    if (!require_valid_state(err)) return false;
+    if (mtp_adaptive_) {
+        for (int T = 2; T <= mtp_n_draft_; ++T) build_verify_graphs(T);
+    }
+    return true;
 }
 
 namespace {
@@ -71,6 +122,57 @@ bool utf8_to_codepoints(const std::string& s, std::vector<uint32_t>& out) {
         }
     }
     return true;
+}
+
+// cjk64k gathered draft vocabulary (`kTarget` sorted token IDs, 65,536 for
+// DFlash2): control tokens, Kana/JP punctuation, JIS X 0213 kanji, then
+// ASCII/English/code in BPE-ID order. Shared by
+// the DFlash2 and MTP draft heads; drafts outside it are simply never proposed.
+std::vector<uint32_t> build_cjk64k_draft_vocab(const BpeTokenizer& tok, size_t kTarget) {
+    const uint32_t V = tok.vocab_size();
+    std::vector<uint8_t> selected(V, 0);
+    std::vector<uint32_t> ids;
+    ids.reserve(kTarget);
+    auto add_id = [&](uint32_t id) {
+        if (id < V && !selected[id] && ids.size() < kTarget) {
+            selected[id] = 1;
+            ids.push_back(id);
+        }
+    };
+
+    // 1. All special/control tokens (including <think>, </think>, <|im_end|>, etc.)
+    for (uint32_t id = 248000u; id < V; ++id) add_id(id);
+
+    // 2. All pure ASCII / English / code + Hiragana / Katakana / CJK punctuation / JIS X 0213 kanji
+    std::vector<uint32_t> cps;
+    std::vector<uint32_t> ascii_ids, kana_ids, jis_kanji_ids;
+    for (uint32_t id = 0; id < 248000u; ++id) {
+        const std::string s = tok.decode(static_cast<int32_t>(id));
+        if (s.empty()) continue;
+        if (!utf8_to_codepoints(s, cps)) {
+            if (id < 256u) ascii_ids.push_back(id);
+            continue;
+        }
+        bool all_ascii = true, has_kana_or_jp_punct = false, has_cjk = false, all_jis_cjk = true;
+        for (uint32_t cp : cps) {
+            if (cp >= 0x80u) all_ascii = false;
+            if ((cp >= 0x3000u && cp <= 0x30FFu) || (cp >= 0xFF00u && cp <= 0xFFEFu)) has_kana_or_jp_punct = true;
+            if (is_cjk_ideograph(cp)) {
+                has_cjk = true;
+                if (!is_jis_cjk(cp, true)) all_jis_cjk = false;
+            }
+        }
+        if (all_ascii) ascii_ids.push_back(id);
+        else if (has_kana_or_jp_punct && (!has_cjk || all_jis_cjk)) kana_ids.push_back(id);
+        else if (has_cjk && all_jis_cjk) jis_kanji_ids.push_back(id);
+    }
+    // Priority: Kana/JP-punct (~5.5K) -> JIS X 0213 Kanji (~25K) -> top ASCII/English/Code (~35K)
+    for (uint32_t id : kana_ids) add_id(id);
+    for (uint32_t id : jis_kanji_ids) add_id(id);
+    for (uint32_t id : ascii_ids) add_id(id);
+    for (uint32_t id = 0; id < V && ids.size() < kTarget; ++id) add_id(id);
+    std::sort(ids.begin(), ids.end());
+    return ids;
 }
 
 } // namespace
@@ -120,13 +222,17 @@ bool UkaEngine::configure_zh_filter(bool hard_ban, bool use_jis2013, std::string
     if (!d_ban_mask_) {
         if (!alloc_vram(d_ban_mask_, V, vram_allocs_, err)) return false;
     }
-    hipMemcpy(d_ban_mask_, h_mask.data(), V, hipMemcpyHostToDevice);
+    if (auto st = hipMemcpy(d_ban_mask_, h_mask.data(), V, hipMemcpyHostToDevice); st != hipSuccess) {
+        err = std::string("Chinese token mask upload failed: ") + hipGetErrorString(st);
+        return false;
+    }
     h_ban_mask_ = std::move(h_mask);
     ban_penalty_ = hard_ban ? -1e30f : -8.0f;
 
     // Rebuild LM Head HIP Graph & any active Verify / MTP graphs with the new ban mask!
     rebuild_lm_graphs();
     if (mtp_.is_loaded()) mtp_.set_ban_mask(d_ban_mask_, ban_penalty_, rt_.primary_stream());
+    if (!require_valid_state(err)) return false;
     if (dflash2_.is_loaded()) dflash2_.set_ban_mask(d_ban_mask_, ban_penalty_);
 
     std::fprintf(stderr, "[uka] Chinese token filter ON (%s, %s, penalty=%s): %d non-JIS + %d zh-words = %d/%u tokens\n",
@@ -147,7 +253,7 @@ bool UkaEngine::load_dflash2(const std::string& dflash2_dir, int n_draft, std::s
         return false;
     }
     dflash2_n_draft_ = std::min(dflash2_n_draft_, dflash2_.max_draft_tokens());
-    if (!exl3_ && w_token_embd_.type != TensorType::Q8_0 && w_token_embd_.type != TensorType::Q5_K) {
+    if (!mix_ && !exl3_ && w_token_embd_.type != TensorType::Q8_0 && w_token_embd_.type != TensorType::Q5_K) {
         err = "DFlash2 GGUF embedding supports Q8_0 or Q5_K token_embd.weight";
         return false;
     }
@@ -173,51 +279,7 @@ bool UkaEngine::load_dflash2(const std::string& dflash2_dir, int n_draft, std::s
     // Build cjk64k gathered draft vocabulary (65,536 rows: ASCII/English/code + Kana + JIS X 0213 + control tokens)!
     // (EXL3 uses the full-vocab Trellis head — a gathered vocab would misalign the selector.)
     if (use_cjk64k && !exl3_ && w_output_.type == TensorType::UKA_Q8) {
-        const uint32_t V = tok_.vocab_size();
-        constexpr size_t kTarget = 65536;
-        std::vector<uint8_t> selected(V, 0);
-        std::vector<uint32_t> ids;
-        ids.reserve(kTarget);
-        auto add_id = [&](uint32_t id) {
-            if (id < V && !selected[id] && ids.size() < kTarget) {
-                selected[id] = 1;
-                ids.push_back(id);
-            }
-        };
-
-        // 1. All special/control tokens (including <think>, </think>, <|im_end|>, etc.)
-        for (uint32_t id = 248000u; id < V; ++id) add_id(id);
-
-        // 2. All pure ASCII / English / code + Hiragana / Katakana / CJK punctuation / JIS X 0213 kanji
-        std::vector<uint32_t> cps;
-        std::vector<uint32_t> ascii_ids, kana_ids, jis_kanji_ids;
-        for (uint32_t id = 0; id < 248000u; ++id) {
-            const std::string s = tok_.decode(static_cast<int32_t>(id));
-            if (s.empty()) continue;
-            if (!utf8_to_codepoints(s, cps)) {
-                if (id < 256u) ascii_ids.push_back(id);
-                continue;
-            }
-            bool all_ascii = true, has_kana_or_jp_punct = false, has_cjk = false, all_jis_cjk = true;
-            for (uint32_t cp : cps) {
-                if (cp >= 0x80u) all_ascii = false;
-                if ((cp >= 0x3000u && cp <= 0x30FFu) || (cp >= 0xFF00u && cp <= 0xFFEFu)) has_kana_or_jp_punct = true;
-                if (is_cjk_ideograph(cp)) {
-                    has_cjk = true;
-                    if (!is_jis_cjk(cp, true)) all_jis_cjk = false;
-                }
-            }
-            if (all_ascii) ascii_ids.push_back(id);
-            else if (has_kana_or_jp_punct && (!has_cjk || all_jis_cjk)) kana_ids.push_back(id);
-            else if (has_cjk && all_jis_cjk) jis_kanji_ids.push_back(id);
-        }
-        // Priority: Kana/JP-punct (~5.5K) -> JIS X 0213 Kanji (~25K) -> top ASCII/English/Code (~35K)
-        for (uint32_t id : kana_ids) add_id(id);
-        for (uint32_t id : jis_kanji_ids) add_id(id);
-        for (uint32_t id : ascii_ids) add_id(id);
-        for (uint32_t id = 0; id < V && ids.size() < kTarget; ++id) add_id(id);
-
-        std::sort(ids.begin(), ids.end());
+        std::vector<uint32_t> ids = build_cjk64k_draft_vocab(tok_);
         std::string gerr;
         if (!dflash2_.configure_vocab_gather(ids, rt_.primary_stream(), gerr)) {
             std::fprintf(stderr, "[uka-dflash2] Warning: cjk64k vocab gather fallback to full vocab (%s)\n", gerr.c_str());
@@ -258,6 +320,7 @@ bool UkaEngine::enable_suffix_draft(std::string& err) {
 }
 
 bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_tokens, int& out_n_draft, int& out_n_acc, std::string& err) {
+    if (!require_valid_state(err)) return false;
     out_tokens.clear();
     out_n_draft = 0;
     out_n_acc = 0;
@@ -289,7 +352,7 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
     hipSetDevice(rt_.primary().id);
     hipStream_t ps = rt_.primary_stream();
 
-    const bool prof = (std::getenv("UKA_PROF") != nullptr);
+    const bool prof = prof_enabled();
     auto now_ms = []() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     double t0 = prof ? now_ms() : 0.0;
 
@@ -469,31 +532,35 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
             hist_note_appended(hist_base, n_keep);
         }
         if (suffix_drafter_) suffix_drafter_->append_tokens(verify_toks.data(), n_keep);
+        note_ngram_tokens(verify_toks.data(), n_keep);
         if (uni_on) {
             unispec_.note_committed(verify_toks.data(), n_keep);
             unispec_.note_round(n_acc, K);
         }
 
         if (n_keep < static_cast<int>(verify_toks.size())) {
-            rollback_verified_state(pos0, n_keep, ple_prev_snap, verify_toks, ps);
+            if (!rollback_verified_state(pos0, n_keep, ple_prev_snap, verify_toks, ps, err)) return false;
         } else if (parity_pool_) {
             // Full accept: the scratch slot already holds the committed state —
             // commit by an O(1) parity flip (0B copied).
             gdn_parity_ ^= 1;
         }
         double t3 = 0.0;
-        if (prof) { hipStreamSynchronize(ps); t3 = now_ms(); }
+        if (prof) {
+            if (!gpu_status(hipStreamSynchronize(ps), err)) return false;
+            t3 = now_ms();
+        }
 
         if (dflash2_.is_loaded() && !dflash2_.commit_context(v_dflash_cap_, n_keep, pos0, ps, err)) {
             return false;
         }
         if (dflash2_.is_loaded() && d_dflash_cap_) {
             const size_t row_elems = size_t(spec_tap_width(ModelGeometry(model_.config()).hidden()));
-            hipMemcpyAsync(d_dflash_cap_, v_dflash_cap_ + size_t(n_keep - 1) * row_elems,
-                           row_elems * sizeof(float), hipMemcpyDeviceToDevice, ps);
+            if (!gpu_status(hipMemcpyAsync(d_dflash_cap_, v_dflash_cap_ + size_t(n_keep - 1) * row_elems,
+                           row_elems * sizeof(float), hipMemcpyDeviceToDevice, ps), err)) return false;
         }
         if (prof) {
-            hipStreamSynchronize(ps);
+            if (!gpu_status(hipStreamSynchronize(ps), err)) return false;
             double t4 = now_ms();
             static int df_step_cnt = 0;
             if (++df_step_cnt <= 8) {
@@ -506,8 +573,8 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
             // Sync so the async rollback/commit tail is priced into the reward.
             // The selected arm is reported (not the realized K): per-step
             // confidence trimming is part of the arm's policy.
-            hipStreamSynchronize(ps);
-            if (gdn_commit_stream_) hipStreamSynchronize(gdn_commit_stream_);
+            if (!gpu_status(hipStreamSynchronize(ps), err)) return false;
+            if (gdn_commit_stream_ && !gpu_status(hipStreamSynchronize(gdn_commit_stream_), err)) return false;
             bandit_spec_.update(barm, n_acc + 1, now_ms() - bt0);
         }
         out_n_draft = K;
@@ -516,23 +583,51 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
     }
 
     // ---- MTP Speculative Path ----
-    const int K = std::min(mtp_n_draft_, avail - 1);
+    const int K_cap = std::min(mtp_n_draft_, avail - 1);
+    int K = K_cap;
 
-    // 1. Draft K tokens on R9700-resident MTP drafter!
+    // 1. Draft on the R9700-resident MTP drafter. MTP position p consumes
+    // (token[p + 1], R[p]); d_R_ is the exact main-model hidden state at pos0 - 1.
     std::vector<int32_t> verify_toks;
-    verify_toks.reserve(K + 1);
+    verify_toks.reserve(K_cap + 1);
     verify_toks.push_back(cur_tok);
 
     int32_t prev_tok = cur_tok;
-    const float* R_in = d_R_; // exact main-model hidden state at pos0 - 1
-    for (int d = 0; d < K; ++d) {
-        int32_t draft_tok = 0;
-        if (!mtp_.step(prev_tok, R_in, pos0 - 1 + d, true, &draft_tok, mtp_R_chain_, ps, err)) {
-            return false;
+    const float* R_in = d_R_;
+    if (mtp_adaptive_) {
+        // The first draft step also writes MTP position pos0 - 1, so a plain
+        // round needs no separate MTP sync: the next round's first draft
+        // writes pos0.
+        int32_t d0 = 0;
+        if (!mtp_.step(cur_tok, R_in, pos0 - 1, true, &d0, mtp_R_chain_, ps, err)) return false;
+        double cum = mtp_.last_draft_prob();
+        if (K_cap < 1 || !mtp_policy_.speculate(cum)) {
+            if (!decode_one()) return false;
+            mtp_policy_.observe_plain();
+            return true;
         }
-        verify_toks.push_back(draft_tok);
-        prev_tok = draft_tok;
+        verify_toks.push_back(d0);
+        prev_tok = d0;
         R_in = mtp_R_chain_;
+        for (int d = 1; d < K_cap; ++d) {
+            int32_t draft_tok = 0;
+            if (!mtp_.step(prev_tok, R_in, pos0 - 1 + d, true, &draft_tok, mtp_R_chain_, ps, err)) return false;
+            cum *= mtp_.last_draft_prob();
+            if (!mtp_policy_.extend(d, cum)) break;
+            verify_toks.push_back(draft_tok);
+            prev_tok = draft_tok;
+        }
+        K = static_cast<int>(verify_toks.size()) - 1;
+    } else {
+        for (int d = 0; d < K; ++d) {
+            int32_t draft_tok = 0;
+            if (!mtp_.step(prev_tok, R_in, pos0 - 1 + d, true, &draft_tok, mtp_R_chain_, ps, err)) {
+                return false;
+            }
+            verify_toks.push_back(draft_tok);
+            prev_tok = draft_tok;
+            R_in = mtp_R_chain_;
+        }
     }
     double t1 = prof ? now_ms() : 0.0;
 
@@ -581,24 +676,29 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
         out_tokens.push_back(preds[n_acc]);
     }
     if (hybridspec_) hybridspec_ctl_.observe_accept(n_acc, vrows - 1);
+    if (mtp_adaptive_) mtp_policy_.observe_spec(K, n_acc);
     const int n_keep = n_acc + 1;
     const size_t hist_base = cached_tokens_.size();
     cached_tokens_.insert(cached_tokens_.end(), verify_toks.begin(), verify_toks.begin() + n_keep);
     hist_note_appended(hist_base, n_keep);
     if (suffix_drafter_) suffix_drafter_->append_tokens(verify_toks.data(), n_keep);
+    note_ngram_tokens(verify_toks.data(), n_keep);
 
     // 4. Copy the exact main-model hidden state of the last kept token into d_R_!
-    hipMemcpyAsync(d_R_, v_R_out_ + size_t(n_acc) * hc_dim, size_t(hc_dim) * sizeof(float), hipMemcpyDeviceToDevice, ps);
+    if (!gpu_status(hipMemcpyAsync(d_R_, v_R_out_ + size_t(n_acc) * hc_dim, size_t(hc_dim) * sizeof(float), hipMemcpyDeviceToDevice, ps), err)) return false;
 
     // 5. Rollback GDN/PLE state if not all drafts were accepted; on a full
     // accept the parity-pool scratch already holds the committed state.
     if (n_keep < static_cast<int>(verify_toks.size())) {
-        rollback_verified_state(pos0, n_keep, ple_prev_snap, verify_toks, ps);
+        if (!rollback_verified_state(pos0, n_keep, ple_prev_snap, verify_toks, ps, err)) return false;
     } else if (parity_pool_) {
         gdn_parity_ ^= 1;
     }
     double t3 = 0.0;
-    if (prof) { hipStreamSynchronize(ps); t3 = now_ms(); }
+    if (prof) {
+        if (!gpu_status(hipStreamSynchronize(ps), err)) return false;
+        t3 = now_ms();
+    }
 
     // 6. Sync MTP KV cache with true main-model hidden states for accepted drafts 0..n_acc-1
     // (pos0 - 1 was already filled by Draft 0 using true d_R_!)
@@ -608,7 +708,7 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
         }
     }
     if (prof) {
-        hipStreamSynchronize(ps);
+        if (!gpu_status(hipStreamSynchronize(ps), err)) return false;
         double t4 = now_ms();
         static int step_cnt = 0;
         if (++step_cnt <= 5) {

@@ -1,0 +1,2269 @@
+// HIP host-API replacement backed by the direct KFD/PM4 native runtime.
+// This translation unit is linked only into uka-native; the production HIP
+// binary continues to use libamdhip64 unchanged.
+
+#include "native.hpp"
+
+#include <hip/hip_runtime_api.h>
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
+
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <elf.h>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <new>
+#include <optional>
+#include <string>
+#include <thread>
+#include <unistd.h>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+extern "C" void uka_native_memcpy_kernel(std::byte*, const std::byte*, uint64_t);
+
+namespace {
+
+using uka::amd::KernelImage;
+using uka::amd::MemoryDomain;
+using uka::amd::NativeAllocation;
+using uka::amd::NativeDevice;
+using uka::amd::NativeQueue;
+using uka::amd::NativeSdmaQueue;
+using uka::amd::NativeHcqChain;
+using uka::amd::HcqChainStep;
+using uka::amd::HcqReplayStep;
+using uka::amd::Recorder;
+
+constexpr auto kWaitTimeout = std::chrono::milliseconds(30000);
+
+thread_local hipError_t tls_last_error = hipSuccess;
+thread_local std::string tls_error_text;
+thread_local dim3 tls_config_grid{1, 1, 1};
+thread_local dim3 tls_config_block{1, 1, 1};
+thread_local size_t tls_config_shared = 0;
+thread_local hipStream_t tls_config_stream = nullptr;
+
+hipError_t fail(hipError_t code, const char* message) {
+    tls_last_error = code;
+    tls_error_text = message ? message : "native HIP shim error";
+    return code;
+}
+
+hipError_t fail_exception(hipError_t code, const char* operation, const std::exception& e) {
+    tls_error_text = std::string(operation) + ": " + e.what();
+    tls_last_error = code;
+    return code;
+}
+
+struct ModuleImage {
+    struct FunctionRecord {
+        std::string name;
+    };
+    std::vector<std::byte> fat_binary;
+    std::unordered_map<std::string, std::vector<std::byte>> hsaco;
+    std::unordered_map<std::string, std::unique_ptr<uka::amd::HsacoModule>> parsed;
+    std::unordered_map<const void*, std::string> kernel_names;
+    std::unordered_map<std::string, std::unique_ptr<FunctionRecord>> functions;
+    std::unordered_map<std::string, std::unordered_map<std::string, std::unique_ptr<KernelImage>>> kernels;
+};
+
+struct AllocationRecord {
+    std::unique_ptr<NativeAllocation> allocation;
+    size_t requested_bytes = 0;
+    bool host = false;
+    bool shared = false;
+    bool registration = false;
+    int device = -1;
+    size_t registration_offset = 0;
+    // A new allocation at the same VA must not revive a captured copy.
+    std::shared_ptr<int> lifetime = std::make_shared<int>(0);
+};
+
+struct StreamState {
+    int device = 0;
+    int queue_index = -1;
+    bool capturing = false;
+    bool capture_invalid = false;
+    std::vector<struct ShimGraphNode*> capture_nodes;
+    uka::amd::NativeFence copy_dependency;
+};
+
+struct EventState {
+    uint64_t fence = 0;
+    int device = -1;
+    NativeQueue* queue = nullptr;
+    uka::amd::NativeFence token;
+    uka::amd::NativeFence sdma_token;
+    bool recorded = false;
+    bool timing = true;
+    std::chrono::steady_clock::time_point stamp{};
+};
+
+struct ShimGraphNode {
+    enum class Kind { kernel, copy, memset, write_value, wait_value, event_record, event_wait } kind = Kind::kernel;
+    int device = 0;
+    hipStream_t stream = nullptr;
+    hipEvent_t event = nullptr;
+    const KernelImage* kernel = nullptr;
+    const void* function = nullptr;
+    std::vector<std::vector<std::byte>> values;
+    std::vector<void*> params;
+    std::array<uint32_t, 3> groups{1, 1, 1};
+    std::array<uint32_t, 3> threads{1, 1, 1};
+    uint32_t dynamic_lds = 0;
+    void* copy_dst = nullptr;
+    const void* copy_src = nullptr;
+    size_t copy_bytes = 0;
+    std::vector<std::weak_ptr<int>> copy_allocations;
+    int memset_value = 0;
+    uint32_t value32 = 0;
+    uint32_t wait_flags = 0;
+    uint32_t wait_mask = UINT32_MAX;
+
+    ShimGraphNode() = default;
+    ShimGraphNode(const ShimGraphNode& other) { *this = other; }
+    ShimGraphNode& operator=(const ShimGraphNode& other) {
+        if (this == &other) return *this;
+        kind = other.kind;
+        device = other.device;
+        stream = other.stream;
+        event = other.event;
+        kernel = other.kernel;
+        function = other.function;
+        values = other.values;
+        groups = other.groups;
+        threads = other.threads;
+        dynamic_lds = other.dynamic_lds;
+        copy_dst = other.copy_dst;
+        copy_src = other.copy_src;
+        copy_bytes = other.copy_bytes;
+        copy_allocations = other.copy_allocations;
+        memset_value = other.memset_value;
+        value32 = other.value32;
+        wait_flags = other.wait_flags;
+        wait_mask = other.wait_mask;
+        params.assign(values.size(), nullptr);
+        for (size_t i = 0; i < values.size(); ++i)
+            params[i] = values[i].data();
+        // kernelParams repointed by hipGraphExecKernelNodeSetParams are part of
+        // the executable node's semantic state and must be preserved.
+        if (other.params.size() == params.size()) {
+            for (size_t i = 0; i < params.size(); ++i) {
+                const bool owned = other.params[i] >= static_cast<const void*>(other.values[i].data()) &&
+                    other.params[i] < static_cast<const void*>(other.values[i].data() + other.values[i].size());
+                if (!owned) params[i] = other.params[i];
+            }
+        }
+        return *this;
+    }
+
+    void refresh_values() {
+        for (size_t i = 0; i < values.size() && i < params.size(); ++i) {
+            if (params[i] && params[i] != values[i].data())
+                std::memcpy(values[i].data(), params[i], values[i].size());
+        }
+    }
+};
+
+struct ShimGraph {
+    int device = 0;
+    std::vector<std::unique_ptr<ShimGraphNode>> nodes;
+};
+
+struct ShimHcqBatch {
+    std::vector<size_t> node_indices;
+    std::vector<std::unique_ptr<KernelImage>> images;
+    std::unique_ptr<NativeHcqChain> chain;
+    std::vector<std::vector<uint64_t>> arguments;
+    std::vector<HcqReplayStep> updates;
+};
+
+struct ShimGraphExec {
+    int device = 0;
+    std::vector<std::unique_ptr<ShimGraphNode>> nodes;
+    std::unordered_map<hipGraphNode_t, size_t> source_index;
+    std::vector<ShimHcqBatch> hcq_batches;
+    std::vector<std::weak_ptr<int>> copy_allocations;
+    NativeQueue* hcq_queue = nullptr;
+    bool hcq_attempted = false;
+    bool hcq_active = false;
+};
+
+struct DeviceContext {
+    int ordinal = -1;
+    uint32_t arch_version = 0;
+    std::string arch_name;
+    std::string device_name;
+    std::filesystem::path node;
+    size_t memory_bytes = 0;
+    int cu_count = 0;
+    bool integrated = false;
+    std::unique_ptr<NativeDevice> device;
+    std::unique_ptr<NativeQueue> queue;
+    std::unique_ptr<uka::amd::NativeSdmaQueue> sdma;
+    std::vector<std::unique_ptr<NativeQueue>> stream_queues;
+    uka::amd::NativeFence sdma_latest;
+    bool init_attempted = false;
+    std::string init_error;
+};
+
+struct State {
+    std::mutex mutex;
+    Recorder recorder;
+    std::vector<DeviceContext> devices;
+    bool discovery_attempted = false;
+    bool device_objects_attempted = false;
+    std::string init_error;
+
+    std::unordered_map<void**, std::shared_ptr<ModuleImage>> modules;
+    std::unordered_map<hipModule_t, std::shared_ptr<ModuleImage>> driver_modules;
+    std::unordered_map<const void*, std::shared_ptr<ModuleImage>> kernel_module;
+    std::unordered_map<void*, AllocationRecord> allocations;
+    std::unordered_map<hipStream_t, std::unique_ptr<StreamState>> streams;
+    std::unordered_map<hipEvent_t, std::unique_ptr<EventState>> events;
+    std::unordered_map<std::string, uint64_t> kernel_launch_counts;
+    std::unordered_map<hipGraph_t, std::unique_ptr<ShimGraph>> graphs;
+    std::unordered_map<hipGraphExec_t, std::unique_ptr<ShimGraphExec>> execs;
+    std::array<StreamState, 2> default_streams;
+    bool capture_active = false;
+    hipStream_t capture_stream = nullptr;
+    const bool debug = std::getenv("UKA_NATIVE_DEBUG") != nullptr;
+    uint64_t launch_count = 0;
+};
+
+struct NativePerf {
+    uint64_t copies = 0, copy_bytes = 0, memsets = 0, memset_bytes = 0, write_values = 0;
+    double copy_wait_ms = 0, copy_cpu_ms = 0, memset_wait_ms = 0, memset_cpu_ms = 0;
+    double write_value_wait_ms = 0;
+    uint64_t direct_kernels = 0, graph_pm4_nodes = 0;
+    double direct_submit_ms = 0, graph_pm4_submit_ms = 0;
+    uint64_t graph_launches = 0, graph_nodes = 0, hcq_graph_launches = 0;
+    uint64_t hcq_batches = 0, hcq_steps = 0;
+    double graph_launch_ms = 0, hcq_replay_ms = 0;
+    uint64_t stream_syncs = 0, device_syncs = 0, event_syncs = 0, event_queries = 0;
+    uint64_t queue_submitted0 = 0, ring_waits0 = 0, slot_waits0 = 0;
+    uint64_t host_waits0 = 0, host_wait_ns0 = 0;
+};
+
+NativePerf& perf() {
+    static NativePerf* p = new NativePerf();
+    return *p;
+}
+
+bool perf_enabled() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("UKA_NATIVE_PERF");
+        return env && env[0] != '0';
+    }();
+    return enabled;
+}
+
+double perf_now_ms() {
+    return std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+State& state() {
+    static State* s = new State();
+    return *s;
+}
+
+thread_local int tls_current_device = 0;
+
+void discover_devices_locked(State& s) {
+    if (s.discovery_attempted) return;
+    s.discovery_attempted = true;
+    struct Spec {
+        uint32_t version;
+        const char* arch;
+        const char* name;
+        size_t memory;
+        int cu;
+        bool integrated;
+    };
+    constexpr Spec specs[] = {
+        {120001, "gfx1201", "AMD Radeon AI PRO R9700 (native KFD)", 32ull << 30, 64, false},
+        {110501, "gfx1151", "AMD Radeon 8060S (native KFD)", 96ull << 30, 40, true},
+    };
+    for (const auto& spec : specs) {
+        try {
+            DeviceContext ctx;
+            ctx.ordinal = static_cast<int>(s.devices.size());
+            ctx.arch_version = spec.version;
+            ctx.arch_name = spec.arch;
+            ctx.device_name = spec.name;
+            ctx.memory_bytes = spec.memory;
+            ctx.cu_count = spec.cu;
+            ctx.integrated = spec.integrated;
+            ctx.node = uka::amd::find_native_node(spec.version);
+            s.devices.push_back(std::move(ctx));
+        } catch (const std::exception&) {
+            // Absent architectures are ordinary on single-GPU systems. Duplicate or
+            // malformed topology is reported when a device is actually initialized.
+        }
+    }
+}
+
+int device_count_locked(State& s) {
+    discover_devices_locked(s);
+    return static_cast<int>(s.devices.size());
+}
+
+bool valid_device_locked(State& s, int device) {
+    return device >= 0 && device < device_count_locked(s);
+}
+
+bool ensure_device_objects_locked(State& s) {
+    if (s.device_objects_attempted) {
+        return std::ranges::all_of(s.devices, [](const DeviceContext& ctx) { return ctx.device != nullptr; });
+    }
+    s.device_objects_attempted = true;
+    try {
+        for (size_t i = 0; i < s.devices.size(); ++i) {
+            auto& ctx = s.devices[i];
+            if (i == 0) {
+                ctx.device = std::make_unique<NativeDevice>(ctx.node, s.recorder);
+            } else {
+                ctx.device = std::make_unique<NativeDevice>(ctx.node, s.recorder, *s.devices[0].device);
+            }
+        }
+        return true;
+    } catch (const std::exception& e) {
+        s.init_error = e.what();
+        for (auto& ctx : s.devices) {
+            ctx.device.reset();
+            ctx.init_error = e.what();
+        }
+        return false;
+    }
+}
+
+bool ensure_device_locked(State& s, int ordinal) {
+    if (!valid_device_locked(s, ordinal)) {
+        s.init_error = "invalid native device ordinal";
+        return false;
+    }
+    auto& ctx = s.devices[ordinal];
+    if (ctx.queue) return true;
+    if (ctx.init_attempted) return false;
+    ctx.init_attempted = true;
+    if (!ensure_device_objects_locked(s)) {
+        ctx.init_error = s.init_error;
+        return false;
+    }
+    try {
+        const NativeDevice* peer = nullptr;
+        if (s.devices.size() > 1) {
+            const int other = ordinal == 0 ? 1 : 0;
+            peer = s.devices[other].device.get();
+        }
+        // Use the deepest slot table supported by the KFD runtime wrapper and
+        // a large PM4 ring so graph replay does not stall on every dispatch.
+        // Timelines live in shared system memory so WAIT_REG_MEM can synchronize
+        // the two compute queues without a CPU round trip.
+        ctx.queue = std::make_unique<NativeQueue>(*ctx.device, 1024, 32768, 4, peer);
+        ctx.sdma = std::make_unique<NativeSdmaQueue>(*ctx.device, peer);
+        return true;
+    } catch (const std::exception& e) {
+        ctx.init_error = e.what();
+        ctx.queue.reset();
+        return false;
+    }
+}
+
+DeviceContext& device_context_locked(State& s, int ordinal) {
+    return s.devices.at(size_t(ordinal));
+}
+
+std::unique_ptr<NativeQueue> make_compute_queue_locked(State& s, int ordinal) {
+    const NativeDevice* peer = nullptr;
+    if (s.devices.size() > 1) {
+        const int other = ordinal == 0 ? 1 : 0;
+        peer = s.devices[other].device.get();
+    }
+    return std::make_unique<NativeQueue>(*device_context_locked(s, ordinal).device,
+                                         1024, 32768, 4, peer);
+}
+
+NativeQueue& stream_queue_locked(State& s, StreamState& ss) {
+    auto& ctx = device_context_locked(s, ss.device);
+    if (ss.queue_index < 0) {
+        ctx.stream_queues.push_back(make_compute_queue_locked(s, ss.device));
+        ss.queue_index = static_cast<int>(ctx.stream_queues.size());
+    }
+    if (!ss.queue_index) return *ctx.queue;
+    return *ctx.stream_queues.at(size_t(ss.queue_index - 1));
+}
+
+void wait_idle_queue(NativeQueue& queue) {
+    const uint64_t fence = queue.last_submitted();
+    if (fence) queue.wait(fence, kWaitTimeout);
+}
+
+void wait_idle_device_locked(DeviceContext& ctx) {
+    if (!ctx.queue) return;
+    wait_idle_queue(*ctx.queue);
+    for (auto& queue : ctx.stream_queues)
+        if (queue) wait_idle_queue(*queue);
+    if (ctx.sdma && ctx.sdma_latest.value())
+        ctx.sdma->wait(ctx.sdma_latest, kWaitTimeout);
+}
+
+void wait_idle_locked(State& s) {
+    for (auto& ctx : s.devices) {
+        if (ctx.device) wait_idle_device_locked(ctx);
+    }
+}
+
+bool allocation_accessible(const AllocationRecord& record, int device) {
+    return record.shared || record.device == device;
+}
+
+hipError_t synchronize_unlocked(State& s) {
+    std::lock_guard lock(s.mutex);
+    if (!valid_device_locked(s, tls_current_device))
+        return fail(hipErrorInvalidDevice, "invalid current native device");
+    if (!ensure_device_locked(s, tls_current_device))
+        return fail(hipErrorNotInitialized, device_context_locked(s, tls_current_device).init_error.c_str());
+    try {
+        // The native shim exposes one compute queue per device. A conservative
+        // drain of every initialized queue preserves ordering for cross-device
+        // producers while remaining simple and fail-closed.
+        wait_idle_locked(s);
+        return hipSuccess;
+    } catch (const std::exception& e) {
+        return fail_exception(hipErrorUnknown, "native queue wait", e);
+    }
+}
+
+uint16_t as_u16(uint32_t v) { return static_cast<uint16_t>(v); }
+
+void write_scalar(std::byte* dst, uint32_t value) {
+    std::memcpy(dst, &value, sizeof(value));
+}
+void write_scalar16(std::byte* dst, uint16_t value) {
+    std::memcpy(dst, &value, sizeof(value));
+}
+
+std::vector<std::byte> pack_kernel_arguments(
+    const KernelImage& image, void* const* params, std::array<uint32_t, 3> groups,
+    std::array<uint32_t, 3> threads, uint32_t dynamic_lds) {
+    std::vector<std::byte> packed(image.kernarg_size);
+    size_t explicit_index = 0;
+    for (const auto& arg : image.arguments) {
+        if (arg.offset >= packed.size() || arg.size > packed.size() - arg.offset)
+            throw std::runtime_error("kernel argument escapes HSACO kernarg segment");
+        std::byte* dst = packed.data() + arg.offset;
+        if (!arg.hidden) {
+            if (!params || !params[explicit_index])
+                throw std::runtime_error("missing explicit HIP kernel argument");
+            std::memcpy(dst, params[explicit_index], arg.size);
+            ++explicit_index;
+            continue;
+        }
+        if (arg.kind == "hidden_block_count_x") write_scalar(dst, groups[0]);
+        else if (arg.kind == "hidden_block_count_y") write_scalar(dst, groups[1]);
+        else if (arg.kind == "hidden_block_count_z") write_scalar(dst, groups[2]);
+        else if (arg.kind == "hidden_group_size_x") write_scalar16(dst, as_u16(threads[0]));
+        else if (arg.kind == "hidden_group_size_y") write_scalar16(dst, as_u16(threads[1]));
+        else if (arg.kind == "hidden_group_size_z") write_scalar16(dst, as_u16(threads[2]));
+        else if (arg.kind == "hidden_grid_dims") {
+            const uint16_t dims = 1 + uint16_t(groups[1] * threads[1] != 1) +
+                                  uint16_t(groups[2] * threads[2] != 1);
+            write_scalar16(dst, dims);
+        }
+        else if (arg.kind == "hidden_dynamic_lds_size") write_scalar(dst, dynamic_lds);
+        // Remainder/global-offset/printf-like fields intentionally stay zero.
+    }
+    if (explicit_index != image.explicit_argument_count)
+        throw std::runtime_error("HIP kernel explicit argument count mismatch");
+    return packed;
+}
+
+std::vector<std::byte> extract_hsaco(const void* bundle, const char* arch);
+
+const KernelImage& kernel_image_locked(State& s, const void* function, int device) {
+    auto module_it = s.kernel_module.find(function);
+    if (module_it == s.kernel_module.end())
+        throw std::runtime_error("unregistered HIP kernel function");
+    ModuleImage& module = *module_it->second;
+    const std::string& name = module.kernel_names.at(function);
+    const auto& arch = device_context_locked(s, device).arch_name;
+    auto hsaco_it = module.hsaco.find(arch);
+    if (hsaco_it == module.hsaco.end())
+        throw std::runtime_error("embedded HSACO for " + arch + " not found");
+    auto& per_arch = module.kernels[arch];
+    auto loaded = per_arch.find(name);
+    if (loaded != per_arch.end()) return *loaded->second;
+    auto& parsed = module.parsed[arch];
+    if (!parsed) parsed = std::make_unique<uka::amd::HsacoModule>(hsaco_it->second, arch);
+    auto image = std::make_unique<KernelImage>(parsed->load(name));
+    const KernelImage& ref = *image;
+    per_arch.emplace(name, std::move(image));
+    return ref;
+}
+
+StreamState& stream_state_locked(State& s, hipStream_t stream) {
+    if (!stream) {
+        const int device = valid_device_locked(s, tls_current_device) ? tls_current_device : 0;
+        auto& result = s.default_streams[device];
+        result.device = device;
+        result.queue_index = 0;
+        return result;
+    }
+    auto it = s.streams.find(stream);
+    if (it == s.streams.end()) throw std::runtime_error("invalid HIP stream");
+    return *it->second;
+}
+
+bool capture_active_locked(const State& s) {
+    return s.capture_active;
+}
+
+StreamState& capture_state_locked(State& s) {
+    return stream_state_locked(s, s.capture_stream);
+}
+
+void push_capture_node_locked(State& s, std::unique_ptr<ShimGraphNode> node) {
+    capture_state_locked(s).capture_nodes.push_back(node.release());
+}
+
+
+uint64_t submit_kernel_with_dependency(State& s, DeviceContext& ctx, StreamState& ss,
+                                       const KernelImage& image,
+                                       std::span<const std::byte> packed,
+                                       std::array<uint32_t, 3> groups,
+                                       std::array<uint32_t, 3> threads) {
+    (void)ctx;
+    auto& queue = stream_queue_locked(s, ss);
+    if (ss.copy_dependency.value()) {
+        const auto fence = queue.submit_after_bytes(
+            ss.copy_dependency, image, packed, groups, threads, kWaitTimeout);
+        // The compute queue itself now carries the dependency forward. Keeping
+        // the token would make every later kernel redundantly wait on the same
+        // already-ordered SDMA epoch.
+        ss.copy_dependency = uka::amd::NativeFence{};
+        return fence;
+    }
+    return queue.submit_bytes(image, packed, groups, threads, kWaitTimeout);
+}
+
+AllocationRecord* allocation_containing_locked(State& s, const void* ptr) {
+    if (!ptr) return nullptr;
+    const uintptr_t address = reinterpret_cast<uintptr_t>(ptr);
+    for (auto& [base, record] : s.allocations) {
+        if (!record.allocation) continue;
+        const uint64_t va = record.allocation->va();
+        const size_t size = record.allocation->size();
+        if (address >= va && address - va < size) return &record;
+    }
+    return nullptr;
+}
+
+bool valid_range(const AllocationRecord* record, const void* ptr, size_t bytes) {
+    if (!ptr) return false;
+    if (!record) return true; // pageable host memory
+    const uintptr_t begin = record->allocation->va() + record->registration_offset;
+    const uintptr_t address = reinterpret_cast<uintptr_t>(ptr);
+    if (address < begin) return false;
+    const size_t offset = address - begin;
+    return offset <= record->requested_bytes && bytes <= record->requested_bytes - offset;
+}
+
+std::byte* cpu_pointer_locked(State& s, const void* ptr) {
+    AllocationRecord* record = allocation_containing_locked(s, ptr);
+    if (!record) return nullptr;
+    auto cpu = record->allocation->cpu();
+    if (cpu.empty()) return nullptr;
+    const uintptr_t offset = reinterpret_cast<uintptr_t>(ptr) - record->allocation->va();
+    if (offset > cpu.size()) return nullptr;
+    return cpu.data() + offset;
+}
+
+hipError_t launch_locked(State& s, const void* function, dim3 grid, dim3 block,
+                         void** args, size_t shared, hipStream_t stream);
+
+hipError_t copy_memory_impl(State& s, void* dst, const void* src, size_t bytes,
+                            hipMemcpyKind kind, hipStream_t stream, bool synchronous) {
+    if (!bytes) return hipSuccess;
+    std::lock_guard lock(s.mutex);
+    try {
+        auto& ss = stream_state_locked(s, stream);
+        if (!ensure_device_locked(s, ss.device))
+            return fail(hipErrorNotInitialized, device_context_locked(s, ss.device).init_error.c_str());
+        auto* dst_record = allocation_containing_locked(s, dst);
+        auto* src_record = allocation_containing_locked(s, src);
+        if (!valid_range(dst_record, dst, bytes) || !valid_range(src_record, src, bytes) ||
+            (!dst_record && (kind == hipMemcpyDeviceToDevice || kind == hipMemcpyHostToDevice)) ||
+            (!src_record && (kind == hipMemcpyDeviceToDevice || kind == hipMemcpyDeviceToHost)))
+            return fail(hipErrorInvalidValue, "native copy outside allocation");
+        if (capture_active_locked(s)) {
+            auto node = std::make_unique<ShimGraphNode>();
+            if (dst_record) node->copy_allocations.push_back(dst_record->lifetime);
+            if (src_record) node->copy_allocations.push_back(src_record->lifetime);
+            node->kind = ShimGraphNode::Kind::copy;
+            node->device = ss.device;
+            node->stream = stream;
+            node->copy_dst = dst;
+            node->copy_src = src;
+            node->copy_bytes = bytes;
+            push_capture_node_locked(s, std::move(node));
+            return hipSuccess;
+        }
+        auto& ctx = device_context_locked(s, ss.device);
+        if (perf_enabled()) {
+            ++perf().copies;
+            perf().copy_bytes += bytes;
+        }
+        // Use the copy engine whenever both endpoints are KFD allocations in
+        // this GPU's VM. Pinned host allocations are shared GTT in dual-GPU
+        // mode, so H2D/D2H and peer exchange buffers take this path. The copy
+        // waits in hardware on the compute queue epoch; the next compute
+        // submission waits in hardware on the returned SDMA epoch.
+        static const bool disable_sdma = std::getenv("UKA_NATIVE_DISABLE_SDMA") != nullptr;
+        // Host-to-device SDMA is conservative by default: current gfx12 user
+        // queues do not yet provide lossless payload visibility for the
+        // producer patterns used by model load/prefill. Device-originated and
+        // shared exchange copies remain hardware SDMA; H2D can be forced on
+        // for isolated debugging with UKA_NATIVE_ENABLE_SDMA_H2D.
+        static const bool disable_sdma_h2d =
+            std::getenv("UKA_NATIVE_DISABLE_SDMA_H2D") != nullptr ||
+            std::getenv("UKA_NATIVE_ENABLE_SDMA_H2D") == nullptr;
+        static const bool disable_sdma_d2h = std::getenv("UKA_NATIVE_DISABLE_SDMA_D2H") != nullptr;
+        static const bool disable_sdma_d2d = std::getenv("UKA_NATIVE_DISABLE_SDMA_D2D") != nullptr;
+        const bool direction_disabled =
+            (disable_sdma_h2d && kind == hipMemcpyHostToDevice) ||
+            (disable_sdma_d2h && kind == hipMemcpyDeviceToHost) ||
+            (disable_sdma_d2d && kind == hipMemcpyDeviceToDevice);
+        if (!disable_sdma && !direction_disabled && dst_record && src_record && ctx.sdma &&
+            allocation_accessible(*dst_record, ss.device) &&
+            allocation_accessible(*src_record, ss.device)) {
+            const uintptr_t src_offset = reinterpret_cast<uintptr_t>(src) - src_record->allocation->va();
+            const uintptr_t dst_offset = reinterpret_cast<uintptr_t>(dst) - dst_record->allocation->va();
+            static const bool debug_copy = std::getenv("UKA_NATIVE_DEBUG_COPY") != nullptr;
+            if (debug_copy)
+                std::fprintf(stderr,
+                             "[native-copy] kind=%d bytes=%zu src_off=%zx dst_off=%zx src_align=%zx dst_align=%zx\n",
+                             int(kind), bytes, size_t(src_offset), size_t(dst_offset),
+                             size_t(reinterpret_cast<uintptr_t>(src) & 63),
+                             size_t(reinterpret_cast<uintptr_t>(dst) & 63));
+            auto& queue = stream_queue_locked(s, ss);
+            uka::amd::NativeFence dependency;
+            const uint64_t compute_epoch = queue.last_submitted();
+            if (compute_epoch) dependency = queue.published_fence(compute_epoch);
+            // KFD GTT/UMA mappings can be write-combined. Make host payload
+            // stores globally visible before the doorbell lets the copy
+            // engine consume them.
+#if defined(__x86_64__) || defined(__i386__)
+            if (kind == hipMemcpyHostToDevice) _mm_sfence();
+#endif
+            auto fence = ctx.sdma->copy(*src_record->allocation, src_offset,
+                                        *dst_record->allocation, dst_offset,
+                                        bytes, dependency, kWaitTimeout);
+            ss.copy_dependency = fence;
+            ctx.sdma_latest = fence;
+            if (synchronous) {
+                ctx.sdma->wait(fence, kWaitTimeout);
+                ss.copy_dependency = uka::amd::NativeFence{};
+            }
+            return hipSuccess;
+        }
+
+        // If SDMA is disabled for this direction but both endpoints are in the
+        // issuing GPU VM, use a queue-ordered copy kernel rather than draining
+        // the device for a CPU memcpy. This preserves asynchronous stream
+        // semantics and, unlike the copy engine, consumes the payload through
+        // the same coherent shader memory path as the model kernels.
+        if (dst_record && src_record &&
+            allocation_accessible(*dst_record, ss.device) &&
+            allocation_accessible(*src_record, ss.device)) {
+            const void* function = reinterpret_cast<const void*>(&uka_native_memcpy_kernel);
+            void* dst_arg = dst;
+            const void* src_arg = src;
+            uint64_t bytes_arg = bytes;
+            void* params[] = {&dst_arg, &src_arg, &bytes_arg};
+            const uint64_t blocks = (bytes + 255) / 256;
+            const hipError_t launched = launch_locked(
+                s, function, dim3(unsigned(std::max<uint64_t>(1, std::min<uint64_t>(blocks, 4096))), 1, 1),
+                dim3(256, 1, 1), params, 0, stream);
+            if (launched != hipSuccess) return launched;
+            if (synchronous) wait_idle_device_locked(ctx);
+            return hipSuccess;
+        }
+
+        // Unregistered ordinary host memory cannot be addressed by KFD SDMA.
+        // Keep the conservative CPU fallback for those cases, preserving full
+        // ordering by draining both device timelines before touching memory.
+        const double wait0 = perf_enabled() ? perf_now_ms() : 0.0;
+        wait_idle_locked(s);
+        if (perf_enabled()) perf().copy_wait_ms += perf_now_ms() - wait0;
+        std::byte* d = cpu_pointer_locked(s, dst);
+        std::byte* sp = cpu_pointer_locked(s, src);
+        if (dst_record && !d)
+            return fail(hipErrorInvalidValue, "native copy destination is not CPU-visible GPU memory");
+        if (src_record && !sp)
+            return fail(hipErrorInvalidValue, "native copy source is not CPU-visible GPU memory");
+        if (!d) d = static_cast<std::byte*>(dst);
+        if (!sp) sp = reinterpret_cast<std::byte*>(const_cast<void*>(src));
+        const double cpu0 = perf_enabled() ? perf_now_ms() : 0.0;
+        std::memcpy(d, sp, bytes);
+        if (perf_enabled()) perf().copy_cpu_ms += perf_now_ms() - cpu0;
+        return hipSuccess;
+    } catch (const std::exception& e) {
+        return fail_exception(hipErrorUnknown, "native memory copy", e);
+    }
+}
+
+hipError_t memset_impl(State& s, void* dst, int value, size_t bytes, hipStream_t stream) {
+    if (!bytes) return hipSuccess;
+    std::lock_guard lock(s.mutex);
+    try {
+        auto& ss = stream_state_locked(s, stream);
+        if (!ensure_device_locked(s, ss.device))
+            return fail(hipErrorNotInitialized, device_context_locked(s, ss.device).init_error.c_str());
+        auto* record = allocation_containing_locked(s, dst);
+        if (!record || !valid_range(record, dst, bytes))
+            return fail(hipErrorInvalidValue, "native memset outside allocation");
+        if (capture_active_locked(s)) {
+            auto node = std::make_unique<ShimGraphNode>();
+            node->copy_allocations.push_back(record->lifetime);
+            node->kind = ShimGraphNode::Kind::memset;
+            node->device = ss.device;
+            node->stream = stream;
+            node->copy_dst = dst;
+            node->copy_bytes = bytes;
+            node->memset_value = value;
+            push_capture_node_locked(s, std::move(node));
+            return hipSuccess;
+        }
+        const double wait0 = perf_enabled() ? perf_now_ms() : 0.0;
+        wait_idle_locked(s);
+        if (perf_enabled()) {
+            perf().memset_wait_ms += perf_now_ms() - wait0;
+            ++perf().memsets;
+            perf().memset_bytes += bytes;
+        }
+        std::byte* d = cpu_pointer_locked(s, dst);
+        if (!d) return fail(hipErrorInvalidValue, "native memset destination is not CPU-visible GPU memory");
+        const double cpu0 = perf_enabled() ? perf_now_ms() : 0.0;
+        std::memset(d, value, bytes);
+        if (perf_enabled()) perf().memset_cpu_ms += perf_now_ms() - cpu0;
+        return hipSuccess;
+    } catch (const std::exception& e) {
+        return fail_exception(hipErrorUnknown, "native memset", e);
+    }
+}
+
+hipError_t launch_locked(State& s, const void* function, dim3 grid, dim3 block,
+                         void** args, size_t shared, hipStream_t stream) {
+    try {
+        if (!function) return fail(hipErrorInvalidDeviceFunction, "null HIP kernel function");
+        auto& ss = stream_state_locked(s, stream);
+        const int device = ss.device;
+        if (!ensure_device_locked(s, device))
+            return fail(hipErrorNotInitialized, device_context_locked(s, device).init_error.c_str());
+        auto& ctx = device_context_locked(s, device);
+        const KernelImage& image = kernel_image_locked(s, function, device);
+        std::array<uint32_t, 3> groups{grid.x, grid.y, grid.z};
+        std::array<uint32_t, 3> threads{block.x, block.y, block.z};
+        if (s.debug) {
+            const auto& module = *s.kernel_module.at(function);
+            std::fprintf(stderr,
+                "[native-shim] launch #%llu dev=%d %s grid=%u,%u,%u block=%u,%u,%u shared=%zu capture=%d\n",
+                (unsigned long long)++s.launch_count, device,
+                module.kernel_names.at(function).c_str(), groups[0], groups[1], groups[2],
+                threads[0], threads[1], threads[2], shared, ss.capturing ? 1 : 0);
+        }
+        if (capture_active_locked(s)) {
+            auto node = std::make_unique<ShimGraphNode>();
+            node->kind = ShimGraphNode::Kind::kernel;
+            node->device = device;
+            node->stream = stream;
+            node->kernel = &image;
+            node->function = function;
+            node->groups = groups;
+            node->threads = threads;
+            node->dynamic_lds = uint32_t(shared);
+            for (const auto& arg : image.arguments) {
+                if (arg.hidden) continue;
+                node->values.emplace_back(arg.size);
+                if (!args || !args[node->values.size() - 1])
+                    return fail(hipErrorInvalidValue, "null captured HIP kernel argument");
+                std::memcpy(node->values.back().data(), args[node->values.size() - 1], arg.size);
+            }
+            node->params.assign(node->values.size(), nullptr);
+            for (size_t i = 0; i < node->values.size(); ++i) node->params[i] = node->values[i].data();
+            push_capture_node_locked(s, std::move(node));
+            return hipSuccess;
+        }
+        const auto packed = pack_kernel_arguments(image, args, groups, threads, uint32_t(shared));
+        const double submit0 = perf_enabled() ? perf_now_ms() : 0.0;
+        if (shared) {
+            KernelImage dynamic_image = image;
+            dynamic_image.lds_bytes += uint32_t(shared);
+            submit_kernel_with_dependency(s, ctx, ss, dynamic_image, packed, groups, threads);
+        } else {
+            submit_kernel_with_dependency(s, ctx, ss, image, packed, groups, threads);
+        }
+        if (perf_enabled()) {
+            perf().direct_submit_ms += perf_now_ms() - submit0;
+            ++perf().direct_kernels;
+            ++s.kernel_launch_counts[image.name];
+            static bool trace_kernels = std::getenv("UKA_NATIVE_TRACE") != nullptr;
+            if (trace_kernels) {
+                std::fprintf(stderr, "[native-trace] dev=%d g=%u,%u,%u %s", ss.device,
+                             groups[0], groups[1], groups[2], image.name.c_str());
+                for (const auto& arg : image.arguments) {
+                    if (arg.hidden || arg.kind != "global_buffer" || arg.offset + 8 > packed.size()) continue;
+                    uint64_t ptr = 0;
+                    std::memcpy(&ptr, packed.data() + arg.offset, 8);
+                    std::fprintf(stderr, " %c%llx", arg.access.empty() ? '?' : (arg.access == "read_only" ? 'r' : arg.access == "write_only" ? 'w' : 'b'), (unsigned long long)ptr);
+                }
+                std::fprintf(stderr, "\n");
+            }
+            static bool dump_args = std::getenv("UKA_NATIVE_DUMP_ARGS") != nullptr;
+            if (dump_args) {
+                static std::unordered_map<std::string, bool> dumped;
+                if (!dumped[image.name]) {
+                    dumped[image.name] = true;
+                    std::fprintf(stderr, "[native-args] %s", image.name.c_str());
+                    for (const auto& arg : image.arguments)
+                        std::fprintf(stderr, " {%u,%u,%s,h%d,%s}", arg.offset, arg.size,
+                                     arg.kind.c_str(), int(arg.hidden), arg.access.c_str());
+                    std::fprintf(stderr, "\n");
+                }
+            }
+        }
+        return hipSuccess;
+    } catch (const std::exception& e) {
+        return fail_exception(hipErrorUnknown, "native kernel launch", e);
+    }
+}
+
+bool memory_access_valid_locked(State& s, const void* ptr, int device) {
+    const AllocationRecord* record = allocation_containing_locked(s, ptr);
+    return record && valid_range(record, ptr, sizeof(uint32_t)) && allocation_accessible(*record, device);
+}
+
+void wait_compare_fields(unsigned int flags, uint32_t value, uint32_t mask,
+                         uint32_t& function, uint32_t& reference, uint32_t& out_mask) {
+    switch (flags) {
+    case hipStreamWaitValueEq:
+        function = 3; reference = value; out_mask = mask; break;
+    case hipStreamWaitValueAnd:
+        function = 4; reference = 0; out_mask = mask & value; break;
+    case hipStreamWaitValueNor:
+        function = 3; reference = 0; out_mask = mask; break;
+    case hipStreamWaitValueGte:
+    default:
+        function = 5; reference = value; out_mask = mask; break;
+    }
+}
+
+hipError_t execute_write_value_locked(State& s, DeviceContext& ctx, NativeQueue& queue, void* ptr, uint32_t value) {
+    if (!memory_access_valid_locked(s, ptr, ctx.ordinal))
+        return fail(hipErrorInvalidValue, "native stream write target is not accessible on the issuing GPU");
+    queue.submit_write32(reinterpret_cast<uint64_t>(ptr), value, kWaitTimeout);
+    return hipSuccess;
+}
+
+hipError_t execute_wait_value_locked(State& s, DeviceContext& ctx, NativeQueue& queue, void* ptr,
+                                     uint32_t value, unsigned int flags, uint32_t mask) {
+    if (!memory_access_valid_locked(s, ptr, ctx.ordinal))
+        return fail(hipErrorInvalidValue, "native stream wait target is not accessible on the waiting GPU");
+    uint32_t function = 5, reference = value, effective_mask = mask;
+    wait_compare_fields(flags, value, mask, function, reference, effective_mask);
+    queue.submit_wait32(reinterpret_cast<uint64_t>(ptr), reference, function,
+                        effective_mask, kWaitTimeout);
+    return hipSuccess;
+}
+
+struct CapturedEventFence {
+    NativeQueue* queue = nullptr;
+    uka::amd::NativeFence token;
+};
+using CapturedEventMap = std::unordered_map<hipEvent_t, CapturedEventFence>;
+
+NativeQueue& graph_node_queue_locked(State& s, const ShimGraphNode& node,
+                                     hipStream_t launch_stream, NativeQueue& launch_queue) {
+    if (node.stream == launch_stream)
+        return launch_queue;
+    if (!node.stream) {
+        auto& ss = s.default_streams[node.device];
+        ss.device = node.device;
+        ss.queue_index = 0;
+        return stream_queue_locked(s, ss);
+    }
+    auto& ss = stream_state_locked(s, node.stream);
+    return stream_queue_locked(s, ss);
+}
+
+hipError_t execute_graph_node(State& s, ShimGraphNode& node, NativeQueue& queue, int launch_device,
+                              hipStream_t launch_stream, CapturedEventMap& captured_events) {
+    if (!ensure_device_locked(s, node.device))
+        return fail(hipErrorNotInitialized, device_context_locked(s, node.device).init_error.c_str());
+    auto& ctx = device_context_locked(s, node.device);
+    if (node.kind == ShimGraphNode::Kind::kernel) {
+        node.refresh_values();
+        const auto packed = pack_kernel_arguments(*node.kernel, node.params.data(),
+                                                  node.groups, node.threads, node.dynamic_lds);
+        const double submit0 = perf_enabled() ? perf_now_ms() : 0.0;
+        auto& node_queue = graph_node_queue_locked(s, node, launch_stream, queue);
+        // Dynamic LDS belongs to the dispatch. Copying a KernelImage here
+        // would also copy the entire code object on every graph replay.
+        node_queue.submit_bytes(*node.kernel, packed, node.groups, node.threads,
+                                kWaitTimeout, node.dynamic_lds);
+        if (perf_enabled()) {
+            perf().graph_pm4_submit_ms += perf_now_ms() - submit0;
+            ++perf().graph_pm4_nodes;
+        }
+        return hipSuccess;
+    }
+    auto& node_queue = graph_node_queue_locked(s, node, launch_stream, queue);
+    if (node.kind == ShimGraphNode::Kind::event_record) {
+        CapturedEventFence captured;
+        captured.queue = &node_queue;
+        const uint64_t fence = node_queue.last_submitted();
+        if (fence) captured.token = node_queue.published_fence(fence);
+        captured_events[node.event] = captured;
+        return hipSuccess;
+    }
+    if (node.kind == ShimGraphNode::Kind::event_wait) {
+        const auto it = captured_events.find(node.event);
+        if (it == captured_events.end())
+            return fail(hipErrorInvalidValue, "captured event wait has no replay-time record");
+        if (it->second.token.value() && it->second.queue != &node_queue)
+            node_queue.submit_wait(it->second.token, kWaitTimeout);
+        return hipSuccess;
+    }
+    if (node.kind == ShimGraphNode::Kind::write_value)
+        return execute_write_value_locked(s, ctx, node_queue, node.copy_dst, node.value32);
+    if (node.kind == ShimGraphNode::Kind::wait_value)
+        return execute_wait_value_locked(s, ctx, node_queue, node.copy_dst, node.value32,
+                                         node.wait_flags, node.wait_mask);
+    // CPU-mediated copies are correct but must observe stream order. Native
+    // decode graphs are normally kernel/sync-only; this path is a conservative fallback.
+    wait_idle_device_locked(ctx);
+    if (node.kind == ShimGraphNode::Kind::copy) {
+        std::byte* dst = cpu_pointer_locked(s, node.copy_dst);
+        std::byte* src = cpu_pointer_locked(s, node.copy_src);
+        if (!src) src = reinterpret_cast<std::byte*>(const_cast<void*>(node.copy_src));
+        if (!dst || !src) return fail(hipErrorInvalidValue, "captured copy is not CPU-visible");
+        std::memcpy(dst, src, node.copy_bytes);
+        return hipSuccess;
+    }
+    std::byte* dst = cpu_pointer_locked(s, node.copy_dst);
+    if (!dst) return fail(hipErrorInvalidValue, "captured memset is not CPU-visible");
+    std::memset(dst, node.memset_value, node.copy_bytes);
+    return hipSuccess;
+}
+
+std::vector<uint64_t> hcq_words_from_bytes(const std::vector<std::byte>& bytes) {
+    std::vector<uint64_t> words((bytes.size() + sizeof(uint64_t) - 1) / sizeof(uint64_t));
+    if (!bytes.empty()) std::memcpy(words.data(), bytes.data(), bytes.size());
+    return words;
+}
+
+bool build_hcq_batches_locked(State& s, ShimGraphExec& exec, NativeQueue& queue) {
+    const char* env = std::getenv("UKA_NATIVE_HCQ");
+    if (!env || env[0] == '0') return false;
+    if (exec.nodes.empty()) return false;
+    if (s.debug) {
+        size_t kernels = 0, copies = 0, memsets = 0;
+        for (const auto& node : exec.nodes) {
+            if (node->kind == ShimGraphNode::Kind::kernel) ++kernels;
+            else if (node->kind == ShimGraphNode::Kind::copy) ++copies;
+            else ++memsets;
+        }
+        std::fprintf(stderr, "[native-shim] graph nodes=%zu kernel=%zu copy=%zu memset=%zu\n",
+                     exec.nodes.size(), kernels, copies, memsets);
+    }
+    for (const auto& node : exec.nodes)
+        if (node->kind != ShimGraphNode::Kind::kernel) return false;
+    try {
+        constexpr size_t max_steps = 256;
+        for (size_t begin = 0; begin < exec.nodes.size(); begin += max_steps) {
+            const size_t count = std::min(max_steps, exec.nodes.size() - begin);
+            ShimHcqBatch batch;
+            batch.node_indices.reserve(count);
+            batch.images.reserve(count);
+            batch.arguments.reserve(count);
+            std::vector<HcqChainStep> steps;
+            steps.reserve(count);
+            for (size_t i = 0; i < count; ++i) {
+                auto& node = *exec.nodes[begin + i];
+                node.refresh_values();
+                const auto packed = pack_kernel_arguments(*node.kernel, node.params.data(),
+                                                          node.groups, node.threads,
+                                                          node.dynamic_lds);
+                auto words = hcq_words_from_bytes(packed);
+                auto image = std::make_unique<KernelImage>(*node.kernel);
+                image->lds_bytes += node.dynamic_lds;
+                batch.images.push_back(std::move(image));
+                steps.push_back({batch.images.back().get(), words, node.groups, node.threads});
+                batch.arguments.push_back(std::move(words));
+                batch.node_indices.push_back(begin + i);
+            }
+            batch.chain = std::make_unique<NativeHcqChain>(queue, steps, 8);
+            batch.updates.resize(count);
+            exec.hcq_batches.push_back(std::move(batch));
+        }
+        return true;
+    } catch (const std::exception& e) {
+        if (s.debug)
+            std::fprintf(stderr, "[native-shim] HCQ graph setup failed: %s\n", e.what());
+        exec.hcq_batches.clear();
+        return false;
+    }
+}
+
+hipError_t execute_hcq_graph_locked(State& s, ShimGraphExec& exec) {
+    try {
+        const double replay0 = perf_enabled() ? perf_now_ms() : 0.0;
+        for (auto& batch : exec.hcq_batches) {
+            if (perf_enabled()) {
+                ++perf().hcq_batches;
+                perf().hcq_steps += batch.node_indices.size();
+            }
+            for (size_t i = 0; i < batch.node_indices.size(); ++i) {
+                auto& node = *exec.nodes[batch.node_indices[i]];
+                node.refresh_values();
+                const auto packed = pack_kernel_arguments(*node.kernel, node.params.data(),
+                                                          node.groups, node.threads,
+                                                          node.dynamic_lds);
+                auto& words = batch.arguments[i];
+                const size_t expected = (packed.size() + sizeof(uint64_t) - 1) / sizeof(uint64_t);
+                if (words.size() != expected)
+                    return fail(hipErrorInvalidValue, "HCQ replay kernel argument layout changed");
+                std::memset(words.data(), 0, words.size() * sizeof(uint64_t));
+                if (!packed.empty()) std::memcpy(words.data(), packed.data(), packed.size());
+                batch.updates[i].arguments = std::span<const uint64_t>(words.data(), words.size());
+                batch.updates[i].groups = node.groups;
+            }
+            batch.chain->replay(batch.updates, kWaitTimeout);
+        }
+        if (perf_enabled()) perf().hcq_replay_ms += perf_now_ms() - replay0;
+        return hipSuccess;
+    } catch (const std::exception& e) {
+        return fail_exception(hipErrorUnknown, "native HCQ graph replay", e);
+    }
+}
+
+uint64_t rd64le(const unsigned char* p) {
+    uint64_t v = 0;
+    for (unsigned i = 0; i < 8; ++i) v |= uint64_t(p[i]) << (8 * i);
+    return v;
+}
+
+std::vector<std::byte> extract_hsaco(const void* bundle, const char* arch) {
+    static constexpr unsigned char magic[] = "__CLANG_OFFLOAD_BUNDLE__";
+    const auto* bytes = static_cast<const unsigned char*>(bundle);
+    if (!bytes || std::memcmp(bytes, magic, 24) != 0)
+        throw std::runtime_error("invalid clang offload bundle magic");
+    const uint64_t count = rd64le(bytes + 24);
+    size_t pos = 32;
+    const std::string wanted1 = std::string("hip-amdgcn-amd-amdhsa--") + arch;
+    const std::string wanted2 = std::string("hipv4-amdgcn-amd-amdhsa--") + arch;
+    for (uint64_t i = 0; i < count; ++i) {
+        const uint64_t offset = rd64le(bytes + pos);
+        const uint64_t size = rd64le(bytes + pos + 8);
+        const uint64_t id_size = rd64le(bytes + pos + 16);
+        pos += 24;
+        const std::string id(reinterpret_cast<const char*>(bytes + pos), id_size);
+        pos += id_size;
+        if ((id == wanted1 || id == wanted2) && size) {
+            std::vector<std::byte> out(size);
+            std::memcpy(out.data(), bytes + offset, size);
+            if (std::getenv("UKA_NATIVE_DEBUG")) {
+                const auto* eh = reinterpret_cast<const unsigned char*>(out.data());
+                std::fprintf(stderr,
+                    "[native-shim] hsaco id=%s offset=%llu size=%llu ident=%02x%02x%02x%02x%02x%02x%02x%02x%02x flags=%02x%02x%02x%02x\n",
+                    id.c_str(), (unsigned long long)offset, (unsigned long long)size,
+                    eh[0],eh[1],eh[2],eh[3],eh[4],eh[5],eh[6],eh[7],eh[8],
+                    eh[48],eh[49],eh[50],eh[51]);
+            }
+            return out;
+        }
+    }
+    throw std::runtime_error(std::string("embedded HSACO for ") + arch + " not found");
+}
+
+hipError_t allocate_impl(void** ptr, size_t bytes, bool host) {
+    if (!ptr) return hipErrorInvalidValue;
+    *ptr = nullptr;
+    if (!bytes) return hipSuccess;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    const int device = valid_device_locked(s, tls_current_device) ? tls_current_device : 0;
+    if (!ensure_device_locked(s, device))
+        return fail(hipErrorNotInitialized, device_context_locked(s, device).init_error.c_str());
+    try {
+        auto& ctx = device_context_locked(s, device);
+        std::unique_ptr<NativeAllocation> allocation;
+        bool shared = false;
+        int owner = device;
+        if (host) {
+            if (device_count_locked(s) > 1) {
+                if (!ensure_device_objects_locked(s))
+                    return fail(hipErrorNotInitialized, s.init_error.c_str());
+                // A single KFD GTT allocation is mapped into both GPU VMs at the
+                // same VA. This is the zero-copy exchange surface used for
+                // R9700<->8060S MoE activations and hardware sync words.
+                allocation = std::make_unique<NativeAllocation>(
+                    s.devices[0].device->allocate_shared_gtt(bytes, *s.devices[1].device));
+                owner = 0;
+                shared = true;
+            } else {
+                allocation = std::make_unique<NativeAllocation>(
+                    ctx.device->allocate(bytes, MemoryDomain::gtt));
+            }
+        } else {
+            const MemoryDomain domain = ctx.arch_version == 120001
+                ? MemoryDomain::visible_vram : MemoryDomain::gtt;
+            allocation = std::make_unique<NativeAllocation>(ctx.device->allocate(bytes, domain));
+        }
+        void* base = reinterpret_cast<void*>(allocation->va());
+        AllocationRecord record{std::move(allocation), bytes, host, shared, false, owner};
+        s.allocations.emplace(base, std::move(record));
+        *ptr = base;
+        return hipSuccess;
+    } catch (const std::exception& e) {
+        return fail_exception(hipErrorOutOfMemory, host ? "native host allocation" : "native device allocation", e);
+    }
+}
+
+hipError_t free_impl(void* ptr) {
+    if (!ptr) return hipSuccess;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    try {
+        wait_idle_locked(s);
+        const auto it = s.allocations.find(ptr);
+        if (it == s.allocations.end()) return fail(hipErrorInvalidValue, "free of unknown native allocation");
+        s.allocations.erase(it);
+        return hipSuccess;
+    } catch (const std::exception& e) {
+        return fail_exception(hipErrorUnknown, "native allocation free", e);
+    }
+}
+
+size_t hsaco_image_size(const void* image) {
+    if (!image) throw std::invalid_argument("null HSACO image");
+    Elf64_Ehdr header{};
+    std::memcpy(&header, image, sizeof(header));
+    if (std::memcmp(header.e_ident, "\177ELF\002\001\001\100", 8) != 0 ||
+        header.e_machine != EM_AMDGPU || header.e_type != ET_DYN ||
+        header.e_phentsize != sizeof(Elf64_Phdr) ||
+        header.e_shentsize != sizeof(Elf64_Shdr))
+        throw std::invalid_argument("image is not an AMDGCN HSACO ELF");
+    constexpr uint64_t limit = 1ull << 28;
+    uint64_t end = header.e_ehsize;
+    const uint64_t ph_end = uint64_t(header.e_phoff) + uint64_t(header.e_phnum) * sizeof(Elf64_Phdr);
+    const uint64_t sh_end = uint64_t(header.e_shoff) + uint64_t(header.e_shnum) * sizeof(Elf64_Shdr);
+    end = std::max({end, ph_end, sh_end});
+    if (end > limit) throw std::invalid_argument("malformed HSACO header extent");
+    const auto* bytes = static_cast<const std::byte*>(image);
+    for (size_t i = 0; i < header.e_shnum; ++i) {
+        Elf64_Shdr section{};
+        std::memcpy(&section, bytes + header.e_shoff + i * sizeof(section), sizeof(section));
+        if (section.sh_type == SHT_NOBITS) continue;
+        if (section.sh_offset > limit || section.sh_size > limit - section.sh_offset)
+            throw std::invalid_argument("malformed HSACO section extent");
+        end = std::max(end, section.sh_offset + section.sh_size);
+    }
+    if (end > limit || end > SIZE_MAX) throw std::invalid_argument("HSACO image is too large");
+    return size_t(end);
+}
+
+const char* hsaco_arch(const void* image) {
+    Elf64_Ehdr header{};
+    std::memcpy(&header, image, sizeof(header));
+    if (header.e_flags == 0x4eu) return "gfx1201";
+    if (header.e_flags == 0x4au) return "gfx1151";
+    throw std::invalid_argument("unsupported HSACO target flags");
+}
+
+std::shared_ptr<ModuleImage> load_module_hsaco_image(const void* image) {
+    const size_t bytes = hsaco_image_size(image);
+    auto module = std::make_shared<ModuleImage>();
+    const auto* arch = hsaco_arch(image);
+    auto& out = module->hsaco[arch];
+    out.resize(bytes);
+    std::memcpy(out.data(), image, bytes);
+    return module;
+}
+
+std::shared_ptr<ModuleImage> load_module_hsaco_file(const char* path) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) throw std::runtime_error(std::string("cannot open HSACO: ") + path);
+    file.seekg(0, std::ios::end);
+    const auto length = file.tellg();
+    if (length <= 0) throw std::invalid_argument("truncated HSACO file");
+    file.seekg(0, std::ios::beg);
+    std::vector<std::byte> bytes{size_t(length)};
+    file.read(reinterpret_cast<char*>(bytes.data()), length);
+    if (!file) throw std::invalid_argument("truncated HSACO file");
+    if (bytes.size() < sizeof(Elf64_Ehdr)) throw std::invalid_argument("truncated HSACO file");
+    auto module = std::make_shared<ModuleImage>();
+    const auto* arch = hsaco_arch(bytes.data());
+    if (bytes.size() < hsaco_image_size(bytes.data()))
+        throw std::invalid_argument("truncated HSACO file");
+    module->hsaco[arch] = std::move(bytes);
+    return module;
+}
+
+hipModule_t register_driver_module(State& s, std::shared_ptr<ModuleImage> image) {
+    auto module = std::move(image);
+    const hipModule_t handle = reinterpret_cast<hipModule_t>(module.get());
+    s.driver_modules.emplace(handle, std::move(module));
+    return handle;
+}
+
+
+} // namespace
+
+extern "C" {
+
+void uka_native_perf_reset() {
+    if (!perf_enabled()) return;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    perf() = NativePerf{};
+    uint64_t submitted = 0, ring = 0, slots = 0, waits = 0, wait_ns = 0;
+    const auto add_queue_stats = [&](NativeQueue& queue) {
+        const auto q = queue.stats();
+        submitted += q.submitted; ring += q.ring_waits; slots += q.slot_waits;
+        waits += q.host_waits; wait_ns += q.host_wait_ns;
+    };
+    for (auto& ctx : s.devices) {
+        if (!ctx.queue) continue;
+        add_queue_stats(*ctx.queue);
+        for (auto& queue : ctx.stream_queues)
+            if (queue) add_queue_stats(*queue);
+    }
+    perf().queue_submitted0 = submitted;
+    perf().ring_waits0 = ring;
+    perf().slot_waits0 = slots;
+    perf().host_waits0 = waits;
+    perf().host_wait_ns0 = wait_ns;
+}
+
+void uka_native_perf_dump(int generated_tokens) {
+    if (!perf_enabled()) return;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    uint64_t submits = 0, ring_waits = 0, slot_waits = 0, host_waits = 0, host_wait_ns = 0;
+    uint64_t submitted = 0, ring = 0, slots = 0, waits = 0, wait_ns = 0;
+    const auto add_queue_stats = [&](NativeQueue& queue) {
+        const auto q = queue.stats();
+        submitted += q.submitted; ring += q.ring_waits; slots += q.slot_waits;
+        waits += q.host_waits; wait_ns += q.host_wait_ns;
+    };
+    for (auto& ctx : s.devices) {
+        if (!ctx.queue) continue;
+        add_queue_stats(*ctx.queue);
+        for (auto& queue : ctx.stream_queues)
+            if (queue) add_queue_stats(*queue);
+    }
+    submits = submitted - perf().queue_submitted0;
+    ring_waits = ring - perf().ring_waits0;
+    slot_waits = slots - perf().slot_waits0;
+    host_waits = waits - perf().host_waits0;
+    host_wait_ns = wait_ns - perf().host_wait_ns0;
+    const uint64_t acquire_mem = perf().direct_kernels + perf().graph_pm4_nodes + perf().hcq_steps;
+    const uint64_t release_mem = perf().direct_kernels + perf().graph_pm4_nodes + perf().hcq_batches;
+    const uint64_t partial_flush = perf().direct_kernels + perf().graph_pm4_nodes +
+        (perf().hcq_steps >= perf().hcq_batches ? perf().hcq_steps - perf().hcq_batches : 0);
+    std::fprintf(stderr,
+        "[native-perf] tokens=%d doorbells=%llu host_waits=%llu host_wait_ms=%.3f "
+        "ring_waits=%llu slot_waits=%llu\n",
+        generated_tokens, (unsigned long long)submits, (unsigned long long)host_waits,
+        host_wait_ns / 1e6, (unsigned long long)ring_waits, (unsigned long long)slot_waits);
+    std::fprintf(stderr,
+        "[native-perf] direct_kernels=%llu direct_submit_ms=%.3f graph_launches=%llu "
+        "graph_nodes=%llu graph_pm4_nodes=%llu graph_pm4_submit_ms=%.3f graph_launch_ms=%.3f\n",
+        (unsigned long long)perf().direct_kernels, perf().direct_submit_ms,
+        (unsigned long long)perf().graph_launches, (unsigned long long)perf().graph_nodes,
+        (unsigned long long)perf().graph_pm4_nodes, perf().graph_pm4_submit_ms,
+        perf().graph_launch_ms);
+    std::fprintf(stderr,
+        "[native-perf] hcq_graph_launches=%llu hcq_batches=%llu hcq_steps=%llu "
+        "hcq_replay_ms=%.3f\n",
+        (unsigned long long)perf().hcq_graph_launches, (unsigned long long)perf().hcq_batches,
+        (unsigned long long)perf().hcq_steps, perf().hcq_replay_ms);
+    std::fprintf(stderr,
+        "[native-perf] copies=%llu copy_bytes=%llu copy_wait_ms=%.3f copy_cpu_ms=%.3f "
+        "memsets=%llu memset_bytes=%llu memset_wait_ms=%.3f memset_cpu_ms=%.3f "
+        "write_values=%llu write_value_wait_ms=%.3f\n",
+        (unsigned long long)perf().copies, (unsigned long long)perf().copy_bytes,
+        perf().copy_wait_ms, perf().copy_cpu_ms,
+        (unsigned long long)perf().memsets, (unsigned long long)perf().memset_bytes,
+        perf().memset_wait_ms, perf().memset_cpu_ms,
+        (unsigned long long)perf().write_values, perf().write_value_wait_ms);
+    std::fprintf(stderr,
+        "[native-perf] syncs stream=%llu event=%llu device=%llu event_queries=%llu "
+        "pm4_acquire_mem=%llu pm4_release_mem=%llu cs_partial_flush=%llu "
+        "gl2_inv=%llu gl2_wb=%llu gli_inv=%llu\n",
+        (unsigned long long)perf().stream_syncs, (unsigned long long)perf().event_syncs,
+        (unsigned long long)perf().device_syncs, (unsigned long long)perf().event_queries,
+        (unsigned long long)acquire_mem, (unsigned long long)release_mem,
+        (unsigned long long)partial_flush, (unsigned long long)acquire_mem,
+        (unsigned long long)(acquire_mem + release_mem), (unsigned long long)acquire_mem);
+    for (auto& ctx : s.devices) {
+        if (!ctx.queue) continue;
+        const auto print_queue = [&](NativeQueue& queue) {
+            const auto q = queue.stats();
+            std::fprintf(stderr,
+                "[native-perf-queue] gpu=%u queue=%u submitted=%llu completed=%llu slot_waits=%llu ring_waits=%llu\n",
+                q.gpu, q.queue, (unsigned long long)q.submitted,
+                (unsigned long long)q.completed, (unsigned long long)q.slot_waits,
+                (unsigned long long)q.ring_waits);
+        };
+        print_queue(*ctx.queue);
+        for (auto& queue : ctx.stream_queues)
+            if (queue) print_queue(*queue);
+    }
+    std::vector<std::pair<std::string, uint64_t>> counts(
+        s.kernel_launch_counts.begin(), s.kernel_launch_counts.end());
+    std::sort(counts.begin(), counts.end(), [](const auto& a, const auto& b) {
+        return a.second > b.second;
+    });
+    const size_t limit = std::min<size_t>(counts.size(), 24);
+    for (size_t i = 0; i < limit; ++i)
+        std::fprintf(stderr, "[native-perf-kernel] %s count=%llu\n",
+                     counts[i].first.c_str(), (unsigned long long)counts[i].second);
+}
+
+void** __hipRegisterFatBinary(const void* data) {
+    try {
+        struct Wrapper {
+            uint32_t magic;
+            uint32_t version;
+            const void* binary;
+            const void* unused;
+        };
+        const auto* wrapper = static_cast<const Wrapper*>(data);
+        if (!wrapper || wrapper->magic != 0x48495046 || wrapper->version != 1 || !wrapper->binary)
+            return nullptr;
+        auto module = std::make_shared<ModuleImage>();
+        try { module->hsaco["gfx1201"] = extract_hsaco(wrapper->binary, "gfx1201"); } catch (...) {}
+        try { module->hsaco["gfx1151"] = extract_hsaco(wrapper->binary, "gfx1151"); } catch (...) {}
+        if (module->hsaco.empty()) return nullptr;
+        auto** handle = new (std::nothrow) void*(const_cast<void*>(data));
+        if (!handle) return nullptr;
+        State& s = state();
+        std::lock_guard lock(s.mutex);
+        s.modules.emplace(handle, std::move(module));
+        return handle;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+void __hipRegisterFunction(void** modules, const void* hostFunction, char*,
+                           const char* deviceName, unsigned int, uint3*, uint3*,
+                           dim3*, dim3*, int*) {
+    if (!modules || !hostFunction || !deviceName) return;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    auto it = s.modules.find(modules);
+    if (it == s.modules.end()) return;
+    it->second->kernel_names[hostFunction] = deviceName;
+    s.kernel_module[hostFunction] = it->second;
+}
+
+void __hipUnregisterFatBinary(void**) {}
+
+hipError_t __hipPushCallConfiguration(dim3 grid, dim3 block, size_t shared,
+                                      hipStream_t stream) {
+    tls_config_grid = grid;
+    tls_config_block = block;
+    tls_config_shared = shared;
+    tls_config_stream = stream;
+    return hipSuccess;
+}
+
+hipError_t __hipPopCallConfiguration(dim3* grid, dim3* block, size_t* shared,
+                                     hipStream_t* stream) {
+    if (!grid || !block || !shared || !stream) return hipErrorInvalidValue;
+    *grid = tls_config_grid;
+    *block = tls_config_block;
+    *shared = tls_config_shared;
+    *stream = tls_config_stream;
+    return hipSuccess;
+}
+
+hipError_t hipLaunchKernel(const void* function_address, dim3 numBlocks, dim3 dimBlocks,
+                           void** args, size_t sharedMemBytes, hipStream_t stream) {
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    return launch_locked(s, function_address, numBlocks, dimBlocks, args, sharedMemBytes, stream);
+}
+
+hipError_t hipGetDeviceCount(int* count) {
+    if (!count) return hipErrorInvalidValue;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    *count = device_count_locked(s);
+    return hipSuccess;
+}
+
+hipError_t hipGetDevice(int* device) {
+    if (!device) return hipErrorInvalidValue;
+    *device = tls_current_device;
+    return hipSuccess;
+}
+
+hipError_t hipSetDevice(int device) {
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    if (!valid_device_locked(s, device)) return hipErrorInvalidDevice;
+    tls_current_device = device;
+    return hipSuccess;
+}
+
+hipError_t hipGetDevicePropertiesR0600(hipDeviceProp_tR0600* prop, int device) {
+    if (!prop) return hipErrorInvalidValue;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    if (!valid_device_locked(s, device)) return hipErrorInvalidDevice;
+    const auto& ctx = device_context_locked(s, device);
+    std::memset(prop, 0, sizeof(*prop));
+    std::snprintf(prop->name, sizeof(prop->name), "%s", ctx.device_name.c_str());
+    std::snprintf(prop->gcnArchName, sizeof(prop->gcnArchName), "%s", ctx.arch_name.c_str());
+    prop->totalGlobalMem = ctx.memory_bytes;
+    prop->multiProcessorCount = ctx.cu_count;
+    prop->integrated = ctx.integrated ? 1 : 0;
+    prop->warpSize = 32;
+    prop->maxThreadsPerMultiProcessor = 2048;
+    prop->maxThreadsPerBlock = 1024;
+    prop->sharedMemPerBlock = 65536;
+    prop->canMapHostMemory = 1;
+    prop->unifiedAddressing = 1;
+    return hipSuccess;
+}
+
+hipError_t hipRuntimeGetVersion(int* version) {
+    if (!version) return hipErrorInvalidValue;
+    *version = 70000000;
+    return hipSuccess;
+}
+
+const char* hipGetErrorString(hipError_t error) {
+    if (error == hipSuccess) return "hipSuccess";
+    if (!tls_error_text.empty()) return tls_error_text.c_str();
+    switch (error) {
+    case hipErrorNotInitialized: return "native KFD runtime initialization failed";
+    case hipErrorOutOfMemory: return "native allocation failed";
+    case hipErrorInvalidValue: return "invalid value";
+    case hipErrorInvalidDevice: return "invalid device";
+    case hipErrorInvalidDeviceFunction: return "invalid device function";
+    case hipErrorNotSupported: return "operation not supported by native runtime";
+    case hipErrorNotReady: return "not ready";
+    default: return "native runtime error";
+    }
+}
+
+hipError_t hipGetLastError() {
+    const hipError_t result = tls_last_error;
+    tls_last_error = hipSuccess;
+    return result;
+}
+
+hipError_t hipDeviceSynchronize() {
+    if (perf_enabled()) ++perf().device_syncs;
+    return synchronize_unlocked(state());
+}
+
+hipError_t hipMalloc(void** ptr, size_t size) {
+    return allocate_impl(ptr, size, false);
+}
+
+hipError_t hipFree(void* ptr) {
+    return free_impl(ptr);
+}
+
+hipError_t hipHostMalloc(void** ptr, size_t size, unsigned int) {
+    return allocate_impl(ptr, size, true);
+}
+
+hipError_t hipHostFree(void* ptr) {
+    return free_impl(ptr);
+}
+
+hipError_t hipHostGetDevicePointer(void** device, void* host, unsigned int) {
+    if (!device || !host) return hipErrorInvalidValue;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    const AllocationRecord* record = allocation_containing_locked(s, host);
+    if (!record || !allocation_accessible(*record, tls_current_device))
+        return hipErrorInvalidValue;
+    *device = host;
+    return hipSuccess;
+}
+
+hipError_t hipHostRegister(void* ptr, size_t bytes, unsigned int) {
+    if (!ptr || !bytes) return hipErrorInvalidValue;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    const int device = valid_device_locked(s, tls_current_device) ? tls_current_device : 0;
+    if (!ensure_device_locked(s, device))
+        return fail(hipErrorNotInitialized, device_context_locked(s, device).init_error.c_str());
+    try {
+        const uintptr_t raw = reinterpret_cast<uintptr_t>(ptr);
+        const uintptr_t page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
+        const uintptr_t begin = raw & ~(page - 1);
+        if (raw > UINTPTR_MAX - (page - 1) || bytes > UINTPTR_MAX - (page - 1) - raw)
+            return hipErrorInvalidValue;
+        const uintptr_t end = (raw + bytes + page - 1) & ~(page - 1);
+        if (end <= begin) return hipErrorInvalidValue;
+        void* base = reinterpret_cast<void*>(begin);
+        const size_t length = end - begin;
+        if (s.allocations.contains(base)) return hipErrorInvalidValue;
+        auto allocation = std::make_unique<NativeAllocation>(
+            device_context_locked(s, device).device->register_userptr(base, length));
+        AllocationRecord record{std::move(allocation), bytes, true, false, true, device, raw - begin};
+        s.allocations.emplace(base, std::move(record));
+        return hipSuccess;
+    } catch (const std::exception& e) {
+        return fail_exception(hipErrorUnknown, "native host registration", e);
+    }
+}
+
+hipError_t hipHostUnregister(void* ptr) {
+    if (!ptr) return hipSuccess;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    try {
+        wait_idle_locked(s);
+        const uintptr_t address = reinterpret_cast<uintptr_t>(ptr);
+        for (auto it = s.allocations.begin(); it != s.allocations.end(); ++it) {
+            const auto& record = it->second;
+            if (!record.registration) continue;
+            const uintptr_t base = record.allocation->va();
+            if (address >= base && address < base + record.allocation->size()) {
+                s.allocations.erase(it);
+                return hipSuccess;
+            }
+        }
+        return hipErrorInvalidValue;
+    } catch (const std::exception& e) {
+        return fail_exception(hipErrorUnknown, "native host unregistration", e);
+    }
+}
+
+hipError_t hipMemcpy(void* dst, const void* src, size_t bytes, hipMemcpyKind kind) {
+    return copy_memory_impl(state(), dst, src, bytes, kind, nullptr, true);
+}
+
+hipError_t hipMemcpyAsync(void* dst, const void* src, size_t bytes, hipMemcpyKind kind,
+                          hipStream_t stream) {
+    return copy_memory_impl(state(), dst, src, bytes, kind, stream, false);
+}
+
+hipError_t hipMemcpy2DAsync(void* dst, size_t dpitch, const void* src, size_t spitch,
+                            size_t width, size_t height, hipMemcpyKind kind,
+                            hipStream_t stream) {
+    if (!height || !width) return hipSuccess;
+    if (dpitch < width || spitch < width || (height - 1) > (SIZE_MAX - width) / std::max(dpitch, spitch))
+        return hipErrorInvalidValue;
+    if (dpitch == width && spitch == width)
+        return copy_memory_impl(state(), dst, src, width * height, kind, stream, false);
+    State& s = state();
+    {
+        std::lock_guard lock(s.mutex);
+        if (!valid_range(allocation_containing_locked(s, dst), dst, (height - 1) * dpitch + width) ||
+            !valid_range(allocation_containing_locked(s, src), src, (height - 1) * spitch + width))
+            return hipErrorInvalidValue;
+    }
+    for (size_t row = 0; row < height; ++row) {
+        const hipError_t st = copy_memory_impl(
+            s, static_cast<std::byte*>(dst) + row * dpitch,
+            static_cast<const std::byte*>(src) + row * spitch, width, kind, stream, false);
+        if (st != hipSuccess) return st;
+    }
+    return hipSuccess;
+}
+
+hipError_t hipMemset(void* dst, int value, size_t bytes) {
+    return memset_impl(state(), dst, value, bytes, nullptr);
+}
+
+hipError_t hipMemsetAsync(void* dst, int value, size_t bytes, hipStream_t stream) {
+    return memset_impl(state(), dst, value, bytes, stream);
+}
+
+hipError_t hipStreamCreate(hipStream_t* stream) {
+    return hipStreamCreateWithFlags(stream, 0);
+}
+
+hipError_t hipStreamCreateWithFlags(hipStream_t* stream, unsigned int) {
+    if (!stream) return hipErrorInvalidValue;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    auto owned = std::make_unique<StreamState>();
+    owned->device = valid_device_locked(s, tls_current_device) ? tls_current_device : 0;
+    StreamState* raw = owned.get();
+    hipStream_t handle = reinterpret_cast<hipStream_t>(raw);
+    s.streams.emplace(handle, std::move(owned));
+    *stream = handle;
+    return hipSuccess;
+}
+
+hipError_t hipStreamDestroy(hipStream_t stream) {
+    if (!stream) return hipSuccess;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    auto it = s.streams.find(stream);
+    if (it == s.streams.end()) return hipErrorInvalidResourceHandle;
+    try {
+        const int device = it->second->device;
+        if (ensure_device_locked(s, device)) {
+            auto& ctx = device_context_locked(s, device);
+            if (it->second->queue_index >= 0)
+                wait_idle_queue(stream_queue_locked(s, *it->second));
+            if (it->second->copy_dependency.value() && ctx.sdma)
+                ctx.sdma->wait(it->second->copy_dependency, kWaitTimeout);
+        }
+    } catch (...) {
+        return hipErrorUnknown;
+    }
+    s.streams.erase(it);
+    return hipSuccess;
+}
+
+hipError_t hipStreamSynchronize(hipStream_t stream) {
+    if (perf_enabled()) ++perf().stream_syncs;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    try {
+        auto& ss = stream_state_locked(s, stream);
+        if (!ensure_device_locked(s, ss.device))
+            return fail(hipErrorNotInitialized, device_context_locked(s, ss.device).init_error.c_str());
+        wait_idle_queue(stream_queue_locked(s, ss));
+        auto& ctx = device_context_locked(s, ss.device);
+        if (ss.copy_dependency.value() && ctx.sdma)
+            ctx.sdma->wait(ss.copy_dependency, kWaitTimeout);
+        return hipSuccess;
+    } catch (const std::exception& e) {
+        return fail_exception(hipErrorUnknown, "native stream synchronize", e);
+    }
+}
+
+hipError_t hipStreamWaitEvent(hipStream_t stream, hipEvent_t event, unsigned int) {
+    if (!event) return hipErrorInvalidValue;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    auto it = s.events.find(event);
+    if (it == s.events.end()) return hipErrorInvalidResourceHandle;
+    try {
+        auto& ss = stream_state_locked(s, stream);
+        if (capture_active_locked(s)) {
+            auto node = std::make_unique<ShimGraphNode>();
+            node->kind = ShimGraphNode::Kind::event_wait;
+            node->device = ss.device;
+            node->stream = stream;
+            node->event = event;
+            push_capture_node_locked(s, std::move(node));
+            return hipSuccess;
+        }
+        if (!it->second->recorded || (!it->second->fence && !it->second->sdma_token.value())) return hipSuccess;
+        if (!ensure_device_locked(s, ss.device))
+            return fail(hipErrorNotInitialized, device_context_locked(s, ss.device).init_error.c_str());
+        auto& target_queue = stream_queue_locked(s, ss);
+        if (it->second->token.value() && it->second->queue != &target_queue)
+            target_queue.submit_wait(it->second->token, kWaitTimeout);
+        if (it->second->sdma_token.value())
+            target_queue.submit_wait(it->second->sdma_token, kWaitTimeout);
+        return hipSuccess;
+    } catch (const std::exception& e) {
+        return fail_exception(hipErrorUnknown, "native stream wait event", e);
+    }
+}
+
+hipError_t hipEventCreate(hipEvent_t* event) {
+    return hipEventCreateWithFlags(event, 0);
+}
+
+hipError_t hipEventCreateWithFlags(hipEvent_t* event, unsigned int flags) {
+    if (!event) return hipErrorInvalidValue;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    auto owned = std::make_unique<EventState>();
+    owned->timing = !(flags & hipEventDisableTiming);
+    EventState* raw = owned.get();
+    hipEvent_t handle = reinterpret_cast<hipEvent_t>(raw);
+    s.events.emplace(handle, std::move(owned));
+    *event = handle;
+    return hipSuccess;
+}
+
+hipError_t hipEventDestroy(hipEvent_t event) {
+    if (!event) return hipSuccess;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    auto it = s.events.find(event);
+    if (it == s.events.end()) return hipErrorInvalidResourceHandle;
+    s.events.erase(it);
+    return hipSuccess;
+}
+
+hipError_t hipEventRecord(hipEvent_t event, hipStream_t stream) {
+    return hipEventRecordWithFlags(event, stream, 0);
+}
+
+hipError_t hipEventRecordWithFlags(hipEvent_t event, hipStream_t stream, unsigned int flags) {
+    if (!event) return hipErrorInvalidValue;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    auto it = s.events.find(event);
+    if (it == s.events.end()) return hipErrorInvalidResourceHandle;
+    try {
+        auto& ss = stream_state_locked(s, stream);
+        if (capture_active_locked(s)) {
+            // External publication events are consumed outside the device dependency
+            // graph by the engine's diagnostic/publishing infrastructure. Ordinary
+            // events become replay-time fence markers so multi-stream capture can
+            // preserve cross-queue dependencies without freezing capture-time fences.
+            if (!(flags & hipEventRecordExternal)) {
+                auto node = std::make_unique<ShimGraphNode>();
+                node->kind = ShimGraphNode::Kind::event_record;
+                node->device = ss.device;
+                node->stream = stream;
+                node->event = event;
+                push_capture_node_locked(s, std::move(node));
+            }
+            return hipSuccess;
+        }
+        if (!ensure_device_locked(s, ss.device))
+            return fail(hipErrorNotInitialized, device_context_locked(s, ss.device).init_error.c_str());
+        auto& queue = stream_queue_locked(s, ss);
+        it->second->device = ss.device;
+        it->second->queue = &queue;
+        it->second->fence = queue.last_submitted();
+        if (it->second->fence)
+            it->second->token = queue.published_fence(it->second->fence);
+        else
+            it->second->token = uka::amd::NativeFence{};
+        // Stream copies retire on the SDMA timeline, not on the compute
+        // timeline. Preserve both endpoints so EventSynchronize cannot let a
+        // pinned staging producer overwrite memory while the copy engine is
+        // still reading it.
+        it->second->sdma_token = ss.copy_dependency;
+        it->second->recorded = true;
+        it->second->stamp = std::chrono::steady_clock::now();
+        return hipSuccess;
+    } catch (const std::exception& e) {
+        return fail_exception(hipErrorUnknown, "native event record", e);
+    }
+}
+
+hipError_t hipEventQuery(hipEvent_t event) {
+    if (!event) return hipErrorInvalidValue;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    auto it = s.events.find(event);
+    if (it == s.events.end()) return hipErrorInvalidResourceHandle;
+    if (!it->second->recorded) return hipSuccess;
+    if (perf_enabled()) ++perf().event_queries;
+    if (!valid_device_locked(s, it->second->device)) return hipErrorInvalidDevice;
+    auto& ctx = device_context_locked(s, it->second->device);
+    NativeQueue* queue = it->second->queue ? it->second->queue : ctx.queue.get();
+    if (queue && queue->poll_completed() < it->second->fence) return hipErrorNotReady;
+    if (it->second->sdma_token.value() && ctx.sdma &&
+        !ctx.sdma->complete(it->second->sdma_token))
+        return hipErrorNotReady;
+    return hipSuccess;
+}
+
+hipError_t hipEventSynchronize(hipEvent_t event) {
+    if (!event) return hipErrorInvalidValue;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    auto it = s.events.find(event);
+    if (it == s.events.end()) return hipErrorInvalidResourceHandle;
+    try {
+        if (perf_enabled()) ++perf().event_syncs;
+        if (it->second->recorded) {
+            if (!ensure_device_locked(s, it->second->device))
+                return fail(hipErrorNotInitialized, device_context_locked(s, it->second->device).init_error.c_str());
+            auto& ctx = device_context_locked(s, it->second->device);
+            if (it->second->sdma_token.value() && ctx.sdma)
+                ctx.sdma->wait(it->second->sdma_token, kWaitTimeout);
+            NativeQueue* queue = it->second->queue ? it->second->queue : ctx.queue.get();
+            if (it->second->fence && queue) queue->wait(it->second->fence, kWaitTimeout);
+        }
+        return hipSuccess;
+    } catch (const std::exception& e) {
+        return fail_exception(hipErrorUnknown, "native event wait", e);
+    }
+}
+
+hipError_t hipEventElapsedTime(float* ms, hipEvent_t start, hipEvent_t stop) {
+    if (!ms) return hipErrorInvalidValue;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    auto a = s.events.find(start), b = s.events.find(stop);
+    if (a == s.events.end() || b == s.events.end()) return hipErrorInvalidResourceHandle;
+    *ms = std::chrono::duration<float, std::milli>(b->second->stamp - a->second->stamp).count();
+    return hipSuccess;
+}
+
+hipError_t hipStreamBeginCapture(hipStream_t stream, hipStreamCaptureMode) {
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    try {
+        auto& ss = stream_state_locked(s, stream);
+        if (ss.capturing || s.capture_active) return hipErrorStreamCaptureIsolation;
+        ss.capturing = true;
+        ss.capture_invalid = false;
+        ss.capture_nodes.clear();
+        s.capture_active = true;
+        s.capture_stream = stream;
+        return hipSuccess;
+    } catch (...) {
+        return hipErrorInvalidResourceHandle;
+    }
+}
+
+hipError_t hipStreamEndCapture(hipStream_t stream, hipGraph_t* out) {
+    if (!out) return hipErrorInvalidValue;
+    *out = nullptr;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    try {
+        auto& ss = stream_state_locked(s, stream);
+        if (!ss.capturing) return hipErrorStreamCaptureInvalidated;
+        ss.capturing = false;
+        s.capture_active = false;
+        s.capture_stream = nullptr;
+        std::unordered_set<hipEvent_t> captured_records;
+        for (const auto* node : ss.capture_nodes) {
+            if (node->kind == ShimGraphNode::Kind::event_record)
+                captured_records.insert(node->event);
+            else if (node->kind == ShimGraphNode::Kind::event_wait && !captured_records.contains(node->event))
+                ss.capture_invalid = true;
+        }
+        if (ss.capture_invalid) {
+            for (auto* node : ss.capture_nodes) delete node;
+            ss.capture_nodes.clear();
+            return hipErrorStreamCaptureInvalidated;
+        }
+        auto graph = std::make_unique<ShimGraph>();
+        graph->device = ss.device;
+        graph->nodes.reserve(ss.capture_nodes.size());
+        for (auto* node : ss.capture_nodes) graph->nodes.emplace_back(node);
+        ss.capture_nodes.clear();
+        ShimGraph* raw = graph.get();
+        hipGraph_t handle = reinterpret_cast<hipGraph_t>(raw);
+        s.graphs.emplace(handle, std::move(graph));
+        *out = handle;
+        return hipSuccess;
+    } catch (...) {
+        return hipErrorInvalidResourceHandle;
+    }
+}
+
+hipError_t hipGraphDestroy(hipGraph_t graph) {
+    if (!graph) return hipSuccess;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    auto it = s.graphs.find(graph);
+    if (it == s.graphs.end()) return hipErrorInvalidValue;
+    s.graphs.erase(it);
+    return hipSuccess;
+}
+
+
+void append_value(ShimGraphNode& node, const void* data, size_t bytes) {
+    std::vector<std::byte> value(bytes);
+    std::memcpy(value.data(), data, bytes);
+    node.values.push_back(std::move(value));
+}
+
+bool convert_copy_node_locked(State& s, ShimGraphNode& node) {
+    if (node.kind != ShimGraphNode::Kind::copy || !node.copy_bytes) return true;
+    if (!allocation_containing_locked(s, node.copy_dst) ||
+        !allocation_containing_locked(s, node.copy_src))
+        return false;
+    try {
+        const void* function = reinterpret_cast<const void*>(&uka_native_memcpy_kernel);
+        const KernelImage& image = kernel_image_locked(s, function, node.device);
+        node.kind = ShimGraphNode::Kind::kernel;
+        node.kernel = &image;
+        node.function = function;
+        node.values.clear();
+        append_value(node, &node.copy_dst, sizeof(node.copy_dst));
+        append_value(node, &node.copy_src, sizeof(node.copy_src));
+        append_value(node, &node.copy_bytes, sizeof(node.copy_bytes));
+        node.params.assign(node.values.size(), nullptr);
+        for (size_t i = 0; i < node.values.size(); ++i)
+            node.params[i] = node.values[i].data();
+        node.threads = {256, 1, 1};
+        const uint64_t blocks = (node.copy_bytes + node.threads[0] - 1) / node.threads[0];
+        node.groups = {uint32_t(std::max<uint64_t>(1, std::min<uint64_t>(blocks, 4096))), 1, 1};
+        node.dynamic_lds = 0;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+hipError_t hipGraphInstantiate(hipGraphExec_t* out, hipGraph_t graph,
+                               hipGraphNode_t*, char*, size_t) {
+    if (!out || !graph) return hipErrorInvalidValue;
+    *out = nullptr;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    auto git = s.graphs.find(graph);
+    if (git == s.graphs.end()) return hipErrorInvalidValue;
+    auto exec = std::make_unique<ShimGraphExec>();
+    exec->device = git->second->device;
+    exec->nodes.reserve(git->second->nodes.size());
+    for (size_t i = 0; i < git->second->nodes.size(); ++i) {
+        exec->nodes.push_back(std::make_unique<ShimGraphNode>(*git->second->nodes[i]));
+        for (const auto& allocation : exec->nodes.back()->copy_allocations) {
+            if (allocation.expired()) return hipErrorInvalidValue;
+            exec->copy_allocations.push_back(allocation);
+        }
+        convert_copy_node_locked(s, *exec->nodes.back());
+        exec->source_index[reinterpret_cast<hipGraphNode_t>(git->second->nodes[i].get())] = i;
+    }
+    ShimGraphExec* raw = exec.get();
+    hipGraphExec_t handle = reinterpret_cast<hipGraphExec_t>(raw);
+    s.execs.emplace(handle, std::move(exec));
+    *out = handle;
+    return hipSuccess;
+}
+
+hipError_t hipGraphUpload(hipGraphExec_t, hipStream_t) {
+    return hipSuccess;
+}
+
+hipError_t hipGraphLaunch(hipGraphExec_t exec, hipStream_t stream) {
+    if (!exec) return hipErrorInvalidValue;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    auto it = s.execs.find(exec);
+    if (it == s.execs.end()) return hipErrorInvalidValue;
+    auto& graph = *it->second;
+    // Bounds are immutable for the lifetime checked here, including copies
+    // lowered to kernels or HCQ batches. Check before submitting any node.
+    for (const auto& allocation : graph.copy_allocations)
+        if (allocation.expired()) return hipErrorInvalidValue;
+    if (!ensure_device_locked(s, graph.device))
+        return fail(hipErrorNotInitialized, device_context_locked(s, graph.device).init_error.c_str());
+    auto& ss = stream_state_locked(s, stream);
+    if (ss.device != graph.device)
+        return fail(hipErrorInvalidDevice, "native graph launched on a different device stream");
+    auto& queue = stream_queue_locked(s, ss);
+    if (ss.copy_dependency.value()) {
+        // Captured graph nodes bypass submit_kernel_with_dependency(). Preserve
+        // stream order with respect to asynchronous SDMA copies by putting one
+        // hardware wait at the head of this graph replay; the rest of the
+        // compute queue is in-order behind it.
+        queue.submit_wait(ss.copy_dependency, kWaitTimeout);
+        ss.copy_dependency = uka::amd::NativeFence{};
+    }
+    const double launch0 = perf_enabled() ? perf_now_ms() : 0.0;
+    if (perf_enabled()) {
+        ++perf().graph_launches;
+        perf().graph_nodes += graph.nodes.size();
+    }
+    if (!graph.hcq_attempted || graph.hcq_queue != &queue) {
+        graph.hcq_batches.clear();
+        graph.hcq_attempted = true;
+        graph.hcq_queue = &queue;
+        graph.hcq_active = build_hcq_batches_locked(s, graph, queue);
+        if (s.debug && graph.hcq_active)
+            std::fprintf(stderr, "[native-shim] HCQ graph replay active: batches=%zu nodes=%zu\n",
+                         graph.hcq_batches.size(), graph.nodes.size());
+    }
+    if (graph.hcq_active) {
+        if (perf_enabled()) ++perf().hcq_graph_launches;
+        const hipError_t st = execute_hcq_graph_locked(s, graph);
+        if (perf_enabled()) perf().graph_launch_ms += perf_now_ms() - launch0;
+        return st;
+    }
+    CapturedEventMap captured_events;
+    for (auto& node : graph.nodes) {
+        const hipError_t st = execute_graph_node(s, *node, queue, ss.device, stream, captured_events);
+        if (st != hipSuccess) {
+            if (perf_enabled()) perf().graph_launch_ms += perf_now_ms() - launch0;
+            return st;
+        }
+    }
+    if (perf_enabled()) perf().graph_launch_ms += perf_now_ms() - launch0;
+    return hipSuccess;
+}
+
+hipError_t hipGraphExecDestroy(hipGraphExec_t exec) {
+    if (!exec) return hipSuccess;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    auto it = s.execs.find(exec);
+    if (it == s.execs.end()) return hipErrorInvalidValue;
+    s.execs.erase(it);
+    return hipSuccess;
+}
+
+hipError_t hipGraphGetNodes(hipGraph_t graph, hipGraphNode_t* nodes, size_t* count) {
+    if (!count) return hipErrorInvalidValue;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    auto it = s.graphs.find(graph);
+    if (it == s.graphs.end()) return hipErrorInvalidValue;
+    const size_t n = it->second->nodes.size();
+    if (!nodes) {
+        *count = n;
+        return hipSuccess;
+    }
+    if (*count < n) return hipErrorInvalidValue;
+    for (size_t i = 0; i < n; ++i)
+        nodes[i] = reinterpret_cast<hipGraphNode_t>(it->second->nodes[i].get());
+    *count = n;
+    return hipSuccess;
+}
+
+hipError_t hipGraphNodeGetType(hipGraphNode_t node, hipGraphNodeType* type) {
+    if (!node || !type) return hipErrorInvalidValue;
+    const auto* n = reinterpret_cast<const ShimGraphNode*>(node);
+    switch (n->kind) {
+    case ShimGraphNode::Kind::kernel: *type = hipGraphNodeTypeKernel; break;
+    case ShimGraphNode::Kind::copy: *type = hipGraphNodeTypeMemcpy; break;
+    case ShimGraphNode::Kind::memset: *type = hipGraphNodeTypeMemset; break;
+    case ShimGraphNode::Kind::write_value:
+    case ShimGraphNode::Kind::wait_value:
+    case ShimGraphNode::Kind::event_record:
+    case ShimGraphNode::Kind::event_wait: *type = hipGraphNodeTypeEmpty; break;
+    }
+    return hipSuccess;
+}
+
+hipError_t hipGraphKernelNodeGetParams(hipGraphNode_t node, hipKernelNodeParams* out) {
+    if (!node || !out) return hipErrorInvalidValue;
+    auto* n = reinterpret_cast<ShimGraphNode*>(node);
+    if (n->kind != ShimGraphNode::Kind::kernel) return hipErrorInvalidValue;
+    out->blockDim = dim3(n->threads[0], n->threads[1], n->threads[2]);
+    out->gridDim = dim3(n->groups[0], n->groups[1], n->groups[2]);
+    out->sharedMemBytes = n->dynamic_lds;
+    out->func = const_cast<void*>(n->function);
+    out->extra = nullptr;
+    out->kernelParams = n->params.data();
+    return hipSuccess;
+}
+
+hipError_t hipGraphKernelNodeSetParams(hipGraphNode_t node, const hipKernelNodeParams* params) {
+    if (!node || !params) return hipErrorInvalidValue;
+    auto* n = reinterpret_cast<ShimGraphNode*>(node);
+    if (n->kind != ShimGraphNode::Kind::kernel) return hipErrorInvalidValue;
+    n->threads = {params->blockDim.x, params->blockDim.y, params->blockDim.z};
+    n->groups = {params->gridDim.x, params->gridDim.y, params->gridDim.z};
+    n->dynamic_lds = params->sharedMemBytes;
+    n->function = params->func;
+    if (params->kernelParams) {
+        // HIP copies kernel argument values into the node when SetParams is
+        // called. Do not retain pointers into caller or source-graph storage.
+        for (size_t i = 0; i < n->values.size(); ++i) {
+            if (!params->kernelParams[i]) return hipErrorInvalidValue;
+            std::memcpy(n->values[i].data(), params->kernelParams[i], n->values[i].size());
+            n->params[i] = n->values[i].data();
+        }
+    }
+    return hipSuccess;
+}
+
+hipError_t hipGraphExecKernelNodeSetParams(hipGraphExec_t exec, hipGraphNode_t node,
+                                           const hipKernelNodeParams* params) {
+    if (!exec || !node || !params) return hipErrorInvalidValue;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    auto it = s.execs.find(exec);
+    if (it == s.execs.end()) return hipErrorInvalidValue;
+    auto index = it->second->source_index.find(node);
+    if (index == it->second->source_index.end()) return hipErrorInvalidValue;
+    return hipGraphKernelNodeSetParams(
+        reinterpret_cast<hipGraphNode_t>(it->second->nodes[index->second].get()), params);
+}
+
+hipError_t hipStreamWriteValue32(hipStream_t stream, void* ptr, uint32_t value, unsigned int) {
+    if (!ptr) return hipErrorInvalidValue;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    try {
+        auto& ss = stream_state_locked(s, stream);
+        if (capture_active_locked(s)) {
+            auto node = std::make_unique<ShimGraphNode>();
+            if (!memory_access_valid_locked(s, ptr, ss.device)) return hipErrorInvalidValue;
+            node->copy_allocations.push_back(allocation_containing_locked(s, ptr)->lifetime);
+            node->kind = ShimGraphNode::Kind::write_value;
+            node->device = ss.device;
+            node->stream = stream;
+            node->copy_dst = ptr;
+            node->value32 = value;
+            push_capture_node_locked(s, std::move(node));
+            return hipSuccess;
+        }
+        if (!ensure_device_locked(s, ss.device))
+            return fail(hipErrorNotInitialized, device_context_locked(s, ss.device).init_error.c_str());
+        if (perf_enabled()) ++perf().write_values;
+        return execute_write_value_locked(s, device_context_locked(s, ss.device),
+                                          stream_queue_locked(s, ss), ptr, value);
+    } catch (const std::exception& e) {
+        return fail_exception(hipErrorUnknown, "native stream write value", e);
+    }
+}
+
+hipError_t hipStreamWaitValue32(hipStream_t stream, void* ptr, uint32_t value, unsigned int flags,
+                                uint32_t mask) {
+    if (!ptr) return hipErrorInvalidValue;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    try {
+        auto& ss = stream_state_locked(s, stream);
+        if (capture_active_locked(s)) {
+            auto node = std::make_unique<ShimGraphNode>();
+            if (!memory_access_valid_locked(s, ptr, ss.device)) return hipErrorInvalidValue;
+            node->copy_allocations.push_back(allocation_containing_locked(s, ptr)->lifetime);
+            node->kind = ShimGraphNode::Kind::wait_value;
+            node->device = ss.device;
+            node->stream = stream;
+            node->copy_dst = ptr;
+            node->value32 = value;
+            node->wait_flags = flags;
+            node->wait_mask = mask;
+            push_capture_node_locked(s, std::move(node));
+            return hipSuccess;
+        }
+        if (!ensure_device_locked(s, ss.device))
+            return fail(hipErrorNotInitialized, device_context_locked(s, ss.device).init_error.c_str());
+        return execute_wait_value_locked(s, device_context_locked(s, ss.device),
+                                         stream_queue_locked(s, ss), ptr,
+                                         value, flags, mask);
+    } catch (const std::exception& e) {
+        return fail_exception(hipErrorUnknown, "native stream wait value", e);
+    }
+}
+
+// MIX1 ships its wave32 kernels as a standalone HSACO rather than through the
+// compiler-generated fat-binary registration path.  These driver-module entry
+// points map that object directly onto the same KernelImage cache used by
+// ordinary native kernel launches.
+hipError_t hipModuleLoadData(hipModule_t* out, const void* image) {
+    if (!out || !image) return hipErrorInvalidValue;
+    *out = nullptr;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    try {
+        *out = register_driver_module(s, load_module_hsaco_image(image));
+        return hipSuccess;
+    } catch (const std::exception& e) {
+        return fail_exception(hipErrorUnknown, "native module load", e);
+    }
+}
+
+hipError_t hipModuleLoad(hipModule_t* out, const char* path) {
+    if (!out || !path) return hipErrorInvalidValue;
+    *out = nullptr;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    try {
+        *out = register_driver_module(s, load_module_hsaco_file(path));
+        return hipSuccess;
+    } catch (const std::exception& e) {
+        return fail_exception(hipErrorUnknown, "native module file load", e);
+    }
+}
+
+hipError_t hipModuleUnload(hipModule_t module) {
+    if (!module) return hipSuccess;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    auto it = s.driver_modules.find(module);
+    if (it == s.driver_modules.end()) return hipErrorInvalidResourceHandle;
+    s.driver_modules.erase(it);
+    return hipSuccess;
+}
+
+hipError_t hipModuleGetFunction(hipFunction_t* out, hipModule_t module, const char* name) {
+    if (!out || !module || !name || !*name) return hipErrorInvalidValue;
+    *out = nullptr;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    auto it = s.driver_modules.find(module);
+    if (it == s.driver_modules.end()) return hipErrorInvalidResourceHandle;
+    try {
+        ModuleImage& image = *it->second;
+        bool validated = false;
+        for (const auto& [arch, bytes] : image.hsaco) {
+            (void)uka::amd::load_hsaco(bytes, arch, name);
+            validated = true;
+        }
+        if (!validated) return fail(hipErrorInvalidDeviceFunction, "native module has no supported HSACO");
+        auto& record = image.functions[name];
+        if (!record) record = std::make_unique<ModuleImage::FunctionRecord>(ModuleImage::FunctionRecord{name});
+        const void* key = record.get();
+        image.kernel_names[key] = name;
+        s.kernel_module[key] = it->second;
+        *out = reinterpret_cast<hipFunction_t>(record.get());
+        return hipSuccess;
+    } catch (const std::exception& e) {
+        return fail_exception(hipErrorInvalidDeviceFunction, "native module function lookup", e);
+    }
+}
+
+hipError_t hipModuleLaunchKernel(hipFunction_t function, unsigned gx, unsigned gy, unsigned gz,
+                                unsigned bx, unsigned by, unsigned bz, unsigned shared,
+                                hipStream_t stream, void** params, void** extra) {
+    State& s = state();
+    if (params) {
+        std::lock_guard lock(s.mutex);
+        return launch_locked(s, reinterpret_cast<const void*>(function), dim3(gx, gy, gz),
+                             dim3(bx, by, bz), params, shared, stream);
+    }
+    if (!extra) return hipErrorInvalidValue;
+    void* buffer = nullptr;
+    size_t buffer_size = 0;
+    for (size_t i = 0; extra[i] != HIP_LAUNCH_PARAM_END; i += 2) {
+        if (extra[i] == HIP_LAUNCH_PARAM_BUFFER_POINTER) buffer = extra[i + 1];
+        else if (extra[i] == HIP_LAUNCH_PARAM_BUFFER_SIZE) {
+            if (!extra[i + 1]) return hipErrorInvalidValue;
+            buffer_size = *static_cast<size_t*>(extra[i + 1]);
+        } else {
+            return hipErrorInvalidValue;
+        }
+    }
+    if (!buffer) return hipErrorInvalidValue;
+    std::lock_guard lock(s.mutex);
+    try {
+        auto& ss = stream_state_locked(s, stream);
+        const KernelImage& image = kernel_image_locked(s, reinterpret_cast<const void*>(function), ss.device);
+        std::vector<void*> unpacked;
+        unpacked.reserve(image.explicit_argument_count);
+        const auto* bytes = static_cast<const std::byte*>(buffer);
+        for (const auto& arg : image.arguments) {
+            if (arg.hidden) continue;
+            if (arg.offset >= buffer_size || arg.size > buffer_size - arg.offset)
+                return fail(hipErrorInvalidValue, "native module launch argument buffer is too small");
+            unpacked.push_back(const_cast<std::byte*>(bytes + arg.offset));
+        }
+        return launch_locked(s, reinterpret_cast<const void*>(function), dim3(gx, gy, gz),
+                             dim3(bx, by, bz), unpacked.data(), shared, stream);
+    } catch (const std::exception& e) {
+        return fail_exception(hipErrorUnknown, "native module kernel launch", e);
+    }
+}
+
+} // extern "C"

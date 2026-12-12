@@ -24,6 +24,14 @@ struct LmhPart {
     int32_t i;
 };
 
+// One partial per wave. Each caller owns this storage for the lifetime
+// of its captured graphs and reuses it in stream order.
+inline constexpr int kArgmaxPartials = 128 * 8;
+void launch_logits_argmax(const float* logits, int vocab, LmhPart* parts,
+                          int32_t* out, hipStream_t stream,
+                          const uint8_t* ban_mask = nullptr, float ban_penalty = 0.0f,
+                          const uint32_t* tok_hist = nullptr, float repeat_penalty = 1.0f);
+
 // Grow-only device buffer for fused partials. Pointers stay stable across
 // calls (retired buffers are never freed) so the address may be baked into
 // captured HIP graphs. Call reserve_lmhead_argmax_ws() before any graph

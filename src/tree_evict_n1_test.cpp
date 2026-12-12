@@ -88,6 +88,17 @@ TreeEvictChoice choose(const std::vector<DForkCands>& rows) {
 void compact_env() {
     setenv("UKA_TREE_EVICT_COMPACT", "1", 1);
     unsetenv("UKA_TREE_EVICT_WIDE");
+    unsetenv("UKA_TREE_EVICT_MODE");
+}
+
+void clear_tree_evict_cost_overrides() {
+    unsetenv("UKA_TREE_EVICT_COST_N2");
+    unsetenv("UKA_TREE_EVICT_COST_N3");
+    unsetenv("UKA_TREE_EVICT_COST_N4");
+    unsetenv("UKA_TREE_EVICT_COST_N5");
+    unsetenv("UKA_TREE_EVICT_COST_N6");
+    unsetenv("UKA_TREE_EVICT_COST_N7");
+    unsetenv("UKA_TREE_EVICT_COST_N8");
 }
 
 void test_default_on_envs() {
@@ -125,11 +136,20 @@ void test_candidate_sets() {
     check(verify.size() == 4 && verify[0] == 2,
           "verify precapture budget list excludes N=1");
     const auto nodes4 = uka::tree_evict_nodes(TreeEvictSet::Qwen125BExl3_4bpw);
-    check(nodes4.size() == 5 && nodes4[0] == 1 && nodes4[1] == 2 && nodes4[4] == 8,
-          "4.05bpw EVICT uses the measured N=1/2/4/6/8 candidate set");
+    check(nodes4.size() == 8 && nodes4[0] == 1 && nodes4[1] == 2 && nodes4[2] == 3 &&
+          nodes4[3] == 4 && nodes4[4] == 5 && nodes4[5] == 6 && nodes4[6] == 7 && nodes4[7] == 8,
+          "4.05bpw EVICT uses every measured N=1..8 width by default");
+    setenv("UKA_TREE_EVICT_MODE", "measured", 1);
+    const auto measured_compact = uka::tree_evict_nodes(TreeEvictSet::Qwen125BExl3_4bpw);
+    check(measured_compact.size() == 5 && measured_compact[0] == 1 && measured_compact[1] == 2 &&
+          measured_compact[4] == 8,
+          "measured mode keeps the compact N=1/2/4/6/8 candidate set");
+    unsetenv("UKA_TREE_EVICT_MODE");
 }
 
 void test_n1_cost() {
+    unsetenv("UKA_TREE_EVICT_MODE");
+    clear_tree_evict_cost_overrides();
     const double c0 = uka::tree_evict_round_cost(TreeEvictSet::Compact, 1, 0);
     const double c8k = uka::tree_evict_round_cost(TreeEvictSet::Compact, 1, 8192);
     const double c128k = uka::tree_evict_round_cost(TreeEvictSet::Compact, 1, 131072);
@@ -138,6 +158,39 @@ void test_n1_cost() {
     check(approx(c128k, 1000.0 / 41.82 + 2.5, 1e-12), "N=1 long-context cost reaches measured plain M1 plus draft");
     check(approx(uka::tree_evict_round_cost(TreeEvictSet::Compact, 2, 0),
                  35.652187, 1e-12), "N=2 compact cost lookup unchanged");
+
+    constexpr double measured_defaults[] = {37.961, 44.169, 49.894, 53.938, 57.891, 63.529, 68.575};
+    bool defaults_match = true;
+    for (int nodes = 2; nodes <= 8; ++nodes) {
+        defaults_match &= approx(uka::tree_evict_round_cost(TreeEvictSet::Qwen125BExl3_4bpw, nodes, 0),
+                                 measured_defaults[nodes - 2], 1e-12);
+    }
+    check(defaults_match, "4.05bpw measured-all uses the recalibrated cost table by default");
+    setenv("UKA_TREE_EVICT_COST_N4", "57.25", 1);
+    check(approx(uka::tree_evict_round_cost(TreeEvictSet::Qwen125BExl3_4bpw, 4, 0),
+                 57.25, 1e-12), "explicit N=4 cost override takes precedence over the embedded table");
+    unsetenv("UKA_TREE_EVICT_COST_N4");
+
+    setenv("UKA_TREE_EVICT_MODE", "measured", 1);
+    check(approx(uka::tree_evict_round_cost(TreeEvictSet::Qwen125BExl3_4bpw, 2, 0),
+                 37.961, 1e-12), "measured mode uses the embedded recalibrated table");
+    unsetenv("UKA_TREE_EVICT_MODE");
+
+    setenv("UKA_TREE_EVICT_MODE", "measured-all", 1);
+    setenv("UKA_TREE_EVICT_COST_N2", "40.0", 1);
+    setenv("UKA_TREE_EVICT_COST_N4", "50.0", 1);
+    const auto measured_nodes = uka::tree_evict_nodes(TreeEvictSet::Qwen125BExl3_4bpw);
+    check(measured_nodes.size() == 8 && measured_nodes[2] == 3 && measured_nodes[7] == 8,
+          "measured-all exposes every N=2..8 width plus N=1");
+    check(approx(uka::tree_evict_round_cost(TreeEvictSet::Qwen125BExl3_4bpw, 3, 0),
+                 44.169, 1e-12), "odd-width measured cost uses the embedded recalibrated table");
+    unsetenv("UKA_TREE_EVICT_COST_N2");
+    unsetenv("UKA_TREE_EVICT_COST_N4");
+
+    setenv("UKA_TREE_EVICT_MODE", "off", 1);
+    check(approx(uka::tree_evict_round_cost(TreeEvictSet::Qwen125BExl3_4bpw, 4, 0),
+                 65.287228, 1e-12), "TREE_EVICT_MODE=off restores the context-dependent LUT");
+    unsetenv("UKA_TREE_EVICT_MODE");
 }
 
 void test_low_confidence_selects_n1() {
@@ -173,6 +226,24 @@ void test_opt_in_off_invariance() {
     const auto rows = chain_rows(0.05f, 0.05f);
     const auto choice = choose(rows);
     check(choice.nodes == 2, "ALLOW_N1=0 keeps very low confidence on the N=2 tree");
+}
+
+void test_min_nodes_and_expect_scale() {
+    compact_env();
+    setenv("UKA_TREE_EVICT_ALLOW_N1", "0", 1);
+    const auto medium = chain_rows(0.5f, 0.5f);
+    check(choose(medium).nodes == 4, "medium confidence baseline remains N=4 before minimum-width opt-in");
+    setenv("UKA_TREE_EVICT_MIN_NODES", "6", 1);
+    check(choose(medium).nodes >= 6, "MIN_NODES=6 filters smaller non-fallback verify widths");
+    unsetenv("UKA_TREE_EVICT_MIN_NODES");
+
+    const auto high = chain_rows(0.9f, 0.9f);
+    const auto raw = choose(high);
+    setenv("UKA_TREE_EVICT_EXPECT_SCALE", "0.5", 1);
+    const auto scaled = choose(high);
+    check(approx(scaled.expected, 1.0 + 0.5 * (raw.expected - 1.0), 1e-12),
+          "EXPECT_SCALE scales only the draft-acceptance part of the expectation");
+    unsetenv("UKA_TREE_EVICT_EXPECT_SCALE");
 }
 
 void test_lut_profile_matching() {
@@ -262,6 +333,7 @@ int main() {
     test_low_confidence_selects_n1();
     test_medium_high_confidence_selects_tree();
     test_opt_in_off_invariance();
+    test_min_nodes_and_expect_scale();
     test_lut_profile_matching();
     test_35b_width_and_depth();
     std::printf("tree-evict-n1: all tests passed\n");
