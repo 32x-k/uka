@@ -884,15 +884,15 @@ bool UkaEngine::prefill_mix(const std::vector<int32_t>& tokens, int32_t& next, s
     // Batch only whole aligned groups with no intermediate capture or
     // checkpoint. Short tails and multi-turn boundaries keep their old grid.
     const int bundle = verify_route_capacity();
-    const bool layer_first = bundle > kMixPrefillRows && boundaries.empty() &&
+    const bool layer_first = bundle > kMixPrefillRows &&
         !mtp_.is_loaded() && !dflash2_.is_loaded() && !twx_enabled_ && !kv_int8_ &&
         !std::getenv("UKA_BATCH_SERIAL") && prefill_checkpoint_alignment() == bundle;
     std::vector<int32_t> chunk, unused;
     for (size_t off = 0; off < tokens.size();) {
         const size_t remaining = tokens.size() - off;
-        const bool full = layer_first && cur_pos_ % bundle == 0 && remaining >= size_t(bundle);
-        const size_t count = full ? size_t(bundle) : size_t(boundary_prefill_chunk_rows(
-            cur_pos_, int(remaining), kMixPrefillRows, boundaries, kMixPrefillRows));
+        const size_t count = layer_first
+            ? layer_first_prefill_rows(cur_pos_, int(remaining), kMixPrefillRows, bundle, boundaries)
+            : boundary_prefill_chunk_rows(cur_pos_, int(remaining), kMixPrefillRows, boundaries, kMixPrefillRows);
         chunk.assign(tokens.begin() + off, tokens.begin() + off + count);
         off += count;
         if (!verify_tokens_batch(chunk, unused, err, true, off == tokens.size())) return false;

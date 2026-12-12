@@ -32,11 +32,11 @@ struct MixE2eAccess {
         int32_t pred = -1;
         check(engine.warm_prefill_scratch(err), err);
         check(engine.verify_route_capacity() == 4096, "expected four WMMA chunks");
-        auto run = [&](int width) {
+        auto run = [&](int width, const std::vector<int>* branches = nullptr) {
             engine.reset_state();
             for (int start = 0; start < 4096; start += width) {
                 std::vector<int32_t> chunk(prompt.begin() + start, prompt.begin() + start + width);
-                check(engine.prefill_tokens(chunk, pred, err), err);
+                check(engine.prefill_tokens(chunk, pred, err, nullptr, 0, branches), err);
             }
             check(engine.cur_pos() == 4096, "layer-first prefill position");
             const auto& cfg = engine.model_.config();
@@ -63,6 +63,8 @@ struct MixE2eAccess {
         const auto short_chunks = run(1024);
         const auto bundle = run(4096);
         check(run(4096) == bundle, "default WMMA prefill must repeat bit-exactly");
+        for (const auto& branches : {std::vector<int>{2048}, std::vector<int>{3072}})
+            check(run(4096, &branches) == short_chunks, "chat bundles preserve state at grid boundaries");
         check(short_chunks == bundle, "layer-first logits and state must match separate WMMA chunks");
     }
 

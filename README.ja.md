@@ -96,12 +96,13 @@ Native EXL3 のツリーグラフ再生には、全層で GPU ルーティング
 Native で外部 PLE を使う場合、上のコマンドの先頭を `UKA_MIX_SINGLE_IB=1 ./build/uka-native --backend native` に変更すると、1 トークン分のデコードグラフを 1 回の IB 発行で実行できます。既定は無効です。全体グラフが使える場合に限り適用され、反復ペナルティなどの追加処理はグラフ外で実行されることがあります。`UKA_NATIVE_HCQ=0` を指定すると IB 再生を無効にできます。
 
 MIX1 の Prefill は最大 1024 トークンずつ処理します。固定プレフィックスや会話の分岐点ではチャンクを区切ります。
+WMMA が有効でチャンク長が 32 の倍数なら、GDN は 32 トークン単位の WY 表現を使います。MoE はチェックポイントや会話の境界を越えない範囲で、層ごとに最大 4 個の完全なチャンクをまとめて処理します。
 
 #### 35B の Prefill 設定
 
 | 環境変数 | 既定で有効な処理 |
 |---|---|
-| `UKA_MIX_PF_WMMA` | MIX1 の MAD1・i8 エキスパート、対応する Dense・HC 投影と QSA に FP16 WMMA を使用 |
+| `UKA_MIX_PF_WMMA` | MIX1 の MAD1・i8 エキスパート、対応する Dense・HC 投影、QSA、チャンク単位の GDN に FP16 WMMA を使用 |
 | `UKA_INT8_WMMA_PREFILL` | MIX1 の i8 Dense 投影で活性を量子化し、整数 WMMA を使用 |
 | `UKA_GGUF_PF_STAGE2_WMMA` | GGUF の対応する MoE 第 2 段で WMMA と固定順序の加算を使用 |
 

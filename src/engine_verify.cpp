@@ -530,10 +530,14 @@ void UkaEngine::record_mix_verify_layer(int l, int T, hipStream_t ps, const Sess
                 float_ab ? static_cast<const float*>(lw.ssm_beta.ptr) : nullptr,
                 mixed, H, bias, decay, gate, beta_out, vb_gdn_ctr_,
                 T, gdn_width_, h_k, h_v, eps, true, ps);
-            kernels::launch_gdn_verify_step_norm(state.gdn_state, state.gdn_state,
-                vb_h_, vb_h_ + qk, vb_h_ + 2 * qk, gdn_width_, h_k,
-                gate, beta_out, vb_z_, static_cast<const float*>(lw.ssm_norm.ptr),
-                vb_y_, vb_gdn_ctr_, T, h_v, S, eps, ps, h_v / h_k);
+            const auto* norm = static_cast<const float*>(lw.ssm_norm.ptr);
+            if (!mix_->use_prefill_wmma() ||
+                !kernels::launch_mix_gdn_wy(state.gdn_state, vb_h_, gate, beta_out, vb_z_, norm,
+                                            vb_y_, qkv, T, gdn_width_, h_k, h_v, eps, ps)) {
+                kernels::launch_gdn_verify_step_norm(state.gdn_state, state.gdn_state,
+                    vb_h_, vb_h_ + qk, vb_h_ + 2 * qk, gdn_width_, h_k,
+                    gate, beta_out, vb_z_, norm, vb_y_, vb_gdn_ctr_, T, h_v, S, eps, ps, h_v / h_k);
+            }
         } else {
             // GDN is recurrent. Keep the single-token update and archive the same
             // packed convolution rows used by partial-accept rollback.

@@ -343,6 +343,38 @@ float commit_graph_us(Replay replay, hipStream_t stream) {
 // MIX1 packs Q/K/V, groups contiguous V heads and updates the history in
 // place. Compare long launches with the original short-chunk path, including
 // a second chunk that must consume the first one's final three samples.
+// Two WY tiles with orthogonal keys and unit beta. Each token writes
+// exactly one state coordinate per column. Disjoint key ranges distinguish
+// contiguous MIX1 groups {0,0,1,1} from interleaved groups {0,1,0,1}.
+bool test_mix_wy() {
+    constexpr int T = 64, hk = 2, hv = 4, width = (2 * hk + hv) * S;
+    std::vector<float> packed(T * width), expected(hv * S * S);
+    for (int t = 0; t < T; ++t) {
+        float* row = packed.data() + t * width;
+        for (int k = 0; k < hk; ++k) {
+            const int i = k * S + k * T + t;
+            row[i] = row[hk * S + i] = 1;
+        }
+        for (int h = 0; h < hv; ++h)
+            for (int col = 0; col < S; ++col) {
+                const float value = 1 + h + (col % 8);
+                row[(2 * hk + h) * S + col] = value;
+                expected[(h * S + col) * S + (h / 2) * T + t] = value;
+            }
+    }
+    Dev<float> input(packed), ref(expected), state(expected.size()), scratch(packed.size());
+    Dev<float> zeros(std::vector<float>(T * hv * S, 0)), ones(std::vector<float>(T * hv, 1));
+    Dev<float> y(T * hv * S);
+    HIP_CHECK(hipMemset(state.p, 0, expected.size() * sizeof(float)));
+    auto run = [&](int rows) {
+        return kernels::launch_mix_gdn_wy(state.p, input.p, zeros.p, ones.p, zeros.p, ones.p,
+                                          y.p, scratch.p, rows, width, hk, hv, kEps, nullptr);
+    };
+    if (run(T - 1) || !run(T)) return false;
+    HIP_CHECK(hipDeviceSynchronize());
+    return cmp_dev("MIX1 WY contiguous state", ref, state, expected.size());
+}
+
 bool test_mix(int T, const Inputs& in, hipStream_t st) {
     const size_t tc = size_t(T) * C, th = size_t(T) * HV, tv = size_t(T) * V;
     Dev<float> cr(in.conv0), cf(in.conv0), sr(in.state0), sf(in.state0);
@@ -468,6 +500,7 @@ int main() {
             if (!test_commit(expanded, pooled, commit, stream)) ++g_fail;
     HIP_CHECK(hipStreamDestroy(stream));
     free_inputs(commit);
+    if (!test_mix_wy()) ++g_fail;
     for (int T : {1, 63, 64, 65, 1024, 2048}) {
         Inputs in = gen_inputs(T, rng);
         if (!test_mix(T, in, nullptr)) ++g_fail;

@@ -115,6 +115,12 @@ void launch_gdn_chunk_step_out_norm(
     float eps,
     hipStream_t stream);
 
+// MIX1 prefill only, S=128 and contiguous value-head groups. Returns
+// false without launching if the chunk or QKV workspace cannot fit WY.
+bool launch_mix_gdn_wy(float* state, const float* h, const float* gate, const float* beta,
+                       const float* z, const float* norm, float* y, float* dead_qkv,
+                       int T, int C, int h_k, int h_v, float eps, hipStream_t stream);
+
 // ---- Fused GDN Verify (T <= kMaxVerifyT, S == 128) ----
 // One launch replacing gdn_chunk_conv_silu_par + gdn_chunk_conv_save_state +
 // gdn_chunk_l2_norm + gdn_chunk_alpha_beta_gate + the 4 rollback-snapshot D2D

@@ -25,6 +25,20 @@ inline int boundary_prefill_chunk_rows(int cur_pos, int remaining, int max_rows,
     return std::max(1, target - cur_pos);
 }
 
+// Pool whole MoE chunks only up to the next aligned checkpoint or chat
+// boundary. The recurrent layers still execute the original grid one chunk
+// at a time. Leave partial chunks (including realignment) to the base planner.
+inline int layer_first_prefill_rows(int pos, int remaining, int grid, int alignment,
+                                    std::span<const int> boundaries) {
+    if (pos % grid == 0) {
+        int limit = std::min(remaining, alignment - pos % alignment);
+        for (int b : boundaries)
+            if (b > pos) limit = std::min(limit, b - pos);
+        if (limit >= grid) return limit / grid * grid;
+    }
+    return boundary_prefill_chunk_rows(pos, remaining, grid, boundaries, grid);
+}
+
 // The last branch point strictly inside (begin, end). For a chat prompt this is
 // the final generation header when a suffix (for example the thinking-off
 // `<think>\n\n</think>\n\n` block) follows it; the next turn re-renders the

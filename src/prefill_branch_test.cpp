@@ -289,6 +289,15 @@ void test_multiturn_reuse(bool thinking_off) {
 int main() {
     test_render_branch_points();
     test_chunk_planner();
+    const std::vector<int> points{7300, 17, 3200};
+    auto plan = [&](int pos, int remaining) {
+        return uka::layer_first_prefill_rows(pos, remaining, 1024, 4096, points);
+    };
+    check(plan(0, 8192) == 17 && plan(17, 8175) == 1007, "split and realign");
+    check(plan(1024, 7168) == 2048 && plan(3072, 5120) == 128, "stop before branch");
+    check(plan(4096, 4096) == 3072 && plan(4096, 2024) == 1024, "pool only whole chunks");
+    check(uka::layer_first_prefill_rows(1024, 8192, 1024, 4096, {}) == 3072,
+          "never skip an aligned checkpoint");
     test_multiturn_reuse(true);
     test_multiturn_reuse(false);
     std::printf("prefill branch test: %d checks passed\n", passed_checks);

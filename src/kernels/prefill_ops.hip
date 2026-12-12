@@ -1152,6 +1152,7 @@ __device__ __forceinline__ int gdn_wmma_row(int lane, int r) {
 // Computes G_cum, A^{-1}, W = A^{-1}@(beta*exp(G)*K), U = A^{-1}@(beta*V), and M_intra = lower(Q@K^T * exp(G[r]-G[c]))
 // using WMMA Tensor Cores!
 // Grid: (h_v, n_chunks), Block: (128 = 4 waves)
+template<bool ContiguousHeads>
 __global__ void gdn_wy_prepare_kernel(
     const float* __restrict__ h_all, // [T_sub, C]
     const float* __restrict__ gate,  // [T_sub, h_v]
@@ -1170,7 +1171,7 @@ __global__ void gdn_wy_prepare_kernel(
     const int lane = tid & 31;    // 0..31
     const int wm   = wave >> 1;   // 0 or 1
     const int wn   = wave & 1;    // 0 or 1
-    const int qh   = head % h_k;
+    const int qh   = ContiguousHeads ? head / (h_v / h_k) : head % h_k;
     const int qk   = S * h_k;
     const int t0   = ch * BT;
     const float inv_sqrt_s = rsqrtf(float(S));
@@ -1321,6 +1322,7 @@ __global__ void gdn_wy_prepare_kernel(
 // Stage 2 of 2-Stage WY Chunkwise GDN (BT = 32, S = 128):
 // Pure WMMA recurrent state sweep! Total LDS = 20 KB -> 3 workgroups/WGP!
 // Grid: (h_v, 4), Block: (128 = 4 waves).
+template<bool ContiguousHeads>
 __global__ void gdn_wy_sweep_kernel(
     float* __restrict__ state,
     const float* __restrict__ h_all, // [T_sub, C]
@@ -1339,7 +1341,7 @@ __global__ void gdn_wy_sweep_kernel(
     const int lane = tid & 31;
     const int wm   = wave >> 1;
     const int wn   = wave & 1;
-    const int qh   = head % h_k;
+    const int qh   = ContiguousHeads ? head / (h_v / h_k) : head % h_k;
     const int qk   = S * h_k;
     const float inv_sqrt_s = rsqrtf(float(S));
 
@@ -3724,6 +3726,30 @@ struct GdnWyScratch {
 GdnWyScratch g_gdn_wy_scratch;
 } // namespace
 
+bool launch_mix_gdn_wy(float* state, const float* h, const float* gate, const float* beta,
+                       const float* z, const float* norm, float* y, float* dead_qkv,
+                       int T, int C, int h_k, int h_v, float eps, hipStream_t stream) {
+    constexpr int S = 128, BT = 32;
+    if (T < BT || T % BT) return false;
+    // Prep consumed QKV on this stream. Reuse its T*C floats for W, U,
+    // M and FP32 cumulative log gates, with no per-process shared scratch.
+    const size_t rows = size_t(T) * h_v;
+    if (rows * ((2 * S + BT) * sizeof(__half) + sizeof(float)) > size_t(T) * C * sizeof(float))
+        return false;
+    auto* w = reinterpret_cast<__half*>(dead_qkv);
+    auto* u = w + rows * S;
+    auto* m = u + rows * S;
+    auto* g = reinterpret_cast<float*>(m + rows * BT);
+    const int chunks = T / BT;
+    hipLaunchKernelGGL(gdn_wy_prepare_kernel<true>, dim3(h_v, chunks), dim3(128), 0, stream,
+                       h, gate, beta, w, u, m, g, chunks, C, h_k, h_v);
+    hipLaunchKernelGGL(gdn_wy_sweep_kernel<true>, dim3(h_v, 4), dim3(128), 0, stream,
+                       state, h, w, u, m, g, y, chunks, C, h_k, h_v);
+    hipLaunchKernelGGL(gdn_chunk_out_norm_sigmoid_kernel, dim3(h_v, T), dim3(32), 0, stream,
+                       y, z, norm, T, h_v, S, eps);
+    return true;
+}
+
 void launch_gdn_chunk_step_out_norm(const float* state_in, float* state_out, const float* h_all, const float* gate, const float* beta, const float* z, const float* ssm_norm, float* y_out, int T, int C, int h_k, int h_v, int S, float eps, hipStream_t stream) {
     static const bool use_wy = (std::getenv("UKA_NO_GDN_WY") == nullptr);
     int max_sub = 64; // 2048 tokens/sub-batch -> 54.4 MiB scratch, 1 single S load/store per 2K chunk!
@@ -3751,11 +3777,11 @@ void launch_gdn_chunk_step_out_norm(const float* state_in, float* state_out, con
             const float* b_sub = beta  + static_cast<size_t>(t_off) * h_v;
             float*       y_sub = y_out + static_cast<size_t>(t_off) * h_v * S;
 
-            hipLaunchKernelGGL(gdn_wy_prepare_kernel, dim3(h_v, n_ch), dim3(128), 0, stream,
+            hipLaunchKernelGGL(gdn_wy_prepare_kernel<false>, dim3(h_v, n_ch), dim3(128), 0, stream,
                                h_sub, g_sub, b_sub,
                                g_gdn_wy_scratch.d_W, g_gdn_wy_scratch.d_U, g_gdn_wy_scratch.d_M, g_gdn_wy_scratch.d_G,
                                n_ch, C, h_k, h_v);
-            hipLaunchKernelGGL(gdn_wy_sweep_kernel, dim3(h_v, 4), dim3(128), 0, stream,
+            hipLaunchKernelGGL(gdn_wy_sweep_kernel<false>, dim3(h_v, 4), dim3(128), 0, stream,
                                state_out, h_sub,
                                g_gdn_wy_scratch.d_W, g_gdn_wy_scratch.d_U, g_gdn_wy_scratch.d_M, g_gdn_wy_scratch.d_G,
                                y_sub, n_ch, C, h_k, h_v);
