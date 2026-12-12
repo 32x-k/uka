@@ -22,6 +22,7 @@
     1. **Self-determinism**: 256/256 exact repeatability across identical runs (no non-deterministic `atomicAdd` reductions).
     2. **Distribution fidelity**: ΔPPL ≤ +0.3% and mean KL divergence ≤ 0.02 nat vs. the scalar reference.
     3. **Long-context accuracy**: 0 pp degradation on 16K NIAH.
+    - Also report the legacy `strict_lossless` parity vs. the scalar reference (e.g., `X/256` exact match and first divergence index) as an informational metric alongside the new gate verdict.
 
 ## 4. Verification Commands
 - Pi cache observer smoke test (Node >= 22.19; uses a local Pi TUI stub and needs no Pi installation, server, or network service):
