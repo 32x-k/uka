@@ -50,7 +50,11 @@ inline constexpr uint64_t fnv1a64(std::span<const uint32_t> words) {
   return hash;
 }
 
-constexpr size_t align_up(size_t value, size_t alignment) {
+// HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_KERNARG_SEGMENT_ALIGNMENT imposes
+// a 16-byte floor even when the HSACO only declares 8-byte arguments.
+// LLVM can fold kernarg + 8 into kernarg | 8 (MIX1 multi-projection).
+constexpr size_t align_kernarg(size_t value, size_t declared_alignment) {
+  const size_t alignment = std::max<size_t>(16, declared_alignment);
   return (value + alignment - 1) & ~(alignment - 1);
 }
 
@@ -71,7 +75,7 @@ public:
           !std::has_single_bit(step.kernarg_alignment) ||
           step.kernarg_alignment > kernarg_page_bytes)
         throw std::invalid_argument("invalid HCQ kernarg layout");
-      kernarg_cursor = align_up(kernarg_cursor, step.kernarg_alignment);
+      kernarg_cursor = align_kernarg(kernarg_cursor, step.kernarg_alignment);
       if (kernarg_cursor > max_kernarg_bytes ||
           step.kernarg_bytes > max_kernarg_bytes - kernarg_cursor)
         throw std::invalid_argument("HCQ kernarg capacity exceeded");

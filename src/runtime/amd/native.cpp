@@ -849,10 +849,6 @@ struct NativeQueue::Impl {
     batch_last_fence = 0;
   }
 
-  static size_t align_offset(size_t value, uint32_t alignment) {
-    return (value + alignment - 1) & ~size_t(alignment - 1);
-  }
-
   void append_batch(const KernelImage &kernel, std::span<const std::byte> arguments,
                     uint64_t entry_point, abi::Dimensions groups,
                     abi::Dimensions threads, uint32_t lds_bytes, uint64_t fence,
@@ -866,8 +862,8 @@ struct NativeQueue::Impl {
         auto *begin = reinterpret_cast<uint32_t *>(slots[batch_slot].ib->va);
         const size_t capacity = slots[batch_slot].ib->size() / sizeof(uint32_t);
         const size_t used = size_t(batch_end - begin);
-        const size_t kernarg_offset = align_offset(batch_kernarg_used,
-                                                   kernel.kernarg_alignment);
+        const size_t kernarg_offset =
+            hcq::align_kernarg(batch_kernarg_used, kernel.kernarg_alignment);
         const size_t execution_dwords = 48;
         const bool fits = batch_count < batch_kernel_limit &&
             used + execution_dwords + completion_dwords <= capacity &&
@@ -885,8 +881,8 @@ struct NativeQueue::Impl {
         batch_last_fence = 0;
       }
     }
-    const size_t kernarg_offset = align_offset(batch_kernarg_used,
-                                               kernel.kernarg_alignment);
+    const size_t kernarg_offset =
+        hcq::align_kernarg(batch_kernarg_used, kernel.kernarg_alignment);
     const uint64_t kernarg_va = slots[batch_slot].kernarg->va + kernarg_offset;
     auto *kernarg = reinterpret_cast<std::byte *>(slots[batch_slot].kernarg->va) +
                     kernarg_offset;

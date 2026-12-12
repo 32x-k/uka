@@ -181,6 +181,20 @@ void test_template(uint32_t arch) {
   require(rejected, "HCQ grid patch accepted a zero dimension");
 }
 
+void test_kernarg_alignment() {
+  auto steps = test_steps();
+  // FWHT followed by MIX1 multi-projection. Its by-value descriptor at
+  // byte 8 can be addressed using base | 8 by the compiled shader.
+  steps[0].kernarg_bytes = 24;
+  steps[1].kernarg_bytes = 104;
+  steps[1].kernarg_alignment = 8;
+  steps[2].kernarg_alignment = 4;
+  hcq::TemplateImage image(120001, steps);
+  require(image.kernarg_offset(1) == 32 && image.kernarg_offset(2) == 144 &&
+              image.kernarg_offset(3) == 192,
+          "kernarg packing must respect the HSA minimum and stricter alignments");
+}
+
 void test_long_chain() {
   for (size_t n : {255u, 256u, 257u, 1358u}) {
     std::vector<hcq::TemplateStep> steps(n, test_step(0));
@@ -233,6 +247,7 @@ void test_architecture_templates() {
 
 int main() try {
   test_generation_slots();
+  test_kernarg_alignment();
   test_long_chain();
   test_template(110501);
   test_template(120001);
