@@ -612,7 +612,7 @@ void UkaEngine::rebuild_mix_token_graph(hipStream_t ps) {
         const bool native_backend = rt_.primary().name.find("native KFD") != std::string::npos;
         bool ple_xfer_graph = native_backend && !model_.config().disable_ple;
         const char* d3 = std::getenv("UKA_MIX_SINGLE_IB");
-        const bool single = ple_xfer_graph && uka_native_fixed_ib && d3 && std::strcmp(d3, "1") == 0;
+        const bool single = ple_xfer_graph && uka_native_fixed_ib && (!d3 || std::strcmp(d3, "0") != 0);
         if (!single && ple_xfer_graph && !ev_ple_ready_)
             ple_xfer_graph = hipEventCreateWithFlags(&ev_ple_ready_, hipEventDisableTiming) == hipSuccess;
         if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) == hipSuccess) {

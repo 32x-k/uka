@@ -103,7 +103,7 @@ Native EXL3 tree replay requires GPU routing on every layer. With `UKA_EXL3_TREE
 
 This example uses a 4096-token context, FP16 KV and all experts on the R9700. Omitting `--ple` disables PLE. For tree decoding with a compatible DFlash2 checkpoint, add `--dflash2 /path/to/dflash2 --tree-spec 8`.
 
-With external PLE, replace `./build/uka` with `UKA_MIX_SINGLE_IB=1 ./build/uka-native --backend native` to submit the single-token decode graph in one indirect buffer (IB). This opt-in requires a complete graph. Extra operations such as repetition penalties may run outside the graph. Set `UKA_NATIVE_HCQ=0` to disable IB replay.
+With external PLE on the native backend, single-token decode graphs are submitted in one indirect buffer (IB) by default (set `UKA_MIX_SINGLE_IB=0` to disable). This requires a complete graph; extra operations such as repetition penalties may run outside the graph. Set `UKA_NATIVE_HCQ=0` to disable IB replay.
 
 MIX1 prefill uses chunks of up to 1024 tokens, splitting at fixed prefixes and conversation branches.
 With WMMA enabled, GDN uses 32-token WY tiles for chunks divisible by 32. The MoE stage can group up to four full chunks per layer without crossing a checkpoint or conversation boundary.
