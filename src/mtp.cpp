@@ -1,4 +1,6 @@
 #include "uka/mtp.hpp"
+#include "uka/env_flags.hpp"
+#include "mtp_q4.hpp"
 #include "uka/lmhead_fused.hpp"
 #include "uka/native_mtp.hpp"
 #include "uka/qwen4_kernels.hpp"
@@ -8,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <immintrin.h>
 #include <sys/mman.h>
@@ -114,14 +117,25 @@ bool MtpDrafter::upload_mtp_tensor(const GgufModel& m, const std::string& name, 
     return true;
 }
 
-bool MtpDrafter::upload_weight(const GgufModel& m, const std::string& name, Weight& dst, bool add_one_f32, std::string& err) {
+bool MtpDrafter::upload_weight(const GgufModel& m, const std::string& name, Weight& dst, bool add_one_f32, std::string& err, bool q4) {
     const GgufTensor* t = m.find(name);
     if (!t) {
         err = "embedded MTP missing tensor: " + name;
         return false;
     }
+    std::vector<uint8_t> packed;
+    if (q4) {
+        const size_t blocks = t->nbytes / sizeof(BlockQ8_0);
+        packed.resize(blocks * sizeof(mtp_q4::Block));
+        if (t->type != TensorType::Q8_0 || t->nbytes % sizeof(BlockQ8_0) ||
+            !mtp_q4::pack(static_cast<const uint8_t*>(t->ptr), packed.data(), blocks)) {
+            err = "cannot convert MTP tensor to Q4_0: " + name;
+            return false;
+        }
+    }
+    const size_t bytes = q4 ? packed.size() : t->nbytes;
     void* p = nullptr;
-    hipError_t st = hipMalloc(&p, t->nbytes);
+    hipError_t st = hipMalloc(&p, bytes);
     if (st != hipSuccess) {
         err = "embedded MTP hipMalloc failed for " + name + ": " + hipGetErrorString(st);
         return false;
@@ -133,7 +147,7 @@ bool MtpDrafter::upload_weight(const GgufModel& m, const std::string& name, Weig
         for (size_t i = 0; i < n; ++i) tmp[i] = src[i] + 1.0f;
         st = hipMemcpy(p, tmp.data(), t->nbytes, hipMemcpyHostToDevice);
     } else {
-        st = hipMemcpy(p, t->ptr, t->nbytes, hipMemcpyHostToDevice);
+        st = hipMemcpy(p, q4 ? packed.data() : t->ptr, bytes, hipMemcpyHostToDevice);
     }
     if (st != hipSuccess) {
         hipFree(p);
@@ -141,8 +155,8 @@ bool MtpDrafter::upload_weight(const GgufModel& m, const std::string& name, Weig
         return false;
     }
     dst.ptr = p;
-    dst.type = t->type;
-    dst.nbytes = t->nbytes;
+    dst.type = q4 ? TensorType::Q4_0 : t->type;
+    dst.nbytes = bytes;
     vram_allocs_.push_back(p);
     return true;
 }
@@ -167,6 +181,20 @@ bool MtpDrafter::load_embedded_nextn(const GgufModel& m, const std::string& gguf
 
     const uint32_t l = mc.block_count;
     const std::string p = "blk." + std::to_string(l) + ".";
+    // MIX1 hooks share the target embedding and verifier head. Only repack
+    // the private draft experts, and only as a complete Q8_0 triple.
+    const char* mode = std::getenv("UKA_MTP_Q4");
+    const auto* head = m.find("output.weight");
+    const bool default_q4 = mc.embedding_length == 2048 && mc.expert_ffn_length == 512 &&
+                            mc.expert_count == 256 && mc.expert_used_count == 8 &&
+                            head && head->type == TensorType::Q8_0 &&
+                            !env_flag_default_off(std::getenv("UKA_MTP_FULL_VOCAB"));
+    bool q4 = hooks_ && (mode ? std::strcmp(mode, "1") == 0 : default_q4) &&
+              mc.embedding_length % 32 == 0 && mc.expert_ffn_length % 32 == 0;
+    for (const char* suffix : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"}) {
+        const auto* t = m.find(p + suffix);
+        q4 = q4 && t && t->type == TensorType::Q8_0;
+    }
     if (!upload_weight(m, p + "nextn.eh_proj.weight",      nw_eh_proj_,      false, err) ||
         !upload_weight(m, p + "nextn.enorm.weight",        nw_enorm_,        false, err) ||
         !upload_weight(m, p + "nextn.hnorm.weight",        nw_hnorm_,        false, err) ||
@@ -194,9 +222,9 @@ bool MtpDrafter::load_embedded_nextn(const GgufModel& m, const std::string& gguf
         !upload_weight(m, p + "ffn_gate_shexp.weight",     nw_sh_gate_,      false, err) ||
         !upload_weight(m, p + "ffn_up_shexp.weight",       nw_sh_up_,        false, err) ||
         !upload_weight(m, p + "ffn_down_shexp.weight",     nw_sh_down_,      false, err) ||
-        !upload_weight(m, p + "ffn_gate_exps.weight",      nw_exp_gate_,     false, err) ||
-        !upload_weight(m, p + "ffn_up_exps.weight",        nw_exp_up_,       false, err) ||
-        !upload_weight(m, p + "ffn_down_exps.weight",      nw_exp_down_,     false, err)) {
+        !upload_weight(m, p + "ffn_gate_exps.weight",      nw_exp_gate_,     false, err, q4) ||
+        !upload_weight(m, p + "ffn_up_exps.weight",        nw_exp_up_,       false, err, q4) ||
+        !upload_weight(m, p + "ffn_down_exps.weight",      nw_exp_down_,     false, err, q4)) {
         return false;
     }
 
@@ -215,14 +243,14 @@ bool MtpDrafter::load_embedded_nextn(const GgufModel& m, const std::string& gguf
             return false;
         }
     }
-    if (nw_exp_gate_.type != nw_exp_up_.type ||
+    if (!q4 && (nw_exp_gate_.type != nw_exp_up_.type ||
         !(nw_exp_gate_.type == TensorType::Q4_K || nw_exp_gate_.type == TensorType::Q5_K ||
           nw_exp_gate_.type == TensorType::Q6_K || nw_exp_gate_.type == TensorType::IQ4_XS ||
-          nw_exp_gate_.type == TensorType::Q8_0)) {
+          nw_exp_gate_.type == TensorType::Q8_0))) {
         err = "embedded MTP routed gate/up quantization must be a supported matching pair";
         return false;
     }
-    if (!(nw_exp_down_.type == TensorType::Q4_K || nw_exp_down_.type == TensorType::Q5_K ||
+    if (!q4 && !(nw_exp_down_.type == TensorType::Q4_K || nw_exp_down_.type == TensorType::Q5_K ||
           nw_exp_down_.type == TensorType::Q6_K || nw_exp_down_.type == TensorType::IQ4_XS ||
           nw_exp_down_.type == TensorType::Q5_1 || nw_exp_down_.type == TensorType::Q8_0)) {
         err = "embedded MTP routed down quantization is unsupported";
@@ -234,6 +262,8 @@ bool MtpDrafter::load_embedded_nextn(const GgufModel& m, const std::string& gguf
     nw_exp_gate_stride_ = tensor_nbytes(nw_exp_gate_.type, H, FFN);
     nw_exp_up_stride_   = tensor_nbytes(nw_exp_up_.type,   H, FFN);
     nw_exp_down_stride_ = tensor_nbytes(nw_exp_down_.type, FFN, H);
+    if (q4) std::fprintf(stderr, "[uka-mtp] Q4_0 routed experts %.1f MiB\n",
+                         (nw_exp_gate_.nbytes + nw_exp_up_.nbytes + nw_exp_down_.nbytes) / 1048576.0);
     embedded_nextn_ = true;
     std::fprintf(stderr, "[uka-mtp] Embedded NextN blk.%u: H=%u hc=%u experts=%u/%u logical tensors %.2f MiB%s\n",
                  audit.layer, audit.hidden, audit.hc_streams, audit.experts_per_token, audit.experts,
@@ -521,14 +551,20 @@ void MtpDrafter::record_step_native(bool full, hipStream_t ps) {
     kernels::launch_gemv(nw_sh_down_.type, nw_sh_down_.ptr, d_sh_g_, d_sh_out_, H, FFN, ps);
     kernels::launch_shared_gate_scale(d_mixed_, static_cast<const float*>(nw_sh_gate_inp_.ptr), d_sh_out_, H, ps);
 
-    kernels::launch_quantize_q8_1(d_mixed_, d_xq8_, H, ps);
-    kernels::launch_f32_to_fp16(d_mixed_, d_xfp16_, H, ps);
-    kernels::launch_fused_experts_r9700_device(
-        nw_exp_gate_.type, nw_exp_up_.type, nw_exp_down_.type,
-        nw_exp_gate_.ptr, nw_exp_up_.ptr, nw_exp_down_.ptr,
-        nw_exp_gate_stride_, nw_exp_up_stride_, nw_exp_down_stride_,
-        d_hot_identity_, d_rids_, d_rw_, d_xq8_, d_xfp16_,
-        d_inter_, d_hot_out16_, H, FFN, k_used, ps, 1, n_exp);
+    if (nw_exp_gate_.type == TensorType::Q4_0) {
+        kernels::launch_mtp_moe_q4(nw_exp_gate_.ptr, nw_exp_up_.ptr, nw_exp_down_.ptr,
+                                   d_mixed_, d_rids_, d_rw_, d_inter_, d_hot_out16_,
+                                   H, FFN, k_used, n_exp, ps);
+    } else {
+        kernels::launch_quantize_q8_1(d_mixed_, d_xq8_, H, ps);
+        kernels::launch_f32_to_fp16(d_mixed_, d_xfp16_, H, ps);
+        kernels::launch_fused_experts_r9700_device(
+            nw_exp_gate_.type, nw_exp_up_.type, nw_exp_down_.type,
+            nw_exp_gate_.ptr, nw_exp_up_.ptr, nw_exp_down_.ptr,
+            nw_exp_gate_stride_, nw_exp_up_stride_, nw_exp_down_stride_,
+            d_hot_identity_, d_rids_, d_rw_, d_xq8_, d_xfp16_,
+            d_inter_, d_hot_out16_, H, FFN, k_used, ps, 1, n_exp);
+    }
     kernels::launch_moe_combine_and_gr_write(d_sh_out_, d_hot_out16_, nullptr,
                                              true, false, d_inj_, d_R_, H, hc, ps);
 
@@ -545,7 +581,10 @@ void MtpDrafter::record_step_native(bool full, hipStream_t ps) {
         // Row index lands in d_pinned_[2]; step() maps it to a token on host.
         // The ban mask is token-indexed, so it cannot apply to row indices;
         // banned drafts are rejected by the (masked) verifier as usual.
-        kernels::launch_gemv(gathered_type_, gathered_head_, d_mixed_, d_logits_, gathered_rows_, H, ps);
+        if (gathered_type_ == TensorType::Q4_0)
+            kernels::launch_mtp_head_q4(gathered_head_, d_mixed_, d_logits_, gathered_rows_, H, ps);
+        else
+            kernels::launch_gemv(gathered_type_, gathered_head_, d_mixed_, d_logits_, gathered_rows_, H, ps);
         kernels::launch_logits_argmax(d_logits_, gathered_rows_, d_argmax_parts_, d_pinned_ + 2, ps, nullptr, 0.0f);
         record_draft_prob(gathered_rows_, ps);
         return;
@@ -676,11 +715,20 @@ bool MtpDrafter::gather_draft_head(const std::vector<uint32_t>& token_ids, std::
         err = "drafter GGUF has no usable Q8_0/BF16/F32 output.weight for the gathered head";
         return false;
     }
+    const bool q4 = nw_exp_gate_.type == TensorType::Q4_0 && t->type == TensorType::Q8_0;
+    const auto type = q4 ? TensorType::Q4_0 : t->type;
     const size_t row_bytes = tensor_nbytes(t->type, H, 1);
-    std::vector<uint8_t> packed(size_t(n) * row_bytes);
-    const auto* src = static_cast<const uint8_t*>(t->ptr);
-    for (int r = 0; r < n; ++r)
-        std::memcpy(packed.data() + size_t(r) * row_bytes, src + size_t(token_ids[r]) * row_bytes, row_bytes);
+    const size_t stride = tensor_nbytes(type, H, 1);
+    std::vector<uint8_t> packed(size_t(n) * stride);
+    for (int r = 0; r < n; ++r) {
+        auto* dst = packed.data() + size_t(r) * stride;
+        const auto* src = static_cast<const uint8_t*>(t->ptr) + size_t(token_ids[r]) * row_bytes;
+        if (!q4) std::memcpy(dst, src, row_bytes);
+        else if (!mtp_q4::pack(src, dst, H / 32)) {
+            err = "cannot convert gathered MTP head to Q4_0";
+            return false;
+        }
+    }
     hipSetDevice(primary_dev_id_);
     void* dev = nullptr;
     if (hipMalloc(&dev, packed.size()) != hipSuccess ||
@@ -691,7 +739,7 @@ bool MtpDrafter::gather_draft_head(const std::vector<uint32_t>& token_ids, std::
     }
     vram_allocs_.push_back(dev);
     gathered_head_ = dev;
-    gathered_type_ = t->type;
+    gathered_type_ = type;
     gathered_rows_ = n;
     gathered_ids_.assign(token_ids.begin(), token_ids.end());
     hipStream_t tmp_s = nullptr;
@@ -710,7 +758,7 @@ bool MtpDrafter::gather_draft_head(const std::vector<uint32_t>& token_ids, std::
         return false;
     }
     std::fprintf(stderr, "[uka-mtp] Gathered draft head: %d/%d rows (%.1f MiB %s)\n",
-                 n, vocab_size_, packed.size() / 1048576.0, quant_spec(t->type).name);
+                 n, vocab_size_, packed.size() / 1048576.0, quant_spec(type).name);
     return true;
 }
 

@@ -29,6 +29,7 @@ uka は **AMD Strix Halo（`gfx1151` UMA）** および **RDNA 4（`gfx1201`）*
 - **Dual-GPU 全層 HIP Graph（Plain M=1）**：ホスト同期を 49 → 1 回/tok、GraphLaunch を 193 → 2 回/tok へ削減し、Plain Decode で 45+ tok/s を達成します。
 - **DForkTree + EVICT 適応ツリー** は静的な参照表と現在の信頼度からツリーの大きさを選びます。候補はモデルと設定により異なります。`UKA_TREE_SEQUOIA=1` で Sequoia を有効にできます。
 - **MTP（`--mtp`）と DFlash2（`--dflash2`）**：100% R9700 常駐・HIP Graph 化の厳密ロスレス MTP と、外部の並列ブロック拡散ドラフターチェックポイント（重み非同梱）に対応する DFlash2 実行経路（75 カーネル HIP Graph・オプションのサブセット語彙ロード・適応 Burst-15 検証 `T ∈ {2,3,4,6,8,12,16}`）を備えます。
+  - MIX1 35B で外部 Q8_0 NextN を使う場合、既定でルーティング対象の専門家重みとドラフト用の出力ヘッドをロード時に Q4_0 に変換します。出力ヘッドが 131,072 行の場合は 512 MiB 節約できます。`UKA_MTP_Q4=0` で従来の Q8_0 に戻せます。検証側の重みは変わりません。
 - **16K Prefill 高速化と RDNA 4 / RDNA 3.5 カーネル**：2-Stage WMMA Chunkwise WY GDN、`64×64` Grouped MoE WMMA、ベクトル化 FlashAttention-2 に加え、gfx1151 8060S cold MoE 最適化（+28.1%）、UMA 1 回転送（+4.35%）、R9700 FP8 Dense 64 行重み再利用（+13.9%）、R9700 MoE 重み再利用（+0.9%）を実装。
 - **QSA Indexer Wave32 Shuffle と GDN Decode Fuse**：Wave32 Shuffle で Decode Top-K を -40.8%、32K Plain Decode を +3.6% 高速化し、`UKA_GDN_DECODE_FUSE=1 UKA_GDN_DECODE_FUSE_IO=1` に対応。
 - **EXL3 既定最適化**：`UKA_PF_GEMM_V5`, `UKA_GDN_DECODE_FUSE_IO`, `UKA_TREE_EVICT`, `UKA_TREE_EVICT_COMPACT`, `UKA_TREE_EVICT_ALLOW_N1`, `UKA_TREE_SELECTOR`, `UKA_RDNA4_NT_WEIGHTS`, `UKA_RDNA4_NT_QSA_KV`, `UKA_PF_CASCADE_CHUNKS=2`（`0|1|off|false` で無効化可）。

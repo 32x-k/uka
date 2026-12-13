@@ -5287,6 +5287,75 @@ __global__ void qsa_twx_tile_scores_kernel(const __half* __restrict__ query,
 
 __device__ __forceinline__ void bitonic_sort_i32_asc(int32_t* s, int n, int tid);
 
+// Decode breaks equal scores by wave, then bit-reversed lane (the XOR
+// reduction starts at offset 16), then the lane's ascending scan index.
+__device__ __forceinline__ unsigned decode_tie_order(unsigned i) {
+    return ((i & 224u) << 8) | ((__builtin_bitreverse32(i) >> 27) << 8) | (i >> 8);
+}
+
+// Each wave ranks one item at a time. The compacted array can arrive in
+// any order because both the score and the original tie order are compared.
+__device__ __forceinline__ void rank_decode_tiles(
+    const float* scores, const int* indices, int size, int count, int* selected) {
+    const int lane = threadIdx.x % 32;
+    for (int i = threadIdx.x / 32; i < size; i += 8) {
+        const int id = indices ? indices[i] : i;
+        const float score = scores[id];
+        const unsigned order = decode_tie_order(id);
+        int rank = 0;
+        for (int j = lane; j < size; j += 32) {
+            const int other = indices ? indices[j] : j;
+            const float value = scores[other];
+            rank += value > score || (value == score && decode_tie_order(other) < order);
+        }
+        #pragma unroll
+        for (int delta = 16; delta; delta >>= 1) rank += __shfl_xor(rank, delta, 32);
+        if (!lane && rank < count) selected[rank] = id;
+    }
+}
+
+// TWX scores are nonnegative. Find a prefix of the IEEE bits that keeps
+// all top candidates and at most 256 items, refining only the cutoff bin.
+// Fall back to the original reduction if a large tie straddles the cutoff.
+__device__ __forceinline__ bool compact_decode_tiles(
+    const float* scores, int size, int count, int* selected) {
+    __shared__ int hist[8][32], indices[256], used;
+    const int tid = threadIdx.x, lane = tid % 32;
+    unsigned cutoff = 0;
+    int keep = size;
+    #pragma unroll 1
+    for (int shift = 30; shift >= 0 && keep > 256; shift -= 5) {
+        hist[tid / 32][lane] = 0;
+        __syncthreads();
+        for (int i = tid; i < size; i += 256) {
+            unsigned bits = __float_as_uint(scores[i]);
+            if (bits >= cutoff) atomicAdd(&hist[tid / 32][min(31u, (bits - cutoff) >> shift)], 1);
+        }
+        __syncthreads();
+        int bin = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) bin += hist[w][lane];
+        int suffix = bin;
+        #pragma unroll
+        for (int d = 1; d < 32; d *= 2) {
+            int v = __shfl_down(suffix, d, 32);
+            if (lane + d < 32) suffix += v;
+        }
+        const int digit = __builtin_ctz(unsigned(__ballot(suffix >= count && suffix - bin < count)));
+        cutoff += unsigned(digit) << shift;
+        keep = __shfl(suffix, digit, 32);
+        __syncthreads();
+    }
+    if (keep > 256) return false;
+    if (!tid) used = 0;
+    __syncthreads();
+    for (int i = tid; i < size; i += 256)
+        if (__float_as_uint(scores[i]) >= cutoff) indices[atomicAdd(&used, 1)] = i;
+    __syncthreads();
+    rank_decode_tiles(scores, indices, keep, count, selected);
+    return true;
+}
+
 // Select the compressed-score candidate tiles for Twindex stage two. Unlike the
 // final sparse tile list this is a compact middle-only list (capacity 256).
 // Tile granularity is deliberate: this engine's sparse attention budget is
@@ -5307,6 +5376,16 @@ __global__ void qsa_twx_select_candidates_kernel(float* __restrict__ scores,
     extern __shared__ float local_scores[];
     if (end <= 8192) {
         for (int i = 8 + threadIdx.x; i < end; i += blockDim.x) local_scores[i] = scores[i];
+        if constexpr (!Prefill) {
+            if (!pos_ptr) {
+                __syncthreads();
+                if (compact_decode_tiles(local_scores + 8, end - 8, cand_count, sel)) {
+                    __syncthreads();
+                    if (int(threadIdx.x) < cand_count) candidates[threadIdx.x] = 8 + sel[threadIdx.x];
+                    return;
+                }
+            }
+        }
         qsa_select_tiles_wave32<Prefill>(local_scores, 8, end, cand_count, -1.0f, sel);
     } else {
         qsa_select_tiles_wave32<Prefill>(scores, 8, end, cand_count, -1.0f, sel);
@@ -5359,7 +5438,14 @@ __global__ void qsa_twx_select_final_kernel(float* __restrict__ exact_scores,
     if (tid < 8) ids[tid] = tid;
     if (tid < 32) ids[8 + top_k + tid] = n_tiles - 32 + tid;
     __shared__ int32_t sel[kMaxSparseTiles];
-    qsa_select_tiles_wave32<Prefill>(exact_scores, 0, cand_count, top_k, -1e30f, sel);
+    if (!Prefill && !pos_ptr && top_k <= cand_count && cand_count <= 256) {
+        __shared__ float local[256];
+        if (tid < cand_count) local[tid] = exact_scores[tid];
+        __syncthreads();
+        rank_decode_tiles(local, nullptr, cand_count, top_k, sel);
+    } else {
+        qsa_select_tiles_wave32<Prefill>(exact_scores, 0, cand_count, top_k, -1e30f, sel);
+    }
     bitonic_sort_i32_asc(sel, top_k, tid);
     for (int i = tid; i < top_k; i += blockDim.x) ids[8 + i] = candidates[sel[i]];
 }

@@ -40,6 +40,7 @@ Average throughput with strict lossless speculative decoding (256/256 generated 
 - **INT8 KV Cache (`--kv-int8`)**: Per-32-block symmetric INT8 KV with raw INT8 LDS + hardware `__builtin_amdgcn_sudot4` FlashDecoding (halves 128K KV VRAM `3.00 -> 1.59 GiB`).
 - **Lossless Speculative Decoding (GGUF / General)**:
   - **MTP** (`--mtp`): 100% R9700-resident, HIP-graphed, lossless greedy & rejection sampling.
+    - MIX1 35B with external Q8_0 NextN converts the routed experts and gathered draft head to Q4_0 at load time by default. This saves 512 MiB with the 128K-row head. Set `UKA_MTP_Q4=0` to keep Q8_0. The target verifier is unchanged.
   - **DFlash2** (`--dflash2`): Supports external parallel block-diffusion drafter checkpoints (weights not bundled), with 75-kernel HIP Graph, optional subset-vocab gathering, and adaptive Burst-15 verify (`T ∈ {2,3,4,6,8,12,16}`).
 - **Native HIP Vision Encoder (`--mmproj` / `--image`)**: 27-layer Qwen3-VL ViT + 2D Vision RoPE + 2×2 Spatial Patch Merger (`450.5 MiB UKA_Q8`), supporting PPM natively, PNG/JPEG/WebP via `ffmpeg`, and OpenAI `image_url` (inline base64 data URIs only).
 - **Chinese Token Filter**: `--ban-zh` (soft `-8.0`), `--ban-zh-hard` (`-inf`), `--ban-zh-jis2013` (JIS X 0213:2004).

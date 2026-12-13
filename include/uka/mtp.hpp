@@ -15,6 +15,13 @@ namespace uka {
 namespace kernels {
 struct LmhPart;
 
+void launch_mtp_head_q4(const void* weights, const float* x, float* logits,
+                        int rows, int H, hipStream_t stream);
+void launch_mtp_moe_q4(const void* gate, const void* up, const void* down,
+                       const float* x, const int32_t* ids, const float* weights,
+                       float* inter, __half* out, int H, int FFN, int used, int experts,
+                       hipStream_t stream);
+
 // Vectorized BF16 GEMV: y[N] = W_bf16[N, K] * x[K]
 void launch_gemv_bf16_vec(const uint16_t* W_bf16, const float* x, float* y, int N, int K, hipStream_t stream);
 
@@ -159,7 +166,7 @@ private:
     };
 
     bool upload_mtp_tensor(const GgufModel& m, const std::string& name, void*& dst_ptr, bool add_one_f32, std::string& err);
-    bool upload_weight(const GgufModel& m, const std::string& name, Weight& dst, bool add_one_f32, std::string& err);
+    bool upload_weight(const GgufModel& m, const std::string& name, Weight& dst, bool add_one_f32, std::string& err, bool q4 = false);
     bool load_embedded_nextn(const GgufModel& m, const std::string& gguf_path, std::string& err);
     void record_step_native(bool full, hipStream_t ps);
     void record_draft_prob(int rows, hipStream_t ps);

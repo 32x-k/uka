@@ -1,4 +1,5 @@
 #include "uka/mtp.hpp"
+#include "../mtp_q4.hpp"
 #include "uka/quant.hpp"
 
 #include <hip/hip_fp16.h>
@@ -403,7 +404,76 @@ __global__ void gemm_bf16_batch_kernel(
     }
 }
 
+using Q4 = mtp_q4::Block;
+
+// Four lanes share a 32-value block. The packed bytes are only 2-byte aligned.
+__device__ __forceinline__ float dot_q4(const Q4* row, const float* x, int blocks) {
+    const int lane = threadIdx.x & 31;
+    const int i = (lane & 3) * 4;
+    float sum = 0;
+    for (int b = lane >> 2; b < blocks; b += 8) {
+        uint32_t q;
+        __builtin_memcpy(&q, row[b].qs + i, sizeof(q));
+        const float* a = x + b * 32 + i;
+        float v = 0;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            v = fmaf(float(int((q >> (8*j)) & 15) - 8), a[j], v);
+            v = fmaf(float(int((q >> (8*j+4)) & 15) - 8), a[j+16], v);
+        }
+        sum = fmaf(fp16_bits_to_f32(row[b].d), v, sum);
+    }
+    return wave32_sum(sum);
+}
+
+__global__ void mtp_q4_head(const Q4* w, const float* x, float* y, int rows, int blocks) {
+    const int r = blockIdx.x * kWaves + (threadIdx.x >> 5);
+    if (r >= rows) return;
+    const float v = dot_q4(w + size_t(r) * blocks, x, blocks);
+    if (!(threadIdx.x & 31)) y[r] = v;
+}
+
+__global__ void mtp_q4_gate_up(const Q4* gate, const Q4* up, const float* x,
+                               const int32_t* ids, float* inter, int H, int F, int experts) {
+    const int r = blockIdx.x * kWaves + (threadIdx.x >> 5);
+    const int e = blockIdx.y;
+    if (r >= F || unsigned(ids[e]) >= unsigned(experts)) return;
+    const size_t off = (size_t(ids[e]) * F + r) * (H / 32);
+    const float g = dot_q4(gate + off, x, H / 32);
+    const float u = dot_q4(up + off, x, H / 32);
+    if (!(threadIdx.x & 31)) inter[e * F + r] = silu_f(g) * u;
+}
+
+__global__ void mtp_q4_down(const Q4* down, const float* inter, const int32_t* ids,
+                            const float* weights, __half* out, int H, int F, int used, int experts) {
+    const int r = blockIdx.x * kWaves + (threadIdx.x >> 5);
+    if (r >= H) return;
+    float total = 0;
+    for (int e = 0; e < used; ++e) {
+        if (unsigned(ids[e]) >= unsigned(experts)) continue;
+        const size_t off = (size_t(ids[e]) * H + r) * (F / 32);
+        total = fmaf(weights[e], dot_q4(down + off, inter + e * F, F / 32), total);
+    }
+    if (!(threadIdx.x & 31)) out[r] = __float2half(total);
+}
+
 } // namespace
+
+void launch_mtp_head_q4(const void* weights, const float* x, float* logits,
+                        int rows, int H, hipStream_t stream) {
+    mtp_q4_head<<<(rows+kWaves-1)/kWaves, kWaves*32, 0, stream>>>(
+        static_cast<const Q4*>(weights), x, logits, rows, H / 32);
+}
+
+void launch_mtp_moe_q4(const void* gate, const void* up, const void* down,
+                       const float* x, const int32_t* ids, const float* weights,
+                       float* inter, __half* out, int H, int FFN, int used, int experts,
+                       hipStream_t stream) {
+    mtp_q4_gate_up<<<dim3((FFN+kWaves-1)/kWaves, used), kWaves*32, 0, stream>>>(
+        static_cast<const Q4*>(gate), static_cast<const Q4*>(up), x, ids, inter, H, FFN, experts);
+    mtp_q4_down<<<(H+kWaves-1)/kWaves, kWaves*32, 0, stream>>>(
+        static_cast<const Q4*>(down), inter, ids, weights, out, H, FFN, used, experts);
+}
 
 void launch_gemv_bf16_vec(const uint16_t* W_bf16, const float* x, float* y, int N, int K, hipStream_t stream) {
     if (N <= 512 && K >= 2048) {

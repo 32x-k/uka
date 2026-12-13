@@ -526,6 +526,10 @@ add_executable(uka-draft-calib-test src/draft_calib_test.cpp)
 target_include_directories(uka-draft-calib-test PRIVATE include)
 target_compile_options(uka-draft-calib-test PRIVATE -O3 -Wall -Wextra -Werror)
 
+add_executable(uka-mtp-q4-test src/mtp_q4_test.cpp)
+target_link_libraries(uka-mtp-q4-test PRIVATE uka_core)
+target_compile_options(uka-mtp-q4-test PRIVATE ${UKA_COMMON_FLAGS})
+
 add_executable(uka-mtp-policy-test src/mtp_policy_test.cpp)
 target_include_directories(uka-mtp-policy-test PRIVATE include)
 target_compile_options(uka-mtp-policy-test PRIVATE -O3 -Wall -Wextra -Werror)
@@ -720,6 +724,7 @@ set(cpu_fast_tests
     uka-hot-profile-test
     uka-hybridspec-test
     uka-mtp-policy-test
+    uka-mtp-q4-test
     uka-native-p2-hcq-test
     uka-ngram-branch-test
     uka-prefill-cascade-test
@@ -745,6 +750,7 @@ foreach(test IN ITEMS uka-treewy-gdn-test uka-tree-qsa-ple-test)
     uka_add_test(${test}-gpu gpu-smoke ${test} --gpu)
 endforeach()
 uka_add_test(uka-qsa-batched-idxselect-test gpu-smoke uka-qsa-batched-idxselect-test)
+uka_add_test(uka-mtp-q4-test-gpu gpu-smoke uka-mtp-q4-test --gpu)
 uka_add_test(uka-qsa-twindex-test gpu-smoke uka-qsa-twindex-test)
 uka_add_test(uka-kv-offload-selftest cpu-fast uka-kv-offload-test --self-test)
 uka_add_test(uka-kv-offload-test gpu-smoke uka-kv-offload-test --gpu)

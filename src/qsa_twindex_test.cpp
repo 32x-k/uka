@@ -312,6 +312,37 @@ int run() {
         return 1;
     }
 
+    // Compare ordered IDs to the original dynamic decode reduction. In
+    // particular, ties must preserve wave, lane and scan order across 8K
+    // tiles, and the final IDs must still follow candidate-array order.
+    for (int n : {4097, 8193, 8224}) {
+        Device<float> scores(n), reference(n);
+        Device<int32_t> pos(1), expected(256), actual(256);
+        pos.put({32 * (n - 1)});
+        for (int bins : {1, 7, 1024}) {
+            std::vector<float> values(n);
+            for (auto& value : values) value = float(rng() % bins);
+            scores.put(values);
+            reference.put(values);
+            launch_qsa_twx_select_candidates(reference.p, expected.p, n, cand_count, nullptr, pos.p);
+            launch_qsa_twx_select_candidates(scores.p, actual.p, n, cand_count, nullptr);
+            const auto a = expected.get(), b = actual.get();
+            if (!std::equal(a.begin(), a.begin() + cand_count, b.begin())) {
+                std::fprintf(stderr, "FAIL ordered TWX decode candidates tiles=%d bins=%d\n", n, bins);
+                return 1;
+            }
+            scores.put(values);
+            reference.put(values);
+            launch_qsa_twx_select_final(reference.p, expected.p, dcandidates.p, n, top_k, cand_count, nullptr, pos.p);
+            launch_qsa_twx_select_final(scores.p, actual.p, dfinal.p, n, top_k, cand_count, nullptr);
+            const auto x = dcandidates.get(), y = dfinal.get();
+            if (!std::equal(x.begin(), x.begin() + 40 + top_k, y.begin())) {
+                std::fprintf(stderr, "FAIL ordered TWX decode final tiles=%d bins=%d\n", n, bins);
+                return 1;
+            }
+        }
+    }
+
     // Replay the production selection and gather with tied scores in both
     // stages. Scatter high scores across lanes, including the second scan
     // of a lane. The exact query is zero so final ties must use absolute IDs.
