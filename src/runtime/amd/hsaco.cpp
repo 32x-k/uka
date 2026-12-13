@@ -224,7 +224,7 @@ struct HsacoModule::Impl {
   std::vector<Elf64_Phdr> segments;
   llvm::msgpack::Document metadata;
   std::map<std::string_view, Elf64_Sym> descriptors;
-  std::vector<std::byte> image;
+  LoadImage image;
   uint64_t hash = 14695981039346656037ull;
 
   Impl(Bytes bytes, std::string_view arch_name);
@@ -341,11 +341,12 @@ HsacoModule::Impl::Impl(Bytes bytes, std::string_view arch_name)
           number(version[1]) == 2 &&
           abi::allowed_metadata_target(target,
                                        string(field(root, "amdhsa.target"))));
-  image.resize(extent);
+  auto bytes_out = std::make_shared<std::vector<std::byte>>(extent);
   for (auto p : segments)
-    std::memcpy(image.data() + p.p_vaddr, file.data() + p.p_offset,
+    std::memcpy(bytes_out->data() + p.p_vaddr, file.data() + p.p_offset,
                 p.p_filesz);
-  for (const std::byte byte : image) {
+  image = std::move(bytes_out);
+  for (const std::byte byte : *image) {
     hash ^= uint8_t(byte);
     hash *= 1099511628211ull;
   }

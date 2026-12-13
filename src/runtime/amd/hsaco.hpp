@@ -17,8 +17,11 @@ struct KernelArgument {
   bool hidden = false;
   std::string access;
 };
+// Kernel descriptors from one module share the same immutable load image.
+// A kernel or queue can outlive the parser that produced it.
+using LoadImage = std::shared_ptr<const std::vector<std::byte>>;
 struct KernelImage {
-  std::vector<std::byte> image;
+  LoadImage image;
   uint64_t descriptor, entry;
   uint32_t arch, kernarg_size, kernarg_alignment, max_workgroup, lds_bytes;
   uint32_t rsrc1, rsrc2, rsrc3;

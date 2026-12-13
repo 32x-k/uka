@@ -463,7 +463,7 @@ struct DoorbellMapping {
   }
 };
 struct CodeEntry {
-  std::vector<std::byte> image;
+  LoadImage image;
   std::vector<ImageRelocation> relocations;
   uint64_t descriptor, entry;
   uint64_t image_hash = 0;
@@ -785,13 +785,19 @@ struct NativeQueue::Impl {
     publish_indirect(slots[slot].ib->va, ib_dwords, deadline);
   }
   CodeEntry &code_for(const KernelImage &kernel) {
+    if (!kernel.image)
+      throw std::invalid_argument("missing native code image");
     const auto matches = [&](const CodeEntry &entry) {
+      // The mapping contains the complete module. Dispatch adds the selected
+      // kernel's entry offset separately, after all relocations are applied.
+      if (entry.image == kernel.image && entry.relocations == kernel.relocations)
+        return true;
       if (entry.descriptor != kernel.descriptor || entry.entry != kernel.entry ||
-          entry.image.size() != kernel.image.size())
+          entry.image->size() != kernel.image->size())
         return false;
       if (entry.image_hash && kernel.image_hash)
         return entry.image_hash == kernel.image_hash;
-      return entry.relocations == kernel.relocations && entry.image == kernel.image;
+      return entry.relocations == kernel.relocations && *entry.image == *kernel.image;
     };
     if (kernel.image_hash) {
       const auto indexed = code_hash_index.find(kernel.image_hash);
@@ -809,13 +815,13 @@ struct NativeQueue::Impl {
     CodeEntry entry{kernel.image, kernel.relocations, kernel.descriptor,
                     kernel.entry, kernel.image_hash,
                     std::make_unique<Memory>(device,
-                                             page_size(kernel.image.size()),
+                                             page_size(kernel.image->size()),
                                              queue_local_memory_domain(device), true,
                                              queue->id)};
-    std::memcpy(reinterpret_cast<void *>(entry.memory->va), kernel.image.data(),
-                kernel.image.size());
+    std::memcpy(reinterpret_cast<void *>(entry.memory->va), kernel.image->data(),
+                kernel.image->size());
     for (const auto relocation : entry.relocations) {
-      if (relocation.target >= entry.image.size() ||
+      if (relocation.target >= entry.image->size() ||
           entry.memory->va > UINT64_MAX - relocation.target)
         throw std::runtime_error("invalid internal image relocation");
       const uint64_t value = entry.memory->va + relocation.target;
@@ -1370,14 +1376,14 @@ void validate_common_kernel(const KernelImage &kernel) {
   const uint32_t user_sgprs = (kernel.rsrc2 >> 1) & 31;
   if (user_sgprs != ((kernel.properties & 0x2u) ? 4u : 2u))
     reject("user SGPR count");
-  if (kernel.entry >= kernel.image.size() || kernel.entry % 256)
+  if (!kernel.image || kernel.entry >= kernel.image->size() || kernel.entry % 256)
     reject("entry point");
   if (kernel.lds_bytes > 65536)
     reject("LDS size");
   for (const auto relocation : kernel.relocations)
-    if (relocation.offset % 8 || relocation.offset >= kernel.image.size() ||
-        sizeof(uint64_t) > kernel.image.size() - relocation.offset ||
-        relocation.target >= kernel.image.size())
+    if (relocation.offset % 8 || relocation.offset >= kernel.image->size() ||
+        sizeof(uint64_t) > kernel.image->size() - relocation.offset ||
+        relocation.target >= kernel.image->size())
       throw std::invalid_argument("unsupported kernel image relocation");
 }
 void validate_hcq_kernel(const KernelImage &kernel, size_t argument_words,

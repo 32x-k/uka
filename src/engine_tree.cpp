@@ -668,6 +668,21 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
     const int tree_build_scratch_ints = n_exp * 32 + 7 * tree_pair_cap;
     int32_t* tree_counts_d = S.moe_scratch + tree_build_scratch_ints;
 
+    // Only the primary consumes hot group metadata. Reuse the idle prefill
+    // buffers for native device routing, so persistent blocks read the split
+    // tables from VRAM. The build event publishes them to the hot stream and
+    // the hot completion wait protects reuse by the next layer.
+    // moe_exp holds n_exp entries. One Exl3MoeMeta has space for at least
+    // 6 * max_T * k_used + 1 ints, including the final group offset.
+    const bool local_hot = native_backend && exl3_ && tree_pair_cap <= n_exp && N <= S.max_T;
+    auto* d_hot_e = local_hot ? S.moe_exp : to_d0(sh_hot_e);
+    auto* d_ghot_off = local_hot ? S.moe_meta : to_d0(sh_ghot_off);
+    auto* d_ghot_tok = local_hot ? d_ghot_off + tree_pair_cap + 1 : to_d0(sh_ghot_tok);
+    auto* d_ghot_grp = local_hot ? d_ghot_tok + tree_pair_cap : to_d0(sh_ghot_grp);
+    auto* d_ghot_sgu = local_hot ? d_ghot_grp + tree_pair_cap : to_d0(sh_ghot_sgu);
+    auto* d_ghot_sdn = local_hot ? d_ghot_sgu + tree_pair_cap : to_d0(sh_ghot_sdn);
+    auto* d_ghot_tpair = local_hot ? d_ghot_sdn + tree_pair_cap : to_d0(sh_ghot_tpair);
+
     for (int l = 0; l < n_layers; ++l) {
         const auto& lw = layers_[l];
         const bool device_groups = exl3_ && routing.on_device(lw);
@@ -984,9 +999,9 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                     st = launch_exl3_tree_moe_group_build_fused(
                         route_ids, N, k_used, n_exp, lw.m1_hot_slot, lw.m1_experts,
                         tree_splits, tree_pair_cap,
-                        to_d0(sh_hot_e), to_d0(sh_ghot_off), to_d0(sh_ghot_tok),
-                        to_d0(sh_ghot_grp), to_d0(sh_ghot_sgu), to_d0(sh_ghot_sdn),
-                        to_d0(sh_ghot_tpair),
+                        d_hot_e, d_ghot_off, d_ghot_tok,
+                        d_ghot_grp, d_ghot_sgu, d_ghot_sdn,
+                        d_ghot_tpair,
                         to_d0(sh_cold_e), to_d0(sh_gcold_off), to_d0(sh_gcold_tok),
                         to_d0(sh_gcold_grp), to_d0(sh_gcold_sgu), to_d0(sh_gcold_sdn),
                         to_d0(sh_gcold_tpair), to_d0(sh_flags), tree_counts_d,
@@ -995,9 +1010,9 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                     st = launch_exl3_tree_moe_group_build(
                         route_ids, N, k_used, n_exp, lw.m1_hot_slot, lw.m1_experts,
                         tree_splits, tree_pair_cap,
-                        to_d0(sh_hot_e), to_d0(sh_ghot_off), to_d0(sh_ghot_tok),
-                        to_d0(sh_ghot_grp), to_d0(sh_ghot_sgu), to_d0(sh_ghot_sdn),
-                        to_d0(sh_ghot_tpair),
+                        d_hot_e, d_ghot_off, d_ghot_tok,
+                        d_ghot_grp, d_ghot_sgu, d_ghot_sdn,
+                        d_ghot_tpair,
                         to_d0(sh_cold_e), to_d0(sh_gcold_off), to_d0(sh_gcold_tok),
                         to_d0(sh_gcold_grp), to_d0(sh_gcold_sgu), to_d0(sh_gcold_sdn),
                         to_d0(sh_gcold_tpair), to_d0(sh_flags), tree_counts_d,
@@ -1099,8 +1114,8 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
             hipError_t st = hipStreamWaitEvent(xs, ev_tree_build_, 0);
             if (st == hipSuccess)
                 st = launch_exl3_moe_grouped_gate_up_swiglu(
-                    to_d0(sh_hot_e), to_d0(sh_ghot_off), to_d0(sh_ghot_tok),
-                    to_d0(sh_ghot_grp), to_d0(sh_ghot_sgu), tree_pair_cap, tree_pair_cap,
+                    d_hot_e, d_ghot_off, d_ghot_tok,
+                    d_ghot_grp, d_ghot_sgu, tree_pair_cap, tree_pair_cap,
                     tree_smax_gu, FFN, reinterpret_cast<const _Float16*>(vb_xfp16_),
                     hscratch, xs, N, exl3_low_rates_only_,
                     tree_counts_d + kExl3TreeMoeHotGroups,
@@ -1108,9 +1123,9 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                     lw.exl3_gate_up_rate_x2, exl3_mixed_format_);
             if (st == hipSuccess)
                 st = launch_exl3_moe_grouped_down_weighted(
-                    to_d0(sh_hot_e), to_d0(sh_ghot_off), to_d0(sh_ghot_grp),
-                    to_d0(sh_ghot_sdn), tree_pair_cap, tree_pair_cap, tree_smax_dn,
-                    H, hscratch, to_d0(sh_ghot_tpair), v_to_d0(vs_rw_), N, k_used,
+                    d_hot_e, d_ghot_off, d_ghot_grp,
+                    d_ghot_sdn, tree_pair_cap, tree_pair_cap, tree_smax_dn,
+                    H, hscratch, d_ghot_tpair, v_to_d0(vs_rw_), N, k_used,
                     vb_hot_out_, xs, exl3_low_rates_only_,
                     tree_counts_d + kExl3TreeMoeHotGroups,
                     lw.exl3_down_rate_x2, exl3_mixed_format_);

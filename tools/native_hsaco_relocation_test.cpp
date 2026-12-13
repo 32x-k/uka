@@ -184,12 +184,14 @@ int main(int argc, char **argv) {
     missing_rejected = true;
   }
   state.require(missing_rejected, "missing kernel accepted by cached module");
+  const auto first = module.load(kernel_name);
   bool second_loaded = false;
   for (const auto &kernel : audit.kernels) {
     if (!kernel.loader_accepted || kernel.name == kernel_name) continue;
     const auto other = module.load(kernel.name);
     state.require(other.descriptor == kernel.descriptor_symbol_value &&
-                      other.image == image.image && other.image_hash == image.image_hash &&
+                      image.image && other.image && other.image == first.image &&
+                      *other.image == *image.image && other.image_hash == image.image_hash &&
                       other.relocations == relocations,
                   "cached module returned inconsistent kernel data");
     second_loaded = true;
