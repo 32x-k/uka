@@ -46,10 +46,6 @@ void put_u32(std::vector<uint8_t>& h, size_t off, uint32_t v) {
     for (int i = 0; i < 4; ++i) h[off + i] = uint8_t((v >> (8 * i)) & 0xff);
 }
 
-bool close(float a, float b, float tol) {
-    return std::fabs(a - b) <= tol * std::max(1.0f, std::max(std::fabs(a), std::fabs(b)));
-}
-
 void mean_rot_cpu(const float* mean, int row, float base, float* out) {
     for (int i = 0; i < 32; ++i) {
         const float inv = std::pow(base, -2.0f * float(i) / 64.0f);
@@ -314,6 +310,72 @@ int run() {
     if (gpu_final != cpu_final) {
         std::fprintf(stderr, "FAIL stage-2 exact-rescored tile set mismatch\n");
         return 1;
+    }
+
+    // Replay the production selection and gather with tied scores in both
+    // stages. Scatter high scores across lanes, including the second scan
+    // of a lane. The exact query is zero so final ties must use absolute IDs.
+    {
+        constexpr int selected = 40 + top_k, heads = 2, tail = 39;
+        constexpr int start = tiles * 32, stride = start + tail + 5;
+        constexpr int packed = selected * 32 + tail;
+        std::vector<float> scores(tiles, 0.0f);
+        for (int i = 8; i < tiles - 32; i += 5) scores[i] = 1.0f;
+        Device<float> source(scores);
+        Device<__half> zero(std::vector<__half>(4 * 128, __float2half(0.0f)));
+        std::vector<__half> data(heads * stride * 256);
+        for (size_t i = 0; i < data.size(); ++i) data[i] = __float2half(float(i % 2039));
+        Device<__half> k(data);
+        std::reverse(data.begin(), data.end());
+        Device<__half> v(data), sk(heads * packed * 256), sv(heads * packed * 256);
+        hipStream_t stream;
+        hipGraph_t graph;
+        hipGraphExec_t exec;
+        check(hipStreamCreate(&stream));
+        check(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
+        check(hipMemcpyAsync(dcoarse.p, source.p, tiles * sizeof(float), hipMemcpyDeviceToDevice, stream));
+        launch_qsa_twx_prefill_select(zero.p, dkeys.p, dcoarse.p, dcandidates.p,
+                                      dcand_scores.p, dfinal.p, tiles, top_k, cand_count, stream);
+        launch_qsa_prefill_gather(k.p, v.p, sk.p, sv.p, dfinal.p, selected, heads,
+                                  stride, start, start + tail, stream);
+        check(hipStreamEndCapture(stream, &graph));
+        check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        std::sort(order.begin(), order.end(), [&](int a, int b) {
+            return scores[a] == scores[b] ? a < b : scores[a] > scores[b];
+        });
+        order.resize(cand_count);
+        std::sort(order.begin(), order.end());
+        for (int repeat = 0; repeat < 2; ++repeat) {
+            check(hipGraphLaunch(exec, stream));
+            check(hipStreamSynchronize(stream));
+            const auto candidates = dcandidates.get(), ids = dfinal.get();
+            if (!std::equal(order.begin(), order.end(), candidates.begin())) {
+                std::fprintf(stderr, "FAIL TWX prefill candidate tie order\n");
+                return 1;
+            }
+            for (int i = 0; i < selected; ++i) {
+                const int expected = i < 8 ? i : i < 8 + top_k ? order[i - 8] : tiles - selected + i;
+                if (ids[i] != expected) {
+                    std::fprintf(stderr, "FAIL TWX prefill tile %d got %d expected %d\n", i, ids[i], expected);
+                    return 1;
+                }
+            }
+            const auto keys_out = sk.get(), values_out = sv.get();
+            for (int h = 0; h < heads; ++h) for (int row = 0; row < packed; ++row) {
+                const int src = row < selected * 32 ? ids[row / 32] * 32 + row % 32
+                                                     : start + row - selected * 32;
+                for (int c = 0; c < 256; ++c) {
+                    const int in = (h * stride + src) * 256 + c, out = (h * packed + row) * 256 + c;
+                    if (keys_out[out] != data[data.size() - 1 - in] || values_out[out] != data[in]) {
+                        std::fprintf(stderr, "FAIL TWX prefill gather head=%d row=%d col=%d\n", h, row, c);
+                        return 1;
+                    }
+                }
+            }
+        }
+        check(hipGraphExecDestroy(exec));
+        check(hipGraphDestroy(graph));
+        check(hipStreamDestroy(stream));
     }
 
     // Below the sparse tile budget the selector must be an identity mapping, matching

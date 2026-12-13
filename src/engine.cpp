@@ -243,6 +243,7 @@ void UkaEngine::unload() {
     ple_path_.clear();
     twx_path_.clear();
     twx_enabled_ = false;
+    twx_sparse_prefill_ = false;
     twx_m_blocks_ = 1280;
     twx_min_seq_ = 4096;
     d_idx_fused_ = nullptr;

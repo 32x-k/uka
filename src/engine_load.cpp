@@ -1749,6 +1749,9 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
             !alloc_vram(exl3_qk_, size_t(2) * cfg.ssm_inner_size, vram_allocs_, err) ||
             (!ple_hist_dev_ && !alloc_vram(ple_hist_dev_, size_t(hc_dim) * 9, vram_allocs_, err)))
             return false;
+        const char* sparse_prefill = std::getenv("UKA_PREFILL_SPARSE_QSA");
+        twx_sparse_prefill_ = twx_enabled_ && decode_index_enabled_ && mix_->use_prefill_wmma() &&
+            max_seq_ > twx_min_seq_ && (!sparse_prefill || sparse_prefill[0] != '0');
         mix_->reader.reset();
     } else if (device_moe_decode_) {
         if (!alloc_vram(d_hot_slots_all_, size_t(n_layers) * n_exp_cfg, vram_allocs_, err)) return false;

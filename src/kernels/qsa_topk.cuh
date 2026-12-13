@@ -11,6 +11,9 @@ struct QsaTileCandidate {
 
 // Keep each lane's best unselected tile and cache each wave's winner. A
 // selection changes only the owning lane's scan and the owning wave's reduction.
+// Prefill breaks ties by ascending tile ID. Decode retains its original
+// reduction order. When rescoring, prefill passes candidates sorted by ID.
+template<bool LowId = false>
 __device__ __forceinline__ void qsa_select_tiles_wave32(
     float* scores, int begin, int end, int count, float empty_score, int32_t* selected) {
     __shared__ QsaTileCandidate winners[2][8];
@@ -38,7 +41,9 @@ __device__ __forceinline__ void qsa_select_tiles_wave32(
             for (int offset = 16; offset; offset >>= 1) {
                 const float score = __shfl_xor(wave_best.score, offset, 32);
                 const int id = __shfl_xor(wave_best.id, offset, 32);
-                if (score > wave_best.score) wave_best = {score, id};
+                if (score > wave_best.score ||
+                    (LowId && score == wave_best.score && id >= 0 && id < wave_best.id))
+                    wave_best = {score, id};
             }
         }
 
@@ -54,7 +59,9 @@ __device__ __forceinline__ void qsa_select_tiles_wave32(
         for (int offset = 1; offset < 8; offset <<= 1) {
             const float score = __shfl_xor(best.score, offset, 8);
             const int id = __shfl_xor(best.id, offset, 8);
-            if (score > best.score) best = {score, id};
+            if (score > best.score ||
+                    (LowId && score == best.score && id >= 0 && id < best.id))
+                    best = {score, id};
         }
         previous = __shfl(best.id, 0, 32);
         if (tid == 0) selected[k] = previous >= 0 ? previous : 0;

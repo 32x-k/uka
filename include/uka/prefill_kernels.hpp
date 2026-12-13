@@ -221,6 +221,12 @@ void launch_qsa_q_norm_rope_batch(
     float eps,
     hipStream_t stream);
 
+// Pack selected full tiles followed by [chunk_start, length) for each KV head.
+// chunk_start is rounded down to 32 so the unaligned prefix stays visible.
+void launch_qsa_prefill_gather(const __half* k, const __half* v, __half* sk, __half* sv,
+                               const int32_t* ids, int selected, int kv, int stride,
+                               int chunk_start, int length, hipStream_t stream);
+
 void launch_qsa_prefill_attn_gated(
     const __half* q_fp16,  // [T, n_head*hd]
     const float* q_full,   // [T, n_head*2*hd]

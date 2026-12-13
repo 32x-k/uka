@@ -112,6 +112,7 @@ bool UkaEngine::prepare_prefix_cache_identity(std::string& err) {
     if (prefill_wmma_.mix) config += "/mix-gdn-wy:1";
     append_mix_identity(files, config, mix_path_, ple_path_);
     if (twx_enabled_) {
+        if (twx_sparse_prefill_) config += "/prefill-sparse-qsa:1024-64-144";
         if (!twx_path_.empty()) files.push_back(twx_path_);
         config += "/twx:1"
             ":m" + std::to_string(twx_m_blocks_) +
@@ -126,7 +127,7 @@ bool UkaEngine::prepare_prefix_cache_identity(std::string& err) {
     std::vector<std::string_view> settings;
     for (char** env = ::environ; *env; ++env) {
         std::string_view setting(*env);
-        if (PrefillWmma::is_setting(setting)) continue;
+        if (PrefillWmma::is_setting(setting) || setting.starts_with("UKA_PREFILL_SPARSE_QSA=")) continue;
         if (setting.starts_with("UKA_PLE_BACKEND=") || setting.starts_with("UKA_PLE_CACHE_GIB=") ||
             setting.starts_with("UKA_PLE_SOURCE=")) continue;
         if ((setting.starts_with("UKA_") && !setting.starts_with("UKA_CKPT_") &&
@@ -290,6 +291,7 @@ bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int
                           static_cast<unsigned long long>(token_hash), sha_hex,
                           twx_m_blocks_, twx_min_seq_, twx_model_->proj(), twx_model_->rot(), twx_model_->flags());
             ck.key = auto_key;
+            if (twx_sparse_prefill_) ck.key += ":prefill-sparse-qsa:1024-64-144";
         } else {
             // Keep the legacy no-Twindex key byte-for-byte stable; the Twindex
             // suffix's presence itself separates otherwise identical prefixes.

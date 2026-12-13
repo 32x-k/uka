@@ -4658,6 +4658,32 @@ __global__ void qsa_prefill_flash_wmma_kernel(
     }
 }
 
+// One wave per FP16 row. The output stride is the exact compact length,
+// including a possible partial last tile. Source offsets can exceed 32 bits.
+__global__ void gather_qsa_prefill_kernel(const uint4* k, const uint4* v, uint4* sk, uint4* sv,
+                                          const int32_t* ids, int selected, int stride,
+                                          int chunk_start, int packed) {
+    const int row = blockIdx.x * 8 + threadIdx.x / 32;
+    if (row >= packed) return;
+    const int lane = threadIdx.x % 32;
+    const int src_row = row < selected * 32 ? ids[row / 32] * 32 + row % 32
+                                           : chunk_start + row - selected * 32;
+    const size_t src = (size_t(blockIdx.y) * stride + src_row) * 32 + lane;
+    const size_t dst = (size_t(blockIdx.y) * packed + row) * 32 + lane;
+    sk[dst] = k[src];
+    sv[dst] = v[src];
+}
+
+void launch_qsa_prefill_gather(const __half* k, const __half* v, __half* sk, __half* sv,
+                               const int32_t* ids, int selected, int kv, int stride,
+                               int chunk_start, int length, hipStream_t stream) {
+    const int packed = selected * 32 + length - chunk_start;
+    gather_qsa_prefill_kernel<<<dim3((packed + 7) / 8, kv), 256, 0, stream>>>(
+        reinterpret_cast<const uint4*>(k), reinterpret_cast<const uint4*>(v),
+        reinterpret_cast<uint4*>(sk), reinterpret_cast<uint4*>(sv), ids, selected,
+        stride, chunk_start, packed);
+}
+
 // Copy one causal prefix window for all Q blocks. Pad the last tile so
 // that the WMMA loop can issue unconditional vector loads even at the tail.
 __global__ void stage_qsa_window(const uint4* k, const uint4* v, uint4* sk, uint4* sv,

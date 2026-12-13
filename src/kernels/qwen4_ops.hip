@@ -5292,6 +5292,7 @@ __device__ __forceinline__ void bitonic_sort_i32_asc(int32_t* s, int n, int tid)
 // Tile granularity is deliberate: this engine's sparse attention budget is
 // itself tile-granular, and rescoring all eight rows of a candidate tile makes
 // the second stage exact for that tile.
+template<bool Prefill = false>
 __global__ void qsa_twx_select_candidates_kernel(float* __restrict__ scores,
                                                  int32_t* __restrict__ candidates,
                                                  int n_tiles, int cand_count,
@@ -5306,11 +5307,12 @@ __global__ void qsa_twx_select_candidates_kernel(float* __restrict__ scores,
     extern __shared__ float local_scores[];
     if (end <= 8192) {
         for (int i = 8 + threadIdx.x; i < end; i += blockDim.x) local_scores[i] = scores[i];
-        qsa_select_tiles_wave32(local_scores, 8, end, cand_count, -1.0f, sel);
+        qsa_select_tiles_wave32<Prefill>(local_scores, 8, end, cand_count, -1.0f, sel);
     } else {
-        qsa_select_tiles_wave32(scores, 8, end, cand_count, -1.0f, sel);
+        qsa_select_tiles_wave32<Prefill>(scores, 8, end, cand_count, -1.0f, sel);
     }
     __syncthreads();
+    if constexpr (Prefill) bitonic_sort_i32_asc(sel, cand_count, threadIdx.x);
     for (int i = threadIdx.x; i < cand_count; i += blockDim.x) candidates[i] = sel[i];
 }
 
@@ -5342,6 +5344,7 @@ __global__ void qsa_twx_rescore_candidates_kernel(const __half* __restrict__ que
 
 // Final Twindex tile list: sink/local pinning matches the plain indexer path,
 // while the middle Top-K is exact-rescored only inside the compressed candidate set.
+template<bool Prefill = false>
 __global__ void qsa_twx_select_final_kernel(float* __restrict__ exact_scores,
                                             const int32_t* __restrict__ candidates,
                                             int32_t* __restrict__ ids,
@@ -5356,12 +5359,12 @@ __global__ void qsa_twx_select_final_kernel(float* __restrict__ exact_scores,
     if (tid < 8) ids[tid] = tid;
     if (tid < 32) ids[8 + top_k + tid] = n_tiles - 32 + tid;
     __shared__ int32_t sel[kMaxSparseTiles];
-    qsa_select_tiles_wave32(exact_scores, 0, cand_count, top_k, -1e30f, sel);
+    qsa_select_tiles_wave32<Prefill>(exact_scores, 0, cand_count, top_k, -1e30f, sel);
     bitonic_sort_i32_asc(sel, top_k, tid);
     for (int i = tid; i < top_k; i += blockDim.x) ids[8 + i] = candidates[sel[i]];
 }
 
-// Ascending bitonic sort of s[0..n) in LDS (n <= 128). The caller must have all
+// Ascending bitonic sort of s[0..n) in LDS (n <= 256). The caller must have all
 // s[0..n) writes visible before entering; s[n..npad) is padded internally.
 __device__ __forceinline__ void bitonic_sort_i32_asc(int32_t* s, int n, int tid) {
     int npad = 1;
@@ -6426,6 +6429,17 @@ void launch_qsa_twx_rescore_candidates(const __half* query, const __half* cache,
     if (cand_count > 0)
         qsa_twx_rescore_candidates_kernel<<<(cand_count + 7) / 8, 256, 0, stream>>>(
             query, cache, candidates, exact_scores, cand_count);
+}
+
+void launch_qsa_twx_prefill_select(const __half* query, const __half* cache,
+                                    float* scores, int32_t* candidates, float* exact_scores,
+                                    int32_t* ids, int tiles, int top_k, int count, hipStream_t stream) {
+    const size_t bytes = tiles - 32 <= 8192 ? size_t(tiles) * sizeof(float) : 0;
+    qsa_twx_select_candidates_kernel<true><<<1, 256, bytes, stream>>>(
+        scores, candidates, tiles, count, nullptr);
+    launch_qsa_twx_rescore_candidates(query, cache, candidates, exact_scores, count, stream);
+    qsa_twx_select_final_kernel<true><<<1, 256, 0, stream>>>(
+        exact_scores, candidates, ids, tiles, top_k, count, nullptr);
 }
 
 void launch_qsa_twx_select_final(float* exact_scores, const int32_t* candidates, int32_t* ids,

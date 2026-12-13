@@ -231,7 +231,7 @@ bool UkaEngine::init_verify_scratch(int graph_T, std::string& err) {
         !alloc_v(vb_gdn_ctr_,    size_t(cfg.ssm_time_step_rank)) ||
         !alloc_v(vb_router_ctr_, 1) ||
         (mix_ && !alloc_v(vb_mix_gdn_beta_, size_t(dense_rows) * cfg.ssm_time_step_rank)) ||
-        (mix_ && kv_offload_ && (!alloc_v(vb_mix_k_stage_, kv_stage_elems) ||
+        (mix_ && (kv_offload_ || twx_sparse_prefill_) && (!alloc_v(vb_mix_k_stage_, kv_stage_elems) ||
                                 !alloc_v(vb_mix_v_stage_, kv_stage_elems)))) {
         free_verify_scratch();
         return false;
@@ -442,8 +442,8 @@ void UkaEngine::record_mix_verify_layer(int l, int T, hipStream_t ps, const Sess
             if (maintain_index) {
                 const int idx_cols = static_cast<int>(cfg.indexer_qk_width());
                 project_rows(lw.idx_q_proj, mixed, v_idx_qk_[l], idx_cols, H);
-                // Each pool still rounds to FP16 after every position. No query
-                // consumes the intermediate TWX codes during dense prefill.
+                // Each pool still rounds to FP16 after every position. Sparse
+                // selection only reads completed tiles before this chunk.
                 kernels::launch_qsa_prefill_pool_keys(v_idx_qk_[l] + 4 * 128,
                     static_cast<const float*>(lw.idx_k_norm.ptr), idx_k_cache_[l],
                     positions, T, idx_cols, cfg.rope_dim, cfg.rope_freq_base, eps, ps);
@@ -460,40 +460,78 @@ void UkaEngine::record_mix_verify_layer(int l, int T, hipStream_t ps, const Sess
             const __half* values = v_cache_[l];
             int stride = max_seq_;
             const int length = position + T;
-            if (vb_mix_k_stage_ && length <= kMixPrefillStagedContext) {
-                const size_t bytes = size_t(length) * hd * sizeof(__half);
-                const size_t pitch = size_t(max_seq_) * hd * sizeof(__half);
-                auto status = hipMemcpy2DAsync(vb_mix_k_stage_, bytes, keys, pitch, bytes, kv_heads,
-                                               hipMemcpyDeviceToDevice, ps);
-                if (status == hipSuccess)
-                    status = hipMemcpy2DAsync(vb_mix_v_stage_, bytes, values, pitch, bytes, kv_heads,
-                                              hipMemcpyDeviceToDevice, ps);
-                if (status == hipSuccess) {
-                    keys = vb_mix_k_stage_;
-                    values = vb_mix_v_stage_;
-                    stride = length;
-                } else {
-                    kvoff_error_ = status;
-                    return;
+            // The selector already pins 32 local tiles. Leave the remaining
+            // local tiles in the contiguous suffix gathered with the chunk.
+            constexpr int extra = 144 - 32;
+            const int tiles = position / 32 - extra;
+            constexpr int top_k = 64;
+            if (twx_sparse_prefill_ && maintain_index && position >= twx_min_seq_ &&
+                tiles > 40 + top_k && T >= 16 && heads % (4 * kv_heads) == 0) {
+                // Only completed tiles enter the index. Keep the partial tile,
+                // all earlier rows of this chunk and the current causal prefix.
+                constexpr int block = kMixPrefillRows;
+                static_assert((40 + top_k + extra) * 32 + 31 + kMixPrefillRows <= kMixPrefillStagedContext);
+                const int qi = int((uint32_t(l) + 1) / cfg.full_attention_interval) - 1;
+                const int count = std::min((twx_m_blocks_ + 7) / 8, tiles - 40);
+                const int prefix = (40 + top_k + extra) * 32 + position % 32;
+                for (int t = 0; t < T; t += block) {
+                    // The first query cannot leak later prompt tokens into earlier rows.
+                    const int rows = std::min(block, T - t);
+                    kernels::launch_qsa_idx_q_norm_rope_batch(
+                        v_idx_qk_[l] + size_t(t) * cfg.indexer_qk_width(),
+                        static_cast<const float*>(lw.idx_q_norm.ptr), d_idx_query_,
+                        1, 4, 128, cfg.rope_dim, position + t, cfg.rope_freq_base, eps, ps);
+                    kernels::launch_qsa_twx_query(d_idx_query_, d_twx_proj_bt_ + size_t(qi) * 64 * 128,
+                                                  d_twx_query_, ps);
+                    kernels::launch_qsa_twx_tile_scores(d_idx_query_, d_twx_query_, twx_mean_cache_[l],
+                        twx_code_cache_[l], d_idx_scores_, tiles, nullptr, top_k, ps);
+                    kernels::launch_qsa_twx_prefill_select(d_idx_query_, idx_k_cache_[l], d_idx_scores_,
+                        d_twx_candidates_, d_twx_candidate_scores_, d_idx_tiles_, tiles, top_k, count, ps);
+                    kernels::launch_qsa_prefill_gather(keys, values, vb_mix_k_stage_, vb_mix_v_stage_,
+                        d_idx_tiles_, 40 + top_k, kv_heads, stride, tiles * 32, position + t + rows, ps);
+                    // RoPE already uses absolute positions. Only the causal mask
+                    // needs the compact offset, preserving the dense WMMA order.
+                    kernels::launch_qsa_prefill_attn_gated(vb_qfp16_ + size_t(t) * out_cols,
+                        vb_qfull_ + size_t(t) * q_cols, vb_mix_k_stage_, vb_mix_v_stage_,
+                        vb_attn_ + size_t(t) * out_cols, rows, heads, kv_heads, hd, prefix + t,
+                        prefix + t + rows, 1.0f / std::sqrt(float(hd)), ps, true);
                 }
-            }
-            if (mix_->use_prefill_wmma() && T >= 16 && vb_mix_k_stage_ &&
-                length > kMixPrefillStagedContext && heads % (4 * kv_heads) == 0) {
-                static_assert(kMixQsaRows * kernels::kQsaDecodeSplits >= kMixPrefillRows);
-                kernels::launch_qsa_prefill_windowed(vb_qfp16_, vb_qfull_, keys, values, vb_attn_,
-                    vb_mix_k_stage_, vb_mix_v_stage_, vb_qsa_part_m_, vb_qsa_part_l_,
-                    T, heads, kv_heads, position, stride, kMixPrefillStagedContext, ps);
-            } else if (mix_->use_prefill_wmma() && T >= 16) {
-                kernels::launch_qsa_prefill_attn_gated(vb_qfp16_, vb_qfull_, keys, values,
-                    vb_attn_, T, heads, kv_heads, hd, position, stride, 1.0f / std::sqrt(float(hd)), ps, true);
             } else {
-                // Reuse split-attention scratch on the same stream. Positions
-                // carry the absolute causal limit for each sub-batch.
-                for (int t = 0; t < T; t += kMixQsaRows) {
-                    kernels::launch_qsa_prefill_decode_order(vb_qfp16_ + size_t(t) * out_cols,
-                        vb_qfull_ + size_t(t) * q_cols, keys, values, vb_qsa_part_o_, vb_qsa_part_m_,
-                        vb_qsa_part_l_, vb_attn_ + size_t(t) * out_cols, std::min(kMixQsaRows, T - t),
-                        heads, kv_heads, hd, positions + t, stride, 1.0f / std::sqrt(float(hd)), ps);
+                if (kv_offload_ && vb_mix_k_stage_ && length <= kMixPrefillStagedContext) {
+                    const size_t bytes = size_t(length) * hd * sizeof(__half);
+                    const size_t pitch = size_t(max_seq_) * hd * sizeof(__half);
+                    auto status = hipMemcpy2DAsync(vb_mix_k_stage_, bytes, keys, pitch, bytes, kv_heads,
+                                                   hipMemcpyDeviceToDevice, ps);
+                    if (status == hipSuccess)
+                        status = hipMemcpy2DAsync(vb_mix_v_stage_, bytes, values, pitch, bytes, kv_heads,
+                                                  hipMemcpyDeviceToDevice, ps);
+                    if (status == hipSuccess) {
+                        keys = vb_mix_k_stage_;
+                        values = vb_mix_v_stage_;
+                        stride = length;
+                    } else {
+                        kvoff_error_ = status;
+                        return;
+                    }
+                }
+                if (mix_->use_prefill_wmma() && T >= 16 && kv_offload_ && vb_mix_k_stage_ &&
+                    length > kMixPrefillStagedContext && heads % (4 * kv_heads) == 0) {
+                    static_assert(kMixQsaRows * kernels::kQsaDecodeSplits >= kMixPrefillRows);
+                    kernels::launch_qsa_prefill_windowed(vb_qfp16_, vb_qfull_, keys, values, vb_attn_,
+                        vb_mix_k_stage_, vb_mix_v_stage_, vb_qsa_part_m_, vb_qsa_part_l_,
+                        T, heads, kv_heads, position, stride, kMixPrefillStagedContext, ps);
+                } else if (mix_->use_prefill_wmma() && T >= 16) {
+                    kernels::launch_qsa_prefill_attn_gated(vb_qfp16_, vb_qfull_, keys, values,
+                        vb_attn_, T, heads, kv_heads, hd, position, stride, 1.0f / std::sqrt(float(hd)), ps, true);
+                } else {
+                    // Reuse split-attention scratch on the same stream. Positions
+                    // carry the absolute causal limit for each sub-batch.
+                    for (int t = 0; t < T; t += kMixQsaRows) {
+                        kernels::launch_qsa_prefill_decode_order(vb_qfp16_ + size_t(t) * out_cols,
+                            vb_qfull_ + size_t(t) * q_cols, keys, values, vb_qsa_part_o_, vb_qsa_part_m_,
+                            vb_qsa_part_l_, vb_attn_ + size_t(t) * out_cols, std::min(kMixQsaRows, T - t),
+                            heads, kv_heads, hd, positions + t, stride, 1.0f / std::sqrt(float(hd)), ps);
+                    }
                 }
             }
         } else {

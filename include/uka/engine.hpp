@@ -467,6 +467,7 @@ private:
     std::string ple_path_;
     std::string twx_path_;
     bool twx_enabled_ = false;
+    bool twx_sparse_prefill_ = false;
     GgufModel native_head_;
     BpeTokenizer tok_;
 
