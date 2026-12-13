@@ -21,8 +21,11 @@
   - **Approximate fast Prefill paths (e.g., WMMA / activation quantization)**: Permitted when gated against the untouched scalar reference with all three quantitative gates:
     1. **Self-determinism**: 256/256 exact repeatability across identical runs (no non-deterministic `atomicAdd` reductions).
     2. **Distribution fidelity**: ΔPPL ≤ +0.3% and mean KL divergence ≤ 0.02 nat vs. the scalar reference.
-    3. **Long-context accuracy**: 0 pp degradation on 16K NIAH.
-    - Also report the legacy `strict_lossless` parity vs. the scalar reference (e.g., `X/256` exact match and first divergence index) as an informational metric alongside the new gate verdict.
+    3. **Long-context accuracy (tiered by scope)**: 0 pp NIAH degradation across the scope-appropriate context length (all changes: 16K; Attention changes: 32K; long-context changes: 128K multi-needle; QSA/GDN changes: 256K; 1M-related changes: 512K; pre-release: 1M full run & OOM check).
+    - Also report the legacy `strict_lossless` parity vs. the scalar reference (e.g., `X/256` exact match and first divergence index), plus tail/local error metrics (`KL p95/p99/max`, `Top-1 agreement`, and position-wise KL) as informational metrics alongside the gate verdict.
+- **Speed regression & kernel resource guards**:
+  - Auto-GO (+5% speedup on primary targets in same-lease profiler-free ABBA) requires no significant regression on other key context lengths or Plain M=1 Decode; 0%–5% gains are preserved as patches for manual review.
+  - Keep `Spill = 0 / Scratch = 0` mandatory for auto-GO; exceptional high-gain kernels with minor spill may be preserved as patches for manual review.
 
 ## 4. Verification Commands
 - Pi cache observer smoke test (Node >= 22.19; uses a local Pi TUI stub and needs no Pi installation, server, or network service):
