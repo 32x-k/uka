@@ -322,6 +322,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
         err = "Prompt exceeds max_seq (" + std::to_string(max_seq_) + ")";
         return false;
     }
+    if (!abc_begin_prefill(token_ids, cur_pos_, err)) return false;
 
     const auto& cfg = model_.config();
     const ModelGeometry geometry(cfg);
@@ -444,7 +445,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
         // DFlash2 Context-KV optimization: only positions >= this floor can
         // survive in the 2048-token ring, so captures/commits below it are dead
         // work (UKA_NO_DFLASH_OPT=1 -> INT32_MIN restores the legacy path).
-        const int dflash_win_floor = (b_dflash_cap && dflash2_.opt_enabled())
+        const int dflash_win_floor = (b_dflash_cap && dflash2_.opt_enabled() && !abc_active())
             ? pos0 + (n_tot - offset) - DFlash2Drafter::kSlidingWindow
             : INT32_MIN;
 
@@ -929,17 +930,21 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
 
         // If DFlash2 is loaded, commit captured 5-layer hidden states within the 2048 sliding window!
         if (dflash2_.is_loaded() && b_dflash_cap) {
-            const int remaining_after = n_tot - (offset + T);
-            if (remaining_after < DFlash2Drafter::kSlidingWindow) {
-                if (!dflash2_.commit_window(b_dflash_cap, T, pos0, dflash_win_floor, ps, err)) {
-                    return false;
-                }
-                if (d_dflash_cap_) {
-                    // Preserve the last committed token's 5-tap hidden capture in
-                    // the canonical decode buffer; the batched prefill buffer is
-                    // scratch and is overwritten by the next chunk/request.
-                    hipMemcpyAsync(d_dflash_cap_, b_dflash_cap + size_t(T - 1) * size_t(spec_tap_width(H)),
-                                   size_t(spec_tap_width(H)) * sizeof(float), hipMemcpyDeviceToDevice, ps);
+            if (abc_active()) {
+                if (!abc_capture_rows(b_dflash_cap, T, pos0, ps, err)) return false;
+            } else {
+                const int remaining_after = n_tot - (offset + T);
+                if (remaining_after < DFlash2Drafter::kSlidingWindow) {
+                    if (!dflash2_.commit_window(b_dflash_cap, T, pos0, dflash_win_floor, ps, err)) {
+                        return false;
+                    }
+                    if (d_dflash_cap_) {
+                        // Preserve the last committed token's 5-tap hidden capture in
+                        // the canonical decode buffer; the batched prefill buffer is
+                        // scratch and is overwritten by the next chunk/request.
+                        hipMemcpyAsync(d_dflash_cap_, b_dflash_cap + size_t(T - 1) * size_t(spec_tap_width(H)),
+                                       size_t(spec_tap_width(H)) * sizeof(float), hipMemcpyDeviceToDevice, ps);
+                    }
                 }
             }
         }
@@ -960,6 +965,9 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
         const size_t hist_base = cached_tokens_.size();
         cached_tokens_.insert(cached_tokens_.end(), token_ids.begin() + offset, token_ids.begin() + offset + T);
         hist_note_appended(hist_base, T);
+        if (abc_is_online() && abc_active()) {
+            abc_online_.index_committed(cached_tokens_, cur_pos_, abc_context_len_);
+        }
         if (dfork_.params().jp_graft.enabled)
             dfork_.pmi().add_tokens(token_ids.data() + offset, T);
 
@@ -1038,6 +1046,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
     const int qk       = Sd * h_k;
     const int Cexp     = 3 * V; // expanded per-token GDN layout [q(h_v) | k(h_v) | v(h_v)]
 
+    if (!abc_begin_prefill(token_ids, cur_pos_, err)) return false;
     hipSetDevice(rt_.primary().id);
     hipStream_t ps = rt_.primary_stream();
     hipStream_t hs = rt_.helper_stream();
@@ -1259,7 +1268,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
         // DFlash2 Context-KV optimization: only positions >= this floor can
         // survive in the 2048-token ring, so captures/commits below it are dead
         // work (UKA_NO_DFLASH_OPT=1 -> INT32_MIN restores the legacy path).
-        const int dflash_win_floor = (b_dflash_cap && dflash2_.opt_enabled())
+        const int dflash_win_floor = (b_dflash_cap && dflash2_.opt_enabled() && !abc_active())
             ? pos0 + (n_tot - offset) - DFlash2Drafter::kSlidingWindow
             : INT32_MIN;
 
@@ -2350,17 +2359,21 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
 
         // If DFlash2 is loaded, commit captured 5-layer hidden states within the 2048 sliding window!
         if (dflash2_.is_loaded() && b_dflash_cap) {
-            const int remaining_after = n_tot - (offset + T);
-            if (remaining_after < DFlash2Drafter::kSlidingWindow) {
-                if (!dflash2_.commit_window(b_dflash_cap, T, pos0, dflash_win_floor, ps, err)) {
-                    return false;
-                }
-                if (d_dflash_cap_) {
-                    // Preserve the last committed token's 5-tap hidden capture in
-                    // the canonical decode buffer; the batched prefill buffer is
-                    // scratch and is overwritten by the next chunk/request.
-                    hipMemcpyAsync(d_dflash_cap_, b_dflash_cap + size_t(T - 1) * size_t(spec_tap_width(H)),
-                                   size_t(spec_tap_width(H)) * sizeof(float), hipMemcpyDeviceToDevice, ps);
+            if (abc_active()) {
+                if (!abc_capture_rows(b_dflash_cap, T, pos0, ps, err)) return false;
+            } else {
+                const int remaining_after = n_tot - (offset + T);
+                if (remaining_after < DFlash2Drafter::kSlidingWindow) {
+                    if (!dflash2_.commit_window(b_dflash_cap, T, pos0, dflash_win_floor, ps, err)) {
+                        return false;
+                    }
+                    if (d_dflash_cap_) {
+                        // Preserve the last committed token's 5-tap hidden capture in
+                        // the canonical decode buffer; the batched prefill buffer is
+                        // scratch and is overwritten by the next chunk/request.
+                        hipMemcpyAsync(d_dflash_cap_, b_dflash_cap + size_t(T - 1) * size_t(spec_tap_width(H)),
+                                       size_t(spec_tap_width(H)) * sizeof(float), hipMemcpyDeviceToDevice, ps);
+                    }
                 }
             }
         }
@@ -2380,6 +2393,9 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
         const size_t hist_base = cached_tokens_.size();
         cached_tokens_.insert(cached_tokens_.end(), token_ids.begin() + offset, token_ids.begin() + offset + T);
         hist_note_appended(hist_base, T);
+        if (abc_is_online() && abc_active()) {
+            abc_online_.index_committed(cached_tokens_, cur_pos_, abc_context_len_);
+        }
         if (dfork_.params().jp_graft.enabled)
             dfork_.pmi().add_tokens(token_ids.data() + offset, T);
 

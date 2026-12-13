@@ -36,7 +36,12 @@ void launch_dflash2_context_kv_write(
     const float* k_norm,     // [hd]
     __half* ring_k,          // [n_kv, window, hd]
     __half* ring_v,          // [n_kv, window, hd]
-    int rows, int start_pos, int n_kv, int hd, int window, float rope_theta, float eps, hipStream_t stream);
+    int rows, int start_pos, int n_kv, int hd, int window, float rope_theta, float eps, hipStream_t stream,
+    int rope_start_pos = -1, int row_stride = 0);
+
+void launch_dflash2_store_projected_kv(
+    const float* k_in, const float* v_in, float* interleaved_out,
+    int rows, int width, hipStream_t stream);
 
 // 2-tap grouped dynamic depthwise conv (pre-attention / pre-MLP, group_size=16)
 void launch_dflash2_conv_pre(
@@ -79,7 +84,8 @@ void launch_dflash2_attn(
     const __half* blk_v,     // [B, n_kv, hd]
     float* out_f32,          // [B, n_head, hd]
     int B, const int32_t* cache_len_ptr, int n_head, int n_kv, int hd, int window,
-    bool causal_block, hipStream_t stream, float* split_scratch = nullptr);
+    bool causal_block, hipStream_t stream, float* split_scratch = nullptr,
+    bool packed_ring = false);
 
 inline constexpr int kDFlash2AttentionSplits = 16;
 inline constexpr int kDFlash2AttentionPartial = 130; // 128 numerator values, max, sum
@@ -191,6 +197,8 @@ public:
     bool bind_exl3_main(const uint16_t* embd_bf16, const Exl3Matrix& lm_head, std::string& err);
 
     bool is_loaded() const { return loaded_; }
+    int sliding_window() const { return cfg_.sliding_window; }
+    int kv_width() const { return cfg_.num_key_value_heads * cfg_.head_dim; }
 
     // Commit `rows` captured target hidden states [rows, 5 * 2560] at positions [start_pos .. start_pos + rows - 1]
     bool commit_context(const float* captured_dev, int rows, int start_pos, hipStream_t ps, std::string& err);
@@ -237,6 +245,31 @@ public:
     // commit_context with an explicit window floor (dead writes below it are skipped).
     bool commit_window(const float* captured_dev, int rows, int start_pos, int win_floor,
                        hipStream_t ps, std::string& err);
+
+    // Experimental opt-in A/B/C context hook: write rows to packed ring slots
+    // starting at write_start_pos while applying RoPE for rope_start_pos.
+    // Unlike commit_window this performs no sliding-window/high-water skipping.
+    bool commit_context_remapped(const float* captured_dev, int rows,
+                                 int write_start_pos, int rope_start_pos,
+                                 hipStream_t ps, std::string& err);
+    bool project_context_hidden(const float* captured_dev, int rows,
+                                float* hidden_out_dev, hipStream_t ps, std::string& err);
+    bool commit_context_remapped_hidden(const float* hidden_dev, int rows,
+                                        int write_start_pos, int rope_start_pos,
+                                        hipStream_t ps, std::string& err);
+    bool project_context_kv(const float* hidden_dev, int rows, int start_pos, int capacity_rows,
+                            float* kv_cache_dev, hipStream_t ps, std::string& err);
+    bool commit_context_remapped_cached_kv(const float* kv_cache_dev, int source_start_pos, int rows,
+                                           int capacity_rows, int write_start_pos, int rope_start_pos,
+                                           hipStream_t ps, std::string& err);
+
+    // Experimental packed-ring attention treats slots [0, window) as the full
+    // context instead of deriving a contiguous absolute-position range.
+    void set_packed_ring_mode(bool enabled) {
+        if (packed_ring_mode_ != enabled) destroy_draft_graphs();
+        packed_ring_mode_ = enabled;
+    }
+    bool packed_ring_mode() const { return packed_ring_mode_; }
 
     // Parallel block-diffusion draft: produces `k` (1..15) draft tokens given `anchor_id` at `base_pos`!
     //
@@ -317,6 +350,7 @@ private:
     DFlash2Config cfg_;
     bool loaded_ = false;
     bool opt_enabled_ = true;   // context-KV window/incremental optimization
+    bool packed_ring_mode_ = false; // experimental packed-slot attention scan
     int  ctx_next_ = 0;         // high-water mark: positions < ctx_next_ committed
     int primary_dev_id_ = 0;
     int vocab_size_ = 248320;

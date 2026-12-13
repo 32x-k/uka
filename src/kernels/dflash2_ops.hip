@@ -108,16 +108,18 @@ __global__ void dflash2_context_kv_write_kernel(
     const float* __restrict__ k_norm,
     __half* __restrict__ ring_k,
     __half* __restrict__ ring_v,
-    int rows, int start_pos, int n_kv, int hd, int window, float rope_theta, float eps) {
+    int rows, int start_pos, int n_kv, int hd, int window, float rope_theta, float eps,
+    int rope_start_pos, int row_stride) {
     const int kvh  = blockIdx.x;
     const int row  = blockIdx.y;
     const int lane = threadIdx.x; // 0..31
     if (row >= rows || kvh >= n_kv) return;
 
     const int pos  = start_pos + row;
+    const int rope_pos = (rope_start_pos >= 0 ? rope_start_pos : start_pos) + row;
     const int slot = pos % window;
-    const float* ks = k_in + (static_cast<size_t>(row) * n_kv + kvh) * hd;
-    const float* vs = v_in + (static_cast<size_t>(row) * n_kv + kvh) * hd;
+    const float* ks = k_in + static_cast<size_t>(row) * row_stride + static_cast<size_t>(kvh) * hd;
+    const float* vs = v_in + static_cast<size_t>(row) * row_stride + static_cast<size_t>(kvh) * hd;
     __half* kd = ring_k + (static_cast<size_t>(kvh) * window + slot) * hd;
     __half* vd = ring_v + (static_cast<size_t>(kvh) * window + slot) * hd;
 
@@ -135,8 +137,8 @@ __global__ void dflash2_context_kv_write_kernel(
     float inv_f0 = powf(rope_theta, -2.0f * float(lane)      / 128.0f);
     float inv_f1 = powf(rope_theta, -2.0f * float(lane + 32) / 128.0f);
     float c0, s0, c1, s1;
-    sincosf(float(pos) * inv_f0, &s0, &c0);
-    sincosf(float(pos) * inv_f1, &s1, &c1);
+    sincosf(float(rope_pos) * inv_f0, &s0, &c0);
+    sincosf(float(rope_pos) * inv_f1, &s1, &c1);
 
     kd[lane]      = __float2half(k0 * c0 - k2 * s0);
     kd[lane + 64] = __float2half(k2 * c0 + k0 * s0);
@@ -147,6 +149,23 @@ __global__ void dflash2_context_kv_write_kernel(
     vd[lane + 32] = __float2half(vs[lane + 32]);
     vd[lane + 64] = __float2half(vs[lane + 64]);
     vd[lane + 96] = __float2half(vs[lane + 96]);
+}
+
+__global__ void dflash2_store_projected_kv_kernel(
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    float* __restrict__ interleaved_out,
+    int rows, int width) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int vec_width = width >> 2;
+    if (idx >= rows * vec_width) return;
+    const int row = idx / vec_width;
+    const int col4 = (idx % vec_width) << 2;
+    const float4 k = *reinterpret_cast<const float4*>(k_in + static_cast<size_t>(row) * width + col4);
+    const float4 v = *reinterpret_cast<const float4*>(v_in + static_cast<size_t>(row) * width + col4);
+    float* dst = interleaved_out + static_cast<size_t>(row) * 2 * width + col4;
+    *reinterpret_cast<float4*>(dst) = k;
+    *reinterpret_cast<float4*>(dst + width) = v;
 }
 
 __global__ void dflash2_conv_pre_kernel(
@@ -302,7 +321,7 @@ __global__ void dflash2_attn_kernel(
     const __half* __restrict__ blk_v,
     float* __restrict__ out_f32,
     int B, const int32_t* __restrict__ cache_len_ptr, int n_head, int n_kv, int hd, int window, int causal_block,
-    float* __restrict__ partial) {
+    float* __restrict__ partial, int packed_ring) {
     constexpr int kTileKV = 8;
     constexpr float kScale = 0.08838834765f; // 1 / sqrt(128)
     const int cache_len = *cache_len_ptr;
@@ -314,7 +333,7 @@ __global__ void dflash2_attn_kernel(
     const int gqa  = n_head / n_kv;
     const int groups = gqa / 4;
     const int split = Split ? blockIdx.z / groups : 0;
-    const bool split_context = Split && cache_len >= kDFlash2SplitMinContext;
+    const bool split_context = Split && (packed_ring || cache_len >= kDFlash2SplitMinContext);
     if (!split_context && split != 0) return;
     const int qh = kvh * gqa + (blockIdx.z % groups) * 4 + wave;
 
@@ -339,8 +358,8 @@ __global__ void dflash2_attn_kernel(
     const __half* rv_base = ring_v + static_cast<size_t>(kvh) * window * hd;
 
     const int q_pos   = cache_len + row;
-    int ctx_beg = (q_pos >= window - 1) ? (q_pos - (window - 1)) : 0;
-    int ctx_end = cache_len;
+    int ctx_beg = packed_ring ? 0 : ((q_pos >= window - 1) ? (q_pos - (window - 1)) : 0);
+    int ctx_end = packed_ring ? window : cache_len;
     if (split_context) {
         const int length = ctx_end - ctx_beg;
         ctx_end = ctx_beg + length * (split + 1) / kDFlash2AttentionSplits;
@@ -450,8 +469,8 @@ __global__ void dflash2_attn_kernel(
 }
 
 __global__ void dflash2_attn_merge_kernel(const float* partial, float* out,
-                                           const int32_t* cache_len) {
-    if (*cache_len < kDFlash2SplitMinContext) return;
+                                           const int32_t* cache_len, int packed_ring) {
+    if (!packed_ring && *cache_len < kDFlash2SplitMinContext) return;
     const float* src = partial + size_t(blockIdx.x) * kDFlash2AttentionSplits * kDFlash2AttentionPartial;
     float max_score = -1e30f;
     for (int split = 0; split < kDFlash2AttentionSplits; ++split)
@@ -681,9 +700,20 @@ void launch_dflash2_stream_mean(const float* R_hc, float* captured, int rows, in
 void launch_dflash2_context_kv_write(
     const float* k_in, const float* v_in, const float* k_norm,
     __half* ring_k, __half* ring_v,
-    int rows, int start_pos, int n_kv, int hd, int window, float rope_theta, float eps, hipStream_t stream) {
+    int rows, int start_pos, int n_kv, int hd, int window, float rope_theta, float eps, hipStream_t stream,
+    int rope_start_pos, int row_stride) {
+    if (row_stride <= 0) row_stride = n_kv * hd;
     hipLaunchKernelGGL(dflash2_context_kv_write_kernel, dim3(n_kv, rows), dim3(32), 0, stream,
-                       k_in, v_in, k_norm, ring_k, ring_v, rows, start_pos, n_kv, hd, window, rope_theta, eps);
+                       k_in, v_in, k_norm, ring_k, ring_v, rows, start_pos, n_kv, hd, window, rope_theta, eps,
+                       rope_start_pos, row_stride);
+}
+
+void launch_dflash2_store_projected_kv(
+    const float* k_in, const float* v_in, float* interleaved_out,
+    int rows, int width, hipStream_t stream) {
+    const int total = rows * (width >> 2);
+    hipLaunchKernelGGL(dflash2_store_projected_kv_kernel, dim3((total + 255) / 256), dim3(256), 0, stream,
+                       k_in, v_in, interleaved_out, rows, width);
 }
 
 void launch_dflash2_conv_pre(const float* input, const float* dynamic, const float* base, float* output, int B, int H, hipStream_t stream) {
@@ -712,18 +742,19 @@ void launch_dflash2_attn(
     const __half* q_fp16, const __half* ring_k, const __half* ring_v,
     const __half* blk_k, const __half* blk_v, float* out_f32,
     int B, const int32_t* cache_len_ptr, int n_head, int n_kv, int hd, int window,
-    bool causal_block, hipStream_t stream, float* split_scratch) {
+    bool causal_block, hipStream_t stream, float* split_scratch, bool packed_ring) {
     const int gqa = n_head / n_kv;
+    const int packed = packed_ring ? 1 : 0;
     if (split_scratch) {
         hipLaunchKernelGGL(dflash2_attn_kernel<true>, dim3(n_kv, B, gqa / 4 * kDFlash2AttentionSplits),
                            dim3(128), 0, stream, q_fp16, ring_k, ring_v, blk_k, blk_v, out_f32,
-                           B, cache_len_ptr, n_head, n_kv, hd, window, causal_block, split_scratch);
+                           B, cache_len_ptr, n_head, n_kv, hd, window, causal_block, split_scratch, packed);
         hipLaunchKernelGGL(dflash2_attn_merge_kernel, dim3(B * n_head), dim3(128), 0, stream,
-                           split_scratch, out_f32, cache_len_ptr);
+                           split_scratch, out_f32, cache_len_ptr, packed);
     } else {
         hipLaunchKernelGGL(dflash2_attn_kernel<false>, dim3(n_kv, B, gqa / 4), dim3(128), 0, stream,
                            q_fp16, ring_k, ring_v, blk_k, blk_v, out_f32, B, cache_len_ptr,
-                           n_head, n_kv, hd, window, causal_block, nullptr);
+                           n_head, n_kv, hd, window, causal_block, nullptr, packed);
     }
 }
 

@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <immintrin.h>
@@ -313,6 +314,14 @@ bool DFlash2Drafter::load(
         cfg_.conv_kernel_size != 2 || cfg_.conv_group_size != 16) {
         err = "Unsupported DFlash2 config: " + dflash2_config_summary(cfg_);
         return false;
+    }
+    if (const char* sw = std::getenv("UKA_DFLASH_RING_WINDOW"); sw && *sw) {
+        const int override_window = std::atoi(sw);
+        if (override_window < cfg_.sliding_window || override_window > 8192) {
+            err = "UKA_DFLASH_RING_WINDOW must be in [checkpoint_window, 8192]";
+            return false;
+        }
+        cfg_.sliding_window = override_window;
     }
     target_hidden_size_ = target_hidden_size > 0 ? target_hidden_size : cfg_.hidden_size;
     unsigned mix_rows = 0;
@@ -634,6 +643,110 @@ bool DFlash2Drafter::commit_window(const float* captured_dev, int rows, int star
     return true;
 }
 
+bool DFlash2Drafter::commit_context_remapped(const float* captured_dev, int rows,
+                                             int write_start_pos, int rope_start_pos,
+                                             hipStream_t ps, std::string& err) {
+    if (!loaded_) { err = "DFlash2 not loaded"; return false; }
+    if (rows <= 0) return true;
+    const int kInDim = tap_width();
+    for (int off = 0; off < rows; off += kCommitChunk) {
+        const int chunk = std::min(kCommitChunk, rows - off);
+        const float* in_ptr = captured_dev + static_cast<size_t>(off) * kInDim;
+        kernels::launch_gemm(TensorType::UKA_Q8, w_fc_, in_ptr, d_c_proj_, chunk, cfg_.hidden_size, kInDim, ps);
+        kernels::launch_rms_norm_grouped(d_c_proj_, w_hidden_norm_, d_c_hid_, cfg_.hidden_size, chunk, 1, rms_eps_, ps);
+        for (int l = 0; l < cfg_.num_layers; ++l) {
+            kernels::launch_gemm(TensorType::UKA_Q8, layers_[l].k_proj, d_c_hid_, d_c_k_, chunk, cfg_.num_key_value_heads * cfg_.head_dim, cfg_.hidden_size, ps);
+            kernels::launch_gemm(TensorType::UKA_Q8, layers_[l].v_proj, d_c_hid_, d_c_v_, chunk, cfg_.num_key_value_heads * cfg_.head_dim, cfg_.hidden_size, ps);
+            kernels::launch_dflash2_context_kv_write(
+                d_c_k_, d_c_v_, layers_[l].k_norm, layers_[l].ring_k, layers_[l].ring_v,
+                chunk, write_start_pos + off, cfg_.num_key_value_heads, cfg_.head_dim,
+                cfg_.sliding_window, rope_theta_, rms_eps_, ps, rope_start_pos + off);
+        }
+    }
+    return true;
+}
+
+bool DFlash2Drafter::project_context_hidden(const float* captured_dev, int rows,
+                                            float* hidden_out_dev, hipStream_t ps, std::string& err) {
+    if (!loaded_) { err = "DFlash2 not loaded"; return false; }
+    if (rows <= 0) return true;
+    if (!hidden_out_dev) { err = "DFlash2 hidden projection output is null"; return false; }
+    const int kInDim = tap_width();
+    for (int off = 0; off < rows; off += kCommitChunk) {
+        const int chunk = std::min(kCommitChunk, rows - off);
+        const float* in_ptr = captured_dev + static_cast<size_t>(off) * kInDim;
+        float* out_ptr = hidden_out_dev + static_cast<size_t>(off) * cfg_.hidden_size;
+        kernels::launch_gemm(TensorType::UKA_Q8, w_fc_, in_ptr, d_c_proj_, chunk, cfg_.hidden_size, kInDim, ps);
+        kernels::launch_rms_norm_grouped(d_c_proj_, w_hidden_norm_, out_ptr, cfg_.hidden_size, chunk, 1, rms_eps_, ps);
+    }
+    return true;
+}
+
+bool DFlash2Drafter::commit_context_remapped_hidden(const float* hidden_dev, int rows,
+                                                    int write_start_pos, int rope_start_pos,
+                                                    hipStream_t ps, std::string& err) {
+    if (!loaded_) { err = "DFlash2 not loaded"; return false; }
+    if (rows <= 0) return true;
+    if (!hidden_dev) { err = "DFlash2 hidden projection input is null"; return false; }
+    for (int off = 0; off < rows; off += kCommitChunk) {
+        const int chunk = std::min(kCommitChunk, rows - off);
+        const float* in_ptr = hidden_dev + static_cast<size_t>(off) * cfg_.hidden_size;
+        for (int l = 0; l < cfg_.num_layers; ++l) {
+            kernels::launch_gemm(TensorType::UKA_Q8, layers_[l].k_proj, in_ptr, d_c_k_, chunk, cfg_.num_key_value_heads * cfg_.head_dim, cfg_.hidden_size, ps);
+            kernels::launch_gemm(TensorType::UKA_Q8, layers_[l].v_proj, in_ptr, d_c_v_, chunk, cfg_.num_key_value_heads * cfg_.head_dim, cfg_.hidden_size, ps);
+            kernels::launch_dflash2_context_kv_write(
+                d_c_k_, d_c_v_, layers_[l].k_norm, layers_[l].ring_k, layers_[l].ring_v,
+                chunk, write_start_pos + off, cfg_.num_key_value_heads, cfg_.head_dim,
+                cfg_.sliding_window, rope_theta_, rms_eps_, ps, rope_start_pos + off);
+        }
+    }
+    return true;
+}
+
+bool DFlash2Drafter::project_context_kv(const float* hidden_dev, int rows, int start_pos, int capacity_rows,
+                                        float* kv_cache_dev, hipStream_t ps, std::string& err) {
+    if (!loaded_) { err = "DFlash2 not loaded"; return false; }
+    if (rows <= 0) return true;
+    if (!hidden_dev || !kv_cache_dev) { err = "DFlash2 projected KV cache input/output is null"; return false; }
+    if (start_pos < 0 || start_pos + rows > capacity_rows) {
+        err = "DFlash2 projected KV cache range is outside its capacity";
+        return false;
+    }
+    const int width = cfg_.num_key_value_heads * cfg_.head_dim;
+    for (int off = 0; off < rows; off += kCommitChunk) {
+        const int chunk = std::min(kCommitChunk, rows - off);
+        const float* in_ptr = hidden_dev + static_cast<size_t>(off) * cfg_.hidden_size;
+        for (int l = 0; l < cfg_.num_layers; ++l) {
+            kernels::launch_gemm(TensorType::UKA_Q8, layers_[l].k_proj, in_ptr, d_c_k_, chunk, width, cfg_.hidden_size, ps);
+            kernels::launch_gemm(TensorType::UKA_Q8, layers_[l].v_proj, in_ptr, d_c_v_, chunk, width, cfg_.hidden_size, ps);
+            float* dst = kv_cache_dev + (static_cast<size_t>(l) * capacity_rows + start_pos + off) * 2 * width;
+            kernels::launch_dflash2_store_projected_kv(d_c_k_, d_c_v_, dst, chunk, width, ps);
+        }
+    }
+    return true;
+}
+
+bool DFlash2Drafter::commit_context_remapped_cached_kv(const float* kv_cache_dev, int source_start_pos, int rows,
+                                                       int capacity_rows, int write_start_pos, int rope_start_pos,
+                                                       hipStream_t ps, std::string& err) {
+    if (!loaded_) { err = "DFlash2 not loaded"; return false; }
+    if (rows <= 0) return true;
+    if (!kv_cache_dev) { err = "DFlash2 projected KV cache is null"; return false; }
+    if (source_start_pos < 0 || source_start_pos + rows > capacity_rows) {
+        err = "DFlash2 projected KV read range is outside its capacity";
+        return false;
+    }
+    const int width = cfg_.num_key_value_heads * cfg_.head_dim;
+    for (int l = 0; l < cfg_.num_layers; ++l) {
+        const float* base = kv_cache_dev + (static_cast<size_t>(l) * capacity_rows + source_start_pos) * 2 * width;
+        kernels::launch_dflash2_context_kv_write(
+            base, base + width, layers_[l].k_norm, layers_[l].ring_k, layers_[l].ring_v,
+            rows, write_start_pos, cfg_.num_key_value_heads, cfg_.head_dim,
+            cfg_.sliding_window, rope_theta_, rms_eps_, ps, rope_start_pos, 2 * width);
+    }
+    return true;
+}
+
 // Shared draft forward: fills h_sel_->{cands,unary,edges,lse} after a single
 // block-diffusion pass over k positions (anchor + mask rows). Both
 // draft_block (greedy lattice walk) and draft_marginals (true per-position
@@ -715,7 +828,7 @@ bool DFlash2Drafter::submit_draft_(int k, int base_pos, int32_t anchor_id,
                                                 d_q_fp16_, d_k_blk_, d_v_blk_,
                                                 B, &d_sel_->base_pos, cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim, rope_theta_, rms_eps_, s);
             kernels::launch_dflash2_attn(d_q_fp16_, lw.ring_k, lw.ring_v, d_k_blk_, d_v_blk_, d_attn_out_,
-                                         B, &d_sel_->base_pos, cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim, cfg_.sliding_window, cfg_.causal, s, d_attn_splits_);
+                                         B, &d_sel_->base_pos, cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim, cfg_.sliding_window, cfg_.causal, s, d_attn_splits_, packed_ring_mode_);
             projection(lw.o_proj, d_attn_out_, d_proj_, cfg_.hidden_size, cfg_.num_attention_heads * cfg_.head_dim);
             kernels::launch_dflash2_conv_post_rms(d_proj_, d_dyn_, lw.attn_conv_base, d_hid_[cur], lw.post_attn_norm,
                                                   d_res_, d_norm_, B, cfg_.hidden_size, rms_eps_, s);

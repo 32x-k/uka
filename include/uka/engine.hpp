@@ -1,6 +1,7 @@
 #pragma once
 
 #include "uka/ple_ng8.hpp"
+#include "uka/dflash_online_retrieval.hpp"
 #include <future>
 
 #include "uka/batch_decode.hpp"
@@ -905,6 +906,59 @@ private:
     // Speculative Decoding state (MTP and/or DFlash2, allocated only when load_mtp()/load_dflash2() is called)
     MtpDrafter mtp_;
     DFlash2Drafter dflash2_;
+
+    // Opt-in Minimal Decisive A/B/C experiment (UKA_DFLASH_ABC). The default
+    // Off path is byte-for-byte the normal DFlash2 flow; the modes below pack
+    // selected target hidden taps into the draft ring and scan slots [0,2048).
+    enum class DflashAbcMode { Off, A, BOrig, BVirt, BOnline, BOnlineOrig, BHierarchical, COrig, CVirt };
+    struct DflashAbcSpan {
+        int start = 0;
+        int rows = 0;
+    };
+    DflashAbcMode abc_mode_ = DflashAbcMode::Off;
+    int photon_cap_ = 0;
+    int photon_min_score_ = 0;
+    int abc_hist_len_ = 512;
+    int abc_local_len_ = 1536;
+    int abc_context_len_ = 2048;
+    int abc_relevant_config_ = -1;
+    int abc_random_config_ = -1;
+    int abc_relevant_start_ = -1;
+    int abc_random_start_ = -1;
+    int abc_reserve_rows_ = 512;
+    int abc_capacity_rows_ = 0;
+    int abc_captured_hi_ = 0;
+    int abc_row_elems_ = 0;
+    bool abc_prompt_planned_ = false;
+    float* abc_repo_ = nullptr; // [capacity, spec_tap_width] dense absolute-position rows
+    float* abc_hidden_repo_ = nullptr;
+    float* abc_kv_repo_ = nullptr;
+    bool abc_hidden_cache_enabled_ = true;
+    bool abc_kv_cache_enabled_ = true;
+    int abc_projected_hi_ = 0;
+    int abc_refresh_tokens_ = 1;
+    int abc_last_build_pos_ = -1;
+    int abc_built_hist_start_ = -1;
+    bool abc_online_disabled_ = false;
+    DflashOnlineRetrieval abc_online_;
+    std::vector<uint8_t> abc_word_pieces_;
+    int abc_rebuild_count_ = 0;
+    int abc_reuse_count_ = 0;
+
+    bool abc_active() const { return abc_mode_ != DflashAbcMode::Off && !abc_online_disabled_; }
+    bool abc_is_online() const {
+        return abc_mode_ == DflashAbcMode::BOnline || abc_mode_ == DflashAbcMode::BOnlineOrig ||
+               abc_mode_ == DflashAbcMode::BHierarchical;
+    }
+    bool abc_configure_from_env(std::string& err);
+    void abc_reset_sequence();
+    bool abc_begin_prefill(const std::vector<int32_t>& token_ids, int pos0, std::string& err);
+    bool abc_capture_rows(const float* captured_dev, int rows, int start_pos,
+                          hipStream_t ps, std::string& err);
+    bool abc_rebuild_context(int pos0, hipStream_t ps, std::string& err);
+    bool abc_write_span(int source, int rows, int write, int rope, hipStream_t ps, std::string& err);
+    bool abc_online_fallback(int pos, hipStream_t ps, std::string& err);
+    int abc_draft_base_pos(int pos0) const;
     hipStream_t tree_draft_stream_ = nullptr;
     // Hidden-tap rows use the loaded DFlash2 checkpoint's configured tap count.
     // The DFly2-only fallback keeps the legacy five-slot 125B layout.

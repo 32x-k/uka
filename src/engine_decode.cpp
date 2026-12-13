@@ -1467,7 +1467,9 @@ bool UkaEngine::forward_token_impl(int32_t token_id, int32_t& next_token, std::s
     if (suffix_drafter_) suffix_drafter_->append_tokens(&token_id, 1);
     note_ngram_tokens(&token_id, 1);
     if (commit_dflash && d_dflash_cap_ && dflash2_.is_loaded()) {
-        if (!dflash2_.commit_context(d_dflash_cap_, 1, cur_pos_, ps, err)) return false;
+        if (abc_active()) {
+            if (!abc_capture_rows(d_dflash_cap_, 1, cur_pos_, ps, err)) return false;
+        } else if (!dflash2_.commit_context(d_dflash_cap_, 1, cur_pos_, ps, err)) return false;
     }
     if (!lm_head_record_fused_ && use_host_sampling()) {
         next_token = sample_from_logits(d_logits_, static_cast<int>(tok_.vocab_size()), ps);

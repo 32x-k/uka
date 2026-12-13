@@ -110,6 +110,7 @@ int main(int argc, char** argv) {
     std::string exl3_dir;
     bool hot_explicit = false;
     std::string prompt = "日本の神話における稲荷神について簡潔に説明してください。";
+    std::string prompt_file;
     int max_tokens = 64;
     int max_seq = 4096;
     int hot_experts = 165;
@@ -178,6 +179,7 @@ int main(int argc, char** argv) {
             exl3_dir = argv[i];
         }
         else if ((a == "-p" || a == "--prompt") && i + 1 < argc) prompt = argv[++i];
+        else if (a == "--prompt-file" && i + 1 < argc) prompt_file = argv[++i];
         else if ((a == "-n" || a == "--max-tokens") && i + 1 < argc) max_tokens = std::atoi(argv[++i]);
         else if (a == "--max-seq" && i + 1 < argc) { max_seq = std::atoi(argv[++i]); max_seq_explicit = true; }
         else if (a == "--hot-experts" && i + 1 < argc) { hot_experts = std::atoi(argv[++i]); hot_explicit = true; }
@@ -204,6 +206,9 @@ int main(int argc, char** argv) {
             dflash2_cjk64k = (v != "full");
             dflash2_vocab_explicit = true;
         }
+        else if (a == "--photon-max-tree-nodes" && i + 1 < argc) setenv("UKA_PHOTON_MAX_TREE_NODES", argv[++i], 1);
+        else if (a == "--photon-gate-min-score" && i + 1 < argc) setenv("UKA_PHOTON_GATE_MIN_SCORE", argv[++i], 1);
+        else if (a == "--photon-ret-tokens" && i + 1 < argc) setenv("UKA_PHOTON_RET_TOKENS", argv[++i], 1);
         else if (a == "--tree-spec") {
             // Optional node count: --tree-spec 8|12|16 (default UKA_TREE_NODES or 8)
             if (i + 1 < argc && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9') tree_nodes = std::atoi(argv[++i]);
@@ -250,6 +255,15 @@ int main(int argc, char** argv) {
         return 1;
     }
 #endif
+    if (!prompt_file.empty()) {
+        std::ifstream in(prompt_file, std::ios::binary);
+        if (!in) {
+            std::fprintf(stderr, "--prompt-file open failed: %s\n", prompt_file.c_str());
+            return 1;
+        }
+        prompt.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+
     if (max_batch_size < 1 || max_batch_size > 4) {
         std::fprintf(stderr, "--max-batch-size / UKA_HTTP_MAX_BATCH must be in the range 1..4\n");
         return 1;

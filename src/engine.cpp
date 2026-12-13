@@ -23,6 +23,11 @@ namespace uka {
 using namespace engine_detail;
 
 UkaEngine::~UkaEngine() {
+    if (abc_mode_ != DflashAbcMode::Off) {
+        std::fprintf(stderr, "[uka-abc] context rebuilds=%d reuses=%d refresh_tokens=%d hidden_cache=%d kv_cache=%d\n",
+                     abc_rebuild_count_, abc_reuse_count_, abc_refresh_tokens_,
+                     abc_hidden_cache_enabled_ ? 1 : 0, abc_kv_cache_enabled_ ? 1 : 0);
+    }
     unload();
 }
 
@@ -214,6 +219,11 @@ void UkaEngine::unload() {
         ple_hist_dev_ = nullptr;
         exl3_qk_ = nullptr;
     }
+    abc_repo_ = nullptr;
+    abc_hidden_repo_ = nullptr;
+    abc_kv_repo_ = nullptr;
+    abc_capacity_rows_ = 0;
+    abc_row_elems_ = 0;
     for (void* p : uma_registered_) rt_.unregister_uma_region(p);
     uma_registered_.clear();
     for (void* p : uma_managed_) hipFree(p);
@@ -352,6 +362,7 @@ void UkaEngine::reset_state() {
     ple_prev_[1] = -1;
     mtp_.reset();
     dflash2_.reset();
+    abc_reset_sequence();
     dfork_.pmi().new_context();
     tree_diag_round_ = 0;
     target_rows_.reset();

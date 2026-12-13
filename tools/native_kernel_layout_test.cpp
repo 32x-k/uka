@@ -344,7 +344,7 @@ int main(int argc, char** argv) {
             using Attn = StaticKernelSpec<
                 const void*, const void*, const void*, const void*, const void*, float*,
                 int32_t, const int32_t*, int32_t, int32_t, int32_t, int32_t, int32_t,
-                float*>;
+                float*, int32_t>;
             check_kernel_layout<Attn>(state, artifact, "dflash2_attn_kernel<",
                                       "DFlash2 attention");
         }

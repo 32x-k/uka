@@ -245,6 +245,7 @@ add_library(uka_core STATIC
     src/vision.cpp
     src/checkpoint_disk.cpp
     src/engine.cpp
+    src/engine_abc.cpp
     src/engine_load.cpp
     src/engine_kvoffload.cpp
     src/engine_mix.cpp
@@ -460,6 +461,14 @@ target_link_libraries(uka-dfly2-gpu-fixture PRIVATE uka_core)
 add_executable(uka-dflash2-config-test src/dflash2_config_test.cpp src/dflash2_config.cpp)
 target_include_directories(uka-dflash2-config-test PRIVATE include)
 target_compile_options(uka-dflash2-config-test PRIVATE -O3 -Wall -Wextra -Werror)
+
+add_executable(uka-dflash-abc-plan-test src/dflash_abc_plan_test.cpp src/tree_spec.cpp src/dflash2_config.cpp)
+target_include_directories(uka-dflash-abc-plan-test PRIVATE include)
+target_compile_options(uka-dflash-abc-plan-test PRIVATE -O3 -Wall -Wextra -Werror)
+
+add_executable(uka-dflash-online-retrieval-test src/dflash_online_retrieval_test.cpp)
+target_include_directories(uka-dflash-online-retrieval-test PRIVATE include)
+target_compile_options(uka-dflash-online-retrieval-test PRIVATE -O3 -Wall -Wextra -Werror)
 
 # Vision on-demand lifecycle + DFlash2 Context-KV window planner test (CPU-only, no HIP calls)
 add_executable(uka-vision-dflash-opt-test src/vision_dflash_opt_test.cpp)
@@ -683,6 +692,8 @@ enable_testing()
 
 uka_add_test(uka-mix-e2e gpu-smoke uka-mix-e2e-test)
 set_tests_properties(uka-mix-e2e PROPERTIES TIMEOUT 180)
+uka_add_test(uka-dflash-abc-plan cpu-fast uka-dflash-abc-plan-test)
+uka_add_test(uka-dflash-online-retrieval cpu-fast uka-dflash-online-retrieval-test)
 uka_add_test(uka-native-offload-wait cpu-fast uka-mix-e2e-native-test --offload-wait)
 uka_add_test(uka-native-capture-guards cpu-fast uka-mix-e2e-native-test --capture-guards)
 uka_add_test(uka-mix-e2e-native gpu-smoke uka-mix-e2e-native-test)

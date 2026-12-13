@@ -287,6 +287,7 @@ bool UkaEngine::load_dflash2(const std::string& dflash2_dir, int n_draft, std::s
     }
 
     if (!init_verify_scratch(dflash2_n_draft_ + 1, err)) return false;
+    if (!abc_configure_from_env(err)) return false;
     // Pre-build HIP graphs for adaptive verify sizes T in {2, 3, 4, 6, 8, 12, 16} (supports Burst-15!)
     for (int t : {2, 3, 4, 6, 8, 12, 16}) {
         if (t <= dflash2_n_draft_ + 1 && !v_graphs_[t].ready) build_verify_graphs(t);
@@ -353,8 +354,15 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
     hipStream_t ps = rt_.primary_stream();
 
     const bool prof = prof_enabled();
+    const bool abc_prof = std::getenv("UKA_ABC_PROF") != nullptr;
     auto now_ms = []() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
-    double t0 = prof ? now_ms() : 0.0;
+    if (abc_prof) {
+        hipStreamSynchronize(ps);
+        if (gdn_commit_stream_) hipStreamSynchronize(gdn_commit_stream_);
+    }
+    double t0 = (prof || abc_prof) ? now_ms() : 0.0;
+    double abc_ms_rebuild = 0.0, abc_ms_draft = 0.0, abc_ms_verify = 0.0,
+           abc_ms_rollback = 0.0, abc_ms_commit = 0.0;
 
     if (dflash2_.is_loaded() || (suffix_drafter_ && !mtp_.is_loaded())) {
         // BanditSpec online (drafter, draft_len) controller (UKA_BANDIT_SPEC=0
@@ -412,10 +420,26 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
             const int limit = std::max(1, std::min(bandit_on ? barm.draft_len : dflash2_n_draft_, avail - 1));
             const float td = (sampling_.temperature > 0.0f) ? sampling_.draft_temp() : 0.0f;
             drafts_stochastic = (td > 0.0f);
-            if (!dflash2_.draft_block(limit, pos0, cur_tok, drafts, confs, ps, err,
+            int draft_base_pos = pos0;
+            double abc_t_rebuild0 = 0.0, abc_t_draft0 = abc_prof ? now_ms() : 0.0;
+            if (abc_active()) {
+                abc_t_rebuild0 = abc_prof ? now_ms() : 0.0;
+                if (!abc_rebuild_context(pos0, ps, err)) return false;
+                if (abc_prof) {
+                    hipStreamSynchronize(ps);
+                    abc_ms_rebuild = now_ms() - abc_t_rebuild0;
+                    abc_t_draft0 = now_ms();
+                }
+                draft_base_pos = abc_draft_base_pos(pos0);
+            }
+            if (!dflash2_.draft_block(limit, draft_base_pos, cur_tok, drafts, confs, ps, err,
                                       td, drafts_stochastic ? &rng_ : nullptr,
                                       drafts_stochastic ? &q_probs[0][0] : nullptr,
                                       drafts_stochastic ? &q_toks[0][0] : nullptr)) return false;
+            if (abc_prof) {
+                hipStreamSynchronize(ps);
+                abc_ms_draft = now_ms() - abc_t_draft0;
+            }
         }
         // UKA_UNISPEC=1: estimate per-draft acceptance confidence from the
         // confidence-weighted n-gram scorer. This feeds the verify-length
@@ -430,7 +454,7 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
                                  drafts.data(), static_cast<int32_t>(drafts.size()),
                                  confs.data());
         }
-        double t1 = prof ? now_ms() : 0.0;
+        double t1 = (prof || abc_prof) ? now_ms() : 0.0;
         const int K_draft = static_cast<int>(drafts.size());
         int K = K_draft;
         if (!confs.empty() && K_draft >= 3) {
@@ -472,8 +496,13 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
 
         const int32_t ple_prev_snap[2] = {ple_prev_[0], ple_prev_[1]};
         std::vector<int32_t> preds;
+        const double abc_t_verify0 = abc_prof ? now_ms() : 0.0;
         if (!verify_tokens_batch(verify_toks, preds, err)) return false;
-        double t2 = prof ? now_ms() : 0.0;
+        if (abc_prof) {
+            hipStreamSynchronize(ps);
+            abc_ms_verify = now_ms() - abc_t_verify0;
+        }
+        double t2 = (prof || abc_prof) ? now_ms() : 0.0;
 
         int n_acc = 0;
         const bool update_sampling_history = suffix_drafter_ && use_host_sampling() && sampling_.repeat_penalty > 1.0f;
@@ -546,27 +575,44 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
             gdn_parity_ ^= 1;
         }
         double t3 = 0.0;
-        if (prof) {
+        if (prof || abc_prof) {
             if (!gpu_status(hipStreamSynchronize(ps), err)) return false;
             t3 = now_ms();
+            abc_ms_rollback = t3 - t2;
         }
 
-        if (dflash2_.is_loaded() && !dflash2_.commit_context(v_dflash_cap_, n_keep, pos0, ps, err)) {
-            return false;
+        if (dflash2_.is_loaded()) {
+            if (abc_active()) {
+                if (!abc_capture_rows(v_dflash_cap_, n_keep, pos0, ps, err)) return false;
+            } else if (!dflash2_.commit_context(v_dflash_cap_, n_keep, pos0, ps, err)) {
+                return false;
+            }
         }
         if (dflash2_.is_loaded() && d_dflash_cap_) {
             const size_t row_elems = size_t(spec_tap_width(ModelGeometry(model_.config()).hidden()));
             if (!gpu_status(hipMemcpyAsync(d_dflash_cap_, v_dflash_cap_ + size_t(n_keep - 1) * row_elems,
                            row_elems * sizeof(float), hipMemcpyDeviceToDevice, ps), err)) return false;
         }
-        if (prof) {
+        if (prof || abc_prof) {
             if (!gpu_status(hipStreamSynchronize(ps), err)) return false;
             double t4 = now_ms();
-            static int df_step_cnt = 0;
-            if (++df_step_cnt <= 8) {
-                std::fprintf(stderr, "\n[uka-%s-prof step=%d acc=%d/%d] total=%.2fms | draft=%.2f | verify=%.2f | rollback=%.2f | commit=%.2f\n",
-                             confs.empty() ? "suffix" : "dflash2", df_step_cnt, n_acc, K, t4 - t0, t1 - t0, t2 - t1, t3 - t2, t4 - t3);
+            abc_ms_commit = t4 - t3;
+            if (abc_prof) {
+                const double total = t4 - t0;
+                const double other = total - abc_ms_rebuild - abc_ms_draft - abc_ms_verify -
+                                     abc_ms_rollback - abc_ms_commit;
+                std::fprintf(stderr, "[uka-abc-prof] pos=%d acc=%d/%d rebuild=%.3f draft=%.3f verify=%.3f rollback_cpu=%.3f commit=%.3f other_cpu=%.3f total=%.3f\n",
+                             pos0, n_acc, K, abc_ms_rebuild, abc_ms_draft, abc_ms_verify,
+                             abc_ms_rollback, abc_ms_commit, other, total);
                 std::fflush(stderr);
+            }
+            if (prof) {
+                static int df_step_cnt = 0;
+                if (++df_step_cnt <= 8) {
+                    std::fprintf(stderr, "\n[uka-%s-prof step=%d acc=%d/%d] total=%.2fms | draft=%.2f | verify=%.2f | rollback=%.2f | commit=%.2f\n",
+                                 confs.empty() ? "suffix" : "dflash2", df_step_cnt, n_acc, K, t4 - t0, t1 - t0, t2 - t1, t3 - t2, t4 - t3);
+                    std::fflush(stderr);
+                }
             }
         }
         if (bandit_on) {

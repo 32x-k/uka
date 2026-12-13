@@ -1759,12 +1759,16 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
         !std::getenv("UKA_GGUF_PARALLEL_TREE");
     if (!decode_order && !ensure_tree_scratch(err)) return false;
 
+    if (abc_active() && !abc_rebuild_context(pos0, ps, err)) return false;
+    const int draft_pos = abc_active() ? abc_draft_base_pos(pos0) : pos0;
+    const int cap = abc_active() ? photon_cap_ : 0;
     const auto evict_nodes = tree_evict_nodes(tree_evict_set_);
     int draft_nodes = tree_nodes_;
     if (tree_evict_) {
         const auto end = std::upper_bound(evict_nodes.begin(), evict_nodes.end(), avail);
         draft_nodes = end == evict_nodes.begin() ? 1 : *(end - 1);
     }
+    if (cap) draft_nodes = std::min(draft_nodes, cap);
     const int limit = std::min({draft_nodes - 1, dflash2_.max_draft_tokens(), avail - 1});
     if (avail < 2 || (tree_evict_ && limit < 1)) {
         int32_t next = 0;
@@ -1816,7 +1820,7 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
     if (overlap_root) {
         if (!gpu_status(hipEventRecord(ev_primary_, ps), err) ||
             !gpu_status(hipStreamWaitEvent(tree_draft_stream_, ev_primary_, 0), err)) return false;
-        if (!dflash2_.begin_draft_marginals(limit, pos0, cur_tok, tree_draft_stream_, err)) return false;
+        if (!dflash2_.begin_draft_marginals(limit, draft_pos, cur_tok, tree_draft_stream_, err)) return false;
         launch_ngram_lookup();
         const bool root_ok = forward_token_impl(cur_tok, root_prediction, err, false, false);
         std::string draft_err;
@@ -1824,14 +1828,16 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
             limit, &cand_toks[0][0], &cand_probs[0][0], draft_err, selector ? &selector_edges : nullptr);
         if (!root_ok) return false;
         if (!draft_ok) { err = std::move(draft_err); return false; }
-        if (!dflash2_.commit_context(d_dflash_cap_, 1, pos0, ps, err)) return false;
+        if (abc_active()) {
+            if (!abc_capture_rows(d_dflash_cap_, 1, pos0, ps, err)) return false;
+        } else if (!dflash2_.commit_context(d_dflash_cap_, 1, pos0, ps, err)) return false;
     } else if (limit > 0) {
         if (ngram_on) {
-            if (!dflash2_.begin_draft_marginals(limit, pos0, cur_tok, ps, err)) return false;
+            if (!dflash2_.begin_draft_marginals(limit, draft_pos, cur_tok, ps, err)) return false;
             launch_ngram_lookup();
             if (!dflash2_.finish_draft_marginals(limit, &cand_toks[0][0], &cand_probs[0][0], err,
                                                  selector ? &selector_edges : nullptr)) return false;
-        } else if (!dflash2_.draft_marginals(limit, pos0, cur_tok, &cand_toks[0][0],
+        } else if (!dflash2_.draft_marginals(limit, draft_pos, cur_tok, &cand_toks[0][0],
                                              &cand_probs[0][0], ps, err,
                                              selector ? &selector_edges : nullptr)) {
             return false;
@@ -1889,6 +1895,8 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
     int selected_nodes = 0;
     double selected_expected = 0.0;
     double selected_cost = 0.0;
+    const int saved_budget = dfork_.params().max_nodes;
+    if (cap) dfork_.params_mut().max_nodes = std::min(saved_budget, cap - 1);
     if (tree_evict_) {
         const auto choice = tree_evict_select(cur_tok, pos0, draft_nodes, cands, dfork_,
                                               sequoia_on, tree_evict_set_, selector, limit,
@@ -1907,6 +1915,7 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
     } else {
         dfork_.build(cur_tok, pos0, cands, limit, spec);
     }
+    if (cap) dfork_.params_mut().max_nodes = saved_budget;
     if (!tree_evict_) selected_nodes = spec.n_nodes;
 
     TreeSpec oracle;
@@ -1976,6 +1985,10 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
                                              ngram_branch_params_, &ngram_stats);
     }
 
+    if (cap && spec.n_nodes > cap) {
+        err = "PHOTON tree budget exceeded";
+        return false;
+    }
     const bool ngram_diag = ngram_v2_active &&
         env_flag_default_on(std::getenv("UKA_NGRAM_DIAG"));
     const bool ngram_fired = ngram_v2_active &&
@@ -2153,7 +2166,9 @@ bool UkaEngine::speculative_step_tree(int32_t cur_tok, std::vector<int32_t>& out
         kernels::launch_dflash2_gather(v_dflash_cap_, path_dev, n_keep,
                                        spec_tap_width(ModelGeometry(model_.config()).hidden()),
                                        v_tree_gather_, ps);
-        if (!dflash2_.commit_context(v_tree_gather_, n_keep, pos0, ps, err)) return false;
+        if (abc_active()) {
+            if (!abc_capture_rows(v_tree_gather_, n_keep, pos0, ps, err)) return false;
+        } else if (!dflash2_.commit_context(v_tree_gather_, n_keep, pos0, ps, err)) return false;
         if (d_dflash_cap_) {
             const size_t row_elems = size_t(spec_tap_width(ModelGeometry(model_.config()).hidden()));
             if (!gpu_status(hipMemcpyAsync(d_dflash_cap_, v_tree_gather_ + size_t(n_keep - 1) * row_elems,
