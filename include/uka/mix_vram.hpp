@@ -7,7 +7,7 @@
 namespace uka {
 
 inline constexpr uint64_t kVramGiB = 1ull << 30;
-inline constexpr uint64_t kMixDefaultBudget = 302 * kVramGiB / 10;
+inline constexpr uint64_t kMixDefaultBudget = 310 * kVramGiB / 10;
 
 inline uint64_t mix_vram_budget(const char* value) {
     if (!value || !*value) return kMixDefaultBudget;

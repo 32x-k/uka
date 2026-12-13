@@ -91,7 +91,7 @@ int placement_test() {
     for (int k : {4, 16, 32, 64, 128, 256, 1024}) {
         const auto v = estimate(k * 1024);
         const auto p = place_mix(v, budget, true);
-        if (p.kv != (k >= 64) || p.twx != (k == 1024) ||
+        if (p.kv != (k >= 128) || p.twx != (k == 1024) ||
             p.primary != v.base() + v.index + (p.kv ? 0 : v.kv) + (p.twx ? 0 : v.twx)) {
             std::fprintf(stderr, "placement %dK: local=%llu primary=%llu\n", k,
                          (unsigned long long)v.local(), (unsigned long long)p.primary);
@@ -106,11 +106,12 @@ int placement_test() {
         return fail("budget boundaries");
     if (place_mix(v, budget, false).kv || place_mix(v, budget, true, Mode::Local).kv ||
         !place_mix(estimate(4096), budget, true, Mode::Helper).kv ||
-        !place_mix(v, budget, true, Mode::Auto, Mode::Helper).twx ||
+        !place_mix(estimate(131072), budget, true, Mode::Auto, Mode::Helper).twx ||
         place_mix(estimate(1048576), budget, true, Mode::Auto, Mode::Local).twx)
         return fail("helper and manual placement");
     const auto draft = estimate(131072, kVramGiB / 2);
-    if (draft.mtp != 3 * kVramGiB / 4 || !place_mix(draft, budget, true).twx)
+    if (draft.mtp != 3 * kVramGiB / 4 || !place_mix(draft, budget, true).kv ||
+        place_mix(estimate(32768, kVramGiB / 2), budget, true).kv)
         return fail("MTP weights and private KV");
     if (mix_vram_budget(nullptr) != budget || mix_vram_budget("31.5") != 63*kVramGiB/2 ||
         mix_vram_budget("nan") || mix_vram_budget("0") || mix_vram_budget("30GiB"))
