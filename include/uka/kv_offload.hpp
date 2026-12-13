@@ -39,8 +39,13 @@ inline KvOffloadLayout make_kvoff_layout(uint32_t n_kv, uint32_t max_seq,
     return out;
 }
 
+inline const char* kv_offload_override() {
+    if (const char* value = std::getenv("UKA_KV_OFFLOAD_8060S")) return value;
+    return std::getenv("UKA_KV_OFFLOAD_HELPER");
+}
+
 inline bool kv_offload_env_enabled() {
-    const char* value = std::getenv("UKA_KV_OFFLOAD_HELPER");
+    const char* value = kv_offload_override();
     return value && value[0] != '\0' && value[0] != '0';
 }
 

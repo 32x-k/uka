@@ -82,7 +82,7 @@ UKA_TREE_EVICT=1 UKA_TREE_EVICT_COMPACT=1 \
 
 Native EXL3 のツリーグラフ再生には、全層で GPU ルーティングが必要です。`UKA_EXL3_TREE_DEVICE_GROUP=0`、トークン単位のルーティング（`UKA_EXL3_MOE_PERTOKEN=1`）、または `--expert-trace` を指定すると、CPU が各層のルーター出力を読めるように、ツリー検証ではカーネルを直接起動します。
 
-### MIX1 Qwen4-35B-A3B（R9700 単 GPU）
+### MIX1 Qwen4-35B-A3B
 
 ```bash
 ./build/uka \
@@ -92,7 +92,11 @@ Native EXL3 のツリーグラフ再生には、全層で GPU ルーティング
   --prompt "日本の四季について教えてください。"
 ```
 
-コンテキスト上限は 4096 トークンで、KV キャッシュは FP16 です。全エキスパートを R9700 に置きます。外部 PLE を使う場合は `--ple` を指定してください。省略すると PLE を無効にします。対応する DFlash2 チェックポイントを使う場合は `--dflash2 /path/to/dflash2 --tree-spec 8` を追加できます。
+この例のコンテキスト上限は 4096 トークンで、KV キャッシュは FP16 です。全エキスパートを R9700 に置きます。外部 PLE を使う場合は `--ple` を指定してください。省略すると PLE を無効にします。対応する DFlash2 チェックポイントを使う場合は `--dflash2 /path/to/dflash2 --tree-spec 8` を追加できます。
+
+MIX1 はロード前に `--max-seq` と重み、作業領域、MTP から R9700 の VRAM 使用量を見積もります。予算（既定 30.2 GiB、`UKA_VRAM_BUDGET_GIB` で変更）を超え、8060S が使える場合はまず KV を移し、それでも超える場合は `--twx FILE` の索引と検索も移します。予算は配置の目安です。ローカル KV の上限は 4096（TWX ありで 131072）、オフロード時は 1048576 です。
+
+`--kv-offload-8060s` または `UKA_KV_OFFLOAD_8060S=1` で KV 移動を強制し、`UKA_KV_OFFLOAD_8060S=0` で無効にします。KV 移動時は `UKA_TWX_8060S_EXEC=1`（8060S）または `0`（R9700）で TWX の配置を指定できます。
 
 Native で外部 PLE を使う場合、既定で 1 トークン分のデコードグラフを 1 回の IB 発行で実行します（`UKA_MIX_SINGLE_IB=0` で無効化可）。全体グラフが使える場合に限り適用され、反復ペナルティなどの追加処理はグラフ外で実行されることがあります。`UKA_NATIVE_HCQ=0` を指定すると IB 再生を無効にできます。
 

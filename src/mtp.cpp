@@ -161,6 +161,44 @@ bool MtpDrafter::upload_weight(const GgufModel& m, const std::string& name, Weig
     return true;
 }
 
+static bool mix_mtp_q4(const GgufModel& m) {
+    const auto& mc = m.config();
+    const std::string p = "blk." + std::to_string(mc.block_count) + ".";
+    // MIX1 hooks share the target embedding and verifier head. Only repack
+    // the private draft experts, and only as a complete Q8_0 triple.
+    const char* mode = std::getenv("UKA_MTP_Q4");
+    const auto* head = m.find("output.weight");
+    const bool default_q4 = mc.embedding_length == 2048 && mc.expert_ffn_length == 512 &&
+                            mc.expert_count == 256 && mc.expert_used_count == 8 &&
+                            head && head->type == TensorType::Q8_0 &&
+                            !env_flag_default_off(std::getenv("UKA_MTP_FULL_VOCAB"));
+    bool q4 = (mode ? std::strcmp(mode, "1") == 0 : default_q4) &&
+              mc.embedding_length % 32 == 0 && mc.expert_ffn_length % 32 == 0;
+    for (const char* suffix : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"}) {
+        const auto* t = m.find(p + suffix);
+        q4 = q4 && t && t->type == TensorType::Q8_0;
+    }
+    return q4;
+}
+
+uint64_t mix_mtp_weight_bytes(const GgufModel& m) {
+    const auto& c = m.config();
+    const std::string prefix = "blk." + std::to_string(c.block_count) + ".";
+    const bool q4 = mix_mtp_q4(m);
+    uint64_t bytes = 0;
+    for (const auto& [name, t] : m.tensors()) {
+        if (!name.starts_with(prefix) || t.row_view) continue;
+        bytes += q4 && name.ends_with("_exps.weight") && t.type == TensorType::Q8_0
+            ? t.nbytes / 34 * 18 : t.nbytes;
+    }
+    const auto* head = m.find("output.weight");
+    if (head && !env_flag_default_off(std::getenv("UKA_MTP_FULL_VOCAB"))) {
+        const auto type = q4 && head->type == TensorType::Q8_0 ? TensorType::Q4_0 : head->type;
+        bytes += 131072ull * tensor_nbytes(type, c.embedding_length, 1);
+    }
+    return bytes;
+}
+
 bool MtpDrafter::load_embedded_nextn(const GgufModel& m, const std::string& gguf_path, std::string& err) {
     EmbeddedMtpAudit audit;
     if (!audit_embedded_mtp(m, audit, err)) {
@@ -181,20 +219,7 @@ bool MtpDrafter::load_embedded_nextn(const GgufModel& m, const std::string& gguf
 
     const uint32_t l = mc.block_count;
     const std::string p = "blk." + std::to_string(l) + ".";
-    // MIX1 hooks share the target embedding and verifier head. Only repack
-    // the private draft experts, and only as a complete Q8_0 triple.
-    const char* mode = std::getenv("UKA_MTP_Q4");
-    const auto* head = m.find("output.weight");
-    const bool default_q4 = mc.embedding_length == 2048 && mc.expert_ffn_length == 512 &&
-                            mc.expert_count == 256 && mc.expert_used_count == 8 &&
-                            head && head->type == TensorType::Q8_0 &&
-                            !env_flag_default_off(std::getenv("UKA_MTP_FULL_VOCAB"));
-    bool q4 = hooks_ && (mode ? std::strcmp(mode, "1") == 0 : default_q4) &&
-              mc.embedding_length % 32 == 0 && mc.expert_ffn_length % 32 == 0;
-    for (const char* suffix : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"}) {
-        const auto* t = m.find(p + suffix);
-        q4 = q4 && t && t->type == TensorType::Q8_0;
-    }
+    const bool q4 = hooks_ && mix_mtp_q4(m);
     if (!upload_weight(m, p + "nextn.eh_proj.weight",      nw_eh_proj_,      false, err) ||
         !upload_weight(m, p + "nextn.enorm.weight",        nw_enorm_,        false, err) ||
         !upload_weight(m, p + "nextn.hnorm.weight",        nw_hnorm_,        false, err) ||

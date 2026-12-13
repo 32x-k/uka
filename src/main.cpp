@@ -213,7 +213,7 @@ int main(int argc, char** argv) {
         else if (a == "--mmproj" && i + 1 < argc) mmproj_path = argv[++i];
         else if (a == "--image" && i + 1 < argc) image_path = argv[++i];
         else if (a == "--kv-int8") kv_int8 = true;
-        else if (a == "--kv-offload-8060s") setenv("UKA_KV_OFFLOAD_HELPER", "1", 1);
+        else if (a == "--kv-offload-8060s") setenv("UKA_KV_OFFLOAD_8060S", "1", 1);
         else if (a == "--ban-zh") ban_zh = true;
         else if (a == "--ban-zh-hard") { ban_zh = true; ban_zh_hard = true; }
         else if (a == "--ban-zh-jis2013") { ban_zh = true; ban_zh_jis2013 = true; }
@@ -314,6 +314,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    uint64_t mtp_weight_bytes = 0;
     // Reject incompatible standalone drafts before initializing the target GPU.
     // The drafter repeats the audit on the mapping it actually uploads.
     if (!mtp_path.empty()) {
@@ -323,6 +324,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "MTP probe failed: %s\n", error.c_str());
             return 1;
         }
+        if (mix_model) mtp_weight_bytes = uka::mix_mtp_weight_bytes(draft);
         if (!uka::has_nextn_projection(draft)) {
             uka::GgufModel target;
             if (mix_model || !exl3_dir.empty() || !target.open(model_dir, error) ||
@@ -339,7 +341,7 @@ int main(int argc, char** argv) {
     uka::UkaEngine engine;
     std::string err;
     auto t_load0 = std::chrono::steady_clock::now();
-    if (!engine.load(model_dir, max_seq, hot_experts, err, kv_int8, hot_uniform, exl3_dir, native_head_path, ple_path, twx_path)) {
+    if (!engine.load(model_dir, max_seq, hot_experts, err, kv_int8, hot_uniform, exl3_dir, native_head_path, ple_path, twx_path, mtp_weight_bytes)) {
         std::fprintf(stderr, "[uka] Load failed: %s\n", err.c_str());
         return 1;
     }
@@ -515,7 +517,7 @@ int main(int argc, char** argv) {
     }
 
     // Report completed chunks without introducing any extra GPU waits.
-    if (uka::kv_offload_env_enabled() && prompt_ids.size() >= 16384) {
+    if (engine.kv_offloaded() && prompt_ids.size() >= 16384) {
         engine.set_prefill_progress_callback([next = 16384](int done, int total) mutable {
             if (done < next && done != total) return;
             std::fprintf(stderr, "[uka] Prefill progress: %d/%d tokens\n", done, total);

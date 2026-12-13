@@ -5,6 +5,7 @@
 
 #include "uka/hip_runtime.hpp"
 #include "uka/kv_offload.hpp"
+#include "uka/mix_vram.hpp"
 #include "uka/qwen4_kernels.hpp"
 
 #include <hip/hip_fp16.h>
@@ -71,7 +72,54 @@ bool same_bytes(const void* a, const void* b, size_t bytes, const char* name) {
     return false;
 }
 
+int placement_test() {
+    Qwen4ExpConfig c;
+    c.block_count = 40;
+    c.embedding_length = 2048;
+    c.head_count = 16;
+    c.expert_used_count = 8;
+    c.expert_ffn_length = 512;
+    c.ssm_time_step_rank = 32;
+    c.ssm_inner_size = 4096;
+    c.ssm_group_count = 16;
+    constexpr uint64_t weights = 28931077120ull + 806283520 + 684720128;
+    const auto estimate = [&](uint64_t seq, uint64_t draft = 0) {
+        return estimate_mix_vram(c, seq, weights, true, false, draft);
+    };
+    using Mode = OffloadMode;
+    constexpr auto budget = kMixDefaultBudget;
+    for (int k : {4, 16, 32, 64, 128, 256, 1024}) {
+        const auto v = estimate(k * 1024);
+        const auto p = place_mix(v, budget, true);
+        if (p.kv != (k >= 64) || p.twx != (k == 1024) ||
+            p.primary != v.base() + v.index + (p.kv ? 0 : v.kv) + (p.twx ? 0 : v.twx)) {
+            std::fprintf(stderr, "placement %dK: local=%llu primary=%llu\n", k,
+                         (unsigned long long)v.local(), (unsigned long long)p.primary);
+            return 1;
+        }
+    }
+    const auto v = estimate(65536);
+    if (v.kv != 5 * kVramGiB / 4 || v.index != 40 * 1024 * 1024 ||
+        v.twx != 100 * 1024 * 1024) return fail("FP16 KV / TWX bytes");
+    if (place_mix(v, v.local(), true).kv || !place_mix(v, v.local()-1, true).kv ||
+        place_mix(v, v.local()-v.kv, true).twx || !place_mix(v, v.local()-v.kv-1, true).twx)
+        return fail("budget boundaries");
+    if (place_mix(v, budget, false).kv || place_mix(v, budget, true, Mode::Local).kv ||
+        !place_mix(estimate(4096), budget, true, Mode::Helper).kv ||
+        !place_mix(v, budget, true, Mode::Auto, Mode::Helper).twx ||
+        place_mix(estimate(1048576), budget, true, Mode::Auto, Mode::Local).twx)
+        return fail("helper and manual placement");
+    const auto draft = estimate(131072, kVramGiB / 2);
+    if (draft.mtp != 3 * kVramGiB / 4 || !place_mix(draft, budget, true).twx)
+        return fail("MTP weights and private KV");
+    if (mix_vram_budget(nullptr) != budget || mix_vram_budget("31.5") != 63*kVramGiB/2 ||
+        mix_vram_budget("nan") || mix_vram_budget("0") || mix_vram_budget("30GiB"))
+        return fail("budget parsing");
+    return 0;
+}
+
 int self_test() {
+    if (placement_test()) return 1;
     bool ok = true;
     const auto small = make_kvoff_layout(NKV, MAXSEQ, HD, 16);
     ok &= kvoff_layout_disjoint(small);
@@ -80,7 +128,11 @@ int self_test() {
     ok &= large.committed_bytes == size_t(1073741824);
     ok &= large.total_bytes > 2 * large.committed_bytes;
     ok &= 10 * 2 * size_t(large.committed_bytes) == size_t(20) * 1024 * 1024 * 1024;
+    unsetenv("UKA_KV_OFFLOAD_8060S");
     setenv("UKA_KV_OFFLOAD_HELPER", "1", 1);
+    setenv("UKA_KV_OFFLOAD_8060S", "0", 1);
+    ok &= !kv_offload_env_enabled();
+    unsetenv("UKA_KV_OFFLOAD_8060S");
     ok &= kv_offload_env_enabled();
     setenv("UKA_KV_OFFLOAD_HELPER", "0", 1);
     ok &= !kv_offload_env_enabled();

@@ -92,7 +92,7 @@ UKA_TREE_EVICT=1 UKA_TREE_EVICT_COMPACT=1 \
 
 Native EXL3 tree replay requires GPU routing on every layer. With `UKA_EXL3_TREE_DEVICE_GROUP=0`, per-token routing (`UKA_EXL3_MOE_PERTOKEN=1`), or `--expert-trace`, tree verification uses direct launches so the CPU can read each layer’s router output.
 
-### MIX1 Qwen4-35B-A3B (single R9700)
+### MIX1 Qwen4-35B-A3B
 
 ```bash
 ./build/uka \
@@ -103,6 +103,10 @@ Native EXL3 tree replay requires GPU routing on every layer. With `UKA_EXL3_TREE
 ```
 
 This example uses a 4096-token context, FP16 KV and all experts on the R9700. Omitting `--ple` disables PLE. For tree decoding with a compatible DFlash2 checkpoint, add `--dflash2 /path/to/dflash2 --tree-spec 8`.
+
+Before uploading MIX1, uka estimates R9700 VRAM from `--max-seq`, weights, scratch and MTP. Above the budget (30.2 GiB by default, adjustable with `UKA_VRAM_BUDGET_GIB`), uka moves KV to an available 8060S first. If still over budget, it also moves Twindex codes, means and search there when using `--twx FILE`. The budget guides placement and cannot guarantee a peak. Local KV supports 4096 tokens (131072 with TWX), offloaded KV up to 1048576.
+
+Force KV offload with `--kv-offload-8060s` or `UKA_KV_OFFLOAD_8060S=1`, or disable it with `UKA_KV_OFFLOAD_8060S=0`. With offloaded KV, set `UKA_TWX_8060S_EXEC=1` for helper search or `0` for local search.
 
 With external PLE on the native backend, single-token decode graphs are submitted in one indirect buffer (IB) by default (set `UKA_MIX_SINGLE_IB=0` to disable). This requires a complete graph; extra operations such as repetition penalties may run outside the graph. Set `UKA_NATIVE_HCQ=0` to disable IB replay.
 

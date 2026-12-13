@@ -166,7 +166,8 @@ public:
 
     bool load(const std::string& model_dir, int max_seq, int hot_experts_per_layer, std::string& err, bool kv_int8 = false, bool hot_uniform = false, const std::string& exl3_dir = {},
               const std::string& native_head_path = {}, const std::string& ple_path = {},
-              const std::string& twx_path = {});
+              const std::string& twx_path = {}, uint64_t mtp_weight_bytes = 0);
+    bool kv_offloaded() const { return kv_offload_; }
     void unload();
 
     // Optional zero-overhead Expert Routing Profiler (--expert-trace <path>); no GPU syncs

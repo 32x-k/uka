@@ -12,6 +12,9 @@
 
 namespace uka {
 
+// Private NextN weights including the optional gathered head, excluding KV.
+uint64_t mix_mtp_weight_bytes(const GgufModel& draft);
+
 namespace kernels {
 struct LmhPart;
 

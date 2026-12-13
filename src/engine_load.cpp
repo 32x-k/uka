@@ -1,5 +1,6 @@
 #include "engine_internal.hpp"
 #include "engine_mix.hpp"
+#include "uka/mix_vram.hpp"
 #include "uka/env_flags.hpp"
 #include "uka/direct_reader.hpp"
 #include "uka/hot_profile.hpp"
@@ -725,7 +726,7 @@ bool UkaEngine::open_expert_trace(const std::string& path, std::string& err) {
 }
 
 bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_per_layer, std::string& err, bool kv_int8, bool hot_uniform, const std::string& exl3_dir,
-                     const std::string& native_head_path, const std::string& ple_path, const std::string& twx_path) {
+                     const std::string& native_head_path, const std::string& ple_path, const std::string& twx_path, uint64_t mtp_weight_bytes) {
     unload();
     const bool mix_model = std::filesystem::path(model_dir).extension() == ".mix";
     if (!mix_model && !ple_path.empty()) {
@@ -736,15 +737,9 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         err = "--twx requires a MIX1 model";
         return false;
     }
-    kv_offload_ = mix_model && !kv_int8 && kv_offload_env_enabled();
-    const int mix_max_seq = kv_offload_ ? 1048576 : (twx_path.empty() ? 4096 : 131072);
-    if (mix_model && (max_seq <= 0 || max_seq > mix_max_seq || kv_int8 ||
+    if (mix_model && (max_seq <= 0 || max_seq > 1048576 || kv_int8 ||
                       !exl3_dir.empty() || !native_head_path.empty())) {
-        err = kv_offload_
-            ? "MIX1 8060S KV offload requires FP16 KV, context <=1048576, and a standalone MIX1 model"
-            : (twx_path.empty()
-               ? "MIX1 Phase 3-A requires FP16 KV, context <=4096, and a standalone MIX1 model"
-               : "MIX1 Twindex requires FP16 KV, context <=131072, and a standalone MIX1 model");
+        err = "MIX1 requires FP16 KV, context 1..1048576, and a standalone MIX1 model";
         return false;
     }
     if (!native_head_path.empty() && !exl3_dir.empty()) {
@@ -778,8 +773,62 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     if (mix_model) {
         ple_hist_dev_ = nullptr;
         if (!open_mix(model_dir, ple_path, twx_path, err)) return false;
-    }
-    if (!rt_.init(err, mix_model && !kv_offload_)) return false;
+        const auto budget = mix_vram_budget(std::getenv("UKA_VRAM_BUDGET_GIB"));
+        if (!budget) {
+            err = "UKA_VRAM_BUDGET_GIB must be a positive finite number";
+            return false;
+        }
+        const auto mode = [](const char* value) {
+            if (!value || !*value) return OffloadMode::Auto;
+            return value[0] == '1' ? OffloadMode::Helper : OffloadMode::Local;
+        };
+        const auto kv = mode(kv_offload_override());
+        const auto twx = mode(std::getenv("UKA_TWX_8060S_EXEC"));
+        const auto& reader = *mix_->reader;
+        uint64_t weights = reader.header().data.count;
+        // Plain BF16 tensors expand to FP32. HC projections also retain a
+        // packed BF16 mirror. External PLE lookup data stays on the host.
+        for (const auto& e : reader.entries()) {
+            const auto& enc = reader.encoding(e.index);
+            if (std::string_view(enc.scheme) != "plain" ||
+                mix::DType(enc.planes[0].dtype) != mix::DType::bf16) continue;
+            weights += e.record.bytes;
+            if (e.name.contains("input_mix_weight") || e.name.contains("block_inject_weight"))
+                weights += e.record.bytes;
+        }
+        auto v = estimate_mix_vram(model_.config(), max_seq, weights, bool(twx_model_),
+                                   kv_fp16_index_env_enabled(), mtp_weight_bytes);
+        // Keep the single-device runtime (including graph capture) intact
+        // when no helper is requested. Resolve availability before upload.
+        const bool request = place_mix(v, budget, true, kv, twx).kv;
+        if (!rt_.init(err, !request)) return false;
+        const bool helper = rt_.has_helper() && rt_.helper().arch.starts_with("gfx1151");
+        if (request && helper && !twx_model_)
+            v = estimate_mix_vram(model_.config(), max_seq, weights, false, true, mtp_weight_bytes);
+        const auto plan = place_mix(v, budget, helper, kv, twx);
+        kv_offload_ = plan.kv;
+        twx_helper_ = plan.twx;
+        const double g = kVramGiB;
+        std::fprintf(stderr, "[uka] VRAM GiB weights=%.3f gdn=%.3f scratch=%.3f mtp=%.3f "
+                     "kv=%.3f index=%.3f twx=%.3f local=%.3f budget=%.3f primary=%.3f "
+                     "KV=%s(%s) TWX=%s(%s)%s\n",
+                     v.weights/g, v.gdn/g, v.scratch/g, v.mtp/g, v.kv/g, v.index/g, v.twx/g,
+                     v.local()/g, budget/g, plan.primary/g, plan.kv ? "8060S" : "local",
+                     request && !helper ? "no gfx1151" : kv != OffloadMode::Auto ? "manual" :
+                     plan.kv ? "over budget" : "fits",
+                     !v.twx ? "off" : plan.twx ? "8060S" : "local",
+                     !v.twx || !plan.kv ? "inactive" : twx != OffloadMode::Auto ? "manual" :
+                     plan.twx ? "over budget" : "fits", plan.primary > budget ? " OVER BUDGET" : "");
+        if (kv == OffloadMode::Helper && !helper) {
+            err = "MIX1 KV offload requires a gfx1151 8060S helper";
+            return false;
+        }
+        if (!plan.kv && max_seq > (twx_model_ ? 131072 : 4096)) {
+            err = "MIX1 local KV supports up to 4096 tokens (131072 with --twx); "
+                  "longer contexts require --kv-offload-8060s";
+            return false;
+        }
+    } else if (!rt_.init(err)) return false;
     std::fprintf(stderr, "[uka] Primary: %s (%s, %.2f GiB) | Helper: %s (%s)\n",
                  rt_.primary().name.c_str(), rt_.primary().arch.c_str(),
                  rt_.primary().vram_bytes / (1024.0 * 1024.0 * 1024.0),
@@ -794,9 +843,6 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         }
         if (twx_model_ && !upload_twx(err)) return false;
         if (twx_enabled_) {
-            const char* exec = std::getenv("UKA_TWX_8060S_EXEC");
-            twx_helper_ = kv_offload_ && rt_.has_helper() && rt_.helper().arch.starts_with("gfx1151") &&
-                (exec ? std::strcmp(exec, "1") == 0 : max_seq_ > 262144);
             if (const char* value = std::getenv("UKA_TWX_M")) {
                 char* end = nullptr;
                 const long parsed = std::strtol(value, &end, 10);
