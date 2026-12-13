@@ -437,7 +437,8 @@ private:
     bool init_kvoffload_runtime(std::string& err);
     void free_kvoffload();
     void record_kvoffload_attention(int layer, int n_head, int n_kv, int head_dim,
-                                    int active_tiles, int dynamic_top_k, hipStream_t ps);
+                                    int active_tiles, int dynamic_top_k, hipStream_t ps,
+                                    int twx_count, int twx_top_k);
     void compute_ple_ctx(const int32_t ctx[3], float* out_hidden);
     bool use_host_sampling() const { return sampling_.temperature > 0.0f || sampling_.repeat_penalty > 1.0f; }
     int32_t sample_from_logits(const float* d_logits, int vocab_size, hipStream_t ps);
@@ -597,9 +598,11 @@ private:
     bool twx_helper_ = false;
     std::vector<void*> twx_helper_allocs_;
     SharedBuffer twx_exchange_;
+    std::vector<__half*> twx_helper_keys_;
+    int32_t* twx_helper_ids_ = nullptr;
     float* twx_helper_scores_ = nullptr;
     void append_twx(int layer, int qi, int first, int rows, hipStream_t ps,
-                    const int32_t* position = nullptr);
+                    const int32_t* position = nullptr, bool defer = false);
     bool helper_twx(int layer, int first, int rows, int tiles, int top_k, int count,
                     bool prefill, hipStream_t ps);
     std::vector<std::unique_ptr<KvOffloadLayer>> kvoff_layers_;

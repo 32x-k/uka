@@ -1025,6 +1025,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     kvoff_layers_.clear();
     kvoff_layers_.resize(n_layers);
     twx_code_cache_.assign(n_layers, nullptr);
+    twx_helper_keys_.assign(n_layers, nullptr);
     twx_mean_cache_.assign(n_layers, nullptr);
     // Placement input: UKA_HOT_PROFILE override, else the frozen committed
     // fixture (never the mutable learned file or the legacy qwen38_hot.bin).
@@ -1343,7 +1344,8 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
                     auto& storage = twx_helper_ ? twx_helper_allocs_ : vram_allocs_;
                     if (twx_helper_ && !gpu_status(hipSetDevice(rt_.helper().id), err)) return false;
                     const bool ok = alloc_vram(twx_code_cache_[l], twx_elems, storage, err) &&
-                                    alloc_vram(twx_mean_cache_[l], idx_k_elems, storage, err);
+                                    alloc_vram(twx_mean_cache_[l], idx_k_elems, storage, err) &&
+                                    (!twx_helper_ || alloc_vram(twx_helper_keys_[l], idx_k_elems, storage, err));
                     if (twx_helper_ && !gpu_status(hipSetDevice(rt_.primary().id), err)) return false;
                     return ok;
                 };

@@ -601,6 +601,8 @@ bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::str
             const size_t idx_rows = (pos + 3) >> 2;
             if (!load("idx_k[%d]", l, idx_k_cache_[l],
                       idx_rows * cfg.indexer_key_length * sizeof(__half))) return false;
+            if (twx_helper_ && !load("idx_k[%d]", l, twx_helper_keys_[l],
+                                     idx_rows * cfg.indexer_key_length * sizeof(__half), true)) return false;
             if (twx_enabled_ &&
                 (!load("twx_mean[%d]", l, twx_mean_cache_[l],
                        idx_rows * cfg.indexer_key_length * sizeof(float), twx_helper_) ||

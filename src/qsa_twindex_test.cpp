@@ -271,6 +271,7 @@ int run() {
     Device<int32_t> dcandidates(256), dfinal(kMaxSparseTiles);
     launch_qsa_twx_select_candidates(dcoarse.p, dcandidates.p, tiles, cand_count, nullptr);
     launch_qsa_twx_rescore_candidates(dquery.p, dkeys.p, dcandidates.p, dcand_scores.p, cand_count, nullptr);
+    const auto exact_reference = dcand_scores.get();
     launch_qsa_twx_select_final(dcand_scores.p, dcandidates.p, dfinal.p, tiles, top_k, cand_count, nullptr);
     check(hipDeviceSynchronize());
     const auto gpu_candidates = dcandidates.get();
@@ -436,7 +437,19 @@ int run() {
     if (devices >= 2) {
         check(hipSetDevice(1));
         {
-            Device<__half> q(query), codes(code1h);
+            Device<__half> q(query), codes(code1h), helper_keys(keys);
+            Device<int32_t> candidates(gpu_candidates), selected(kMaxSparseTiles);
+            Device<float> exact(cand_count);
+            launch_qsa_twx_rescore_candidates(q.p, helper_keys.p, candidates.p, exact.p, cand_count, nullptr);
+            if (std::memcmp(exact.get().data(), exact_reference.data(), cand_count * sizeof(float))) {
+                std::fprintf(stderr, "FAIL TWX cross-device FP16 rescore\n");
+                return 1;
+            }
+            launch_qsa_twx_select_final(exact.p, candidates.p, selected.p, tiles, top_k, cand_count, nullptr);
+            if (std::memcmp(selected.get().data(), final_ids.data(), (40 + top_k) * sizeof(int32_t))) {
+                std::fprintf(stderr, "FAIL TWX cross-device final IDs\n");
+                return 1;
+            }
             Device<float> proj(qp1), means(mean1), scores(std::vector<float>(tiles, -1.0f));
             launch_qsa_twx_tile_scores(q.p, proj.p, means.p, codes.p, scores.p, tiles, nullptr, top_k, nullptr);
             if (std::memcmp(scores.get().data(), s1.data(), tiles * sizeof(float))) {

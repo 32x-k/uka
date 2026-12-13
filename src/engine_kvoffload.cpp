@@ -15,6 +15,7 @@ constexpr uint32_t kKvoffScratchSlots = 16; // matches UkaEngine::kMaxVerifyT
 
 struct alignas(256) TwxExchange {
     static constexpr int capacity = 257; // 1024 tokens starting inside a pooled row
+    __half keys[capacity * 128];
     float means[capacity * 128];
     __half codes[capacity * 64];
     alignas(256) __half query[4 * 128];
@@ -140,7 +141,8 @@ bool UkaEngine::init_kvoffload_runtime(std::string& err) {
             }
         }
         if (!gpu_status(hipSetDevice(rt_.helper().id), err)) return false;
-        const bool ok = alloc_vram(twx_helper_scores_, (max_seq_ + 31) / 32, twx_helper_allocs_, err);
+        const bool ok = alloc_vram(twx_helper_scores_, std::max(256, (max_seq_ + 31) / 32), twx_helper_allocs_, err) &&
+                        alloc_vram(twx_helper_ids_, 256 + kernels::kMaxSparseTiles, twx_helper_allocs_, err);
         if (!gpu_status(hipSetDevice(rt_.primary().id), err) || !ok) return false;
         std::fprintf(stderr, "[uka] TWX local helper: device=%d max_seq=%d\n", rt_.helper().id, max_seq_);
     }
@@ -183,6 +185,8 @@ void UkaEngine::free_kvoffload() {
         hipStreamSynchronize(rt_.helper_stream());
         for (void* p : twx_helper_allocs_) hipFree(p);
         twx_helper_allocs_.clear();
+        twx_helper_keys_.clear();
+        twx_helper_ids_ = nullptr;
         twx_helper_scores_ = nullptr;
         hipSetDevice(rt_.primary().id);
     }
@@ -221,7 +225,7 @@ void UkaEngine::free_kvoffload() {
 // The primary produces the same rounded rows as the reference, but only
 // stages one chunk. Neither GPU ever dereferences the other's private storage.
 void UkaEngine::append_twx(int layer, int qi, int first, int rows, hipStream_t ps,
-                           const int32_t* position) {
+                           const int32_t* position, bool defer) {
     const auto* mean = d_twx_mean_ + size_t(qi) * 128;
     const auto* proj = d_twx_proj_a_ + size_t(qi) * 64 * 128;
     const float freq = model_.config().rope_freq_base;
@@ -236,6 +240,9 @@ void UkaEngine::append_twx(int layer, int qi, int first, int rows, hipStream_t p
         const int n = std::min(rows, TwxExchange::capacity);
         kernels::launch_qsa_twx_stage(idx_k_cache_[layer], stage->means, stage->codes,
                                       mean, proj, first, n, freq, ps, position);
+        kvoff_error_ = hipMemcpyAsync(stage->keys, idx_k_cache_[layer] + size_t(first) * 128,
+                                      size_t(n) * 128 * sizeof(__half), hipMemcpyDeviceToHost, ps);
+        if (defer || kvoff_error_ != hipSuccess) return;
         if (!helper_twx(layer, first, n, 0, 0, 0, false, ps)) return;
         first += n;
         rows -= n;
@@ -258,6 +265,8 @@ bool UkaEngine::helper_twx(int layer, int first, int rows, int tiles, int top_k,
     if (!check(hipEventRecord(kvoff_ev_in_, ps)) || !check(hipSetDevice(rt_.helper().id))) return false;
     if (check(hipStreamWaitEvent(hs, kvoff_ev_in_, 0))) {
         if (rows) {
+            check(hipMemcpyAsync(twx_helper_keys_[layer] + size_t(first) * 128, stage->keys,
+                                 size_t(rows) * 128 * sizeof(__half), hipMemcpyHostToDevice, hs));
             check(hipMemcpyAsync(twx_mean_cache_[layer] + size_t(first) * 128, stage->means,
                                  size_t(rows) * 128 * sizeof(float), hipMemcpyHostToDevice, hs));
             check(hipMemcpyAsync(twx_code_cache_[layer] + size_t(first) * 64, stage->codes,
@@ -278,15 +287,22 @@ bool UkaEngine::helper_twx(int layer, int first, int rows, int tiles, int top_k,
 }
 
 void UkaEngine::record_kvoffload_attention(int layer, int n_head, int n_kv, int head_dim,
-                                           int active_tiles, int dynamic_top_k, hipStream_t ps) {
+                                           int active_tiles, int dynamic_top_k, hipStream_t ps,
+                                           int twx_count, int twx_top_k) {
     if (kvoff_error_ != hipSuccess) return;
     auto fail = [&](hipError_t st) {
         if (st != hipSuccess && kvoff_error_ == hipSuccess) kvoff_error_ = st;
     };
     auto& off = *kvoff_layers_[layer];
     const auto& cfg = model_.config();
+    auto* stage = static_cast<TwxExchange*>(twx_exchange_.host_ptr);
+    if (twx_top_k) {
+        fail(hipGetLastError());
+        fail(hipMemcpyAsync(stage->query, d_idx_query_, sizeof(stage->query), hipMemcpyDeviceToHost, ps));
+        fail(hipMemcpyAsync(stage->proj, d_twx_query_, sizeof(stage->proj), hipMemcpyDeviceToHost, ps));
+    }
     const size_t input_bytes = reinterpret_cast<uint8_t*>(kvoff_tiles_) -
-        static_cast<uint8_t*>(kvoff_shared_.host_ptr) + size_t(active_tiles) * sizeof(int32_t);
+        static_cast<uint8_t*>(kvoff_shared_.host_ptr) + size_t(twx_top_k ? 0 : active_tiles) * sizeof(int32_t);
     const size_t out_bytes = size_t(n_head) * head_dim * sizeof(float);
     auto hs = rt_.helper_stream();
 
@@ -295,8 +311,33 @@ void UkaEngine::record_kvoffload_attention(int layer, int n_head, int n_kv, int 
     fail(hipEventRecord(kvoff_ev_in_, ps));
     if (kvoff_error_ != hipSuccess) return;
 
-    hipSetDevice(rt_.helper().id);
+    fail(hipSetDevice(rt_.helper().id));
+    if (kvoff_error_ != hipSuccess) return;
     fail(hipStreamWaitEvent(hs, kvoff_ev_in_, 0));
+    auto* ids = kvoff_tiles_;
+    if (twx_top_k && kvoff_error_ == hipSuccess) {
+        const size_t row = cur_pos_ >> 2;
+        const int tiles = cur_pos_ / 32 + 1;
+        auto* keys = twx_helper_keys_[layer];
+        auto* means = twx_mean_cache_[layer];
+        auto* codes = twx_code_cache_[layer];
+        fail(hipMemcpyAsync(keys + row * 128, stage->keys, 128 * sizeof(__half), hipMemcpyHostToDevice, hs));
+        fail(hipMemcpyAsync(means + row * 128, stage->means, 128 * sizeof(float), hipMemcpyHostToDevice, hs));
+        fail(hipMemcpyAsync(codes + row * 64, stage->codes, 64 * sizeof(__half), hipMemcpyHostToDevice, hs));
+        auto* scores = twx_helper_scores_;
+        auto* candidates = twx_helper_ids_;
+        ids = candidates + 256;
+        kernels::launch_qsa_twx_tile_scores(stage->query, stage->proj, means, codes,
+                                             scores, tiles, nullptr, twx_top_k, hs);
+        fail(hipGetLastError());
+        kernels::launch_qsa_twx_helper_select(scores, candidates, tiles, twx_count, false, hs);
+        fail(hipGetLastError());
+        // Coarse scores are dead after selection. Reuse them for FP16 rescoring.
+        kernels::launch_qsa_twx_rescore_candidates(stage->query, keys, candidates, scores, twx_count, hs);
+        fail(hipGetLastError());
+        kernels::launch_qsa_twx_select_final(scores, candidates, ids, tiles, twx_top_k, twx_count, hs, nullptr);
+        fail(hipGetLastError());
+    }
     kernels::launch_qsa_k_norm_rope_append(kvoff_kraw_, kvoff_vraw_,
         kvoff_k_norms_ + size_t(layer) * head_dim,
         off.k, off.v, n_kv, head_dim, int(cfg.rope_dim), kvoff_pos_, max_seq_,
@@ -306,7 +347,7 @@ void UkaEngine::record_kvoffload_attention(int layer, int n_head, int n_kv, int 
         kernels::launch_qsa_decode_attn_gated_sparse(kvoff_qfp16_, kvoff_qfull_, off.k, off.v,
             kvoff_part_o_, kvoff_part_m_, kvoff_part_l_, kvoff_attn_out_,
             n_head, n_kv, head_dim, kvoff_pos_, max_seq_, 1.0f / std::sqrt(float(head_dim)), hs,
-            kvoff_tiles_, active_tiles, dynamic_top_k);
+            ids, active_tiles, dynamic_top_k);
     } else {
         kernels::launch_qsa_decode_attn_gated(kvoff_qfp16_, kvoff_qfull_, off.k, off.v,
             kvoff_part_o_, kvoff_part_m_, kvoff_part_l_, kvoff_attn_out_,

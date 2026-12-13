@@ -190,6 +190,7 @@ void UkaEngine::record_attention(int l, hipStream_t ps, bool sparse, bool fused_
                                                      active_tiles ? d_idx_tiles_ : nullptr, active_tiles, dynamic_top_k);
         } else {
             const bool remote_qsa = kv_offload_ && !slot && !inputs && !fused_m1;
+            int remote_count = 0, remote_top_k = 0;
             if (!remote_qsa) {
                 kernels::launch_qsa_k_norm_rope_append(key, value, static_cast<const float*>(lw.attn_k_norm.ptr),
                                                        k_cache_[l], v_cache_[l], n_kv, hd, static_cast<int>(cfg.rope_dim),
@@ -223,7 +224,11 @@ void UkaEngine::record_attention(int l, hipStream_t ps, bool sparse, bool fused_
                 kernels::launch_qsa_decode_pool_key(d_idx_fused_ + 4 * 128, static_cast<const float*>(lw.idx_k_norm.ptr),
                     index, position, cfg.rope_dim, cfg.rope_freq_base, eps, ps);
                 const int qi = int((uint32_t(l) + 1) / cfg.full_attention_interval) - 1;
-                append_twx(l, qi, 0, 1, ps, position);
+                // Submit the staged row and query together with KV, so the
+                // final tile list never leaves the helper during plain decode.
+                const bool defer = remote_qsa && twx_helper_ && sparse &&
+                                   cur_pos_ + 1 > twx_min_seq_ && !twx_recall_diag();
+                append_twx(l, qi, 0, 1, ps, position, defer);
                 if (sparse) {
                     kernels::launch_qsa_idx_q_norm_rope_batch(d_idx_fused_, static_cast<const float*>(lw.idx_q_norm.ptr),
                         d_idx_query_, 1, 4, 128, cfg.rope_dim, cur_pos_, cfg.rope_freq_base, eps, ps,
@@ -236,7 +241,10 @@ void UkaEngine::record_attention(int l, hipStream_t ps, bool sparse, bool fused_
                     const bool coarse = cur_pos_ + 1 > twx_min_seq_;
                     if (coarse) {
                         const int cand_count = std::min({256, (twx_m_blocks_ + 7) / 8, std::max(0, tiles - 40)});
-                        if (twx_helper_) {
+                        if (defer) {
+                            remote_count = cand_count;
+                            remote_top_k = top_k;
+                        } else if (twx_helper_) {
                             if (!helper_twx(l, 0, 0, tiles, top_k, cand_count, false, ps)) return;
                         } else {
                             kernels::launch_qsa_twx_tile_scores(d_idx_query_, d_twx_query_, twx_mean_cache_[l],
@@ -244,10 +252,12 @@ void UkaEngine::record_attention(int l, hipStream_t ps, bool sparse, bool fused_
                             kernels::launch_qsa_twx_select_candidates(d_idx_scores_, d_twx_candidates_,
                                 tiles, cand_count, ps, pos_ptr);
                         }
-                        kernels::launch_qsa_twx_rescore_candidates(d_idx_query_, index, d_twx_candidates_,
-                            d_twx_candidate_scores_, cand_count, ps);
-                        kernels::launch_qsa_twx_select_final(d_twx_candidate_scores_, d_twx_candidates_,
-                            d_idx_tiles_, tiles, top_k, cand_count, ps, pos_ptr);
+                        if (!defer) {
+                            kernels::launch_qsa_twx_rescore_candidates(d_idx_query_, index, d_twx_candidates_,
+                                d_twx_candidate_scores_, cand_count, ps);
+                            kernels::launch_qsa_twx_select_final(d_twx_candidate_scores_, d_twx_candidates_,
+                                d_idx_tiles_, tiles, top_k, cand_count, ps, pos_ptr);
+                        }
                     } else {
                         // Short histories are cheap enough for the native indexer: bypass the
                         // compressed two-stage path instead of paying approximation error.
@@ -302,7 +312,8 @@ void UkaEngine::record_attention(int l, hipStream_t ps, bool sparse, bool fused_
                 }
             }
             if (remote_qsa) {
-                record_kvoffload_attention(l, n_head, n_kv, hd, active_tiles, dynamic_top_k, ps);
+                record_kvoffload_attention(l, n_head, n_kv, hd, active_tiles, dynamic_top_k, ps,
+                                           remote_count, remote_top_k);
             } else if (active_tiles) {
                 kernels::launch_qsa_decode_attn_gated_sparse(d_q_fp16_, query, k_cache_[l], v_cache_[l],
                                                   d_qsa_part_o_, d_qsa_part_m_, d_qsa_part_l_, d_attn_out_,
