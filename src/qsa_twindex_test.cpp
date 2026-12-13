@@ -422,6 +422,75 @@ int run() {
             return 1;
         }
     }
+    // Verify staging at a nonzero offset and compare both GPUs on the same
+    // rounded inputs. No pointer owned by the primary crosses the device switch.
+    launch_qsa_twx_stage(dkeys.p, dmean2.p, dcode2.p, dmean.p, dproj_a.p,
+                         17, 257, base, nullptr, nullptr);
+    if (std::memcmp(dmean2.get().data(), mean1.data() + 17 * 128, 257 * 128 * sizeof(float)) ||
+        std::memcmp(dcode2.get().data(), code1h.data() + 17 * 64, 257 * 64 * sizeof(__half))) {
+        std::fprintf(stderr, "FAIL TWX staged rows\n");
+        return 1;
+    }
+    int devices = 0;
+    check(hipGetDeviceCount(&devices));
+    if (devices >= 2) {
+        check(hipSetDevice(1));
+        {
+            Device<__half> q(query), codes(code1h);
+            Device<float> proj(qp1), means(mean1), scores(std::vector<float>(tiles, -1.0f));
+            launch_qsa_twx_tile_scores(q.p, proj.p, means.p, codes.p, scores.p, tiles, nullptr, top_k, nullptr);
+            if (std::memcmp(scores.get().data(), s1.data(), tiles * sizeof(float))) {
+                std::fprintf(stderr, "FAIL TWX cross-device scores\n");
+                return 1;
+            }
+        }
+        check(hipSetDevice(0));
+        constexpr int n = 32768, count = 160;
+        for (int bins : {1, 7, 1000000}) {
+            std::vector<float> values(n);
+            std::mt19937 gen(42);
+            for (float& v : values) v = float(gen() % bins);
+            Device<float> reference(values);
+            Device<int32_t> expected(count);
+            launch_qsa_twx_select_candidates(reference.p, expected.p, n, count, nullptr);
+            auto decode = expected.get();
+            std::vector<int> prefill;
+            for (int i = 8; i < n - 32; ++i) prefill.push_back(i);
+            std::stable_sort(prefill.begin(), prefill.end(), [&](int a, int b) { return values[a] > values[b]; });
+            prefill.resize(count);
+            std::sort(prefill.begin(), prefill.end());
+            check(hipSetDevice(1));
+            {
+                Device<float> source(values), work(n);
+                Device<int32_t> actual(count);
+                hipStream_t stream;
+                check(hipStreamCreate(&stream));
+                for (bool pf : {false, true}) {
+                    hipGraph_t graph;
+                    hipGraphExec_t exec;
+                    check(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
+                    check(hipMemcpyAsync(work.p, source.p, n * sizeof(float), hipMemcpyDeviceToDevice, stream));
+                    launch_qsa_twx_helper_select(work.p, actual.p, n, count, pf, stream);
+                    check(hipStreamEndCapture(stream, &graph));
+                    check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+                    for (int repeat = 0; repeat < 2; ++repeat) {
+                        check(hipGraphLaunch(exec, stream));
+                        check(hipStreamSynchronize(stream));
+                        if (actual.get() != (pf ? prefill : decode)) {
+                            std::fprintf(stderr, "FAIL TWX helper graph bins=%d prefill=%d\n", bins, int(pf));
+                            return 1;
+                        }
+                    }
+                    check(hipGraphExecDestroy(exec));
+                    check(hipGraphDestroy(graph));
+                }
+                check(hipStreamDestroy(stream));
+            }
+            check(hipSetDevice(0));
+        }
+        std::printf("TWX two-device score and 32768-tile graph parity verified\n");
+    }
+
     std::puts("ALL PASS");
     return 0;
 }

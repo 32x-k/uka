@@ -794,6 +794,9 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         }
         if (twx_model_ && !upload_twx(err)) return false;
         if (twx_enabled_) {
+            const char* exec = std::getenv("UKA_TWX_8060S_EXEC");
+            twx_helper_ = kv_offload_ && rt_.has_helper() && rt_.helper().arch.starts_with("gfx1151") &&
+                (exec ? std::strcmp(exec, "1") == 0 : max_seq_ > 262144);
             if (const char* value = std::getenv("UKA_TWX_M")) {
                 char* end = nullptr;
                 const long parsed = std::strtol(value, &end, 10);
@@ -1289,9 +1292,16 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
                 }
                 const size_t idx_k_elems = size_t((max_seq_ + 3) / 4) * cfg.indexer_key_length;
                 const size_t twx_elems = size_t((max_seq_ + 3) / 4) * 64;
-                if (!alloc_vram(idx_k_cache_[l], idx_k_elems, vram_allocs_, err) ||
-                    (twx_enabled_ && (!alloc_vram(twx_code_cache_[l], twx_elems, vram_allocs_, err) ||
-                     !alloc_vram(twx_mean_cache_[l], idx_k_elems, vram_allocs_, err)))) {
+                auto alloc_twx = [&]() {
+                    if (!twx_enabled_) return true;
+                    auto& storage = twx_helper_ ? twx_helper_allocs_ : vram_allocs_;
+                    if (twx_helper_ && !gpu_status(hipSetDevice(rt_.helper().id), err)) return false;
+                    const bool ok = alloc_vram(twx_code_cache_[l], twx_elems, storage, err) &&
+                                    alloc_vram(twx_mean_cache_[l], idx_k_elems, storage, err);
+                    if (twx_helper_ && !gpu_status(hipSetDevice(rt_.primary().id), err)) return false;
+                    return ok;
+                };
+                if (!alloc_vram(idx_k_cache_[l], idx_k_elems, vram_allocs_, err) || !alloc_twx()) {
                     for (auto& th : uma_threads) if (th.joinable()) th.join();
                     cleanup_load_tmp();
                     return false;

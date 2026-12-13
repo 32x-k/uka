@@ -336,6 +336,12 @@ void launch_qsa_twx_append(const __half* exact_keys, float* mean_rows, __half* c
                            const float* mean, const float* proj_a,
                            int row0, int rows, float freq_base, hipStream_t stream,
                            const int32_t* pos_ptr = nullptr);
+void launch_qsa_twx_stage(const __half* exact_keys, float* mean_rows, __half* codes,
+                           const float* mean, const float* proj_a,
+                           int row0, int rows, float freq_base, hipStream_t stream,
+                           const int32_t* pos_ptr);
+void launch_qsa_twx_helper_select(float* scores, int32_t* ids, int tiles, int count,
+                                  bool prefill, hipStream_t stream);
 void launch_qsa_twx_query(const __half* query, const float* proj_bt,
                           float* q_proj, hipStream_t stream);
 void launch_qsa_twx_tile_scores(const __half* query, const float* q_proj,
@@ -347,7 +353,7 @@ void launch_qsa_decode_select_tiles_only(float* scores, int32_t* ids, int n_tile
 // Requires tiles > 40 + top_k and top_k <= count <= min(tiles - 40, 256).
 void launch_qsa_twx_prefill_select(const __half* query, const __half* cache,
                                     float* scores, int32_t* candidates, float* exact_scores,
-                                    int32_t* ids, int tiles, int top_k, int count, hipStream_t stream);
+                                    int32_t* ids, int tiles, int top_k, int count, hipStream_t stream, bool selected = false);
 
 void launch_qsa_twx_select_candidates(float* scores, int32_t* candidates, int n_tiles,
                                       int cand_count, hipStream_t stream,

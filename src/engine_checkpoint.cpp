@@ -320,12 +320,16 @@ bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int
 
     char name[64];
     // Contiguous single-tensor dump
-    auto snap = [&](const char* fmt, int l, const void* dev, size_t bytes) -> bool {
+    auto snap = [&](const char* fmt, int l, const void* dev, size_t bytes, bool helper = false) -> bool {
         CheckpointBlob b;
         std::snprintf(name, sizeof(name), fmt, l);
         b.name = name;
         b.bytes.resize(bytes);
-        if (!ckpt_d2h(b.bytes.data(), dev, bytes, ps, err)) return false;
+        if (helper) {
+            if (!gpu_status(hipSetDevice(rt_.helper().id), err)) return false;
+            const auto st = hipMemcpy(b.bytes.data(), dev, bytes, hipMemcpyDeviceToHost);
+            if (!gpu_status(hipSetDevice(rt_.primary().id), err) || !gpu_status(st, err)) return false;
+        } else if (!ckpt_d2h(b.bytes.data(), dev, bytes, ps, err)) return false;
         ck.blobs.push_back(std::move(b));
         return true;
     };
@@ -381,9 +385,9 @@ bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int
             }
             if (twx_enabled_ &&
                 (!snap("twx_mean[%d]", l, twx_mean_cache_[l],
-                       idx_rows * cfg.indexer_key_length * sizeof(float)) ||
+                       idx_rows * cfg.indexer_key_length * sizeof(float), twx_helper_) ||
                  !snap("twx_code[%d]", l, twx_code_cache_[l],
-                       idx_rows * 64 * sizeof(__half)))) {
+                       idx_rows * 64 * sizeof(__half), twx_helper_))) {
                 return false;
             }
         }
@@ -538,12 +542,17 @@ bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::str
     };
 
     char name[64];
-    auto load = [&](const char* fmt, int l, void* dev, size_t bytes) -> bool {
+    auto load = [&](const char* fmt, int l, void* dev, size_t bytes, bool helper = false) -> bool {
         std::snprintf(name, sizeof(name), fmt, l);
         auto it = blobs.find(name);
         if (it == blobs.end() || it->second->bytes.size() != bytes) {
             err = std::string("checkpoint blob '") + name + "' missing or wrong size";
             return false;
+        }
+        if (helper) {
+            if (!gpu_status(hipSetDevice(rt_.helper().id), err)) return false;
+            const auto st = hipMemcpy(dev, it->second->bytes.data(), bytes, hipMemcpyHostToDevice);
+            return gpu_status(hipSetDevice(rt_.primary().id), err) && gpu_status(st, err);
         }
         return copy(dev, it->second->bytes.data(), bytes);
     };
@@ -594,9 +603,9 @@ bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::str
                       idx_rows * cfg.indexer_key_length * sizeof(__half))) return false;
             if (twx_enabled_ &&
                 (!load("twx_mean[%d]", l, twx_mean_cache_[l],
-                       idx_rows * cfg.indexer_key_length * sizeof(float)) ||
+                       idx_rows * cfg.indexer_key_length * sizeof(float), twx_helper_) ||
                  !load("twx_code[%d]", l, twx_code_cache_[l],
-                       idx_rows * 64 * sizeof(__half)))) return false;
+                       idx_rows * 64 * sizeof(__half), twx_helper_))) return false;
         }
     }
     if (ple_hist_dev_ &&

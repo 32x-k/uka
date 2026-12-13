@@ -611,9 +611,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                             mT, idx_hd, static_cast<int>(cfg.rope_dim), m_pos0, cfg.rope_freq_base, eps, ps);
                         if (twx_enabled_) {
                             const int qi = int((uint32_t(l) + 1) / cfg.full_attention_interval) - 1;
-                            kernels::launch_qsa_twx_append(idx_k_cache_[l], twx_mean_cache_[l], twx_code_cache_[l],
-                                d_twx_mean_ + size_t(qi) * 128, d_twx_proj_a_ + size_t(qi) * 64 * 128,
-                                m_pos0 >> 2, (mT + 3) / 4, cfg.rope_freq_base, ps);
+                            append_twx(l, qi, m_pos0 >> 2, (mT + 3) / 4, ps);
                         }
                     }
                     const int max_kv_chunk = m_pos0 + mT;
@@ -674,9 +672,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                             mT, idx_hd, static_cast<int>(cfg.rope_dim), m_pos0, cfg.rope_freq_base, eps, ps);
                         if (twx_enabled_) {
                             const int qi = int((uint32_t(l) + 1) / cfg.full_attention_interval) - 1;
-                            kernels::launch_qsa_twx_append(idx_k_cache_[l], twx_mean_cache_[l], twx_code_cache_[l],
-                                d_twx_mean_ + size_t(qi) * 128, d_twx_proj_a_ + size_t(qi) * 64 * 128,
-                                m_pos0 >> 2, (mT + 3) / 4, cfg.rope_freq_base, ps);
+                            append_twx(l, qi, m_pos0 >> 2, (mT + 3) / 4, ps);
                         }
                     }
                     kernels::launch_qsa_prefill_attn_gated(b_qfp16, b_qfull, k_cache_[l], v_cache_[l], b_attn,

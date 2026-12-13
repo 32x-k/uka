@@ -13,6 +13,15 @@ using namespace engine_detail;
 namespace {
 constexpr uint32_t kKvoffScratchSlots = 16; // matches UkaEngine::kMaxVerifyT
 
+struct alignas(256) TwxExchange {
+    static constexpr int capacity = 257; // 1024 tokens starting inside a pooled row
+    float means[capacity * 128];
+    __half codes[capacity * 64];
+    alignas(256) __half query[4 * 128];
+    float proj[4 * 64];
+    int32_t ids[256];
+};
+
 size_t kvoff_align(size_t x) {
     return (x + 255) & ~size_t(255);
 }
@@ -118,6 +127,24 @@ bool UkaEngine::init_kvoffload_runtime(std::string& err) {
         }
     }
 
+    if (twx_helper_) {
+        if (!twx_exchange_.alloc(sizeof(TwxExchange), err)) return false;
+        for (int device : {rt_.primary().id, rt_.helper().id}) {
+            void* mapped = nullptr;
+            if (!gpu_status(hipSetDevice(device), err)) return false;
+            st = hipHostGetDevicePointer(&mapped, twx_exchange_.host_ptr, 0);
+            if (!gpu_status(hipSetDevice(rt_.primary().id), err)) return false;
+            if (st != hipSuccess || mapped != twx_exchange_.host_ptr || uintptr_t(mapped) % alignof(TwxExchange)) {
+                err = "TWX exchange must be aligned and mapped identically on both devices";
+                return false;
+            }
+        }
+        if (!gpu_status(hipSetDevice(rt_.helper().id), err)) return false;
+        const bool ok = alloc_vram(twx_helper_scores_, (max_seq_ + 31) / 32, twx_helper_allocs_, err);
+        if (!gpu_status(hipSetDevice(rt_.primary().id), err) || !ok) return false;
+        std::fprintf(stderr, "[uka] TWX local helper: device=%d max_seq=%d\n", rt_.helper().id, max_seq_);
+    }
+
     const size_t part_o_elems = size_t(kernels::kQsaDecodeSplits) * cfg.head_count * cfg.value_length;
     const size_t part_ml_elems = size_t(kernels::kQsaDecodeSplits) * cfg.head_count;
     hipSetDevice(rt_.helper().id);
@@ -154,6 +181,9 @@ void UkaEngine::free_kvoffload() {
     if (rt_.has_helper()) {
         hipSetDevice(rt_.helper().id);
         hipStreamSynchronize(rt_.helper_stream());
+        for (void* p : twx_helper_allocs_) hipFree(p);
+        twx_helper_allocs_.clear();
+        twx_helper_scores_ = nullptr;
         hipSetDevice(rt_.primary().id);
     }
     if (kvoff_ev_in_) {
@@ -173,6 +203,8 @@ void UkaEngine::free_kvoffload() {
     }
     if (rt_.primary().id >= 0) hipSetDevice(rt_.primary().id);
     kvoff_layers_.clear();
+    twx_exchange_.free();
+    twx_helper_ = false;
     kvoff_shared_.free();
     kvoff_qfull_ = nullptr;
     kvoff_qfp16_ = nullptr;
@@ -184,6 +216,65 @@ void UkaEngine::free_kvoffload() {
     kvoff_pos_ = nullptr;
     kvoff_error_ = hipSuccess;
     kv_offload_ = false;
+}
+
+// The primary produces the same rounded rows as the reference, but only
+// stages one chunk. Neither GPU ever dereferences the other's private storage.
+void UkaEngine::append_twx(int layer, int qi, int first, int rows, hipStream_t ps,
+                           const int32_t* position) {
+    const auto* mean = d_twx_mean_ + size_t(qi) * 128;
+    const auto* proj = d_twx_proj_a_ + size_t(qi) * 64 * 128;
+    const float freq = model_.config().rope_freq_base;
+    if (!twx_helper_) {
+        kernels::launch_qsa_twx_append(idx_k_cache_[layer], twx_mean_cache_[layer], twx_code_cache_[layer],
+                                       mean, proj, first, rows, freq, ps, position);
+        return;
+    }
+    if (position) first = cur_pos_ >> 2;
+    auto* stage = static_cast<TwxExchange*>(twx_exchange_.host_ptr);
+    while (rows > 0 && kvoff_error_ == hipSuccess) {
+        const int n = std::min(rows, TwxExchange::capacity);
+        kernels::launch_qsa_twx_stage(idx_k_cache_[layer], stage->means, stage->codes,
+                                      mean, proj, first, n, freq, ps, position);
+        if (!helper_twx(layer, first, n, 0, 0, 0, false, ps)) return;
+        first += n;
+        rows -= n;
+    }
+}
+
+bool UkaEngine::helper_twx(int layer, int first, int rows, int tiles, int top_k, int count,
+                           bool prefill, hipStream_t ps) {
+    if (kvoff_error_ != hipSuccess) return false;
+    auto check = [&](hipError_t st) {
+        if (st != hipSuccess && kvoff_error_ == hipSuccess) kvoff_error_ = st;
+        return st == hipSuccess;
+    };
+    auto* stage = static_cast<TwxExchange*>(twx_exchange_.host_ptr);
+    auto hs = rt_.helper_stream();
+    if (!check(hipGetLastError())) return false;
+    if (tiles && (!check(hipMemcpyAsync(stage->query, d_idx_query_, sizeof(stage->query), hipMemcpyDeviceToHost, ps)) ||
+                  !check(hipMemcpyAsync(stage->proj, d_twx_query_, sizeof(stage->proj), hipMemcpyDeviceToHost, ps))))
+        return false;
+    if (!check(hipEventRecord(kvoff_ev_in_, ps)) || !check(hipSetDevice(rt_.helper().id))) return false;
+    if (check(hipStreamWaitEvent(hs, kvoff_ev_in_, 0))) {
+        if (rows) {
+            check(hipMemcpyAsync(twx_mean_cache_[layer] + size_t(first) * 128, stage->means,
+                                 size_t(rows) * 128 * sizeof(float), hipMemcpyHostToDevice, hs));
+            check(hipMemcpyAsync(twx_code_cache_[layer] + size_t(first) * 64, stage->codes,
+                                 size_t(rows) * 64 * sizeof(__half), hipMemcpyHostToDevice, hs));
+        } else {
+            kernels::launch_qsa_twx_tile_scores(stage->query, stage->proj, twx_mean_cache_[layer],
+                twx_code_cache_[layer], twx_helper_scores_, tiles, nullptr, top_k, hs);
+            if (check(hipGetLastError()))
+                kernels::launch_qsa_twx_helper_select(twx_helper_scores_, stage->ids, tiles, count, prefill, hs);
+            check(hipGetLastError());
+        }
+    }
+    check(hipEventRecord(kvoff_ev_out_, hs));
+    if (!check(hipSetDevice(rt_.primary().id)) || kvoff_error_ != hipSuccess ||
+        !check(hipStreamWaitEvent(ps, kvoff_ev_out_, 0))) return false;
+    return !tiles || check(hipMemcpyAsync(d_twx_candidates_, stage->ids, size_t(count) * sizeof(int32_t),
+                                           hipMemcpyHostToDevice, ps));
 }
 
 void UkaEngine::record_kvoffload_attention(int layer, int n_head, int n_kv, int head_dim,

@@ -5189,6 +5189,7 @@ __global__ void decode_tile_scores(const __half* query, const __half* cache, flo
 // Twindex append: exact pooled key -> position-dependent shared mean + residual code.
 // One block per pooled row. tx<32 rotates the rotary half (pairs c,c+32 in the
 // first n_rot=64 dimensions); the non-rotary tail is copied unchanged.
+template<bool Staged>
 __global__ void qsa_twx_append_kernel(const __half* __restrict__ exact_keys,
                                       float* __restrict__ mean_rows,
                                       __half* __restrict__ codes,
@@ -5211,14 +5212,15 @@ __global__ void qsa_twx_append_kernel(const __half* __restrict__ exact_keys,
     if (tx < 64) s_mean[64 + tx] = mean[64 + tx];
     __syncthreads();
     const __half* key = exact_keys + size_t(row) * 128;
-    float* mean_out = mean_rows + size_t(row) * 128;
+    const size_t out = Staged ? blockIdx.x : row;
+    float* mean_out = mean_rows + out * 128;
     if (tx < 128) mean_out[tx] = s_mean[tx];
     if (tx < 64) {
         float acc = 0.0f;
         #pragma unroll
         for (int d = 0; d < 128; ++d)
             acc = fmaf(__half2float(key[d]) - s_mean[d], proj_a[tx * 128 + d], acc);
-        codes[size_t(row) * 64 + tx] = __float2half(acc);
+        codes[out * 64 + tx] = __float2half(acc);
     }
 }
 
@@ -5295,18 +5297,19 @@ __device__ __forceinline__ unsigned decode_tie_order(unsigned i) {
 
 // Each wave ranks one item at a time. The compacted array can arrive in
 // any order because both the score and the original tie order are compared.
+template<bool LowId = false>
 __device__ __forceinline__ void rank_decode_tiles(
     const float* scores, const int* indices, int size, int count, int* selected) {
     const int lane = threadIdx.x % 32;
     for (int i = threadIdx.x / 32; i < size; i += 8) {
         const int id = indices ? indices[i] : i;
         const float score = scores[id];
-        const unsigned order = decode_tie_order(id);
+        const unsigned order = LowId ? unsigned(id) : decode_tie_order(id);
         int rank = 0;
         for (int j = lane; j < size; j += 32) {
             const int other = indices ? indices[j] : j;
             const float value = scores[other];
-            rank += value > score || (value == score && decode_tie_order(other) < order);
+            rank += value > score || (value == score && (LowId ? unsigned(other) : decode_tie_order(other)) < order);
         }
         #pragma unroll
         for (int delta = 16; delta; delta >>= 1) rank += __shfl_xor(rank, delta, 32);
@@ -5317,6 +5320,7 @@ __device__ __forceinline__ void rank_decode_tiles(
 // TWX scores are nonnegative. Find a prefix of the IEEE bits that keeps
 // all top candidates and at most 256 items, refining only the cutoff bin.
 // Fall back to the original reduction if a large tie straddles the cutoff.
+template<bool LowId = false>
 __device__ __forceinline__ bool compact_decode_tiles(
     const float* scores, int size, int count, int* selected) {
     __shared__ int hist[8][32], indices[256], used;
@@ -5352,7 +5356,7 @@ __device__ __forceinline__ bool compact_decode_tiles(
     for (int i = tid; i < size; i += 256)
         if (__float_as_uint(scores[i]) >= cutoff) indices[atomicAdd(&used, 1)] = i;
     __syncthreads();
-    rank_decode_tiles(scores, indices, keep, count, selected);
+    rank_decode_tiles<LowId>(scores, indices, keep, count, selected);
     return true;
 }
 
@@ -5393,6 +5397,24 @@ __global__ void qsa_twx_select_candidates_kernel(float* __restrict__ scores,
     __syncthreads();
     if constexpr (Prefill) bitonic_sort_i32_asc(sel, cand_count, threadIdx.x);
     for (int i = threadIdx.x; i < cand_count; i += blockDim.x) candidates[i] = sel[i];
+}
+
+// Helper-only selection. Keep the full 1M score array in local memory.
+// Refine the cutoff in parallel, retaining the original reduction on large ties.
+template<bool Prefill>
+__global__ void qsa_twx_helper_select_kernel(float* scores, int32_t* ids, int tiles, int count) {
+    __shared__ int selected[256];
+    const int tid = threadIdx.x;
+    if (compact_decode_tiles<Prefill>(scores + 8, tiles - 40, count, selected)) {
+        __syncthreads();
+        if (tid < count) selected[tid] += 8;
+    } else {
+        __syncthreads();
+        qsa_select_tiles_wave32<Prefill>(scores, 8, tiles - 32, count, -1.0f, selected);
+    }
+    __syncthreads();
+    if constexpr (Prefill) bitonic_sort_i32_asc(selected, count, tid);
+    if (tid < count) ids[tid] = selected[tid];
 }
 
 // Exact native-indexer rescoring of compressed candidates. One wave handles one
@@ -6503,6 +6525,14 @@ void launch_qsa_decode_attn_gated_sparse(
                        part_o, part_m, part_l, q_full, out_f32, n_head, head_dim);
 }
 
+void launch_qsa_twx_helper_select(float* scores, int32_t* ids, int tiles, int count,
+                                  bool prefill, hipStream_t stream) {
+    if (prefill)
+        qsa_twx_helper_select_kernel<true><<<1, 256, 0, stream>>>(scores, ids, tiles, count);
+    else
+        qsa_twx_helper_select_kernel<false><<<1, 256, 0, stream>>>(scores, ids, tiles, count);
+}
+
 void launch_qsa_twx_select_candidates(float* scores, int32_t* candidates, int n_tiles,
                                       int cand_count, hipStream_t stream, const int32_t* pos_ptr) {
     const size_t bytes = size_t(std::min(n_tiles, 8192)) * sizeof(float);
@@ -6519,10 +6549,11 @@ void launch_qsa_twx_rescore_candidates(const __half* query, const __half* cache,
 
 void launch_qsa_twx_prefill_select(const __half* query, const __half* cache,
                                     float* scores, int32_t* candidates, float* exact_scores,
-                                    int32_t* ids, int tiles, int top_k, int count, hipStream_t stream) {
+                                    int32_t* ids, int tiles, int top_k, int count, hipStream_t stream, bool selected) {
     const size_t bytes = tiles - 32 <= 8192 ? size_t(tiles) * sizeof(float) : 0;
-    qsa_twx_select_candidates_kernel<true><<<1, 256, bytes, stream>>>(
-        scores, candidates, tiles, count, nullptr);
+    if (!selected)
+        qsa_twx_select_candidates_kernel<true><<<1, 256, bytes, stream>>>(
+            scores, candidates, tiles, count, nullptr);
     launch_qsa_twx_rescore_candidates(query, cache, candidates, exact_scores, count, stream);
     qsa_twx_select_final_kernel<true><<<1, 256, 0, stream>>>(
         exact_scores, candidates, ids, tiles, top_k, count, nullptr);
@@ -6540,7 +6571,15 @@ void launch_qsa_twx_append(const __half* exact_keys, float* mean_rows, __half* c
                            int row0, int rows, float freq_base, hipStream_t stream,
                            const int32_t* pos_ptr) {
     if (rows <= 0) return;
-    qsa_twx_append_kernel<<<rows, 128, 0, stream>>>(exact_keys, mean_rows, codes, mean, proj_a, row0, freq_base, pos_ptr);
+    qsa_twx_append_kernel<false><<<rows, 128, 0, stream>>>(exact_keys, mean_rows, codes, mean, proj_a, row0, freq_base, pos_ptr);
+}
+
+void launch_qsa_twx_stage(const __half* exact_keys, float* mean_rows, __half* codes,
+                           const float* mean, const float* proj_a,
+                           int row0, int rows, float freq_base, hipStream_t stream,
+                           const int32_t* pos_ptr) {
+    if (rows <= 0) return;
+    qsa_twx_append_kernel<true><<<rows, 128, 0, stream>>>(exact_keys, mean_rows, codes, mean, proj_a, row0, freq_base, pos_ptr);
 }
 
 void launch_qsa_twx_query(const __half* query, const float* proj_bt,

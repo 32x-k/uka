@@ -593,6 +593,14 @@ private:
     // coherent pinned memory so R9700 prefill/indexer and gfx1151 decode
     // attention can address the same rows without peer-access requirements.
     bool kv_offload_ = false;
+    bool twx_helper_ = false;
+    std::vector<void*> twx_helper_allocs_;
+    SharedBuffer twx_exchange_;
+    float* twx_helper_scores_ = nullptr;
+    void append_twx(int layer, int qi, int first, int rows, hipStream_t ps,
+                    const int32_t* position = nullptr);
+    bool helper_twx(int layer, int first, int rows, int tiles, int top_k, int count,
+                    bool prefill, hipStream_t ps);
     std::vector<std::unique_ptr<KvOffloadLayer>> kvoff_layers_;
     SharedBuffer kvoff_shared_;
     float* kvoff_qfull_ = nullptr;

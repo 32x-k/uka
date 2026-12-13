@@ -223,9 +223,7 @@ void UkaEngine::record_attention(int l, hipStream_t ps, bool sparse, bool fused_
                 kernels::launch_qsa_decode_pool_key(d_idx_fused_ + 4 * 128, static_cast<const float*>(lw.idx_k_norm.ptr),
                     index, position, cfg.rope_dim, cfg.rope_freq_base, eps, ps);
                 const int qi = int((uint32_t(l) + 1) / cfg.full_attention_interval) - 1;
-                kernels::launch_qsa_twx_append(index, twx_mean_cache_[l], twx_code_cache_[l],
-                    d_twx_mean_ + size_t(qi) * 128, d_twx_proj_a_ + size_t(qi) * 64 * 128,
-                    0, 1, cfg.rope_freq_base, ps, position);
+                append_twx(l, qi, 0, 1, ps, position);
                 if (sparse) {
                     kernels::launch_qsa_idx_q_norm_rope_batch(d_idx_fused_, static_cast<const float*>(lw.idx_q_norm.ptr),
                         d_idx_query_, 1, 4, 128, cfg.rope_dim, cur_pos_, cfg.rope_freq_base, eps, ps,
@@ -237,11 +235,15 @@ void UkaEngine::record_attention(int l, hipStream_t ps, bool sparse, bool fused_
                     const auto* pos_ptr = fused_m1 ? position : nullptr;
                     const bool coarse = cur_pos_ + 1 > twx_min_seq_;
                     if (coarse) {
-                        kernels::launch_qsa_twx_tile_scores(d_idx_query_, d_twx_query_, twx_mean_cache_[l], twx_code_cache_[l],
-                            d_idx_scores_, tiles, pos_ptr, top_k, ps);
                         const int cand_count = std::min({256, (twx_m_blocks_ + 7) / 8, std::max(0, tiles - 40)});
-                        kernels::launch_qsa_twx_select_candidates(d_idx_scores_, d_twx_candidates_,
-                            tiles, cand_count, ps, pos_ptr);
+                        if (twx_helper_) {
+                            if (!helper_twx(l, 0, 0, tiles, top_k, cand_count, false, ps)) return;
+                        } else {
+                            kernels::launch_qsa_twx_tile_scores(d_idx_query_, d_twx_query_, twx_mean_cache_[l],
+                                twx_code_cache_[l], d_idx_scores_, tiles, pos_ptr, top_k, ps);
+                            kernels::launch_qsa_twx_select_candidates(d_idx_scores_, d_twx_candidates_,
+                                tiles, cand_count, ps, pos_ptr);
+                        }
                         kernels::launch_qsa_twx_rescore_candidates(d_idx_query_, index, d_twx_candidates_,
                             d_twx_candidate_scores_, cand_count, ps);
                         kernels::launch_qsa_twx_select_final(d_twx_candidate_scores_, d_twx_candidates_,

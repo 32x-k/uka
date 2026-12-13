@@ -451,9 +451,7 @@ void UkaEngine::record_mix_verify_layer(int l, int T, hipStream_t ps, const Sess
                     const int qi = int((uint32_t(l) + 1) / cfg.full_attention_interval) - 1;
                     const int first = position / 4;
                     const int rows = (position + T + 3) / 4 - first;
-                    kernels::launch_qsa_twx_append(idx_k_cache_[l], twx_mean_cache_[l], twx_code_cache_[l],
-                        d_twx_mean_ + size_t(qi) * 128, d_twx_proj_a_ + size_t(qi) * 64 * 128,
-                        first, rows, cfg.rope_freq_base, ps);
+                    append_twx(l, qi, first, rows, ps);
                 }
             }
             const __half* keys = k_cache_[l];
@@ -483,10 +481,14 @@ void UkaEngine::record_mix_verify_layer(int l, int T, hipStream_t ps, const Sess
                         1, 4, 128, cfg.rope_dim, position + t, cfg.rope_freq_base, eps, ps);
                     kernels::launch_qsa_twx_query(d_idx_query_, d_twx_proj_bt_ + size_t(qi) * 64 * 128,
                                                   d_twx_query_, ps);
-                    kernels::launch_qsa_twx_tile_scores(d_idx_query_, d_twx_query_, twx_mean_cache_[l],
-                        twx_code_cache_[l], d_idx_scores_, tiles, nullptr, top_k, ps);
+                    if (twx_helper_) {
+                        if (!helper_twx(l, 0, 0, tiles, top_k, count, true, ps)) return;
+                    } else {
+                        kernels::launch_qsa_twx_tile_scores(d_idx_query_, d_twx_query_, twx_mean_cache_[l],
+                            twx_code_cache_[l], d_idx_scores_, tiles, nullptr, top_k, ps);
+                    }
                     kernels::launch_qsa_twx_prefill_select(d_idx_query_, idx_k_cache_[l], d_idx_scores_,
-                        d_twx_candidates_, d_twx_candidate_scores_, d_idx_tiles_, tiles, top_k, count, ps);
+                        d_twx_candidates_, d_twx_candidate_scores_, d_idx_tiles_, tiles, top_k, count, ps, twx_helper_);
                     kernels::launch_qsa_prefill_gather(keys, values, vb_mix_k_stage_, vb_mix_v_stage_,
                         d_idx_tiles_, 40 + top_k, kv_heads, stride, tiles * 32, position + t + rows, ps);
                     // RoPE already uses absolute positions. Only the causal mask
@@ -878,9 +880,7 @@ void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps, int parity
                     T, idx_hd, static_cast<int>(cfg.rope_dim), cur_pos_, cfg.rope_freq_base, eps, ps);
                 if (twx_enabled_) {
                     const int qi = int((uint32_t(l) + 1) / cfg.full_attention_interval) - 1;
-                    kernels::launch_qsa_twx_append(idx_k_cache_[l], twx_mean_cache_[l], twx_code_cache_[l],
-                        d_twx_mean_ + size_t(qi) * 128, d_twx_proj_a_ + size_t(qi) * 64 * 128,
-                        cur_pos_ >> 2, (T + 3) / 4, cfg.rope_freq_base, ps);
+                    append_twx(l, qi, cur_pos_ >> 2, (T + 3) / 4, ps);
                 }
             }
             kernels::launch_qsa_verify_attn_gated_splitk_devpos(vb_qfp16_, vb_qfull_, k_cache_[l], v_cache_[l],
