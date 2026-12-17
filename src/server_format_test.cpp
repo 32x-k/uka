@@ -320,6 +320,58 @@ void test_malformed_xml_fallback() {
     const uka::ParsedChatOutput think_parsed = uka::parse_chat_output(in_think, &multi_tools);
     check(think_parsed.tool_calls.empty() && think_parsed.content == "Done.",
           "tool calls inside <think> blocks are never parsed");
+    const std::string invoke_basic =
+        "<invoke name=\"bash\">\n"
+        "<parameter name=\"command\">cd /tmp/wine-test; sleep 10; tail -4 logs/regadd.log</parameter>\n"
+        "<parameter name=\"timeout\">40</parameter>\n"
+        "</invoke>";
+    const uka::ParsedChatOutput invoke_parsed = uka::parse_chat_output(invoke_basic, &multi_tools);
+    check(invoke_parsed.tool_calls.size() == 1 && invoke_parsed.content.empty() &&
+          invoke_parsed.tool_calls[0].name == "bash" &&
+          invoke_parsed.tool_calls[0].arguments ==
+              R"({"command":"cd /tmp/wine-test; sleep 10; tail -4 logs/regadd.log","timeout":40})",
+          "Anthropic-style <invoke> block is parsed with schema typing");
+    const std::string invoke_two =
+        "<function_calls>\n"
+        "<invoke name=\"bash\"><parameter name=\"command\">pwd</parameter></invoke>\n"
+        "<invoke name=\"read\"><parameter name=\"path\">/tmp/a</parameter><parameter name=\"offset\">5</parameter></invoke>\n"
+        "</function_calls>";
+    const uka::ParsedChatOutput invoke_two_parsed = uka::parse_chat_output(invoke_two, &multi_tools);
+    check(invoke_two_parsed.tool_calls.size() == 2 && invoke_two_parsed.content.empty() &&
+          invoke_two_parsed.tool_calls[0].name == "bash" &&
+          invoke_two_parsed.tool_calls[0].arguments == R"({"command":"pwd"})" &&
+          invoke_two_parsed.tool_calls[1].name == "read" &&
+          invoke_two_parsed.tool_calls[1].arguments == R"({"offset":5,"path":"/tmp/a"})",
+          "two <invoke> blocks wrapped in <function_calls> are parsed");
+    const std::string invoke_antml =
+        "<antml:function_calls>\n"
+        "<antml:invoke name=\"bash\">\n"
+        "<antml:parameter name=\"command\">echo antml</antml:parameter>\n"
+        "<antml:parameter name=\"timeout\">12</antml:parameter>\n"
+        "</antml:invoke>\n"
+        "</antml:function_calls>";
+    const uka::ParsedChatOutput invoke_antml_parsed = uka::parse_chat_output(invoke_antml, &multi_tools);
+    check(invoke_antml_parsed.tool_calls.size() == 1 && invoke_antml_parsed.content.empty() &&
+          invoke_antml_parsed.tool_calls[0].name == "bash" &&
+          invoke_antml_parsed.tool_calls[0].arguments == R"({"command":"echo antml","timeout":12})",
+          "antml:-prefixed <invoke> block is parsed");
+    const std::string invoke_stray_close =
+        "<invoke name=\"bash\">\n<parameter name=\"command\">ls</parameter>\n</invoke>\n</tool_call>";
+    const uka::ParsedChatOutput invoke_stray_parsed = uka::parse_chat_output(invoke_stray_close, &multi_tools);
+    check(invoke_stray_parsed.tool_calls.size() == 1 && invoke_stray_parsed.content.empty() &&
+          invoke_stray_parsed.tool_calls[0].name == "bash" &&
+          invoke_stray_parsed.tool_calls[0].arguments == R"({"command":"ls"})",
+          "stray </tool_call> after </invoke> is consumed");
+    const std::string invoke_unknown =
+        "<invoke name=\"unknown_tool\"><parameter name=\"x\">1</parameter></invoke>";
+    const uka::ParsedChatOutput invoke_unknown_parsed = uka::parse_chat_output(invoke_unknown, &multi_tools);
+    check(invoke_unknown_parsed.tool_calls.empty() && invoke_unknown_parsed.content == invoke_unknown,
+          "unknown tool name in <invoke> remains unchanged content");
+    const std::string invoke_unterminated =
+        "<invoke name=\"bash\"><parameter name=\"command\">ls</parameter>";
+    const uka::ParsedChatOutput invoke_unterm_parsed = uka::parse_chat_output(invoke_unterminated, &multi_tools);
+    check(invoke_unterm_parsed.tool_calls.empty() && invoke_unterm_parsed.content == invoke_unterminated,
+          "unterminated <invoke> block remains unchanged content");
     const std::string junk =
         "<tool_call><function=bash>junk</function></tool_call>";
     const uka::ParsedChatOutput bad_body = uka::parse_chat_output(junk);

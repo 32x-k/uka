@@ -498,42 +498,51 @@ inline std::string xml_infer_unique_tool(const JsonVal* tools,
     return matched;
 }
 
+inline bool xml_consume_attr_tag_open(const std::string& s, size_t& pos,
+                                      const char* tag, std::string& val) {
+    size_t p = pos;
+    if (!xml_consume(s, p, tag)) return false;
+    const size_t before_ws = p;
+    xml_skip_ws(s, p);
+    if (p == before_ws) return false;
+    if (!xml_consume(s, p, "name=")) return false;
+    if (p >= s.size() || (s[p] != '"' && s[p] != '\'')) return false;
+    const char quote = s[p++];
+    const size_t q_end = s.find(quote, p);
+    if (q_end == std::string::npos || q_end == p) return false;
+    val = s.substr(p, q_end - p);
+    p = q_end + 1;
+    xml_skip_ws(s, p);
+    if (p >= s.size() || s[p] != '>') return false;
+    pos = p + 1;
+    return true;
+}
+
+inline bool xml_consume_invoke_open(const std::string& s, size_t& pos, std::string& name) {
+    return xml_consume_attr_tag_open(s, pos, "<invoke", name) ||
+           xml_consume_attr_tag_open(s, pos, "<antml:invoke", name);
+}
+
 inline bool xml_consume_param_open(const std::string& s, size_t& pos, std::string& key) {
     size_t p = pos;
-    if (xml_consume(s, p, "<parameter=")) {
+    if (xml_consume(s, p, "<parameter=") || xml_consume(s, p, "<antml:parameter=")) {
         const size_t end = s.find('>', p);
         if (end == std::string::npos || end == p) return false;
         key = s.substr(p, end - p);
         pos = end + 1;
         return true;
     }
-    if (xml_consume(s, p, "<parameter")) {
-        const size_t before_ws = p;
-        xml_skip_ws(s, p);
-        if (p == before_ws) return false;
-        if (!xml_consume(s, p, "name=")) return false;
-        if (p >= s.size() || (s[p] != '"' && s[p] != '\'')) return false;
-        const char quote = s[p++];
-        const size_t q_end = s.find(quote, p);
-        if (q_end == std::string::npos || q_end == p) return false;
-        key = s.substr(p, q_end - p);
-        p = q_end + 1;
-        xml_skip_ws(s, p);
-        if (p >= s.size() || s[p] != '>') return false;
-        pos = p + 1;
-        return true;
-    }
-    return false;
+    return xml_consume_attr_tag_open(s, pos, "<parameter", key) ||
+           xml_consume_attr_tag_open(s, pos, "<antml:parameter", key);
 }
 
 inline size_t xml_find_next_param_open(const std::string& s, size_t pos) {
-    const size_t eq = s.find("<parameter=", pos);
-    const size_t sp = s.find("<parameter ", pos);
-    const size_t tb = s.find("<parameter\t", pos);
     size_t best = std::string::npos;
-    if (eq != std::string::npos) best = std::min(best, eq);
-    if (sp != std::string::npos) best = std::min(best, sp);
-    if (tb != std::string::npos) best = std::min(best, tb);
+    for (const char* needle : {"<parameter=", "<parameter ", "<parameter\t",
+                               "<antml:parameter=", "<antml:parameter ", "<antml:parameter\t"}) {
+        const size_t found = s.find(needle, pos);
+        if (found != std::string::npos) best = std::min(best, found);
+    }
     return best;
 }
 
@@ -541,12 +550,16 @@ inline bool parse_xml_tool_call_payload(const std::string& trimmed, size_t index
                                         const JsonVal* tools, ParsedToolCall& out) {
     size_t pos = 0;
     std::string name;
+    bool is_invoke = false;
     if (xml_consume(trimmed, pos, "<function=")) {
         const size_t name_end = trimmed.find('>', pos);
         if (name_end == std::string::npos) return false;
         name = trimmed.substr(pos, name_end - pos);
         if (name.empty()) return false;
         pos = name_end + 1;
+    } else if (xml_consume_invoke_open(trimmed, pos, name)) {
+        if (!xml_has_declared_tool(tools, name)) return false;
+        is_invoke = true;
     } else {
         size_t probe = 0;
         std::string first_key;
@@ -561,10 +574,18 @@ inline bool parse_xml_tool_call_payload(const std::string& trimmed, size_t index
     }
 
     std::vector<std::pair<std::string, std::string>> raw_params;
+    bool closed_invoke = false;
     while (true) {
         xml_skip_ws(trimmed, pos);
         if (pos == trimmed.size()) break;
-        if (xml_consume(trimmed, pos, "</function>")) {
+        if (is_invoke) {
+            if (xml_consume(trimmed, pos, "</invoke>") || xml_consume(trimmed, pos, "</antml:invoke>")) {
+                xml_skip_ws(trimmed, pos);
+                if (pos != trimmed.size()) return false;
+                closed_invoke = true;
+                break;
+            }
+        } else if (xml_consume(trimmed, pos, "</function>")) {
             xml_skip_ws(trimmed, pos);
             if (pos != trimmed.size()) return false;
             break;
@@ -572,27 +593,34 @@ inline bool parse_xml_tool_call_payload(const std::string& trimmed, size_t index
         std::string key;
         if (!xml_consume_param_open(trimmed, pos, key)) return false;
         const size_t close_param = trimmed.find("</parameter>", pos);
+        const size_t close_antml_param = trimmed.find("</antml:parameter>", pos);
         const size_t next_param = xml_find_next_param_open(trimmed, pos);
-        const size_t close_fn = trimmed.find("</function>", pos);
+        const size_t close_fn = is_invoke ? std::min(trimmed.find("</invoke>", pos), trimmed.find("</antml:invoke>", pos))
+                                          : trimmed.find("</function>", pos);
         size_t value_end = trimmed.size();
-        bool consumed_close_param = false;
+        size_t close_len = 0;
         if (close_param != std::string::npos && close_param < value_end) {
             value_end = close_param;
-            consumed_close_param = true;
+            close_len = std::string("</parameter>").size();
+        }
+        if (close_antml_param != std::string::npos && close_antml_param < value_end) {
+            value_end = close_antml_param;
+            close_len = std::string("</antml:parameter>").size();
         }
         if (next_param != std::string::npos && next_param < value_end) {
             value_end = next_param;
-            consumed_close_param = false;
+            close_len = 0;
         }
         if (close_fn != std::string::npos && close_fn < value_end) {
             value_end = close_fn;
-            consumed_close_param = false;
+            close_len = 0;
         }
         const std::string value = trim_one_outer_newline_copy(trimmed.substr(pos, value_end - pos));
-        pos = consumed_close_param ? (value_end + std::string("</parameter>").size()) : value_end;
+        pos = value_end + close_len;
         raw_params.emplace_back(std::move(key), value);
     }
 
+    if (is_invoke && !closed_invoke) return false;
     if (name.empty()) {
         name = xml_infer_unique_tool(tools, raw_params);
         if (name.empty()) return false;
@@ -669,6 +697,19 @@ public:
             tool_raw_.clear();
             look_.clear();
             mode_ = Mode::Normal;
+        } else if (mode_ == Mode::Invoke) {
+            if (!pending_fn_calls_open_.empty()) {
+                append_normal_string(pending_fn_calls_open_);
+                pending_fn_calls_open_.clear();
+            }
+            append_normal_string(tool_raw_ + look_);
+            tool_raw_.clear();
+            look_.clear();
+            mode_ = Mode::Normal;
+        }
+        if (!pending_fn_calls_open_.empty()) {
+            append_normal_string(pending_fn_calls_open_);
+            pending_fn_calls_open_.clear();
         }
         if (!normal_ws_.empty()) {
             if (!emitted_tool_) append_normal_string(normal_ws_);
@@ -678,7 +719,7 @@ public:
     }
 
 private:
-    enum class Mode { Normal, Think, Tool };
+    enum class Mode { Normal, Think, Tool, Invoke };
     enum class TagMatch { No, Prefix, Exact };
 
     Mode mode_ = Mode::Normal;
@@ -688,9 +729,11 @@ private:
     std::string think_buf_;
     std::string tool_open_tag_;
     std::string tool_raw_;
+    std::string pending_fn_calls_open_;
     const JsonVal* tools_ = nullptr;
     size_t next_tool_index_ = 0;
     bool emitted_tool_ = false;
+    bool after_invoke_ = false;
     bool suppress_ws_after_think_ = false;
 
     static TagMatch match_tag(const std::string& text, const std::string& tag) {
@@ -751,6 +794,13 @@ private:
             const TagMatch tool = match_tag(look_, "<tool_call>");
             const TagMatch param_call = match_tag(look_, "<parameter_call>");
             const TagMatch bare_param = tools_ ? match_tag(look_, "<parameter=") : TagMatch::No;
+            const TagMatch invoke_open = tools_ ? match_tag(look_, "<invoke ") : TagMatch::No;
+            const TagMatch antml_invoke_open = tools_ ? match_tag(look_, "<antml:invoke ") : TagMatch::No;
+            const TagMatch fn_calls_open = tools_ ? match_tag(look_, "<function_calls>") : TagMatch::No;
+            const TagMatch antml_fn_calls_open = tools_ ? match_tag(look_, "<antml:function_calls>") : TagMatch::No;
+            const TagMatch fn_calls_close = after_invoke_ ? match_tag(look_, "</function_calls>") : TagMatch::No;
+            const TagMatch antml_fn_calls_close = after_invoke_ ? match_tag(look_, "</antml:function_calls>") : TagMatch::No;
+            const TagMatch stray_tool_close = after_invoke_ ? match_tag(look_, "</tool_call>") : TagMatch::No;
             if (think == TagMatch::Exact) {
                 normal_ws_.clear();
                 look_.clear();
@@ -770,8 +820,31 @@ private:
                 mode_ = Mode::Tool;
                 tool_raw_ = look_;
                 look_.clear();
+            } else if (invoke_open == TagMatch::Exact || antml_invoke_open == TagMatch::Exact) {
+                normal_ws_.clear();
+                flush_text(events);
+                mode_ = Mode::Invoke;
+                tool_raw_ = look_;
+                look_.clear();
+            } else if (fn_calls_open == TagMatch::Exact || antml_fn_calls_open == TagMatch::Exact) {
+                if (!pending_fn_calls_open_.empty()) append_normal_string(pending_fn_calls_open_);
+                pending_fn_calls_open_ = look_;
+                look_.clear();
+            } else if (fn_calls_close == TagMatch::Exact || antml_fn_calls_close == TagMatch::Exact ||
+                       stray_tool_close == TagMatch::Exact) {
+                normal_ws_.clear();
+                look_.clear();
             } else if (think == TagMatch::No && tool == TagMatch::No &&
-                       param_call == TagMatch::No && bare_param == TagMatch::No) {
+                       param_call == TagMatch::No && bare_param == TagMatch::No &&
+                       invoke_open == TagMatch::No && antml_invoke_open == TagMatch::No &&
+                       fn_calls_open == TagMatch::No && antml_fn_calls_open == TagMatch::No &&
+                       fn_calls_close == TagMatch::No && antml_fn_calls_close == TagMatch::No &&
+                       stray_tool_close == TagMatch::No) {
+                if (!pending_fn_calls_open_.empty()) {
+                    append_normal_string(pending_fn_calls_open_);
+                    pending_fn_calls_open_.clear();
+                }
+                after_invoke_ = false;
                 append_normal_string(look_);
                 look_.clear();
             }
@@ -798,6 +871,47 @@ private:
                 suppress_ws_after_think_ = true;
             } else if (close == TagMatch::No) {
                 think_buf_ += look_;
+                look_.clear();
+            }
+            return;
+        }
+
+        if (mode_ == Mode::Invoke) {
+            if (look_.empty()) {
+                if (c == '<') look_ = "<";
+                else tool_raw_.push_back(c);
+                return;
+            }
+            if (c == '<') {
+                tool_raw_ += look_;
+                look_ = "<";
+                return;
+            }
+            look_.push_back(c);
+            const TagMatch close1 = match_tag(look_, "</invoke>");
+            const TagMatch close2 = match_tag(look_, "</antml:invoke>");
+            if (close1 == TagMatch::Exact || close2 == TagMatch::Exact) {
+                tool_raw_ += look_;
+                look_.clear();
+                flush_text(events);
+                ParsedToolCall parsed;
+                if (parse_tool_call_payload(tool_raw_, next_tool_index_, parsed, tools_)) {
+                    pending_fn_calls_open_.clear();
+                    events.push_back({ChatOutputEvent::ToolCall, {}, parsed});
+                    ++next_tool_index_;
+                    emitted_tool_ = true;
+                    after_invoke_ = true;
+                } else {
+                    if (!pending_fn_calls_open_.empty()) {
+                        append_normal_string(pending_fn_calls_open_);
+                        pending_fn_calls_open_.clear();
+                    }
+                    append_normal_string(tool_raw_);
+                }
+                tool_raw_.clear();
+                mode_ = Mode::Normal;
+            } else if (close1 == TagMatch::No && close2 == TagMatch::No) {
+                tool_raw_ += look_;
                 look_.clear();
             }
             return;
