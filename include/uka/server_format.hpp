@@ -458,20 +458,42 @@ inline std::string trim_one_outer_newline_copy(std::string value) {
     return value;
 }
 
+inline bool xml_has_declared_tool(const JsonVal* tools, const std::string& fn_name) {
+    if (!tools || tools->type != JsonVal::Array) return false;
+    for (const auto& entry : tools->arr) {
+        if (entry.type != JsonVal::Object) continue;
+        const JsonVal* fn = entry.get("function");
+        const JsonVal* name = (fn && fn->type == JsonVal::Object) ? fn->get("name") : entry.get("name");
+        if (name && name->type == JsonVal::String && name->sval == fn_name) return true;
+    }
+    return false;
+}
+
 inline bool parse_xml_tool_call_payload(const std::string& trimmed, size_t index,
                                         const JsonVal* tools, ParsedToolCall& out) {
     size_t pos = 0;
-    if (!xml_consume(trimmed, pos, "<function=")) return false;
+    bool fn_used_param_tag = false;
+    if (!xml_consume(trimmed, pos, "<function=")) {
+        if (!xml_consume(trimmed, pos, "<parameter=")) return false;
+        fn_used_param_tag = true;
+    }
     const size_t name_end = trimmed.find('>', pos);
     if (name_end == std::string::npos) return false;
     const std::string name = trimmed.substr(pos, name_end - pos);
     if (name.empty()) return false;
+    if (fn_used_param_tag && !xml_has_declared_tool(tools, name)) return false;
     pos = name_end + 1;
 
     JsonVal arguments;
     arguments.type = JsonVal::Object;
     while (true) {
         xml_skip_ws(trimmed, pos);
+        if (pos == trimmed.size()) {
+            out.index = index;
+            out.name = name;
+            out.arguments = json_canonical(arguments);
+            return true;
+        }
         if (xml_consume(trimmed, pos, "</function>")) {
             xml_skip_ws(trimmed, pos);
             if (pos != trimmed.size()) return false;
@@ -486,10 +508,25 @@ inline bool parse_xml_tool_call_payload(const std::string& trimmed, size_t index
         const std::string key = trimmed.substr(pos, key_end - pos);
         if (key.empty()) return false;
         pos = key_end + 1;
-        const size_t value_end = trimmed.find("</parameter>", pos);
-        if (value_end == std::string::npos) return false;
+        const size_t close_param = trimmed.find("</parameter>", pos);
+        const size_t next_param = trimmed.find("<parameter=", pos);
+        const size_t close_fn = trimmed.find("</function>", pos);
+        size_t value_end = trimmed.size();
+        bool consumed_close_param = false;
+        if (close_param != std::string::npos && close_param < value_end) {
+            value_end = close_param;
+            consumed_close_param = true;
+        }
+        if (next_param != std::string::npos && next_param < value_end) {
+            value_end = next_param;
+            consumed_close_param = false;
+        }
+        if (close_fn != std::string::npos && close_fn < value_end) {
+            value_end = close_fn;
+            consumed_close_param = false;
+        }
         const std::string value = trim_one_outer_newline_copy(trimmed.substr(pos, value_end - pos));
-        pos = value_end + std::string("</parameter>").size();
+        pos = consumed_close_param ? (value_end + std::string("</parameter>").size()) : value_end;
         const std::string schema_type = xml_parameter_schema_type(tools, name, key);
         set_json_object_member(arguments, key, xml_parameter_json_value(value, schema_type));
     }

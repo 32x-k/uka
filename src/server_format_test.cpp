@@ -248,8 +248,27 @@ void test_malformed_xml_fallback() {
     const std::string unclosed =
         "<tool_call><function=bash><parameter=command>x</tool_call>";
     const uka::ParsedChatOutput missing_close = uka::parse_chat_output(unclosed);
-    check(missing_close.tool_calls.empty() && missing_close.content == unclosed,
-          "unclosed XML parameter remains ordinary content");
+    check(missing_close.tool_calls.size() == 1 &&
+          missing_close.tool_calls[0].name == "bash" &&
+          missing_close.tool_calls[0].arguments == R"({"command":"x"})",
+          "unclosed XML parameter and function tags are recovered");
+    const uka::JsonVal tools = parse_json(R"([
+        {"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer"}}}}}
+    ])");
+    const std::string param_as_fn =
+        "<tool_call>\n"
+        "<parameter=bash>\n"
+        "<parameter=command>\nls -la\n"
+        "<parameter=timeout>\n300\n"
+        "</tool_call>";
+    const uka::ParsedChatOutput recovered = uka::parse_chat_output(param_as_fn, &tools);
+    check(recovered.tool_calls.size() == 1 &&
+          recovered.tool_calls[0].name == "bash" &&
+          recovered.tool_calls[0].arguments == R"({"command":"ls -la","timeout":300})",
+          "parameter tag matching a declared tool name with missing closing tags is recovered");
+    const uka::ParsedChatOutput unknown_param_fn = uka::parse_chat_output(param_as_fn);
+    check(unknown_param_fn.tool_calls.empty() && unknown_param_fn.content == param_as_fn,
+          "parameter tag without a matching declared tool remains ordinary content");
     const std::string junk =
         "<tool_call><function=bash>junk</function></tool_call>";
     const uka::ParsedChatOutput bad_body = uka::parse_chat_output(junk);
