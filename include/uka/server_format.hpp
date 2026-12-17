@@ -577,8 +577,9 @@ public:
                 look_.clear();
             }
         } else if (mode_ == Mode::Tool) {
-            std::string raw = "<tool_call>" + tool_raw_ + look_;
+            std::string raw = tool_open_tag_ + tool_raw_ + look_;
             append_normal_string(raw);
+            tool_open_tag_.clear();
             tool_raw_.clear();
             look_.clear();
             mode_ = Mode::Normal;
@@ -599,6 +600,7 @@ private:
     std::string normal_buf_;
     std::string normal_ws_;
     std::string think_buf_;
+    std::string tool_open_tag_;
     std::string tool_raw_;
     const JsonVal* tools_ = nullptr;
     size_t next_tool_index_ = 0;
@@ -661,18 +663,20 @@ private:
             look_.push_back(c);
             const TagMatch think = match_tag(look_, "<think>");
             const TagMatch tool = match_tag(look_, "<tool_call>");
+            const TagMatch param_call = match_tag(look_, "<parameter_call>");
             if (think == TagMatch::Exact) {
                 normal_ws_.clear();
                 look_.clear();
                 flush_text(events);
                 mode_ = Mode::Think;
-            } else if (tool == TagMatch::Exact) {
+            } else if (tool == TagMatch::Exact || param_call == TagMatch::Exact) {
+                tool_open_tag_ = look_;
                 normal_ws_.clear();
                 look_.clear();
                 flush_text(events);
                 mode_ = Mode::Tool;
                 tool_raw_.clear();
-            } else if (think == TagMatch::No && tool == TagMatch::No) {
+            } else if (think == TagMatch::No && tool == TagMatch::No && param_call == TagMatch::No) {
                 append_normal_string(look_);
                 look_.clear();
             }
@@ -725,8 +729,9 @@ private:
                 ++next_tool_index_;
                 emitted_tool_ = true;
             } else {
-                append_normal_string("<tool_call>" + tool_raw_ + "</tool_call>");
+                append_normal_string(tool_open_tag_ + tool_raw_ + "</tool_call>");
             }
+            tool_open_tag_.clear();
             tool_raw_.clear();
             mode_ = Mode::Normal;
         } else if (close == TagMatch::No) {

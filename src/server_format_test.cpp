@@ -269,6 +269,17 @@ void test_malformed_xml_fallback() {
     const uka::ParsedChatOutput unknown_param_fn = uka::parse_chat_output(param_as_fn);
     check(unknown_param_fn.tool_calls.empty() && unknown_param_fn.content == param_as_fn,
           "parameter tag without a matching declared tool remains ordinary content");
+    const std::string param_call_open =
+        "<parameter_call>\n"
+        "<function=bash>\n"
+        "<parameter=command>\necho hi\n"
+        "<parameter=timeout>\n90\n"
+        "</tool_call>";
+    const uka::ParsedChatOutput recovered_open = uka::parse_chat_output(param_call_open, &tools);
+    check(recovered_open.tool_calls.size() == 1 &&
+          recovered_open.tool_calls[0].name == "bash" &&
+          recovered_open.tool_calls[0].arguments == R"({"command":"echo hi","timeout":90})",
+          "<parameter_call> opening tag with missing closing tags is recovered");
     const std::string junk =
         "<tool_call><function=bash>junk</function></tool_call>";
     const uka::ParsedChatOutput bad_body = uka::parse_chat_output(junk);
