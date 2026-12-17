@@ -469,47 +469,110 @@ inline bool xml_has_declared_tool(const JsonVal* tools, const std::string& fn_na
     return false;
 }
 
+inline std::string xml_infer_unique_tool(const JsonVal* tools,
+                                         const std::vector<std::pair<std::string, std::string>>& params) {
+    if (!tools || tools->type != JsonVal::Array || params.empty()) return {};
+    std::string matched;
+    for (const auto& entry : tools->arr) {
+        if (entry.type != JsonVal::Object) continue;
+        const JsonVal* fn = entry.get("function");
+        const JsonVal* holder = (fn && fn->type == JsonVal::Object) ? fn : &entry;
+        const JsonVal* name = holder->get("name");
+        const JsonVal* schema = holder->get("parameters");
+        if (!name || name->type != JsonVal::String || name->sval.empty() ||
+            !schema || schema->type != JsonVal::Object) continue;
+        const JsonVal* props = schema->get("properties");
+        if (!props || props->type != JsonVal::Object) continue;
+        bool all_present = true;
+        for (const auto& kv : params) {
+            if (!props->get(kv.first.c_str())) {
+                all_present = false;
+                break;
+            }
+        }
+        if (all_present) {
+            if (!matched.empty() && matched != name->sval) return {};
+            matched = name->sval;
+        }
+    }
+    return matched;
+}
+
+inline bool xml_consume_param_open(const std::string& s, size_t& pos, std::string& key) {
+    size_t p = pos;
+    if (xml_consume(s, p, "<parameter=")) {
+        const size_t end = s.find('>', p);
+        if (end == std::string::npos || end == p) return false;
+        key = s.substr(p, end - p);
+        pos = end + 1;
+        return true;
+    }
+    if (xml_consume(s, p, "<parameter")) {
+        const size_t before_ws = p;
+        xml_skip_ws(s, p);
+        if (p == before_ws) return false;
+        if (!xml_consume(s, p, "name=")) return false;
+        if (p >= s.size() || (s[p] != '"' && s[p] != '\'')) return false;
+        const char quote = s[p++];
+        const size_t q_end = s.find(quote, p);
+        if (q_end == std::string::npos || q_end == p) return false;
+        key = s.substr(p, q_end - p);
+        p = q_end + 1;
+        xml_skip_ws(s, p);
+        if (p >= s.size() || s[p] != '>') return false;
+        pos = p + 1;
+        return true;
+    }
+    return false;
+}
+
+inline size_t xml_find_next_param_open(const std::string& s, size_t pos) {
+    const size_t eq = s.find("<parameter=", pos);
+    const size_t sp = s.find("<parameter ", pos);
+    const size_t tb = s.find("<parameter\t", pos);
+    size_t best = std::string::npos;
+    if (eq != std::string::npos) best = std::min(best, eq);
+    if (sp != std::string::npos) best = std::min(best, sp);
+    if (tb != std::string::npos) best = std::min(best, tb);
+    return best;
+}
+
 inline bool parse_xml_tool_call_payload(const std::string& trimmed, size_t index,
                                         const JsonVal* tools, ParsedToolCall& out) {
     size_t pos = 0;
-    bool fn_used_param_tag = false;
-    if (!xml_consume(trimmed, pos, "<function=")) {
-        if (!xml_consume(trimmed, pos, "<parameter=")) return false;
-        fn_used_param_tag = true;
+    std::string name;
+    if (xml_consume(trimmed, pos, "<function=")) {
+        const size_t name_end = trimmed.find('>', pos);
+        if (name_end == std::string::npos) return false;
+        name = trimmed.substr(pos, name_end - pos);
+        if (name.empty()) return false;
+        pos = name_end + 1;
+    } else {
+        size_t probe = 0;
+        std::string first_key;
+        if (!xml_consume_param_open(trimmed, probe, first_key)) return false;
+        if (xml_has_declared_tool(tools, first_key)) {
+            name = first_key;
+            pos = probe;
+        } else {
+            // Missing <function=NAME>: parse parameters and infer tool uniquely from schema.
+            pos = 0;
+        }
     }
-    const size_t name_end = trimmed.find('>', pos);
-    if (name_end == std::string::npos) return false;
-    const std::string name = trimmed.substr(pos, name_end - pos);
-    if (name.empty()) return false;
-    if (fn_used_param_tag && !xml_has_declared_tool(tools, name)) return false;
-    pos = name_end + 1;
 
-    JsonVal arguments;
-    arguments.type = JsonVal::Object;
+    std::vector<std::pair<std::string, std::string>> raw_params;
     while (true) {
         xml_skip_ws(trimmed, pos);
-        if (pos == trimmed.size()) {
-            out.index = index;
-            out.name = name;
-            out.arguments = json_canonical(arguments);
-            return true;
-        }
+        if (pos == trimmed.size()) break;
         if (xml_consume(trimmed, pos, "</function>")) {
             xml_skip_ws(trimmed, pos);
             if (pos != trimmed.size()) return false;
-            out.index = index;
-            out.name = name;
-            out.arguments = json_canonical(arguments);
-            return true;
+            break;
         }
-        if (!xml_consume(trimmed, pos, "<parameter=")) return false;
-        const size_t key_end = trimmed.find('>', pos);
-        if (key_end == std::string::npos) return false;
-        const std::string key = trimmed.substr(pos, key_end - pos);
-        if (key.empty()) return false;
-        pos = key_end + 1;
+        std::string key;
+        if (!xml_consume_param_open(trimmed, pos, key)) return false;
         const size_t close_param = trimmed.find("</parameter>", pos);
-        const size_t next_param = trimmed.find("<parameter=", pos);
+        const size_t next_param = xml_find_next_param_open(trimmed, pos);
         const size_t close_fn = trimmed.find("</function>", pos);
         size_t value_end = trimmed.size();
         bool consumed_close_param = false;
@@ -527,9 +590,24 @@ inline bool parse_xml_tool_call_payload(const std::string& trimmed, size_t index
         }
         const std::string value = trim_one_outer_newline_copy(trimmed.substr(pos, value_end - pos));
         pos = consumed_close_param ? (value_end + std::string("</parameter>").size()) : value_end;
-        const std::string schema_type = xml_parameter_schema_type(tools, name, key);
-        set_json_object_member(arguments, key, xml_parameter_json_value(value, schema_type));
+        raw_params.emplace_back(std::move(key), value);
     }
+
+    if (name.empty()) {
+        name = xml_infer_unique_tool(tools, raw_params);
+        if (name.empty()) return false;
+    }
+
+    JsonVal arguments;
+    arguments.type = JsonVal::Object;
+    for (const auto& kv : raw_params) {
+        const std::string schema_type = xml_parameter_schema_type(tools, name, kv.first);
+        set_json_object_member(arguments, kv.first, xml_parameter_json_value(kv.second, schema_type));
+    }
+    out.index = index;
+    out.name = name;
+    out.arguments = json_canonical(arguments);
+    return true;
 }
 
 inline bool parse_tool_call_payload(const std::string& raw, size_t index, ParsedToolCall& out,
@@ -577,8 +655,16 @@ public:
                 look_.clear();
             }
         } else if (mode_ == Mode::Tool) {
-            std::string raw = tool_open_tag_ + tool_raw_ + look_;
-            append_normal_string(raw);
+            const std::string payload = tool_raw_ + look_;
+            ParsedToolCall parsed;
+            if (parse_tool_call_payload(payload, next_tool_index_, parsed, tools_)) {
+                flush_text(events);
+                events.push_back({ChatOutputEvent::ToolCall, {}, parsed});
+                ++next_tool_index_;
+                emitted_tool_ = true;
+            } else {
+                append_normal_string(tool_open_tag_ + payload);
+            }
             tool_open_tag_.clear();
             tool_raw_.clear();
             look_.clear();
@@ -664,6 +750,7 @@ private:
             const TagMatch think = match_tag(look_, "<think>");
             const TagMatch tool = match_tag(look_, "<tool_call>");
             const TagMatch param_call = match_tag(look_, "<parameter_call>");
+            const TagMatch bare_param = tools_ ? match_tag(look_, "<parameter=") : TagMatch::No;
             if (think == TagMatch::Exact) {
                 normal_ws_.clear();
                 look_.clear();
@@ -676,7 +763,15 @@ private:
                 flush_text(events);
                 mode_ = Mode::Tool;
                 tool_raw_.clear();
-            } else if (think == TagMatch::No && tool == TagMatch::No && param_call == TagMatch::No) {
+            } else if (bare_param == TagMatch::Exact) {
+                tool_open_tag_.clear();
+                normal_ws_.clear();
+                flush_text(events);
+                mode_ = Mode::Tool;
+                tool_raw_ = look_;
+                look_.clear();
+            } else if (think == TagMatch::No && tool == TagMatch::No &&
+                       param_call == TagMatch::No && bare_param == TagMatch::No) {
                 append_normal_string(look_);
                 look_.clear();
             }

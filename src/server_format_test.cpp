@@ -280,6 +280,46 @@ void test_malformed_xml_fallback() {
           recovered_open.tool_calls[0].name == "bash" &&
           recovered_open.tool_calls[0].arguments == R"({"command":"echo hi","timeout":90})",
           "<parameter_call> opening tag with missing closing tags is recovered");
+    const uka::JsonVal multi_tools = parse_json(R"([
+        {"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer"}}}}},
+        {"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"}}}}},
+        {"type":"function","function":{"name":"ls","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}
+    ])");
+    const std::string missing_fn_unique =
+        "<tool_call>\n"
+        "<parameter=command>\necho ok\n"
+        "<parameter=timeout>\n30\n"
+        "</tool_call>";
+    const uka::ParsedChatOutput inferred = uka::parse_chat_output(missing_fn_unique, &multi_tools);
+    check(inferred.tool_calls.size() == 1 &&
+          inferred.tool_calls[0].name == "bash" &&
+          inferred.tool_calls[0].arguments == R"({"command":"echo ok","timeout":30})",
+          "missing <function=NAME> is inferred when exactly one tool matches all parameter keys");
+    const std::string missing_fn_ambiguous =
+        "<tool_call>\n<parameter=path>\n/tmp/a\n</tool_call>";
+    const uka::ParsedChatOutput ambiguous = uka::parse_chat_output(missing_fn_ambiguous, &multi_tools);
+    check(ambiguous.tool_calls.empty() && ambiguous.content == missing_fn_ambiguous,
+          "missing <function=NAME> with ambiguous parameter keys stays plain text");
+    const std::string attr_form =
+        "<tool_call>\n<function=bash>\n<parameter name=\"command\">ls -la</parameter>\n"
+        "<parameter name=\"timeout\">60</parameter>\n</function>\n</tool_call>";
+    const uka::ParsedChatOutput attr_parsed = uka::parse_chat_output(attr_form, &multi_tools);
+    check(attr_parsed.tool_calls.size() == 1 &&
+          attr_parsed.tool_calls[0].name == "bash" &&
+          attr_parsed.tool_calls[0].arguments == R"({"command":"ls -la","timeout":60})",
+          "attribute form <parameter name=\"KEY\"> is parsed");
+    const std::string bare_param_fn =
+        "<parameter=bash>\n<parameter=command>\npwd\n<parameter=timeout>\n15\n";
+    const uka::ParsedChatOutput bare_parsed = uka::parse_chat_output(bare_param_fn, &multi_tools);
+    check(bare_parsed.tool_calls.size() == 1 &&
+          bare_parsed.tool_calls[0].name == "bash" &&
+          bare_parsed.tool_calls[0].arguments == R"({"command":"pwd","timeout":15})",
+          "bare <parameter=NAME> without <tool_call> wrapper is recovered at end of message");
+    const std::string in_think =
+        "<think>\n<tool_call>\n<function=bash>\n<parameter=command>echo nope</parameter>\n</function>\n</tool_call>\n</think>\nDone.";
+    const uka::ParsedChatOutput think_parsed = uka::parse_chat_output(in_think, &multi_tools);
+    check(think_parsed.tool_calls.empty() && think_parsed.content == "Done.",
+          "tool calls inside <think> blocks are never parsed");
     const std::string junk =
         "<tool_call><function=bash>junk</function></tool_call>";
     const uka::ParsedChatOutput bad_body = uka::parse_chat_output(junk);
