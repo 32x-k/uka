@@ -788,17 +788,18 @@ private:
                                            job->branch_points.empty() ? nullptr : &job->branch_points)) {
             return false;
         }
+        job->cache_first_diff_pos = cache_observation.first_diff_pos;
+        job->cache_miss_reason = cache_observation.miss_reason;
         if (!log_state->start_logged) {
             std::fprintf(stderr,
-                         "[uka-server] #%llu POST %s start | prompt=%d (cache_hit=%d) | new_prefill=%d\n",
+                         "[uka-server] #%llu POST %s start | prompt=%d (cache_hit=%d) | new_prefill=%d | first_diff=%d (%s)\n",
                          static_cast<unsigned long long>(job->seq),
                          job->chat ? "/v1/chat/completions" : "/v1/completions",
                          job->prompt_tokens, job->cache_hit,
-                         std::max(0, job->prompt_tokens - job->cache_hit));
+                         std::max(0, job->prompt_tokens - job->cache_hit),
+                         job->cache_first_diff_pos, job->cache_miss_reason.c_str());
             std::fflush(stderr);
         }
-        job->cache_first_diff_pos = cache_observation.first_diff_pos;
-        job->cache_miss_reason = cache_observation.miss_reason;
         const auto t_pf1 = std::chrono::steady_clock::now();
         job->pf_ms = std::chrono::duration<double, std::milli>(t_pf1 - t_pf0).count();
 

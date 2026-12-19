@@ -372,6 +372,28 @@ void test_malformed_xml_fallback() {
     const uka::ParsedChatOutput invoke_unterm_parsed = uka::parse_chat_output(invoke_unterminated, &multi_tools);
     check(invoke_unterm_parsed.tool_calls.empty() && invoke_unterm_parsed.content == invoke_unterminated,
           "unterminated <invoke> block remains unchanged content");
+
+    uka::ToolCallLogitGuard guard;
+    const std::vector<std::string> vocab = {
+        "hello", "<think>", "</think>", "<tool_call>", "</tool_call>",
+        "<function=", "<parameter=", "<parameter_call>", "<invoke", "[TOOL_CALLS]"
+    };
+    guard.init_from_pieces(vocab);
+    guard.reset(true);
+    std::vector<float> logits(vocab.size(), 1.0f);
+    guard.apply_logit_mask(logits.data(), static_cast<int>(logits.size()));
+    check(logits[3] < -1e20f && logits[8] < -1e20f && logits[9] < -1e20f && logits[2] == 1.0f,
+          "ToolCallLogitGuard bans tool-call opening tokens inside <think>");
+    guard.observe_piece("</think>\n<tool_call>\n");
+    std::fill(logits.begin(), logits.end(), 1.0f);
+    guard.apply_logit_mask(logits.data(), static_cast<int>(logits.size()));
+    check(logits[6] < -1e20f && logits[7] < -1e20f && logits[5] == 1.0f,
+          "ToolCallLogitGuard bans <parameter= immediately after <tool_call>");
+    guard.observe_piece("<function=bash>\n");
+    std::fill(logits.begin(), logits.end(), 1.0f);
+    guard.apply_logit_mask(logits.data(), static_cast<int>(logits.size()));
+    check(logits[6] == 1.0f && logits[5] == 1.0f,
+          "ToolCallLogitGuard unmasks <parameter= once <function= header is emitted");
     const std::string junk =
         "<tool_call><function=bash>junk</function></tool_call>";
     const uka::ParsedChatOutput bad_body = uka::parse_chat_output(junk);

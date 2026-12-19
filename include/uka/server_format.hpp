@@ -974,4 +974,96 @@ inline ParsedChatOutput parse_chat_output(const std::string& text, const JsonVal
     return out;
 }
 
+// Lightweight state-machine logit mask that prevents two high-frequency tool-calling
+// failures without adding measurable latency:
+// 1. Inside <think>...</think>, ban tool-call opening tokens (<tool_call>, <invoke,
+//    <function_calls>, [TOOL_CALLS]) so the model must close </think> before calling tools.
+// 2. Immediately after <tool_call> (before <function= or {), ban <parameter= and
+//    <parameter_call> so the model emits a proper function header instead of skipping it.
+class ToolCallLogitGuard {
+public:
+    void init_from_pieces(const std::vector<std::string>& pieces) {
+        think_ban_ids_.clear();
+        post_open_ban_ids_.clear();
+        for (int32_t id = 0; id < static_cast<int32_t>(pieces.size()); ++id) {
+            const std::string& p = pieces[static_cast<size_t>(id)];
+            if (p.empty()) continue;
+            if (p.find("<tool_call>") != std::string::npos ||
+                p.find("<parameter_call>") != std::string::npos ||
+                p.find("<invoke") != std::string::npos ||
+                p.find("<function_calls>") != std::string::npos ||
+                p.find("[TOOL_CALLS]") != std::string::npos) {
+                think_ban_ids_.push_back(id);
+            }
+            if (p.find("<parameter=") != std::string::npos ||
+                p.find("<parameter_call>") != std::string::npos ||
+                p.find("<parameter ") != std::string::npos) {
+                post_open_ban_ids_.push_back(id);
+            }
+        }
+    }
+
+    void reset(bool start_in_think = false) {
+        in_think_ = start_in_think;
+        awaiting_fn_header_ = false;
+        tail_.clear();
+    }
+
+    void observe_piece(std::string_view piece) {
+        tail_.append(piece.data(), piece.size());
+        if (tail_.size() > 64) tail_.erase(0, tail_.size() - 64);
+
+        const size_t open_think = tail_.rfind("<think>");
+        const size_t close_think = tail_.rfind("</think>");
+        if (open_think != std::string::npos &&
+            (close_think == std::string::npos || open_think > close_think)) {
+            in_think_ = true;
+            awaiting_fn_header_ = false;
+            return;
+        }
+        if (close_think != std::string::npos &&
+            (open_think == std::string::npos || close_think > open_think)) {
+            in_think_ = false;
+        }
+        if (in_think_) return;
+
+        const size_t open_tc = tail_.rfind("<tool_call>");
+        const size_t close_tc = tail_.rfind("</tool_call>");
+        if (open_tc != std::string::npos &&
+            (close_tc == std::string::npos || open_tc > close_tc)) {
+            const std::string after = tail_.substr(open_tc + std::string("<tool_call>").size());
+            if (after.find("<function=") != std::string::npos || after.find('{') != std::string::npos) {
+                awaiting_fn_header_ = false;
+            } else {
+                awaiting_fn_header_ = true;
+            }
+        } else if (close_tc != std::string::npos) {
+            awaiting_fn_header_ = false;
+        }
+    }
+
+    bool in_think() const { return in_think_; }
+    bool awaiting_fn_header() const { return awaiting_fn_header_; }
+
+    void apply_logit_mask(float* logits, int vocab_size) const {
+        if (!logits || vocab_size <= 0) return;
+        if (in_think_) {
+            for (int32_t id : think_ban_ids_) {
+                if (id >= 0 && id < vocab_size) logits[id] = -1e30f;
+            }
+        } else if (awaiting_fn_header_) {
+            for (int32_t id : post_open_ban_ids_) {
+                if (id >= 0 && id < vocab_size) logits[id] = -1e30f;
+            }
+        }
+    }
+
+private:
+    std::vector<int32_t> think_ban_ids_;
+    std::vector<int32_t> post_open_ban_ids_;
+    bool in_think_ = false;
+    bool awaiting_fn_header_ = false;
+    std::string tail_;
+};
+
 } // namespace uka
