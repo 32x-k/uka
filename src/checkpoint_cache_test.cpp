@@ -380,6 +380,31 @@ void test_radix_copy_on_write_and_branch_isolation() {
           "off store never changes prefix behavior");
 }
 
+void test_prefill_retention() {
+    CheckpointStore store(1024, 2);
+    auto old = make_ckpt("auto:old", {1});
+    old.fixed_prefix_boundary = true;
+    store.put(old);
+    store.note_hit(old.key);
+    store.note_hit(old.key);
+    auto aligned = make_ckpt("auto:grid", {1, 2, 3, 4}, 0, 7);
+    aligned.alignment_boundary = true;
+    store.put(aligned);
+    auto tail = make_ckpt("auto:decode", {1, 2, 3, 4, 5});
+    tail.decode_produced = true;
+    check(store.put(tail) && !store.find(old.key) && store.find(aligned.key),
+          "post-decode eviction keeps latest grid over a hot ancestor");
+    size_t hit = 0;
+    check(!store.best_prefix_match_aligned(aligned.tokens, hit, 4, true, {}, false, false),
+          "guarded sampling cannot reuse an exact unmasked hint");
+    store.set_max_bytes(36);
+    auto longer = make_ckpt("auto:long", {1, 2, 3, 4, 5, 6});
+    longer.decode_produced = true;
+    bool skipped = false;
+    check(!store.put(longer, &skipped) && skipped && store.size() == 2 && store.total_bytes() == 36,
+          "byte pressure declines an oversized pair without evicting either resident");
+}
+
 void test_aligned_continuation_match() {
     CheckpointStore store;
     store.put(make_ckpt("aligned", {1, 2, 3, 4}));
@@ -486,6 +511,7 @@ int main() {
     test_hit_protected_eviction();
     test_lru_eviction();
     test_radix_copy_on_write_and_branch_isolation();
+    test_prefill_retention();
     test_aligned_continuation_match();
     test_cache_identity_matching();
     test_hash();

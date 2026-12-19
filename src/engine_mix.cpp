@@ -973,7 +973,8 @@ bool UkaEngine::prefill_mix(const std::vector<int32_t>& tokens, int32_t& next, s
         hist_note_appended(hist_base, count);
         if (suffix_drafter_) suffix_drafter_->append_tokens(chunk.data(), count);
         note_ngram_tokens(chunk.data(), count);
-        maybe_save_aligned_prefill_checkpoint(abs_end_pos, false, fixed_prefix_pos, branch_pos);
+        maybe_save_aligned_prefill_checkpoint(abs_end_pos, false, fixed_prefix_pos, branch_pos,
+                                              branch_points && !branch_points->empty() ? branch_points->back() : 0);
         report_prefill_progress(off, tokens.size());
     }
     if (mix_->use_int8_wmma(kMixPrefillRows)) {

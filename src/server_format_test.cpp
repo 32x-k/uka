@@ -376,7 +376,7 @@ void test_malformed_xml_fallback() {
     uka::ToolCallLogitGuard guard;
     const std::vector<std::string> vocab = {
         "hello", "<think>", "</think>", "<tool_call>", "</tool_call>",
-        "<function=", "<parameter=", "<parameter_call>", "<invoke", "[TOOL_CALLS]"
+        "<function=", "<parameter=", "<parameter_call>", "<invoke", "[TOOL_CALLS]", "_call>", "=", "=>", "unchanged"
     };
     guard.init_from_pieces(vocab);
     guard.reset(true);
@@ -394,6 +394,20 @@ void test_malformed_xml_fallback() {
     guard.apply_logit_mask(logits.data(), static_cast<int>(logits.size()));
     check(logits[6] == 1.0f && logits[5] == 1.0f,
           "ToolCallLogitGuard unmasks <parameter= once <function= header is emitted");
+    guard.reset();
+    guard.observe_piece("<thi");
+    guard.observe_piece("nk>some text <tool");
+    guard.apply_logit_mask(logits.data(), int(logits.size()));
+    check(logits[10] < -1e20f && logits[11] == 1, "split tool opener is masked inside reasoning");
+    guard.observe_piece("</think><tool_call>\n<parameter");
+    std::fill(logits.begin(), logits.end(), 1);
+    guard.apply_logit_mask(logits.data(), int(logits.size()));
+    check(logits[11] < -1e20f && logits[12] < -1e20f && logits[13] == 1,
+          "split parameter tag cannot precede function header");
+    guard.reset();
+    std::fill(logits.begin(), logits.end(), 1);
+    guard.apply_logit_mask(logits.data(), int(logits.size()));
+    check(logits[3] == 1 && logits[11] == 1, "reset clears previous request state");
     const std::string junk =
         "<tool_call><function=bash>junk</function></tool_call>";
     const uka::ParsedChatOutput bad_body = uka::parse_chat_output(junk);

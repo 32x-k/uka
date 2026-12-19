@@ -196,6 +196,7 @@ struct InferenceJob {
 
     int max_tokens = 0;
     SamplingParams sp{};
+    bool has_tools = false;
     bool stream = false;
     bool return_token_ids = false;
     bool stream_include_usage = false;
@@ -362,6 +363,8 @@ bool parse_options(InferenceJob& job, const ServerConfig& cfg, std::string& err)
     }
 
     job.sp = cfg.default_sampling;
+    const auto* tools = root.get("tools");
+    job.has_tools = job.chat && tools && tools->type == JsonVal::Array && !tools->arr.empty();
     if (const JsonVal* v = root.get("temperature"); v && v->type == JsonVal::Number) {
         job.sp.temperature = static_cast<float>(v->nval);
     }
@@ -496,6 +499,7 @@ public:
 
 private:
     UkaEngine& engine_;
+    std::unique_ptr<ToolCallLogitGuard> tool_guard_;
     const ServerConfig& cfg_;
     int max_batch_ = 1;
     std::thread worker_;
@@ -526,7 +530,7 @@ private:
     }
 
     bool batch_compatible(const InferenceJob& job) const {
-        return batch_capable() && greedy_compatible(job);
+        return !job.has_tools && batch_capable() && greedy_compatible(job);
     }
 
     JobPtr pop_pending() {
@@ -745,6 +749,19 @@ private:
     }
 
     bool prefill_job(const JobPtr& job, std::string& err) {
+        // Only the serial worker touches the guard. Build the vocabulary
+        // index once, and never carry parser state across requests.
+        if (job->has_tools) {
+            if (!tool_guard_) {
+                const auto& tok = engine_.tokenizer();
+                std::vector<std::string> pieces(tok.vocab_size());
+                for (size_t i = 0; i < pieces.size(); ++i) pieces[i] = tok.decode(int32_t(i));
+                tool_guard_ = std::make_unique<ToolCallLogitGuard>();
+                tool_guard_->init_from_pieces(pieces);
+            }
+            tool_guard_->reset();
+            job->sp.tool_guard = tool_guard_.get();
+        }
         engine_.set_sampling(job->sp);
         const auto t_pf0 = std::chrono::steady_clock::now();
         struct PrefillLogState {
@@ -811,7 +828,11 @@ private:
             const char* p = std::getenv("UKA_PREFIX_CHECKPOINT");
             return (e && e[0] == '1') || (p && p[0] == '1');
         }();
-        if (!job->ckpt_key.empty() || ckpt_autosave) {
+        // The empty thinking-off block is not part of the next turn.
+        // Its exact hint is unusable with a guard, even on a grid boundary.
+        const bool transient_suffix = job->has_tools && !job->branch_points.empty() &&
+            job->branch_points.back() < job->prompt_tokens;
+        if (!job->ckpt_key.empty() || (ckpt_autosave && !transient_suffix)) {
             static std::atomic<bool> identity_unavailable_logged{false};
             if (!engine_.checkpoint_identity_ready()) {
                 if (!identity_unavailable_logged.exchange(true, std::memory_order_relaxed)) {
@@ -1143,7 +1164,9 @@ private:
         }
         ++job->generated;
         job->generated_ids.push_back(job->next_tok);
-        const bool keep_going = emit_piece(job, engine_.tokenizer().decode(job->next_tok));
+        const auto piece = engine_.tokenizer().decode(job->next_tok);
+        if (job->has_tools) tool_guard_->observe_piece(piece);
+        const bool keep_going = emit_piece(job, piece);
         if (!keep_going || job->generated >= job->max_tokens) {
             job->terminal = true;
             return false;
@@ -1153,7 +1176,8 @@ private:
 
     void single_decode_step(const JobPtr& job) {
         std::string err;
-        if (engine_.has_speculator()) {
+        // Each accepted token can change the mask for the very next token.
+        if (engine_.has_speculator() && !job->has_tools) {
             if (!emit_current_token(job)) return;
             std::vector<int32_t> batch_out;
             int nd = 0, na = 0;

@@ -222,7 +222,7 @@ bool UkaEngine::prefill_branch_points_supported() const {
 }
 
 void UkaEngine::maybe_save_aligned_prefill_checkpoint(int abs_end_pos, bool had_vision,
-                                                       int fixed_prefix_pos, int branch_pos) {
+                                                       int fixed_prefix_pos, int branch_pos, int stable_end) {
     static const bool enabled = []() {
         const char* e = std::getenv("UKA_CKPT_AUTOSAVE");
         const char* p = std::getenv("UKA_PREFIX_CHECKPOINT");
@@ -246,8 +246,10 @@ void UkaEngine::maybe_save_aligned_prefill_checkpoint(int abs_end_pos, bool had_
         return;
     }
     const int alignment = prefill_checkpoint_alignment();
-    if (alignment <= 0 || abs_end_pos <= 0 || (abs_end_pos % alignment) == 0) return;
-    const int target = (abs_end_pos / alignment) * alignment;
+    if (alignment <= 0 || abs_end_pos <= 0) return;
+    const int limit = stable_end > 0 ? std::min(stable_end, abs_end_pos) : abs_end_pos;
+    const int target = (limit / alignment) * alignment;
+    if (target == abs_end_pos) return; // server saves the prompt end
     if (target <= 0 || cur_pos_ != target) return;
     std::string ck_err;
     if (!save_checkpoint("", ck_err, -1, had_vision)) {
@@ -310,7 +312,8 @@ bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int
     ck.decode_index_valid = decode_index_valid_;
     ck.had_vision = had_vision || (ckpt_disk_enabled_ && ckpt_live_had_vision_);
     ck.kv_int8 = kv_int8_;
-    ck.next_token_hint = next_token_hint;
+    // A sampled hint cannot represent the request-local tool mask.
+    ck.next_token_hint = sampling_.tool_guard ? -1 : next_token_hint;
     ck.continuation_safe = continuation_safe;
     ck.fixed_prefix_boundary = fixed_prefix_boundary;
     ck.decode_produced = decode_produced;
@@ -434,7 +437,9 @@ bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int
         }
         ck.disk_eligible = reusable_boundary && !disk_saved;
     }
-    if (!ckpt_store_.put(std::move(ck))) {
+    bool skipped_tail = false;
+    if (!ckpt_store_.put(std::move(ck), &skipped_tail)) {
+        if (skipped_tail) return true;
         if (disk_saved) return true;
         err = "save_checkpoint: snapshot (" + std::to_string(bytes >> 20) +
               " MiB) exceeds the UKA_CKPT_MAX_MB budget";
@@ -754,10 +759,11 @@ bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& full_prompt_id
         size_t ck_hit = 0;
         const bool disk_compatible = ckpt_disk_enabled_ && disk_sampling_compatible();
         const SequenceCheckpoint* ck = ckpt_store_.best_prefix_match_aligned(
-            full_prompt_ids, ck_hit, prefill_checkpoint_alignment(), disk_compatible, ckpt_identity_, false);
+            full_prompt_ids, ck_hit, prefill_checkpoint_alignment(), disk_compatible, ckpt_identity_, false,
+            !sampling_.tool_guard);
         if (disk_compatible) {
             auto disk = ckpt_disk_.best_prefix(full_prompt_ids, std::max(live_hit, ck_hit),
-                                               prefill_checkpoint_alignment(), true);
+                                               prefill_checkpoint_alignment(), !sampling_.tool_guard);
             if (disk) {
                 const size_t hit = disk->tokens.size();
                 const int32_t hint = disk->next_token_hint;

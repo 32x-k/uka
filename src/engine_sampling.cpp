@@ -6,6 +6,7 @@
 #include "uka/qwen4_kernels.hpp"
 #include "uka/quant.hpp"
 #include "uka/spec_sampling.hpp"
+#include "uka/server_format.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -25,7 +26,8 @@ void UkaEngine::set_sampling(const SamplingParams& sp) {
     // and are baked into captured HIP graphs — recapture them on change.
     const bool lm_rebuild =
         sp.temperature != sampling_.temperature ||
-        sp.repeat_penalty != sampling_.repeat_penalty;
+        sp.repeat_penalty != sampling_.repeat_penalty ||
+        bool(sp.tool_guard) != bool(sampling_.tool_guard);
     sampling_ = sp;
     if (sp.seed != 0) {
         rng_.seed(sp.seed);
@@ -47,7 +49,7 @@ bool UkaEngine::lmhead_decode_fused() const {
     if (disabled || !lmhead_ws_ready_ || !s_next_tok_) return false;
     // Teacher export needs the full d_logits_ row per token, which the fused
     // argmax epilogue deliberately never materializes.
-    if (dfly2_exporter_) return false;
+    if (dfly2_exporter_ || sampling_.tool_guard) return false;
     if (sampling_.temperature > 0.0f) return false;
     if (sampling_.repeat_penalty > 1.0f && !d_tok_hist_) return false;
     if (exl3_) {
@@ -139,7 +141,10 @@ int32_t UkaEngine::sample_from_logits(const float* d_logits, int vocab_size, hip
     // No 248K-logit D2H copy; the CPU sampler below is only a degenerate fallback.
     const float rp = sampling_.repeat_penalty;
     const bool penalize = (rp > 1.0f) || (ban_penalty_ != 0.0f);
-    if (s_next_tok_ && (!penalize || d_tok_hist_)) {
+    // Only active masks need a host row. Otherwise keep the GPU sampler.
+    const auto* guard = sampling_.tool_guard;
+    const bool mask = guard && (guard->in_think() || guard->awaiting_fn_header());
+    if (!mask && s_next_tok_ && (!penalize || d_tok_hist_)) {
         if (sampling_.temperature <= 0.0f) {
             hist_flush(ps);
             const float* logits_in = d_logits;
@@ -174,6 +179,7 @@ int32_t UkaEngine::sample_from_logits(const float* d_logits, int vocab_size, hip
     hipStreamSynchronize(ps);
 
     float* logits = h_sample_logits_;
+    if (mask) guard->apply_logit_mask(logits, vocab_size);
     // Apply Chinese token filter mask on host if active
     if (!h_ban_mask_.empty() && static_cast<int>(h_ban_mask_.size()) == vocab_size && ban_penalty_ != 0.0f) {
         const bool hard = std::isinf(ban_penalty_);

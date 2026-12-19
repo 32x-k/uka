@@ -4,7 +4,10 @@
 
 #include <cctype>
 #include <charconv>
+#include <initializer_list>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace uka {
@@ -983,24 +986,23 @@ inline ParsedChatOutput parse_chat_output(const std::string& text, const JsonVal
 class ToolCallLogitGuard {
 public:
     void init_from_pieces(const std::vector<std::string>& pieces) {
-        think_ban_ids_.clear();
-        post_open_ban_ids_.clear();
-        for (int32_t id = 0; id < static_cast<int32_t>(pieces.size()); ++id) {
-            const std::string& p = pieces[static_cast<size_t>(id)];
-            if (p.empty()) continue;
-            if (p.find("<tool_call>") != std::string::npos ||
-                p.find("<parameter_call>") != std::string::npos ||
-                p.find("<invoke") != std::string::npos ||
-                p.find("<function_calls>") != std::string::npos ||
-                p.find("[TOOL_CALLS]") != std::string::npos) {
-                think_ban_ids_.push_back(id);
+        // BPE can split a tag anywhere. Index tokens that complete each
+        // possible prefix, including the empty prefix (one-piece tags).
+        auto index = [&](auto& bans, std::initializer_list<std::string_view> tags) {
+            bans.clear();
+            for (const auto tag : tags) {
+                for (size_t n = 0; n < tag.size(); ++n) {
+                    auto& ids = bans.emplace_back(std::string(tag.substr(0, n)), std::vector<int32_t>{}).second;
+                    for (size_t id = 0; id < pieces.size(); ++id) {
+                        const auto& piece = pieces[id];
+                        if (n ? piece.starts_with(tag.substr(n)) : piece.find(tag) != std::string::npos)
+                            ids.push_back(static_cast<int32_t>(id));
+                    }
+                }
             }
-            if (p.find("<parameter=") != std::string::npos ||
-                p.find("<parameter_call>") != std::string::npos ||
-                p.find("<parameter ") != std::string::npos) {
-                post_open_ban_ids_.push_back(id);
-            }
-        }
+        };
+        index(think_bans_, {"<tool_call>", "<parameter_call>", "<invoke", "<function_calls>", "[TOOL_CALLS]"});
+        index(header_bans_, {"<parameter=", "<parameter_call>", "<parameter "});
     }
 
     void reset(bool start_in_think = false) {
@@ -1047,20 +1049,18 @@ public:
 
     void apply_logit_mask(float* logits, int vocab_size) const {
         if (!logits || vocab_size <= 0) return;
-        if (in_think_) {
-            for (int32_t id : think_ban_ids_) {
-                if (id >= 0 && id < vocab_size) logits[id] = -1e30f;
-            }
-        } else if (awaiting_fn_header_) {
-            for (int32_t id : post_open_ban_ids_) {
+        if (!in_think_ && !awaiting_fn_header_) return;
+        for (const auto& [prefix, ids] : in_think_ ? think_bans_ : header_bans_) {
+            if (!tail_.ends_with(prefix)) continue;
+            for (int32_t id : ids) {
                 if (id >= 0 && id < vocab_size) logits[id] = -1e30f;
             }
         }
     }
 
 private:
-    std::vector<int32_t> think_ban_ids_;
-    std::vector<int32_t> post_open_ban_ids_;
+    using Bans = std::vector<std::pair<std::string, std::vector<int32_t>>>;
+    Bans think_bans_, header_bans_;
     bool in_think_ = false;
     bool awaiting_fn_header_ = false;
     std::string tail_;

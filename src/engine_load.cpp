@@ -1940,7 +1940,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     lmhead_ws_ready_ = kernels::reserve_lmhead_argmax_ws(
         static_cast<int>(tok_.vocab_size()), kMaxVerifyT);
     // Single-Sequence Checkpoint Cache RAM budgets (0 MiB or 0 slots disables saves)
-    if (!mix_) configure_prefix_checkpoint_store_from_env();
+    configure_prefix_checkpoint_store_from_env();
     if (!init_kvoffload_runtime(err)) return false;
     lt.mark("reserve");
     reset_state();

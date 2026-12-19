@@ -52,6 +52,8 @@ namespace kernels { struct RoutedMoeGroups; }
 enum class TreeEvictSet;
 namespace mix { class Runtime; struct Expert; }
 
+class ToolCallLogitGuard;
+
 struct SamplingParams {
     float    temperature    = 0.0f;  // 0.0 = greedy (fast GPU argmax)
     float    top_p          = 0.95f;
@@ -60,6 +62,8 @@ struct SamplingParams {
     float    draft_temperature = -1.0f; // <0 = same as `temperature` (exact stochastic draft);
                                         //  0 = deterministic argmax drafts (q = point mass)
     uint64_t seed           = 0;     // 0 = std::random_device
+
+    const ToolCallLogitGuard* tool_guard = nullptr; // owned by the serial server scheduler
 
     // Resolved draft-sampling temperature. Only consulted when temperature > 0;
     // the greedy path never reaches draft sampling.
@@ -441,7 +445,7 @@ private:
                                     int active_tiles, int dynamic_top_k, hipStream_t ps,
                                     int twx_count, int twx_top_k);
     void compute_ple_ctx(const int32_t ctx[3], float* out_hidden);
-    bool use_host_sampling() const { return sampling_.temperature > 0.0f || sampling_.repeat_penalty > 1.0f; }
+    bool use_host_sampling() const { return sampling_.temperature > 0.0f || sampling_.repeat_penalty > 1.0f || sampling_.tool_guard; }
     int32_t sample_from_logits(const float* d_logits, int vocab_size, hipStream_t ps);
     // (q_toks, q_probs, q_n): the proposal distribution the drafter sampled
     // draft_tok from (DFlash2 tempered candidate lattice). q_n == 0 means a
@@ -521,7 +525,8 @@ private:
     // `branch_pos` (> 0) is an interior chat branch point to snapshot as a
     // deliberate boundary once prefill reaches it (MIX1 only; 0 elsewhere).
     void maybe_save_aligned_prefill_checkpoint(int abs_end_pos, bool had_vision,
-                                               int fixed_prefix_pos = 0, int branch_pos = 0);
+                                               int fixed_prefix_pos = 0, int branch_pos = 0,
+                                               int stable_end = 0);
 
     // Global weights on R9700 VRAM
     DeviceTensor w_token_embd_;
@@ -1184,7 +1189,7 @@ private:
     void free_prefill_scratch();
     bool ensure_prefill_scratch(int max_T, std::string& err);
     bool prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32_t& next_token, std::string& err,
-                             int fixed_prefix_pos = 0);
+                             int fixed_prefix_pos, int stable_end);
     bool init_verify_scratch(int graph_T, std::string& err);
     void build_verify_graphs(int T);
     void destroy_verify_graphs();

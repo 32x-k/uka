@@ -307,10 +307,15 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
         if (vis_injs && !vis_injs->empty()) { err = "MIX1 requires a text prompt"; return false; }
         return prefill_mix(token_ids, next_token, err, fixed_prefix_pos, branch_points);
     }
+    // Keep the batch plan unchanged. The generated assistant suffix may
+    // disappear on re-render, so choose the last grid point at or before
+    // the header, even if the suffix crosses an alignment boundary.
+    const int stable_end = branch_points && !branch_points->empty()
+        ? branch_points->back() : cur_pos_ + n_tot;
     if (exl3_) {
         if (vis_injs && !vis_injs->empty()) { err = "EXL3 requires a text prompt"; return false; }
         if (token_ids.size() > size_t(max_seq_ - cur_pos_)) { err = "Prompt exceeds context"; return false; }
-        return prefill_tokens_exl3(token_ids, next_token, err, fixed_prefix_pos);
+        return prefill_tokens_exl3(token_ids, next_token, err, fixed_prefix_pos, stable_end);
     }
     if (token_ids.size() == 1 && (!vis_injs || vis_injs->empty())) {
         if (!forward_token(token_ids[0], next_token, err)) return false;
@@ -973,7 +978,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
 
         if (suffix_drafter_) suffix_drafter_->append_tokens(token_ids.data() + offset, T);
         note_ngram_tokens(token_ids.data() + offset, T);
-        maybe_save_aligned_prefill_checkpoint(abs_end_pos, vis_injs && !vis_injs->empty(), fixed_prefix_pos);
+        maybe_save_aligned_prefill_checkpoint(abs_end_pos, vis_injs && !vis_injs->empty(), fixed_prefix_pos, 0, stable_end);
 
         // On the final chunk, copy the last token's R[4, H] into d_R_ and run LM Head -> Argmax/Sample!
         if (offset + T >= n_tot) {
@@ -1014,7 +1019,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
 // ============================================================================
 
 bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32_t& next_token, std::string& err,
-                                    int fixed_prefix_pos) {
+                                    int fixed_prefix_pos, int stable_end) {
     const auto& cfg = model_.config();
     const ModelGeometry geometry(cfg);
     const int H        = geometry.hidden();
@@ -2401,7 +2406,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
 
         if (suffix_drafter_) suffix_drafter_->append_tokens(token_ids.data() + offset, T);
         note_ngram_tokens(token_ids.data() + offset, T);
-        maybe_save_aligned_prefill_checkpoint(abs_end_pos, false, fixed_prefix_pos);
+        maybe_save_aligned_prefill_checkpoint(abs_end_pos, false, fixed_prefix_pos, 0, stable_end);
 
         // On the final chunk, copy the last token's R[4, H] into d_R_ and run LM Head -> Argmax/Sample!
         if (offset + T >= n_tot) {

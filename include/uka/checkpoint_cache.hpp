@@ -177,13 +177,34 @@ public:
     // entries until the store fits the RAM + slot budgets. Returns false
     // (nothing stored) if the checkpoint itself exceeds the byte budget, or
     // if its metadata is incoherent (tokens.size() != cur_pos).
-    bool put(SequenceCheckpoint ck) {
+    bool put(SequenceCheckpoint ck, bool* skipped_tail = nullptr) {
+        if (skipped_tail) *skipped_tail = false;
         if (ck.cur_pos < 0 || ck.tokens.size() != static_cast<size_t>(ck.cur_pos)) {
             return false;
         }
         ck.total_bytes = ck.tokens.size() * sizeof(int32_t);
         for (const auto& b : ck.blobs) ck.total_bytes += b.bytes.size();
         if (max_slots_ == 0 || ck.total_bytes > max_bytes_) return false;
+        // A generated tail can diverge on the very next render. Reserve its
+        // deepest reusable prefill ancestor even over older multi-hit entries.
+        // Decide before compaction so a declined tail cannot evict anything.
+        const SequenceCheckpoint* keep = nullptr;
+        if (auto_key(ck.key) && (ck.decode_produced ||
+                (!ck.fixed_prefix_boundary && !ck.alignment_boundary))) {
+            for (const auto& [key, candidate] : slots_) {
+                if (key == ck.key || !auto_key(key) || candidate.decode_produced ||
+                    (!candidate.fixed_prefix_boundary && !candidate.alignment_boundary) ||
+                    candidate.had_vision || !candidate.continuation_safe ||
+                    candidate.cache_identity != ck.cache_identity || candidate.kv_int8 != ck.kv_int8 ||
+                    (keep && keep->cur_pos >= candidate.cur_pos) ||
+                    !strict_prefix(candidate.tokens, ck.tokens)) continue;
+                keep = &candidate;
+            }
+            if (keep && (max_slots_ < 2 || keep->total_bytes > max_bytes_ - ck.total_bytes)) {
+                if (skipped_tail) *skipped_tail = true;
+                return false;
+            }
+        }
         auto it = slots_.find(ck.key);
         if (it != slots_.end()) {
             radix_remove(it->second.tokens, it->second.key);
@@ -191,7 +212,7 @@ public:
             slots_.erase(it);
         }
         compact_extended_ancestors(ck);
-        evict_until_fits(ck.total_bytes, true);
+        evict_until_fits(ck.total_bytes, true, keep);
         ck.last_used = ++tick_;
         total_bytes_ += ck.total_bytes;
         const std::string key = ck.key;
@@ -236,7 +257,8 @@ public:
                                                         int continuation_alignment,
                                                         bool allow_disk_origin = true,
                                                         std::string_view required_identity = {},
-                                                        bool count_hit = true) {
+                                                        bool count_hit = true,
+                                                        bool allow_exact = true) {
         out_hit = 0;
         const auto keys = radix_terminal_keys(prompt);
         for (auto kit = keys.rbegin(); kit != keys.rend(); ++kit) {
@@ -249,7 +271,7 @@ public:
             if (n == 0 || n > prompt.size()) continue;
             const bool exact = (n == prompt.size());
             if (!ck.continuation_safe) continue;
-            if (exact && ck.next_token_hint < 0) continue;
+            if (exact && (!allow_exact || ck.next_token_hint < 0)) continue;
             if (!exact && continuation_alignment > 0 &&
                 (ck.cur_pos % continuation_alignment) != 0 &&
                 !ck.fixed_prefix_boundary && !ck.decode_produced) continue;
@@ -507,25 +529,19 @@ private:
         }
     }
 
-    void evict_until_fits(size_t incoming, bool incoming_occupies_slot = false) {
+    void evict_until_fits(size_t incoming, bool incoming_occupies_slot = false,
+                          const SequenceCheckpoint* keep = nullptr) {
         while (!slots_.empty() &&
                (total_bytes_ + incoming > max_bytes_ ||
                 slots_.size() + (incoming_occupies_slot ? 1 : 0) > max_slots_)) {
             auto victim = slots_.end();
             for (auto it = slots_.begin(); it != slots_.end(); ++it) {
-                if (it->second.hit_count <= 1 &&
-                    (victim == slots_.end() || it->second.last_used < victim->second.last_used)) {
-                    victim = it;
-                }
-            }
-            // Hit protection is a preference, not a license to exceed the hard
-            // RAM/slot budget: if every resident is protected, fall back to the
-            // least-recently-used protected entry.
-            if (victim == slots_.end()) {
-                victim = slots_.begin();
-                for (auto it = slots_.begin(); it != slots_.end(); ++it) {
-                    if (it->second.last_used < victim->second.last_used) victim = it;
-                }
+                if (&it->second == keep) continue;
+                // Prefer unproven entries, then LRU within either group.
+                const auto rank = [](const SequenceCheckpoint& entry) {
+                    return std::pair{entry.hit_count > 1, entry.last_used};
+                };
+                if (victim == slots_.end() || rank(it->second) < rank(victim->second)) victim = it;
             }
             remove_entry(victim, true);
         }

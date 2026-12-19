@@ -58,6 +58,8 @@ struct RenderedPrompt {
 
 // Mirrors server.cpp prepare_prompt: every part is tokenized independently and
 // appended. One token per byte keeps the per-part arithmetic exact.
+RenderedPrompt render_json(const std::string& json);
+
 RenderedPrompt render(const std::vector<std::pair<std::string, std::string>>& messages,
                       bool thinking_off) {
     std::string json = "{\"messages\":[";
@@ -68,6 +70,10 @@ RenderedPrompt render(const std::vector<std::pair<std::string, std::string>>& me
     json += "]";
     if (thinking_off) json += ",\"chat_template_kwargs\":{\"enable_thinking\":false}";
     json += "}";
+    return render_json(json);
+}
+
+RenderedPrompt render_json(const std::string& json) {
     const uka::JsonVal root = parse_json(json);
     std::vector<uka::PromptRenderPart> parts;
     std::string err;
@@ -118,7 +124,13 @@ void save(Session& s, int32_t hint, bool deliberate, bool decode_produced) {
     ck.alignment_boundary = ck.cur_pos > 0 && ck.cur_pos % kAlignment == 0;
     ck.cache_identity = kIdentity;
     s.history[ck.key] = s.live_chunks;
-    check(s.store.put(std::move(ck)), "checkpoint stored");
+    bool skipped_tail = false;
+    const bool stored = s.store.put(std::move(ck), &skipped_tail);
+    if (decode_produced && s.store.max_slots() == 1) {
+        check(!stored && skipped_tail, "one-slot store declines decode instead of evicting prefill");
+    } else {
+        check(stored, "checkpoint stored");
+    }
 }
 
 // UkaEngine::prefill_mix + maybe_save_aligned_prefill_checkpoint, CPU-side.
@@ -126,6 +138,8 @@ void prefill(Session& s, const RenderedPrompt& p, size_t from) {
     const std::vector<int> boundaries = boundaries_of(p);
     const int abs_end = static_cast<int>(p.ids.size());
     const int branch = uka::last_interior_branch_point(p.branch_points, static_cast<int>(from), abs_end);
+    const int stable_end = p.branch_points.empty() ? abs_end : p.branch_points.back();
+    const int aligned = stable_end / kAlignment * kAlignment;
     int cur = static_cast<int>(from);
     while (cur < abs_end) {
         const int rows = uka::boundary_prefill_chunk_rows(cur, abs_end - cur, kRows, boundaries, kRows);
@@ -138,7 +152,7 @@ void prefill(Session& s, const RenderedPrompt& p, size_t from) {
         } else if (branch > 0 && cur == branch) {
             save(s, -1, true, false);
             ++s.saved_branch;
-        } else if (abs_end % kAlignment != 0 && cur == abs_end / kAlignment * kAlignment) {
+        } else if (aligned != abs_end && cur == aligned) {
             save(s, -1, false, false);
             ++s.saved_aligned;
         }
@@ -153,10 +167,11 @@ Chunks cold_chunks(const RenderedPrompt& p) {
 
 // One server request: lookup, restore, suffix prefill, post-prefill and
 // post-decode autosaves (UKA_PREFIX_CHECKPOINT=1). Returns the cache hit.
-size_t run_turn(Session& s, const RenderedPrompt& p, const std::string& reply_tokens) {
+size_t run_turn(Session& s, const RenderedPrompt& p, const std::string& reply_tokens,
+                bool tools = false) {
     size_t hit = 0;
     const SequenceCheckpoint* ck =
-        s.store.best_prefix_match_aligned(p.ids, hit, kAlignment, true, kIdentity, false);
+        s.store.best_prefix_match_aligned(p.ids, hit, kAlignment, true, kIdentity, false, !tools);
     size_t live_overlap = 0;
     while (live_overlap < s.live_tokens.size() && live_overlap < p.ids.size() &&
            s.live_tokens[live_overlap] == p.ids[live_overlap]) ++live_overlap;
@@ -187,7 +202,7 @@ size_t run_turn(Session& s, const RenderedPrompt& p, const std::string& reply_to
     check(s.live_chunks == cold, "warm chunk history equals the cold prefill (0-ULP contract)");
     const bool branch_end = !p.branch_points.empty() &&
         p.branch_points.back() == static_cast<int>(p.ids.size());
-    save(s, 'A', branch_end, false);
+    if (!tools || branch_end) save(s, tools ? -1 : 'A', branch_end, false);
     for (unsigned char c : reply_tokens) s.live_tokens.push_back(c); // decode is one row at a time
     s.live_chunks.emplace_back(-1, static_cast<int>(s.live_tokens.size()));
     save(s, -1, false, true);
@@ -284,10 +299,31 @@ void test_multiturn_reuse(bool thinking_off) {
     check(s.saved_aligned > 0, "aligned checkpoints are taken against the absolute prompt end");
 }
 
+void test_tool_replay(bool thinking_off) {
+    Session s;
+    s.store.set_max_slots(1);
+    std::string messages = R"({"role":"user","content":"read pages"})";
+    size_t previous_header = 0, previous_hit = 0;
+    for (int i = 0; i < 6; ++i) {
+        const auto p = render_json(
+            R"({"tools":[{"type":"function","function":{"name":"read","parameters":{}}}],)"
+            R"("chat_template_kwargs":{"enable_thinking":)" + std::string(thinking_off ? "false" : "true") +
+            R"(},"messages":[)" + messages + "]}");
+        const size_t hit = run_turn(s, p, "<think>plan</think><tool_call>raw</tool_call>", true);
+        check(hit == previous_header && (!i || hit > previous_hit), "tool replay advances to the last header");
+        previous_hit = hit;
+        previous_header = p.branch_points.back();
+        messages += R"(,{"role":"assistant","content":"","tool_calls":[{"type":"function","function":{"name":"read","arguments":"{}"}}]},)"
+                    R"({"role":"tool","content":")" + filler("data ", 1300) + R"("})";
+    }
+}
+
 } // namespace
 
 int main() {
     test_render_branch_points();
+    test_tool_replay(false);
+    test_tool_replay(true);
     test_chunk_planner();
     const std::vector<int> points{7300, 17, 3200};
     auto plan = [&](int pos, int remaining) {
