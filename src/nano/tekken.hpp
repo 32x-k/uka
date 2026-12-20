@@ -1,0 +1,131 @@
+#pragma once
+#include "native.hpp"
+#include <fstream>
+#include <memory>
+#include <unordered_map>
+#define PCRE2_CODE_UNIT_WIDTH 8
+#include <pcre2.h>
+
+namespace nano {
+inline std::string unbase64(const std::string &s) {
+  static const std::string alphabet =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  require(!s.empty() && s.size() % 4 == 0);
+  std::string out;
+  unsigned acc = 0, bits = 0;
+  size_t i = 0;
+  for (; i < s.size() && s[i] != '='; i++) {
+    auto n = alphabet.find(s[i]);
+    require(n < 64);
+    acc = (acc << 6) | n;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out += char(acc >> bits);
+    }
+  }
+  require(s.size() - i <= 2 &&
+          s.find_first_not_of('=', i) == std::string::npos &&
+          (acc & ((1u << bits) - 1)) == 0);
+  return out;
+}
+class Tekken {
+  std::vector<std::string> tokens;
+  std::unordered_map<std::string, int> ranks;
+  std::unique_ptr<pcre2_code, decltype(&pcre2_code_free)> pattern{
+      nullptr, pcre2_code_free};
+  void piece(const std::string &s, std::vector<int> &ids) const {
+    if (auto it = ranks.find(s); it != ranks.end()) {
+      ids.push_back(it->second);
+      return;
+    }
+    std::vector<std::string> parts;
+    for (char c : s)
+      parts.emplace_back(1, c);
+    while (parts.size() > 1) {
+      int best = 262144;
+      size_t at = 0;
+      for (size_t i = 1; i < parts.size(); i++) {
+        auto it = ranks.find(parts[i - 1] + parts[i]);
+        if (it != ranks.end() && it->second < best) {
+          best = it->second;
+          at = i;
+        }
+      }
+      if (!at)
+        break;
+      parts[at - 1] += parts[at];
+      parts.erase(parts.begin() + at);
+    }
+    for (auto &p : parts)
+      ids.push_back(ranks.at(p));
+  }
+
+public:
+  static constexpr int bos = 1, eos = 2;
+  explicit Tekken(const std::string &path) {
+    std::ifstream in(path);
+    auto j = document(std::string(std::istreambuf_iterator<char>(in), {}));
+    auto &cfg = field(j, "config");
+    require(str(cfg, "version") == "v15" &&
+            number(cfg, "default_num_special_tokens") == 1000 &&
+            number(cfg, "default_vocab_size") == 262144);
+    auto regex = str(cfg, "pattern");
+    int error;
+    size_t offset;
+    pattern.reset(pcre2_compile((PCRE2_SPTR)regex.data(), regex.size(),
+                                PCRE2_UTF | PCRE2_UCP, &error, &offset,
+                                nullptr));
+    require(bool(pattern));
+    for (auto &v : field(j, "special_tokens", Json::Array).arr) {
+      require(number(v, "rank") == tokens.size());
+      tokens.push_back(str(v, "token_str"));
+    }
+    require(tokens.size() == 1000 && tokens[bos] == "<s>" &&
+            tokens[eos] == "</s>" && tokens[3] == "[INST]" &&
+            tokens[4] == "[/INST]");
+    for (auto &v : field(j, "vocab", Json::Array).arr) {
+      require(number(v, "rank") + 1000 == tokens.size());
+      auto bytes = unbase64(str(v, "token_bytes"));
+      require(ranks.emplace(bytes, tokens.size()).second);
+      tokens.push_back(std::move(bytes));
+    }
+    require(tokens.size() == 262144);
+    for (int i = 0; i < 256; i++)
+      require(ranks.contains(std::string(1, char(i))));
+  }
+  std::vector<int> encode(const std::string &s) const {
+    std::unique_ptr<pcre2_match_data, decltype(&pcre2_match_data_free)> data(
+        pcre2_match_data_create_from_pattern(pattern.get(), nullptr),
+        pcre2_match_data_free);
+    require(bool(data));
+    std::vector<int> ids;
+    // The first match validates the entire immutable UTF-8 subject.
+    for (size_t i = 0; i < s.size();) {
+      require(pcre2_match(pattern.get(), (PCRE2_SPTR)s.data(), s.size(), i,
+                          PCRE2_ANCHORED | (i ? PCRE2_NO_UTF_CHECK : 0),
+                          data.get(), nullptr) > 0);
+      auto end = pcre2_get_ovector_pointer(data.get())[1];
+      require(end > i);
+      piece(s.substr(i, end - i), ids);
+      i = end;
+    }
+    return ids;
+  }
+  std::vector<int> chat(const std::string &s) const {
+    auto ids = encode(s);
+    ids.insert(ids.begin(), {bos, 3});
+    ids.push_back(4);
+    return ids;
+  }
+  std::string decode(std::span<const int> ids, bool controls = false) const {
+    std::string s;
+    for (int id : ids) {
+      auto &v = tokens.at(id);
+      if (controls || id >= 1000)
+        s += v;
+    }
+    return s;
+  }
+};
+} // namespace nano

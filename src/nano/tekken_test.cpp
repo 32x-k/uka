@@ -1,0 +1,84 @@
+#include "checkpoint.hpp"
+#include "serve.hpp"
+#include <iostream>
+using namespace nano;
+int main(int argc, char **argv) try {
+  require(argc == 2);
+  Tekken t(std::string(argv[1]) + "/tekken.json");
+  auto check = [&](std::string s, std::vector<int> ids) {
+    require(t.encode(s) == ids && t.decode(ids) == s);
+  };
+  check("Hello, world!", {21424, 1044, 7451, 1033});
+  check("こんにちは、世界！", {158785, 2506, 41869, 2223});
+  check("[INST]", {1091, 213975, 1093});
+  check("ABCdef 1234567🌧️",
+        {54896, 2884, 1032, 1049, 16557, 28299, 126957, 1167, 24062});
+  auto ids = t.chat("雨");
+  ids.push_back(Tekken::eos);
+  require(t.decode(ids, true) == "<s>[INST]雨[/INST]</s>" &&
+          t.decode(ids) == "雨");
+  bool rejected = false;
+  try {
+    t.encode("\xff");
+  } catch (const std::invalid_argument &) {
+    rejected = true;
+  }
+  require(rejected);
+  rejected = false;
+  try {
+    t.decode(std::array{262144});
+  } catch (const std::out_of_range &) {
+    rejected = true;
+  }
+  require(rejected);
+  std::string body =
+      R"({"messages":[{"role":"user","content":"雨"}],"max_tokens":1,"stream":true})";
+  http::Request req(t, body, 4);
+  require(req.ids == t.chat("雨") && req.count == 1 && req.stream);
+  for (auto &bad : std::vector<std::string>{
+           body, R"({"messages":[]})",
+           R"({"messages":[{"role":"user","content":3}]})"}) {
+    rejected = false;
+    try {
+      http::Request invalid(t, bad, 3);
+    } catch (const std::invalid_argument &) {
+      rejected = true;
+    }
+    require(rejected);
+  }
+  for (auto &payload : std::vector<std::string>{
+           R"(weather[ARGS]{"city":"東京"})",
+           R"([{"name":"weather","arguments":{"city":"東京"}}])"}) {
+    auto parsed = uka::parse_chat_output(http::tool_markup(payload));
+    require(parsed.tool_calls.size() == 1 &&
+            parsed.tool_calls.front().name == "weather" &&
+            str(document(parsed.tool_calls.front().arguments), "city") ==
+                "東京");
+  }
+  for (auto bad :
+       {"weather[ARGS]{", "weather[ARGS][]", "[{\"name\":\"x\"},false]"})
+    require(uka::parse_chat_output(http::tool_markup(bad)).tool_calls.empty());
+  Checkpoint ck(argv[1]);
+  ck.weights.at("layers.5.experts.1.w2.weight").shape[0]++;
+  rejected = false;
+  try {
+    ck.validate();
+  } catch (const std::runtime_error &) {
+    rejected = true;
+  }
+  require(rejected);
+  Checkpoint full(argv[1], true);
+  require(full.weights.size() == ck.weights.size() + 2081);
+  full.weights.at("mtp_linear.weight").shape[1]--;
+  rejected = false;
+  try {
+    full.validate(true);
+  } catch (const std::runtime_error &) {
+    rejected = true;
+  }
+  require(rejected);
+  std::cout << "Tekken v15 OK\n";
+} catch (const std::exception &e) {
+  std::cerr << e.what() << '\n';
+  return 1;
+}

@@ -1,0 +1,355 @@
+#pragma once
+#include "tekken.hpp"
+#include "uka/server_format.hpp"
+#include <arpa/inet.h>
+#include <ctime>
+#include <iostream>
+#include <poll.h>
+#include <signal.h>
+#include <unistd.h>
+
+namespace nano::http {
+inline volatile sig_atomic_t stopping = 0;
+inline void interrupt(int) { stopping = 1; }
+
+// Adapted from the private HTTP helpers in src/server.cpp. Keep the Nano
+// binary independent of the native engine and its GPU runtime.
+bool send_all(int fd, const char *data, size_t len) {
+  size_t sent = 0;
+  while (sent < len) {
+    ssize_t n = ::send(fd, data + sent, len - sent, MSG_NOSIGNAL);
+    if (n <= 0)
+      return false;
+    sent += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+bool send_str(int fd, const std::string &s) {
+  return send_all(fd, s.data(), s.size());
+}
+
+void send_http_json(int fd, int status, const char *status_text,
+                    const std::string &body) {
+  char hdr[512];
+  int n = std::snprintf(hdr, sizeof(hdr),
+                        "HTTP/1.1 %d %s\r\n"
+                        "Content-Type: application/json; charset=utf-8\r\n"
+                        "Content-Length: %zu\r\n"
+                        "Connection: close\r\n\r\n",
+                        status, status_text, body.size());
+  if (n > 0)
+    send_all(fd, hdr, static_cast<size_t>(n));
+  send_str(fd, body);
+}
+
+struct HttpRequest {
+  std::string method;
+  std::string path;
+  std::string body;
+};
+
+bool read_http_request(int fd, HttpRequest &req) {
+  std::string raw;
+  raw.reserve(4096);
+  char buf[4096];
+  size_t hdr_end = std::string::npos;
+  size_t content_len = 0;
+
+  while (true) {
+    ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+    if (n <= 0)
+      return false;
+    raw.append(buf, static_cast<size_t>(n));
+    if (hdr_end == std::string::npos) {
+      hdr_end = raw.find("\r\n\r\n");
+      if (hdr_end != std::string::npos) {
+        // Parse Content-Length (case-insensitive)
+        std::string hdrs = raw.substr(0, hdr_end);
+        std::string low = hdrs;
+        for (char &ch : low)
+          ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        size_t cl_pos = low.find("content-length:");
+        if (cl_pos != std::string::npos) {
+          const char *p = hdrs.c_str() + cl_pos + 15;
+          while (*p == ' ' || *p == '\t')
+            ++p;
+          content_len = static_cast<size_t>(std::strtoull(p, nullptr, 10));
+          if (content_len > 64ULL * 1024 * 1024)
+            return false;
+        }
+      }
+    }
+    if (hdr_end != std::string::npos &&
+        raw.size() >= hdr_end + 4 + content_len) {
+      break;
+    }
+    if (raw.size() > 64ULL * 1024 * 1024)
+      return false; // 64 MiB safety cap
+  }
+
+  size_t line_end = raw.find("\r\n");
+  if (line_end == std::string::npos)
+    return false;
+  std::string req_line = raw.substr(0, line_end);
+  size_t sp1 = req_line.find(' ');
+  if (sp1 == std::string::npos)
+    return false;
+  size_t sp2 = req_line.find(' ', sp1 + 1);
+  if (sp2 == std::string::npos)
+    return false;
+  req.method = req_line.substr(0, sp1);
+  req.path = req_line.substr(sp1 + 1, sp2 - sp1 - 1);
+  size_t qm = req.path.find('?');
+  if (qm != std::string::npos)
+    req.path.resize(qm);
+  req.body = raw.substr(hdr_end + 4, content_len);
+  return true;
+}
+
+using std::string;
+inline string quote(const string &s) {
+  return "\"" + uka::json_escape(s) + "\"";
+}
+struct Request {
+  Json root;
+  std::vector<int> ids{Tekken::bos};
+  int count;
+  bool stream;
+  string model;
+  Request(const Tekken &t, const string &body, int limit)
+      : root(document(body)) {
+    stream = root.get("stream") && flag(root, "stream");
+    model = root.get("model") ? str(root, "model") : "mistral-5-nano";
+    auto text = [&](const string &s) {
+      auto part = t.encode(s);
+      ids.insert(ids.end(), part.begin(), part.end());
+    };
+    auto section = [&](int id, const string &s) {
+      ids.push_back(id);
+      text(s);
+      ids.push_back(id + 1);
+    };
+    auto &messages = field(root, "messages", Json::Array).arr;
+    require(!messages.empty());
+    bool tools = false;
+    for (auto &m : messages) {
+      auto role = str(m, "role");
+      if (role == "system")
+        section(17, str(m, "content"));
+      else if (role == "user") {
+        if (!tools && root.get("tools")) {
+          auto &list = field(root, "tools", Json::Array);
+          for (auto &tool : list.arr)
+            require(str(tool, "type") == "function" &&
+                    !str(field(tool, "function"), "name").empty());
+          section(5, uka::json_canonical(list));
+          tools = true;
+        }
+        section(3, str(m, "content"));
+      } else if (role == "assistant") {
+        if (auto c = m.get("content"); c && c->type == Json::String)
+          text(c->sval);
+        if (m.get("tool_calls")) {
+          for (auto &call : field(m, "tool_calls", Json::Array).arr) {
+            auto &fn = field(call, "function");
+            ids.push_back(9);
+            text(str(fn, "name"));
+            ids.push_back(32);
+            text(uka::json_canonical(document(str(fn, "arguments"))));
+          }
+        }
+        ids.push_back(Tekken::eos);
+      } else if (role == "tool") {
+        ids.push_back(7);
+        ids.push_back(33);
+        text(str(m, "tool_call_id"));
+        ids.push_back(19);
+        text(str(m, "content"));
+        ids.push_back(8);
+      } else
+        require(false);
+    }
+    require(ids.size() <= size_t(limit));
+    auto available = limit - ids.size() + 1;
+    auto n = root.get("max_completion_tokens")
+                 ? number(root, "max_completion_tokens")
+             : root.get("max_tokens") ? number(root, "max_tokens")
+                                      : std::min<size_t>(1024, available);
+    require(n > 0 && n <= available);
+    count = int(n);
+  }
+};
+
+// Tekken v15 may produce name[ARGS]{...} or the JSON array form.
+// Convert only complete argument objects, preserving malformed text.
+inline string tool_markup(const string &raw) {
+  auto split = raw.find("[ARGS]");
+  if (split == string::npos || raw.starts_with("["))
+    return "[TOOL_CALLS]" + raw;
+  Json args;
+  auto name = uka::trim_ascii_ws_copy(raw.substr(0, split));
+  if (name.empty() || !uka::parse_json_document(raw.substr(split + 6), args) ||
+      args.type != Json::Object)
+    return "[TOOL_CALLS]" + raw;
+  return "[TOOL_CALLS][{\"name\":" + quote(name) +
+         ",\"arguments\":" + uka::json_canonical(args) + "}]";
+}
+
+template <class Engine>
+void complete(int fd, const Request &r, const Tekken &t, Engine &engine) {
+  static unsigned seq = 0;
+  string prefix = "{\"id\":\"chatcmpl-" + std::to_string(++seq) +
+                  "\",\"created\":" + std::to_string(std::time(nullptr)) +
+                  ",\"model\":" + quote(r.model) +
+                  ",\"object\":\"chat.completion";
+  auto delta = [&](string fields, string reason = "null") {
+    return send_str(fd, "data: " + prefix +
+                            ".chunk\",\"choices\":[{\"index\":0,\"delta\":{" +
+                            fields + "},\"finish_reason\":" + reason +
+                            "}]}\n\n");
+  };
+  if (r.stream &&
+      (!send_str(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; "
+                     "charset=utf-8\r\nCache-Control: no-cache\r\nConnection: "
+                     "close\r\n\r\n") ||
+       !delta("\"role\":\"assistant\"")))
+    return;
+  engine.reset();
+  int id = engine.prefill_prompt(r.ids, false);
+  uka::ChatMarkupParser parser(r.root.get("tools"));
+  string content, reasoning, calls, pending, raw;
+  bool tool = false;
+  int used = 0;
+  for (; !stopping;) {
+    bool done = used == r.count || id == Tekken::eos;
+    std::vector<uka::ChatOutputEvent> events;
+    if (done || id == 9) {
+      if (tool)
+        parser.feed(tool_markup(raw), events);
+      raw.clear();
+      tool = true;
+      if (done)
+        parser.finish(events);
+    } else {
+      auto piece = id == 34   ? "<think>"
+                   : id == 35 ? "</think>"
+                              : t.decode(std::span(&id, 1), true);
+      if (tool)
+        raw += piece;
+      else {
+        pending += piece;
+        auto n = uka::utf8_complete_prefix_len(pending);
+        parser.feed(pending.substr(0, n), events);
+        pending.erase(0, n);
+      }
+    }
+    for (auto &e : events) {
+      string field;
+      if (e.type == uka::ChatOutputEvent::ToolCall) {
+        auto i = std::to_string(e.tool.index);
+        string call = "\"id\":\"call_" + std::to_string(seq) + "_" + i +
+                      "\",\"type\":\"function\",\"function\":{\"name\":" +
+                      quote(e.tool.name) +
+                      ",\"arguments\":" + quote(e.tool.arguments) + "}";
+        if (!calls.empty())
+          calls += ",";
+        calls += "{" + call + "}";
+        field = "\"tool_calls\":[{\"index\":" + i + "," + call + "}]";
+      } else {
+        bool think = e.type == uka::ChatOutputEvent::Reasoning;
+        (think ? reasoning : content) += e.text;
+        field = string(think ? "\"reasoning_content\":" : "\"content\":") +
+                quote(e.text);
+      }
+      if (r.stream && !delta(field))
+        return;
+    }
+    if (done)
+      break;
+    if (++used < r.count)
+      id = engine.template forward<1>({id})[0];
+  }
+  if (stopping)
+    return;
+  auto finish = quote(!calls.empty()    ? "tool_calls"
+                      : used == r.count ? "length"
+                                        : "stop");
+  if (r.stream) {
+    if (delta("", finish))
+      send_str(fd, "data: [DONE]\n\n");
+  } else {
+    string msg = "\"role\":\"assistant\",\"content\":" + quote(content);
+    if (!reasoning.empty())
+      msg += ",\"reasoning_content\":" + quote(reasoning);
+    if (!calls.empty())
+      msg += ",\"tool_calls\":[" + calls + "]";
+    send_http_json(
+        fd, 200, "OK",
+        prefix + "\",\"choices\":[{\"index\":0,\"message\":{" + msg +
+            "},\"finish_reason\":" + finish +
+            "}],\"usage\":{\"prompt_tokens\":" + std::to_string(r.ids.size()) +
+            ",\"completion_tokens\":" + std::to_string(used) +
+            ",\"total_tokens\":" + std::to_string(r.ids.size() + used) + "}}");
+  }
+}
+
+struct Socket {
+  int fd;
+  ~Socket() {
+    if (fd >= 0)
+      close(fd);
+  }
+};
+template <class Engine> int serve(Engine &engine, const Tekken &t, int port) {
+  struct sigaction sa{};
+  sa.sa_handler = interrupt;
+  sigemptyset(&sa.sa_mask);
+  require(sigaction(SIGINT, &sa, nullptr) == 0);
+  Socket listener{socket(AF_INET, SOCK_STREAM, 0)};
+  int yes = 1;
+  require(setsockopt(listener.fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes) ==
+          0);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(port);
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  require(bind(listener.fd, (sockaddr *)&addr, sizeof addr) == 0 &&
+          listen(listener.fd, 8) == 0);
+  std::cout << "listening 127.0.0.1:" << port << std::endl;
+  while (!stopping) {
+    pollfd p{listener.fd, POLLIN, 0};
+    int ready = poll(&p, 1, 200);
+    if (stopping)
+      break;
+    require(ready >= 0);
+    if (!ready)
+      continue;
+    Socket client{accept(listener.fd, nullptr, nullptr)};
+    if (client.fd < 0)
+      continue;
+    timeval tv{10, 0};
+    for (int opt : {SO_RCVTIMEO, SO_SNDTIMEO})
+      require(setsockopt(client.fd, SOL_SOCKET, opt, &tv, sizeof tv) == 0);
+    HttpRequest req;
+    if (!read_http_request(client.fd, req))
+      continue;
+    if (req.method != "POST" || req.path != "/v1/chat/completions") {
+      send_http_json(client.fd, 404, "Not Found",
+                     R"({"error":{"message":"unknown endpoint"}})");
+      continue;
+    }
+    std::unique_ptr<Request> request;
+    try {
+      request = std::make_unique<Request>(t, req.body, engine.limit);
+    } catch (const std::invalid_argument &) {
+      send_http_json(
+          client.fd, 400, "Bad Request",
+          R"({"error":{"message":"invalid chat request or context limit exceeded"}})");
+      continue;
+    }
+    complete(client.fd, *request, t, engine);
+  }
+  return 0;
+}
+} // namespace nano::http

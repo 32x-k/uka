@@ -641,14 +641,7 @@ inline bool parse_xml_tool_call_payload(const std::string& trimmed, size_t index
     return true;
 }
 
-inline bool parse_tool_call_payload(const std::string& raw, size_t index, ParsedToolCall& out,
-                                    const JsonVal* tools = nullptr) {
-    const std::string trimmed = trim_ascii_ws_copy(raw);
-    if (!trimmed.empty() && trimmed.front() == '<') {
-        return parse_xml_tool_call_payload(trimmed, index, tools, out);
-    }
-    JsonVal root;
-    if (!parse_json_document(trimmed, root) || root.type != JsonVal::Object) return false;
+inline bool parse_json_tool_call(const JsonVal& root, size_t index, ParsedToolCall& out) {
     const JsonVal* name = root.get("name");
     if (!name || name->type != JsonVal::String || name->sval.empty()) return false;
     out.index = index;
@@ -659,6 +652,17 @@ inline bool parse_tool_call_payload(const std::string& raw, size_t index, Parsed
         else if (arguments->type != JsonVal::Null) out.arguments = json_canonical(*arguments);
     }
     return true;
+}
+
+inline bool parse_tool_call_payload(const std::string& raw, size_t index, ParsedToolCall& out,
+                                    const JsonVal* tools = nullptr) {
+    const std::string trimmed = trim_ascii_ws_copy(raw);
+    if (!trimmed.empty() && trimmed.front() == '<') {
+        return parse_xml_tool_call_payload(trimmed, index, tools, out);
+    }
+    JsonVal root;
+    if (!parse_json_document(trimmed, root) || root.type != JsonVal::Object) return false;
+    return parse_json_tool_call(root, index, out);
 }
 
 class ChatMarkupParser {
@@ -700,6 +704,10 @@ public:
             tool_raw_.clear();
             look_.clear();
             mode_ = Mode::Normal;
+        } else if (mode_ == Mode::Mistral) {
+            append_normal_string("[TOOL_CALLS]" + tool_raw_);
+            tool_raw_.clear();
+            mode_ = Mode::Normal;
         } else if (mode_ == Mode::Invoke) {
             if (!pending_fn_calls_open_.empty()) {
                 append_normal_string(pending_fn_calls_open_);
@@ -722,7 +730,7 @@ public:
     }
 
 private:
-    enum class Mode { Normal, Think, Tool, Invoke };
+    enum class Mode { Normal, Think, Tool, Invoke, Mistral };
     enum class TagMatch { No, Prefix, Exact };
 
     Mode mode_ = Mode::Normal;
@@ -735,6 +743,9 @@ private:
     std::string pending_fn_calls_open_;
     const JsonVal* tools_ = nullptr;
     size_t next_tool_index_ = 0;
+    size_t array_depth_ = 0;
+    bool quoted_ = false;
+    bool escaped_ = false;
     bool emitted_tool_ = false;
     bool after_invoke_ = false;
     bool suppress_ws_after_think_ = false;
@@ -780,19 +791,79 @@ private:
         }
     }
 
+    // Validate the entire array before emitting anything. A malformed suffix
+    // must never execute an otherwise valid prefix of the batch.
+    bool emit_mistral(std::vector<ChatOutputEvent>& events) {
+        JsonVal array;
+        if (!parse_json_document(tool_raw_, array) || array.type != JsonVal::Array ||
+            array.arr.empty()) return false;
+        std::vector<ParsedToolCall> calls;
+        for (const auto& item : array.arr) {
+            if (std::count(item.obj_keys.begin(), item.obj_keys.end(), "name") != 1 ||
+                std::count(item.obj_keys.begin(), item.obj_keys.end(), "arguments") > 1) return false;
+            if (const JsonVal* args = item.get("arguments")) {
+                JsonVal decoded;
+                if (args->type != JsonVal::Object &&
+                    !(args->type == JsonVal::String && parse_json_document(args->sval, decoded) &&
+                      decoded.type == JsonVal::Object)) return false;
+            }
+            ParsedToolCall call;
+            if (!parse_json_tool_call(item, next_tool_index_ + calls.size(), call)) return false;
+            calls.push_back(std::move(call));
+        }
+        normal_ws_.clear();
+        flush_text(events);
+        for (auto& call : calls) events.push_back({ChatOutputEvent::ToolCall, {}, std::move(call)});
+        next_tool_index_ += calls.size();
+        emitted_tool_ = true;
+        return true;
+    }
+
     void process_char(char c, std::vector<ChatOutputEvent>& events) {
+        if (mode_ == Mode::Mistral) {
+            if (!array_depth_ && !ascii_space(c) && c != '[') {
+                append_normal_string("[TOOL_CALLS]" + tool_raw_);
+                tool_raw_.clear();
+                mode_ = Mode::Normal;
+                process_char(c, events);
+                return;
+            }
+            tool_raw_.push_back(c);
+            if (escaped_) escaped_ = false;
+            else if (quoted_ && c == '\\') escaped_ = true;
+            else if (c == '"') quoted_ = !quoted_;
+            else if (!quoted_ && c == '[') ++array_depth_;
+            else if (!quoted_ && c == ']' && --array_depth_ == 0) {
+                if (!emit_mistral(events)) append_normal_string("[TOOL_CALLS]" + tool_raw_);
+                tool_raw_.clear();
+                mode_ = Mode::Normal;
+            }
+            return;
+        }
         if (mode_ == Mode::Normal) {
             if (look_.empty()) {
-                if (c == '<') look_ = "<";
+                if (c == '<' || c == '[') look_ = c;
                 else append_normal_char(c);
                 return;
             }
-            if (c == '<') {
+            if (c == '<' || c == '[') {
                 append_normal_string(look_);
-                look_ = "<";
+                look_ = c;
                 return;
             }
             look_.push_back(c);
+            if (look_.front() == '[') {
+                const TagMatch tag = match_tag(look_, "[TOOL_CALLS]");
+                if (tag == TagMatch::Prefix) return;
+                if (tag == TagMatch::Exact) {
+                    mode_ = Mode::Mistral;
+                    array_depth_ = 0;
+                    escaped_ = quoted_ = false;
+                    tool_raw_.clear();
+                } else append_normal_string(look_);
+                look_.clear();
+                return;
+            }
             const TagMatch think = match_tag(look_, "<think>");
             const TagMatch tool = match_tag(look_, "<tool_call>");
             const TagMatch param_call = match_tag(look_, "<parameter_call>");

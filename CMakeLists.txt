@@ -844,3 +844,48 @@ if(Python3_Interpreter_FOUND)
         endforeach()
     endif()
 endif()
+
+# Isolated Nano synthetic fixtures. No runtime/model dependencies.
+add_executable(uka-nano-test src/nano/test.cpp)
+target_include_directories(uka-nano-test PRIVATE include)
+target_compile_features(uka-nano-test PRIVATE cxx_std_20)
+target_compile_options(uka-nano-test PRIVATE -O3 -Wall -Wextra -Werror -ffp-contract=off)
+uka_add_test(uka-nano-test cpu-fast uka-nano-test)
+
+add_executable(uka-nano-bench EXCLUDE_FROM_ALL src/nano/bench.cpp)
+target_compile_features(uka-nano-bench PRIVATE cxx_std_20)
+target_compile_options(uka-nano-bench PRIVATE -O3 -Wall -Wextra -Werror
+    -ffp-contract=off -Rpass-analysis=kernel-resource-usage ${HIP_ARCH_FLAGS})
+target_link_libraries(uka-nano-bench PRIVATE amdhip64)
+if("gfx1201" IN_LIST UKA_HIP_ARCHS)
+    set_target_properties(uka-nano-bench PROPERTIES EXCLUDE_FROM_ALL FALSE)
+    uka_add_test(uka-nano-dsa gpu-smoke uka-nano-bench --dsa)
+endif()
+
+# Standalone Nano text inference. Keep model files optional in normal CI.
+find_library(UKA_PCRE2_8 pcre2-8)
+if(UKA_PCRE2_8)
+    add_executable(uka-nano-tekken-test src/nano/tekken_test.cpp)
+    add_executable(uka-nano-generate EXCLUDE_FROM_ALL src/nano/generate.cpp)
+    foreach(target uka-nano-tekken-test uka-nano-generate)
+        target_compile_features(${target} PRIVATE cxx_std_20)
+        target_include_directories(${target} PRIVATE include)
+        target_compile_options(${target} PRIVATE -O3 -Wall -Wextra -Werror -ffp-contract=off)
+        target_link_libraries(${target} PRIVATE ${UKA_PCRE2_8})
+    endforeach()
+    target_compile_options(uka-nano-generate PRIVATE -Rpass-analysis=kernel-resource-usage ${HIP_ARCH_FLAGS})
+    target_link_libraries(uka-nano-generate PRIVATE amdhip64)
+    add_custom_target(uka-nano
+        COMMAND ${CMAKE_COMMAND} -E create_symlink $<TARGET_FILE_NAME:uka-nano-generate> $<TARGET_FILE_DIR:uka-nano-generate>/uka-nano
+        DEPENDS uka-nano-generate)
+    if(DEFINED ENV{UKA_NANO_MODEL_DIR})
+        uka_add_test(uka-nano-tekken cpu-fast uka-nano-tekken-test "$ENV{UKA_NANO_MODEL_DIR}")
+    endif()
+endif()
+
+add_executable(uka-nano-device-test EXCLUDE_FROM_ALL src/nano/device_test.cpp)
+target_compile_features(uka-nano-device-test PRIVATE cxx_std_20)
+target_include_directories(uka-nano-device-test PRIVATE include)
+target_compile_options(uka-nano-device-test PRIVATE -O3 -Wall -Wextra -Werror
+    -ffp-contract=off ${HIP_ARCH_FLAGS})
+target_link_libraries(uka-nano-device-test PRIVATE amdhip64)

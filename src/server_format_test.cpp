@@ -124,6 +124,26 @@ void test_tool_history_prompt() {
 }
 
 void test_output_parser() {
+    const std::string batch = R"([TOOL_CALLS] [{"name":"a","arguments":{"k":["\"]",1]}},{"name":"b","arguments":"{}"}])";
+    auto mixed = uka::parse_chat_output("text" + batch + R"(<tool_call>{"name":"c"}</tool_call>)");
+    check(mixed.content == "text" && mixed.tool_calls.size() == 3 &&
+          mixed.tool_calls[0].arguments == R"({"k":["\"]",1]})" &&
+          mixed.tool_calls[1].name == "b" && mixed.tool_calls[2].index == 2,
+          "Mistral array, escaped bracket and Qwen call");
+    uka::ChatMarkupParser stream;
+    std::vector<uka::ChatOutputEvent> events;
+    for (char c : batch) stream.feed(std::string(1, c), events);
+    check(events.size() == 2 && events[1].tool.index == 1, "stream array before EOF");
+    for (std::string bad : {"[TOOL_CALLS] []", R"([TOOL_CALLS][{"name":"a"},{}])",
+                            R"([TOOL_CALLS][{"name":"a","name":"b"}])",
+                            R"([TOOL_CALLS][{"name":"a","arguments":"oops"}])",
+                            "[TOOL_CALLS] [", "[TOOL_CALLS] prose", "[TOOL_C"}) {
+        auto result = uka::parse_chat_output(bad);
+        check(result.tool_calls.empty() && result.content == bad, "preserve invalid Mistral batch");
+    }
+    check(uka::parse_chat_output("<think>" + batch + "</think>").reasoning_content == batch,
+          "Mistral markup in reasoning is inert");
+
     const std::string input =
         "<think>why</think>\n\nAnswer"
         "<tool_call>{\"name\":\"one\",\"arguments\":{\"b\":2,\"a\":1}}</tool_call>\n"
