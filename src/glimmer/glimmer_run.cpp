@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cctype>
+#include <cmath>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -62,6 +63,8 @@ void usage() {
         "  --features-only  skip generation; dump taps for the prompt lines as-is\n"
         "  --dump-f32     store the taps as float32 (default bfloat16)\n"
         "  --max-seq N    KV capacity in tokens (default: prompt + max-new + 1)\n"
+        "  --ppl          teacher-forced PPL / KL of the fast attention path against\n"
+        "                 the scalar one over --prompt-file, then exit\n"
         "  --tokenizer F  tokenizer.json (default: DIR/tokenizer.json)\n"
         "  --prompt-text T  encode T with the tokenizer instead of --prompt ids\n"
         "  --prompt-text-file F  encode the file contents with the tokenizer\n"
@@ -103,6 +106,133 @@ double now_seconds() {
 }
 
 int64_t drafter_default_width(const std::string& dir) { return dir.empty() ? 0 : 7; }
+
+// Teacher-forced scoring over a token corpus, run twice in lockstep: once with
+// the fast global-attention kernels and once with the scalar reference. The two
+// KV caches see the same rows, so the only difference is the attention kernel.
+// Reports PPL of both paths, the relative gap, and the per-position KL of the
+// fast distribution against the scalar one (mean / p95 / p99 / max), which is
+// the distribution-fidelity gate for approximate fast prefill paths.
+struct PplResult {
+    int64_t positions = 0;
+    int64_t top1_match = 0;
+    int64_t first_divergence = -1;
+    double nll_fast = 0.0;
+    double nll_scalar = 0.0;
+    double kl_sum = 0.0;
+    double kl_max = 0.0;
+    std::vector<double> kl;
+};
+
+void ppl_accumulate_row(const float* fast, const float* scalar, int64_t vocab, int32_t target,
+                        int64_t position, PplResult& out) {
+    double max_fast = -INFINITY;
+    double max_scalar = -INFINITY;
+    for (int64_t i = 0; i < vocab; ++i) {
+        if (fast[i] > max_fast) max_fast = fast[i];
+        if (scalar[i] > max_scalar) max_scalar = scalar[i];
+    }
+    double sum_fast = 0.0;
+    double sum_scalar = 0.0;
+    double cross = 0.0;
+    int64_t best_fast = 0;
+    int64_t best_scalar = 0;
+    for (int64_t i = 0; i < vocab; ++i) {
+        const double pf = std::exp(static_cast<double>(fast[i]) - max_fast);
+        sum_fast += pf;
+        sum_scalar += std::exp(static_cast<double>(scalar[i]) - max_scalar);
+        cross += pf * (static_cast<double>(fast[i]) - static_cast<double>(scalar[i]));
+        if (fast[i] > fast[best_fast]) best_fast = i;
+        if (scalar[i] > scalar[best_scalar]) best_scalar = i;
+    }
+    const double log_z_fast = std::log(sum_fast) + max_fast;
+    const double log_z_scalar = std::log(sum_scalar) + max_scalar;
+    out.nll_fast += log_z_fast - static_cast<double>(fast[target]);
+    out.nll_scalar += log_z_scalar - static_cast<double>(scalar[target]);
+    // KL(fast || scalar) = sum_v p_f (log p_f - log p_s)
+    //                     = sum_v p_f (z_f - z_s) + log Z_s - log Z_f
+    const double kl = cross / sum_fast + log_z_scalar - log_z_fast;
+    out.kl.push_back(kl);
+    out.kl_sum += kl;
+    if (kl > out.kl_max) out.kl_max = kl;
+    ++out.positions;
+    if (best_fast == best_scalar) {
+        ++out.top1_match;
+    } else if (out.first_divergence < 0) {
+        out.first_divergence = position;
+    }
+}
+
+bool run_ppl(gpu::Model& model, const GlimmerConfig& config, const std::vector<int32_t>& prompt,
+             int64_t capacity, int64_t chunk, std::string& error) {
+    const int64_t vocab = config.vocab;
+    gpu::Cache* fast_cache = gpu::create_cache(config, capacity, error);
+    if (fast_cache == nullptr) return false;
+    gpu::Cache* scalar_cache = gpu::create_cache(config, capacity, error);
+    if (scalar_cache == nullptr) {
+        gpu::destroy_cache(fast_cache);
+        return false;
+    }
+    std::vector<float> fast_logits(static_cast<size_t>(chunk * vocab));
+    std::vector<float> scalar_logits(static_cast<size_t>(chunk * vocab));
+    PplResult result;
+    int64_t position = 0;
+    bool ok = true;
+    const double start = now_seconds();
+    for (size_t offset = 0; ok && offset < prompt.size(); offset += static_cast<size_t>(chunk)) {
+        const size_t count = std::min<size_t>(static_cast<size_t>(chunk), prompt.size() - offset);
+        const std::span<const int32_t> batch(prompt.data() + offset, count);
+        setenv("UKA_GLIMMER_ATTN_FAST", "1", 1);
+        ok = gpu::forward(model, *fast_cache, batch, position, 0,
+                          std::span<float>(fast_logits.data(), count * static_cast<size_t>(vocab)),
+                          error);
+        if (ok) {
+            setenv("UKA_GLIMMER_ATTN_FAST", "0", 1);
+            ok = gpu::forward(model, *scalar_cache, batch, position, 0,
+                              std::span<float>(scalar_logits.data(),
+                                               count * static_cast<size_t>(vocab)),
+                              error);
+        }
+        for (size_t row = 0; ok && row < count; ++row) {
+            const int64_t next = static_cast<int64_t>(offset + row) + 1;
+            if (next >= static_cast<int64_t>(prompt.size())) break;
+            ppl_accumulate_row(fast_logits.data() + row * static_cast<size_t>(vocab),
+                               scalar_logits.data() + row * static_cast<size_t>(vocab), vocab,
+                               prompt[static_cast<size_t>(next)], static_cast<int64_t>(offset + row),
+                               result);
+        }
+        position += static_cast<int64_t>(count);
+        std::printf("  scored %lld / %zu positions (%.1f s)\n",
+                    static_cast<long long>(result.positions), prompt.size() - 1,
+                    now_seconds() - start);
+        std::fflush(stdout);
+    }
+    unsetenv("UKA_GLIMMER_ATTN_FAST");
+    gpu::destroy_cache(fast_cache);
+    gpu::destroy_cache(scalar_cache);
+    if (!ok || result.positions == 0) {
+        if (ok) error = "ppl needs at least two tokens";
+        return false;
+    }
+    std::sort(result.kl.begin(), result.kl.end());
+    auto quantile = [&](double q) {
+        const size_t index = static_cast<size_t>(q * static_cast<double>(result.kl.size() - 1));
+        return result.kl[std::min(index, result.kl.size() - 1)];
+    };
+    const double ppl_fast = std::exp(result.nll_fast / static_cast<double>(result.positions));
+    const double ppl_scalar = std::exp(result.nll_scalar / static_cast<double>(result.positions));
+    std::printf("ppl: positions %lld, fast %.4f, scalar %.4f, delta %+.3f %%\n",
+                static_cast<long long>(result.positions), ppl_fast, ppl_scalar,
+                100.0 * (ppl_fast - ppl_scalar) / ppl_scalar);
+    std::printf("kl: mean %.6f nat, p95 %.6f, p99 %.6f, max %.6f\n",
+                result.kl_sum / static_cast<double>(result.positions), quantile(0.95),
+                quantile(0.99), result.kl_max);
+    std::printf("top-1 agreement: %lld / %lld (first divergence at position %lld)\n",
+                static_cast<long long>(result.top1_match), static_cast<long long>(result.positions),
+                static_cast<long long>(result.first_divergence));
+    std::printf("ppl elapsed %.1f s\n", now_seconds() - start);
+    return true;
+}
 
 int argmax(const float* values, int64_t count) {
     int64_t best = 0;
@@ -224,6 +354,7 @@ int main(int argc, char** argv) {
     bool fixed_width_set = false;
     bool synthetic = false;
     bool cpu = false;
+    bool ppl = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -252,6 +383,7 @@ int main(int argc, char** argv) {
         else if (arg == "--adaptive-draft") adaptive = true;
         else if (arg == "--synthetic") synthetic = true;
         else if (arg == "--cpu") cpu = true;
+        else if (arg == "--ppl") ppl = true;
         else if (arg == "--device") device = std::atoi(value("--device"));
         else if (arg == "--max-new") max_new = std::atoll(value("--max-new"));
         else if (arg == "--max-seq") max_seq = std::atoll(value("--max-seq"));
@@ -344,6 +476,14 @@ int main(int argc, char** argv) {
         }
     } else if (!prompt_batch_file.empty() || features_only) {
         std::printf("error: --prompt-batch/--features-only need --dump-features\n");
+        return 2;
+    }
+    if (ppl && (cpu || synthetic || prompt_text_set || !serve_addr.empty())) {
+        std::printf("error: --ppl needs --model, --prompt-file and the GPU\n");
+        return 2;
+    }
+    if (ppl && prompt.empty()) {
+        std::printf("error: --ppl needs --prompt-file with at least two tokens\n");
         return 2;
     }
     if (!adaptive && draft_width != 0 && draft_width != 1 && draft_width != 3 &&
@@ -716,6 +856,20 @@ int main(int argc, char** argv) {
         std::printf("weights %.2f GiB on device, KV cache %.2f MiB\n",
                     static_cast<double>(gpu::model_bytes(*model)) / (1024.0 * 1024.0 * 1024.0),
                     static_cast<double>(gpu::cache_bytes(*cache)) / (1024.0 * 1024.0));
+
+        if (ppl) {
+            // One extra cache so both attention paths see identical rows; the
+            // logits of a chunk are scored before the next chunk is appended.
+            const int64_t ppl_chunk = chunk < 256 ? chunk : 256;
+            const bool ok = run_ppl(*model, config, prompt, capacity, ppl_chunk, error);
+            gpu::destroy_cache(cache);
+            gpu::destroy_model(model);
+            if (!ok) {
+                std::printf("error: %s\n", error.c_str());
+                return 1;
+            }
+            return 0;
+        }
 
         gpu::Drafter* device_drafter = nullptr;
         gpu::DrafterCache* device_drafter_cache = nullptr;

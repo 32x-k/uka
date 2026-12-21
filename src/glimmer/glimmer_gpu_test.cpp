@@ -13,6 +13,7 @@
 #include "uka/glimmer_graph.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -588,6 +589,216 @@ void test_verify_and_rollback() {
 }
 
 // ---------------------------------------------------------------------------
+// Long-context global attention: grid-level Split-KV decode/verify and the WMMA
+// tiled prefill, both checked against the scalar kernel on the same KV bytes.
+// A cache whose capacity stays below the Split-KV threshold keeps the scalar
+// path, so the two caches hold identical packed rows and only the attention
+// kernel differs.
+// ---------------------------------------------------------------------------
+void test_attention_long_context() {
+    GlimmerConfig cfg = synthetic_glimmer_config();
+    cfg.layers = 1;
+    cfg.global_layer_period = 1;
+    cfg.q_heads = 32;
+    cfg.kv_heads = 2;
+    cfg.head_dim = 128;
+    cfg.global_kv_group = 32;
+    cfg.hidden = 512;
+    cfg.intermediate = 512;
+    cfg.sliding_window = 8;
+    cfg.slack_rows = 8;
+    std::string error;
+    check(cfg.validate(error), "long-context attention config: " + error);
+    const int64_t keys = 4096;
+    Cache* wide = create_cache(cfg, 16384, error);
+    Cache* ref = create_cache(cfg, keys, error);
+    check(wide != nullptr && ref != nullptr, "long-context attention caches: " + error);
+    if (wide == nullptr || ref == nullptr) {
+        destroy_cache(wide);
+        destroy_cache(ref);
+        ++g_failures;
+        return;
+    }
+
+    const int64_t kw = cfg.kv_width();
+    const int64_t aw = cfg.attn_width();
+    std::mt19937 rng(0x51ed);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<float> k(static_cast<size_t>(keys * kw));
+    std::vector<float> v(static_cast<size_t>(keys * kw));
+    std::vector<float> q(static_cast<size_t>(keys * aw));
+    for (float& x : k) x = dist(rng);
+    for (float& x : v) x = dist(rng);
+    for (float& x : q) x = dist(rng);
+
+    float* dk = nullptr;
+    float* dv = nullptr;
+    float* dq = nullptr;
+    float* out_a = nullptr;
+    float* out_b = nullptr;
+    const size_t bytes_kv = static_cast<size_t>(keys * kw) * sizeof(float);
+    const size_t bytes_q = static_cast<size_t>(keys * aw) * sizeof(float);
+    const size_t bytes_out = bytes_q;
+    check(hipMalloc(&dk, bytes_kv) == hipSuccess && hipMalloc(&dv, bytes_kv) == hipSuccess &&
+              hipMalloc(&dq, bytes_q) == hipSuccess &&
+              hipMalloc(&out_a, bytes_out) == hipSuccess &&
+              hipMalloc(&out_b, bytes_out) == hipSuccess,
+          "long-context attention buffers allocated");
+    check(hipMemcpy(dk, k.data(), bytes_kv, hipMemcpyHostToDevice) == hipSuccess &&
+              hipMemcpy(dv, v.data(), bytes_kv, hipMemcpyHostToDevice) == hipSuccess &&
+              hipMemcpy(dq, q.data(), bytes_q, hipMemcpyHostToDevice) == hipSuccess,
+          "long-context attention buffers uploaded");
+    kv_store(0, *wide, 0, 0, keys, dk, dv);
+    kv_store(0, *ref, 0, 0, keys, dk, dv);
+    check(hipDeviceSynchronize() == hipSuccess, "long-context kv store");
+
+    float* dq1 = nullptr;
+    check(hipMalloc(&dq1, static_cast<size_t>(aw) * sizeof(float)) == hipSuccess,
+          "long-context single-row buffer allocated");
+    auto run = [&](int64_t start, int64_t tokens, float tolerance, const char* label) {
+        const size_t rows = static_cast<size_t>(tokens * aw);
+        check(hipMemcpy(dq, q.data() + static_cast<size_t>(start * aw), rows * sizeof(float),
+                        hipMemcpyHostToDevice) == hipSuccess,
+              std::string(label) + ": upload q");
+        attention(0, *wide, 0, dq, start, tokens, out_a);
+        setenv("UKA_GLIMMER_ATTN_FAST", "0", 1);
+        attention(0, *ref, 0, dq, start, tokens, out_b);
+        unsetenv("UKA_GLIMMER_ATTN_FAST");
+        std::vector<float> a(rows);
+        std::vector<float> b(rows);
+        check(hipMemcpy(a.data(), out_a, rows * sizeof(float), hipMemcpyDeviceToHost) ==
+                      hipSuccess &&
+                  hipMemcpy(b.data(), out_b, rows * sizeof(float), hipMemcpyDeviceToHost) ==
+                      hipSuccess,
+              std::string(label) + ": download");
+        float worst = 0.0f;
+        float scale = 1.0f;
+        for (size_t i = 0; i < rows; ++i) {
+            worst = std::max(worst, std::fabs(a[i] - b[i]));
+            scale = std::max(scale, std::fabs(b[i]));
+        }
+        std::printf("long-context attention %s (start %lld, rows %lld): max|diff|=%.3g (%.3g)\n",
+                    label, static_cast<long long>(start), static_cast<long long>(tokens),
+                    static_cast<double>(worst), static_cast<double>(worst / scale));
+        check(worst <= tolerance * scale, std::string(label) + " matches the scalar attention");
+    };
+
+    // Split-KV decode: a short prefix (most splits empty) and the full cache.
+    // The reference cache holds exactly `keys` rows, so the last legal position
+    // is keys - 1.
+    run(100, 1, 2e-3f, "split-kv decode short");
+    run(keys - 1, 1, 2e-3f, "split-kv decode 4096");
+    // Split-KV verify rows.
+    run(keys - 16, 16, 2e-3f, "split-kv verify 16");
+    // WMMA tiled prefill: one row tile, then two row tiles and four head tiles.
+    run(keys - 32, 32, 5e-3f, "wmma prefill 32");
+    run(keys - 64, 64, 5e-3f, "wmma prefill 64");
+    // WMMA prefill against the Split-KV path row by row: both are new code, so a
+    // shared mistake would not show up in the comparisons above.
+    {
+        const int64_t tokens = 32;
+        const int64_t start = keys - tokens;
+        const size_t rows = static_cast<size_t>(tokens * aw);
+        check(hipMemcpy(dq, q.data() + static_cast<size_t>(start * aw), rows * sizeof(float),
+                        hipMemcpyHostToDevice) == hipSuccess,
+              "wmma self-check: upload q");
+        attention(0, *wide, 0, dq, start, tokens, out_a);
+        std::vector<float> block(rows);
+        check(hipMemcpy(block.data(), out_a, rows * sizeof(float), hipMemcpyDeviceToHost) ==
+                  hipSuccess,
+              "wmma self-check: download");
+        float worst = 0.0f;
+        float scale = 1.0f;
+        std::vector<float> one(static_cast<size_t>(aw));
+        for (int64_t t = 0; t < tokens; ++t) {
+            check(hipMemcpy(dq1, q.data() + static_cast<size_t>((start + t) * aw),
+                            static_cast<size_t>(aw) * sizeof(float), hipMemcpyHostToDevice) ==
+                      hipSuccess,
+                  "wmma self-check: row upload");
+            attention(0, *wide, 0, dq1, start + t, 1, out_b);
+            check(hipMemcpy(one.data(), out_b, static_cast<size_t>(aw) * sizeof(float),
+                            hipMemcpyDeviceToHost) == hipSuccess,
+                  "wmma self-check: row download");
+            for (int64_t i = 0; i < aw; ++i) {
+                worst = std::max(worst, std::fabs(one[static_cast<size_t>(i)] -
+                                                  block[static_cast<size_t>(t * aw + i)]));
+                scale = std::max(scale, std::fabs(block[static_cast<size_t>(t * aw + i)]));
+            }
+        }
+        std::printf("long-context attention wmma vs split-kv rows: max|diff|=%.3g (%.3g)\n",
+                    static_cast<double>(worst), static_cast<double>(worst / scale));
+        check(worst <= 5e-3f * scale, "WMMA prefill agrees with the Split-KV decode rows");
+    }
+
+    // Cost of one decode step of this layer, so the split-KV kernel can be
+    // compared against the per-token budget of the real model.
+    {
+        const int64_t start = keys - 1;
+        const int rounds = 200;
+        attention(0, *wide, 0, dq1, start, 1, out_a);
+        check(hipDeviceSynchronize() == hipSuccess, "split-kv timing warmup");
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < rounds; ++i) {
+            attention(0, *wide, 0, dq1, start, 1, out_a);
+        }
+        check(hipDeviceSynchronize() == hipSuccess, "split-kv timing sync");
+        const double us = std::chrono::duration<double, std::micro>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count() /
+                          rounds;
+        std::printf("long-context attention split-kv decode cost: %.1f us per layer "
+                    "for %lld keys (%.1f us per 1M keys)\n",
+                    us, static_cast<long long>(keys), us * 1048576.0 / static_cast<double>(keys));
+    }
+
+    // Split-count scaling on a full 1M-row cache: the decode kernel is latency
+    // bound, so the number of blocks per CU is what decides the cost.
+    {
+        const int64_t big = 1048576;
+        Cache* huge = create_cache(cfg, big, error);
+        check(huge != nullptr, "split-kv scaling cache: " + error);
+        if (huge != nullptr) {
+            for (int64_t off = 0; off < big; off += keys) {
+                const int64_t rows = std::min<int64_t>(keys, big - off);
+                kv_store(0, *huge, 0, off, rows, dk, dv);
+            }
+            check(hipDeviceSynchronize() == hipSuccess, "split-kv scaling kv store");
+            const int rounds = 20;
+            for (int splits : {16, 32, 64, 128}) {
+                char value[8];
+                std::snprintf(value, sizeof(value), "%d", splits);
+                setenv("UKA_GLIMMER_ATTN_SPLITS", value, 1);
+                attention(0, *huge, 0, dq1, big - 1, 1, out_a);
+                check(hipDeviceSynchronize() == hipSuccess, "split-kv scaling warmup");
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < rounds; ++i) {
+                    attention(0, *huge, 0, dq1, big - 1, 1, out_a);
+                }
+                check(hipDeviceSynchronize() == hipSuccess, "split-kv scaling sync");
+                const double us = std::chrono::duration<double, std::micro>(
+                                      std::chrono::steady_clock::now() - t0)
+                                      .count() /
+                                  rounds;
+                std::printf("split-kv 1M keys, %3d splits: %8.1f us per layer "
+                            "(x13 layers = %6.1f ms per token)\n",
+                            splits, us, us * 13.0 / 1000.0);
+                unsetenv("UKA_GLIMMER_ATTN_SPLITS");
+            }
+            destroy_cache(huge);
+        }
+    }
+
+    (void)hipFree(dq1);
+    (void)hipFree(dk);
+    (void)hipFree(dv);
+    (void)hipFree(dq);
+    (void)hipFree(out_a);
+    (void)hipFree(out_b);
+    destroy_cache(wide);
+    destroy_cache(ref);
+}
+
+// ---------------------------------------------------------------------------
 // DFlash-2 drafter parity (append-context trunk, block proposal, selector)
 // ---------------------------------------------------------------------------
 void test_drafter_parity() {
@@ -851,6 +1062,7 @@ void test_speculative_lossless() {
 } // namespace
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
     hipDeviceProp_t properties{};
     if (hipGetDeviceProperties(&properties, 0) != hipSuccess) {
         std::printf("FAIL no HIP device\n");
@@ -886,6 +1098,7 @@ int main() {
     test_graph_incremental();
     test_graph_ring_wrap();
     test_verify_and_rollback();
+    test_attention_long_context();
     test_drafter_parity();
     test_speculative_lossless();
 
