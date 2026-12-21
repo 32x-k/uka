@@ -852,6 +852,14 @@ target_compile_features(uka-nano-test PRIVATE cxx_std_20)
 target_compile_options(uka-nano-test PRIVATE -O3 -Wall -Wextra -Werror -ffp-contract=off)
 uka_add_test(uka-nano-test cpu-fast uka-nano-test)
 
+# Synthetic Conditional Memory (Engram) sidecar: UTF-8 suffix bridge, Q8_0
+# mmap table and the Layer 1 Stream 2 gate. No model or GPU dependency.
+add_executable(uka-nano-engram-test src/nano/engram_test.cpp)
+target_include_directories(uka-nano-engram-test PRIVATE include)
+target_compile_features(uka-nano-engram-test PRIVATE cxx_std_20)
+target_compile_options(uka-nano-engram-test PRIVATE -O3 -Wall -Wextra -Werror -ffp-contract=off)
+uka_add_test(uka-nano-engram-test cpu-fast uka-nano-engram-test)
+
 add_executable(uka-nano-bench EXCLUDE_FROM_ALL src/nano/bench.cpp)
 target_include_directories(uka-nano-bench PRIVATE include)
 target_compile_features(uka-nano-bench PRIVATE cxx_std_20)

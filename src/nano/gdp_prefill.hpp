@@ -119,7 +119,9 @@ __global__ void gdp_chunk(const Token *tokens, float *state, float *raw) {
     state[j * K + 16 * i + lane] = st[i];
 }
 
-__global__ void gdp_norm(float *raw, const GdpParams *params) {
+template <int M = 1>
+__global__ void gdp_norm(float *raw, const GdpParams *params,
+                         const float *p = nullptr, float *history = nullptr) {
   int i = threadIdx.x, j = blockIdx.x * V + i;
   float a = raw[j];
   __shared__ float sq[V], inv;
@@ -133,4 +135,19 @@ __global__ void gdp_norm(float *raw, const GdpParams *params) {
   }
   __syncthreads();
   raw[j] = a * inv * params->gain[j % (H * V)];
+  // This grid runs after the chunk consumed the old causal tail, so it can
+  // also save the next one without a second launch.
+  if constexpr (M >= 3) {
+    if (p && history) {
+      int stride = gridDim.x * blockDim.x;
+      for (int e = blockIdx.x * blockDim.x + threadIdx.x;
+           e < 3 * Conv4::width; e += stride) {
+        int row = e / Conv4::width, idx = e % Conv4::width;
+        int s = idx < D ? 0 : idx < D * (1 + R) ? D : D * (1 + R);
+        int w = s == 0 ? D : s == D ? R * D : R * H * V;
+        history[row * Conv4::width + idx] =
+            p[s * M + (M - 3 + row) * w + idx - s];
+      }
+    }
+  }
 }

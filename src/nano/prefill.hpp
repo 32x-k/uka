@@ -25,10 +25,11 @@ __global__ void expert_tiles(const ExpertBatch::Entry *entries, const BF *x,
                              Out *y) {
   auto e = entries[blockIdx.y];
   if constexpr (up)
-    routed_body<L, true, Out, rows>(e.w1, e.s1, x + e.slot * L, y + e.slot * F);
+    routed_body<L, true, Out, rows>(e.w1, e.s1, x + e.slot * L, y + e.slot * F,
+                                    e.m1);
   else
     routed_body<F, false, Out, rows>(e.w2, e.s2, x + e.slot * F,
-                                     y + e.slot * L);
+                                     y + e.slot * L, e.m2);
 }
 
 // For a fixed scale, activation followed by E4M3 rounding is a step
@@ -114,9 +115,9 @@ struct PrefillDevice : Device {
       HIP(hipMemcpy(cuts, &thresholds, sizeof(thresholds),
                     hipMemcpyHostToDevice));
     }
-    if (mtp)
-      return;
-    int count = (bulk ? large : chunk) * A;
+    // MTP Verify batches its four rows through the same grouped expert
+    // path as Prefill, so the work buffers are needed in both modes.
+    int count = (!mtp && bulk ? large : chunk) * A;
     for (int d : {1, 0}) {
       auto &g = gpu[d];
       g.select();
@@ -180,6 +181,10 @@ struct PrefillDevice : Device {
     static_assert(M <= large);
     auto proj =
         project<M>(base, {"gate", "routed_expert_down_proj"}, std::move(x));
+    submit_chunk_from<M>(base, proj);
+  }
+  template <int M> void submit_chunk_from(const std::string &base, Input proj) {
+    static_assert(M <= large);
     const auto &addresses = expert_addresses.at(base);
     std::array<std::vector<int>, E> groups;
     const auto &bias = vectors.at(base + "router_biases");

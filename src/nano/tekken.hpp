@@ -127,5 +127,7 @@ public:
     }
     return s;
   }
+  // Exact UTF-8 bytes of one vocabulary entry, including special tokens.
+  std::string_view piece(int id) const { return tokens.at(size_t(id)); }
 };
 } // namespace nano

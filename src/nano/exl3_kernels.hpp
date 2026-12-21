@@ -19,8 +19,10 @@
 
 namespace nano {
 
+// Stream position of tile element (row, col): the tile is two 16x8 column
+// halves stored row-major.
 __device__ __forceinline__ int exl3_pos_dev(int row, int col) {
-  return 8 * col + (row & 7) + 128 * (row >> 3);
+  return 8 * row + (col & 7) + 128 * (col >> 3);
 }
 // Sum of the four bytes of state * mul1, one v_dot4 on gfx12. The bytes are
 // unsigned: the codebook covers 1024 + 0 .. 1024 + 1020 symmetrically, which
@@ -78,33 +80,30 @@ __global__ void exl3_input(const float *__restrict__ x,
 // Hadamard. A lane owns one row and walks the 16 tiles of the k dimension,
 // so every row of a tile row is decoded exactly once per pass; the 16 code
 // windows of a row are loop invariant and stay in registers.
+//
+// The body is shared by the single-matrix and the batched kernel so the
+// arithmetic of a matrix does not depend on which launch shape drives it.
 template <int M, int RATE>
-__global__ void exl3_matvec(const uint32_t *__restrict__ tiles, int rows,
-                            int cols, const float *__restrict__ xh,
-                            float *__restrict__ out, int splits) {
+__device__ __forceinline__ void exl3_matvec_body(
+    const uint32_t *__restrict__ tiles, int rows, int cols,
+    const float *__restrict__ xh, float *__restrict__ out, int per, int row,
+    int split) {
   constexpr int words = RATE * 4, ring = words * 32;
   const int tiles_n = rows / 16;
-  int lane = threadIdx.x & 31;
-  int row = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * 32 + lane;
   int rowc = row < rows - 1 ? row : rows - 1;
   int ktiles = cols / 16;
-  int per = (ktiles + splits - 1) / splits;
-  int kt0 = blockIdx.y * per, kt1 = min(ktiles, kt0 + per);
-  int idx[16], shift[16], next[16];
+  int kt0 = split * per, kt1 = min(ktiles, kt0 + per);
+  // The 16 windows are loop invariant; one packed word per window is enough
+  // to rebuild the index, the shift and the wrap-around neighbour.
+  int win[16];
 #pragma unroll
   for (int c = 0; c < 16; c++) {
     int end = ((exl3_pos_dev(rowc & 15, c) + 1) * RATE) >> 1;
     int b = end - 16;
     if (b < 0)
       b += ring;
-    idx[c] = b >> 5;
-    shift[c] = b & 31;
-    next[c] = idx[c] + 1 == words ? 0 : idx[c] + 1;
+    win[c] = b;
   }
-  const __half2 k_inv = __halves2half2(__ushort_as_half(0x1eee),
-                                       __ushort_as_half(0x1eee));
-  const __half2 k_bias = __halves2half2(__ushort_as_half(0xc931),
-                                        __ushort_as_half(0xc931));
   float acc[M];
 #pragma unroll
   for (int m = 0; m < M; m++)
@@ -113,27 +112,53 @@ __global__ void exl3_matvec(const uint32_t *__restrict__ tiles, int rows,
       tiles + size_t(kt0) * tiles_n * words + size_t(rowc >> 4) * words;
   for (int kt = kt0; kt < kt1; kt++, t += size_t(tiles_n) * words) {
     const float *x = xh + size_t(kt) * 16;
+    // Decode the 16 code words first, then walk the rows with one uniform
+    // base pointer: keeping M uniform row pointers live costs more SGPRs than
+    // the wave has once M reaches 8.
+    float code[16];
 #pragma unroll
     for (int c = 0; c < 16; c += 2) {
+      int b0 = win[c], b1 = win[c + 1];
+      int i0 = b0 >> 5, i1 = b1 >> 5;
       __half2 state = __halves2half2(
-          exl3_state_half(
-              exl3_window_dev(t[idx[c]], t[next[c]], shift[c])),
-          exl3_state_half(
-              exl3_window_dev(t[idx[c + 1]], t[next[c + 1]], shift[c + 1])));
-      float2 code = __half22float2(__hfma2(state, k_inv, k_bias));
+          exl3_state_half(exl3_window_dev(
+              t[i0], t[i0 + 1 == words ? 0 : i0 + 1], b0 & 31)),
+          exl3_state_half(exl3_window_dev(
+              t[i1], t[i1 + 1 == words ? 0 : i1 + 1], b1 & 31)));
+      float2 v = __half22float2(__hfma2(
+          state, __halves2half2(__ushort_as_half(0x1eee),
+                               __ushort_as_half(0x1eee)),
+          __halves2half2(__ushort_as_half(0xc931),
+                         __ushort_as_half(0xc931))));
+      code[c] = v.x;
+      code[c + 1] = v.y;
+    }
+    const float *p = x;
 #pragma unroll
-      for (int m = 0; m < M; m++) {
-        const float *xm = x + size_t(m) * cols;
-        acc[m] = fmaf(code.x, xm[c], acc[m]);
-        acc[m] = fmaf(code.y, xm[c + 1], acc[m]);
-      }
+    for (int m = 0; m < M; m++, p += cols) {
+      float s = acc[m];
+#pragma unroll
+      for (int c = 0; c < 16; c++)
+        s = fmaf(code[c], p[c], s);
+      acc[m] = s;
     }
   }
-  float *dst = out + size_t(blockIdx.y) * M * rows;
+  if (row < rows) {
+    float *dst = out + size_t(split) * M * rows + row;
 #pragma unroll
-  for (int m = 0; m < M; m++)
-    if (row < rows)
-      dst[size_t(m) * rows + row] = acc[m];
+    for (int m = 0; m < M; m++)
+      dst[size_t(m) * rows] = acc[m];
+  }
+}
+
+template <int M, int RATE>
+__global__ void exl3_matvec(const uint32_t *__restrict__ tiles, int rows,
+                            int cols, const float *__restrict__ xh,
+                            float *__restrict__ out, int splits) {
+  int lane = threadIdx.x & 31;
+  int row = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * 32 + lane;
+  int per = (cols / 16 + splits - 1) / splits;
+  exl3_matvec_body<M, RATE>(tiles, rows, cols, xh, out, per, row, blockIdx.y);
 }
 
 // Sum the splits, Hadamard each 128-wide block and scale by svh * 1/sqrt(128).
@@ -150,6 +175,121 @@ __global__ void exl3_output(const float *__restrict__ raw,
   for (int i = 0; i < 4; ++i)
     v[i] = (v[i] * float(svh[row + i])) * exl3_hscale;
   *reinterpret_cast<float4 *>(y + size_t(m) * rows + row) = v;
+}
+
+// ---------------------------------------------------------------------------
+// Batched GEMV: one launch per pass over a list of independent matrices.
+//
+// A decode step reads a few tens of megabytes per layer through one GEMV per
+// projection, and a 4096x768 expert GEMV only produces 128 workgroups at one
+// row per lane. Those launches are both too small to fill the R9700 and too
+// many to dispatch (the expert path alone is 60 launches per MoE layer). One
+// batch descriptor per matrix keeps every job's tile pointers, split count and
+// workspace offsets, so each matrix is reduced exactly as before and the
+// result is bit identical; only the launch count and the number of resident
+// waves change. grid.z is the job, grid.y the split (or the row of x).
+// ---------------------------------------------------------------------------
+struct Exl3Job {
+  const uint32_t *trellis;
+  const __half *suh, *svh;
+  const float *x;   // [M][cols]
+  float *xh;        // [M][cols]
+  float *raw;       // [splits][M][rows]
+  float *y;         // [M][rows]
+  int rows, cols, nblocks, splits, per;
+};
+
+// x [M][cols] -> xh [M][cols] for every job of the batch.
+template <int M>
+__global__ void exl3_input_batch(const Exl3Job *__restrict__ jobs) {
+  const Exl3Job &j = jobs[blockIdx.z];
+  int nb = j.cols / 128;
+  if (int(blockIdx.x) >= nb)
+    return;
+  int lane = threadIdx.x;
+  int col = blockIdx.x * 128 + lane * 4;
+  size_t base = size_t(blockIdx.y) * j.cols + col;
+  float4 v = *reinterpret_cast<const float4 *>(j.x + base);
+  for (int i = 0; i < 4; ++i)
+    v[i] *= float(j.suh[col + i]) * exl3_hscale;
+  v = exl3_rotate128(v, lane);
+  *reinterpret_cast<float4 *>(j.xh + base) = v;
+}
+
+template <int M, int RATE>
+__global__ void exl3_matvec_batch(const Exl3Job *__restrict__ jobs) {
+  const Exl3Job &j = jobs[blockIdx.z];
+  if (int(blockIdx.x) >= j.nblocks || int(blockIdx.y) >= j.splits)
+    return;
+  int lane = threadIdx.x & 31;
+  int row = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * 32 + lane;
+  exl3_matvec_body<M, RATE>(j.trellis, j.rows, j.cols, j.xh, j.raw, j.per, row,
+                            blockIdx.y);
+}
+
+// Sum the splits, Hadamard and scale, for every job of the batch.
+template <int M>
+__global__ void exl3_output_batch(const Exl3Job *__restrict__ jobs) {
+  const Exl3Job &j = jobs[blockIdx.z];
+  if (int(blockIdx.x) >= j.rows / 128)
+    return;
+  int lane = threadIdx.x;
+  int m = blockIdx.y, row = blockIdx.x * 128 + lane * 4;
+  float4 v{};
+  for (int s = 0; s < j.splits; s++)
+    for (int i = 0; i < 4; ++i)
+      v[i] += j.raw[(size_t(s) * M + m) * j.rows + row + i];
+  v = exl3_rotate128(v, lane);
+  for (int i = 0; i < 4; ++i)
+    v[i] = (v[i] * float(j.svh[row + i])) * exl3_hscale;
+  *reinterpret_cast<float4 *>(j.y + size_t(m) * j.rows + row) = v;
+}
+
+// Dense BF16 batch, same shape rule as exl3_dense above.
+struct DenseJob {
+  const BF *w;
+  const float *x;
+  float *y;
+  int rows, cols;
+};
+
+template <int M>
+__device__ __forceinline__ void exl3_dense_body(const BF *__restrict__ w,
+                                                const float *__restrict__ x,
+                                                float *__restrict__ y, int rows,
+                                                int cols, int row, int lane) {
+  if (row >= rows)
+    return;
+  const BF *wr = w + size_t(row) * cols;
+  float acc[M];
+#pragma unroll
+  for (int m = 0; m < M; m++)
+    acc[m] = 0;
+  for (int col = lane * 8; col < cols; col += 256) {
+    uint4 raw = *reinterpret_cast<const uint4 *>(wr + col);
+    const BF *b = reinterpret_cast<const BF *>(&raw);
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+      float wv = expand(b[i]);
+#pragma unroll
+      for (int m = 0; m < M; m++)
+        acc[m] = fmaf(wv, x[size_t(m) * cols + col + i], acc[m]);
+    }
+  }
+#pragma unroll
+  for (int m = 0; m < M; m++) {
+    float v = sum32(acc[m]);
+    if (!lane)
+      y[size_t(m) * rows + row] = v;
+  }
+}
+
+template <int M>
+__global__ void exl3_dense_batch(const DenseJob *__restrict__ jobs) {
+  const DenseJob &j = jobs[blockIdx.z];
+  int lane = threadIdx.x & 31;
+  int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  exl3_dense_body<M>(j.w, j.x, j.y, j.rows, j.cols, row, lane);
 }
 
 // Int8W32: symmetric int8 with one FP16 scale per 32 weights.
@@ -204,6 +344,18 @@ __global__ void int8w32_gemv(const int8_t *__restrict__ q,
     if (!lane)
       y[size_t(m) * rows + row] = v;
   }
+}
+
+// Dense BF16 matrix: y[M][rows] = x[M][cols] * W^T with W row-major
+// [rows][cols]. One warp per row and one 16-byte weight load per lane, so a
+// 768-wide latent projection is three iterations and the 512-wide router one.
+template <int M>
+__global__ void exl3_dense(const BF *__restrict__ w,
+                           const float *__restrict__ x, float *__restrict__ y,
+                           int rows, int cols) {
+  int lane = threadIdx.x & 31;
+  int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  exl3_dense_body<M>(w, x, y, rows, cols, row, lane);
 }
 
 template <class T> struct DeviceBuffer {

@@ -169,7 +169,7 @@ void check_gdp_chunk() {
   state.put(initial.data());
   HIP(hipMemset(out.p, 0, M * H * V * sizeof(float)));
   gdp_chunk<M><<<H * V / 8, 128>>>(tokens.p, state.p, out.p);
-  gdp_norm<<<M * H, V>>>(out.p, params.p);
+  gdp_norm<M><<<M * H, V>>>(out.p, params.p);
   HIP(hipGetLastError());
   require(!std::memcmp(expected.data(), state.get().data(),
                        stride * sizeof(float)));
@@ -272,6 +272,90 @@ void check_bulk() {
       !std::memcmp(hidden.get().data(), a.data(), a.size() * sizeof(float)));
 }
 
+// The screen is only allowed to be an acceleration: stage 2 has to reproduce
+// the full head bit for bit, and the reported index has to match the plain
+// GEMV's, including the first-maximum tie rule.
+constexpr int headRows = 2048, headCols = 512, headCap = 64;
+template <int M>
+void check_head_m(const std::vector<BF> &weights, const Vec &xs, HeadNorm norm) {
+  Buffer<BF> w(weights.size());
+  Buffer<byte> packed(weights.size());
+  Buffer<BF> scale(size_t(headRows) * (headCols / 32));
+  Buffer<HeadRow> rowInfo(headRows);
+  Buffer<float> xb(xs.size()), full(size_t(M) * headRows);
+  Buffer<float> scores(size_t(M) * headRows + size_t(M) * headCap);
+  Buffer<int> lower(M), list(headCap), count(1), best(M);
+  w.put(weights.data());
+  xb.put(xs.data());
+  head_quantize<<<headRows / 8, 256>>>(w.p, packed.p, scale.p, rowInfo.p,
+                                       headCols);
+  HIP(hipGetLastError());
+  head_screen<M><<<headRows / 8, 256>>>(packed.p, scale.p, xb.p, scores.p,
+                                        headCols);
+  HIP(hipGetLastError());
+  head_reset<M><<<1, 32>>>(lower.p);
+  head_lower<M><<<64, 256>>>(scores.p, rowInfo.p, headRows, norm, lower.p);
+  HIP(hipMemset(count.p, 0, sizeof(int)));
+  head_select<M><<<64, 256>>>(scores.p, rowInfo.p, headRows, norm, lower.p,
+                              list.p, count.p, headCap);
+  float *exact = scores.p + size_t(M) * headRows;
+  head_exact<M><<<headCap / 8, 256>>>(w.p, list.p, count.p, xb.p, exact,
+                                      headCols, headCap);
+  head_best<M><<<M, 256>>>(exact, list.p, count.p, best.p, headCap);
+  HIP(hipGetLastError());
+  // Eight rows per block, as project_device launches it for this shape.
+  matvec<false, M><<<headRows / 8, 256>>>((const byte *)w.p, nullptr, xb.p,
+                                          full.p, headCols);
+  HIP(hipGetLastError());
+  auto picked = list.get();
+  auto chosen = best.get();
+  auto reference = full.get();
+  auto stage2 = scores.get();
+  int selected = std::min(count.get()[0], headCap);
+  require(selected > 0 && count.get()[0] <= headCap);
+  for (int m = 0; m < M; m++) {
+    auto first = reference.begin() + size_t(m) * headRows;
+    require(chosen[m] == int(std::max_element(first, first + headRows) - first));
+    for (int k = 0; k < selected; k++)
+      require(std::bit_cast<unsigned>(
+                  stage2[size_t(M) * headRows + size_t(m) * headCap + k]) ==
+              std::bit_cast<unsigned>(
+                  reference[size_t(m) * headRows + picked[k]]));
+  }
+}
+void check_head() {
+  std::vector<BF> weights(size_t(headRows) * headCols);
+  unsigned seed = 12345;
+  auto next = [&] {
+    seed = seed * 1664525u + 1013904223u;
+    return float(int(seed >> 9) % 2001 - 1000) / 250.f;
+  };
+  for (auto &v : weights)
+    v = bf(next());
+  // Duplicate rows so ties exercise the first-maximum rule.
+  for (int i = 0; i < 8; i++)
+    std::copy_n(weights.begin() + size_t(i) * headCols, headCols,
+                weights.begin() + size_t(headRows - 1 - i) * headCols);
+  Vec xs(size_t(4) * headCols);
+  for (int m = 0; m < 4; m++)
+    for (int j = 0; j < headCols; j++)
+      xs[size_t(m) * headCols + j] = next() * float(m + 1);
+  HeadNorm norm{};
+  for (int m = 0; m < 4; m++) {
+    double sum = 0;
+    float peak = 0;
+    for (int j = 0; j < headCols; j++) {
+      float v = xs[size_t(m) * headCols + j];
+      sum += double(v) * v;
+      peak = fmaxf(peak, fabsf(v));
+    }
+    norm.l2[m] = float(std::sqrt(sum));
+    norm.inf[m] = peak;
+  }
+  check_head_m<1>(weights, xs, norm);
+  check_head_m<4>(weights, xs, norm);
+  std::cout << "head screen rows=" << headRows << " cols=" << headCols << "\n";
+}
 int main() {
   int count;
   HIP(hipGetDeviceCount(&count));
@@ -286,6 +370,7 @@ int main() {
       std::cout << "wmma exact=1024\n";
     }
     check_sparse();
+    check_head();
     Buffer<BF> w(256);
     Buffer<byte> packed(256);
     Buffer<float> scales(8), x(4096), y(4096), kv(1024);
@@ -359,7 +444,7 @@ int main() {
     for (int i = 0; i < 2; i++) {
       auto &e = batch.entries[i];
       e = {weights.p + i * F * L / 2, scaleBytes.p,
-           weights.p + (1 - i) * F * L / 2, scaleBytes.p, 1 - i};
+           weights.p + (1 - i) * F * L / 2, scaleBytes.p, 1 - i, 0, 0};
       routed<L, true><<<F / 16, 256>>>(e.w1, e.s1, in.p, tmp.p + i * F);
       activate<<<F / 256, 256>>>(tmp.p + i * F, middle.p + i * F);
       routed<F, false>

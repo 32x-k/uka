@@ -77,12 +77,13 @@ inline float exl3_code(uint16_t state) { return float(exl3_code16(state)); }
 // ---------------------------------------------------------------------------
 // Tile geometry
 // ---------------------------------------------------------------------------
-// Stream position (0..255) -> tile row/column in the WMMA int8 B-fragment
-// order: position 8c + j is row j (plus 8 for the second half) of column c.
-inline int exl3_row(int pos) { return 8 * (pos >> 7) + (pos & 7); }
-inline int exl3_col(int pos) { return (pos >> 3) & 15; }
+// Stream position (0..255) -> tile row/column: the tile is stored as two
+// 16x8 column halves, each row-major, so the stream runs down the rows of the
+// first half and then down the rows of the second.
+inline int exl3_row(int pos) { return (pos >> 3) & 15; }
+inline int exl3_col(int pos) { return (pos & 7) + 8 * ((pos >> 7) & 1); }
 inline int exl3_pos(int row, int col) {
-  return 8 * col + (row & 7) + 128 * (row >> 3);
+  return 8 * row + (col & 7) + 128 * (col >> 3);
 }
 
 // The 16-bit state ending at the code stored at stream position pos. Codes

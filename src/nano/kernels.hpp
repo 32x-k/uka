@@ -1,6 +1,5 @@
 #pragma once
 #include "reference.hpp"
-#include <chrono>
 #include <cstdio>
 #include <hip/hip_runtime.h>
 #include <random>
@@ -89,14 +88,81 @@ __global__ void trunk(const byte *w, const byte *s, const float *x, float *y,
       y[m * rows + row] = a;
   }
 }
+// In-place 16x32 transpose of one 512-byte tile. The decode GEMV wants
+// lane-owned packs; the WMMA prefills want plain row-major bytes, so a matrix
+// flips layout when the calling path changes instead of keeping two copies.
+__global__ void stripe_tile(byte *w, bool inverse) {
+  int base = blockIdx.x * 512;
+  __shared__ byte tmp[512];
+  for (int i = threadIdx.x; i < 512; i += blockDim.x)
+    tmp[i] = w[base + i];
+  __syncthreads();
+  for (int i = threadIdx.x; i < 512; i += blockDim.x) {
+    int at = (i % 16) * 32 + i / 16;
+    if (inverse)
+      w[base + at] = tmp[i];
+    else
+      w[base + i] = tmp[at];
+  }
+}
+// Same lane-to-K order as `matvec<true>` (lane, lane+32, ...) but reading the
+// striped 16-byte packs, so a wave instruction moves 512 bytes instead of 32.
+// The FP8 code, the exponent and the accumulation order are unchanged, so the
+// result is bit-identical to the unstrided kernel.
+template <int M>
+__global__ void matvec_striped(const byte *w, const float *s, const float *x,
+                               float *y, int rows, int cols) {
+  int lane = threadIdx.x % 32,
+      row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+  if (row >= rows)
+    return;
+  constexpr int W = 16;
+  float acc[M] = {};
+  for (int i = 0; i < cols; i += 32 * W) {
+    int j = row * cols + i;
+    auto p = reinterpret_cast<const Pack<W> *>(w + j)[lane];
+#pragma unroll
+    for (int t = 0; t < W; t++) {
+      float v = e4(p.at(t)) * s[j / 32 + t];
+#pragma unroll
+      for (int m = 0; m < M; m++)
+        acc[m] += v * x[m * cols + i + t * 32 + lane];
+    }
+  }
+#pragma unroll
+  for (int m = 0; m < M; m++) {
+    float a = sum32(acc[m]);
+    if (!lane)
+      y[m * rows + row] = a;
+  }
+}
+// Two-bit packed scales keep a row's exponents as a base byte plus the deltas,
+// which costs a third of one byte per group instead of one. The block expands
+// the handful of exponents it needs into shared memory once, so the inner loop
+// reads the same byte either way.
+template <int N>
+__device__ __forceinline__ void unpack_scales(const byte *s, int row, int mode,
+                                              byte *out) {
+  constexpr int groups = N / 32;
+  for (int g = int(threadIdx.x) % 32; g < groups; g += 32) {
+    const byte *rec = s + size_t(row) * (mode ? 1 + groups / 4 : groups);
+    out[g] = mode ? byte(rec[0] + ((rec[1 + g / 4] >> (2 * (g & 3))) & 3))
+                  : rec[g];
+  }
+}
 template <int N, bool up, class Out, int tokens = 1>
 __device__ __forceinline__ void routed_body(const byte *w, const byte *s,
-                                            const BF *x, Out *y) {
+                                            const BF *x, Out *y, int mode = 0) {
   constexpr int rows = up ? 2 : 1;
   int lane = threadIdx.x % 32,
       row = (blockIdx.x * blockDim.x + threadIdx.x) / 32 * rows;
+  int warp = int(threadIdx.x) / 32;
   __shared__ unsigned table[256];
+  __shared__ byte expo[32][rows][N / 32];
   table[threadIdx.x] = pairs[threadIdx.x];
+#pragma unroll
+  for (int r = 0; r < rows; r++)
+    unpack_scales<N>(s, row + r, mode, expo[warp][r]);
   __syncthreads();
   constexpr int W = up ? 4 : 16;
   static_assert(N % (64 * W) == 0);
@@ -110,8 +176,7 @@ __device__ __forceinline__ void routed_body(const byte *w, const byte *s,
 #pragma unroll
       for (int t = 0; t < W; t++) {
         unsigned p = pack.at(t);
-        unsigned scales = reinterpret_cast<const BF *>(s)[j / 32 + t];
-        float z = exponent(scales >> ((lane / 16) * 8));
+        float z = exponent(expo[warp][r][2 * (i / 32 + t) + lane / 16]);
         unsigned decoded = table[p];
         float lo = bits(decoded << 16) * z;
         float hi = bits(decoded & 0xffff0000u) * z;
@@ -139,22 +204,24 @@ __device__ __forceinline__ void routed_body(const byte *w, const byte *s,
     }
 }
 template <int N, bool up, class Out>
-__global__ void routed(const byte *w, const byte *s, const BF *x, Out *y) {
-  routed_body<N, up>(w, s, x, y);
+__global__ void routed(const byte *w, const byte *s, const BF *x, Out *y,
+                       int mode = 0) {
+  routed_body<N, up>(w, s, x, y, mode);
 }
 struct ExpertBatch {
   struct Entry {
     const byte *w1, *s1, *w2, *s2;
-    int slot;
+    int slot, m1, m2;
   } entries[A];
 };
 template <bool up, class Out>
 __global__ void grouped(ExpertBatch batch, const BF *x, Out *y) {
   auto e = batch.entries[blockIdx.y];
   if constexpr (up)
-    routed_body<L, true>(e.w1, e.s1, x, y + blockIdx.y * F);
+    routed_body<L, true>(e.w1, e.s1, x, y + blockIdx.y * F, e.m1);
   else
-    routed_body<F, false>(e.w2, e.s2, x + blockIdx.y * F, y + e.slot * L);
+    routed_body<F, false>(e.w2, e.s2, x + blockIdx.y * F, y + e.slot * L,
+                          e.m2);
 }
 // Keep full precision until activation and execute tanh on all lanes.
 __global__ void activate(const float *in, BF *out) {

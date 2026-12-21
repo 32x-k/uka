@@ -334,6 +334,12 @@ template <class Engine> int serve(Engine &engine, const Tekken &t, int port) {
     HttpRequest req;
     if (!read_http_request(client.fd, req))
       continue;
+    if (req.method == "GET" && req.path == "/v1/models") {
+      send_http_json(client.fd, 200, "OK",
+                     R"({"object":"list","data":[{"id":"mistral-5-nano",)"
+                     R"("object":"model","owned_by":"local"}]})");
+      continue;
+    }
     if (req.method != "POST" || req.path != "/v1/chat/completions") {
       send_http_json(client.fd, 404, "Not Found",
                      R"({"error":{"message":"unknown endpoint"}})");

@@ -1,9 +1,13 @@
 #include "exl3_checkpoint.hpp"
+#include "exl3_model.hpp"
 #include "gdp_prefill.hpp"
 #include "long_mqa.hpp"
 #include "prefill.hpp"
 #include "serve.hpp"
+#include <cmath>
 #include <cstring>
+#include <memory>
+#include <sys/stat.h>
 
 struct Model : PrefillDevice {
   std::string pattern;
@@ -15,6 +19,8 @@ struct Model : PrefillDevice {
   std::array<std::array<Conv4, 32>, 4> pending;
   std::array<Vec, 4> hidden;
   bool mtp;
+  EngramSidecar *engram = nullptr;
+  EngramTokens engram_tokens{};
   int proposed = 0, accepted = 0;
   std::array<int, 3> accepted_by_depth{};
   Token *token;
@@ -36,6 +42,10 @@ struct Model : PrefillDevice {
   static constexpr int fast_start = 36;
   int host_layers;
   int position = 0;
+  // Logical live GDP bank. Verify writes candidate rows into rotating physical
+  // banks and accepts by moving this index, so an accepted prefix never has to
+  // copy the 24 MiB recurrent state.
+  int live_slot = 0;
   LongCache sparse{};
   int limit;
   // Adaptive speculation keeps MTP only while the drafts of the last rounds
@@ -116,6 +126,16 @@ struct Model : PrefillDevice {
     }
     require(gpu[0].total <= 31 * GiB);
   }
+  // Optional Layer 1 Stream 2 hook; see exl3_model.hpp.
+  void attach_engram(EngramSidecar *sidecar, EngramTokens tokens) {
+    require(!mtp || sidecar == nullptr);
+    if (sidecar)
+      require(sidecar->adapter().recipient_dim == uint32_t(D));
+    engram = sidecar;
+    engram_tokens = tokens;
+    if (engram)
+      engram->reset_suffix();
+  }
   void reset() {
     HIP(hipMemset(state, 0, 32 * H * V * K * 4));
     for (auto &c : history)
@@ -124,12 +144,15 @@ struct Model : PrefillDevice {
       HIP(hipMemset(conv_history, 0, 32 * history_size * sizeof(float)));
     device_history = false;
     pinned_decode = false;
+    live_slot = 0;
     position = proposed = accepted = 0;
     accepted_by_depth.fill(0);
     recent.fill(0);
     recent_at = recent_n = 0;
     auto_on = true;
     auto_decided = false;
+    if (engram)
+      engram->reset_suffix();
   }
   Triple triple(const std::string &key) {
     auto &x = vectors.at(key);
@@ -144,8 +167,6 @@ struct Model : PrefillDevice {
     auto p = params + layer;
     prepare_gdp<M><<<dim3(H * (1 + 2 * R), M), K>>>(output, hist, p, token);
     HIP(hipGetLastError());
-    save_gdp_history<M><<<dim3(Conv4::width / 256, 3), 256>>>(output, hist);
-    HIP(hipGetLastError());
     device_history = true;
     return finish_gdp<M>(base, layer);
   }
@@ -154,7 +175,8 @@ struct Model : PrefillDevice {
     auto p = params + layer;
     gdp_chunk<M><<<H * V / 8, 128>>>(token, state + layer * stride, input);
     HIP(hipGetLastError());
-    gdp_norm<<<M * H, V>>>(input, p);
+    gdp_norm<M><<<M * H, V>>>(input, p, output,
+                              conv_history + layer * history_size);
     HIP(hipGetLastError());
     return get(project_device<M>(base, {"wo"}, M * H * V, false));
   }
@@ -170,7 +192,8 @@ struct Model : PrefillDevice {
   }
 
   template <int M, bool batch>
-  Vec gdp(const std::string &base, const Vec &x, int layer) {
+  Vec gdp(const std::string &base, const Vec &x, int layer,
+          Input precomputed = {}) {
     if constexpr (batch)
       // Short prompts never enter the approximate path. Once a full
       // block has run, keep its device history through four-token tails.
@@ -179,7 +202,10 @@ struct Model : PrefillDevice {
         return batch_gdp<M>(base, x, layer);
     Vec storage;
     Input proj;
-    if constexpr (M == large) {
+    if (!precomputed.empty()) {
+      // Fused with the shortcut router in a single projection grid.
+      proj = precomputed;
+    } else if constexpr (M == large) {
       put(x);
       int n = project_device<M>(
           base, {"wq", "wk", "wv", "w_beta", "w_decay", "wo_gate"}, x.size(),
@@ -299,11 +325,17 @@ struct Model : PrefillDevice {
         HIP(hipMemcpyAsync(token, src, sizeof(t), hipMemcpyHostToDevice, 0));
       } else
         HIP(hipMemcpy(token, &t, sizeof(t), hipMemcpyHostToDevice));
-      auto s = state + layer * stride + m * state_size;
+      // Bank layout is [slot][layer]. A single decode row updates the live
+      // bank in place; Verify rows advance through the remaining four banks
+      // and accept later by moving the live index instead of copying.
+      int slot = (live_slot + m) % 5;
+      auto s = state + slot * state_size + layer * stride;
+      int next_slot = M == 1 ? slot : (slot + 1) % 5;
       // The QKV readback freed input. Keep all Verify rows there for
       // the output projection, without changing the per-row state slots.
       float *dst = pinned_decode ? input : output;
-      recurrent<<<H, 1024>>>(token, s, M == 1 ? s : s + state_size,
+      recurrent<<<H, 1024>>>(token, s,
+                             state + next_slot * state_size + layer * stride,
                              dst + m * H * V);
       HIP(hipGetLastError());
     }
@@ -420,6 +452,10 @@ struct Model : PrefillDevice {
     } else
       for (auto id : ids)
         wide.emplace_back(embed(id));
+    std::array<std::string_view, M> engram_pieces{};
+    if (engram)
+      for (int m = 0; m < M; ++m)
+        engram_pieces[size_t(m)] = engram_tokens(ids[size_t(m)]);
     // The shortcut reads the pre-attention residual. Its independent
     // streams can run through the mixer and the shared MLP.
     std::array<Ticket, M> tickets{};
@@ -434,6 +470,13 @@ struct Model : PrefillDevice {
       bool mixer = kind == 'M' || kind == '*';
       auto part = base + (mixer ? "attention" : "ffn");
       auto conn = part + "_connection.";
+      // Verify's four rows share one grouped expert pass: deduplicate experts
+      // across rows and reuse each decoded weight tile for up to four rows.
+      constexpr bool multi = batch || M == 4;
+      // Single-row decode and four-row Verify can also fuse the GDP input
+      // projection with the independent shortcut router projection.
+      constexpr bool pair = !batch && (M == 1 || M == 4);
+      bool fused = pair && kind == 'M' && pattern[i + 1] == 'E';
       Vec x, shortcuts;
       if constexpr (M == large) {
         auto read = [&](Vec &dst, Triple logits, Input gain) {
@@ -464,19 +507,36 @@ struct Model : PrefillDevice {
             auto shortcut = normalized(
                 wide[m], triple(base + "shortcut_moe_reader.read_logit"),
                 vectors.at(base + "shortcut_moe_pre_norm.weight"));
-            if constexpr (batch)
+            if (fused || multi)
               shortcuts.insert(shortcuts.end(), shortcut.begin(),
                                shortcut.end());
             else
               tickets[m] = submit(base, shortcut, m);
           }
         }
-      if constexpr (batch)
-        if (!shortcuts.empty())
-          submit_chunk<M>(base, std::move(shortcuts));
+      Vec fused_proj;
+      int split = 0;
+      if constexpr (pair)
+        if (fused)
+          fused_proj = project_pair<M>(
+              part + ".",
+              {"wq", "wk", "wv", "w_beta", "w_decay", "wo_gate"}, x, base,
+              {"gate", "routed_expert_down_proj"}, shortcuts, split);
+      if constexpr (multi) {
+        if (!shortcuts.empty()) {
+          if (fused)
+            submit_chunk_from<M>(base, Input(fused_proj).subspan(split));
+          else
+            submit_chunk<M>(base, std::move(shortcuts));
+        }
+      } else if (fused)
+        tickets[0] = submit_from(base, Input(fused_proj).subspan(split), 0);
       Vec y;
       if (kind == 'M') {
-        y = gdp<M, batch>(part + ".", x, g++);
+        if (fused)
+          y = gdp<M, batch>(part + ".", x, g++, Input(fused_proj).first(split));
+        else
+          y = gdp<M, batch>(part + ".", x, g++);
       } else if (kind == '*') {
         if constexpr (batch || M == 4)
           y = attention_chunk<M>(part + ".", x, a);
@@ -504,7 +564,7 @@ struct Model : PrefillDevice {
           y = gemv<M>(mlp + "w2", std::move(h));
         }
         if (kind == 'E') {
-          if constexpr (batch) {
+          if constexpr (multi) {
             auto r = collect_chunk<M>(base);
             for (int j = 0; j < M * D; j++)
               y[j] += r[j];
@@ -526,7 +586,21 @@ struct Model : PrefillDevice {
         parallel_rows(update);
       else
         update(0, M);
+      // Layer 1 mHC Stream 2 isolation. Skipped when --engram is absent.
+      if (engram && i == 1)
+        for (int m = 0; m < M; m++) {
+          std::array<std::span<float>, 3> streams{
+              wide[size_t(m)].streams[0], wide[size_t(m)].streams[1],
+              wide[size_t(m)].streams[2]};
+          engram->inject_with(
+              std::span<const std::string_view>(engram_pieces.data(),
+                                                size_t(m)),
+              streams);
+        }
     }
+    if (engram)
+      for (int m = 0; m < M; m++)
+        engram->append(engram_pieces[size_t(m)]);
     if constexpr (M == 1)
       ++position;
     std::array<int, M> result{};
@@ -556,11 +630,8 @@ struct Model : PrefillDevice {
         all.insert(all.end(), h.begin(), h.end());
     }
     if (logits) {
-      auto scores = gemv<M>("output", std::move(all));
-      for (int m = 0; m < M; m++) {
-        auto first = scores.begin() + m * 262144;
-        result[m] = std::max_element(first, first + 262144) - first;
-      }
+      auto best = head_argmax<M>(all);
+      std::copy_n(best.begin(), M, result.begin());
     }
     return result;
   }
@@ -655,15 +726,12 @@ struct Model : PrefillDevice {
       draft(hidden[m - 1], ids[m], position - 1 + m, true);
     hidden[0] = hidden[n - 1];
     history.swap(pending[n - 1]);
-    HIP(hipMemcpy(state, state + n * state_size, state_size * sizeof(float),
-                  hipMemcpyDeviceToDevice));
+    // The accepted row already lives in bank n; promote it by moving the
+    // logical index. Rejected candidate banks are reused by the next round.
+    live_slot = (live_slot + n) % 5;
     position += n;
   }
 };
-using Clock = std::chrono::steady_clock;
-double elapsed(Clock::time_point start) {
-  return std::chrono::duration<double>(Clock::now() - start).count();
-}
 // Expert access frequency per routed layer, as produced by --record-experts
 // and consumed by --expert-profile. The text form keeps the file reviewable
 // and independent of the machine that recorded it.
@@ -678,22 +746,149 @@ static std::vector<std::string> expert_layer_keys(const std::string &pattern,
     keys.push_back("mtp_layers.0.");
   return keys;
 }
-static ExpertSets load_expert_profile(const std::string &path,
-                                      const std::string &pattern, bool mtp,
-                                      int hot) {
+using ExpertHits = std::map<std::string, std::array<uint64_t, E>>;
+static ExpertHits read_expert_hits(const std::string &path) {
   std::ifstream in(path);
   require(bool(in));
   std::string magic;
   int version = 0;
   in >> magic >> version;
   require(magic == "uka-nano-expert-hits" && version == 1);
-  std::map<std::string, std::array<uint64_t, E>> hits;
+  ExpertHits hits;
   std::string key;
   while (in >> key) {
     auto &row = hits[key];
     for (int i = 0; i < E; ++i)
       require(bool(in >> row[i]));
   }
+  return hits;
+}
+using Clock = std::chrono::steady_clock;
+double elapsed(Clock::time_point start) {
+  return std::chrono::duration<double>(Clock::now() - start).count();
+}
+static std::string_view engram_piece(const void *context, int id) {
+  return static_cast<const Tekken *>(context)->piece(id);
+}
+// The EXL3-INT8 checkpoint has the same module layout, prompts and flags as
+// the MXFP4 build, so the one-shot generator drives it through the same
+// report format. Serving is not wired to this path.
+static int exl3_generate(const std::string &dir, int count,
+                         std::span<char *> prompts, bool repeat, bool mtp,
+                         bool auto_mtp, bool fixed, bool serial, int limit,
+                         const std::string &profile,
+                         const std::string &record,
+                         EngramSidecar *engram) {
+  auto start = Clock::now();
+  Exl3Checkpoint ck(dir);
+  ExpertHits hits;
+  if (!profile.empty())
+    hits = read_expert_hits(profile);
+  Exl3Model model(ck, mtp, limit, hits.empty() ? nullptr : &hits);
+  model.serial = serial;
+  Tekken t(dir + "/tekken.json");
+  if (engram)
+    model.attach_engram(engram, {&t, engram_piece});
+  model.gpu[0].sample();
+  std::cout << "max_seq=" << limit << " hot=" << model.hot
+            << " hot_total=" << model.hot_total;
+  if (hits.size())
+    std::cout << " expert_profile=" << profile;
+  std::cout << std::endl;
+  std::cout << "load_s=" << elapsed(start) << std::endl;
+  require(model.gpu[0].peak <= 31 * GiB);
+  if (record.size())
+    model.record_hits = true;
+  for (auto raw : prompts) {
+    std::string prompt = raw;
+    if (prompt == "-")
+      prompt.assign(std::istreambuf_iterator<char>(std::cin), {});
+    auto ids = t.chat(prompt);
+    require(ids.size() + count - 1 <= size_t(limit));
+    std::cout << "prompt_tokens=" << ids.size() << std::endl;
+    std::cout << "prompt=" << raw << " ids=";
+    for (int id : ids)
+      std::cout << id << ',';
+    std::cout << std::endl;
+    std::vector<int> first;
+    for (int run = 0; run <= repeat; run++) {
+      model.reset();
+      auto begin = Clock::now();
+      int next = model.prefill(ids);
+      auto prefill = elapsed(begin);
+      std::vector<int> out{next};
+      auto decoding = Clock::now();
+      while (int(out.size()) < count &&
+             (fixed || repeat || out.back() != Tekken::eos)) {
+        bool draft_rows = mtp && count - int(out.size()) >= 4 &&
+                          (!auto_mtp || model.want_mtp());
+        if (draft_rows)
+          model.verify(out, repeat || fixed);
+        else {
+          out.push_back(model.forward<1>({out.back()}, true)[0]);
+          ++model.plain;
+        }
+      }
+      auto decode = elapsed(decoding);
+      auto end = std::find(out.begin(), out.end(), Tekken::eos);
+      std::cout << "run=" << run << " ttft_s=" << prefill
+                << " prefill_tps=" << ids.size() / prefill << " decode_tps="
+                << (out.size() > 1 ? (out.size() - 1) / decode : 0)
+                << " accepted=" << model.accepted
+                << " proposed=" << model.proposed;
+      if (mtp)
+        std::cout << " accepted_by_depth=" << model.accepted_by_depth[0] << ','
+                  << model.accepted_by_depth[1] << ','
+                  << model.accepted_by_depth[2]
+                  << " rounds=" << model.rounds
+                  << " plain_steps=" << model.plain;
+      std::cout << " visible_tokens=" << (end - out.begin())
+                << " finish=" << (end == out.end() ? "length" : "eos")
+                << "\n"
+                << t.decode(std::span(out.begin(), end), true) << "\nids=";
+      for (int id : out)
+        std::cout << id << ',';
+      std::cout << std::endl;
+      if (!run)
+        first = out;
+      else {
+        require(first == out && int(out.size()) == count);
+        std::cout << "matched=" << count << std::endl;
+      }
+      for (auto &g : model.gpu) {
+        g.sample();
+        if (g.id == g.primary)
+          require(g.peak <= 31 * GiB);
+        std::cout << "device=" << g.id << " arena_GiB=" << double(g.total) / GiB
+                  << " sampled_used_peak_GiB=" << double(g.peak) / GiB
+                  << std::endl;
+      }
+      model.gpu[0].select();
+      model.current = 0;
+    }
+  }
+  if (record.size()) {
+    std::ofstream file(record);
+    require(bool(file));
+    file << "uka-nano-expert-hits 1\n";
+    for (auto &layer : expert_layer_keys(model.pattern, mtp)) {
+      file << layer;
+      auto it = model.hits.find(layer);
+      for (int i = 0; i < E; ++i)
+        file << ' ' << (it == model.hits.end() ? 0 : it->second[size_t(i)]);
+      file << '\n';
+    }
+    std::cout << "expert_profile=" << record << std::endl;
+  }
+  return 0;
+}
+// Expert access frequency per routed layer, as produced by --record-experts
+// and consumed by --expert-profile. The text form keeps the file reviewable
+// and independent of the machine that recorded it.
+static ExpertSets load_expert_profile(const std::string &path,
+                                      const std::string &pattern, bool mtp,
+                                      int hot) {
+  auto hits = read_expert_hits(path);
   ExpertSets sets;
   for (const auto &layer : expert_layer_keys(pattern, mtp)) {
     std::array<bool, E> set{};
@@ -715,37 +910,24 @@ static ExpertSets load_expert_profile(const std::string &path,
   }
   return sets;
 }
-// The published EXL3-INT8 checkpoint of Mistral5-Nano keeps the same module
-// layout but stores every projection as a 3.0-6.0 bpw trellis, so it has to be
-// recognised before the MXFP4 reader opens it. The format, the validator and
-// the placement planner for it live in exl3_checkpoint.hpp; this binary only
-// decodes MXFP4, so report the file and refuse instead of misparsing it.
-static void check_format(const std::string &dir) {
-  if (detect_format(dir) != Exl3Format::Exl3Int8)
-    return;
-  Exl3Checkpoint ck(dir, true);
-  Exl3Stats stats = ck.stats();
-  Exl3Sizes sizes = exl3_sizes(stats);
-  Exl3Plan plan = plan_exl3(sizes, 31 * GiB);
-  std::cerr << "EXL3-INT8 checkpoint: " << ck.tensors.size() << " tensors, "
-            << double(stats.total) / GiB << " GiB, "
-            << double(stats.routed) / GiB << " GiB routed, hot "
-            << plan.hot_experts() << "/" << sizes.groups * sizes.experts
-            << " experts on the R9700" << std::endl;
-  throw std::invalid_argument(
-      "EXL3-INT8 checkpoints are not decodable by this build yet");
-}
 int main(int argc, char **argv) try {
   if (argc < 3) {
     std::cerr << "usage: uka-nano-generate DIR COUNT PROMPT... "
                  "[--mtp|--no-mtp] [--repeat-check] [--serial-prefill] "
                  "[--fixed-count] [--max-seq N] [--mtp-auto] "
-                 "[--expert-profile=PATH] [--record-experts=PATH]\n"
+                 "[--expert-profile=PATH] [--record-experts=PATH] "
+                 "[--engram PATH --engram-adapter PATH] "
+                 "[--engram-tau F] [--engram-alpha F] [--engram-shuffled]\n"
                  "uka-nano --serve DIR [--port "
                  "N] [--max-seq N]\n";
     return 2;
   }
   int limit = dsa::top;
+  std::string engram_path, engram_adapter_path;
+  float engram_tau = 0.05f, engram_alpha = 0.80f;
+  bool engram_shuffled = false;
+  uint64_t engram_offset = 0;
+  uint32_t engram_rows = 0, engram_dim = 0;
   bool serving = std::string(argv[1]) == "--serve";
   int port = 18080;
   int dest = serving ? 3 : 2;
@@ -768,9 +950,22 @@ int main(int argc, char **argv) try {
   argc = dest;
   if (serving) {
     require(argc == 3);
-    check_format(argv[2]);
-    Tekken t(std::string(argv[2]) + "/tekken.json");
-    Checkpoint ck(argv[2]);
+    std::string dir = argv[2];
+    Tekken t(dir + "/tekken.json");
+    // The EXL3-INT8 checkpoint keeps its projections in the trellis format, so
+    // the server runs the trellis engine. Its short-context KV cache is
+    // dsa::top rows, so the served window is clamped to that.
+    if (detect_format(dir) == Exl3Format::Exl3Int8) {
+      int capacity = std::min(limit, dsa::top);
+      Exl3Checkpoint ck(dir);
+      Exl3Model model(ck, false, capacity);
+      model.gpu[0].sample();
+      std::cout << "max_seq=" << capacity << " hot=" << model.hot
+                << " peak_GiB=" << double(model.gpu[0].peak) / GiB << std::endl;
+      require(model.gpu[0].peak <= 31 * GiB);
+      return http::serve(model, t, port);
+    }
+    Checkpoint ck(dir);
     require(limit <= int(ck.cfg.context));
     Model model(ck, false, limit);
     model.gpu[0].sample();
@@ -784,8 +979,50 @@ int main(int argc, char **argv) try {
   bool repeat = false, mtp = false, serial = false, fixed = false,
        auto_mtp = false;
   std::string profile, record;
+  auto engram_pair = [](const std::string &s) {
+    return s == "--engram" || s == "--engram-adapter" ||
+           s == "--engram-tau" || s == "--engram-alpha" ||
+           s == "--engram-offset" || s == "--engram-rows" ||
+           s == "--engram-dim";
+  };
   while (argc > 3) {
     std::string option = argv[argc - 1];
+    // Two-token engram options put their value last, so the pair is consumed
+    // from the tail before the single-token option dispatch. At least one
+    // prompt must remain at argv[3..argc-3].
+    if (argc >= 6 && engram_pair(argv[argc - 2])) {
+      const std::string name = argv[argc - 2];
+      const std::string value = option;
+      if (name == "--engram")
+        engram_path = value;
+      else if (name == "--engram-adapter")
+        engram_adapter_path = value;
+      else {
+        size_t used = 0;
+        if (name == "--engram-tau" || name == "--engram-alpha") {
+          const float parsed = std::stof(value, &used);
+          require(used == value.size() && std::isfinite(parsed) &&
+                  parsed >= 0.f);
+          if (name == "--engram-tau")
+            engram_tau = parsed;
+          else
+            engram_alpha = parsed;
+        } else {
+          require(!value.empty() && value[0] != '-');
+          const unsigned long long parsed = std::stoull(value, &used);
+          require(used == value.size());
+          require(name == "--engram-offset" || parsed <= 0xffffffffull);
+          if (name == "--engram-offset")
+            engram_offset = uint64_t(parsed);
+          else if (name == "--engram-rows")
+            engram_rows = uint32_t(parsed);
+          else
+            engram_dim = uint32_t(parsed);
+        }
+      }
+      argc -= 2;
+      continue;
+    }
     if (option == "--repeat-check")
       repeat = true;
     else if (option == "--serial-prefill")
@@ -802,13 +1039,45 @@ int main(int argc, char **argv) try {
       mtp = true;
     else if (option == "--no-mtp")
       mtp = false;
+    else if (option == "--engram-shuffled")
+      engram_shuffled = true;
     else
       break;
     --argc;
   }
   require(count > 0 && count <= limit && argc > 3);
+  require(engram_path.empty() || !mtp);
+  std::unique_ptr<EngramSidecar> engram;
+  if (!engram_path.empty()) {
+    require(!engram_adapter_path.empty());
+    auto adapter = EngramAdapter::load(engram_adapter_path);
+    const uint32_t dim = engram_dim ? engram_dim : adapter.donor_dim;
+    uint32_t rows = engram_rows;
+    if (rows == 0) {
+      struct stat st {};
+      require(::stat(engram_path.c_str(), &st) == 0 && st.st_size >= 0);
+      const uint64_t file_size = uint64_t(st.st_size);
+      require(engram_offset <= file_size &&
+              dim % uint32_t(engram_block) == 0);
+      const size_t row_bytes =
+          size_t(dim / uint32_t(engram_block)) * engram_block_bytes;
+      require(row_bytes > 0 && (file_size - engram_offset) % row_bytes == 0);
+      const uint64_t inferred = (file_size - engram_offset) / row_bytes;
+      require(inferred > 0 && inferred <= 0xffffffffull);
+      rows = uint32_t(inferred);
+    }
+    EngramTableConfig table_config{engram_path, engram_offset, rows, dim,
+                                   engram_shuffled};
+    engram = std::make_unique<EngramSidecar>(
+        EngramTable(table_config), std::move(adapter),
+        EngramOptions{engram_tau, engram_alpha, engram_shuffled});
+  }
   auto start = Clock::now();
-  check_format(argv[1]);
+  if (detect_format(argv[1]) == Exl3Format::Exl3Int8) {
+    return exl3_generate(argv[1], count, std::span<char *>(argv + 3, argc - 3),
+                         repeat, mtp, auto_mtp, fixed, serial, limit, profile,
+                         record, engram.get());
+  }
   Tekken t(std::string(argv[1]) + "/tekken.json");
   Checkpoint ck(argv[1], mtp);
   require(!mtp || !ck.cfg.draft_fp8);
@@ -818,6 +1087,8 @@ int main(int argc, char **argv) try {
     placement = load_expert_profile(profile, ck.cfg.pattern, mtp,
                                     LongCache::slots(limit));
   Model model(ck, mtp, limit, placement.empty() ? nullptr : &placement);
+  if (engram)
+    model.attach_engram(engram.get(), {&t, engram_piece});
   if (record.size())
     model.record_hits = true;
   std::cout << "max_seq=" << limit << " hot=" << model.hot;

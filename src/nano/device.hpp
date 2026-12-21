@@ -1,5 +1,6 @@
 #pragma once
 #include "checkpoint.hpp"
+#include "head_screen.hpp"
 #include "kernels.hpp"
 #include <iostream>
 
@@ -47,28 +48,39 @@ __global__ void matvec(const byte *w, const float *scales, const float *input,
 struct Segment {
   const byte *w;
   const float *scales;
-  int blocks, offset;
+  int blocks, rows, offset;
+  // Activation this segment reads. Decode packs independent projections into
+  // one grid, so each segment may point at its own staging region and carry
+  // its own input width.
+  const float *input;
+  int cols;
 };
-template <bool mx>
-__global__ void matvec_segments(const Segment *segments,
-                                const float *input, float *output, int cols) {
+template <bool mx, int M = 1>
+__global__ void matvec_segments(const Segment *segments, float *output) {
   int block = blockIdx.x, segment = 0;
   while (block >= segments[segment].blocks)
     block -= segments[segment++].blocks;
   int row = block * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
   const byte *w = segments[segment].w;
+  const float *src = segments[segment].input;
   float *out = output + segments[segment].offset;
-  float a = 0;
+  int rows = segments[segment].rows, cols = segments[segment].cols;
+  float a[M] = {};
 #pragma unroll 8
   for (int j = lane; j < cols; j += 32) {
     int i = row * cols + j;
     float v = mx ? e4(w[i]) * segments[segment].scales[i / 32]
                  : expand(reinterpret_cast<const BF *>(w)[i]);
-    a += v * input[j];
+#pragma unroll
+    for (int m = 0; m < M; m++)
+      a[m] += v * src[m * cols + j];
   }
-  float v = sum32(a);
-  if (!lane)
-    out[row] = v;
+#pragma unroll
+  for (int m = 0; m < M; m++) {
+    float v = sum32(a[m]);
+    if (!lane)
+      out[m * rows + row] = v;
+  }
 }
 // Keep the scalar lane-to-K assignment for projections that affect
 // routing. One wave accumulates four output channels for eight tokens.
@@ -292,6 +304,10 @@ struct Matrix {
   byte *ptr;
   int rows, cols;
   const float *scales = nullptr;
+  // scale_mode 1: expert exponents packed two bits per group.
+  // scale_mode 2: striped FP8 weight, scale_mode 3: the same weight in the
+  // row-major layout the WMMA prefills read.
+  int scale_mode = 0;
 };
 struct Device {
   static constexpr int chunk = 16;
@@ -334,13 +350,59 @@ struct Device {
     put(x);
     return get(project_device<M>(base, names, x.size(), mx));
   }
+  // Fuse two independent BF16 projections that read different activations
+  // into one grid and one host round trip. Used for the GDP scan input and the
+  // shortcut router, which both depend only on the layer input.
+  template <int M>
+  Vec project_pair(const std::string &baseA,
+                   std::initializer_list<const char *> namesA, const Vec &xA,
+                   const std::string &baseB,
+                   std::initializer_list<const char *> namesB, const Vec &xB,
+                   int &split) {
+    int nA = int(xA.size()), nB = int(xB.size());
+    int colsA = nA / M, colsB = nB / M;
+    require(colsA * M == nA && colsB * M == nB);
+    require(nA + nB <= input_size &&
+            int(namesA.size()) + int(namesB.size()) <= 8);
+    finite(xA);
+    finite(xB);
+    std::copy(xA.begin(), xA.end(), upload);
+    std::copy(xB.begin(), xB.end(), upload + nA);
+    HIP(hipMemcpyAsync(input, upload, (nA + nB) * sizeof(float),
+                       hipMemcpyHostToDevice, 0));
+    Segment segments[8];
+    int tail = 0, rows = 0;
+    auto add = [&](const std::string &base,
+                   std::initializer_list<const char *> names,
+                   const float *src, int cols) {
+      for (auto suffix : names) {
+        auto &w = matrices.at(base + suffix + ".weight");
+        require(w.cols == cols && !w.scales && w.rows % 8 == 0);
+        segments[tail++] = {w.ptr, nullptr, w.rows / 8, w.rows, rows, src,
+                            cols};
+        rows += M * w.rows;
+      }
+    };
+    add(baseA, namesA, input, colsA);
+    split = rows;
+    add(baseB, namesB, input + nA, colsB);
+    require(rows <= output_size);
+    auto &staging = segment_staging[segment_next++ % 8];
+    std::copy_n(segments, tail, staging);
+    HIP(hipMemcpyAsync(segment_device, staging, tail * sizeof(Segment),
+                       hipMemcpyHostToDevice, 0));
+    matvec_segments<false, M>
+        <<<rows / 8 / M, 256>>>(segment_device, output);
+    HIP(hipGetLastError());
+    return get(rows);
+  }
   // Take the layout from the stored matrix so callers do not repeat it.
   template <int M>
   int project_device(const std::string &base,
                      std::initializer_list<const char *> names, size_t count) {
-    return project_device<M>(
-        base, names, count,
-        bool(matrices.at(base + *names.begin() + ".weight").scales));
+    auto &first = matrices.at(base + *names.begin() + ".weight");
+    return project_device<M>(base, names, count,
+                             bool(first.scales) || first.scale_mode == 2);
   }
   template <int M>
   int project_device(const std::string &base,
@@ -356,12 +418,14 @@ struct Device {
       for (auto suffix : names) {
         auto &w = matrices.at(base + suffix + ".weight");
         if (w.rows % 8 || w.rows == 4 || w.cols != int(count) ||
-            bool(w.scales) != mx || (tail && w.cols != cols) || tail == 8) {
+            bool(w.scales) != mx || w.scale_mode >= 2 ||
+            (tail && w.cols != cols) || tail == 8) {
           uniform = false;
           break;
         }
         cols = w.cols;
-        segments[tail++] = {w.ptr, w.scales, w.rows / 8, rows};
+        segments[tail++] = {w.ptr, w.scales, w.rows / 8, w.rows, rows, input,
+                            cols};
         rows += w.rows;
       }
       if (uniform && tail > 1 && rows <= output_size) {
@@ -372,20 +436,41 @@ struct Device {
         HIP(hipMemcpyAsync(segment_device, staging, tail * sizeof(Segment),
                            hipMemcpyHostToDevice, 0));
         if (mx)
-          matvec_segments<true><<<rows / 8, 256>>>(segment_device, input, output,
-                                                   cols);
+          matvec_segments<true><<<rows / 8, 256>>>(segment_device, output);
         else
-          matvec_segments<false><<<rows / 8, 256>>>(segment_device, input, output,
-                                                    cols);
+          matvec_segments<false><<<rows / 8, 256>>>(segment_device, output);
         HIP(hipGetLastError());
         return rows;
       }
     }
     for (auto suffix : names) {
       auto &w = matrices.at(base + suffix + ".weight");
-      require(M * w.cols == int(count) && bool(w.scales) == mx &&
+      require(M * w.cols == int(count) &&
+              (bool(w.scales) || w.scale_mode == 2) == mx &&
               (w.rows % 8 == 0 || w.rows == 4) &&
               offset + M * w.rows <= output_size);
+      if (w.scale_mode >= 2) {
+        size_t n = size_t(w.rows) * w.cols;
+        if constexpr (M <= 8) {
+          if (w.scale_mode == 3) {
+            stripe_tile<<<n / 512, 128>>>(w.ptr, false);
+            HIP(hipGetLastError());
+            w.scale_mode = 2;
+          }
+          matvec_striped<M><<<(w.rows + 3) / 4, 128>>>(
+              w.ptr, w.scales, input, output + offset, w.rows, w.cols);
+          HIP(hipGetLastError());
+          offset += M * w.rows;
+          continue;
+        }
+        // Prefill keeps reading the row-major bytes, so flip the layout once
+        // instead of carrying a second copy.
+        if (w.scale_mode == 2) {
+          stripe_tile<<<n / 512, 128>>>(w.ptr, true);
+          HIP(hipGetLastError());
+          w.scale_mode = 3;
+        }
+      }
       // Only full Plain prefill blocks reach this path on the primary GPU.
       if constexpr (M % 16 == 0) {
         // Keep the scalar reduction order for router logits, the indexer
@@ -550,19 +635,83 @@ struct Device {
       auto scaleKey = key.substr(0, key.rfind('.')) + ".qscale_weight";
       bool mx = ck.weights.contains(scaleKey);
       auto &m = matrices[key];
-      m = {g.alloc(mx ? w.bytes / 2 : w.bytes), w.shape[0], w.shape[1]};
+      m.rows = w.shape[0];
+      m.cols = w.shape[1];
       if (w.expert >= 0) {
         buf.resize(w.bytes);
         ck.read(w, buf.data());
+        size_t bytes = w.bytes;
         if (key.ends_with(".weight")) {
           if (key.ends_with("w1.weight"))
             stripe<4>(buf);
           else
             stripe<16>(buf);
-        } else
+        } else {
           require(std::find(buf.begin(), buf.end(), 255) == buf.end());
-        HIP(hipMemcpy(m.ptr, buf.data(), w.bytes, hipMemcpyHostToDevice));
+          int rows = w.shape[0], groups = w.shape[1];
+          bool packable = !getenv("UKA_NANO_NO_SCALE_PACK");
+          for (int r = 0; r < rows && packable; r++) {
+            auto row = buf.data() + size_t(r) * groups;
+            int lo = 255, hi = 0;
+            for (int c = 0; c < groups; c++) {
+              lo = std::min(lo, int(row[c]));
+              hi = std::max(hi, int(row[c]));
+            }
+            packable = hi - lo <= 3;
+          }
+          if (packable) {
+            int record = 1 + groups / 4;
+            std::vector<byte> packed(size_t(rows) * record);
+            for (int r = 0; r < rows; r++) {
+              auto row = buf.data() + size_t(r) * groups;
+              auto dst = packed.data() + size_t(r) * record;
+              byte lo = 255;
+              for (int c = 0; c < groups; c++)
+                lo = std::min(lo, row[c]);
+              dst[0] = lo;
+              for (int c = 0; c < groups; c++)
+                dst[1 + c / 4] |= byte((row[c] - lo) << (2 * (c & 3)));
+            }
+            for (int r = 0; r < rows; r++) {
+              auto row = buf.data() + size_t(r) * groups;
+              auto dst = packed.data() + size_t(r) * record;
+              for (int c = 0; c < groups; c++)
+                require(dst[0] + ((dst[1 + c / 4] >> (2 * (c & 3))) & 3) ==
+                        row[c]);
+            }
+            buf.swap(packed);
+            bytes = buf.size();
+            m.scale_mode = 1;
+          }
+        }
+        m.ptr = g.alloc(bytes);
+        HIP(hipMemcpy(m.ptr, buf.data(), bytes, hipMemcpyHostToDevice));
+      } else if (mx && m.cols % 512 == 0 &&
+                 (size_t(m.rows) * m.cols) % 512 == 0 &&
+                 !getenv("UKA_NANO_NO_STRIPE")) {
+        // Lane-owned 16-byte packs: a decode wave then reads 512 bytes per
+        // instruction instead of 32. The FP8 code and the scale are the values
+        // pack8 and the float scale produce, so the result does not change.
+        auto &scale = ck.weights.at(scaleKey);
+        Vec scales(scale.bytes / 4);
+        ck.read(scale, scales.data());
+        for (float v : scales)
+          require(v > 0 && std::isfinite(v));
+        auto p = (float *)g.alloc(scale.bytes);
+        m.scales = p;
+        HIP(hipMemcpy(p, scales.data(), scale.bytes, hipMemcpyHostToDevice));
+        std::vector<BF> raw(w.bytes / 2);
+        ck.read(w, raw.data());
+        std::vector<byte> codes(raw.size());
+        for (size_t i = 0; i < codes.size(); i++)
+          codes[i] = encode8(expand(raw[i]) / scales[i / 32]);
+        std::vector<BF>().swap(raw);
+        stripe<16>(codes);
+        m.ptr = g.alloc(codes.size());
+        m.scale_mode = 2;
+        HIP(hipMemcpy(m.ptr, codes.data(), codes.size(), hipMemcpyHostToDevice));
       } else {
+        m.ptr = g.alloc(mx ? w.bytes / 2 : w.bytes);
         auto &in = ck.files[w.shard];
         in.seekg(w.pos);
         for (size_t i = 0; i < w.bytes;) {
@@ -591,6 +740,107 @@ struct Device {
     }
     gpu[0].select();
     HIP(hipDeviceSynchronize());
+    if (!getenv("UKA_NANO_NO_HEAD_SCREEN"))
+      build_head_screen();
+  }
+  // 8-bit copy of the output head plus the buffers the screen reduces into.
+  struct HeadScreen {
+    static constexpr int cap = 4096;
+    bool enabled = false;
+    byte *packed = nullptr;
+    BF *scale = nullptr;
+    HeadRow *rows = nullptr;
+    float *scores = nullptr;
+    int *lower = nullptr;
+    int *list = nullptr, *count = nullptr, *best = nullptr;
+    int *staging = nullptr;
+  };
+  HeadScreen head;
+  void build_head_screen() {
+    auto &m = matrices.at("output.weight");
+    require(!m.scales && m.cols % 32 == 0 && m.rows % 8 == 0);
+    gpu[0].select();
+    head.packed = (byte *)gpu[0].alloc(size_t(m.rows) * m.cols);
+    head.scale = (BF *)gpu[0].alloc(size_t(m.rows) * (m.cols / 32) * sizeof(BF));
+    head.rows = (HeadRow *)gpu[0].alloc(size_t(m.rows) * sizeof(HeadRow));
+    head.scores = (float *)gpu[0].alloc(4 * size_t(m.rows) * sizeof(float));
+    head.lower = (int *)gpu[0].alloc(4 * sizeof(int));
+    head.list = (int *)gpu[0].alloc(HeadScreen::cap * sizeof(int));
+    head.count = (int *)gpu[0].alloc(sizeof(int));
+    head.best = (int *)gpu[0].alloc(4 * sizeof(int));
+    HIP(hipHostMalloc(&head.staging, 8 * sizeof(int)));
+    head_quantize<<<m.rows / 8, 256>>>((const BF *)m.ptr, head.packed,
+                                       head.scale, head.rows, m.cols);
+    HIP(hipGetLastError());
+    HIP(hipDeviceSynchronize());
+    head.enabled = true;
+  }
+  // Two-stage screened top-1 of the output head. Falls back to the full read
+  // when a row count beyond the survivor cap is selected, which the bound
+  // makes rare but never allows a wrong answer.
+  template <int M> std::array<int, M> head_argmax_full(const Vec &x) {
+    auto &m = matrices.at("output.weight");
+    auto scores = gemv<M>("output", Vec(x));
+    std::array<int, M> out{};
+    for (int i = 0; i < M; i++) {
+      auto first = scores.begin() + i * m.rows;
+      out[i] = int(std::max_element(first, first + m.rows) - first);
+    }
+    return out;
+  }
+  // The screen only pays off for the small decode batches; a prefill batch
+  // reads the whole head once anyway, so it keeps the plain GEMV and none of
+  // the screen kernels are instantiated for it.
+  template <int M> std::array<int, M> head_argmax(const Vec &x) {
+    if constexpr (M > 4)
+      return head_argmax_full<M>(x);
+    else if (head.enabled)
+      return head_argmax_screen<M>(x);
+    else
+      return head_argmax_full<M>(x);
+  }
+  template <int M> std::array<int, M> head_argmax_screen(const Vec &x) {
+    auto &m = matrices.at("output.weight");
+    HeadNorm norm{};
+    for (int i = 0; i < M; i++) {
+      double sum = 0;
+      float peak = 0;
+      for (int j = 0; j < m.cols; j++) {
+        float v = x[size_t(i) * m.cols + j];
+        sum += double(v) * v;
+        peak = fmaxf(peak, fabsf(v));
+      }
+      norm.l2[i] = float(std::sqrt(sum));
+      norm.inf[i] = peak;
+    }
+    put(x);
+    head_screen<M><<<m.rows / 8, 256>>>(head.packed, head.scale, input,
+                                        head.scores, m.cols);
+    HIP(hipGetLastError());
+    head_reset<M><<<1, 32>>>(head.lower);
+    head_lower<M><<<64, 256>>>(head.scores, head.rows, m.rows, norm,
+                               head.lower);
+    HIP(hipMemsetAsync(head.count, 0, sizeof(int), 0));
+    head_select<M><<<64, 256>>>(head.scores, head.rows, m.rows, norm,
+                                head.lower, head.list, head.count,
+                                HeadScreen::cap);
+    head_exact<M><<<HeadScreen::cap / 8, 256>>>(
+        (const BF *)m.ptr, head.list, head.count, input, head.scores, m.cols,
+        HeadScreen::cap);
+    HIP(hipGetLastError());
+    head_best<M><<<M, 256>>>(head.scores, head.list, head.count, head.best,
+                             HeadScreen::cap);
+    HIP(hipGetLastError());
+    HIP(hipMemcpyAsync(head.staging, head.count, sizeof(int),
+                       hipMemcpyDeviceToHost, 0));
+    HIP(hipMemcpyAsync(head.staging + 1, head.best, M * sizeof(int),
+                       hipMemcpyDeviceToHost, 0));
+    HIP(hipStreamSynchronize(0));
+    if (head.staging[0] > HeadScreen::cap)
+      return head_argmax_full<M>(x);
+    std::array<int, M> out{};
+    std::copy_n(head.staging + 1, M, out.begin());
+    return out;
   }
   template <int M = 1> Vec gemv(const std::string &key, Vec x) {
     auto &m = matrices.at(key + ".weight");
@@ -600,8 +850,12 @@ struct Device {
   ExpertBatch::Entry expert_entry(const std::string &base, int id) const {
     auto prefix = base + "experts." + std::to_string(id) + ".";
     auto ptr = [&](const char *key) { return matrices.at(prefix + key).ptr; };
+    auto mode = [&](const char *key) {
+      return matrices.at(prefix + key).scale_mode;
+    };
     return {ptr("w1.weight"), ptr("w1.weight_scale"), ptr("w2.weight"),
-            ptr("w2.weight_scale"), 0};
+            ptr("w2.weight_scale"), 0, mode("w1.weight_scale"),
+            mode("w2.weight_scale")};
   }
   void cache_experts(const std::string &base) {
     auto &entries = expert_addresses[base];
@@ -612,14 +866,17 @@ struct Device {
   Ticket submit(const std::string &base, const Vec &shortcut, int slot) {
     auto projections =
         project(base, {"gate", "routed_expert_down_proj"}, shortcut);
+    return submit_from(base, projections, slot);
+  }
+  Ticket submit_from(const std::string &base, Input projections, int slot) {
     auto choices =
-        route(Input(projections).first(E), vectors.at(base + "router_biases"));
+        route(projections.first(E), vectors.at(base + "router_biases"));
     if (record_hits) {
       auto &hits = expert_hits[base];
       for (int j = 0; j < A; j++)
         ++hits[choices[j].id];
     }
-    auto z = Input(projections).subspan(E, L);
+    auto z = projections.subspan(E, L);
     Ticket ticket{choices};
     const auto *cached =
         pinned_decode ? expert_addresses.at(base).data() : nullptr;
