@@ -1,6 +1,8 @@
+#include "gdp_prefill.hpp"
 #include "long_mqa.hpp"
 #include "prefill.hpp"
 #include "serve.hpp"
+#include <cstring>
 
 struct Model : PrefillDevice {
   std::string pattern;
@@ -13,37 +15,145 @@ struct Model : PrefillDevice {
   std::array<Vec, 4> hidden;
   bool mtp;
   int proposed = 0, accepted = 0;
+  std::array<int, 3> accepted_by_depth{};
   Token *token;
+  GdpParams *params = nullptr;
+  float *conv_history = nullptr;
+  static constexpr size_t history_size = 3 * Conv4::width;
+  bool device_history = false;
+  bool bulk_prompt = false;
+  Token *prepared_rows = nullptr;
+  ~Model() {
+    if (prepared_rows)
+      HIP(hipHostFree(prepared_rows));
+  }
+  // Preserve the original reductions in the first half, before small
+  // activation differences can propagate through many top-k decisions.
+  static constexpr int fast_start = 36;
+  int host_layers;
   int position = 0;
   LongCache sparse{};
   int limit;
   explicit Model(Checkpoint &ck, bool enabled, int capacity)
-      : PrefillDevice(ck, enabled, LongCache::slots(capacity)),
+      : PrefillDevice(ck, enabled, LongCache::slots(capacity),
+                      capacity >= large),
         pattern(ck.cfg.pattern), mtp(enabled), limit(capacity) {
+    host_layers =
+        std::count(pattern.begin(), pattern.begin() + fast_start, 'M');
     state = (float *)gpu[0].alloc(state_size * (mtp ? 5 : 1) * 4);
     if (limit > dsa::top)
       sparse.init(gpu[0], limit);
     else
       cache = (float *)gpu[0].alloc((8 + mtp) * dsa::top * 512 * 4);
-    token = (Token *)gpu[0].alloc(chunk * sizeof(Token));
+    token = (Token *)gpu[0].alloc((!mtp && limit >= large ? large : chunk) *
+                                  sizeof(Token));
+    for (int i = 1; i < 72; ++i)
+      if (pattern[i] == 'E')
+        cache_experts("layers." + std::to_string(i - 1) + ".");
+    if (mtp)
+      cache_experts("mtp_layers.0.");
+    if (!mtp) {
+      if (limit >= large)
+        HIP(hipHostMalloc(&prepared_rows, large * sizeof(Token)));
+      params = (GdpParams *)gpu[0].alloc(32 * sizeof(GdpParams));
+      conv_history = (float *)gpu[0].alloc(32 * history_size * sizeof(float));
+      int layer = 0;
+      for (int i = 0; i < 72; ++i) {
+        if (pattern[i] != 'M')
+          continue;
+        auto base = "layers." + std::to_string(i) + ".attention.";
+        GdpParams p;
+        auto copy = [&](std::string name, float *dst, size_t n) {
+          const auto &v = vectors.at(base + name);
+          require(v.size() == n);
+          std::copy(v.begin(), v.end(), dst);
+        };
+        copy("q_conv1d.weight", p.taps, 4 * D);
+        copy("k_conv1d.weight", p.taps + 4 * D, 4 * R * D);
+        copy("v_conv1d.weight", p.taps + 4 * D * (1 + R), 4 * R * H * V);
+        copy("decay.A_log", p.log_a, H);
+        copy("decay.dt_bias", p.bias, H);
+        copy("o_norm.weight", p.gain, H * V);
+        require(layer < 32);
+        HIP(hipMemcpy(params + layer++, &p, sizeof(p), hipMemcpyHostToDevice));
+      }
+      require(layer == 32);
+    }
     require(gpu[0].total <= 31 * GiB);
   }
   void reset() {
     HIP(hipMemset(state, 0, 32 * H * V * K * 4));
     for (auto &c : history)
       std::fill(c.history.begin(), c.history.end(), 0);
+    if (conv_history)
+      HIP(hipMemset(conv_history, 0, 32 * history_size * sizeof(float)));
+    device_history = false;
+    pinned_decode = false;
     position = proposed = accepted = 0;
+    accepted_by_depth.fill(0);
   }
   Triple triple(const std::string &key) {
     auto &x = vectors.at(key);
     return {x[0], x[1], x[2]};
   }
-  // Upload each block once for the six GDP projections. The output layout
-  // is projection-major, then position-major within each projection.
+  template <int M>
+  Vec batch_gdp(const std::string &base, const Vec &x, int layer) {
+    put(x);
+    project_device<M>(base, {"wq", "wk", "wv", "w_beta", "w_decay", "wo_gate"},
+                      x.size(), false);
+    auto hist = conv_history + layer * history_size;
+    auto p = params + layer;
+    prepare_gdp<M><<<dim3(H * (1 + 2 * R), M), K>>>(output, hist, p, token);
+    HIP(hipGetLastError());
+    save_gdp_history<M><<<dim3(Conv4::width / 256, 3), 256>>>(output, hist);
+    HIP(hipGetLastError());
+    device_history = true;
+    return finish_gdp<M>(base, layer);
+  }
+
+  template <int M> Vec finish_gdp(const std::string &base, int layer) {
+    auto p = params + layer;
+    gdp_chunk<M><<<H * V / 8, 128>>>(token, state + layer * stride, input);
+    HIP(hipGetLastError());
+    gdp_norm<<<M * H, V>>>(input, p);
+    HIP(hipGetLastError());
+    return get(project_device<M>(base, {"wo"}, M * H * V, false));
+  }
+
+  // Transfer the causal tail once when handing off to scalar prefill/decode.
+  void restore_history() {
+    if (!device_history)
+      return;
+    for (int i = host_layers; i < 32; ++i)
+      HIP(hipMemcpy(history[i].history.data(), conv_history + i * history_size,
+                    history_size * sizeof(float), hipMemcpyDeviceToHost));
+    device_history = false;
+  }
+
   template <int M, bool batch>
   Vec gdp(const std::string &base, const Vec &x, int layer) {
-    auto proj =
-        project<M>(base, {"wq", "wk", "wv", "w_beta", "w_decay", "wo_gate"}, x);
+    if constexpr (batch)
+      // Short prompts never enter the approximate path. Once a full
+      // block has run, keep its device history through four-token tails.
+      if (!bulk_prompt && layer >= host_layers &&
+          (M == chunk || device_history))
+        return batch_gdp<M>(base, x, layer);
+    Vec storage;
+    Input proj;
+    if constexpr (M == large) {
+      put(x);
+      int n = project_device<M>(
+          base, {"wq", "wk", "wv", "w_beta", "w_decay", "wo_gate"}, x.size(),
+          false);
+      HIP(hipMemcpyAsync(download, output, n * sizeof(float),
+                         hipMemcpyDeviceToHost, 0));
+      HIP(hipStreamSynchronize(0));
+      proj = Input(download, n);
+    } else {
+      storage = project<M>(
+          base, {"wq", "wk", "wv", "w_beta", "w_decay", "wo_gate"}, x);
+      proj = storage;
+    }
     auto &taps = filters[layer];
     if (taps.empty()) {
       taps.reserve(4 * Conv4::width);
@@ -52,8 +162,55 @@ struct Model : PrefillDevice {
         taps.insert(taps.end(), w.begin(), w.end());
       }
     }
+    if constexpr (M == large) {
+      // Seed each independent interval with its preceding three rows.
+      // State updates still execute in causal order on the device.
+      auto &log_a = vectors.at(base + "decay.A_log");
+      auto &bias = vectors.at(base + "decay.dt_bias");
+      auto gather = [&](int m, float *dst) {
+        int start = 0;
+        for (int n : {D, R * D, R * H * V}) {
+          std::copy_n(proj.data() + M * start + m * n, n, dst + start);
+          start += n;
+        }
+      };
+      parallel_rows([&](int first, int last) {
+        Conv4 conv;
+        if (!first)
+          conv = history[layer];
+        else
+          for (int j = 0; j < 3; ++j)
+            gather(first - 3 + j, conv.history.data() + j * Conv4::width);
+        Vec projected(Conv4::width);
+        for (int m = first; m < last; ++m) {
+          gather(m, projected.data());
+          finite(projected);
+          auto mixed = conv.step(projected, taps);
+          auto &t = prepared_rows[m];
+          std::copy_n(mixed.data(), D, t.q);
+          auto beta = proj.data() + M * Conv4::width;
+          auto decay = beta + M * H * R;
+          auto gate = decay + M * H;
+          for (int j = 0; j < R * H; ++j) {
+            int dst = j % R * H + j / R;
+            std::copy_n(mixed.data() + D + j * K, K, t.k + dst * K);
+            std::copy_n(mixed.data() + D * (1 + R) + j * V, V, t.v + dst * V);
+            t.beta[dst] = beta[m * H * R + j];
+          }
+          std::copy_n(decay + m * H, H, t.decay);
+          std::copy_n(gate + m * H * V, H * V, t.gate);
+          t.prepare(log_a, bias);
+        }
+      });
+      for (int j = 0; j < 3; ++j)
+        gather(M - 3 + j, history[layer].history.data() + j * Conv4::width);
+      HIP(hipMemcpyAsync(token, prepared_rows, M * sizeof(Token),
+                         hipMemcpyHostToDevice, 0));
+      return finish_gdp<M>(base, layer);
+    }
     Vec y(M * H * V);
     std::vector<Token> prepared(batch ? M : 0);
+
     for (int m = 0; m < M; m++) {
       int start = 0;
       auto take = [&](int n) {
@@ -92,21 +249,33 @@ struct Model : PrefillDevice {
         prepared[m] = t;
         continue;
       }
-      HIP(hipMemcpy(token, &t, sizeof(t), hipMemcpyHostToDevice));
+      // project() has synchronized the default stream. Its pinned upload
+      // buffer is free until the readback immediately below completes.
+      // Each position needs its own host slot until the async copy finishes.
+      // The device slot is reused in stream order after each recurrent op.
+      if (pinned_decode) {
+        static_assert(batch ||
+                      M * sizeof(Token) <= input_capacity * sizeof(float));
+        auto src = reinterpret_cast<std::byte *>(upload) + m * sizeof(Token);
+        std::memcpy(src, &t, sizeof(t));
+        HIP(hipMemcpyAsync(token, src, sizeof(t), hipMemcpyHostToDevice, 0));
+      } else
+        HIP(hipMemcpy(token, &t, sizeof(t), hipMemcpyHostToDevice));
       auto s = state + layer * stride + m * state_size;
+      // The QKV readback freed input. Keep all Verify rows there for
+      // the output projection, without changing the per-row state slots.
+      float *dst = pinned_decode ? input : output;
       recurrent<<<H, 1024>>>(token, s, M == 1 ? s : s + state_size,
-                             output + m * H * V);
+                             dst + m * H * V);
       HIP(hipGetLastError());
     }
     if constexpr (batch) {
       HIP(hipMemcpy(token, prepared.data(), M * sizeof(Token),
                     hipMemcpyHostToDevice));
-      auto s = state + layer * stride;
-      for (int m = 0; m < M; m++) {
-        recurrent<<<H, 1024>>>(token + m, s, s, output + m * H * V);
-        HIP(hipGetLastError());
-      }
+      return finish_gdp<M>(base, layer);
     }
+    if (pinned_decode)
+      return get(project_device<M>(base, {"wo"}, M * H * V, false));
     HIP(hipMemcpy(y.data(), output, y.size() * 4, hipMemcpyDeviceToHost));
     return gemv<M>(base + "wo", std::move(y));
   }
@@ -128,8 +297,22 @@ struct Model : PrefillDevice {
   }
   template <int M>
   Vec attention_chunk(const std::string &base, const Vec &x, int layer) {
-    if (limit > dsa::top)
-      return sparse.attend<M>(*this, base, x, layer, position, limit);
+    if (limit > dsa::top) {
+      if constexpr (M <= chunk)
+        return sparse.attend<M>(*this, base, x, layer, position, limit);
+      else {
+        // Bound the selected KV workspace independently of the GEMM batch.
+        Vec result;
+        result.reserve(M * D);
+        for (int m = 0; m < M; m += chunk) {
+          Vec part(x.begin() + m * D, x.begin() + (m + chunk) * D);
+          auto y = sparse.attend<chunk>(*this, base, part, layer, position + m,
+                                        limit);
+          result.insert(result.end(), y.begin(), y.end());
+        }
+        return result;
+      }
+    }
     auto qkv = project<M>(base, {"wq", "wk", "wv"}, x, true);
     Vec k(M * 512);
     for (int m = 0; m < M; m++) {
@@ -178,41 +361,83 @@ struct Model : PrefillDevice {
   std::array<int, M> forward(std::array<int, M> ids, bool logits = true) {
     require(position + M <= limit);
     std::vector<Wide> wide;
-    for (auto id : ids)
-      wide.emplace_back(embed(id));
+    if constexpr (M == large) {
+      for (int id : ids)
+        require(id >= 0 && id < 262144);
+      std::memcpy(upload, ids.data(), M * sizeof(int));
+      HIP(hipMemcpyAsync(input, upload, M * sizeof(int), hipMemcpyHostToDevice,
+                         0));
+      auto table = reinterpret_cast<const BF *>(
+          matrices.at("tok_embeddings.weight").ptr);
+      gather_embeddings<<<M * D / 256, 256>>>(
+          table, reinterpret_cast<const int *>(input), output);
+      HIP(hipGetLastError());
+      auto rows = get(M * D);
+      wide.reserve(M);
+      for (int m = 0; m < M; ++m)
+        wide.emplace_back(slice(rows, m));
+    } else
+      for (auto id : ids)
+        wide.emplace_back(embed(id));
     // The shortcut reads the pre-attention residual. Its independent
     // streams can run through the mixer and the shared MLP.
     std::array<Ticket, M> tickets{};
     int g = 0, a = 0;
     for (int i = 0; i < 72; i++) {
+      // For long prompts retain scalar projections through the last
+      // routed layer, including the 16/4-position remainder.
+      if constexpr (batch)
+        use_wmma = bulk_prompt ? i >= 68 : i >= fast_start;
       char kind = pattern[i];
       auto base = "layers." + std::to_string(i - (kind == 'E')) + ".";
       bool mixer = kind == 'M' || kind == '*';
       auto part = base + (mixer ? "attention" : "ffn");
       auto conn = part + "_connection.";
       Vec x, shortcuts;
-      for (int m = 0; m < M; m++) {
-        auto v = normalized(wide[m], triple(conn + "reader.read_logit"),
-                            vectors.at(part + "_norm.weight"));
-        x.insert(x.end(), v.begin(), v.end());
-        if (mixer && pattern[i + 1] == 'E') {
-          auto shortcut = normalized(
-              wide[m], triple(base + "shortcut_moe_reader.read_logit"),
-              vectors.at(base + "shortcut_moe_pre_norm.weight"));
-          if constexpr (batch)
-            shortcuts.insert(shortcuts.end(), shortcut.begin(), shortcut.end());
-          else
-            tickets[m] = submit(base, shortcut, m);
+      if constexpr (M == large) {
+        auto read = [&](Vec &dst, Triple logits, Input gain) {
+          dst.resize(M * D);
+          parallel_rows([&](int first, int last) {
+            for (int m = first; m < last; ++m) {
+              auto row = std::span(dst).subspan(m * D, D);
+              for (int j = 0; j < 3; ++j) {
+                float weight = sigmoid(logits[j]);
+                for (int k = 0; k < D; ++k)
+                  row[k] += weight * wide[m].streams[j][k];
+              }
+              rms(row, gain);
+            }
+          });
+        };
+        read(x, triple(conn + "reader.read_logit"),
+             vectors.at(part + "_norm.weight"));
+        if (mixer && pattern[i + 1] == 'E')
+          read(shortcuts, triple(base + "shortcut_moe_reader.read_logit"),
+               vectors.at(base + "shortcut_moe_pre_norm.weight"));
+      } else
+        for (int m = 0; m < M; m++) {
+          auto v = normalized(wide[m], triple(conn + "reader.read_logit"),
+                              vectors.at(part + "_norm.weight"));
+          x.insert(x.end(), v.begin(), v.end());
+          if (mixer && pattern[i + 1] == 'E') {
+            auto shortcut = normalized(
+                wide[m], triple(base + "shortcut_moe_reader.read_logit"),
+                vectors.at(base + "shortcut_moe_pre_norm.weight"));
+            if constexpr (batch)
+              shortcuts.insert(shortcuts.end(), shortcut.begin(),
+                               shortcut.end());
+            else
+              tickets[m] = submit(base, shortcut, m);
+          }
         }
-      }
       if constexpr (batch)
         if (!shortcuts.empty())
           submit_chunk<M>(base, std::move(shortcuts));
       Vec y;
-      if (kind == 'M')
+      if (kind == 'M') {
         y = gdp<M, batch>(part + ".", x, g++);
-      else if (kind == '*') {
-        if constexpr (batch)
+      } else if (kind == '*') {
+        if constexpr (batch || M == 4)
           y = attention_chunk<M>(part + ".", x, a);
         else
           for (int m = 0; m < M; m++) {
@@ -222,10 +447,21 @@ struct Model : PrefillDevice {
         a++;
       } else {
         auto mlp = base + (kind == 'E' ? "shared_experts." : "ffn.ffn.");
-        auto h = gemv<M>(mlp + "w1", std::move(x));
-        for (auto &v : h)
-          v = activation(v);
-        y = gemv<M>(mlp + "w2", std::move(h));
+        if constexpr (batch && M == large)
+          y = bulk_ffn(mlp, x);
+        else if (pinned_decode && cuts) {
+          // Same host-defined activation cuts as bulk Prefill. Keep the
+          // intermediate hidden vector on device between the two GEMVs.
+          finite(x);
+          quantize(x);
+          put(x);
+          y = finish_ffn<M>(mlp);
+        } else {
+          auto h = gemv<M>(mlp + "w1", std::move(x));
+          for (auto &v : h)
+            v = activation(v);
+          y = gemv<M>(mlp + "w2", std::move(h));
+        }
         if (kind == 'E') {
           if constexpr (batch) {
             auto r = collect_chunk<M>(base);
@@ -239,15 +475,22 @@ struct Model : PrefillDevice {
             }
         }
       }
-      for (int m = 0; m < M; m++)
-        wide[m].write(Input(y).subspan(m * D, D),
-                      triple(conn + "writer.write_logit"),
-                      triple(conn + "writer.discount.retention_logit"));
+      const auto write = triple(conn + "writer.write_logit");
+      const auto retention = triple(conn + "writer.discount.retention_logit");
+      auto update = [&](int first, int last) {
+        for (int m = first; m < last; m++)
+          wide[m].write(Input(y).subspan(m * D, D), write, retention);
+      };
+      if constexpr (M == large)
+        parallel_rows(update);
+      else
+        update(0, M);
     }
     if constexpr (M == 1)
       ++position;
     std::array<int, M> result{};
     if constexpr (batch) {
+      use_wmma = false;
       position += M;
       if (logits) {
         auto h =
@@ -264,13 +507,12 @@ struct Model : PrefillDevice {
     Vec all;
     auto read = triple("wide_residual_readout.read_logit");
     for (int m = 0; m < M; m++) {
+      // The target activation for MTP is the same normalized wide
+      // readout consumed by the output head, including during KV seeding.
       auto &h = hidden[m];
-      h = read_streams(wide[m], read);
-      if (logits) {
-        auto v = h;
-        rms(v, vectors.at("norm.weight"));
-        all.insert(all.end(), v.begin(), v.end());
-      }
+      h = normalized(wide[m], read, vectors.at("norm.weight"));
+      if (logits)
+        all.insert(all.end(), h.begin(), h.end());
     }
     if (logits) {
       auto scores = gemv<M>("output", std::move(all));
@@ -287,6 +529,7 @@ struct Model : PrefillDevice {
     return forward<M, true>(block, ids.size() == M).back();
   }
   int prefill_prompt(std::span<const int> ids, bool serial) {
+    bulk_prompt = !mtp && !serial && ids.size() >= large;
     int next = -1;
     while (position < int(ids.size())) {
       if (ids.size() >= 65536 && position % 8192 == 0)
@@ -294,16 +537,21 @@ struct Model : PrefillDevice {
       if (http::stopping)
         return -1;
       auto rest = ids.subspan(position);
-      if (!mtp && !serial && rest.size() >= chunk)
+      if (!mtp && !serial && rest.size() >= large)
+        next = consume<large>(rest);
+      else if (!mtp && !serial && rest.size() >= chunk)
         next = consume<chunk>(rest);
       else if (!mtp && !serial && rest.size() >= 4)
         next = consume<4>(rest);
       else {
+        restore_history();
         next = forward<1>({rest.front()}, rest.size() == 1)[0];
         if (mtp && rest.size() > 1)
           draft(hidden[0], rest[1], position - 1, true);
       }
     }
+    restore_history();
+    pinned_decode = mtp || !serial;
     return next;
   }
   Vec draft(Vec h, int id, int pos, bool cache_only = false) {
@@ -335,6 +583,9 @@ struct Model : PrefillDevice {
     auto r = collect(b, ticket, 0);
     for (int j = 0; j < D; j++)
       x[j] += u[j] + r[j];
+    // Feed the final draft norm to both the head and the next step.
+    // The next step applies its separate Megatron input norm_h.
+    rms(x, vectors.at("mtp_norm.weight"));
     return x;
   }
   void verify(std::vector<int> &out, bool repeat) {
@@ -342,9 +593,7 @@ struct Model : PrefillDevice {
     Vec h = hidden[0];
     for (int m = 0; m < 3; m++) {
       h = draft(std::move(h), ids[m], position - 1 + m);
-      auto v = h;
-      rms(v, vectors.at("mtp_norm.weight"));
-      auto scores = gemv("output", std::move(v));
+      auto scores = gemv("output", h);
       ids[m + 1] =
           std::max_element(scores.begin(), scores.end()) - scores.begin();
     }
@@ -355,6 +604,7 @@ struct Model : PrefillDevice {
       out.push_back(target[n++]);
       if (n == 4 || out.back() != ids[n])
         break;
+      ++accepted_by_depth[n - 1];
       accepted++;
     } while (repeat || out.back() != Tekken::eos);
     // KV is append-only. Rebuild only committed draft keys with target
@@ -473,8 +723,12 @@ int main(int argc, char **argv) try {
                 << " prefill_tps=" << ids.size() / prefill << " decode_tps="
                 << (out.size() > 1 ? (out.size() - 1) / decode : 0)
                 << " accepted=" << model.accepted
-                << " proposed=" << model.proposed
-                << " visible_tokens=" << (end - out.begin())
+                << " proposed=" << model.proposed;
+      if (mtp)
+        std::cout << " accepted_by_depth=" << model.accepted_by_depth[0] << ','
+                  << model.accepted_by_depth[1] << ','
+                  << model.accepted_by_depth[2];
+      std::cout << " visible_tokens=" << (end - out.begin())
                 << " finish=" << (end == out.end() ? "length" : "eos") << "\n"
                 << t.decode(std::span(out.begin(), end), true) << "\nids=";
       for (int id : out)

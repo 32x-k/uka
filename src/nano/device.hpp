@@ -15,10 +15,14 @@ __global__ void pack8(const BF *w, const float *scales, byte *out) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   out[i] = encode8(expand(w[i]) / scales[i / 32]);
 }
-template <bool mx, int M = 1>
+template <bool mx, int M = 1, bool batch = false>
 __global__ void matvec(const byte *w, const float *scales, const float *input,
                        float *output, int cols) {
   int row = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+  if constexpr (batch) {
+    input += blockIdx.y * M * cols;
+    output += blockIdx.y * M * gridDim.x * (blockDim.x / 32);
+  }
   float a[M] = {};
 #pragma unroll 4
   for (int j = lane; j < cols; j += 32) {
@@ -35,6 +39,163 @@ __global__ void matvec(const byte *w, const float *scales, const float *input,
     if (!lane)
       output[m * gridDim.x * (blockDim.x / 32) + row] = v;
   }
+}
+// Keep the scalar lane-to-K assignment for projections that affect
+// routing. One wave accumulates four output channels for eight tokens.
+template <bool mx>
+__global__ void bulk_projection(const byte *w, const float *scales,
+                                const float *x, float *y, int cols) {
+  int row = blockIdx.x * 32 + threadIdx.x / 32 * 4;
+  int lane = threadIdx.x % 32;
+  int pos = blockIdx.y * 8;
+  float acc[4][8]{};
+#pragma unroll 2
+  for (int j = lane; j < cols; j += 32) {
+    float a[8];
+#pragma unroll
+    for (int m = 0; m < 8; ++m)
+      a[m] = x[(pos + m) * cols + j];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      int k = (row + r) * cols + j;
+      float v = mx ? e4(w[k]) * scales[k / 32]
+                   : expand(reinterpret_cast<const BF *>(w)[k]);
+#pragma unroll
+      for (int m = 0; m < 8; ++m)
+        acc[r][m] += v * a[m];
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < 4; ++r)
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+      float v = sum32(acc[r][m]);
+      if (!lane)
+        y[(pos + m) * gridDim.x * 32 + row + r] = v;
+    }
+}
+// Eight gfx12 waves share a 16-token by 16-channel tile. MX activations
+// are already E4M3 times a power of two. For unquantized input include
+// two residual products to retain FP32 activation precision.
+template <bool mx>
+__global__ void prefill_wmma(const byte *w, const float *scales, const float *x,
+                             float *y, int cols) {
+#if defined(__gfx1201__)
+  using Frag = short __attribute__((ext_vector_type(8)));
+  using Acc = float __attribute__((ext_vector_type(8)));
+  int lane = threadIdx.x % 16, half_k = (threadIdx.x / 16 % 2) * 8;
+  int row = blockIdx.x * 16 + lane;
+  int wave = threadIdx.x / 32;
+  x += blockIdx.y * 16 * cols;
+  y += blockIdx.y * 16 * gridDim.x * 16;
+  Acc c{};
+#pragma unroll 1
+  for (int k = wave * 16; k < cols; k += 8 * 16) {
+    int j = row * cols + k + half_k;
+    Frag a, b, residual, low;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      float v = x[lane * cols + k + half_k + i];
+      BF hi = bf(v);
+      a[i] = hi;
+      if constexpr (!mx) {
+        float r = v - expand(hi);
+        BF mid = bf(r);
+        residual[i] = mid;
+        low[i] = bf(r - expand(mid));
+      }
+      if constexpr (mx)
+        b[i] = bf(e4(w[j + i]) * scales[j / 32]);
+      else
+        b[i] = reinterpret_cast<const BF *>(w)[j + i];
+    }
+    c = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
+    if constexpr (!mx) {
+      c = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(residual, b, c);
+      c = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(low, b, c);
+    }
+  }
+  // Reduce in wave order. Each thread stores one output, with no atomics.
+  __shared__ float partial[8][256];
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    partial[wave][(half_k + i) * 16 + lane] = c[i];
+  __syncthreads();
+  float sum = 0;
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    sum += partial[i][threadIdx.x];
+  y[(threadIdx.x / 16) * gridDim.x * 16 + row] = sum;
+#else
+  (void)w;
+  (void)scales;
+  (void)x;
+  (void)y;
+  (void)cols;
+  __builtin_trap();
+#endif
+}
+// Share each decoded MX weight fragment across 32 positions and each
+// activation fragment across 32 channels. Preserve the eight-way K split
+// and ordered FP32 reduction of prefill_wmma.
+__global__ void bulk_mx(const byte *w, const float *scales, const float *x,
+                        float *y, int cols) {
+#if defined(__gfx1201__)
+  using Frag = short __attribute__((ext_vector_type(8)));
+  using Acc = float __attribute__((ext_vector_type(8)));
+  int lane = threadIdx.x % 16, half = (threadIdx.x / 16 % 2) * 8;
+  int wave = threadIdx.x / 32;
+  int row = blockIdx.x * 32, pos = blockIdx.y * 32;
+  Acc c[2][2]{};
+#pragma unroll 1
+  for (int k = wave * 16 + half; k < cols; k += 128) {
+    Frag a[2], b[2];
+#pragma unroll
+    for (int t = 0; t < 2; ++t) {
+      int j = (row + t * 16 + lane) * cols + k;
+      float scale = scales[j / 32];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        a[t][i] = bf(x[(pos + t * 16 + lane) * cols + k + i]);
+        b[t][i] = bf(e4(w[j + i]) * scale);
+      }
+    }
+#pragma unroll
+    for (int m = 0; m < 2; ++m)
+#pragma unroll
+      for (int n = 0; n < 2; ++n)
+        c[m][n] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a[m], b[n],
+                                                                    c[m][n]);
+  }
+  __shared__ float partial[8][512];
+#pragma unroll
+  for (int m = 0; m < 2; ++m) {
+    if (m)
+      __syncthreads();
+#pragma unroll
+    for (int n = 0; n < 2; ++n)
+#pragma unroll
+      for (int i = 0; i < 8; ++i)
+        partial[wave][(half + i) * 32 + n * 16 + lane] = c[m][n][i];
+    __syncthreads();
+#pragma unroll
+    for (int z = 0; z < 2; ++z) {
+      int j = threadIdx.x + z * 256;
+      float sum = 0;
+#pragma unroll
+      for (int i = 0; i < 8; ++i)
+        sum += partial[i][j];
+      y[(pos + m * 16 + j / 32) * gridDim.x * 32 + row + j % 32] = sum;
+    }
+  }
+#else
+  (void)w;
+  (void)scales;
+  (void)x;
+  (void)y;
+  (void)cols;
+  __builtin_trap();
+#endif
 }
 inline void finite(Input x) {
   for (float a : x)
@@ -104,21 +265,26 @@ struct Matrix {
 };
 struct Device {
   static constexpr int chunk = 16;
+  static constexpr int large = 512;
+  bool use_wmma = false;
+  bool pinned_decode = false;
+  std::map<std::string, std::vector<ExpertBatch::Entry>> expert_addresses;
   static constexpr int input_capacity = chunk * 4 * D;
+  const int input_size, output_size;
   Arena gpu[2];
   std::map<std::string, Matrix> matrices;
   std::map<std::string, Vec> vectors;
   float *input, *output;
   float *upload, *download;
   void put(Input x) {
-    require(x.size() <= input_capacity);
+    require(x.size() <= size_t(input_size));
     finite(x);
     std::copy(x.begin(), x.end(), upload);
     HIP(hipMemcpyAsync(input, upload, x.size_bytes(), hipMemcpyHostToDevice,
                        0));
   }
   Vec get(int n) {
-    require(n <= 4 * 262144);
+    require(n <= output_size);
     HIP(hipMemcpyAsync(download, output, n * sizeof(float),
                        hipMemcpyDeviceToHost, 0));
     HIP(hipStreamSynchronize(0));
@@ -136,30 +302,72 @@ struct Device {
       quantize(x);
     }
     put(x);
+    return get(project_device<M>(base, names, x.size(), mx));
+  }
+  template <int M>
+  int project_device(const std::string &base,
+                     std::initializer_list<const char *> names, size_t count,
+                     bool mx) {
     int offset = 0;
     for (auto suffix : names) {
       auto &w = matrices.at(base + suffix + ".weight");
-      require(M * w.cols == int(x.size()) && bool(w.scales) == mx &&
+      require(M * w.cols == int(count) && bool(w.scales) == mx &&
               (w.rows % 8 == 0 || w.rows == 4) &&
-              offset + M * w.rows <= 4 * 262144);
+              offset + M * w.rows <= output_size);
+      // Only full Plain prefill blocks reach this path on the primary GPU.
+      if constexpr (M % 16 == 0) {
+        // Keep the scalar reduction order for router logits, the indexer
+        // key and the projections that feed the recurrent state.
+        bool latent = w.rows == L || w.cols == L;
+        if (use_wmma && (mx || latent) && w.rows % 16 == 0 &&
+            w.cols % 32 == 0) {
+          if (mx && M == large && w.rows % 32 == 0)
+            bulk_mx<<<dim3(w.rows / 32, M / 32), 256>>>(
+                w.ptr, w.scales, input, output + offset, w.cols);
+          else if (mx)
+            prefill_wmma<true><<<dim3(w.rows / 16, M / 16), 256>>>(
+                w.ptr, w.scales, input, output + offset, w.cols);
+          else
+            prefill_wmma<false><<<dim3(w.rows / 16, M / 16), 256>>>(
+                w.ptr, nullptr, input, output + offset, w.cols);
+          HIP(hipGetLastError());
+          offset += M * w.rows;
+          continue;
+        }
+      }
+      if constexpr (M == large) {
+        if (w.rows % 32 == 0) {
+          dim3 grid(w.rows / 32, M / 8);
+          if (mx)
+            bulk_projection<true><<<grid, 256>>>(w.ptr, w.scales, input,
+                                                 output + offset, w.cols);
+          else
+            bulk_projection<false>
+                <<<grid, 256>>>(w.ptr, nullptr, input, output + offset, w.cols);
+          HIP(hipGetLastError());
+          offset += M * w.rows;
+          continue;
+        }
+      }
       // Eight output channels per block, up to eight tokens per
       // decoded weight. Keep the scalar lane order along K.
       constexpr int tile = M > 8 ? 8 : M;
       static_assert(M % tile == 0);
-      for (int m = 0; m < M; m += tile) {
-        auto in = input + m * w.cols;
-        auto out = output + offset + m * w.rows;
+      {
+        auto in = input;
+        auto out = output + offset;
+        dim3 grid((w.rows + 7) / 8, M / tile);
         if (mx)
-          matvec<true, tile><<<(w.rows + 7) / 8, w.rows == 4 ? 128 : 256>>>(
+          matvec<true, tile, (M > tile)><<<grid, w.rows == 4 ? 128 : 256>>>(
               w.ptr, w.scales, in, out, w.cols);
         else
-          matvec<false, tile><<<(w.rows + 7) / 8, w.rows == 4 ? 128 : 256>>>(
+          matvec<false, tile, (M > tile)><<<grid, w.rows == 4 ? 128 : 256>>>(
               w.ptr, nullptr, in, out, w.cols);
         HIP(hipGetLastError());
       }
       offset += M * w.rows;
     }
-    return get(offset);
+    return offset;
   }
   BF *latent[2], *mid[2], *result[2];
   float *pre[2];
@@ -180,7 +388,11 @@ struct Device {
       HIP(hipHostFree(host[d]));
     }
   }
-  Device(Checkpoint &ck, int slots = 233) : hot(slots) {
+  Device(Checkpoint &ck, int slots = 233, bool bulk = false)
+      : input_size(bulk ? large * 4 * D : input_capacity),
+        output_size(bulk ? large * (Conv4::width + H * (R + 1 + V))
+                         : 4 * 262144),
+        hot(slots) {
     int n;
     HIP(hipGetDeviceCount(&n));
     for (int i = 0; i < n; i++) {
@@ -211,10 +423,10 @@ struct Device {
       pre[d] = (float *)g.alloc(A * F * 4);
     }
     gpu[0].select();
-    HIP(hipHostMalloc(&upload, input_capacity * sizeof(float)));
-    HIP(hipHostMalloc(&download, 4 * 262144 * sizeof(float)));
-    input = (float *)gpu[0].alloc(input_capacity * sizeof(float));
-    output = (float *)gpu[0].alloc(262144 * 4 * 4);
+    HIP(hipHostMalloc(&upload, input_size * sizeof(float)));
+    HIP(hipHostMalloc(&download, output_size * sizeof(float)));
+    input = (float *)gpu[0].alloc(input_size * sizeof(float));
+    output = (float *)gpu[0].alloc(output_size * sizeof(float));
     auto scratch = (BF *)gpu[0].alloc(4 * D * D * 2);
     std::vector<byte> buf;
     size_t loaded = 0;
@@ -286,6 +498,18 @@ struct Device {
     require(M * m.cols == int(x.size()) && m.rows % 8 == 0);
     return project<M>(key, {""}, std::move(x), bool(m.scales));
   }
+  ExpertBatch::Entry expert_entry(const std::string &base, int id) const {
+    auto prefix = base + "experts." + std::to_string(id) + ".";
+    auto ptr = [&](const char *key) { return matrices.at(prefix + key).ptr; };
+    return {ptr("w1.weight"), ptr("w1.weight_scale"), ptr("w2.weight"),
+            ptr("w2.weight_scale"), 0};
+  }
+  void cache_experts(const std::string &base) {
+    auto &entries = expert_addresses[base];
+    entries.reserve(E);
+    for (int id = 0; id < E; ++id)
+      entries.push_back(expert_entry(base, id));
+  }
   Ticket submit(const std::string &base, const Vec &shortcut, int slot) {
     auto projections =
         project(base, {"gate", "routed_expert_down_proj"}, shortcut);
@@ -293,6 +517,8 @@ struct Device {
         route(Input(projections).first(E), vectors.at(base + "router_biases"));
     auto z = Input(projections).subspan(E, L);
     Ticket ticket{choices};
+    const auto *cached =
+        pinned_decode ? expert_addresses.at(base).data() : nullptr;
     for (int d : {1, 0}) {
       gpu[d].select();
       auto stream = streams[d];
@@ -302,10 +528,9 @@ struct Device {
         int id = choices[j].id;
         if ((id >= hot) != d)
           continue;
-        auto prefix = base + "experts." + std::to_string(id) + ".";
-        auto ptr = [&](std::string k) { return matrices.at(prefix + k).ptr; };
-        batch.entries[n++] = {ptr("w1.weight"), ptr("w1.weight_scale"),
-                              ptr("w2.weight"), ptr("w2.weight_scale"), j};
+        auto e = cached ? cached[id] : expert_entry(base, id);
+        e.slot = j;
+        batch.entries[n++] = e;
       }
       if (!n)
         continue;

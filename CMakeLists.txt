@@ -889,3 +889,107 @@ target_include_directories(uka-nano-device-test PRIVATE include)
 target_compile_options(uka-nano-device-test PRIVATE -O3 -Wall -Wextra -Werror
     -ffp-contract=off ${HIP_ARCH_FLAGS})
 target_link_libraries(uka-nano-device-test PRIVATE amdhip64)
+
+# ---------------------------------------------------------------------------
+# Muse Glimmer 1.5 30B packed INT4 (P0): canonical SafeTensors header/index
+# validator and the fractional_q4 (gs256 weights, gs32 global KV) / W4A8 CPU
+# reference. Independent of the Qwen4/EXL3/Nano paths, CPU-only, and no model
+# weights are read, downloaded or required.
+# ---------------------------------------------------------------------------
+add_library(uka_glimmer STATIC
+    src/glimmer/glimmer_fractional_q4.cpp
+    src/glimmer/glimmer_json.cpp
+    src/glimmer/glimmer_safetensors.cpp)
+target_include_directories(uka_glimmer PUBLIC include)
+target_compile_features(uka_glimmer PUBLIC cxx_std_23)
+target_compile_options(uka_glimmer PRIVATE -O3 -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off)
+
+add_executable(uka-glimmer-fractional-q4-test src/glimmer/glimmer_fractional_q4_test.cpp)
+target_link_libraries(uka-glimmer-fractional-q4-test PRIVATE uka_glimmer)
+target_compile_options(uka-glimmer-fractional-q4-test PRIVATE -O2 -Wall -Wextra -Werror -ffp-contract=off)
+uka_add_test(uka-glimmer-fractional-q4 cpu-fast uka-glimmer-fractional-q4-test
+             "${CMAKE_CURRENT_SOURCE_DIR}/src/glimmer/fixtures/synthetic_vectors.json")
+
+add_executable(uka-glimmer-safetensors-test src/glimmer/glimmer_safetensors_test.cpp)
+target_link_libraries(uka-glimmer-safetensors-test PRIVATE uka_glimmer)
+target_compile_options(uka-glimmer-safetensors-test PRIVATE -O2 -Wall -Wextra -Werror -ffp-contract=off)
+uka_add_test(uka-glimmer-safetensors cpu-fast uka-glimmer-safetensors-test)
+
+# ---------------------------------------------------------------------------
+# Muse Glimmer 1.5 30B text graph (P2): scalar CPU oracle (52 layers, centered
+# RMSNorm, hybrid BF16-ring / gs32-INT4 KV) and the HIP executor that mirrors it.
+# ---------------------------------------------------------------------------
+add_library(uka_glimmer_graph STATIC
+    src/glimmer/glimmer_graph.cpp
+    src/glimmer/glimmer_loader.cpp
+    src/glimmer/glimmer_drafter.cpp
+    src/glimmer/glimmer_speculative.cpp
+    src/glimmer/glimmer_tokenizer.cpp
+    src/glimmer/glimmer_chat.cpp)
+target_link_libraries(uka_glimmer_graph PUBLIC uka_glimmer)
+target_include_directories(uka_glimmer_graph PUBLIC include)
+target_compile_features(uka_glimmer_graph PUBLIC cxx_std_23)
+target_compile_options(uka_glimmer_graph PRIVATE -O3 -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off)
+
+add_executable(uka-glimmer-graph-test src/glimmer/glimmer_graph_test.cpp)
+target_link_libraries(uka-glimmer-graph-test PRIVATE uka_glimmer_graph)
+target_compile_options(uka-glimmer-graph-test PRIVATE -O2 -Wall -Wextra -Werror
+    -fno-fast-math -ffp-contract=off)
+uka_add_test(uka-glimmer-graph cpu-fast uka-glimmer-graph-test)
+
+add_executable(uka-glimmer-drafter-test src/glimmer/glimmer_drafter_test.cpp)
+target_link_libraries(uka-glimmer-drafter-test PRIVATE uka_glimmer_graph)
+target_compile_options(uka-glimmer-drafter-test PRIVATE -O2 -Wall -Wextra -Werror
+    -fno-fast-math -ffp-contract=off)
+uka_add_test(uka-glimmer-drafter cpu-fast uka-glimmer-drafter-test)
+
+add_executable(uka-glimmer-speculative-test src/glimmer/glimmer_speculative_test.cpp)
+target_link_libraries(uka-glimmer-speculative-test PRIVATE uka_glimmer_graph)
+target_compile_options(uka-glimmer-speculative-test PRIVATE -O2 -Wall -Wextra -Werror
+    -fno-fast-math -ffp-contract=off)
+uka_add_test(uka-glimmer-speculative cpu-fast uka-glimmer-speculative-test)
+
+add_executable(uka-glimmer-loader-test src/glimmer/glimmer_loader_test.cpp)
+target_link_libraries(uka-glimmer-loader-test PRIVATE uka_glimmer_graph)
+target_compile_options(uka-glimmer-loader-test PRIVATE -O2 -Wall -Wextra -Werror
+    -fno-fast-math -ffp-contract=off)
+uka_add_test(uka-glimmer-loader cpu-integration uka-glimmer-loader-test)
+
+set(UKA_GLIMMER_HIP_SOURCES
+    src/glimmer/glimmer_w4a8_gpu.hip
+    src/glimmer/glimmer_drafter_gpu.hip
+    src/glimmer/glimmer_speculative_gpu.hip)
+set_source_files_properties(${UKA_GLIMMER_HIP_SOURCES} PROPERTIES LANGUAGE CXX)
+set_source_files_properties(${UKA_GLIMMER_HIP_SOURCES} PROPERTIES COMPILE_OPTIONS "-x;hip")
+add_library(uka_glimmer_gpu STATIC ${UKA_GLIMMER_HIP_SOURCES})
+target_link_libraries(uka_glimmer_gpu PUBLIC uka_glimmer_graph PRIVATE amdhip64)
+target_include_directories(uka_glimmer_gpu PUBLIC include)
+target_compile_features(uka_glimmer_gpu PUBLIC cxx_std_23)
+target_compile_options(uka_glimmer_gpu PRIVATE -O3 -Wall -Wextra -Werror
+    -fno-fast-math -ffp-contract=off ${HIP_ARCH_FLAGS})
+
+add_executable(uka-glimmer-gpu-test src/glimmer/glimmer_gpu_test.cpp)
+target_link_libraries(uka-glimmer-gpu-test PRIVATE uka_glimmer_gpu)
+target_compile_options(uka-glimmer-gpu-test PRIVATE -O2 -Wall -Wextra -Werror
+    -fno-fast-math -ffp-contract=off)
+uka_add_test(uka-glimmer-gpu gpu-smoke uka-glimmer-gpu-test)
+
+add_executable(uka-glimmer-bench EXCLUDE_FROM_ALL src/glimmer/glimmer_bench.cpp)
+target_link_libraries(uka-glimmer-bench PRIVATE uka_glimmer_gpu)
+target_compile_options(uka-glimmer-bench PRIVATE -O3 -Wall -Wextra -Werror
+    -fno-fast-math -ffp-contract=off ${HIP_ARCH_FLAGS})
+
+add_executable(uka-glimmer-run EXCLUDE_FROM_ALL
+    src/glimmer/glimmer_run.cpp
+    src/glimmer/glimmer_server.cpp)
+target_link_libraries(uka-glimmer-run PRIVATE uka_glimmer_gpu)
+target_compile_options(uka-glimmer-run PRIVATE -O3 -Wall -Wextra -Werror
+    -fno-fast-math -ffp-contract=off ${HIP_ARCH_FLAGS})
+
+# Optional: validate the pinned official header snapshots when the (gitignored)
+# implementation handoff directory is available.
+set(UKA_GLIMMER_HANDOFF_DIR "" CACHE PATH "Muse Glimmer INT4 handoff root (metadata/ + upstream/)")
+if(UKA_GLIMMER_HANDOFF_DIR)
+    uka_add_test(uka-glimmer-handoff-headers cpu-integration uka-glimmer-safetensors-test
+                 --handoff "${UKA_GLIMMER_HANDOFF_DIR}")
+endif()

@@ -1,5 +1,7 @@
+#include "gdp_prefill.hpp"
 #include "long_mqa.hpp"
 #include "prefill.hpp"
+#include <cstring>
 // Exercise a batch straddling top-k. Ties must prefer earlier positions and
 // the last key must never affect an earlier query.
 void check_sparse() {
@@ -71,12 +73,218 @@ void check_sparse() {
   }
 }
 
+template <int M> void check_expert(ExpertBatch::Entry e) {
+  e.slot = 0;
+  Buffer<ExpertBatch::Entry> entries(1);
+  entries.put(&e);
+  Buffer<BF> x(M * L), mid(M * F), y(M * L);
+  Buffer<float> tmp(M * F);
+  std::vector<BF> data(M * L);
+  for (int i = 0; i < M * L; i++)
+    data[i] = bf(float(i % 31 - 15) / 32);
+  x.put(data.data());
+  for (int m = 0; m < M; m++) {
+    routed<L, true><<<F / 16, 256>>>(e.w1, e.s1, x.p + m * L, tmp.p + m * F);
+    activate<<<F / 256, 256>>>(tmp.p + m * F, mid.p + m * F);
+    routed<F, false><<<L / 8, 256>>>(e.w2, e.s2, mid.p + m * F, y.p + m * L);
+    HIP(hipGetLastError());
+  }
+  auto ref = tmp.get();
+  auto expected = y.get();
+  HIP(hipMemset(tmp.p, 0, M * F * sizeof(float)));
+  HIP(hipMemset(y.p, 0, M * L * sizeof(BF)));
+  expert_tiles<true, M><<<F / 16, 256>>>(entries.p, x.p, tmp.p);
+  activate<<<M * F / 256, 256>>>(tmp.p, mid.p);
+  expert_tiles<false, M><<<L / 8, 256>>>(entries.p, mid.p, y.p);
+  HIP(hipGetLastError());
+  auto actual = tmp.get();
+  require(!std::memcmp(ref.data(), actual.data(), ref.size() * sizeof(float)));
+  require(y.get() == expected);
+}
+
+void check_gdp_chunk() {
+  constexpr int M = 16, width = Conv4::width, stride = H * V * K;
+  Buffer<float> projected(M * (width + H * (R + 1 + V))), history(3 * width);
+  Buffer<Token> tokens(M);
+  Buffer<GdpParams> params(1);
+  GdpParams weights{};
+  for (int i = 0; i < 4 * width; i++)
+    weights.taps[i] = float(i % 11 - 5) / 16;
+  for (int i = 0; i < H * V; i++)
+    weights.gain[i] = float(1 + i % 5) / 8;
+  params.put(&weights);
+  Vec p(projected.n);
+  for (size_t i = 0; i < p.size(); i++)
+    p[i] = float(int(i % 103) - 51) / 64;
+  projected.put(p.data());
+  Conv4 conv;
+  std::fill(conv.history.begin(), conv.history.end(), .25f);
+  history.put(conv.history.data());
+  prepare_gdp<M><<<dim3(H * (1 + 2 * R), M), K>>>(projected.p, history.p,
+                                                  params.p, tokens.p);
+  save_gdp_history<M><<<dim3(width / 256, 3), 256>>>(projected.p, history.p);
+  HIP(hipGetLastError());
+  auto ts = tokens.get();
+  for (int m = 0; m < M; m++) {
+    Vec row;
+    for (int n : {D, R * D, R * H * V}) {
+      auto src = p.data() + M * row.size() + m * n;
+      row.insert(row.end(), src, src + n);
+    }
+    auto mixed = conv.step(row, weights.taps);
+    Token t{};
+    std::copy_n(mixed.data(), D, t.q);
+    for (int h = 0; h < H; h++)
+      for (int r = 0; r < R; r++) {
+        int src = h * R + r, dst = r * H + h;
+        std::copy_n(mixed.data() + D + src * K, K, t.k + dst * K);
+        std::copy_n(mixed.data() + D * (1 + R) + src * V, V, t.v + dst * V);
+        t.beta[dst] = p[M * width + m * H * R + src];
+      }
+    std::copy_n(p.data() + M * (width + H * R) + m * H, H, t.decay);
+    std::copy_n(p.data() + M * (width + H * R + H) + m * H * V, H * V, t.gate);
+    t.prepare(weights.log_a, weights.bias);
+    auto close = [](auto &x, auto &y) {
+      for (size_t i = 0; i < std::size(x); i++)
+        require(std::abs(x[i] - y[i]) < 2e-6f);
+    };
+    auto &got = ts[m];
+    close(t.q, got.q);
+    close(t.k, got.k);
+    close(t.v, got.v);
+    close(t.beta, got.beta);
+    close(t.decay, got.decay);
+    close(t.gate, got.gate);
+    std::copy_n(weights.gain, H * V, got.gain);
+  }
+  require(history.get() == conv.history);
+  tokens.put(ts.data());
+  Buffer<float> state(stride), out(M * H * V);
+  Vec initial(stride, .125f);
+  state.put(initial.data());
+  for (int i = 0; i < M; i++)
+    recurrent<<<H, 1024>>>(tokens.p + i, state.p, state.p, out.p + i * H * V);
+  HIP(hipGetLastError());
+  auto expected = state.get(), reference = out.get();
+  state.put(initial.data());
+  HIP(hipMemset(out.p, 0, M * H * V * sizeof(float)));
+  gdp_chunk<M><<<H * V / 8, 128>>>(tokens.p, state.p, out.p);
+  gdp_norm<<<M * H, V>>>(out.p, params.p);
+  HIP(hipGetLastError());
+  require(!std::memcmp(expected.data(), state.get().data(),
+                       stride * sizeof(float)));
+  require(!std::memcmp(reference.data(), out.get().data(),
+                       M * H * V * sizeof(float)));
+}
+
+// Small dyadic inputs keep every partial sum exact, so lane or stride
+// mistakes cannot hide behind the model-level approximation tolerance.
+void check_wmma() {
+  constexpr int n = 32, k = 384;
+  Buffer<BF> w(n * k);
+  Buffer<byte> mx(n * k);
+  Buffer<float> scale(n * k / 32), x(16 * k), y(16 * n);
+  Vec a(x.n), s(scale.n);
+  std::vector<BF> b(w.n);
+  for (size_t i = 0; i < a.size(); i++)
+    a[i] = float(int(i % 17) - 8) / 8;
+  for (size_t i = 0; i < b.size(); i++)
+    b[i] = bf(float(int(i % 13) - 6) / 8);
+  for (size_t i = 0; i < s.size(); i++)
+    s[i] = i % 3 ? .25f : .5f;
+  w.put(b.data());
+  x.put(a.data());
+  scale.put(s.data());
+  pack8<<<n * k / 256, 256>>>(w.p, scale.p, mx.p);
+  HIP(hipGetLastError());
+  for (bool quantized : {true, false}) {
+    HIP(hipMemset(y.p, 0, y.n * sizeof(float)));
+    if (quantized)
+      prefill_wmma<true><<<n / 16, 256>>>(mx.p, scale.p, x.p, y.p, k);
+    else
+      prefill_wmma<false><<<n / 16, 256>>>((byte *)w.p, nullptr, x.p, y.p, k);
+    HIP(hipGetLastError());
+    auto result = y.get();
+    for (int m = 0; m < 16; ++m)
+      for (int j = 0; j < n; ++j) {
+        float sum = 0;
+        for (int i = 0; i < k; ++i)
+          sum += a[m * k + i] * expand(b[j * k + i]);
+        require(result[m * n + j] == sum);
+      }
+  }
+}
+
+void check_bulk() {
+  constexpr int m = Device::large, k = 384, n = 64;
+  Buffer<BF> w(n * k);
+  Buffer<byte> mx(n * k);
+  Buffer<float> scales(n * k / 32), x(m * k), y(m * n), ref(m * n);
+  std::mt19937 rng(97);
+  std::vector<BF> weights(w.n);
+  Vec a(x.n), s(scales.n);
+  for (auto &v : weights)
+    v = bf(float(int(rng() % 201) - 100) / 64);
+  for (auto &v : s)
+    v = std::ldexp(1.f, -int(rng() % 9));
+  for (auto &v : a)
+    v = float(int(rng() % 65536) - 32768) / 2048;
+  w.put(weights.data());
+  scales.put(s.data());
+  x.put(a.data());
+  pack8<<<n * k / 256, 256>>>(w.p, scales.p, mx.p);
+  HIP(hipGetLastError());
+  for (int mode = 0; mode < 3; ++mode) {
+    if (mode == 0)
+      bulk_projection<false>
+          <<<dim3(n / 32, m / 8), 256>>>((byte *)w.p, nullptr, x.p, y.p, k);
+    else if (mode == 1)
+      bulk_projection<true>
+          <<<dim3(n / 32, m / 8), 256>>>(mx.p, scales.p, x.p, y.p, k);
+    else
+      bulk_mx<<<dim3(n / 32, m / 32), 256>>>(mx.p, scales.p, x.p, y.p, k);
+    HIP(hipGetLastError());
+    for (int j = 0; j < m; j += mode == 2 ? 16 : 8) {
+      if (mode == 0)
+        matvec<false, 8><<<n / 8, 256>>>((byte *)w.p, nullptr, x.p + j * k,
+                                         ref.p + j * n, k);
+      else if (mode == 1)
+        matvec<true, 8>
+            <<<n / 8, 256>>>(mx.p, scales.p, x.p + j * k, ref.p + j * n, k);
+      else
+        prefill_wmma<true>
+            <<<n / 16, 256>>>(mx.p, scales.p, x.p + j * k, ref.p + j * n, k);
+      HIP(hipGetLastError());
+    }
+    require(
+        !std::memcmp(y.get().data(), ref.get().data(), y.n * sizeof(float)));
+  }
+  auto cuts = ActivationCuts::make();
+  Buffer<ActivationCuts> table(1);
+  table.put(&cuts);
+  Buffer<float> hidden(a.size());
+  quantize_hidden<<<a.size() / 256, 256>>>(x.p, hidden.p, table.p);
+  HIP(hipGetLastError());
+  for (auto &v : a)
+    v = activation(v);
+  quantize(a);
+  require(
+      !std::memcmp(hidden.get().data(), a.data(), a.size() * sizeof(float)));
+}
+
 int main() {
   int count;
   HIP(hipGetDeviceCount(&count));
   require(count > 0);
   for (int d = 0; d < count; d++) {
     HIP(hipSetDevice(d));
+    hipDeviceProp_t prop{};
+    HIP(hipGetDeviceProperties(&prop, d));
+    if (std::string(prop.gcnArchName).starts_with("gfx1201")) {
+      check_bulk();
+      check_wmma();
+      std::cout << "wmma exact=1024\n";
+    }
     check_sparse();
     Buffer<BF> w(256);
     Buffer<byte> packed(256);
@@ -171,36 +379,11 @@ int main() {
       require(std::bit_cast<unsigned>(ref[i]) ==
               std::bit_cast<unsigned>(actual[i]));
     require(expected == res.get());
-    Buffer<ExpertBatch::Entry> tile(1);
-    auto entry = batch.entries[0];
-    entry.slot = 0;
-    tile.put(&entry);
-    Buffer<BF> inputs(2 * L);
-    std::vector<BF> data(2 * L);
-    for (int i = 0; i < 2 * L; i++)
-      data[i] = bf(float(i % 31 - 15) / 32);
-    inputs.put(data.data());
-    for (int m = 0; m < 2; m++) {
-      routed<L, true><<<F / 16, 256>>>(entry.w1, entry.s1, inputs.p + m * L,
-                                       tmp.p + m * F);
-      activate<<<F / 256, 256>>>(tmp.p + m * F, middle.p + m * F);
-      routed<F, false>
-          <<<L / 8, 256>>>(entry.w2, entry.s2, middle.p + m * F, res.p + m * L);
-      HIP(hipGetLastError());
-    }
-    ref = tmp.get();
-    expected = res.get();
-    HIP(hipMemset(tmp.p, 0, 2 * F * sizeof(float)));
-    HIP(hipMemset(res.p, 0, 2 * L * sizeof(BF)));
-    expert_tiles<true, 2><<<F / 16, 256>>>(tile.p, inputs.p, tmp.p);
-    activate<<<2 * F / 256, 256>>>(tmp.p, middle.p);
-    expert_tiles<false, 2><<<L / 8, 256>>>(tile.p, middle.p, res.p);
-    HIP(hipGetLastError());
-    actual = tmp.get();
-    for (int i = 0; i < 2 * F; i++)
-      require(std::bit_cast<unsigned>(ref[i]) ==
-              std::bit_cast<unsigned>(actual[i]));
-    require(expected == res.get());
+    check_expert<2>(batch.entries[0]);
+    check_expert<4>(batch.entries[0]);
+    check_expert<8>(batch.entries[0]);
+    check_expert<16>(batch.entries[0]);
+    check_gdp_chunk();
     for (int i = 0; i < 256; i++)
       b[i] = float(i % 13 - 6) / 8;
     x.put(b.data());
@@ -235,6 +418,6 @@ int main() {
               std::bit_cast<unsigned>(float(i % 256) + (i / 4096) * .5f));
     std::cout << "device " << d
               << " exact pack=256 gemv=16 verify=64 grouped=9728 mqa=4096 "
-                 "paired=9728 tile=128 causal=8192\n";
+                 "expert_tiles=145920 gdp_state=196608 tile=128 causal=8192\n";
   }
 }

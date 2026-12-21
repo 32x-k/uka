@@ -45,6 +45,13 @@ a separate causal cache, verifies the current token and three proposals
 together, and commits GDP state and convolution history at the accepted
 prefix. The remaining one to three output slots use Plain. The acceptance
 fraction is `accepted / proposed` and excludes the target bonus token.
+Only consecutive matches count. For MTP, `accepted_by_depth=a,b,c` counts
+matches at each successive position. The conditional rates are
+`a / (proposed / 3)`, `b / a` and `c / b` when their denominators are
+nonzero. Their numerators sum to `accepted`. The draft receives the normalized
+final wide readout and the next token embedding. Each subsequent draft step
+uses the normalized output of the preceding draft layer. Both inputs
+have their own additional Megatron RMSNorm before projection.
 Vision weights are omitted. At the default capacity both modes bind routed expert
 IDs 0 through 232 to gfx1201 and the remaining IDs to gfx1151. Larger
 capacities automatically reduce this split to reserve cache space.
@@ -59,6 +66,34 @@ MTP always uses serial prompt processing to populate its draft cache.
 `ttft_s` measures prompt processing through the first greedy ID, excluding
 model loading, tokenization and state reset. `--fixed-count` continues
 after EOS like `--repeat-check` but runs each input once.
+
+### Plain prefill kernels
+
+The first 36 layers keep the original projection and GDP preparation
+order to limit rounding differences before top-k routing. In the second
+half, full 16-position blocks use gfx1201 BF16 WMMA for aligned MXFP8
+trunk and BF16 latent projections. Latent inputs contribute two additional
+residual products. Eight waves reduce K in a fixed order with FP32
+accumulation. The router, BF16 GDP projections, indexer key and
+four-position tails use the existing projection kernels.
+
+Prompts shorter than 16 positions retain the original GDP preparation.
+All GDP layers keep each state column in registers across the block.
+In the second half, the GPU also computes the causal convolution and
+copies the final three pre-convolution rows back before scalar processing.
+On both GPUs, expert batches use tiles of 16, 8, 4, 2 or 1 positions,
+preserving the per-token reduction order.
+
+Plain and MTP decode reuse the pinned projection buffers for GDP
+transfers and look up expert pointers in a table built at load time.
+Four-position verification uses separate upload slots and one causal
+attention batch. GDP state and convolution history remain available at
+each prefix. Serial Plain runs keep their original transfer path.
+
+Batched prefill is approximate. Use `--serial-prefill` for the scalar reference
+and `--repeat-check` for greedy repeatability. MTP uses the scalar prompt
+path. The device test covers projection layout, causal convolution, GDP
+state and expert tiles without loading the checkpoint.
 
 ## Local chat server
 

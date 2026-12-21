@@ -72,6 +72,8 @@ struct Native {
         field(field(wide, "retention"), "max_forget", Json::Number).nval == .1);
     auto &mtp = field(j, "mtp");
     require(number(mtp, "n_layers") == 1 && number(mtp, "depth") == 3 &&
+            str(mtp, "target_activation_layers") == "-1" &&
+            str(mtp, "norm_strategy") == "megatron" &&
             flag(mtp, "is_moe") && flag(mtp, "shortcut_moe"));
     for (auto obj : {&j, &mtp}) {
       auto &d = field(*obj, "dsa");

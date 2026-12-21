@@ -29,6 +29,7 @@ static void native_test() {
       "conv_kernel_size":4,"num_householder":3},
     "dsa":{"topk":2048,"n_heads":4,"head_dim":128,"rope_head_dim":0,"fp8_indexer":true,"fp8_kv_cache":true},
     "mtp":{"n_layers":1,"depth":3,"is_moe":true,"shortcut_moe":true,
+      "target_activation_layers":"-1","norm_strategy":"megatron",
       "dsa":{"topk":2048,"n_heads":4,"head_dim":128,"rope_head_dim":0,"fp8_indexer":true,"fp8_kv_cache":false}},
     "residual":{"wide_residual":{"num_residuals":3,"wide_embedding":false,"retention":{"max_forget":0.1}}},
     "quantization":{"qformat_weight":"fp8_e4m3","qformat_act":"fp8_e4m3",
@@ -60,7 +61,7 @@ static void native_test() {
   rejects([&] { plan(cfg, 1, GiB); });
   rejects([&] { plan(cfg, 1, 31 * GiB, GiB); });
   for (auto key : {"M-M", "2048", "mxfp4", "fp8_e4m3", "num_householder",
-                   "wide_residual", "depth"}) {
+                   "wide_residual", "depth", "-1", "megatron"}) {
     auto bad = config;
     bad[bad.find(key)] = '?';
     std::istringstream input(bad);

@@ -1,0 +1,643 @@
+#include "uka/glimmer_chat.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <string>
+#include <vector>
+
+namespace uka::glimmer {
+namespace {
+
+constexpr std::string_view kBos = "<|begin_of_text|>";
+constexpr std::string_view kStart = "<|start|>";
+constexpr std::string_view kMessage = "<|message|>";
+constexpr std::string_view kEot = "<|eot|>";
+constexpr std::string_view kEom = "<|eom|>";
+
+std::string trim_copy(std::string_view text) {
+    size_t begin = 0;
+    size_t end = text.size();
+    while (begin < end && std::isspace(static_cast<unsigned char>(text[begin]))) ++begin;
+    while (end > begin && std::isspace(static_cast<unsigned char>(text[end - 1]))) --end;
+    return std::string(text.substr(begin, end - begin));
+}
+
+void replace_all(std::string& text, std::string_view from, std::string_view to) {
+    if (from.empty()) return;
+    size_t pos = 0;
+    while ((pos = text.find(from, pos)) != std::string::npos) {
+        text.replace(pos, from.size(), to);
+        pos += to.size();
+    }
+}
+
+std::string escape_text(std::string_view text) {
+    std::string out(text);
+    replace_all(out, "<|", "< |");
+    replace_all(out, "<image>", "< image>");
+    replace_all(out, "<video>", "< video>");
+    return out;
+}
+
+std::string escape_header(std::string_view text) {
+    std::string out = escape_text(text);
+    for (char& ch : out) {
+        if (ch == '\r' || ch == '\n') ch = ' ';
+    }
+    return out;
+}
+
+std::string escape_attr(std::string_view text) {
+    std::string out = escape_header(text);
+    replace_all(out, "&", "&amp;");
+    replace_all(out, "\"", "&quot;");
+    replace_all(out, "'", "&#39;");
+    replace_all(out, "<", "&lt;");
+    replace_all(out, ">", "&gt;");
+    return out;
+}
+
+std::string unescape_attr(std::string text) {
+    replace_all(text, "&quot;", "\"");
+    replace_all(text, "&#39;", "'");
+    replace_all(text, "&lt;", "<");
+    replace_all(text, "&gt;", ">");
+    replace_all(text, "&amp;", "&");
+    return text;
+}
+
+std::string today_string() {
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+#if defined(_WIN32)
+    localtime_s(&local, &now);
+#else
+    localtime_r(&now, &local);
+#endif
+    char buffer[16];
+    std::snprintf(buffer, sizeof(buffer), "%04d-%02d-%02d", local.tm_year + 1900,
+                  local.tm_mon + 1, local.tm_mday);
+    return std::string(buffer);
+}
+
+std::string value_to_text(const JsonValue& value) {
+    switch (value.type) {
+        case JsonValue::Type::kNull:
+            return "null";
+        case JsonValue::Type::kBool:
+            return value.boolean ? "true" : "false";
+        case JsonValue::Type::kNumber:
+            return glimmer_json_dump(value);
+        case JsonValue::Type::kString:
+            return value.string;
+        default:
+            return glimmer_json_dump(value);
+    }
+}
+
+std::string render_atem(const GlimmerToolCall& call) {
+    std::string out = "<atem:function_calls>\n<atem:invoke name=\"";
+    out += escape_attr(call.name);
+    out += "\">\n";
+    JsonValue args;
+    std::string error;
+    const bool parsed =
+        !call.arguments.empty() && parse_json(call.arguments, args, error) && args.is_object();
+    if (parsed) {
+        for (const auto& entry : args.object) {
+            out += "<atem:parameter name=\"";
+            out += escape_attr(entry.first);
+            out += "\">";
+            out += escape_text(value_to_text(entry.second));
+            out += "</atem:parameter>\n";
+        }
+    }
+    out += "</atem:invoke>\n</atem:function_calls>";
+    return out;
+}
+
+std::string fn_line(const GlimmerToolDef& tool) {
+    std::string parameters = tool.parameters_json;
+    if (parameters.empty()) {
+        parameters = "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}";
+    }
+    std::string out = "\n{\"name\": ";
+    out += glimmer_json_escape(tool.name);
+    out += ", \"description\": ";
+    out += glimmer_json_escape(tool.description);
+    out += ", \"parameters\": ";
+    out += parameters;
+    out += "}";
+    return out;
+}
+
+std::string render_tool_defs(const std::vector<GlimmerToolDef>& tools) {
+    std::string out =
+        "In this environment you have access to a set of tools you can use to answer the "
+        "user's question.\n\n"
+        "You can invoke a function by writing a \"<atem:function_calls>\" block like the "
+        "following:\n"
+        "<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n"
+        "<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n"
+        "</atem:invoke>\n</atem:function_calls>\n\n"
+        "String and scalar parameters should be specified as is, while lists and objects should "
+        "use JSON format. Note that spaces for string values are not stripped. The output is not "
+        "expected to be valid XML and is parsed with regular expressions.\n"
+        "Here are the functions available in JSONSchema format:\n";
+    out += "// Tool metadata\n{\"name\": \"\", \"description\": \"\"}";
+    out += "\n// Function schemas";
+    for (const GlimmerToolDef& tool : tools) out += fn_line(tool);
+    out +=
+        "\n\nHere are examples of how to call functions in the tool set. To make parallel tool "
+        "calls, emit each call as its own message (one tool call per message) in consecutive "
+        "messages, as shown below:\n"
+        "(If the tool namespace is not specified, invoke the function directly as "
+        "`example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n"
+        "to=example_tool_name_1.example_function_name_1\n\n"
+        "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n"
+        "<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n"
+        "</atem:invoke>\n</atem:function_calls>\n\n"
+        "to=example_tool_name_2.example_function_name_2\n\n"
+        "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n"
+        "<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\n"
+        "that can span\n\"multiple\" lines\n</atem:parameter>\n"
+        "<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n"
+        "</atem:invoke>\n</atem:function_calls>\n\n"
+        "Tool Use Constraints:\n"
+        "You can only invoke one tool call in a single message. To invoke multiple tools in "
+        "parallel, emit them across separate messages in the same assistant turn, one per "
+        "message.";
+    return out;
+}
+
+std::string render_valid_recipients(const std::vector<GlimmerToolDef>& tools) {
+    std::string out =
+        "Use the appropriate recipient for each message:\n\n"
+        "- \"self\": private reasoning and tool planning.\n"
+        "- \"commentary\": user-visible intermediate updates while the assistant will continue "
+        "working, including messages sent to the user before or between tool calls.\n";
+    std::vector<std::string> recipients{"\"self\"", "\"commentary\""};
+    if (!tools.empty()) {
+        recipients.push_back("\"[func_name] (e.g., " + escape_header(tools.front().name) + ")\"");
+        std::vector<std::string> names;
+        for (const GlimmerToolDef& tool : tools) names.push_back(tool.name);
+        std::sort(names.begin(), names.end());
+        names.erase(std::unique(names.begin(), names.end()), names.end());
+        for (const std::string& name : names) recipients.push_back("\"" + escape_header(name) + "\"");
+        out += "- \"tool\" or \"[tool name]\": the name of the tool to call.\n";
+    }
+    recipients.push_back("\"user\"");
+    out +=
+        "- \"user\": messages that end the assistant turn, such as a completed response or "
+        "clarification question that waits for the user's reply; do not use for pre-tool updates "
+        "or partial responses.\n";
+    out += "\n# Valid recipients: ";
+    for (size_t i = 0; i < recipients.size(); ++i) {
+        if (i != 0) out += ", ";
+        out += recipients[i];
+    }
+    out += ".";
+    return out;
+}
+
+std::string find_tool_name(const std::vector<GlimmerChatMessage>& messages,
+                           std::string_view tool_call_id) {
+    if (tool_call_id.empty()) return std::string();
+    for (const GlimmerChatMessage& message : messages) {
+        for (const GlimmerToolCall& call : message.tool_calls) {
+            if (call.id == tool_call_id) return call.name;
+        }
+    }
+    return std::string();
+}
+
+std::string extract_attr(std::string_view tag, std::string_view name) {
+    const std::string key = std::string(name) + "=\"";
+    size_t pos = tag.find(key);
+    if (pos == std::string_view::npos) return std::string();
+    pos += key.size();
+    const size_t end = tag.find('"', pos);
+    if (end == std::string_view::npos) return std::string();
+    return unescape_attr(std::string(tag.substr(pos, end - pos)));
+}
+
+bool looks_like_number(std::string_view text) {
+    if (text.empty()) return false;
+    char* end = nullptr;
+    const std::string copy(text);
+    std::strtod(copy.c_str(), &end);
+    return end != nullptr && *end == '\0';
+}
+
+std::string parameter_value_to_json(std::string_view raw) {
+    std::string value(raw);
+    while (!value.empty() && (value.front() == '\n' || value.front() == '\r')) {
+        value.erase(value.begin());
+    }
+    const std::string trimmed = trim_copy(value);
+    if (trimmed.empty()) return "\"\"";
+    if (trimmed.front() == '{' || trimmed.front() == '[') {
+        JsonValue parsed;
+        std::string error;
+        if (parse_json(trimmed, parsed, error)) return glimmer_json_dump(parsed);
+    }
+    if (trimmed == "true" || trimmed == "false" || trimmed == "null") return trimmed;
+    if (looks_like_number(trimmed)) return trimmed;
+    return glimmer_json_escape(value);
+}
+
+std::string make_call_id(size_t index) {
+    static uint32_t counter = 0;
+    ++counter;
+    char buffer[64];
+    std::snprintf(buffer, sizeof(buffer), "call_%zu_%08x", index, counter * 2654435761u);
+    return std::string(buffer);
+}
+
+void parse_atem_calls(std::string_view body, std::string_view fallback_name,
+                      std::vector<GlimmerToolCall>& calls) {
+    size_t pos = 0;
+    while ((pos = body.find("<atem:function_calls>", pos)) != std::string_view::npos) {
+        const size_t block_end = body.find("</atem:function_calls>", pos);
+        const size_t block_limit =
+            block_end == std::string_view::npos ? body.size() : block_end;
+        size_t invoke = pos + std::strlen("<atem:function_calls>");
+        while (invoke < block_limit &&
+               (invoke = body.find("<atem:invoke", invoke)) != std::string_view::npos &&
+               invoke < block_limit) {
+            const size_t tag_end = body.find('>', invoke);
+            if (tag_end == std::string_view::npos || tag_end > block_limit) break;
+            const std::string_view tag = body.substr(invoke, tag_end - invoke + 1);
+            std::string name = extract_attr(tag, "name");
+            if (name.empty()) name = std::string(fallback_name);
+            size_t invoke_end = body.find("</atem:invoke>", tag_end);
+            if (invoke_end == std::string_view::npos || invoke_end > block_limit) {
+                invoke_end = block_limit;
+            }
+            const std::string_view invoke_body =
+                body.substr(tag_end + 1, invoke_end - (tag_end + 1));
+            std::string args = "{";
+            bool first = true;
+            size_t param = 0;
+            while ((param = invoke_body.find("<atem:parameter", param)) !=
+                   std::string_view::npos) {
+                const size_t param_tag_end = invoke_body.find('>', param);
+                if (param_tag_end == std::string_view::npos) break;
+                const std::string_view param_tag =
+                    invoke_body.substr(param, param_tag_end - param + 1);
+                const std::string param_name = extract_attr(param_tag, "name");
+                const size_t param_close =
+                    invoke_body.find("</atem:parameter>", param_tag_end);
+                if (param_close == std::string_view::npos) break;
+                const std::string_view param_value =
+                    invoke_body.substr(param_tag_end + 1,
+                                       param_close - (param_tag_end + 1));
+                if (!first) args += ", ";
+                args += glimmer_json_escape(param_name);
+                args += ": ";
+                args += parameter_value_to_json(param_value);
+                first = false;
+                param = param_close + std::strlen("</atem:parameter>");
+            }
+            args += "}";
+            GlimmerToolCall call;
+            call.id = make_call_id(calls.size());
+            call.name = name;
+            call.arguments = args;
+            calls.push_back(std::move(call));
+            invoke = invoke_end + std::strlen("</atem:invoke>");
+        }
+        pos = block_end == std::string_view::npos
+                  ? body.size()
+                  : block_end + std::strlen("</atem:function_calls>");
+    }
+}
+
+std::string strip_special_tokens(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    size_t i = 0;
+    while (i < raw.size()) {
+        if (raw[i] == '<' && i + 1 < raw.size() && raw[i + 1] == '|') {
+            const size_t end = raw.find("|>", i + 2);
+            if (end != std::string_view::npos) {
+                i = end + 2;
+                continue;
+            }
+        }
+        out.push_back(raw[i]);
+        ++i;
+    }
+    return out;
+}
+
+void parse_segment(std::string_view segment, bool end_of_turn, std::string_view fallback_name,
+                   GlimmerAssistantOutput& out) {
+    std::string body(segment);
+    if (body.rfind(kStart, 0) == 0) body.erase(0, kStart.size());
+    const size_t first = body.find_first_not_of(' ');
+    if (first == std::string::npos) return;
+    body.erase(0, first);
+    if (body.rfind("assistant", 0) == 0) {
+        body.erase(0, std::strlen("assistant"));
+        const size_t after = body.find_first_not_of(' ');
+        body.erase(0, after == std::string::npos ? body.size() : after);
+    }
+
+    std::string recipient;
+    if (body.rfind("to=", 0) == 0) {
+        const size_t marker = body.find(kMessage, 3);
+        if (marker != std::string::npos) {
+            recipient = body.substr(3, marker - 3);
+            const size_t spaces = recipient.find_last_not_of(' ');
+            if (spaces != std::string::npos) recipient.erase(spaces + 1);
+            body.erase(0, marker + kMessage.size());
+        }
+    }
+
+    if (recipient == "self") {
+        out.reasoning += body;
+        return;
+    }
+    if (recipient == "commentary") {
+        out.content += body;
+        return;
+    }
+    if (recipient == "user") {
+        out.content += body;
+        out.end_of_turn = end_of_turn;
+        return;
+    }
+
+    const size_t atem = body.find("<atem:function_calls>");
+    if (atem != std::string::npos) {
+        if (atem > 0) out.content += body.substr(0, atem);
+        parse_atem_calls(std::string_view(body).substr(atem),
+                         recipient.empty() ? fallback_name : std::string_view(recipient),
+                         out.tool_calls);
+        out.end_of_turn = end_of_turn;
+        return;
+    }
+
+    if (recipient.empty()) {
+        out.content += body;
+        out.end_of_turn = end_of_turn;
+        return;
+    }
+
+    // A recipient that is not a known role and has no atem block is still a
+    // tool-ish message; keep the text so nothing is silently dropped.
+    out.content += body;
+    out.end_of_turn = end_of_turn;
+}
+
+} // namespace
+
+std::string glimmer_json_escape(std::string_view text) {
+    std::string out;
+    out.reserve(text.size() + 2);
+    out.push_back('"');
+    static const char* kHex = "0123456789abcdef";
+    for (const char raw : text) {
+        const unsigned char ch = static_cast<unsigned char>(raw);
+        switch (ch) {
+            case '"':
+                out += "\\\"";
+                break;
+            case '\\':
+                out += "\\\\";
+                break;
+            case '\b':
+                out += "\\b";
+                break;
+            case '\f':
+                out += "\\f";
+                break;
+            case '\n':
+                out += "\\n";
+                break;
+            case '\r':
+                out += "\\r";
+                break;
+            case '\t':
+                out += "\\t";
+                break;
+            default:
+                if (ch < 0x20) {
+                    out += "\\u00";
+                    out.push_back(kHex[ch >> 4]);
+                    out.push_back(kHex[ch & 0xF]);
+                } else {
+                    out.push_back(raw);
+                }
+                break;
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+std::string glimmer_json_dump(const JsonValue& value) {
+    switch (value.type) {
+        case JsonValue::Type::kNull:
+            return "null";
+        case JsonValue::Type::kBool:
+            return value.boolean ? "true" : "false";
+        case JsonValue::Type::kNumber: {
+            if (value.is_integer) return std::to_string(value.integer);
+            if (!std::isfinite(value.number)) return "null";
+            char buffer[64];
+            std::snprintf(buffer, sizeof(buffer), "%.17g", value.number);
+            return std::string(buffer);
+        }
+        case JsonValue::Type::kString:
+            return glimmer_json_escape(value.string);
+        case JsonValue::Type::kArray: {
+            std::string out = "[";
+            for (size_t i = 0; i < value.array.size(); ++i) {
+                if (i != 0) out += ", ";
+                out += glimmer_json_dump(value.array[i]);
+            }
+            out += "]";
+            return out;
+        }
+        case JsonValue::Type::kObject: {
+            std::string out = "{";
+            for (size_t i = 0; i < value.object.size(); ++i) {
+                if (i != 0) out += ", ";
+                out += glimmer_json_escape(value.object[i].first);
+                out += ": ";
+                out += glimmer_json_dump(value.object[i].second);
+            }
+            out += "}";
+            return out;
+        }
+    }
+    return "null";
+}
+
+std::string glimmer_render_chat(const std::vector<GlimmerChatMessage>& messages,
+                                const std::vector<GlimmerToolDef>& tools,
+                                const GlimmerChatOptions& options) {
+    size_t first = 0;
+    std::string instructions;
+    if (!messages.empty() &&
+        (messages[0].role == "system" || messages[0].role == "developer")) {
+        instructions = escape_text(messages[0].content);
+        first = 1;
+        replace_all(instructions, "Reasoning effort", "Reasoning strength");
+        replace_all(instructions, "Reasoning Effort", "Reasoning Strength");
+        replace_all(instructions, "reasoning effort", "reasoning strength");
+        replace_all(instructions, "REASONING EFFORT", "REASONING STRENGTH");
+    }
+
+    std::vector<std::string> parts;
+    parts.emplace_back(
+        "You are an open source large language model trained by Meta Superintelligence Labs");
+    parts.push_back("Knowledge cutoff: " + options.cutoff_date + ".");
+    const std::string current_date =
+        options.current_date.empty() ? today_string() : options.current_date;
+    if (!current_date.empty()) parts.push_back("Current date: " + current_date + ".");
+    if (!instructions.empty()) parts.push_back(instructions);
+    if (!tools.empty()) parts.push_back(trim_copy(render_tool_defs(tools)));
+    std::string lowered = instructions;
+    for (char& ch : lowered) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (lowered.find("reasoning strength:") == std::string::npos) {
+        parts.push_back("Reasoning strength: " + std::to_string(options.reasoning_strength) + ".");
+    }
+    parts.push_back(trim_copy(render_valid_recipients(tools)));
+
+    std::string out(kBos);
+    out += kStart;
+    out += "system";
+    out += kMessage;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (i != 0) out += "\n\n";
+        out += parts[i];
+    }
+    out += kEot;
+
+    for (size_t index = first; index < messages.size(); ++index) {
+        const GlimmerChatMessage& message = messages[index];
+        const std::string_view role = message.role;
+        const bool last = index + 1 == messages.size();
+        const std::string end_token =
+            (!last && messages[index + 1].role == message.role) ? std::string(kEom)
+                                                                : std::string(kEot);
+        if (role == "system" || role == "developer") {
+            out += kStart;
+            out += role;
+            out += kMessage;
+            out += escape_text(message.content);
+            out += kEot;
+        } else if (role == "user") {
+            out += kStart;
+            out += "user";
+            out += kMessage;
+            out += escape_text(message.content);
+            out += kEot;
+        } else if (role == "tool") {
+            std::string name = message.name;
+            if (name.empty()) name = find_tool_name(messages, message.tool_call_id);
+            if (name.empty()) name = message.tool_call_id;
+            out += kStart;
+            out += "tool ";
+            out += escape_header(name);
+            out += kMessage;
+            out += "<tool_output name=\"";
+            out += escape_attr(name);
+            out += "\">\n";
+            out += escape_text(message.content);
+            out += "\n</tool_output>";
+            out += kEot;
+        } else if (role == "assistant") {
+            if (!message.reasoning_content.empty()) {
+                out += kStart;
+                out += "assistant to=self";
+                out += kMessage;
+                out += escape_text(message.reasoning_content);
+                out += kEom;
+            }
+            const std::string body = escape_text(message.content);
+            if (!message.tool_calls.empty()) {
+                if (!body.empty()) {
+                    out += kStart;
+                    out += "assistant to=commentary";
+                    out += kMessage;
+                    out += body;
+                    out += kEom;
+                }
+                for (size_t call = 0; call < message.tool_calls.size(); ++call) {
+                    const GlimmerToolCall& tool_call = message.tool_calls[call];
+                    out += kStart;
+                    out += "assistant to=";
+                    out += escape_header(tool_call.name);
+                    out += kMessage;
+                    out += render_atem(tool_call);
+                    out += (call + 1 == message.tool_calls.size()) ? end_token
+                                                                  : std::string(kEom);
+                }
+            } else if (!body.empty() || message.reasoning_content.empty()) {
+                out += kStart;
+                out += "assistant to=user";
+                out += kMessage;
+                out += body;
+                out += kEot;
+            }
+        }
+    }
+    if (options.add_generation_prompt) {
+        out += kStart;
+        out += "assistant";
+    }
+    return out;
+}
+
+GlimmerAssistantOutput glimmer_parse_assistant(std::string_view raw,
+                                               std::string_view fallback_tool_name) {
+    // <|end_of_text|> is the canonical EOS; treat it exactly like <|eot|> so it
+    // cannot leak into the visible content.
+    std::string normalized(raw);
+    for (size_t at = normalized.find("<|end_of_text|>"); at != std::string::npos;
+         at = normalized.find("<|end_of_text|>", at)) {
+        normalized.replace(at, std::strlen("<|end_of_text|>"), kEot);
+    }
+    raw = normalized;
+    GlimmerAssistantOutput out;
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        const size_t eom = raw.find(kEom, pos);
+        const size_t eot = raw.find(kEot, pos);
+        size_t end = std::string_view::npos;
+        bool is_eot = false;
+        if (eom != std::string_view::npos && eot != std::string_view::npos) {
+            if (eom < eot) {
+                end = eom;
+            } else {
+                end = eot;
+                is_eot = true;
+            }
+        } else if (eom != std::string_view::npos) {
+            end = eom;
+        } else if (eot != std::string_view::npos) {
+            end = eot;
+            is_eot = true;
+        }
+        const std::string_view segment =
+            end == std::string_view::npos ? raw.substr(pos) : raw.substr(pos, end - pos);
+        parse_segment(segment, is_eot, fallback_tool_name, out);
+        if (end == std::string_view::npos) break;
+        pos = end + kEom.size();
+    }
+    if (out.content.empty() && out.reasoning.empty() && out.tool_calls.empty()) {
+        out.content = trim_copy(strip_special_tokens(raw));
+    }
+    return out;
+}
+
+} // namespace uka::glimmer
