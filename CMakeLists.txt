@@ -853,6 +853,7 @@ target_compile_options(uka-nano-test PRIVATE -O3 -Wall -Wextra -Werror -ffp-cont
 uka_add_test(uka-nano-test cpu-fast uka-nano-test)
 
 add_executable(uka-nano-bench EXCLUDE_FROM_ALL src/nano/bench.cpp)
+target_include_directories(uka-nano-bench PRIVATE include)
 target_compile_features(uka-nano-bench PRIVATE cxx_std_20)
 target_compile_options(uka-nano-bench PRIVATE -O3 -Wall -Wextra -Werror
     -ffp-contract=off -Rpass-analysis=kernel-resource-usage ${HIP_ARCH_FLAGS})
@@ -860,6 +861,7 @@ target_link_libraries(uka-nano-bench PRIVATE amdhip64)
 if("gfx1201" IN_LIST UKA_HIP_ARCHS)
     set_target_properties(uka-nano-bench PROPERTIES EXCLUDE_FROM_ALL FALSE)
     uka_add_test(uka-nano-dsa gpu-smoke uka-nano-bench --dsa)
+    uka_add_test(uka-nano-exl3 gpu-smoke uka-nano-bench --exl3)
 endif()
 
 # Standalone Nano text inference. Keep model files optional in normal CI.

@@ -202,16 +202,35 @@ struct Choice {
 };
 inline auto route(Input logits, Input bias) {
   require(logits.size() == E && bias.size() == E);
-  std::array<Choice, E> c;
+  // Descending by (weight + bias) with ties kept in ascending ID order, which
+  // is exactly what a stable sort of the full E entries yields. A bounded
+  // insertion keeps this off the allocation and comparison path per token.
+  std::array<Choice, A> top;
+  std::array<float, A> keys;
+  int kept = 0;
   for (int i = 0; i < E; i++) {
     require(std::isfinite(logits[i]) && std::isfinite(bias[i]));
-    c[i] = {i, sigmoid(logits[i])};
+    Choice c{i, sigmoid(logits[i])};
+    float key = c.weight + bias[i];
+    int p = 0;
+    while (p < kept && !(key > keys[p]))
+      p++;
+    if (p == kept) {
+      if (kept < A) {
+        top[kept] = c;
+        keys[kept++] = key;
+      }
+      continue;
+    }
+    if (kept < A)
+      kept++;
+    for (int k = kept - 1; k > p; k--) {
+      top[k] = top[k - 1];
+      keys[k] = keys[k - 1];
+    }
+    top[p] = c;
+    keys[p] = key;
   }
-  std::stable_sort(c.begin(), c.end(), [&](Choice a, Choice b) {
-    return a.weight + bias[a.id] > b.weight + bias[b.id];
-  });
-  std::array<Choice, A> top;
-  std::copy_n(c.begin(), A, top.begin());
   float sum = 0;
   for (auto a : top)
     sum += a.weight;

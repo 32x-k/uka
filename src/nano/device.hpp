@@ -24,7 +24,7 @@ __global__ void matvec(const byte *w, const float *scales, const float *input,
     output += blockIdx.y * M * gridDim.x * (blockDim.x / 32);
   }
   float a[M] = {};
-#pragma unroll 4
+#pragma unroll 8
   for (int j = lane; j < cols; j += 32) {
     int i = row * cols + j;
     float v = mx ? e4(w[i]) * scales[i / 32]
@@ -39,6 +39,36 @@ __global__ void matvec(const byte *w, const float *scales, const float *input,
     if (!lane)
       output[m * gridDim.x * (blockDim.x / 32) + row] = v;
   }
+}
+// Decode issues several projections over the same activation. Each one is a
+// small grid on its own, so the tail of one leaves the SMs idle before the
+// next starts. Packing them into a single grid keeps the lane-to-K order and
+// the output offsets of the separate launches while filling those tails.
+struct Segment {
+  const byte *w;
+  const float *scales;
+  int blocks, offset;
+};
+template <bool mx>
+__global__ void matvec_segments(const Segment *segments,
+                                const float *input, float *output, int cols) {
+  int block = blockIdx.x, segment = 0;
+  while (block >= segments[segment].blocks)
+    block -= segments[segment++].blocks;
+  int row = block * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+  const byte *w = segments[segment].w;
+  float *out = output + segments[segment].offset;
+  float a = 0;
+#pragma unroll 8
+  for (int j = lane; j < cols; j += 32) {
+    int i = row * cols + j;
+    float v = mx ? e4(w[i]) * segments[segment].scales[i / 32]
+                 : expand(reinterpret_cast<const BF *>(w)[i]);
+    a += v * input[j];
+  }
+  float v = sum32(a);
+  if (!lane)
+    out[row] = v;
 }
 // Keep the scalar lane-to-K assignment for projections that affect
 // routing. One wave accumulates four output channels for eight tokens.
@@ -304,11 +334,53 @@ struct Device {
     put(x);
     return get(project_device<M>(base, names, x.size(), mx));
   }
+  // Take the layout from the stored matrix so callers do not repeat it.
+  template <int M>
+  int project_device(const std::string &base,
+                     std::initializer_list<const char *> names, size_t count) {
+    return project_device<M>(
+        base, names, count,
+        bool(matrices.at(base + *names.begin() + ".weight").scales));
+  }
   template <int M>
   int project_device(const std::string &base,
                      std::initializer_list<const char *> names, size_t count,
                      bool mx) {
     int offset = 0;
+    if constexpr (M == 1) {
+      // Decode: several projections read the same activation, so pack the
+      // ones that share a layout into a single grid.
+      Segment segments[8];
+      int tail = 0, rows = 0, cols = 0;
+      bool uniform = true;
+      for (auto suffix : names) {
+        auto &w = matrices.at(base + suffix + ".weight");
+        if (w.rows % 8 || w.rows == 4 || w.cols != int(count) ||
+            bool(w.scales) != mx || (tail && w.cols != cols) || tail == 8) {
+          uniform = false;
+          break;
+        }
+        cols = w.cols;
+        segments[tail++] = {w.ptr, w.scales, w.rows / 8, rows};
+        rows += w.rows;
+      }
+      if (uniform && tail > 1 && rows <= output_size) {
+        // Rotate the staging slots so a queued copy never reads host memory
+        // that the next projection has already overwritten.
+        auto &staging = segment_staging[segment_next++ % 8];
+        std::copy_n(segments, tail, staging);
+        HIP(hipMemcpyAsync(segment_device, staging, tail * sizeof(Segment),
+                           hipMemcpyHostToDevice, 0));
+        if (mx)
+          matvec_segments<true><<<rows / 8, 256>>>(segment_device, input, output,
+                                                   cols);
+        else
+          matvec_segments<false><<<rows / 8, 256>>>(segment_device, input, output,
+                                                    cols);
+        HIP(hipGetLastError());
+        return rows;
+      }
+    }
     for (auto suffix : names) {
       auto &w = matrices.at(base + suffix + ".weight");
       require(M * w.cols == int(count) && bool(w.scales) == mx &&
@@ -369,9 +441,21 @@ struct Device {
     }
     return offset;
   }
+  Segment *segment_device = nullptr;
+  Segment *segment_staging[8]{};
+  unsigned segment_next = 0;
   BF *latent[2], *mid[2], *result[2];
   float *pre[2];
   const int hot;
+  // Per-layer expert residency. An empty map keeps the ID-order split that
+  // `hot` describes; a filled one carries the measured Hot Expert sets.
+  std::map<std::string, std::array<bool, E>> expert_hot;
+  std::map<std::string, std::array<uint64_t, E>> expert_hits;
+  bool record_hits = false;
+  bool on_primary(const std::string &base, int id) const {
+    auto it = expert_hot.find(base);
+    return it == expert_hot.end() ? id < hot : it->second[id];
+  }
   hipStream_t streams[2];
   BF *host[2];
   static constexpr int slot_size = (A + 1) * L;
@@ -382,18 +466,26 @@ struct Device {
   ~Device() {
     HIP(hipHostFree(upload));
     HIP(hipHostFree(download));
+    for (auto &staging : segment_staging)
+      if (staging)
+        HIP(hipHostFree(staging));
     for (int d : {1, 0}) {
       gpu[d].select();
       HIP(hipStreamDestroy(streams[d]));
       HIP(hipHostFree(host[d]));
     }
   }
-  Device(Checkpoint &ck, int slots = 233, bool bulk = false)
+  Device(Checkpoint &ck, int slots = 233, bool bulk = false,
+         const std::map<std::string, std::array<bool, E>> *placement = nullptr)
       : input_size(bulk ? large * 4 * D : input_capacity),
         output_size(bulk ? large * (Conv4::width + H * (R + 1 + V))
                          : 4 * 262144),
         hot(slots) {
     int n;
+    if (placement)
+      expert_hot = *placement;
+    for (auto &[base, set] : expert_hot)
+      require(int(std::count(set.begin(), set.end(), true)) == hot);
     HIP(hipGetDeviceCount(&n));
     for (int i = 0; i < n; i++) {
       hipDeviceProp_t prop{};
@@ -424,6 +516,9 @@ struct Device {
     }
     gpu[0].select();
     HIP(hipHostMalloc(&upload, input_size * sizeof(float)));
+    segment_device = (Segment *)gpu[0].alloc(8 * sizeof(Segment));
+    for (auto &staging : segment_staging)
+      HIP(hipHostMalloc(&staging, 8 * sizeof(Segment), hipHostMallocPortable));
     HIP(hipHostMalloc(&download, output_size * sizeof(float)));
     input = (float *)gpu[0].alloc(input_size * sizeof(float));
     output = (float *)gpu[0].alloc(output_size * sizeof(float));
@@ -446,7 +541,11 @@ struct Device {
       }
       if (key.ends_with(".qscale_weight"))
         continue;
-      auto &g = gpu[w.expert >= hot];
+      auto &g = gpu[w.expert < 0 || on_primary(
+                                    key.substr(0, key.find("experts.")),
+                                    w.expert)
+                            ? 0
+                            : 1];
       g.select();
       auto scaleKey = key.substr(0, key.rfind('.')) + ".qscale_weight";
       bool mx = ck.weights.contains(scaleKey);
@@ -515,6 +614,11 @@ struct Device {
         project(base, {"gate", "routed_expert_down_proj"}, shortcut);
     auto choices =
         route(Input(projections).first(E), vectors.at(base + "router_biases"));
+    if (record_hits) {
+      auto &hits = expert_hits[base];
+      for (int j = 0; j < A; j++)
+        ++hits[choices[j].id];
+    }
     auto z = Input(projections).subspan(E, L);
     Ticket ticket{choices};
     const auto *cached =
@@ -526,7 +630,7 @@ struct Device {
       int n = 0;
       for (int j = 0; j < A; j++) {
         int id = choices[j].id;
-        if ((id >= hot) != d)
+        if (on_primary(base, id) != (d == 0))
           continue;
         auto e = cached ? cached[id] : expert_entry(base, id);
         e.slot = j;
@@ -564,7 +668,8 @@ struct Device {
     for (int group : {1, 0})
       for (int j = 0; j < A; j++)
         if ((choices[j].id >= 210) == group) {
-          auto y = host[choices[j].id >= hot] + slot * slot_size + L;
+          auto y = host[on_primary(base, choices[j].id) ? 0 : 1] + slot *
+                  slot_size + L;
           for (int i = 0; i < L; i++)
             sum[i] += expand(y[j * L + i]) * choices[j].weight;
         }

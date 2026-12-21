@@ -103,8 +103,10 @@ struct PrefillDevice : Device {
   Ticket routes[large];
   int packed[capacity];
   explicit PrefillDevice(Checkpoint &ck, bool mtp, int slots = 233,
-                         bool bulk = false)
-      : Device(ck, slots, bulk && !mtp) {
+                         bool bulk = false,
+                         const std::map<std::string, std::array<bool, E>>
+                             *placement = nullptr)
+      : Device(ck, slots, bulk && !mtp, placement) {
     if (bulk || mtp) {
       gpu[0].select();
       cuts = (ActivationCuts *)gpu[0].alloc(sizeof(ActivationCuts));
@@ -200,9 +202,9 @@ struct PrefillDevice : Device {
       b.n = 0;
       b.tiles.clear();
       std::array<std::vector<ExpertBatch::Entry>, 5> buckets;
-      for (int id = d ? hot : 0; id < (d ? E : hot); id++) {
+      for (int id = 0; id < E; id++) {
         auto &slots = groups[id];
-        if (slots.empty())
+        if (slots.empty() || on_primary(base, id) != !d)
           continue;
         auto e = addresses[id];
         int first = b.n;
@@ -266,7 +268,8 @@ struct PrefillDevice : Device {
             auto choice = routes[m].choices[j];
             if ((choice.id >= 210) != group)
               continue;
-            auto y = work[choice.id >= hot].results + packed[m * A + j] * L;
+            auto y = work[on_primary(base, choice.id) ? 0 : 1].results +
+                     packed[m * A + j] * L;
             for (int i = 0; i < L; i++)
               sum[i] += expand(y[i]) * choice.weight;
           }

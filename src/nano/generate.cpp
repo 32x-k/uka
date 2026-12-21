@@ -1,3 +1,4 @@
+#include "exl3_checkpoint.hpp"
 #include "gdp_prefill.hpp"
 #include "long_mqa.hpp"
 #include "prefill.hpp"
@@ -23,9 +24,12 @@ struct Model : PrefillDevice {
   bool device_history = false;
   bool bulk_prompt = false;
   Token *prepared_rows = nullptr;
+  float *kv_staging = nullptr;
   ~Model() {
     if (prepared_rows)
       HIP(hipHostFree(prepared_rows));
+    if (kv_staging)
+      HIP(hipHostFree(kv_staging));
   }
   // Preserve the original reductions in the first half, before small
   // activation differences can propagate through many top-k decisions.
@@ -34,9 +38,38 @@ struct Model : PrefillDevice {
   int position = 0;
   LongCache sparse{};
   int limit;
-  explicit Model(Checkpoint &ck, bool enabled, int capacity)
+  // Adaptive speculation keeps MTP only while the drafts of the last rounds
+  // still pay for the extra Verify row.
+  static constexpr int auto_window = 8;
+  std::array<int, auto_window> recent{};
+  int recent_at = 0, recent_n = 0;
+  double mtp_rate() const {
+    int total = 0;
+    for (int i = 0; i < recent_n; i++)
+      total += recent[i];
+    return recent_n ? double(total) / recent_n : 3;
+  }
+  // Speculation is a per-prompt decision: one window of rounds is enough to
+  // tell a draft-friendly workload from one that never commits the extra
+  // rows, and freezing it keeps the two paths from alternating.
+  bool auto_on = true, auto_decided = false;
+  bool want_mtp() {
+    if (!auto_decided && recent_n == auto_window) {
+      auto_decided = true;
+      auto_on = mtp_rate() >= 1.2;
+    }
+    return auto_on;
+  }
+  void note_round(int accepted_rows) {
+    recent[recent_at] = accepted_rows;
+    recent_at = (recent_at + 1) % auto_window;
+    recent_n = std::min(recent_n + 1, auto_window);
+  }
+  explicit Model(Checkpoint &ck, bool enabled, int capacity,
+                 const std::map<std::string, std::array<bool, E>>
+                     *placement = nullptr)
       : PrefillDevice(ck, enabled, LongCache::slots(capacity),
-                      capacity >= large),
+                      capacity >= large, placement),
         pattern(ck.cfg.pattern), mtp(enabled), limit(capacity) {
     host_layers =
         std::count(pattern.begin(), pattern.begin() + fast_start, 'M');
@@ -47,6 +80,8 @@ struct Model : PrefillDevice {
       cache = (float *)gpu[0].alloc((8 + mtp) * dsa::top * 512 * 4);
     token = (Token *)gpu[0].alloc((!mtp && limit >= large ? large : chunk) *
                                   sizeof(Token));
+    HIP(hipHostMalloc(&kv_staging, large * 512 * sizeof(float),
+                      hipHostMallocPortable));
     for (int i = 1; i < 72; ++i)
       if (pattern[i] == 'E')
         cache_experts("layers." + std::to_string(i - 1) + ".");
@@ -91,6 +126,10 @@ struct Model : PrefillDevice {
     pinned_decode = false;
     position = proposed = accepted = 0;
     accepted_by_depth.fill(0);
+    recent.fill(0);
+    recent_at = recent_n = 0;
+    auto_on = true;
+    auto_decided = false;
   }
   Triple triple(const std::string &key) {
     auto &x = vectors.at(key);
@@ -210,7 +249,6 @@ struct Model : PrefillDevice {
     }
     Vec y(M * H * V);
     std::vector<Token> prepared(batch ? M : 0);
-
     for (int m = 0; m < M; m++) {
       int start = 0;
       auto take = [&](int n) {
@@ -287,7 +325,9 @@ struct Model : PrefillDevice {
     if (layer < 8)
       quantize(k, 128);
     auto kv = cache + layer * dsa::top * 512;
-    HIP(hipMemcpy(kv + pos * 512, k.data(), 512 * 4, hipMemcpyHostToDevice));
+    std::copy(k.begin(), k.end(), kv_staging);
+    HIP(hipMemcpyAsync(kv + pos * 512, kv_staging, 512 * 4,
+                       hipMemcpyHostToDevice, 0));
     put(Input(qkv).first(4096));
     short_mqa<<<16, 256>>>(input, kv, pos + 1, output);
     HIP(hipGetLastError());
@@ -322,8 +362,9 @@ struct Model : PrefillDevice {
     }
     quantize(k, 128);
     auto kv = cache + layer * dsa::top * 512;
-    HIP(hipMemcpy(kv + position * 512, k.data(), k.size() * sizeof(float),
-                  hipMemcpyHostToDevice));
+    std::copy(k.begin(), k.end(), kv_staging);
+    HIP(hipMemcpyAsync(kv + position * 512, kv_staging,
+                       k.size() * sizeof(float), hipMemcpyHostToDevice, 0));
     put(Input(qkv).first(M * 4096));
     short_mqa<<<dim3(16, M), 256>>>(input, kv, position + 1, output);
     HIP(hipGetLastError());
@@ -607,6 +648,7 @@ struct Model : PrefillDevice {
       ++accepted_by_depth[n - 1];
       accepted++;
     } while (repeat || out.back() != Tekken::eos);
+    note_round(n - 1);
     // KV is append-only. Rebuild only committed draft keys with target
     // activations. Later speculative keys are masked and overwritten on reuse.
     for (int m = 1; m < n; m++)
@@ -622,11 +664,84 @@ using Clock = std::chrono::steady_clock;
 double elapsed(Clock::time_point start) {
   return std::chrono::duration<double>(Clock::now() - start).count();
 }
+// Expert access frequency per routed layer, as produced by --record-experts
+// and consumed by --expert-profile. The text form keeps the file reviewable
+// and independent of the machine that recorded it.
+using ExpertSets = std::map<std::string, std::array<bool, E>>;
+static std::vector<std::string> expert_layer_keys(const std::string &pattern,
+                                                 bool mtp) {
+  std::vector<std::string> keys;
+  for (int i = 1; i < 72; ++i)
+    if (pattern[i] == 'E')
+      keys.push_back("layers." + std::to_string(i - 1) + ".");
+  if (mtp)
+    keys.push_back("mtp_layers.0.");
+  return keys;
+}
+static ExpertSets load_expert_profile(const std::string &path,
+                                      const std::string &pattern, bool mtp,
+                                      int hot) {
+  std::ifstream in(path);
+  require(bool(in));
+  std::string magic;
+  int version = 0;
+  in >> magic >> version;
+  require(magic == "uka-nano-expert-hits" && version == 1);
+  std::map<std::string, std::array<uint64_t, E>> hits;
+  std::string key;
+  while (in >> key) {
+    auto &row = hits[key];
+    for (int i = 0; i < E; ++i)
+      require(bool(in >> row[i]));
+  }
+  ExpertSets sets;
+  for (const auto &layer : expert_layer_keys(pattern, mtp)) {
+    std::array<bool, E> set{};
+    if (auto it = hits.find(layer); it != hits.end()) {
+      // Descending hits, ascending ID on ties: the same order the loader
+      // reports, so a profile replays identically.
+      std::array<int, E> order;
+      for (int i = 0; i < E; ++i)
+        order[i] = i;
+      std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+        return it->second[a] > it->second[b];
+      });
+      for (int i = 0; i < hot; ++i)
+        set[order[i]] = true;
+    } else
+      for (int i = 0; i < hot; ++i)
+        set[i] = true;
+    sets[layer] = set;
+  }
+  return sets;
+}
+// The published EXL3-INT8 checkpoint of Mistral5-Nano keeps the same module
+// layout but stores every projection as a 3.0-6.0 bpw trellis, so it has to be
+// recognised before the MXFP4 reader opens it. The format, the validator and
+// the placement planner for it live in exl3_checkpoint.hpp; this binary only
+// decodes MXFP4, so report the file and refuse instead of misparsing it.
+static void check_format(const std::string &dir) {
+  if (detect_format(dir) != Exl3Format::Exl3Int8)
+    return;
+  Exl3Checkpoint ck(dir, true);
+  Exl3Stats stats = ck.stats();
+  Exl3Sizes sizes = exl3_sizes(stats);
+  Exl3Plan plan = plan_exl3(sizes, 31 * GiB);
+  std::cerr << "EXL3-INT8 checkpoint: " << ck.tensors.size() << " tensors, "
+            << double(stats.total) / GiB << " GiB, "
+            << double(stats.routed) / GiB << " GiB routed, hot "
+            << plan.hot_experts() << "/" << sizes.groups * sizes.experts
+            << " experts on the R9700" << std::endl;
+  throw std::invalid_argument(
+      "EXL3-INT8 checkpoints are not decodable by this build yet");
+}
 int main(int argc, char **argv) try {
   if (argc < 3) {
     std::cerr << "usage: uka-nano-generate DIR COUNT PROMPT... "
                  "[--mtp|--no-mtp] [--repeat-check] [--serial-prefill] "
-                 "[--fixed-count] [--max-seq N]\nuka-nano --serve DIR [--port "
+                 "[--fixed-count] [--max-seq N] [--mtp-auto] "
+                 "[--expert-profile=PATH] [--record-experts=PATH]\n"
+                 "uka-nano --serve DIR [--port "
                  "N] [--max-seq N]\n";
     return 2;
   }
@@ -653,6 +768,7 @@ int main(int argc, char **argv) try {
   argc = dest;
   if (serving) {
     require(argc == 3);
+    check_format(argv[2]);
     Tekken t(std::string(argv[2]) + "/tekken.json");
     Checkpoint ck(argv[2]);
     require(limit <= int(ck.cfg.context));
@@ -665,7 +781,9 @@ int main(int argc, char **argv) try {
   }
   require(argc >= 4);
   int count = std::stoi(argv[2]);
-  bool repeat = false, mtp = false, serial = false, fixed = false;
+  bool repeat = false, mtp = false, serial = false, fixed = false,
+       auto_mtp = false;
+  std::string profile, record;
   while (argc > 3) {
     std::string option = argv[argc - 1];
     if (option == "--repeat-check")
@@ -674,6 +792,12 @@ int main(int argc, char **argv) try {
       serial = true;
     else if (option == "--fixed-count")
       fixed = true;
+    else if (option == "--mtp-auto")
+      mtp = auto_mtp = true;
+    else if (option.rfind("--expert-profile=", 0) == 0)
+      profile = option.substr(17);
+    else if (option.rfind("--record-experts=", 0) == 0)
+      record = option.substr(17);
     else if (option == "--mtp")
       mtp = true;
     else if (option == "--no-mtp")
@@ -684,12 +808,22 @@ int main(int argc, char **argv) try {
   }
   require(count > 0 && count <= limit && argc > 3);
   auto start = Clock::now();
+  check_format(argv[1]);
   Tekken t(std::string(argv[1]) + "/tekken.json");
   Checkpoint ck(argv[1], mtp);
   require(!mtp || !ck.cfg.draft_fp8);
   require(limit <= int(ck.cfg.context) && (!mtp || limit <= dsa::top));
-  Model model(ck, mtp, limit);
-  std::cout << "max_seq=" << limit << " hot=" << model.hot << std::endl;
+  ExpertSets placement;
+  if (!profile.empty())
+    placement = load_expert_profile(profile, ck.cfg.pattern, mtp,
+                                    LongCache::slots(limit));
+  Model model(ck, mtp, limit, placement.empty() ? nullptr : &placement);
+  if (record.size())
+    model.record_hits = true;
+  std::cout << "max_seq=" << limit << " hot=" << model.hot;
+  if (placement.size())
+    std::cout << " expert_profile=" << profile;
+  std::cout << std::endl;
   std::cout << "load_s=" << elapsed(start) << std::endl;
   for (int i = 3; i < argc; i++) {
     std::string prompt = argv[i];
@@ -710,12 +844,20 @@ int main(int argc, char **argv) try {
       auto prefill = elapsed(begin);
       std::vector<int> out{next};
       auto decoding = Clock::now();
+      // Drafts only pay off while the recent rounds still commit rows, so
+      // --mtp-auto follows the measured rate instead of a fixed choice.
+      int speculative = 0, plain = 0;
       while (int(out.size()) < count &&
              (fixed || repeat || out.back() != Tekken::eos)) {
-        if (mtp && count - int(out.size()) >= 4)
+        bool draft_rows = mtp && count - int(out.size()) >= 4 &&
+                          (!auto_mtp || model.want_mtp());
+        if (draft_rows) {
           model.verify(out, repeat || fixed);
-        else
+          ++speculative;
+        } else {
           out.push_back(model.forward<1>({out.back()})[0]);
+          ++plain;
+        }
       }
       auto decode = elapsed(decoding);
       auto end = std::find(out.begin(), out.end(), Tekken::eos);
@@ -727,7 +869,39 @@ int main(int argc, char **argv) try {
       if (mtp)
         std::cout << " accepted_by_depth=" << model.accepted_by_depth[0] << ','
                   << model.accepted_by_depth[1] << ','
-                  << model.accepted_by_depth[2];
+                  << model.accepted_by_depth[2] << " rounds=" << speculative
+                  << " plain_steps=" << plain;
+      if (record.size()) {
+        // The recorded stream is only useful if the hottest experts of each
+        // layer can carry most of the accesses, so report that share.
+        auto hits = model.expert_hits;
+        std::ofstream file(record);
+        require(bool(file));
+        file << "uka-nano-expert-hits 1\n";
+        uint64_t captured = 0, total = 0;
+        for (const auto &layer : expert_layer_keys(ck.cfg.pattern, mtp)) {
+          file << layer;
+          auto it = hits.find(layer);
+          std::array<uint64_t, E> row{};
+          if (it != hits.end())
+            row = it->second;
+          for (int i = 0; i < E; ++i)
+            file << ' ' << row[i];
+          file << '\n';
+          std::array<uint64_t, E> ranked = row;
+          std::sort(ranked.begin(), ranked.end(), std::greater<uint64_t>());
+          for (int i = 0; i < E; ++i) {
+            total += row[i];
+            if (i < model.hot)
+              captured += ranked[i];
+          }
+        }
+        std::cout << "expert_profile=" << record << " layers="
+                  << expert_layer_keys(ck.cfg.pattern, mtp).size()
+                  << " hot=" << model.hot << " captured="
+                  << (total ? double(captured) / total : 0)
+                  << " accesses=" << total << std::endl;
+      }
       std::cout << " visible_tokens=" << (end - out.begin())
                 << " finish=" << (end == out.end() ? "length" : "eos") << "\n"
                 << t.decode(std::span(out.begin(), end), true) << "\nids=";

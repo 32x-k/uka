@@ -1,5 +1,7 @@
 #include "kernels.hpp"
 #include "dsa_gpu.hpp"
+#include "exl3_checkpoint.hpp"
+#include "exl3_kernels.hpp"
 struct Graph {
   hipStream_t stream;
   hipGraph_t graph;
@@ -291,6 +293,132 @@ void sparse(int n, bool ties, bool benchmark) {
   if (benchmark)
     measure("DSA", graph);
 }
+// EXL3-INT8: the trellis decode, the two Hadamards and the Int8W32 paths,
+// checked against the CPU reference on the same synthetic buffers. The two
+// implementations accumulate in different orders, so this is a tolerance
+// check rather than a bitwise one.
+void exl3_close(const char *name, Input x, Input ref, double tol) {
+  require(x.size() == ref.size() && !x.empty());
+  double err = 0, scale = 0;
+  for (size_t i = 0; i < x.size(); i++) {
+    require(std::isfinite(x[i]));
+    err = std::max(err, std::abs(double(x[i]) - ref[i]));
+    scale = std::max(scale, std::abs(double(ref[i])));
+  }
+  printf("%s n=%zu max_abs=%.6g rel=%.3g\n", name, x.size(), err,
+         err / std::max(scale, 1e-30));
+  require(err <= tol * std::max(scale, 1.0));
+}
+Exl3Module exl3_module(int rows, int cols, int rate) {
+  Exl3Module w;
+  w.rows = rows;
+  w.cols = cols;
+  w.rate = rate;
+  size_t tiles = size_t(rows / 16) * (cols / 16);
+  w.trellis.resize(tiles * exl3_units(rate));
+  for (auto &v : w.trellis)
+    v = uint16_t(rng());
+  w.suh.resize(cols);
+  w.svh.resize(rows);
+  for (auto *v : {&w.suh, &w.svh})
+    for (auto &s : *v)
+      s = _Float16(0.5f + (rng() % 1001) * .001f);
+  return w;
+}
+__global__ void null_kernel() {}
+void exl3(bool benchmark) {
+  for (int rate : {6, 7, 8, 12}) {
+    auto w = exl3_module(256, 256, rate);
+    Exl3 ref = w.view();
+    Exl3Gpu g;
+    g.load(w);
+    for (int m : {1, 2}) {
+      std::vector<float> x(size_t(m) * 256), out(size_t(m) * 256), expect;
+      for (auto &v : x)
+        v = (int(rng() % 201) - 100) * .01f;
+      g.run(x.data(), out.data(), m);
+      for (int i = 0; i < m; i++) {
+        Vec xi(x.begin() + i * 256, x.begin() + (i + 1) * 256);
+        auto y = ref.gemv(xi);
+        expect.insert(expect.end(), y.begin(), y.end());
+      }
+      char name[64];
+      snprintf(name, sizeof name, "EXL3 rate=%d m=%d", rate, m);
+      exl3_close(name, out, expect, 1e-4);
+    }
+  }
+  {
+    Int8Module w;
+    w.rows = 512;
+    w.cols = 1024;
+    w.q.resize(size_t(w.rows) * w.cols);
+    for (auto &v : w.q)
+      v = int8_t(int(rng() % 255) - 127);
+    w.scales.resize(size_t(w.rows) * (w.cols / 32));
+    for (auto &v : w.scales)
+      v = _Float16(0.5f + (rng() % 1001) * .001f);
+    Int8W32 ref = w.view();
+    Int8Gpu g;
+    g.load(w);
+    for (int m : {1, 2}) {
+      std::vector<float> x(size_t(m) * w.cols), out(size_t(m) * w.rows),
+          expect;
+      for (auto &v : x)
+        v = (int(rng() % 201) - 100) * .01f;
+      g.gemv(x.data(), out.data(), m);
+      for (int i = 0; i < m; i++) {
+        Vec xi(x.begin() + i * w.cols, x.begin() + (i + 1) * w.cols);
+        auto y = ref.gemv(xi);
+        expect.insert(expect.end(), y.begin(), y.end());
+      }
+      char name[64];
+      snprintf(name, sizeof name, "Int8W32 m=%d", m);
+      exl3_close(name, out, expect, 1e-5);
+    }
+    std::vector<int32_t> ids{0, 7, 511};
+    std::vector<float> rows(ids.size() * w.cols), want;
+    g.lookup(ids, rows.data());
+    for (auto id : ids) {
+      auto r = ref.row(id);
+      want.insert(want.end(), r.begin(), r.end());
+    }
+    exl3_close("Int8W32 rows", rows, want, 0);
+  }
+  if (!benchmark)
+    return;
+  // A null kernel costs about 2.5 us of launch time on these parts, so the
+  // expert shapes are reported next to the same GEMV at four times the depth:
+  // the deeper one amortizes the launch and shows the streaming rate.
+  // The routed-expert shapes of the published checkpoint, at the rates the
+  // file uses: w1 4096x768 at 3.0 bpw and w2 768x4096 at 3.5 bpw.
+  for (auto [rows, cols, rate] : std::array<std::array<int, 3>, 3>{
+           {{{4096, 768, 6}}, {{768, 4096, 7}}, {{4096, 3072, 6}}}}) {
+    auto w = exl3_module(rows, cols, rate);
+    Exl3Gpu g;
+    g.load(w);
+    Graph none([&](hipStream_t st) { null_kernel<<<1, 32, 0, st>>>(); });
+    measure("EXL3 launch floor", none);
+    for (int m : {1, 2})
+      for (int split : {1, 2, 4, 8, 16, 32, 64}) {
+        if (split > cols / 16)
+          continue;
+        g.prepare(m, split);
+        std::vector<float> x(size_t(m) * cols, 1.f), out(size_t(m) * rows);
+        g.dx.upload(x.data(), x.size());
+        // Eight back-to-back launches per graph: one sync for eight GEMVs is
+        // how the decode path runs them, so the per-GEMV cost below excludes
+        // the single-launch dispatch latency reported on the floor line.
+        Graph graph([&](hipStream_t st) {
+          for (int j = 0; j < 8; j++)
+            g.launch(st);
+        });
+        char name[64];
+        snprintf(name, sizeof name, "EXL3 gemv %dx%d r=%d m=%d s=%d", rows, cols,
+                 rate, m, split);
+        measure(name, graph, 8 * double(w.trellis.size()) * 2);
+      }
+  }
+}
 int main(int argc, char **argv) {
   setbuf(stdout, nullptr);
   int devices, hot = -1, cold = -1;
@@ -304,6 +432,16 @@ int main(int argc, char **argv) {
       hot = i;
     if (arch.starts_with("gfx1151"))
       cold = i;
+  }
+  if (argc == 2 && std::string(argv[1]) == "--exl3") {
+    for (int i = 0; i < devices; i++) {
+      hipDeviceProp_t p{};
+      HIP(hipGetDeviceProperties(&p, i));
+      HIP(hipSetDevice(i));
+      puts(p.gcnArchName);
+      exl3(true);
+    }
+    return 0;
   }
   require(hot >= 0);
   HIP(hipSetDevice(hot));
