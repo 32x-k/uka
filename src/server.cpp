@@ -562,11 +562,6 @@ private:
         return nullptr;
     }
 
-    size_t pending_count() {
-        std::lock_guard<std::mutex> lock(mu_);
-        return pending_.size();
-    }
-
     int active_batch_count() const {
         int count = 0;
         for (const auto& job : batch_) count += job ? 1 : 0;

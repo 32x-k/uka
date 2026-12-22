@@ -199,12 +199,6 @@ void check_kernel_layout(TestState& state, const HsacoAudit& artifact,
                       std::string(fragment));
 }
 
-template <size_t I, typename Tuple>
-void set_tuple(Tuple& tuple, const void* value) {
-    if constexpr (std::is_pointer_v<std::tuple_element_t<I, Tuple>>)
-        std::get<I>(tuple) = static_cast<std::tuple_element_t<I, Tuple>>(value);
-}
-
 } // namespace
 
 int main(int argc, char** argv) {

@@ -33,6 +33,7 @@
 #include <vector>
 
 extern "C" void uka_native_memcpy_kernel(std::byte*, const std::byte*, uint64_t);
+extern "C" void uka_native_perf_dump(int generated_tokens);
 
 namespace {
 
@@ -266,6 +267,9 @@ struct NativePerf {
     uint64_t stream_syncs = 0, device_syncs = 0, event_syncs = 0, event_queries = 0;
     uint64_t queue_submitted0 = 0, ring_waits0 = 0, slot_waits0 = 0;
     uint64_t host_waits0 = 0, host_wait_ns0 = 0;
+    // Diagnostic: H2D copies grouped by size bucket (log2 of bytes).
+    std::array<uint64_t, 32> h2d_buckets{};
+    uint64_t h2d_total = 0;
 };
 
 NativePerf& perf() {
@@ -276,7 +280,16 @@ NativePerf& perf() {
 bool perf_enabled() {
     static const bool enabled = [] {
         const char* env = std::getenv("UKA_NATIVE_PERF");
-        return env && env[0] != '0';
+        if (!env || env[0] == '0') return false;
+        // A standalone binary (uka-nano-generate-native) has no place to call
+        // the dump, so the counters are printed at exit instead. The server
+        // still calls uka_native_perf_dump() itself and prints twice.
+        static const bool at_exit = [] {
+            std::atexit([] { uka_native_perf_dump(0); });
+            return true;
+        }();
+        (void)at_exit;
+        return true;
     }();
     return enabled;
 }
@@ -684,6 +697,12 @@ hipError_t copy_memory_impl(State& s, void* dst, const void* src, size_t bytes,
         if (perf_enabled()) {
             ++perf().copies;
             perf().copy_bytes += bytes;
+            if (kind == hipMemcpyHostToDevice) {
+                ++perf().h2d_total;
+                size_t b = 0;
+                for (size_t v = bytes; v > 1; v >>= 1) ++b;
+                ++perf().h2d_buckets[std::min<size_t>(b, 31)];
+            }
         }
         // Use the copy engine whenever both endpoints are KFD allocations in
         // this GPU's VM. Pinned host allocations are shared GTT in dual-GPU
@@ -1439,6 +1458,13 @@ void uka_native_perf_dump(int generated_tokens) {
         "hcq_replay_ms=%.3f\n",
         (unsigned long long)perf().hcq_graph_launches, (unsigned long long)perf().hcq_batches,
         (unsigned long long)perf().hcq_steps, perf().hcq_replay_ms);
+    if (perf().h2d_total) {
+        std::fprintf(stderr, "[native-perf] h2d_total=%llu", (unsigned long long)perf().h2d_total);
+        for (size_t i = 0; i < perf().h2d_buckets.size(); ++i)
+            if (perf().h2d_buckets[i])
+                std::fprintf(stderr, " 2^%zu=%llu", i, (unsigned long long)perf().h2d_buckets[i]);
+        std::fprintf(stderr, "\n");
+    }
     std::fprintf(stderr,
         "[native-perf] copies=%llu copy_bytes=%llu copy_wait_ms=%.3f copy_cpu_ms=%.3f "
         "memsets=%llu memset_bytes=%llu memset_wait_ms=%.3f memset_cpu_ms=%.3f "
@@ -1462,10 +1488,11 @@ void uka_native_perf_dump(int generated_tokens) {
         const auto print_queue = [&](NativeQueue& queue) {
             const auto q = queue.stats();
             std::fprintf(stderr,
-                "[native-perf-queue] gpu=%u queue=%u submitted=%llu completed=%llu slot_waits=%llu ring_waits=%llu\n",
+                "[native-perf-queue] gpu=%u queue=%u submitted=%llu completed=%llu slot_waits=%llu ring_waits=%llu ib_replays=%llu ib_builds=%llu\n",
                 q.gpu, q.queue, (unsigned long long)q.submitted,
                 (unsigned long long)q.completed, (unsigned long long)q.slot_waits,
-                (unsigned long long)q.ring_waits);
+                (unsigned long long)q.ring_waits, (unsigned long long)q.ib_replays,
+                (unsigned long long)q.ib_builds);
         };
         print_queue(*ctx.queue);
         for (auto& queue : ctx.stream_queues)

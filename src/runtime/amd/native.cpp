@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cerrno>
 #include <climits>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -780,6 +781,56 @@ struct NativeQueue::Impl {
     const char *env = std::getenv("UKA_NATIVE_BATCH");
     return !env || std::string(env) != "0";
   }();
+  // A decode step resubmits the same (kernel, kernarg slot, grid, LDS) tuples in
+  // the same order, so the 48-dword execution packet can be replayed instead of
+  // re-encoded. Measured below the wall-clock noise of this workload, so it is
+  // off unless UKA_NATIVE_IB_REPLAY is set; the counters let a run say what the
+  // host command build still costs.
+  static constexpr size_t ib_cache_size = 4096;
+  struct IbCacheEntry {
+    uint64_t key = 0;
+    std::array<uint32_t, 48> words{};
+  };
+  std::vector<IbCacheEntry> ib_cache;
+  // UKA_NATIVE_LAUNCH_SAFE is the stop switch for every launch-path change: it
+  // is read first and, unless it says "0", the new paths stay off.
+  const bool launch_safe = [] {
+    const char *env = std::getenv("UKA_NATIVE_LAUNCH_SAFE");
+    return env && std::string(env) != "0";
+  }();
+  const bool ib_replay_enabled = [this] {
+    if (launch_safe) return false;
+    const char *env = std::getenv("UKA_NATIVE_IB_REPLAY");
+    return env && std::string(env) != "0";
+  }();
+  // Step cap: a replay that somehow ran away stops replaying and falls back to
+  // encoding instead of looping. Zero means "use the default".
+  const uint64_t ib_replay_cap = [] {
+    const char *env = std::getenv("UKA_NATIVE_IB_REPLAY_MAX");
+    if (!env || !*env) return uint64_t(4000000);
+    const auto value = std::strtoull(env, nullptr, 10);
+    return value ? uint64_t(value) : uint64_t(4000000);
+  }();
+  bool ib_replay_capped = false;
+  uint64_t ib_replays = 0, ib_builds = 0;
+  static uint64_t ib_key(uint64_t entry_point, uint64_t kernarg, uint64_t rsrc1,
+                         uint64_t rsrc2, uint64_t rsrc3, uint32_t lds,
+                         abi::Dimensions groups, abi::Dimensions threads) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    const auto mix = [&h](uint64_t value) {
+      for (int i = 0; i < 8; ++i)
+        h = (h ^ ((value >> (8 * i)) & 0xffu)) * 0x100000001b3ull;
+    };
+    mix(entry_point);
+    mix(kernarg);
+    mix(rsrc1);
+    mix(rsrc2);
+    mix(rsrc3);
+    mix(lds);
+    mix(groups[0] | (uint64_t(groups[1]) << 21) | (uint64_t(groups[2]) << 42));
+    mix(threads[0] | (uint64_t(threads[1]) << 11) | (uint64_t(threads[2]) << 22));
+    return h ? h : 1;
+  }
   const size_t batch_kernel_limit = [this] {
     if (!batching_enabled) return size_t(1);
     const char *env = std::getenv("UKA_NATIVE_BATCH_KERNELS");
@@ -830,6 +881,7 @@ struct NativeQueue::Impl {
     timeline->control.set_queue(queue->id);
     eop->set_queue(queue->id);
     save->set_queue(queue->id);
+    if (ib_replay_enabled) ib_cache.resize(ib_cache_size);
     slots.resize(slot_count);
     for (auto &slot : slots) {
       slot.ib = std::make_unique<Memory>(device, 4096, host_domain(*device),
@@ -1112,9 +1164,35 @@ struct NativeQueue::Impl {
     const abi::ComputeDispatch dispatch_spec{
         entry_point, kernarg_va, 0, kernel.rsrc1, kernel.rsrc2,
         kernel.rsrc3, lds_bytes, groups, threads};
-    const auto execution = abi::dispatch_execution_packet(pm4_traits, dispatch_spec);
-    static_assert(std::tuple_size_v<decltype(execution)> == 48);
-    batch_end = std::copy(execution.begin(), execution.end(), batch_end);
+    if (ib_replay_enabled && ib_replays < ib_replay_cap) {
+      const uint64_t key = ib_key(entry_point, kernarg_va, kernel.rsrc1,
+                                  kernel.rsrc2, kernel.rsrc3, lds_bytes, groups,
+                                  threads);
+      IbCacheEntry &cached = ib_cache[size_t(key) & (ib_cache_size - 1)];
+      if (cached.key == key) {
+        batch_end = std::copy(cached.words.begin(), cached.words.end(), batch_end);
+        ++ib_replays;
+      } else {
+        const auto execution =
+            abi::dispatch_execution_packet(pm4_traits, dispatch_spec);
+        batch_end = std::copy(execution.begin(), execution.end(), batch_end);
+        cached.key = key;
+        std::copy(execution.begin(), execution.end(), cached.words.begin());
+        ++ib_builds;
+      }
+    } else {
+      if (ib_replay_enabled && !ib_replay_capped) {
+        ib_replay_capped = true;
+        std::fprintf(stderr,
+                     "[native] ib replay stopped after %llu publications; "
+                     "encoding from here on\n",
+                     (unsigned long long)ib_replay_cap);
+      }
+      const auto execution =
+          abi::dispatch_execution_packet(pm4_traits, dispatch_spec);
+      static_assert(std::tuple_size_v<decltype(execution)> == 48);
+      batch_end = std::copy(execution.begin(), execution.end(), batch_end);
+    }
     batch_kernarg_used = kernarg_offset + arguments.size();
     ++batch_count;
     batch_last_fence = fence;
@@ -1296,7 +1374,9 @@ struct NativeQueue::Impl {
             slots.size(),
             slots_in_use(),
             host_wait_count,
-            host_wait_ns};
+            host_wait_ns,
+            ib_replays,
+            ib_builds};
   }
 };
 

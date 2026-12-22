@@ -68,18 +68,6 @@ UKA_Q6K_DEVICE inline float dot_q6_k_lane(const uint8_t* row, XLoader lx, int n_
     return acc;
 }
 
-template <typename XLoader>
-UKA_Q6K_DEVICE inline float dot_q6_k_lane_multi(const uint8_t* row, XLoader lx, int n_blocks, int lane, float acc) {
-    for (int b = 0; b < n_blocks; ++b) {
-        const uint8_t* blk = row + size_t(b) * kQ6KBlockBytes;
-        const int base_k = b * kQ6KBlockElems;
-        for (int j = lane; j < kQ6KBlockElems; j += 32) {
-            acc = fmaf(q6k_weight_at(blk, j), lx(base_k + j), acc);
-        }
-    }
-    return acc;
-}
-
 inline constexpr bool q6k_supported_dims(int64_t cols) {
     return cols > 0 && (cols % kQ6KBlockElems) == 0;
 }

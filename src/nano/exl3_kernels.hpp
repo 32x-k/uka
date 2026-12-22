@@ -76,26 +76,12 @@ __global__ void exl3_input(const float *__restrict__ x,
   *reinterpret_cast<float4 *>(xh + base) = v;
 }
 
-// out[split][M][rows]: the raw trellis dot product before the output
-// Hadamard. A lane owns one row and walks the 16 tiles of the k dimension,
-// so every row of a tile row is decoded exactly once per pass; the 16 code
-// windows of a row are loop invariant and stay in registers.
-//
-// The body is shared by the single-matrix and the batched kernel so the
-// arithmetic of a matrix does not depend on which launch shape drives it.
-template <int M, int RATE>
-__device__ __forceinline__ void exl3_matvec_body(
-    const uint32_t *__restrict__ tiles, int rows, int cols,
-    const float *__restrict__ xh, float *__restrict__ out, int per, int row,
-    int split) {
-  constexpr int words = RATE * 4, ring = words * 32;
-  const int tiles_n = rows / 16;
-  int rowc = row < rows - 1 ? row : rows - 1;
-  int ktiles = cols / 16;
-  int kt0 = split * per, kt1 = min(ktiles, kt0 + per);
-  // The 16 windows are loop invariant; one packed word per window is enough
-  // to rebuild the index, the shift and the wrap-around neighbour.
-  int win[16];
+// The 16 code windows of one row are loop invariant over the k dimension: one
+// packed word per window is enough to rebuild the index, the shift and the
+// wrap-around neighbour.
+template <int RATE>
+__device__ __forceinline__ void exl3_windows(int rowc, int win[16]) {
+  constexpr int ring = RATE * 128;
 #pragma unroll
   for (int c = 0; c < 16; c++) {
     int end = ((exl3_pos_dev(rowc & 15, c) + 1) * RATE) >> 1;
@@ -104,14 +90,26 @@ __device__ __forceinline__ void exl3_matvec_body(
       b += ring;
     win[c] = b;
   }
-  float acc[M];
-#pragma unroll
-  for (int m = 0; m < M; m++)
-    acc[m] = 0;
+}
+
+// One contiguous range [kt0, kt1) of the k dimension of the raw trellis dot
+// product before the output Hadamard. `xh` holds the activation of the range
+// starting at k index `kt_base`, with `mstride` floats between the M rows, so
+// the same code reads the global buffer and a shared-memory slice of it. A
+// lane owns one row and walks the 16 tiles of the k dimension, so every row of
+// a tile row is decoded exactly once per pass; the 16 code windows of a row
+// are loop invariant and stay in registers.
+template <int M, int RATE>
+__device__ __forceinline__ void exl3_matvec_range(
+    const uint32_t *__restrict__ tiles, int rows, const int win[16],
+    int kt_base, int kt0, int kt1, int rowc, const float *__restrict__ xh,
+    int mstride, float acc[M]) {
+  constexpr int words = RATE * 4;
+  const int tiles_n = rows / 16;
   const uint32_t *t =
       tiles + size_t(kt0) * tiles_n * words + size_t(rowc >> 4) * words;
   for (int kt = kt0; kt < kt1; kt++, t += size_t(tiles_n) * words) {
-    const float *x = xh + size_t(kt) * 16;
+    const float *x = xh + size_t(kt - kt_base) * 16;
     // Decode the 16 code words first, then walk the rows with one uniform
     // base pointer: keeping M uniform row pointers live costs more SGPRs than
     // the wave has once M reaches 8.
@@ -135,7 +133,7 @@ __device__ __forceinline__ void exl3_matvec_body(
     }
     const float *p = x;
 #pragma unroll
-    for (int m = 0; m < M; m++, p += cols) {
+    for (int m = 0; m < M; m++, p += mstride) {
       float s = acc[m];
 #pragma unroll
       for (int c = 0; c < 16; c++)
@@ -143,6 +141,27 @@ __device__ __forceinline__ void exl3_matvec_body(
       acc[m] = s;
     }
   }
+}
+
+// out[split][M][rows]: the raw trellis dot product before the output
+// Hadamard. The body is shared by the single-matrix and the batched kernel so
+// the arithmetic of a matrix does not depend on which launch shape drives it.
+template <int M, int RATE>
+__device__ __forceinline__ void exl3_matvec_body(
+    const uint32_t *__restrict__ tiles, int rows, int cols,
+    const float *__restrict__ xh, float *__restrict__ out, int per, int row,
+    int split) {
+  int rowc = row < rows - 1 ? row : rows - 1;
+  int ktiles = cols / 16;
+  int kt0 = split * per, kt1 = min(ktiles, kt0 + per);
+  int win[16];
+  exl3_windows<RATE>(rowc, win);
+  float acc[M];
+#pragma unroll
+  for (int m = 0; m < M; m++)
+    acc[m] = 0;
+  exl3_matvec_range<M, RATE>(tiles, rows, win, 0, kt0, kt1, rowc, xh, cols,
+                             acc);
   if (row < rows) {
     float *dst = out + size_t(split) * M * rows + row;
 #pragma unroll
@@ -245,7 +264,201 @@ __global__ void exl3_output_batch(const Exl3Job *__restrict__ jobs) {
   *reinterpret_cast<float4 *>(j.y + size_t(m) * j.rows + row) = v;
 }
 
-// Dense BF16 batch, same shape rule as exl3_dense above.
+// One 128-wide block of the input Hadamard of row `m`, written to `dst` in the
+// layout exl3_input_batch writes to global: one warp owns the block and four
+// consecutive columns per lane, so the two spellings of the pass are the same
+// arithmetic and the same bits.
+__device__ __forceinline__ void exl3_input_block(const Exl3Job &j, int b, int m,
+                                                float *dst) {
+  int lane = threadIdx.x & 31;
+  int col = b * 128 + lane * 4;
+  size_t base = size_t(m) * j.cols + col;
+  float4 v = *reinterpret_cast<const float4 *>(j.x + base);
+  for (int i = 0; i < 4; ++i)
+    v[i] *= float(j.suh[col + i]) * exl3_hscale;
+  v = exl3_rotate128(v, lane);
+  *reinterpret_cast<float4 *>(dst + lane * 4) = v;
+}
+
+// ---------------------------------------------------------------------------
+// The three passes of a batch in one launch.
+//
+// The block shape, the row a lane owns and the reduction order of a row are
+// the ones exl3_matvec_batch has, so the arithmetic of a row does not change.
+// Two of the passes are folded in:
+//
+// * the input Hadamard. A split reads per*16 columns, i.e. one or two of the
+//   128-wide blocks the input kernel Hadamards, and every lane of the block
+//   reads the same values, so the block computes them into LDS with the same
+//   rotate128 and the matvec reads LDS instead of global. `stage` bounds the
+//   LDS to two blocks, which is the most one split of the one-row pass covers.
+// * the output Hadamard. A block owns one 128-row tile of one split, so the
+//   tile is complete once the last split of it has stored its partial sums:
+//   that block sums the splits in ascending order, Hadamards and scales, which
+//   is exactly what exl3_output_batch did. `tickets` is a plain arrival count
+//   per (job, tile) that the arriving block resets, so the buffer is reusable
+//   without a memset between batches, and the count is a total order rather
+//   than a race, so the result is deterministic.
+template <int M, int RATE, bool FUSE_IN>
+__global__ void exl3_fused_batch(const Exl3Job *__restrict__ jobs,
+                                 unsigned *__restrict__ tickets) {
+  const Exl3Job &j = jobs[blockIdx.z];
+  const int tile = blockIdx.x, split = blockIdx.y;
+  if (int(tile) >= j.nblocks || int(split) >= j.splits)
+    return;
+  constexpr int stage = 2; // 128-wide input blocks staged per LDS pass
+  extern __shared__ float lds[];
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int row = (tile * (blockDim.x >> 5) + warp) * 32 + lane;
+  const int rowc = row < j.rows - 1 ? row : j.rows - 1;
+  const int ktiles = j.cols / 16;
+  const int kt0 = split * j.per, kt1 = min(ktiles, kt0 + j.per);
+  int win[16];
+  exl3_windows<RATE>(rowc, win);
+  float acc[M];
+#pragma unroll
+  for (int m = 0; m < M; m++)
+    acc[m] = 0;
+  // The input blocks this split reads. A split whose range is empty has none
+  // and contributes the zero it contributed before.
+  const int b0 = kt0 >> 3, b1 = (kt1 - 1) >> 3;
+  for (int b = b0; b <= b1; b += stage) {
+    const int bn = min(stage, b1 - b + 1);
+    const int kta = max(kt0, b * 8), ktb = min(kt1, (b + bn) * 8);
+    if (FUSE_IN) {
+      __syncthreads();
+      for (int mm = warp; mm < M * bn; mm += 4)
+        exl3_input_block(j, b + mm % bn, mm / bn,
+                         lds + (mm / bn * stage + mm % bn) * 128);
+      __syncthreads();
+    }
+    exl3_matvec_range<M, RATE>(j.trellis, j.rows, win, FUSE_IN ? b * 8 : 0,
+                               kta, ktb, rowc, FUSE_IN ? lds : j.xh,
+                               FUSE_IN ? stage * 128 : j.cols, acc);
+  }
+  if (row < j.rows) {
+    float *dst = j.raw + size_t(split) * M * j.rows + row;
+#pragma unroll
+    for (int m = 0; m < M; m++)
+      dst[size_t(m) * j.rows] = acc[m];
+  }
+  // The partial sums of a tile are complete when the last split has stored
+  // its own; every wave waits for its own stores and the barrier publishes
+  // them to the thread that takes the ticket.
+  __threadfence();
+  __syncthreads();
+  __shared__ bool last;
+  unsigned *ticket = tickets + size_t(blockIdx.z) * gridDim.x + tile;
+  if (threadIdx.x == 0)
+    last = atomicAdd(ticket, 1u) + 1u == unsigned(j.splits);
+  __syncthreads();
+  if (!last)
+    return;
+  // One warp closes one row of the tile, so the M rows are finished side by
+  // side instead of one after another.
+  if (warp < M) {
+    __threadfence();
+    const int m = warp, r = tile * 128 + lane * 4;
+    float4 v{};
+    for (int s = 0; s < j.splits; s++)
+      for (int i = 0; i < 4; ++i)
+        v[i] += j.raw[(size_t(s) * M + m) * j.rows + r + i];
+    v = exl3_rotate128(v, lane);
+    for (int i = 0; i < 4; ++i)
+      v[i] = (v[i] * float(j.svh[r + i])) * exl3_hscale;
+    *reinterpret_cast<float4 *>(j.y + size_t(m) * j.rows + r) = v;
+  }
+  if (threadIdx.x == 0)
+    *ticket = 0;
+}
+
+// Launch the fused pass over a device-resident job list. `tickets` holds one
+// zeroed counter per (job, tile) and is indexed by the launch's own grid.
+template <int M, int RATE, bool FUSE_IN>
+inline void exl3_fused_launch(const Exl3Job *jobs, unsigned *tickets, int n,
+                              int maxb, int maxs, hipStream_t stream) {
+  size_t lds = FUSE_IN ? size_t(M) * 2 * 128 * sizeof(float) : 0;
+  exl3_fused_batch<M, RATE, FUSE_IN>
+      <<<dim3(maxb, maxs, n), 128, lds, stream>>>(jobs, tickets);
+}
+
+// One batch, three ways: 0 is the three launches of the reference path, 1
+// folds the output Hadamard into the matvec, 2 folds the input Hadamard in as
+// well. The two halves are separable so each can be measured on its own.
+template <int M, int RATE>
+inline void exl3_batch_launch(const Exl3Job *jobs, unsigned *tickets, int n,
+                              int maxb, int maxs, int maxc, int mode,
+                              hipStream_t stream) {
+  if (mode == 0) {
+    exl3_input_batch<M><<<dim3(maxc, M, n), 32, 0, stream>>>(jobs);
+    exl3_matvec_batch<M, RATE><<<dim3(maxb, maxs, n), 128, 0, stream>>>(jobs);
+    exl3_output_batch<M><<<dim3(maxb, M, n), 32, 0, stream>>>(jobs);
+    return;
+  }
+  if (mode == 1) {
+    exl3_input_batch<M><<<dim3(maxc, M, n), 32, 0, stream>>>(jobs);
+    exl3_fused_launch<M, RATE, false>(jobs, tickets, n, maxb, maxs, stream);
+  } else {
+    exl3_fused_launch<M, RATE, true>(jobs, tickets, n, maxb, maxs, stream);
+  }
+}
+
+template <int M>
+inline void exl3_batch_launch_rate(const Exl3Job *jobs, unsigned *tickets,
+                                   int n, int maxb, int maxs, int maxc,
+                                   int rate, int mode, hipStream_t stream) {
+  switch (rate) {
+  case 6:
+    exl3_batch_launch<M, 6>(jobs, tickets, n, maxb, maxs, maxc, mode,
+                                 stream);
+    break;
+  case 7:
+    exl3_batch_launch<M, 7>(jobs, tickets, n, maxb, maxs, maxc, mode,
+                                 stream);
+    break;
+  case 8:
+    exl3_batch_launch<M, 8>(jobs, tickets, n, maxb, maxs, maxc, mode,
+                                 stream);
+    break;
+  case 12:
+    exl3_batch_launch<M, 12>(jobs, tickets, n, maxb, maxs, maxc, mode,
+                                 stream);
+    break;
+  default: throw std::invalid_argument("unsupported EXL3 rate");
+  }
+}
+
+// The three launches only, for the shapes the fused pass does not take.
+template <int M, int RATE>
+inline void exl3_batch_launch_plain(const Exl3Job *jobs, int n, int maxb,
+                                    int maxs, int maxc, hipStream_t stream) {
+  exl3_input_batch<M><<<dim3(maxc, M, n), 32, 0, stream>>>(jobs);
+  exl3_matvec_batch<M, RATE><<<dim3(maxb, maxs, n), 128, 0, stream>>>(jobs);
+  exl3_output_batch<M><<<dim3(maxb, M, n), 32, 0, stream>>>(jobs);
+}
+
+template <int M>
+inline void exl3_batch_launch_rate_plain(const Exl3Job *jobs, int n, int maxb,
+                                         int maxs, int maxc, int rate,
+                                         hipStream_t stream) {
+  switch (rate) {
+  case 6:
+    exl3_batch_launch_plain<M, 6>(jobs, n, maxb, maxs, maxc, stream);
+    break;
+  case 7:
+    exl3_batch_launch_plain<M, 7>(jobs, n, maxb, maxs, maxc, stream);
+    break;
+  case 8:
+    exl3_batch_launch_plain<M, 8>(jobs, n, maxb, maxs, maxc, stream);
+    break;
+  case 12:
+    exl3_batch_launch_plain<M, 12>(jobs, n, maxb, maxs, maxc, stream);
+    break;
+  default: throw std::invalid_argument("unsupported EXL3 rate");
+  }
+}
+
+// Dense BF16 batch, same shape rule as exl3_dense_body above.
 struct DenseJob {
   const BF *w;
   const float *x;
@@ -351,18 +564,6 @@ __global__ void int8w32_gemv(const int8_t *__restrict__ q,
     if (!lane)
       y[size_t(m) * rows + row] = v;
   }
-}
-
-// Dense BF16 matrix: y[M][rows] = x[M][cols] * W^T with W row-major
-// [rows][cols]. One warp per row and one 16-byte weight load per lane, so a
-// 768-wide latent projection is three iterations and the 512-wide router one.
-template <int M>
-__global__ void exl3_dense(const BF *__restrict__ w,
-                           const float *__restrict__ x, float *__restrict__ y,
-                           int rows, int cols) {
-  int lane = threadIdx.x & 31;
-  int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-  exl3_dense_body<M>(w, x, y, rows, cols, row, lane);
 }
 
 template <class T> struct DeviceBuffer {

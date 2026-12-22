@@ -25,6 +25,7 @@
 #include "short_mqa.hpp"
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <optional>
 
 namespace nano {
@@ -513,6 +514,10 @@ struct Exl3Model {
   // it takes a layer back after a fault.
   float *hcp_xh[2]{}, *hcp_raw[2]{};
   Exl3Job *hcp_jobs[2]{};
+  // One arrival count per (job slot, row tile) for the fused pass, zeroed once
+  // at start-up: the arriving block puts its own back, so a batch never has to
+  // clear them between layers.
+  unsigned *hcp_tickets[2]{};
   float *hcp_proj1 = nullptr, *hcp_eout1 = nullptr;
   hipStream_t hcp_copy = nullptr;
   // One event set per ring slot. The ring allows at most `slots` layers in
@@ -1226,8 +1231,8 @@ struct Exl3Model {
     // and the GDP metadata every time.
     for (int d : {1, 0}) {
       gpu[d].select();
-      for (DevBuf *b :
-           {&jobs_dev[d], &batch_xh[d], &batch_raw[d], &dense_dev[d]}) {
+      for (DevBuf *b : {&jobs_dev[d], &batch_xh[d], &batch_raw[d],
+                        &dense_dev[d], &desc_exl3[d].buf, &desc_dense[d].buf}) {
         if (!b->p)
           continue;
         HIP(hipFree(b->p));
@@ -1588,6 +1593,11 @@ struct Exl3Model {
     size_t bytes = 0;
   };
   DevBuf jobs_dev[2], batch_xh[2], batch_raw[2], dense_dev[2];
+  // One arrival counter per (job, tile) for the fused pass. The kernel resets
+  // the counter it took, so the buffer only has to be zeroed once.
+  DevBuf tickets[2];
+  static constexpr int ticket_tiles = 256;
+  static constexpr int ticket_jobs = 160;
   // The descriptor copy is asynchronous, so the host staging buffer has to
   // outlive the enqueue. A device-resident layer enqueues a dozen batches
   // between two waits, so the ring is sized past that and `ring_slot` drains
@@ -1600,6 +1610,100 @@ struct Exl3Model {
   std::vector<Exl3Job> jobs;
   std::vector<DenseJob> dense_jobs;
   static constexpr size_t jobs_cap = 160;
+
+  // ---- device-resident job descriptors -------------------------------------
+  // A fixed-shape sublayer resubmits a byte-identical descriptor array on every
+  // token: the weight pointers, the tile shape and the workspace offsets are all
+  // fixed, so only the first submit needs a host copy. The submits of one pass
+  // come in a fixed order, so the call order is the identity: slot n of a
+  // per-device pool belongs to the n-th submit of the pass. A repeat submit
+  // compares the array with the slot's shadow copy and, on a match, skips both
+  // the host staging copy and the H2D launch. A sublayer whose jobs do change
+  // (a routed expert set is picked per token) rewrites its own slot, so a
+  // changing array costs exactly what it costs today and the pool never grows.
+  struct DescSlice {
+    std::vector<std::byte> shadow;
+  };
+  struct DescPool {
+    DevBuf buf;
+    std::vector<DescSlice> slices;
+  };
+  DescPool desc_exl3[2], desc_dense[2];
+  // One pass submits ~250 exl3 and ~90 dense arrays; the MTP draft gets its own
+  // range so it does not evict the target pass. 16 MiB per device covers 512
+  // exl3 slots of 160 jobs and still fails closed to the shared scratch if a
+  // workload ever needs more.
+  static constexpr size_t desc_slices = 512;
+  static constexpr size_t desc_draft_base = 384;
+  static constexpr size_t desc_pool_cap = size_t(16) << 20;
+  int desc_seq[2] = {0, 0};
+
+  static bool resident_desc() {
+    static const bool on = [] {
+      const char *env = std::getenv("UKA_EXL3_RESIDENT_DESC");
+      return !env || std::string(env) != "0";
+    }();
+    return on;
+  }
+
+  template <class J> J *desc_staging(int dev, J *(&pins)[ring]) {
+    ring_slot(dev);
+    J *pin = pins[ring_at[dev]];
+    ring_at[dev] = (ring_at[dev] + 1) % ring;
+    return pin;
+  }
+
+  // Returns a device copy of `jobs` for the current position in the pass. The
+  // copy is only issued when the slot no longer holds this array. `fallback` is
+  // the shared scratch that keeps the old behaviour once the pool is full.
+  template <class J>
+  const J *desc_device(int dev, DescPool &pool, const std::vector<J> &jobs,
+                       DevBuf &fallback, J *(&pins)[ring]) {
+    const size_t bytes = jobs.size() * sizeof(J);
+    const size_t stride = jobs_cap * sizeof(J);
+    const size_t index = size_t(desc_seq[dev]++);
+    if (resident_desc() && index < desc_slices) {
+      const size_t need = (index + 1) * stride;
+      if (need > pool.buf.bytes) {
+        size_t cap = size_t(1) << 20;
+        while (cap < need)
+          cap *= 2;
+        if (cap <= desc_pool_cap) {
+          if (pool.buf.p)
+            HIP(hipFree(pool.buf.p));
+          HIP(hipMalloc(&pool.buf.p, cap));
+          pool.buf.bytes = cap;
+          // The device copy went with the old allocation, so every slot has to
+          // be uploaded again.
+          for (auto &slice : pool.slices)
+            slice.shadow.clear();
+        }
+      }
+      if (need <= pool.buf.bytes) {
+        if (index >= pool.slices.size())
+          pool.slices.resize(index + 1);
+        DescSlice &slice = pool.slices[index];
+        std::byte *dst = static_cast<std::byte *>(pool.buf.p) + index * stride;
+        if (slice.shadow.size() != bytes ||
+            std::memcmp(slice.shadow.data(), jobs.data(), bytes) != 0) {
+          J *pin = desc_staging<J>(dev, pins);
+          std::copy(jobs.begin(), jobs.end(), pin);
+          HIP(hipMemcpyAsync(dst, pin, bytes, hipMemcpyHostToDevice,
+                             stream_of(dev)));
+          slice.shadow.assign(
+              reinterpret_cast<const std::byte *>(jobs.data()),
+              reinterpret_cast<const std::byte *>(jobs.data()) + bytes);
+        }
+        return reinterpret_cast<const J *>(dst);
+      }
+    }
+    ensure(fallback, bytes);
+    J *pin = desc_staging<J>(dev, pins);
+    std::copy(jobs.begin(), jobs.end(), pin);
+    HIP(hipMemcpyAsync(fallback.p, pin, bytes, hipMemcpyHostToDevice,
+                       stream_of(dev)));
+    return reinterpret_cast<const J *>(fallback.p);
+  }
 
   void ring_slot(int dev) {
     if (++ring_pending[dev] < ring)
@@ -1615,6 +1719,50 @@ struct Exl3Model {
       HIP(hipFree(b.p));
     HIP(hipMalloc(&b.p, bytes));
     b.bytes = bytes;
+    // Every resident descriptor array holds pointers into the workspaces, so a
+    // reallocation makes all of them stale.
+    for (DescPool *pool :
+         {&desc_exl3[0], &desc_exl3[1], &desc_dense[0], &desc_dense[1]})
+      for (auto &slice : pool->slices)
+        slice.shadow.clear();
+  }
+  void ensure_tickets(int dev) {
+    if (tickets[dev].p)
+      return;
+    ensure(tickets[dev], size_t(ticket_jobs) * ticket_tiles * sizeof(unsigned));
+    HIP(hipMemset(tickets[dev].p, 0, tickets[dev].bytes));
+  }
+  // 0: the three launches of the unfused path, 1: the output Hadamard folded
+  // into the matvec, 2: the input Hadamard folded in as well. UKA_EXL3_NO_FUSE
+  // keeps the old path and UKA_EXL3_FUSE=out|full picks a folded one, so all
+  // three can be measured apart.
+  static int fuse_mode() {
+    static const int mode = [] {
+      if (std::getenv("UKA_EXL3_NO_FUSE"))
+        return 0;
+      if (const char *e = std::getenv("UKA_EXL3_FUSE")) {
+        std::string s(e);
+        if (s == "out" || s == "output")
+          return 1;
+        if (s == "full" || s == "all")
+          return 2;
+        if (s == "none" || s == "off" || s == "0")
+          return 0;
+      }
+      // Both runtimes ran the same binary with and without the fold. The HIP
+      // runtime is 5.3% faster on decode and 0.3% on MTP, so it takes the fold.
+      // The native runtime is 1.0% faster on plain decode once the fixed
+      // descriptors stay resident, but 3.9% slower on a run that drafts, and
+      // both shapes submit their target pass as M = 1, so the submit site
+      // cannot tell them apart: the native runtime keeps the three launches and
+      // lets the caller ask for the fold with UKA_EXL3_FUSE=out|full.
+#ifdef UKA_NATIVE_PROCESS
+      return 0;
+#else
+      return 1;
+#endif
+    }();
+    return mode;
   }
   // One warp per 32 rows, so a pass has rows/32 warps; the k dimension is
   // split to put enough warps in flight per matrix. The split depends on the
@@ -1637,66 +1785,80 @@ struct Exl3Model {
     jobs.push_back(j);
   }
 
-  template <int M, int RATE> void submit_exl3_m(int dev) {
-    auto *d = (const Exl3Job *)jobs_dev[dev].p;
-    auto s = stream_of(dev);
-    int maxb = 0, maxs = 1, maxc = 0;
-    for (auto &j : jobs) {
-      maxb = std::max(maxb, j.nblocks);
-      maxs = std::max(maxs, j.splits);
-      maxc = std::max(maxc, j.cols / 128);
-    }
-    int n = int(jobs.size());
-    exl3_input_batch<M><<<dim3(maxc, M, n), 32, 0, s>>>(d);
-    exl3_matvec_batch<M, RATE><<<dim3(maxb, maxs, n), 128, 0, s>>>(d);
-    exl3_output_batch<M><<<dim3(maxb, M, n), 32, 0, s>>>(d);
-  }
+  int batch_n = 0, batch_maxb = 0, batch_maxs = 1, batch_maxc = 0;
 
-  template <int M> void dispatch_rate(int dev, int rate) {
-    switch (rate) {
-    case 6: submit_exl3_m<M, 6>(dev); break;
-    case 7: submit_exl3_m<M, 7>(dev); break;
-    case 8: submit_exl3_m<M, 8>(dev); break;
-    case 12: submit_exl3_m<M, 12>(dev); break;
-    default: throw std::invalid_argument("unsupported EXL3 rate");
-    }
+  // Only the one-row pass has a fused spelling; a wider batch keeps the three
+  // launches, so it never instantiates one.
+  template <int M>
+  void dispatch_batch(int dev, int rate, int mode, const Exl3Job *desc) {
+    if constexpr (M == 1)
+      exl3_batch_launch_rate<M>(desc, (unsigned *)tickets[dev].p, batch_n,
+                                batch_maxb, batch_maxs, batch_maxc, rate, mode,
+                                stream_of(dev));
+    else
+      exl3_batch_launch_rate_plain<M>(desc, batch_n, batch_maxb, batch_maxs,
+                                      batch_maxc, rate, stream_of(dev));
   }
 
   // Submit the queued matrices on `dev` and clear the queue. Does not sync.
   void submit_exl3(int dev, int M, int rate) {
     require(!jobs.empty() && dev >= 0 && dev < 2 && M >= 1 && M <= chunk &&
             jobs.size() <= jobs_cap);
-    size_t xh = 0, raw = 0;
+    const int mode = fuse_mode();
+    // The fused pass closes the output Hadamard of its own tile and, in mode
+    // 2, stages the input Hadamard of its own split in LDS, so a folded batch
+    // needs no activation buffer.
+    batch_n = int(jobs.size());
+    batch_maxb = 0;
+    batch_maxs = 1;
+    batch_maxc = 0;
+    size_t raw = 0;
     for (auto &j : jobs) {
       j.splits = splits_of(j.rows);
       j.per = (j.cols / 16 + j.splits - 1) / j.splits;
-      xh += size_t(M) * j.cols;
       raw += size_t(j.splits) * M * j.rows;
+      batch_maxb = std::max(batch_maxb, j.nblocks);
+      batch_maxs = std::max(batch_maxs, j.splits);
+      batch_maxc = std::max(batch_maxc, j.cols / 128);
     }
-    ensure(batch_xh[dev], xh * sizeof(float));
+    // Only the one-row decode pass folds. A verify batch carries M rows, and
+    // the block that closes a tile then finishes all M reductions in its tail:
+    // the bench puts that shape within 2% either way of the separate launch,
+    // and the MTP runs that use it could not separate the two from noise, so
+    // M > 1 keeps the three launches and the fold stays on the shape whose win
+    // is unambiguous.
+    const bool fused = mode > 0 && M == 1 && batch_maxb <= ticket_tiles;
+    const bool fuse_in = fused && mode > 1;
+    const int path = fused ? (fuse_in ? 2 : 1) : 0;
+    size_t xh = 0;
+    if (!fuse_in)
+      for (auto &j : jobs)
+        xh += size_t(M) * j.cols;
+    if (fused)
+      ensure_tickets(dev);
+    if (!fuse_in)
+      ensure(batch_xh[dev], xh * sizeof(float));
     ensure(batch_raw[dev], raw * sizeof(float));
     ensure(jobs_dev[dev], jobs.size() * sizeof(Exl3Job));
     size_t xo = 0, ro = 0;
     for (auto &j : jobs) {
-      j.xh = (float *)batch_xh[dev].p + xo;
-      xo += size_t(M) * j.cols;
+      if (!fuse_in) {
+        j.xh = (float *)batch_xh[dev].p + xo;
+        xo += size_t(M) * j.cols;
+      }
       j.raw = (float *)batch_raw[dev].p + ro;
       ro += size_t(j.splits) * M * j.rows;
     }
-    ring_slot(dev);
-    Exl3Job *pin = jobs_pin[dev][ring_at[dev]];
-    ring_at[dev] = (ring_at[dev] + 1) % ring;
-    std::copy(jobs.begin(), jobs.end(), pin);
-    HIP(hipMemcpyAsync(jobs_dev[dev].p, pin, jobs.size() * sizeof(Exl3Job),
-                       hipMemcpyHostToDevice, stream_of(dev)));
+    const Exl3Job *desc = desc_device<Exl3Job>(
+        dev, desc_exl3[dev], jobs, jobs_dev[dev], jobs_pin[dev]);
     if (M == 1)
-      dispatch_rate<1>(dev, rate);
+      dispatch_batch<1>(dev, rate, path, desc);
     else if (M == 2)
-      dispatch_rate<2>(dev, rate);
+      dispatch_batch<2>(dev, rate, path, desc);
     else if (M == 4)
-      dispatch_rate<4>(dev, rate);
+      dispatch_batch<4>(dev, rate, path, desc);
     else
-      dispatch_rate<8>(dev, rate);
+      dispatch_batch<8>(dev, rate, path, desc);
     jobs.clear();
     HIP(hipGetLastError());
   }
@@ -1709,33 +1871,28 @@ struct Exl3Model {
     push_dense(dense.at(name), dx, dy);
   }
 
-  template <int M> void submit_dense_m(int dev) {
+  template <int M> void submit_dense_m(int dev, const DenseJob *desc) {
     int maxb = 0;
     for (auto &j : dense_jobs)
       maxb = std::max(maxb, (j.rows + 3) / 4);
     exl3_dense_batch<M><<<dim3(maxb, 1, int(dense_jobs.size())), 128, 0,
-                          stream_of(dev)>>>((const DenseJob *)dense_dev[dev].p);
+                          stream_of(dev)>>>(desc);
   }
 
   // Dense BF16 matrices all live on the R9700 and the router/latent pair of a
   // layer reads the same activation, so they share one launch as well.
   void submit_dense(int dev, int M) {
     require(!dense_jobs.empty() && dev == 0 && dense_jobs.size() <= jobs_cap);
-    ensure(dense_dev[dev], dense_jobs.size() * sizeof(DenseJob));
-    ring_slot(dev);
-    DenseJob *pin = dense_pin[dev][ring_at[dev]];
-    ring_at[dev] = (ring_at[dev] + 1) % ring;
-    std::copy(dense_jobs.begin(), dense_jobs.end(), pin);
-    HIP(hipMemcpyAsync(dense_dev[dev].p, pin, dense_jobs.size() * sizeof(DenseJob),
-                       hipMemcpyHostToDevice, stream_of(dev)));
+    const DenseJob *desc = desc_device<DenseJob>(
+        dev, desc_dense[dev], dense_jobs, dense_dev[dev], dense_pin[dev]);
     if (M == 1)
-      submit_dense_m<1>(dev);
+      submit_dense_m<1>(dev, desc);
     else if (M == 2)
-      submit_dense_m<2>(dev);
+      submit_dense_m<2>(dev, desc);
     else if (M == 4)
-      submit_dense_m<4>(dev);
+      submit_dense_m<4>(dev, desc);
     else
-      submit_dense_m<8>(dev);
+      submit_dense_m<8>(dev, desc);
     dense_jobs.clear();
     HIP(hipGetLastError());
   }
@@ -2209,6 +2366,10 @@ struct Exl3Model {
       HIP(hipMalloc(&hcp_raw[d],
                     size_t(jobs) * size_t(rawmax) * sizeof(float)));
       HIP(hipMalloc(&hcp_jobs[d], size_t(jobs) * sizeof(Exl3Job)));
+      HIP(hipMalloc(&hcp_tickets[d],
+                    size_t(2) * jobs * ticket_tiles * sizeof(unsigned)));
+      HIP(hipMemset(hcp_tickets[d], 0,
+                    size_t(2) * jobs * ticket_tiles * sizeof(unsigned)));
     }
     use(0);
     hcp_sup.emplace(hcp_mode, caps);
@@ -2456,7 +2617,7 @@ struct Exl3Model {
   }
 
   // One expert pass on one card. The descriptors came from the router, so this
-  // is the same three launches the host path issues for the same jobs.
+  // is the same launches the host path issues for the same jobs.
   template <size_t M> void hcp_pass(int d, int idx, int pass) {
     const bool first = pass == 0;
     const int rows = first ? F : L, cols = first ? L : F;
@@ -2464,11 +2625,12 @@ struct Exl3Model {
     const int jobs = int(M) * A;
     const int rate = (d ? hcp_rate_uma : hcp_rate)[size_t(idx)][first ? 0 : 1];
     const Exl3Job *j = hcp_jobs[d] + (first ? 0 : size_t(jobs));
+    unsigned *t = hcp_tickets[d] + (first ? 0 : size_t(jobs) * ticket_tiles);
     switch (rate) {
-    case 6: hcp_batch<6>(j, stream_of(d), jobs, rows, cols, splits); break;
-    case 7: hcp_batch<7>(j, stream_of(d), jobs, rows, cols, splits); break;
-    case 8: hcp_batch<8>(j, stream_of(d), jobs, rows, cols, splits); break;
-    case 12: hcp_batch<12>(j, stream_of(d), jobs, rows, cols, splits); break;
+    case 6: hcp_batch<6>(j, stream_of(d), jobs, rows, cols, splits, t); break;
+    case 7: hcp_batch<7>(j, stream_of(d), jobs, rows, cols, splits, t); break;
+    case 8: hcp_batch<8>(j, stream_of(d), jobs, rows, cols, splits, t); break;
+    case 12: hcp_batch<12>(j, stream_of(d), jobs, rows, cols, splits, t); break;
     default: throw std::invalid_argument("unsupported EXL3 rate");
     }
     HIP(hipGetLastError());
@@ -2476,13 +2638,20 @@ struct Exl3Model {
 
   // A dispatched job is one row of one expert, the shape the host path uses for
   // the same work, so the batched kernels run with M = 1 and a job's scratch is
-  // a single row wide.
+  // a single row wide. The arrival counts live at this pass's slot, so the two
+  // passes of a layer never share one.
   template <int RATE>
-  void hcp_batch(const Exl3Job *j, hipStream_t s, int jobs, int rows, int cols,
-                 int splits) {
-    hcp_input_batch<1><<<dim3(cols / 128, 1, jobs), 32, 0, s>>>(j);
-    hcp_matvec_batch<1, RATE><<<dim3(rows / 128, splits, jobs), 128, 0, s>>>(j);
-    hcp_output_batch<1><<<dim3(rows / 128, 1, jobs), 32, 0, s>>>(j);
+  void hcp_batch(const Exl3Job *j, hipStream_t s, int jobs, int rows,
+                 int cols, int splits, unsigned *tickets) {
+    const int maxb = rows / 128, maxc = cols / 128;
+    const int mode = fuse_mode();
+    if (mode > 0 && maxb <= ticket_tiles)
+      exl3_batch_launch<1, RATE>(j, tickets, jobs, maxb, splits, maxc, mode, s);
+    else {
+      exl3_input_batch<1><<<dim3(maxc, 1, jobs), 32, 0, s>>>(j);
+      exl3_matvec_batch<1, RATE><<<dim3(maxb, splits, jobs), 128, 0, s>>>(j);
+      exl3_output_batch<1><<<dim3(maxb, 1, jobs), 32, 0, s>>>(j);
+    }
   }
 
   // Debug only: a checksum of one layer's MoE output, so the two paths can be
@@ -2983,6 +3152,7 @@ struct Exl3Model {
   void draft_dev(int row, int pos, const Vec *h, bool cache_only) {
     const std::string b = "mtp_layers.0.";
     use(0);
+    desc_seq[0] = int(desc_draft_base);
     if (h) {
       require(h->size() == size_t(D));
       HIP(hipMemcpyAsync(dhid, h->data(), D * sizeof(float),
@@ -3107,6 +3277,10 @@ struct Exl3Model {
     // head wait, so the elapsed time is the same critical path the decode loop
     // reports, with no extra synchronisation added for the measurement.
     const auto hcp_step_start = std::chrono::steady_clock::now();
+    // The descriptor slots are keyed by position in the pass, so a new pass
+    // starts at slot 0.
+    desc_seq[0] = 0;
+    desc_seq[1] = 0;
     hcp_tune_start(M);
     require(position + int(M) <= limit);
     require(!ids_ready || !engram);

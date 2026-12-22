@@ -376,6 +376,49 @@ void host_staging_sets_recovery() {
   CHECK(host.host_bytes > 0);
 }
 
+void new_candidates_follow_the_measurement() {
+  auto r = request(Workload::Plain, Model::Exl3Int8, 8192);
+  const auto plain = specialize_plan(r);
+  CHECK(plain.ok);
+  const auto *base = find(plain, "secondary", NoFeature);
+  const auto *desc = find(plain, "secondary", ResidentDescriptors);
+  const auto *replay = find(plain, "secondary", ResidentDescriptors | FixedIbReplay);
+  const auto *fuse = find(plain, "secondary", ResidentDescriptors | KernelFusion);
+  CHECK(base != nullptr && desc != nullptr && replay != nullptr && fuse != nullptr);
+  CHECK(!desc->rejection && !replay->rejection && !fuse->rejection);
+  // R1 removes descriptor uploads that really are on the timeline, R2 only
+  // removes host time that the GPU already overlaps, R3 was measured ahead on a
+  // single row. The order between them is what the selector has to reproduce.
+  CHECK(desc->est.ns < base->est.ns);
+  CHECK(replay->est.ns <= desc->est.ns);
+  CHECK(replay->est.ns > 0.999 * desc->est.ns);
+  CHECK(fuse->est.ns < desc->est.ns);
+  // A verify step uploads the draft pass once per candidate, so the same fixed
+  // descriptors are worth more there than in a single-row step.
+  auto mtp_request = request(Workload::Mtp, Model::Exl3Int8, 8192);
+  const auto mtp = specialize_plan(mtp_request);
+  CHECK(mtp.ok);
+  const auto *mtp_base = find(mtp, "secondary", NoFeature);
+  const auto *mtp_desc = find(mtp, "secondary", ResidentDescriptors);
+  CHECK(mtp_base != nullptr && mtp_desc != nullptr);
+  const double plain_gain = (base->est.ns - desc->est.ns) / base->est.ns;
+  const double mtp_gain = (mtp_base->est.ns - mtp_desc->est.ns) / mtp_base->est.ns;
+  CHECK(mtp_gain > plain_gain);
+  // The folded spelling exists for one row only: a wider step says so.
+  for (const auto &candidate : mtp.candidates)
+    if (candidate.features & KernelFusion)
+      CHECK(candidate.rejection == RejectReason::FeatureUnsupported);
+  // A device that cannot publish still rejects the combined candidate.
+  auto no_publish = r;
+  no_publish.devices[0].device_publish = false;
+  no_publish.devices[1].device_publish = false;
+  const auto gated = specialize_plan(no_publish);
+  CHECK(gated.ok);
+  for (const auto &candidate : gated.candidates)
+    if (candidate.features & DevicePublish)
+      CHECK(candidate.rejection == RejectReason::FeatureUnsupported);
+}
+
 } // namespace
 
 int main() {
@@ -393,4 +436,5 @@ int main() {
   bandwidth_monotonic();
   energy_term();
   host_staging_sets_recovery();
+  new_candidates_follow_the_measurement();
 }

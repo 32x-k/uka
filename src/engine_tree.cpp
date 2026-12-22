@@ -1041,8 +1041,9 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
             } else {
                 if (!proj_mm(lw.ffn_gate_shexp, vb_mixed_, vb_xfp16_, vb_sh_g_, FFN, H) || !proj_mm(lw.ffn_up_shexp, vb_mixed_, vb_xfp16_, vb_sh_u_, FFN, H)) return false;
             }
-            // The fused swiglu_fp16 is NOT bit-identical to swiglu+f32_to_fp16 in
-            // practice — use the same unfused pair as the linear path.
+            // A fused SwiGLU+fp16-cast variant was measured NOT bit-identical to
+            // swiglu+f32_to_fp16 in practice, so use the same unfused pair as
+            // the linear path.
             kernels::launch_swiglu(vb_sh_g_, vb_sh_u_, vb_sh_g_, N * FFN, ps);
         }
         if (exl3_) kernels::launch_f32_to_fp16_batch(vb_sh_g_, e_x, N * FFN, ps);

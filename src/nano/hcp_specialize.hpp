@@ -18,6 +18,14 @@
 // A7B-class MoE is bandwidth bound, not FLOP bound. Coefficients are nominal
 // and overridable through Costs; PlanSelection::margin reports how far ahead
 // the winner is, so a caller can tell a robust choice from a fragile one.
+//
+// R1/R2/R3 candidates are folded in on the same terms: a fixed-shape sublayer
+// that resubmits the same job descriptors every step (R1), a prebuilt IB
+// replayed for a fixed sublayer sequence (R2), a command published from the
+// device instead of the host (R2), and folding the output Hadamard into the
+// decode matvec (R3). Each one is scored with the coefficient it was measured
+// at, so a candidate that measured slower loses the selection instead of being
+// assumed to win.
 
 #include "hcp_autotune.hpp"
 #include "hcp_plan.hpp"
@@ -129,6 +137,23 @@ struct Costs {
   double async_overlap = 0.75;         // fraction of a transfer hidden by U3
   double publish_launch_scale = 0.85;  // device-side launch cost (U2)
   double elastic_launch_scale = 0.90;  // wave packing gain (U6)
+  // R1: one job-descriptor upload costs a staging copy, a copy-kernel dispatch
+  // and the acquire/release pair the queue wraps around it. Measured at 2.5 us
+  // on the Nano EXL3-INT8 decode path, where 230 fewer copies per step were
+  // worth 3.5% of the step time.
+  double descriptor_ns = 2500;
+  double descriptors_per_layer = 5.8;   // measured uploads per sublayer
+  double fixed_descriptor_share = 0.55; // share byte-identical across steps
+  // R2: the host command build is pipelined behind the GPU, so only the part
+  // that is not hidden can be won back by replaying a prebuilt IB or by moving
+  // the doorbell to the device.
+  double host_overlap = 0.92;
+  double ib_replay_share = 0.35;    // command-build share a replay removes
+  double publish_host_share = 0.60; // doorbell share the device takes over
+  // R3: folding the output Hadamard removes two of the three launches of an
+  // EXL3 sublayer. Measured at +1.0% on a plain single-row decode step and
+  // -3.9% on a step that also drafts, so it is a plain-decode candidate only.
+  double fusion_saving_ns = 2200; // per layer, plain single-row decode
 };
 
 enum Feature : uint32_t {
@@ -137,7 +162,10 @@ enum Feature : uint32_t {
   DevicePublish = 1u << 1,   // U2
   QuiesceControl = 1u << 2,  // U4
   EnergyAware = 1u << 3,     // U5
-  ElasticOccupancy = 1u << 4 // U6
+  ElasticOccupancy = 1u << 4, // U6
+  ResidentDescriptors = 1u << 5, // R1
+  FixedIbReplay = 1u << 6,       // R2
+  KernelFusion = 1u << 7         // R3
 };
 
 constexpr std::string_view feature_name(uint32_t feature) {
@@ -148,6 +176,13 @@ constexpr std::string_view feature_name(uint32_t feature) {
   case QuiesceControl: return "u4-quiesce";
   case EnergyAware: return "u5-energy";
   case ElasticOccupancy: return "u6-elastic";
+  case ResidentDescriptors: return "r1-desc";
+  case FixedIbReplay: return "r2-replay";
+  case KernelFusion: return "r3-fuse";
+  case ResidentDescriptors | KernelFusion: return "r1-desc+r3-fuse";
+  case ResidentDescriptors | FixedIbReplay: return "r1-desc+r2-replay";
+  case ResidentDescriptors | FixedIbReplay | DevicePublish:
+    return "r1-desc+r2-replay+u2-publish";
   }
   return "unknown";
 }
@@ -310,11 +345,14 @@ struct LayerCost {
   uint64_t transfer_bytes = 0;
   uint64_t resident_bytes = 0;
   uint64_t state_bytes = 0;
+  // Per-sublayer work that does not scale with bytes: the job-descriptor
+  // uploads and whatever is left of the host command build after overlap.
+  double command_ns = 0;
 };
 
 inline LayerCost layer_cost(const Request &request, const QuantProfile &quant,
                             size_t index, Device device, Device cold,
-                            PlanPhase phase) {
+                            PlanPhase phase, uint32_t features = NoFeature) {
   const auto &demand = request.layers[index];
   const auto &profile = request.devices[size_t(device)];
   LayerCost cost;
@@ -359,6 +397,25 @@ inline LayerCost layer_cost(const Request &request, const QuantProfile &quant,
             : std::numeric_limits<double>::infinity();
     cost.transfer_bytes = cold_bytes;
   }
+
+  // Descriptor uploads are a GPU-side cost: each one is a staging copy plus a
+  // copy-kernel dispatch, so it sits on the same timeline as the layer. A verify
+  // step runs the draft pass once per candidate, so it uploads that many times.
+  const double passes = phase == PlanPhase::Verify
+                            ? 1.0 + double(std::max(1u, request.mtp_depth))
+                            : 1.0;
+  double command = request.costs.descriptor_ns *
+                   request.costs.descriptors_per_layer * passes;
+  if (features & ResidentDescriptors)
+    command *= 1.0 - request.costs.fixed_descriptor_share;
+  // The host command build is hidden behind the GPU except for the tail.
+  double host = request.costs.launch_ns;
+  if (features & FixedIbReplay) host *= 1.0 - request.costs.ib_replay_share;
+  if (features & DevicePublish) host *= 1.0 - request.costs.publish_host_share;
+  command += host * (1.0 - request.costs.host_overlap);
+  if (features & KernelFusion)
+    command -= request.costs.fusion_saving_ns;
+  cost.command_ns = std::max(0.0, command);
   return cost;
 }
 
@@ -392,6 +449,15 @@ inline bool feature_supported(uint32_t features, const Request &request,
       return false;
     if ((features & (AsyncPipeline | ElasticOccupancy)) && device.queues < 2)
       return false;
+    // Replaying a prebuilt IB still needs one queue to publish it on.
+    if ((features & FixedIbReplay) && device.queues < 1)
+      return false;
+    // The folded spelling of the decode matvec exists for a single row only and
+    // measured slower on a step that drafts, so it is a plain-decode candidate
+    // and says so instead of assuming a win.
+    if ((features & KernelFusion) &&
+        !(request.rows == 1 && request.workload == Workload::Plain))
+      return false;
   }
   return true;
 }
@@ -410,7 +476,8 @@ inline Estimate estimate(const Request &request, const std::vector<Device> &laye
   double overlap_credit = 0;
   for (size_t i = 0; i < layers.size(); ++i) {
     const Device device = layers[i];
-    const auto cost = layer_cost(request, quant, i, device, cold[i], phase);
+    const auto cost = layer_cost(request, quant, i, device, cold[i], phase,
+                                 features);
     double start = ready[size_t(device)];
     if (i && device != previous) {
       // The previous layer's output has to cross the link before this layer can
@@ -437,7 +504,7 @@ inline Estimate estimate(const Request &request, const std::vector<Device> &laye
       launch *= request.costs.elastic_launch_scale;
     const double span =
         std::max(0.0, cost.compute_ns - request.costs.launch_ns) +
-        cost.transfer_ns + launch;
+        cost.transfer_ns + launch + cost.command_ns;
     finish = start + span;
     ready[size_t(device)] = finish;
     previous = device;
@@ -593,9 +660,12 @@ inline PlanSelection specialize_plan(const Request &request) {
   result.key.validity = result.signature;
   result.key.link_class = impl::link_class(request);
 
-  static constexpr std::array<uint32_t, 6> feature_sets{
+  static constexpr std::array<uint32_t, 10> feature_sets{
       NoFeature,     AsyncPipeline,    DevicePublish,
-      QuiesceControl, EnergyAware,     ElasticOccupancy};
+      QuiesceControl, EnergyAware,     ElasticOccupancy,
+      ResidentDescriptors, ResidentDescriptors | KernelFusion,
+      ResidentDescriptors | FixedIbReplay,
+      ResidentDescriptors | FixedIbReplay | DevicePublish};
 
   const auto base_layouts = layouts(request);
   for (const auto &layout : base_layouts) {

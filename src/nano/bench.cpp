@@ -326,6 +326,117 @@ Exl3Module exl3_module(int rows, int cols, int rate) {
   return w;
 }
 __global__ void null_kernel() {}
+template <int M>
+void batch_run(const Exl3Job *j, unsigned *t, int n, int maxb, int maxs,
+               int maxc, int rate, int mode) {
+  exl3_batch_launch_rate<M>(j, t, n, maxb, maxs, maxc, rate, mode, 0);
+}
+// The fused batch pass has to land on the same bits as the three launches it
+// replaces: the fusion only moves where the input Hadamard is evaluated and
+// which block closes the output Hadamard, so a difference is a bug in the move
+// and a tolerance would hide it. The job list is shaped like the model's, and
+// the fused kernel runs twice on one ticket buffer so the arrival counters
+// have to come back to zero on their own.
+void exl3_batch_parity() {
+  struct Shape {
+    int rows, cols, rate, m, jobs;
+  };
+  const std::array<Shape, 6> shapes{{
+      {4096, 768, 6, 1, 10},  // routed expert up pass: 8 splits of 6 k tiles
+      {768, 4096, 7, 1, 10},  // down pass: 42 splits, five of them empty
+      {4096, 768, 6, 4, 3},   // the M = 4 verify block
+      {4096, 4096, 8, 1, 1},  // one split over four staged input blocks
+      {128, 128, 6, 2, 2},    // 64 splits of a single 128-column block
+      {256, 3072, 12, 1, 4},  // 6.0 bpw, a rate decode does not use
+  }};
+  for (const Shape &s : shapes) {
+    auto w = exl3_module(s.rows, s.cols, s.rate);
+    const int m = s.m, n = s.jobs, tiles = s.rows / 128;
+    const int splits = exl3_splits(s.rows);
+    const int per = (s.cols / 16 + splits - 1) / splits;
+    std::vector<uint32_t> words(w.trellis.size() / 2);
+    std::memcpy(words.data(), w.trellis.data(), w.trellis.size() * 2);
+    Buffer<uint32_t> trellis(words.size());
+    trellis.put(words.data());
+    Buffer<__half> suh(w.suh.size()), svh(w.svh.size());
+    suh.put(reinterpret_cast<const __half *>(w.suh.data()));
+    svh.put(reinterpret_cast<const __half *>(w.svh.data()));
+    std::vector<float> x(size_t(m) * s.cols);
+    for (auto &v : x)
+      v = (int(rng() % 201) - 100) * .01f;
+    Buffer<float> dx(x.size()), xh(size_t(n) * m * s.cols);
+    dx.put(x.data());
+    const size_t yj = size_t(m) * s.rows, rj = size_t(splits) * yj;
+    Buffer<float> yref(yj * n), yfus(yj * n), rref(rj * n), rfus(rj * n);
+    Buffer<unsigned> tickets(size_t(n) * 256);
+    std::vector<unsigned> zero(size_t(n) * 256);
+    tickets.put(zero.data());
+    const size_t jn = size_t(n);
+    std::vector<Exl3Job> hj(jn);
+    for (int q = 0; q < n; q++) {
+      Exl3Job &j = hj[q];
+      j.trellis = trellis.p;
+      j.suh = suh.p;
+      j.svh = svh.p;
+      j.x = dx.p;
+      j.xh = xh.p + size_t(q) * m * s.cols;
+      j.rows = s.rows;
+      j.cols = s.cols;
+      j.nblocks = tiles;
+      j.splits = splits;
+      j.per = per;
+    }
+    Buffer<Exl3Job> jd(jn);
+    auto run = [&](int mode) {
+      for (int q = 0; q < n; q++) {
+        hj[q].raw = (mode ? rfus : rref).p + size_t(q) * rj;
+        hj[q].y = (mode ? yfus : yref).p + size_t(q) * yj;
+      }
+      jd.put(hj.data());
+      if (m == 1)
+        batch_run<1>(jd.p, tickets.p, n, tiles, splits, s.cols / 128, s.rate,
+                     mode);
+      else if (m == 2)
+        batch_run<2>(jd.p, tickets.p, n, tiles, splits, s.cols / 128, s.rate,
+                     mode);
+      else
+        batch_run<4>(jd.p, tickets.p, n, tiles, splits, s.cols / 128, s.rate,
+                     mode);
+      HIP(hipDeviceSynchronize());
+    };
+    run(0);
+    auto y0 = yref.get(), r0 = rref.get();
+    double mag = 0;
+    for (float v : y0)
+      mag = std::max(mag, std::abs(double(v)));
+    require(mag > 0);
+    int bad = 0;
+    for (int pass : {1, 2, 2}) {
+      run(pass);
+      auto y = yfus.get(), r = rfus.get();
+      int dy = 0, dr = 0;
+      size_t yfirst = y.size(), rfirst = r.size();
+      for (size_t i = 0; i < y.size(); i++)
+        if (std::memcmp(&y[i], &y0[i], 4)) {
+          dy++;
+          yfirst = std::min(yfirst, i);
+        }
+      for (size_t i = 0; i < r.size(); i++)
+        if (std::memcmp(&r[i], &r0[i], 4)) {
+          dr++;
+          rfirst = std::min(rfirst, i);
+        }
+      bad += dy + dr;
+      printf("EXL3 batch %dx%d r=%d m=%d jobs=%d splits=%d pass=%d dy=%d/%zu "
+             "y0=%zu dr=%d/%zu r0=%zu\n",
+             s.rows, s.cols, s.rate, m, n, splits, pass, dy, y.size(), yfirst,
+             dr, r.size(), rfirst);
+    }
+    printf("EXL3 batch %dx%d r=%d m=%d jobs=%d splits=%d diff=%d\n", s.rows,
+           s.cols, s.rate, m, n, splits, bad);
+    require(bad == 0);
+  }
+}
 void exl3(bool benchmark) {
   for (int rate : {6, 7, 8, 12}) {
     auto w = exl3_module(256, 256, rate);
@@ -384,8 +495,75 @@ void exl3(bool benchmark) {
     }
     exl3_close("Int8W32 rows", rows, want, 0);
   }
+  exl3_batch_parity();
   if (!benchmark)
     return;
+  // The decode batches, timed the way the model issues them: ten routed
+  // experts, one row each, with the whole batch between two syncs. Each job
+  // reads its own trellis, so the bytes are the bytes a step really streams.
+  // Mode 0 is the three launches, 1 folds the output Hadamard in, 2 the input
+  // Hadamard as well.
+  for (auto [rows, cols, rate, m] : std::array<std::array<int, 4>, 3>{
+           {{{4096, 768, 6, 1}}, {{768, 4096, 7, 1}}, {{4096, 768, 6, 4}}}}) {
+    auto w = exl3_module(rows, cols, rate);
+    const int n = 10, tiles = rows / 128, splits = exl3_splits(rows);
+    const int per = (cols / 16 + splits - 1) / splits;
+    std::vector<uint32_t> words(w.trellis.size() / 2);
+    std::memcpy(words.data(), w.trellis.data(), w.trellis.size() * 2);
+    std::vector<uint32_t> trw(words.size() * n);
+    for (int q = 0; q < n; q++)
+      std::memcpy(trw.data() + size_t(q) * words.size(), words.data(),
+                  words.size() * 4);
+    Buffer<uint32_t> tr(trw.size());
+    tr.put(trw.data());
+    Buffer<__half> suh(w.suh.size()), svh(w.svh.size());
+    suh.put(reinterpret_cast<const __half *>(w.suh.data()));
+    svh.put(reinterpret_cast<const __half *>(w.svh.data()));
+    std::vector<float> x(size_t(n) * m * cols);
+    for (auto &v : x)
+      v = (int(rng() % 201) - 100) * .01f;
+    Buffer<float> dx(x.size()), xh(x.size());
+    dx.put(x.data());
+    Buffer<float> raw(size_t(n) * splits * m * rows), dy(size_t(n) * m * rows);
+    Buffer<unsigned> tickets(size_t(n) * 256);
+    std::vector<unsigned> zero(size_t(n) * 256);
+    tickets.put(zero.data());
+    const size_t jn = size_t(n);
+    std::vector<Exl3Job> hj(jn);
+    for (int q = 0; q < n; q++) {
+      Exl3Job &j = hj[q];
+      j.trellis = tr.p + size_t(q) * words.size();
+      j.suh = suh.p;
+      j.svh = svh.p;
+      j.x = dx.p + size_t(q) * m * cols;
+      j.xh = xh.p + size_t(q) * m * cols;
+      j.raw = raw.p + size_t(q) * splits * m * rows;
+      j.y = dy.p + size_t(q) * m * rows;
+      j.rows = rows;
+      j.cols = cols;
+      j.nblocks = tiles;
+      j.splits = splits;
+      j.per = per;
+    }
+    Buffer<Exl3Job> jd(jn);
+    jd.put(hj.data());
+    for (int mode : {0, 1, 2}) {
+      Graph g([&](hipStream_t st) {
+        for (int rep = 0; rep < 8; rep++) {
+          if (m == 1)
+            exl3_batch_launch_rate<1>(jd.p, tickets.p, n, tiles, splits,
+                                      cols / 128, rate, mode, st);
+          else
+            exl3_batch_launch_rate<4>(jd.p, tickets.p, n, tiles, splits,
+                                      cols / 128, rate, mode, st);
+        }
+      });
+      char name[64];
+      snprintf(name, sizeof name, "EXL3 batch %dx%d r=%d m=%d jobs=%d mode=%d",
+               rows, cols, rate, m, n, mode);
+      measure(name, g, 8 * n * double(w.trellis.size()) * 2);
+    }
+  }
   // A null kernel costs about 2.5 us of launch time on these parts, so the
   // expert shapes are reported next to the same GEMV at four times the depth:
   // the deeper one amortizes the launch and shows the streaming rate.

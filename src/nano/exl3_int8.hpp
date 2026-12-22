@@ -70,7 +70,6 @@ inline int exl3_splits(int rows) {
 }
 
 inline _Float16 exl3_half(uint16_t bits) { return std::bit_cast<_Float16>(bits); }
-inline uint16_t exl3_bits(_Float16 v) { return std::bit_cast<uint16_t>(v); }
 
 // Codebook entry for a 16-bit trellis state. The GPU kernel evaluates the same
 // expression with __hfma2, so both round the affine result exactly once.

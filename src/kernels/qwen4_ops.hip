@@ -64,29 +64,6 @@ __device__ __forceinline__ void get_scale_min_k4(int j, const uint8_t* q, uint8_
     }
 }
 
-template <typename XLoader>
-__device__ __forceinline__ float dot_q4_k_w32(const BlockQ4_K* __restrict__ row, XLoader lx, int nb, int lane) {
-    float acc = 0.0f;
-    for (int b = 0; b < nb; ++b) {
-        const BlockQ4_K& blk = row[b];
-        const float d = fp16_bits_to_f32(blk.d);
-        const float dmin = fp16_bits_to_f32(blk.dmin);
-        const int base_k = b * 256;
-        #pragma unroll
-        for (int p = 0; p < 4; ++p) {
-            uint8_t sc0, m0, sc1, m1;
-            get_scale_min_k4(2 * p,     blk.scales, sc0, m0);
-            get_scale_min_k4(2 * p + 1, blk.scales, sc1, m1);
-            const uint8_t qb = blk.qs[p * 32 + lane];
-            const float w0 = d * float(sc0) * float(qb & 0x0F) - dmin * float(m0);
-            const float w1 = d * float(sc1) * float(qb >> 4)   - dmin * float(m1);
-            acc = fmaf(w0, lx(base_k + p * 64 + lane), acc);
-            acc = fmaf(w1, lx(base_k + p * 64 + 32 + lane), acc);
-        }
-    }
-    return wave32_sum(acc);
-}
-
 __device__ __forceinline__ float4 load_x4_f32_op(const float* x, int idx) {
     return *reinterpret_cast<const float4*>(x + idx);
 }
@@ -269,37 +246,6 @@ __device__ __forceinline__ float dot_iq4_xs_w32(const BlockIQ4_XS* row, XLoader 
     float acc[1]{};
     accumulate_iq4_xs_w32(row, [=](int, int k) { return lx(k); }, nb, lane, acc);
     return wave32_sum(acc[0]);
-}
-
-template <typename XLoader>
-__device__ __forceinline__ float dot_q8_0_w32(const BlockQ8_0* __restrict__ row, XLoader lx, int nb, int lane) {
-    float acc = 0.0f;
-    for (int b = 0; b < nb; ++b) {
-        const BlockQ8_0& blk = row[b];
-        const float d = fp16_bits_to_f32(blk.d);
-        acc = fmaf(d * float(blk.qs[lane]), lx(b * 32 + lane), acc);
-    }
-    return wave32_sum(acc);
-}
-
-template <typename XLoader>
-__device__ __forceinline__ float dot_q5_1_w32(const BlockQ5_1* __restrict__ row, XLoader lx, int nb, int lane) {
-    float acc = 0.0f;
-    const int nibble_idx = lane & 15;
-    const int is_hi = lane >> 4;
-    for (int b = 0; b < nb; ++b) {
-        const BlockQ5_1& blk = row[b];
-        const float d = fp16_bits_to_f32(blk.d);
-        const float m = fp16_bits_to_f32(blk.m);
-        const uint32_t qh = uint32_t(blk.qh[0]) | (uint32_t(blk.qh[1]) << 8) |
-                            (uint32_t(blk.qh[2]) << 16) | (uint32_t(blk.qh[3]) << 24);
-        const uint8_t qb = blk.qs[nibble_idx];
-        const uint32_t lo4 = is_hi ? (qb >> 4) : (qb & 0x0F);
-        const uint32_t hi1 = ((qh >> lane) & 1u) << 4;
-        const float w = d * float(lo4 | hi1) + m;
-        acc = fmaf(w, lx(b * 32 + lane), acc);
-    }
-    return wave32_sum(acc);
 }
 
 constexpr int kWaves = 4;
@@ -2408,18 +2354,6 @@ __global__ void swiglu_kernel(const float* __restrict__ g, const float* __restri
     if (i < n) out[i] = silu_f(g[i]) * u[i];
 }
 
-// Same math as swiglu_kernel plus a fp16 copy — lets the caller skip a
-// separate f32_to_fp16 launch; bitwise identical outputs.
-__global__ void swiglu_fp16_kernel(const float* __restrict__ g, const float* __restrict__ u,
-                                   float* __restrict__ out, __half* __restrict__ out16, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
-        const float v = silu_f(g[i]) * u[i];
-        out[i] = v;
-        out16[i] = __float2half(v);
-    }
-}
-
 __global__ void shared_gate_scale_kernel(const float* __restrict__ x, const float* __restrict__ wg, float* __restrict__ sh, int H) {
     __shared__ float s_part[8];
     const int tid = threadIdx.x;
@@ -3702,9 +3636,6 @@ void launch_router16_fused(const float* W, const float* x, float* logits,
 
 void launch_swiglu(const float* gate, const float* up, float* out, int n, hipStream_t stream) {
     hipLaunchKernelGGL(swiglu_kernel, dim3((n + 255) / 256), dim3(256), 0, stream, gate, up, out, n);
-}
-void launch_swiglu_fp16(const float* gate, const float* up, float* out, __half* out16, int n, hipStream_t stream) {
-    hipLaunchKernelGGL(swiglu_fp16_kernel, dim3((n + 255) / 256), dim3(256), 0, stream, gate, up, out, out16, n);
 }
 
 void launch_shared_gate_scale(const float* x, const float* w_ginp_f32, float* shared_inout, int H, hipStream_t stream) {

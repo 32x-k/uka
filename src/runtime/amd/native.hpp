@@ -94,6 +94,9 @@ struct QueueStats {
   uint32_t ring_dwords, publication_dwords, gpu, arch, queue;
   size_t slot_count, slots_in_use;
   uint64_t host_waits = 0, host_wait_ns = 0;
+  // Prebuilt dispatch packets replayed from the queue's cache, see
+  // UKA_NATIVE_IB_REPLAY. Both are zero unless that switch is on.
+  uint64_t ib_replays = 0, ib_builds = 0;
 };
 struct QueueTimeout final : std::runtime_error {
   uint64_t fence, completed, write_pointer;
