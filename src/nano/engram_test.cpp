@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -239,6 +240,53 @@ static void adapter_test(const std::filesystem::path &table_path) {
   auto zero_delta = noop.evaluate_with({}, frozen[2]);
   for (float v : zero_delta.delta)
     check(v == 0.f, "alpha=0 delta element is exactly zero");
+
+  // An alpha the stream cannot represent reports "did not fire" and writes
+  // nothing, and a stream that cannot hold the sum is refused before any write.
+  {
+    for (float alpha : {1e30f, 1e35f, 1e38f, std::numeric_limits<float>::max()}) {
+      auto t = make_table(table_path, rows, dim, pad, false);
+      auto a = EngramAdapter::load(adapter_path.string());
+      EngramOptions o;
+      o.tau = 0.f;
+      o.alpha = alpha;
+      EngramSidecar side(std::move(t), std::move(a), o);
+      side.append("The quick brown fox");
+      auto d = side.evaluate_with({}, std::span<const float>(streams[2]));
+      for (float v : d.delta)
+        check(std::isfinite(v), "a published delta is always finite");
+      if (!d.fired)
+        for (float v : d.delta)
+          check(v == 0.f, "a refused delta is exactly zero");
+      auto keep = streams;
+      std::array<std::span<float>, 3> keep_spans{keep[0], keep[1], keep[2]};
+      const bool fired = side.inject_with({}, keep_spans);
+      check(fired == d.fired, "injection agrees with the published gate");
+      if (!fired)
+        check(keep == streams, "a refused injection leaves the streams alone");
+    }
+    // A stream element that cannot hold the sum is refused, and the rest of the
+    // stream is not written first: the check covers every element.
+    auto t = make_table(table_path, rows, dim, pad, false);
+    auto a = EngramAdapter::load(adapter_path.string());
+    EngramOptions o;
+    o.tau = 0.f;
+    o.alpha = 0.8f;
+    EngramSidecar side(std::move(t), std::move(a), o);
+    side.append("The quick brown fox");
+    auto hot = streams;
+    hot[2][0] = std::numeric_limits<float>::infinity();
+    const auto hot_before = hot;
+    std::array<std::span<float>, 3> hot_spans{hot[0], hot[1], hot[2]};
+    bool threw = false;
+    try {
+      side.inject_with({}, hot_spans);
+    } catch (const std::runtime_error &) {
+      threw = true;
+    }
+    check(threw, "an injection into a non-finite stream is refused");
+    check(hot == hot_before, "a refused injection writes nothing");
+  }
 
   // tau is a hard threshold: firing is non-increasing and fully blocked above 1.
   const std::array<std::string, 4> suffixes{"hello world", "日本語の文",

@@ -62,16 +62,20 @@ struct Model : PrefillDevice {
   // Speculation is a per-prompt decision: one window of rounds is enough to
   // tell a draft-friendly workload from one that never commits the extra
   // rows, and freezing it keeps the two paths from alternating.
+  //
+  // The window counts committed rows, the same unit as the trellis engine's
+  // threshold, so a round that commits n rows is recorded as n and the two
+  // engines' break-even values mean the same thing.
   bool auto_on = true, auto_decided = false;
   bool want_mtp() {
     if (!auto_decided && recent_n == auto_window) {
       auto_decided = true;
-      auto_on = mtp_rate() >= 1.2;
+      auto_on = mtp_rate() >= 2.2;
     }
     return auto_on;
   }
-  void note_round(int accepted_rows) {
-    recent[recent_at] = accepted_rows;
+  void note_round(int committed_rows) {
+    recent[recent_at] = committed_rows;
     recent_at = (recent_at + 1) % auto_window;
     recent_n = std::min(recent_n + 1, auto_window);
   }
@@ -719,7 +723,7 @@ struct Model : PrefillDevice {
       ++accepted_by_depth[n - 1];
       accepted++;
     } while (repeat || out.back() != Tekken::eos);
-    note_round(n - 1);
+    note_round(n);
     // KV is append-only. Rebuild only committed draft keys with target
     // activations. Later speculative keys are masked and overwritten on reuse.
     for (int m = 1; m < n; m++)
@@ -778,15 +782,20 @@ static int exl3_generate(const std::string &dir, int count,
                          bool auto_mtp, bool fixed, bool serial, int limit,
                          const std::string &profile,
                          const std::string &record,
-                         EngramSidecar *engram) {
+                         EngramSidecar *engram, hcp::Mode hcp_mode) {
   auto start = Clock::now();
   Exl3Checkpoint ck(dir);
   ExpertHits hits;
   if (!profile.empty())
     hits = read_expert_hits(profile);
-  Exl3Model model(ck, mtp, limit, hits.empty() ? nullptr : &hits);
+  Exl3Model model(ck, mtp, limit, hits.empty() ? nullptr : &hits, hcp_mode);
   model.serial = serial;
   Tekken t(dir + "/tekken.json");
+  // The engine has to know which id ends a turn, or a speculative block that
+  // commits its end-of-sequence row mid-block keeps going: the rows after it
+  // are real tokens nobody asked for. Fixed-count and --repeat-check runs keep
+  // the length they were asked for.
+  model.eos = Tekken::eos;
   if (engram)
     model.attach_engram(engram, {&t, engram_piece});
   model.gpu[0].sample();
@@ -823,7 +832,7 @@ static int exl3_generate(const std::string &dir, int count,
         bool draft_rows = mtp && count - int(out.size()) >= 4 &&
                           (!auto_mtp || model.want_mtp());
         if (draft_rows)
-          model.verify(out, repeat || fixed);
+          model.verify(out, repeat || fixed, count - int(out.size()));
         else {
           out.push_back(model.forward<1>({out.back()}, true)[0]);
           ++model.plain;
@@ -843,8 +852,10 @@ static int exl3_generate(const std::string &dir, int count,
                   << " rounds=" << model.rounds
                   << " plain_steps=" << model.plain;
       std::cout << " visible_tokens=" << (end - out.begin())
-                << " finish=" << (end == out.end() ? "length" : "eos")
-                << "\n"
+                << " finish=" << (end == out.end() ? "length" : "eos");
+      if (hcp_mode != hcp::Mode::Off)
+        std::cout << " hcp=" << model.hcp_status();
+      std::cout << "\n"
                 << t.decode(std::span(out.begin(), end), true) << "\nids=";
       for (int id : out)
         std::cout << id << ',';
@@ -917,7 +928,9 @@ int main(int argc, char **argv) try {
                  "[--fixed-count] [--max-seq N] [--mtp-auto] "
                  "[--expert-profile=PATH] [--record-experts=PATH] "
                  "[--engram PATH --engram-adapter PATH] "
-                 "[--engram-tau F] [--engram-alpha F] [--engram-shuffled]\n"
+                 "[--engram-tau F] [--engram-alpha F] [--engram-shuffled] "
+                 "[--hcp=off|probe|dispatch|auto]  (default auto: the "
+                 "workload decides after ten measured blocks)\n"
                  "uka-nano --serve DIR [--port "
                  "N] [--max-seq N]\n";
     return 2;
@@ -930,6 +943,14 @@ int main(int argc, char **argv) try {
   uint32_t engram_rows = 0, engram_dim = 0;
   bool serving = std::string(argv[1]) == "--serve";
   int port = 18080;
+  // The control plane is a per-run choice in every mode, `--serve` included:
+  // an explicit flag wins, then the environment, then auto.
+  // auto is the default because it is the only mode that has evidence for the
+  // machine it runs on: it measures Plain and MTP in chronological ABBA order
+  // and keeps the host path unless the dispatched path wins by a margin that
+  // survives a sign test. --hcp=off is still the exact pre-change host path.
+  hcp::Mode hcp_mode = hcp::Mode::Auto;
+  bool hcp_cli = false;
   int dest = serving ? 3 : 2;
   for (int i = dest; i < argc; i++) {
     std::string option = argv[i];
@@ -944,10 +965,23 @@ int main(int argc, char **argv) try {
       size_t used;
       port = std::stoi(argv[i], &used);
       require(used == std::string(argv[i]).size() && port > 0 && port <= 65535);
+    } else if (serving && option.rfind("--hcp=", 0) == 0) {
+      bool ok = true;
+      hcp_mode = hcp::parse_mode(option.substr(6), ok);
+      if (!ok)
+        throw std::invalid_argument("--hcp takes off|probe|dispatch|auto");
+      hcp_cli = true;
     } else
       argv[dest++] = argv[i];
   }
   argc = dest;
+  if (serving && !hcp_cli)
+    if (const char *e = std::getenv("UKA_HCP")) {
+      bool ok = true;
+      hcp_mode = hcp::parse_mode(e, ok);
+      if (!ok)
+        throw std::invalid_argument("UKA_HCP takes off|probe|dispatch|auto");
+    }
   if (serving) {
     require(argc == 3);
     std::string dir = argv[2];
@@ -958,9 +992,11 @@ int main(int argc, char **argv) try {
     if (detect_format(dir) == Exl3Format::Exl3Int8) {
       int capacity = std::min(limit, dsa::top);
       Exl3Checkpoint ck(dir);
-      Exl3Model model(ck, false, capacity);
+      Exl3Model model(ck, false, capacity, nullptr, hcp_mode);
+      model.eos = Tekken::eos;
       model.gpu[0].sample();
       std::cout << "max_seq=" << capacity << " hot=" << model.hot
+                << " hcp=" << model.hcp_status()
                 << " peak_GiB=" << double(model.gpu[0].peak) / GiB << std::endl;
       require(model.gpu[0].peak <= 31 * GiB);
       return http::serve(model, t, port);
@@ -1023,7 +1059,15 @@ int main(int argc, char **argv) try {
       argc -= 2;
       continue;
     }
-    if (option == "--repeat-check")
+    if (option.rfind("--hcp=", 0) == 0) {
+      bool ok = true;
+      hcp_mode = hcp::parse_mode(option.substr(6), ok);
+      if (!ok)
+        throw std::invalid_argument("--hcp takes off|probe|dispatch|auto");
+      // An explicit flag is the operator's decision, so the environment cannot
+      // override it: `--hcp=off` with UKA_HCP=dispatch has to stay off.
+      hcp_cli = true;
+    } else if (option == "--repeat-check")
       repeat = true;
     else if (option == "--serial-prefill")
       serial = true;
@@ -1047,6 +1091,14 @@ int main(int argc, char **argv) try {
   }
   require(count > 0 && count <= limit && argc > 3);
   require(engram_path.empty() || !mtp);
+  if (!hcp_cli)
+    if (const char *e = std::getenv("UKA_HCP")) {
+      bool ok = true;
+      auto m = hcp::parse_mode(e, ok);
+      if (!ok)
+        throw std::invalid_argument("UKA_HCP takes off|probe|dispatch|auto");
+      hcp_mode = m;
+    }
   std::unique_ptr<EngramSidecar> engram;
   if (!engram_path.empty()) {
     require(!engram_adapter_path.empty());
@@ -1076,7 +1128,7 @@ int main(int argc, char **argv) try {
   if (detect_format(argv[1]) == Exl3Format::Exl3Int8) {
     return exl3_generate(argv[1], count, std::span<char *>(argv + 3, argc - 3),
                          repeat, mtp, auto_mtp, fixed, serial, limit, profile,
-                         record, engram.get());
+                         record, engram.get(), hcp_mode);
   }
   Tekken t(std::string(argv[1]) + "/tekken.json");
   Checkpoint ck(argv[1], mtp);

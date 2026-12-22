@@ -1,5 +1,8 @@
+#include "commit.hpp"
 #include "dsa.hpp"
 #include "exl3_checkpoint.hpp"
+#include "hcp.hpp"
+#include "hcp_plan.hpp"
 #include "exl3_int8.hpp"
 #include "native.hpp"
 #include "pipeline.hpp"
@@ -477,8 +480,366 @@ static void exl3_test() {
   rejects([&] { plan.assign(29); });
   puts("Nano EXL3-INT8 synthetic reference passed");
 }
+static void hcp_test();
+
+// uka-hcp: the ring/epoch/credit contract, the router's rank formulation and
+// the fail-closed admission are all decided on the host, so they are pinned
+// here without a GPU.
+static void hcp_test() {
+  using namespace nano::hcp;
+  {
+    bool ok = false;
+    require(mode_name(parse_mode("off", ok)) == std::string("off") && ok);
+    require(parse_mode("dispatch", ok) == Mode::Dispatch && ok);
+    require(parse_mode("auto", ok) == Mode::Auto && ok);
+    require(parse_mode("probe", ok) == Mode::Probe && ok);
+    require(parse_mode("1", ok) == Mode::Dispatch && ok);
+    require(parse_mode("nonsense", ok) == Mode::Off && !ok);
+    require(wants_dispatch(Mode::Dispatch) && wants_dispatch(Mode::Auto));
+    require(!wants_dispatch(Mode::Off) && !wants_dispatch(Mode::Probe));
+  }
+  // Admission is fail-closed on every field.
+  {
+    Caps c;
+    require(!c.admissible());
+    c.devices = 2;
+    c.r9700 = c.igpu = c.copy_to_igpu = c.copy_to_dgpu = c.dual_moe =
+        c.uniform_rate = c.workspace = true;
+    require(c.admissible() && c.reason().empty());
+    for (int i = 0; i < 7; i++) {
+      Caps d = c;
+      switch (i) {
+      case 0: d.devices = 1; break;
+      case 1: d.r9700 = false; break;
+      case 2: d.igpu = false; break;
+      case 3: d.copy_to_igpu = false; break;
+      case 4: d.copy_to_dgpu = false; break;
+      case 5: d.dual_moe = false; break;
+      default: d.workspace = false; break;
+      }
+      require(!d.admissible() && !d.reason().empty());
+    }
+    require(!Caps{}.admissible());
+  }
+  // Placement mirrors the residency rule: cold always on the 8060S, and an M=4
+  // verify block spreads exactly one job in `stride` of the hot set there.
+  {
+    require(expert_device(0, 0, false, 0, 1, A) == 1);
+    require(expert_device(0, 0, true, 0, 1, A) == 0);
+    require(expert_device(0, 0, true, 8, 1, A) == 0);
+    int moved = 0;
+    for (int m = 0; m < 4; m++)
+      for (int j = 0; j < A; j++)
+        moved += expert_device(m, j, true, 8, 4, A);
+    require(moved == 5);
+    require(expert_device(3, 9, true, 0, 4, A) == 0);
+  }
+  // Ring: one producer, strictly increasing epochs, bounded credit.
+  {
+    CommandRing ring(8);
+    // The first epoch is `slots`, so the retired mark starts one below it.
+    require(ring.slots() == 8 && ring.next_epoch() == 8 && ring.retired() == 7);
+    require(ring.credit() == 8 && ring.slot_of(8) == 0 && ring.slot_of(9) == 1);
+    auto record = [](uint32_t epoch, int32_t layer, int32_t rows) {
+      Record r{};
+      r.epoch = epoch;
+      r.tag = tag_magic ^ epoch;
+      r.layer = layer;
+      r.rows = rows;
+      r.published = 1;
+      return r;
+    };
+    require(ring.reserve(3, 1) == 8);
+    require(ring.credit() == 7);
+    // Nothing retires until the device record for that epoch arrives.
+    require(!ring.accept(record(9, 3, 1)));
+    require(ring.retired() == 7);
+    require(!ring.accept(record(8, 4, 1))); // wrong layer
+    require(!ring.accept(record(8, 3, 4))); // wrong rows
+    require(ring.retired() == 7);
+    require(ring.accept(record(8, 3, 1)) && ring.retired() == 8);
+    require(!ring.accept(record(8, 3, 1))); // duplicated
+    // A fault bit, a missing publication and a broken tag are all rejected.
+    ring = CommandRing(8);
+    ring.reserve(3, 1);
+    ring.reserve(4, 1);
+    Record f = record(8, 3, 1);
+    f.fault = fault_non_finite;
+    require(!ring.accept(f) && ring.retired() == 7);
+    Record u = record(8, 3, 1);
+    u.published = 0;
+    require(!ring.accept(u) && ring.retired() == 7);
+    Record t = record(8, 3, 1);
+    t.tag = 0;
+    require(!ring.accept(t) && ring.retired() == 7);
+    require(ring.accept(record(8, 3, 1)) && ring.retired() == 8);
+    require(ring.accept(record(9, 4, 1)) && ring.retired() == 9);
+    // Credit runs out instead of blocking, and wraparound reuses slots.
+    CommandRing tight(4);
+    for (uint32_t i = 0; i < 4; i++)
+      require(tight.reserve(1, 1) == 4 + i);
+    require(tight.credit() == 0 && tight.reserve(1, 1) == 0);
+    for (uint32_t i = 0; i < 4; i++)
+      require(tight.accept(record(4 + i, 1, 1)));
+    require(tight.credit() == 4);
+    for (uint32_t i = 0; i < 12; i++) {
+      const uint32_t e = tight.reserve(2, 1);
+      require(e == 8 + i && tight.slot_of(e) == e % 4);
+      require(tight.accept(record(e, 2, 1)));
+    }
+    require(tight.retired() == 19 && tight.next_epoch() == 20);
+  }
+  // The supervisor keeps the host path whenever admission failed and turns
+  // dispatch off for the rest of the session after a fault.
+  {
+    Supervisor off(Mode::Off, Caps{});
+    require(!off.active() && off.status() == "off");
+    Caps bad;
+    bad.devices = 2;
+    Supervisor rejected(Mode::Dispatch, bad);
+    require(!rejected.active() && rejected.status().starts_with("dispatch: off"));
+    Caps good;
+    good.devices = 2;
+    good.r9700 = good.igpu = good.copy_to_igpu = good.copy_to_dgpu =
+        good.dual_moe = good.uniform_rate = good.workspace = true;
+    Supervisor sup(Mode::Auto, good);
+    require(sup.active() && sup.status() == "auto");
+    sup.note_layer();
+    sup.note_layer();
+    require(sup.layers() == 2 && sup.faults() == 0);
+    sup.fault("ring credit exhausted");
+    require(!sup.active() && sup.faults() == 1);
+    require(sup.status().starts_with("auto: off"));
+    sup.fault("again");
+    require(sup.faults() == 1);
+  }
+  // The rank formulation has to reproduce reference.hpp's bounded insertion
+  // exactly: same top-A ids, same order, same weights.
+  {
+    std::mt19937 rng(1234);
+    std::uniform_real_distribution<float> u(-6.f, 6.f);
+    for (int trial = 0; trial < 64; trial++) {
+      Vec logits(E), bias(E);
+      for (int i = 0; i < E; i++) {
+        logits[size_t(i)] = u(rng);
+        bias[size_t(i)] = u(rng);
+      }
+      if (trial % 8 == 1)
+        for (int i = 0; i < E; i += 3)
+          bias[size_t(i)] = bias[0]; // exercise the tie path
+      auto want = route(Input(logits), Input(bias));
+      std::array<int, A> ids{};
+      std::array<float, A> weight{};
+      require(rank_route(logits.data(), bias.data(), E, A, 3.16f, hcp::sigmoid,
+                         ids.data(), weight.data()));
+      for (int i = 0; i < A; i++) {
+        require(ids[size_t(i)] == want[size_t(i)].id);
+        require(weight[size_t(i)] == want[size_t(i)].weight);
+      }
+    }
+    // Non-finite input and a non-positive plan are refused, as route() asserts.
+    Vec logits(E, 0.f), bias(E, 0.f);
+    std::array<int, A> ids{};
+    std::array<float, A> weight{};
+    require(rank_route(logits.data(), bias.data(), E, A, 3.16f, hcp::sigmoid,
+                       ids.data(), weight.data()));
+    logits[5] = NAN;
+    require(!rank_route(logits.data(), bias.data(), E, A, 3.16f, hcp::sigmoid,
+                        ids.data(), weight.data()));
+    logits[5] = 0.f;
+    bias[7] = INFINITY;
+    require(!rank_route(logits.data(), bias.data(), E, A, 3.16f, hcp::sigmoid,
+                        ids.data(), weight.data()));
+    require(!rank_route(logits.data(), bias.data(), E, 0, 3.16f, hcp::sigmoid,
+                        ids.data(), weight.data()));
+    require(!rank_route(logits.data(), bias.data(), E, E + 1, 3.16f, hcp::sigmoid,
+                        ids.data(), weight.data()));
+  }
+  // The plan mailbox is the only cross-card control traffic: one record per
+  // layer, checked on arrival. A rejected record has to leave the consumer with
+  // nothing to run, so every field it would apply is validated first.
+  {
+    Mailbox m{};
+    m.epoch = 8;
+    m.tag = tag_magic ^ 8;
+    m.layer = 3;
+    m.rows = 2;
+    m.per_row = max_top;
+    m.valid = 1;
+    for (int i = 0; i < 2 * max_top; i++) {
+      m.ids[i] = i % E;
+      m.mask[i] = int8_t(i % 2);
+    }
+    require(mailbox_ok(m, 8, 3, 2, max_top, E));
+    // A stale epoch, a withdrawn plan and an unclosed record are all refused.
+    require(!mailbox_ok(m, 9, 3, 2, max_top, E));
+    Mailbox a = m;
+    a.abort = 1;
+    require(!mailbox_ok(a, 8, 3, 2, max_top, E));
+    Mailbox v = m;
+    v.valid = 0;
+    require(!mailbox_ok(v, 8, 3, 2, max_top, E));
+    Mailbox t = m;
+    t.tag = 0;
+    require(!mailbox_ok(t, 8, 3, 2, max_top, E));
+    // The layer and the batch width have to be the ones the consumer is about
+    // to run: the plan is applied to a launch, not to a request in general.
+    require(!mailbox_ok(m, 8, 4, 2, max_top, E));
+    require(!mailbox_ok(m, 8, 3, 1, max_top, E));
+    require(!mailbox_ok(m, 8, 3, 4, max_top, E));
+    // An id outside the table or a mask that is neither card is refused.
+    Mailbox id = m;
+    id.ids[7] = E;
+    require(!mailbox_ok(id, 8, 3, 2, max_top, E));
+    Mailbox neg = m;
+    neg.ids[0] = -1;
+    require(!mailbox_ok(neg, 8, 3, 2, max_top, E));
+    Mailbox mk = m;
+    mk.mask[3] = 2;
+    require(!mailbox_ok(mk, 8, 3, 2, max_top, E));
+    // Only the rows the plan covers are read, so a stale tail is harmless.
+    Mailbox tail = m;
+    tail.ids[2 * max_top] = -12345;
+    require(mailbox_ok(tail, 8, 3, 2, max_top, E));
+  }
+  // The router's weight is the host reference's, bit for bit: a dispatched
+  // layer publishes this value into the combine, so a last-bit difference is a
+  // different plan whenever two keys tie. The device half of this is checked on
+  // the machine (device_test.cpp); here the shared expression is pinned.
+  {
+    std::mt19937 rng(99);
+    std::uniform_real_distribution<float> ur(-20.f, 20.f);
+    for (int i = 0; i < 200000; i++) {
+      const float x = ur(rng);
+      require(std::bit_cast<unsigned>(hcp::sigmoid(x)) ==
+              std::bit_cast<unsigned>(nano::sigmoid(x)));
+    }
+    for (float x : {-0.f, 0.f, 1.f, -1.f, 88.f, -88.f, 1e-30f})
+      require(std::bit_cast<unsigned>(hcp::sigmoid(x)) ==
+              std::bit_cast<unsigned>(nano::sigmoid(x)));
+    // The audit's counterexample value, pinned as a bit pattern: -0x1.697532p+1
+    // is where the float exponential and the double one rounded apart, and
+    // 0x1.cb22b8p-5 is the weight this reference must keep returning there.
+    require(std::bit_cast<unsigned>(nano::sigmoid(-0x1.697532p+1)) ==
+            std::bit_cast<unsigned>(0x1.cb22b8p-5f));
+  }
+  // Asymmetric placement admits a Plain row on the cold set alone, and only
+  // with both peer directions proven.
+  {
+    Caps a;
+    a.devices = 2;
+    a.r9700 = a.igpu = a.copy_to_igpu = a.copy_to_dgpu = a.uniform_rate =
+        a.workspace = true;
+    a.asym = true;
+    require(a.admissible() && a.reason().empty());
+    a.copy_to_dgpu = false;
+    require(!a.admissible());
+    a.copy_to_dgpu = true;
+    a.asym = false;
+    require(!a.admissible() && a.reason().find("cold") != std::string::npos);
+  }
+  puts("Nano uka-hcp contract passed");
+}
+
+// The MTP commit rule and the reduction split: the two host-side decisions the
+// audit traced the extra-token and the Prefill mismatch to. Both are pure, so
+// they are pinned here without a GPU.
+static void commit_test() {
+  // The committed prefix is the target's own tokens: one always, then every
+  // draft that matched, and never a token after EOS.
+  const int eos = 42;
+  int target[4] = {7, 8, 9, 10};
+  int drafts[4] = {0, 7, 8, 9}; // drafts[m] predicts target[m]
+  require(commit_count(target, drafts, 4, -1, false) == 4);
+  require(commit_count(target, drafts, 4, eos, false) == 4);
+  drafts[2] = 99;
+  require(commit_count(target, drafts, 4, eos, false) == 2);
+  drafts[1] = 99;
+  require(commit_count(target, drafts, 4, eos, false) == 1);
+  require(commit_count(target, drafts, 1, eos, false) == 1);
+  // EOS ends the answer. A target row that emits it is committed, and nothing
+  // after it is: this is the +18 tokens the audit measured.
+  int eos_target[4] = {7, eos, 9, 10};
+  int eos_drafts[4] = {0, 7, eos, 9};
+  require(commit_count(eos_target, eos_drafts, 4, eos, false) == 2);
+  require(commit_count(eos_target, eos_drafts, 4, -1, false) == 4);
+  // `repeat` asks for more tokens after EOS, so the chain continues.
+  require(commit_count(eos_target, eos_drafts, 4, eos, true) == 4);
+  int first_eos[4] = {eos, 8, 9, 10};
+  int first_drafts[4] = {0, eos, 8, 9};
+  require(commit_count(first_eos, first_drafts, 4, eos, false) == 1);
+  require(commit_count(first_eos, first_drafts, 4, eos, true) == 4);
+  // A draft that could not be decoded reports -1 and ends the chain.
+  int bad[4] = {0, 7, 8, 9};
+  bad[2] = -1;
+  require(commit_count(target, bad, 4, eos, false) == 2);
+  // The reduction split depends on the matrix's rows only, never on the batch
+  // width: Plain decode, a Verify block and a Prefill chunk have to reduce in
+  // the same order or their tokens stop agreeing.
+  require(exl3_splits(F) == 8 && exl3_splits(L) == 42);
+  require(exl3_splits(0) == 64 && exl3_splits(1) == 64);
+  int last = 65;
+  for (int rows : {1, 2, 3, 4, 8, 16, 128, 768, 4096, 12288, 65536}) {
+    const int s = exl3_splits(rows);
+    require(s >= 1 && s <= 64 && s <= last);
+    last = s;
+  }
+  puts("Nano commit rule and split contract passed");
+}
+
+// The plan ABI is only worth having in the real path if its commit rule is the
+// decode loop's rule. This compares the two over every trace of a three symbol
+// vocabulary: 2187 traces, both EOS settings, and the committed prefix, not
+// just its length.
+static void plan_commit_test() {
+  nano::hcp::ExecutionPlan plan;
+  plan.model = nano::hcp::Model::Exl3Int8;
+  plan.rows = 4;
+  plan.recovery = nano::hcp::Recovery::RestoreHost;
+  plan.steps.push_back(
+      {nano::hcp::Layer::Dense, nano::hcp::Device::R9700, 0, {}});
+  plan.steps.push_back(
+      {nano::hcp::Layer::Head, nano::hcp::Device::R9700, 0, {0}});
+  require(plan.valid());
+  const int eos = 1;
+  int target[4], drafts[4];
+  int checked = 0;
+  for (int code = 0; code < 2187; code++) {
+    int rest = code;
+    for (int i = 0; i < 4; i++, rest /= 3)
+      target[i] = rest % 3;
+    drafts[0] = 0; // the fed token; never compared
+    for (int i = 1; i < 4; i++, rest /= 3)
+      drafts[i] = rest % 3;
+    for (bool repeat : {false, true}) {
+      for (int e : {eos, -1}) {
+        const int n = commit_count(target, drafts, 4, e, repeat);
+        const auto plan_rows =
+            nano::hcp::plan_commit(plan, target, drafts, e, repeat, 4);
+        require(int(plan_rows.size()) == n);
+        require(std::equal(plan_rows.begin(), plan_rows.end(), target));
+        ++checked;
+      }
+    }
+  }
+  // A draft that could not be decoded is -1 and ends the chain.
+  int t[4] = {2, 2, 2, 2}, d[4] = {0, 2, -1, 2};
+  require(commit_count(t, d, 4, eos, false) == 2);
+  require(nano::hcp::plan_commit(plan, t, d, eos, false, 4).size() == 2);
+  // A plan that does not validate commits nothing, so a broken description
+  // cannot silently pass the guard above.
+  nano::hcp::ExecutionPlan bad = plan;
+  bad.steps.back().waits = {bad.steps.size()};
+  require(!bad.valid());
+  require(nano::hcp::plan_commit(bad, t, d, eos, false, 4).empty());
+  printf("Nano plan commit rule matches commit_count on %d traces\n", checked);
+}
+
 int main() {
   native_test();
+  hcp_test();
+  commit_test();
+  plan_commit_test();
   sparse_test();
   exl3_test();
   Vec x(32);

@@ -294,14 +294,21 @@ __global__ void exl3_dense_batch(const DenseJob *__restrict__ jobs) {
 
 // Int8W32: symmetric int8 with one FP16 scale per 32 weights.
 // out[id][col] = q[row][col] * scales[row][col / 32] for row = ids[id].
+// An id outside the table (an argmax that found no finite logit reports -1)
+// reads row 0 instead of past the end of the tensor: the row is a discarded
+// draft candidate and the host rejects it on the comparison, but the read has
+// to stay inside the allocation.
 __global__ void int8w32_rows(const int8_t *__restrict__ q,
                              const __half *__restrict__ scales,
                              const int32_t *__restrict__ ids, int n_ids,
-                             int cols, float *__restrict__ out) {
+                             int cols, float *__restrict__ out,
+                             int rows) {
   int id = blockIdx.x, lane = threadIdx.x;
   if (id >= n_ids)
     return;
   int row = ids[id];
+  if (unsigned(row) >= unsigned(rows))
+    row = 0;
   for (int col = lane * 4; col < cols; col += blockDim.x * 4) {
     float4 v;
     for (int i = 0; i < 4; ++i)
@@ -512,7 +519,7 @@ struct Int8Gpu {
     di.upload(ids.data(), ids.size());
     dy.resize(ids.size() * cols);
     int8w32_rows<<<int(ids.size()), 64>>>(q.p, scales.p, di.p, int(ids.size()),
-                                          cols, dy.p);
+                                          cols, dy.p, rows);
     HIP(hipGetLastError());
     HIP(hipDeviceSynchronize());
     dy.download(out, ids.size() * cols);

@@ -81,7 +81,16 @@ inline float activation(float x) {
   float a = 16 * std::tanh(std::max(x, 0.f) / 16);
   return a * a;
 }
-inline float sigmoid(float x) { return 1 / (1 + std::exp(-x)); }
+// The router weight. The exponential is taken in double and the result is
+// rounded once, and every side that claims to agree with this reference - the
+// host path in exl3_int8.hpp and the device router in hcp.hpp - evaluates this
+// same expression. `std::exp(-x)` on a float calls the float overload, and the
+// device's float exp and glibc's expf disagree in the last bit for a small
+// minority of inputs (274 in a million at x=-2.82); a router weight one bit
+// apart publishes a different top-A order when two keys tie. Both libms round a
+// double exponential to well inside half an ulp of the float, so the two sides
+// compute the same float; device_test.cpp proves it on both cards.
+inline float sigmoid(float x) { return float(1 / (1 + std::exp(double(-x)))); }
 inline void rms(std::span<float> x, Input gain) {
   require(x.size() == gain.size() && !x.empty());
   float inv =

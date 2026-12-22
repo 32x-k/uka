@@ -9,12 +9,21 @@
 // exl3_kernels.hpp execute the trellis and Int8W32 forms; this file only
 // decides placement and drives the same reference arithmetic the MXFP4 path
 // uses for the residual, routing, GDP recurrence and head selection.
+#include "commit.hpp"
 #include "device.hpp"
 #include "engram_sidecar.hpp"
 #include "exl3_kernels.hpp"
+// hcp_kernels.hpp defines HCP_DEVICE_CODE before it includes hcp.hpp, so it has
+// to come first: otherwise the shared POD helpers are parsed host-only and the
+// router kernels cannot call them.
+#include "hcp_kernels.hpp"
+#include "hcp_autotune.hpp"
+#include "hcp_plan.hpp"
+#include "kv_store.hpp"
 #include "short_mqa.hpp"
 #include <chrono>
 #include <cstdlib>
+#include <optional>
 
 namespace nano {
 
@@ -43,10 +52,16 @@ __device__ __forceinline__ float host_expf(float x) {
 __device__ __forceinline__ float gdp_sigmoid(float x) {
   return 1.f / (1.f + host_expf(-x));
 }
+// `hist_src` and `hist_dst` are deliberately not `__restrict__`: the
+// non-speculative path passes the same bank for both, and a restrict promise
+// would let the compiler sink the load of `hist_src[width + i]` past the store
+// of `hist_dst[width + i]`, which is the same address. The shift is per index
+// (thread i reads and writes index i, width + i and 2 * width + i, read first),
+// so the alias is safe as long as the compiler is told it may exist.
 __global__ __launch_bounds__(512) void gdp_prepare(
     const float *__restrict__ proj, const float *__restrict__ meta,
-    const float *__restrict__ hist_src, float *__restrict__ hist_dst,
-    Token *__restrict__ out, int m, int M) {
+    const float *hist_src, float *hist_dst, Token *__restrict__ out, int m,
+    int M) {
   constexpr int width = Conv4::width;
   const float *taps = meta;
   const float *log_a = meta + 4 * width;
@@ -84,7 +99,8 @@ __global__ __launch_bounds__(512) void gdp_prepare(
       t.v[(r * H + h) * V + c] = y;
     }
     // The shift copies each index inside its own thread, so it is safe in
-    // place: index i is read and written by the thread that owns i.
+    // place: index i is read and written by the thread that owns i, and both
+    // the read and the write happen before the next index is touched.
     hist_dst[i] = hist_src[width + i];
     hist_dst[width + i] = hist_src[2 * width + i];
     hist_dst[2 * width + i] = x;
@@ -280,54 +296,11 @@ __global__ __launch_bounds__(256) void moe_combine(
     dst[i] = dst[i] * inv * gain[i];
 }
 
-// The FP8 codebook of reference.hpp, evaluated instead of looked up.
-__device__ __forceinline__ float exl3_fp8(byte x) {
-  int m = x & 127, e = m >> 3;
-  if (m == 127)
-    return NAN;
-  float v = ldexpf(float((m & 7) + (e ? 8 : 0)), max(1, e) - 10);
-  return x & 128 ? -v : v;
-}
 
-// Interleave the k/v projections of one attention layer into the FP8 KV cache.
-// The host interleaves k then v per row and runs quantize(k, 128); this does the
-// same, one block per row, four 128-wide groups each.
-__global__ __launch_bounds__(128) void kv_store(const float *__restrict__ qkv,
-                                                float *__restrict__ kv,
-                                                int rows, int pos, int query,
-                                                bool fp8) {
-  const float *k = qkv + size_t(rows) * query + size_t(blockIdx.x) * 256;
-  const float *v = qkv + size_t(rows) * (query + 256) + size_t(blockIdx.x) * 256;
-  float *dst = kv + size_t(pos + blockIdx.x) * 512;
-  auto at = [&](int i) { return i < 256 ? k[i] : v[i - 256]; };
-  for (int g = 0; g < 4; g++) {
-    const int b = g * 128;
-    __shared__ float sp[128];
-    float peak = 0;
-    for (int j = threadIdx.x; j < 128; j += blockDim.x)
-      peak = fmaxf(peak, fabsf(at(b + j)));
-    sp[threadIdx.x] = peak;
-    __syncthreads();
-    for (int step = 1; step < 128; step *= 2) {
-      if (!(threadIdx.x & (2 * step - 1)))
-        sp[threadIdx.x] = fmaxf(sp[threadIdx.x], sp[threadIdx.x + step]);
-      __syncthreads();
-    }
-    peak = sp[0];
-    if (!peak)
-      continue;
-    // The scale is a power of two, so a last-bit difference in log2f cannot
-    // move it: the ceiling pins it and exp2f of an integer is exact.
-    const float z = fp8 ? exp2f(ceilf(log2f(peak / 448.f))) : 1.f;
-    for (int j = threadIdx.x; j < 128; j += blockDim.x) {
-      float x = at(b + j);
-      dst[b + j] = fp8 ? exl3_fp8(encode8(x / z)) * z : x;
-    }
-    __syncthreads();
-  }
-}
-
-// First index of the maximum, the answer std::max_element gives.
+// First index of the maximum, the answer std::max_element gives. A row with no
+// finite value reports -1 instead of index 0: a non-finite head means the row
+// cannot be decoded, and picking an arbitrary token would hide it. Every
+// comparison ignores a NaN, so the check is a separate pass over the value.
 __global__ void argmax_part(const float *__restrict__ s, int n, int stride,
                             float *__restrict__ val, int *__restrict__ idx) {
   const float *p = s + size_t(blockIdx.y) * n;
@@ -360,8 +333,9 @@ __global__ void argmax_part(const float *__restrict__ s, int n, int stride,
   float *vo = val + size_t(blockIdx.y) * gridDim.x;
   int *io = idx + size_t(blockIdx.y) * gridDim.x;
   if (!threadIdx.x) {
+    const bool finite = sv[0] - sv[0] == 0.f && si[0] < n;
     vo[blockIdx.x] = sv[0];
-    io[blockIdx.x] = si[0];
+    io[blockIdx.x] = finite ? si[0] : -1;
   }
 }
 
@@ -375,6 +349,8 @@ __global__ void argmax_final(const float *__restrict__ val,
   for (int i = threadIdx.x; i < n; i += blockDim.x) {
     float v = val[i];
     int k = idx[i];
+    if (k < 0)
+      continue; // that partial had no finite value
     if (v > bv || (v == bv && k < bi)) {
       bv = v;
       bi = k;
@@ -398,7 +374,8 @@ __global__ void argmax_final(const float *__restrict__ val,
     __syncthreads();
   }
   if (!threadIdx.x)
-    best[blockIdx.y] = si[0];
+    best[blockIdx.y] =
+        (si[0] != 0x7fffffff && sv[0] - sv[0] == 0.f) ? si[0] : -1;
 }
 
 // One EXL3 matrix resident on one device.
@@ -468,6 +445,272 @@ struct Exl3Model {
   EngramSidecar *engram = nullptr;
   EngramTokens engram_tokens{};
 
+  // ---- uka-hcp (HeteroControlPlane) -------------------------------------
+  // Off by default. When the mode asks for dispatch and the probe admits it,
+  // the MoE router runs on the device and the routed-expert dispatch never
+  // comes home; see hcp.hpp for the ring/epoch contract. Nothing below is
+  // allocated or touched unless that happened.
+  hcp::Mode hcp_mode = hcp::Mode::Off;
+  std::optional<hcp::Supervisor> hcp_sup;
+  hcp::CommandRing hcp_ring{64};
+  std::map<std::string, int> hcp_index;
+  std::vector<char> hcp_cold;   // per group: a cold expert exists
+  // Per group: the trellis rate of w1/w2 on each card. A batch is one launch,
+  // so every expert a pass can reach has to share a rate.
+  std::vector<std::array<int, 2>> hcp_rate, hcp_rate_uma;
+  HcpGroup *hcp_group_dev[2]{};
+  HcpExpert *hcp_expert_dev[2]{};
+  float *hcp_bias_dev[2]{};
+  unsigned char *hcp_hot_dev[2]{};
+  int *hcp_ids[2]{};
+  float *hcp_w[2]{};
+  int8_t *hcp_mask[2]{};
+  // Per card, per row: the fault bits the router (R9700) and the plan mailbox
+  // check (8060S) accumulated. The host reads both at the head wait it already
+  // performs and fails the request if either is non-zero, so one card's bad
+  // plan can never turn into tokens.
+  unsigned *hcp_rowfault[2]{};
+  HcpRecord *hcp_ring_dev = nullptr, *hcp_rec_pin = nullptr;
+  // The second card's row faults, brought home by peer copy next to the expert
+  // output, and the pinned copy of both cards' accumulators.
+  unsigned *hcp_fault_dev = nullptr, *hcp_fault_pin = nullptr;
+  // Plan mailbox: one 256-byte slot per ring slot on each card. The R9700
+  // publishes the plan it decided, the host enqueues a peer copy of that slot
+  // and the 8060S builds its batch from the copy.
+  HcpMailbox *hcp_mbox[2]{};
+  // true: the second card reads the mailbox; false: it reruns the router, the
+  // control path the A/B measures against.
+  bool hcp_mbox_route = true;
+  // 0 peer DMA for both payloads, 1 staged through pinned host memory, 2 peer
+  // above hcp_peer_min bytes and staged below it. The measured default is 0:
+  // on this OCuLink pair a peer DMA is faster even for the 2 KiB M=1 payload
+  // (53.1 vs 52.1 decode_tps Plain, 59.4 vs 57.9 MTP), so the size heuristic of
+  // 2 only ever bought the slower copy. It stays available for a link where a
+  // small peer copy really is expensive.
+  int hcp_transfer = 0;
+  // A dispatched layer is a Plain row or a four row Verify block.
+  static constexpr int hcp_rows_max = 4, hcp_jobs_max = 2 * 4 * A;
+  static constexpr size_t hcp_peer_min = 8192;
+  // One staging slot: the widest payload a layer can stage.
+  static constexpr size_t hcp_proj_slot = size_t(hcp_rows_max) * (E + L);
+  static constexpr size_t hcp_eout_slot = size_t(hcp_rows_max) * A * L;
+  // One pinned staging buffer per ring slot and direction, so a copy still in
+  // flight is never overwritten by the next layer's.
+  float *hcp_stage_proj = nullptr, *hcp_stage_eout = nullptr;
+  // Dispatch scratch of its own: sharing batch_xh/batch_raw with the host path
+  // would let a queued plan point into a buffer the host path reallocates when
+  // it takes a layer back after a fault.
+  float *hcp_xh[2]{}, *hcp_raw[2]{};
+  Exl3Job *hcp_jobs[2]{};
+  float *hcp_proj1 = nullptr, *hcp_eout1 = nullptr;
+  hipStream_t hcp_copy = nullptr;
+  // One event set per ring slot. The ring allows at most `slots` layers in
+  // flight, so a slot's events are only reused after the host validated the
+  // record that owns them: an event is never re-recorded while an outstanding
+  // wait on it is still in the queue.
+  static constexpr int hcp_events = 64;
+  hipEvent_t hcp_ev[3][hcp_events]{};   // 0 dense-ready, 1 copy, 2 eout
+  int hcp_checked = 0;
+  int moe_dumped = 0;
+  bool hcp_ready = false;
+
+  bool hcp_active() const { return hcp_ready && hcp_sup && hcp_sup->active(); }
+
+  // ---- uka-hcp: common plan ABI and per-workload autotune -----------------
+  // The model adapter describes its own layer DAG once, in the plan ABI of
+  // hcp_plan.hpp, and the runtime admits a workload only when that description
+  // validates. The description schedules nothing: the existing launches stay
+  // exactly as they are, and PlanRun only restates the Verify commit rule the
+  // decode loop already follows (commit.hpp). A disagreement between the two
+  // fails the request instead of emitting a token.
+  //
+  // `--hcp=auto` measures the host path against the dispatched path in
+  // chronological ABBA order, per workload (Plain M=1, MTP M=4), and only then
+  // selects. Until the ten blocks are in, the candidate arm is the only one
+  // that dispatches, so a fresh session starts fail-closed on the host path.
+  // Prefill M>=8 has no dispatched plan at all: hcp_begin only accepts M=1 and
+  // M=4, so that workload is recorded as off rather than left ambiguous.
+  static constexpr int hcp_no_match = hcp::no_match; // a draft that cannot match
+
+  hcp::ExecutionPlan hcp_plan[2]; // rows 1 and 4
+  bool hcp_plan_ok[2] = {false, false};
+
+  struct HcpTune {
+    hcp::Workload workload = hcp::Workload::Unsupported;
+    int rows = 0;
+    std::array<hcp::Abba, 10> blocks{};
+    size_t have = 0;
+    int step = 0; // 0..3 inside the current ABBA block
+    double a1 = 0, b1 = 0, b2 = 0, a2 = 0;
+    bool candidate = false; // the arm this step would take if undecided
+    bool decided = false;
+    hcp::Mode selected = hcp::Mode::Off;
+    hcp::Reason reason = hcp::Reason::Missing;
+    double median = 0, p = 1;
+  };
+  HcpTune hcp_tune[3]; // Plain, MTP, Prefill
+  int hcp_tune_in_flight = -1;
+  bool hcp_prompt_done = false;
+
+  hcp::ExecutionPlan hcp_plan_of_rows(int rows) const {
+    hcp::ExecutionPlan plan;
+    plan.model = hcp::Model::Exl3Int8;
+    plan.rows = rows;
+    plan.recovery = hcp::Recovery::RestoreHost;
+    std::vector<size_t> last;
+    for (int i = 0; i < int(pattern.size()); i++) {
+      const char kind = pattern[size_t(i)];
+      const hcp::Layer layer = kind == 'E'   ? hcp::Layer::Moe
+                               : kind == 'M' ? hcp::Layer::Gdp
+                               : kind == '*' ? hcp::Layer::Qsa
+                                             : hcp::Layer::Dense;
+      plan.steps.push_back({layer, hcp::Device::R9700, 0, last});
+      last.assign(1, plan.steps.size() - 1);
+      // A routed layer also runs its experts on the 8060S, and the next layer
+      // consumes that half, so the plan carries the cross-card edge. M=4 only
+      // has that edge when the full copy is resident.
+      if (kind == 'E' && (rows == 1 || dual_moe)) {
+        plan.steps.push_back({hcp::Layer::Moe, hcp::Device::Igpu, 1, last});
+        last.assign(1, plan.steps.size() - 1);
+      }
+    }
+    plan.steps.push_back({hcp::Layer::Head, hcp::Device::R9700, 0, last});
+    return plan;
+  }
+
+  static const char *hcp_workload_name(hcp::Workload w) {
+    switch (w) {
+    case hcp::Workload::Plain: return "plain";
+    case hcp::Workload::Mtp: return "mtp";
+    case hcp::Workload::Prefill: return "prefill";
+    case hcp::Workload::Unsupported: break;
+    }
+    return "unsupported";
+  }
+  static const char *hcp_reason_name(hcp::Reason r) {
+    switch (r) {
+    case hcp::Reason::Manual: return "manual";
+    case hcp::Reason::Unsafe: return "unsafe";
+    case hcp::Reason::Missing: return "missing";
+    case hcp::Reason::Invalid: return "invalid";
+    case hcp::Reason::TailRegression: return "tail";
+    case hcp::Reason::Noise: return "noise";
+    case hcp::Reason::BelowThreshold: return "below";
+    case hcp::Reason::Selected: return "selected";
+    }
+    return "invalid";
+  }
+
+  // The plan is built once, after placement, because whether the 8060S half is
+  // part of a layer depends on the residency that was actually chosen.
+  void hcp_plan_build() {
+    hcp_tune[0].workload = hcp::Workload::Plain;
+    hcp_tune[0].rows = 1;
+    hcp_tune[1].workload = hcp::Workload::Mtp;
+    hcp_tune[1].rows = 4;
+    hcp_tune[2].workload = hcp::Workload::Prefill;
+    hcp_tune[2].rows = 8;
+    // No dispatched plan exists for a Prefill batch, so that workload is off
+    // from the start instead of "still calibrating" forever.
+    hcp_tune[2].decided = true;
+    hcp_tune[2].reason = hcp::Reason::Unsafe;
+    for (int k = 0; k < 2; k++) {
+      hcp_plan[k] = hcp_plan_of_rows(k ? 4 : 1);
+      hcp_plan_ok[k] = hcp_plan[k].valid();
+      if (!hcp_plan_ok[k]) {
+        hcp_tune[k].decided = true;
+        hcp_tune[k].reason = hcp::Reason::Unsafe;
+      }
+    }
+  }
+
+  int hcp_tune_slot(size_t M) const {
+    return M == 1 ? 0 : M == hcp_rows_max ? 1 : -1;
+  }
+
+  // Arm the policy for the forward pass that is about to run. Only a pass the
+  // host timed can dispatch while undecided; a nested pass (the M=1 draft layer
+  // inside an M=4 verify round) follows the settled decision or stays on the
+  // host path.
+  void hcp_tune_start(size_t M) {
+    hcp_tune_in_flight = -1;
+    if (hcp_mode != hcp::Mode::Auto || !hcp_prompt_done || !hcp_active())
+      return;
+    const int k = hcp_tune_slot(M);
+    if (k < 0 || !hcp_plan_ok[k])
+      return;
+    HcpTune &t = hcp_tune[k];
+    if (!t.decided)
+      t.candidate = t.step == 1 || t.step == 2;
+    hcp_tune_in_flight = k;
+  }
+
+  bool hcp_allow(size_t M) {
+    if (!hcp_active())
+      return false;
+    if (hcp_mode != hcp::Mode::Auto)
+      return true;
+    const int k = hcp_tune_slot(M);
+    if (k < 0 || !hcp_plan_ok[k])
+      return false;
+    const HcpTune &t = hcp_tune[k];
+    if (t.decided)
+      return t.selected == hcp::Mode::Dispatch;
+    return hcp_tune_in_flight == k && t.candidate;
+  }
+
+  void hcp_tune_note(size_t M, double seconds) {
+    const int k = hcp_tune_slot(M);
+    if (hcp_mode != hcp::Mode::Auto || k < 0 || hcp_tune_in_flight != k)
+      return;
+    hcp_tune_in_flight = -1;
+    HcpTune &t = hcp_tune[k];
+    if (t.decided)
+      return;
+    if (!hcp_active()) {
+      t.decided = true;
+      t.selected = hcp::Mode::Off;
+      t.reason = hcp::Reason::Unsafe;
+      std::cout << "hcp_tune workload=" << hcp_workload_name(t.workload)
+                << " rows=" << t.rows << " decision=off reason=unsafe"
+                << std::endl;
+      return;
+    }
+    switch (t.step) {
+    case 0: t.a1 = seconds; break;
+    case 1: t.b1 = seconds; break;
+    case 2: t.b2 = seconds; break;
+    default: t.a2 = seconds; break;
+    }
+    if (t.step != 3) {
+      ++t.step;
+      return;
+    }
+    t.blocks[t.have++] = {t.a1, t.b1, t.b2, t.a2};
+    t.step = 0;
+    if (t.have < t.blocks.size())
+      return;
+    // A profile is only evidence for this build and this placement: the plan
+    // had to validate, the plane had to be admitted, and the run must not have
+    // faulted while the blocks were taken.
+    const bool verified = hcp_plan_ok[k] && hcp_active() &&
+                          hcp_sup->faults() == 0;
+    hcp::Profile profile{t.rows, verified, std::span(t.blocks), t.selected};
+    const auto sel =
+        hcp::select_mode(hcp::Mode::Auto, t.rows, hcp_sup->active(), profile);
+    t.decided = true;
+    t.selected = sel.mode;
+    t.reason = sel.reason;
+    t.median = sel.median_speedup;
+    t.p = sel.p_value;
+    std::cout << "hcp_tune workload=" << hcp_workload_name(t.workload)
+              << " rows=" << t.rows << " blocks=" << t.have
+              << " speedup=" << t.median << " p=" << t.p
+              << " decision="
+              << (t.selected == hcp::Mode::Dispatch ? "dispatch" : "off")
+              << " reason=" << hcp_reason_name(t.reason) << std::endl;
+  }
+
   float *stage[2]{}, *pre[2]{}, *eout[2]{};
   float *out = nullptr, *act = nullptr, *mqa = nullptr, *gdp_out = nullptr;
   float *state = nullptr, *cache = nullptr;
@@ -479,6 +722,25 @@ struct Exl3Model {
   float *wide = nullptr, *dx = nullptr, *dshort = nullptr, *dproj = nullptr,
         *dcomb = nullptr, *dmoe = nullptr, *dhid = nullptr, *dtmp = nullptr;
   int32_t *idpin = nullptr;
+  // Token ids are staged through a rotating pinned ring. An async copy reads
+  // the pinned source, so a slot must not be rewritten until the copy has
+  // landed: writing idpin[0] again on the next round is exactly that mistake,
+  // and it is invisible until the timing shifts. 64 slots match the descriptor
+  // ring and the drain on wrap keeps one from being reused in flight.
+  static constexpr int id_ring = 64;
+  int32_t *id_stage = nullptr;
+  int id_at = 0;
+  void put_ids(int32_t *dst, const int *ids, int n) {
+    require(n > 0 && n <= id_ring);
+    if (id_at + n > id_ring) {
+      HIP(hipStreamSynchronize(0));
+      id_at = 0;
+    }
+    std::memcpy(id_stage + id_at, ids, size_t(n) * sizeof(int32_t));
+    HIP(hipMemcpyAsync(dst, id_stage + id_at, size_t(n) * sizeof(int32_t),
+                       hipMemcpyHostToDevice, 0));
+    id_at += n;
+  }
   // argmax staging: 64 partial (value, index) pairs per row.
   float *hval = nullptr;
   int *hidx = nullptr, *hbest = nullptr;
@@ -525,6 +787,14 @@ struct Exl3Model {
   // and three full 262144-row head passes. The measured break even on the
   // R9700 is 2.7 committed rows per round, so an automatic switch keeps MTP
   // only when the recent rounds clear that.
+  //
+  // The window therefore counts committed rows (the n a round commits), not
+  // accepted drafts (n - 1): a round that commits three rows used to be
+  // recorded as 2, so the threshold rejected exactly the rounds that pay off.
+  // The decision is taken once, when the first full window has been recorded,
+  // and then frozen for the rest of the request: alternating between the two
+  // paths would make one request's speed depend on its own first eight rounds.
+  // reset() re-arms it, so a new request decides again.
   bool want_mtp() {
     if (!auto_decided && recent_n == auto_window) {
       auto_decided = true;
@@ -532,21 +802,62 @@ struct Exl3Model {
     }
     return auto_on;
   }
-  void note_round(int rows) {
-    recent[size_t(recent_at)] = rows;
+  // What the control plane ended up doing, for the run summary.
+  std::string hcp_status() const {
+    if (!hcp_sup)
+      return "off";
+    std::string s = hcp_sup->status();
+    if (hcp_mode == hcp::Mode::Auto) {
+      // Name every workload the selection covers, including the one that is
+      // off because no dispatched plan exists for it.
+      s += " [";
+      bool first = true;
+      for (const auto &t : hcp_tune) {
+        if (t.rows == 4 && !dual_moe)
+          continue; // M=4 is not admissible without the 8060S copy
+        if (!first)
+          s += " ";
+        first = false;
+        s += hcp_workload_name(t.workload);
+        s += "=";
+        if (!t.decided)
+          s += "calibrating";
+        else if (t.selected == hcp::Mode::Dispatch)
+          s += "dispatch";
+        else
+          s += std::string("off(") + hcp_reason_name(t.reason) + ")";
+      }
+      s += "]";
+    }
+    // An admitted plane that never published a plan is a silent fallback: the
+    // run has to say so instead of claiming dispatch. Only after a prompt, so
+    // the startup line does not report the state before any work has run.
+    if (hcp_prompt_done && hcp_sup->active() && hcp_sup->layers() == 0)
+      s += " (no layer dispatched)";
+    return s;
+  }
+
+  void note_round(int committed_rows) {
+    recent[size_t(recent_at)] = committed_rows;
     recent_at = (recent_at + 1) % auto_window;
     recent_n = std::min(recent_n + 1, auto_window);
   }
 
   Exl3Model(Exl3Checkpoint &checkpoint, bool enable_mtp, int capacity,
             const std::map<std::string, std::array<uint64_t, E>> *profile =
-                nullptr)
+                nullptr,
+            hcp::Mode hcp = hcp::Mode::Off)
       : ck(checkpoint), cfg(checkpoint.cfg), pattern(checkpoint.cfg.pattern),
         mtp(enable_mtp), limit(capacity) {
+    hcp_mode = hcp;
     if (const char *e = std::getenv("UKA_DUAL_MOE"))
       dual_moe = std::atoi(e) != 0;
     if (const char *e = std::getenv("UKA_DUAL_STRIDE"))
       dual_stride = std::clamp(std::atoi(e), 1, 16);
+    // The plan description only depends on the pattern and the placement mode,
+    // so it is built before any device work: the Verify path uses it even when
+    // the control plane is off.
+    hcp_plan_build();
     auto start = std::chrono::steady_clock::now();
     require(pattern.size() == 72);
     int count = 0;
@@ -653,6 +964,7 @@ struct Exl3Model {
     HIP(hipHostMalloc(&upload, cap_in * sizeof(float)));
     HIP(hipHostMalloc(&download, cap_out * sizeof(float)));
     HIP(hipHostMalloc(&idpin, chunk * sizeof(int32_t)));
+    HIP(hipHostMalloc(&id_stage, id_ring * sizeof(int32_t)));
     HIP(hipHostMalloc(&upin[0], cap_in * sizeof(float)));
     HIP(hipHostMalloc(&upin[1], chunk * L * sizeof(float)));
     for (int d = 0; d < 2; d++)
@@ -665,6 +977,7 @@ struct Exl3Model {
     load();
     upload_gdp_meta();
     upload_layer_meta();
+    hcp_init();
     load_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
             .count();
@@ -673,6 +986,7 @@ struct Exl3Model {
     HIP(hipHostFree(upload));
     HIP(hipHostFree(download));
     HIP(hipHostFree(idpin));
+    HIP(hipHostFree(id_stage));
     HIP(hipHostFree(upin[0]));
     HIP(hipHostFree(upin[1]));
     HIP(hipHostFree(hout[0]));
@@ -682,6 +996,26 @@ struct Exl3Model {
         HIP(hipHostFree(jobs_pin[d][r]));
         HIP(hipHostFree(dense_pin[d][r]));
       }
+    hcp_release();
+    // The per-device scratch is not part of an Arena, so nothing else frees it:
+    // a session that loads and unloads the model would leak the batch buffers
+    // and the GDP metadata every time.
+    for (int d : {1, 0}) {
+      gpu[d].select();
+      for (DevBuf *b :
+           {&jobs_dev[d], &batch_xh[d], &batch_raw[d], &dense_dev[d]}) {
+        if (!b->p)
+          continue;
+        HIP(hipFree(b->p));
+        b->p = nullptr;
+        b->bytes = 0;
+      }
+    }
+    gpu[0].select();
+    if (gdp_meta) {
+      HIP(hipFree(gdp_meta));
+      gdp_meta = nullptr;
+    }
     for (int d : {1, 0}) {
       gpu[d].select();
       HIP(hipStreamDestroy(streams[d]));
@@ -971,10 +1305,38 @@ struct Exl3Model {
     recent_at = recent_n = 0;
     auto_on = true;
     auto_decided = false;
+    // A new request may start from any id ring slot, so drain the copies the
+    // previous request left in flight before the ring is written again.
+    HIP(hipStreamSynchronize(0));
+    id_at = 0;
     for (auto &v : hidden)
       v.clear();
     if (engram)
       engram->reset_suffix();
+    // Calibration is per request: a new prompt is a new measurement context,
+    // so the decode steps that follow it re-arm the timer. A decision already
+    // taken stays, because it was taken for this session and workload.
+    hcp_prompt_done = false;
+    // A new request starts with no row fault carried over from the previous
+    // one. The plan mailbox is deliberately not cleared: its slots are read and
+    // written on the copy stream and on both devices' default streams, so a
+    // memset here can land between a publish and the copy that reads it and
+    // blank a record this request is about to use (observed as a peer-plan
+    // fault on the first layer of a second prompt). The epoch is the guard
+    // instead: it only ever increases, so a record from an earlier request
+    // never matches the layer about to run.
+    if (hcp_ready) {
+      HIP(hipStreamSynchronize(hcp_copy));
+      for (int d = 0; d < 2; d++) {
+        use(d);
+        HIP(hipMemsetAsync(hcp_rowfault[d], 0, hcp_rows_max * sizeof(unsigned),
+                           0));
+      }
+      use(0);
+      HIP(hipMemsetAsync(hcp_fault_dev, 0, 2 * hcp_rows_max * sizeof(unsigned),
+                         0));
+      std::memset(hcp_fault_pin, 0, 2 * hcp_rows_max * sizeof(unsigned));
+    }
   }
 
   // ---- launches -----------------------------------------------------------
@@ -1031,14 +1393,11 @@ struct Exl3Model {
     b.bytes = bytes;
   }
   // One warp per 32 rows, so a pass has rows/32 warps; the k dimension is
-  // split to put enough warps in flight per matrix. A single decode row
-  // launches only a handful of jobs and needs twice the split of a batch,
-  // whose rows already fill the card; the batch keeps the original split so
-  // its reduction order stays the one the reference run used.
-  static int splits_of(int rows, int m_rows) {
-    return m_rows == 1 ? std::clamp(32768 / rows, 1, 64)
-                       : std::clamp(16384 / rows, 1, 16);
-  }
+  // split to put enough warps in flight per matrix. The split depends on the
+  // matrix's rows only: a batch must reduce in exactly the order a single row
+  // does, otherwise Plain decode, a Verify block and a prefill chunk reach
+  // different rounding steps and stop agreeing token by token.
+  static int splits_of(int rows) { return exl3_splits(rows); }
 
   void push_exl3(const Exl3Mat &m, const float *dx, float *dy) {
     require(m.rows % 128 == 0 && m.cols % 128 == 0 && m.dev == current);
@@ -1085,7 +1444,7 @@ struct Exl3Model {
             jobs.size() <= jobs_cap);
     size_t xh = 0, raw = 0;
     for (auto &j : jobs) {
-      j.splits = splits_of(j.rows, M);
+      j.splits = splits_of(j.rows);
       j.per = (j.cols / 16 + j.splits - 1) / j.splits;
       xh += size_t(M) * j.cols;
       raw += size_t(j.splits) * M * j.rows;
@@ -1183,16 +1542,15 @@ struct Exl3Model {
     for (int id : ids)
       require(id >= 0 && id < e.rows);
     use(0);
-    std::memcpy(idpin, ids.data(), M * sizeof(int32_t));
-    HIP(hipMemcpyAsync(ids_dev, idpin, M * sizeof(int32_t),
-                       hipMemcpyHostToDevice, 0));
+    put_ids(ids_dev, ids.data(), int(M));
     embed_ready<M>();
   }
   // The same, for a batch whose token IDs are already in ids_dev.
   template <size_t M> void embed_ready() {
     auto &e = int8.at("tok_embeddings");
     use(0);
-    int8w32_rows<<<int(M), 64, 0, 0>>>(e.q, e.scales, ids_dev, int(M), D, out);
+    int8w32_rows<<<int(M), 64, 0, 0>>>(e.q, e.scales, ids_dev, int(M), D, out,
+                                     e.rows);
     wide_init<<<dim3(int(M), (D + 255) / 256), 256, 0, 0>>>(wide, out, D);
     HIP(hipGetLastError());
   }
@@ -1330,7 +1688,813 @@ struct Exl3Model {
     Vec z;
     bool used[2] = {false, false};
     bool split = false;
+    // >= 0 when uka-hcp published this layer's plan on the device.
+    int hcp_group = -1;
+    // The epoch the plan was reserved under, so the finish half addresses the
+    // same ring slot and mailbox slot without recomputing them.
+    unsigned hcp_epoch = 0;
   };
+
+  // ---- uka-hcp: probe, plan, dispatch -------------------------------------
+  // Inspired by Shelf's GPU-MCU (kusuriya-labs): the idea that the device can
+  // own its own dispatch instead of asking the CPU. uka only takes the piece its
+  // decode loop still needed, the MoE router, and keeps its own kernels,
+  // placement and transport.
+  //
+  // A peer copy on this platform can return success and move nothing, so the
+  // probe compares the payload byte for byte in both directions and admission
+  // fails closed.
+  bool hcp_peer_copy(int from, int to) {
+    const size_t bytes = 8192;
+    void *a = nullptr, *b = nullptr;
+    use(from);
+    HIP(hipMalloc(&a, bytes));
+    HIP(hipMemsetAsync(a, 0x5a, bytes, stream_of(from)));
+    sync(from);
+    use(to);
+    HIP(hipMalloc(&b, bytes));
+    HIP(hipMemsetAsync(b, 0, bytes, stream_of(to)));
+    sync(to);
+    use(from);
+    hipError_t rc = hipMemcpyPeerAsync(b, gpu_id(to), a, gpu_id(from), bytes,
+                                       stream_of(from));
+    sync(from);
+    sync(to);
+    std::vector<unsigned char> h(bytes, 0);
+    if (!rc) {
+      use(to);
+      HIP(hipMemcpy(h.data(), b, bytes, hipMemcpyDeviceToHost));
+    }
+    bool ok = !rc;
+    for (size_t i = 0; i < bytes; i++)
+      ok = ok && h[i] == 0x5a;
+    use(from);
+    HIP(hipFree(a));
+    use(to);
+    HIP(hipFree(b));
+    return ok;
+  }
+  int gpu_id(int dev) const { return gpu[dev].id; }
+
+  // Build the per-group expert tables both cards read, the ring, the plan
+  // mailbox and the transfer staging. Called once, after the weights are
+  // placed, so a dispatch never touches the host.
+  void hcp_init() {
+    if (!hcp::wants_dispatch(hcp_mode) && hcp_mode != hcp::Mode::Probe)
+      return;
+    hcp::Caps caps;
+    caps.devices = 2;
+    for (int d = 0; d < 2; d++) {
+      hipDeviceProp_t prop{};
+      HIP(hipGetDeviceProperties(&prop, gpu[d].id));
+      std::string arch = prop.gcnArchName;
+      (d ? caps.igpu : caps.r9700) = d ? arch.starts_with("gfx1151")
+                                       : arch.starts_with("gfx1201");
+      // The two cards are not symmetric: the 8060S has fewer WGP and draws on
+      // the shared UMA pool, so the control kernel's occupancy and the scratch
+      // budget are recorded per card instead of being inferred from the R9700.
+      std::cout << "hcp_probe d" << d << " arch=" << arch
+                << " cu=" << prop.multiProcessorCount
+                << " wgp=" << prop.multiProcessorCount / 2
+                << " wave=" << prop.warpSize << " vram_GiB=" << std::fixed
+                << std::setprecision(1)
+                << double(prop.totalGlobalMem) / double(size_t(1) << 30)
+                << std::defaultfloat << std::setprecision(6) << std::endl;
+    }
+    const int groups = int(experts.size());
+    caps.dual_moe = dual_moe && experts_uma.size() == experts.size();
+    // Asymmetric admission. Without the 8060S copy the card still holds every
+    // cold expert, and the placement rule only sends a hot job there when a
+    // four row block splits the hot set, which is what needs the copy. A Plain
+    // row is therefore admissible on the cold set alone.
+    caps.asym = !caps.dual_moe && experts_uma.empty() && groups > 0;
+    // A batch is one launch per pass, so the experts a pass can reach have to
+    // share a trellis rate. The R9700 only ever runs the hot set, which is
+    // loaded; the 8060S runs either its complete copy or the cold set.
+    caps.uniform_rate = true;
+    hcp_rate.assign(size_t(groups), {0, 0});
+    hcp_rate_uma.assign(size_t(groups), {0, 0});
+    int idx0 = 0;
+    for (auto &[base, group] : experts) {
+      require(int(group.size()) == E);
+      auto &uma = caps.dual_moe ? experts_uma.at(base) : group;
+      auto &hot = hot_set.at(base);
+      std::array<int, 2> hot_rate{-1, -1}, uma_rate{-1, -1};
+      for (int id = 0; id < E; id++) {
+        auto &u = uma[size_t(id)];
+        for (int p = 0; p < 2; p++) {
+          uma_rate[size_t(p)] = uma_rate[size_t(p)] < 0 ? u[size_t(p)].rate
+                                                        : uma_rate[size_t(p)];
+          caps.uniform_rate =
+              caps.uniform_rate && u[size_t(p)].rate == uma_rate[size_t(p)];
+        }
+        if (!hot[size_t(id)])
+          continue;
+        auto &a = group[size_t(id)];
+        for (int p = 0; p < 2; p++) {
+          hot_rate[size_t(p)] = hot_rate[size_t(p)] < 0 ? a[size_t(p)].rate
+                                                        : hot_rate[size_t(p)];
+          caps.uniform_rate =
+              caps.uniform_rate && a[size_t(p)].rate == hot_rate[size_t(p)];
+        }
+      }
+      // A group whose experts are all cold never runs on the R9700; the rate is
+      // then only needed to instantiate the launch.
+      hcp_rate[size_t(idx0)] = {hot_rate[0] < 0 ? uma_rate[0] : hot_rate[0],
+                                hot_rate[1] < 0 ? uma_rate[1] : hot_rate[1]};
+      hcp_rate_uma[size_t(idx0)] = uma_rate;
+      idx0++;
+    }
+    // Both cards have to be able to run any routed expert, and the copies have
+    // to be usable in both directions: the 8060S needs the router input and the
+    // R9700 needs the expert outputs back.
+    use(0);
+    (void)hipDeviceEnablePeerAccess(gpu[1].id, 0);
+    use(1);
+    (void)hipDeviceEnablePeerAccess(gpu[0].id, 0);
+    use(0);
+    caps.copy_to_igpu = hcp_peer_copy(0, 1);
+    caps.copy_to_dgpu = hcp_peer_copy(1, 0);
+    // The dispatch scratch is sized from the model dimensions, so the budget is
+    // checked against what the cards actually have left instead of a fixed
+    // ceiling: the workspace also has to leave room for the host path's own
+    // growth and for the 31 GiB limit the R9700 is held to.
+    const int jobs = hcp_jobs_max;
+    const int rawmax = std::max(splits_of(F) * F, splits_of(L) * L);
+    const size_t scratch = size_t(jobs) * F * sizeof(float) +
+                           size_t(jobs) * size_t(rawmax) * sizeof(float) +
+                           size_t(jobs) * sizeof(Exl3Job) +
+                           hcp_ring.slots() * sizeof(HcpRecord) +
+                           hcp_ring.slots() * sizeof(HcpMailbox) * 2;
+    const size_t margin = size_t(512) << 20;
+    caps.workspace = scratch <= (size_t(64) << 20);
+    for (int d = 0; d < 2 && caps.workspace; d++) {
+      use(d);
+      const size_t free_bytes = gpu[d].sample();
+      caps.workspace = free_bytes > scratch + margin;
+      if (!d)
+        caps.workspace = caps.workspace && gpu[0].peak + scratch <= 31 * GiB;
+    }
+    use(0);
+    if (!hcp::wants_dispatch(hcp_mode)) {
+      // `probe` measures and then behaves exactly like `off`, so the report can
+      // quote what this machine actually allows.
+      hcp_sup.emplace(hcp_mode, caps);
+      std::cout << "hcp=" << hcp_sup->status() << " to_igpu=" << caps.copy_to_igpu
+                << " to_dgpu=" << caps.copy_to_dgpu
+                << " dual_moe=" << caps.dual_moe << " asym=" << caps.asym
+                << " uniform_rate=" << caps.uniform_rate
+                << " workspace=" << caps.workspace << std::endl;
+      return;
+    }
+    if (!caps.admissible()) {
+      hcp_sup.emplace(hcp_mode, caps);
+      std::cout << "hcp=" << hcp_sup->status() << std::endl;
+      return;
+    }
+    // Route selection and transfer backend are switchable so both control
+    // paths and both transports can be measured on the same build.
+    if (const char *e = std::getenv("UKA_HCP_ROUTE"))
+      hcp_mbox_route = std::string(e) != "both";
+    if (const char *e = std::getenv("UKA_HCP_TRANSFER")) {
+      const std::string v = e;
+      hcp_transfer = v == "staged" ? 1 : v == "peer" ? 0 : 2;
+    }
+    hcp_cold.assign(size_t(groups), 0);
+    const size_t n = static_cast<size_t>(groups);
+    std::vector<HcpExpert> e0(n * E * 2), e1(n * E * 2);
+    std::vector<unsigned char> hot0(n * E), hot1(n * E);
+    std::vector<float> bias(n * E);
+    int idx = 0;
+    for (auto &[base, group] : experts) {
+      hcp_index[base] = idx;
+      // The second card's table is either its complete copy or the cold set it
+      // already holds.
+      auto &uma = caps.dual_moe ? experts_uma.at(base) : group;
+      auto &hot = hot_set.at(base);
+      auto &b = vectors.at(base + "router_biases");
+      require(int(b.size()) == E);
+      for (int id = 0; id < E; id++) {
+        auto &a = group[size_t(id)];
+        auto &u = uma[size_t(id)];
+        const bool resident = hot[size_t(id)];
+        // A cold expert is not resident on the R9700 and is never selected
+        // there, so its descriptor keeps only the shape.
+        require(u[0].rows == F && u[0].cols == L && u[1].rows == L &&
+                u[1].cols == F);
+        if (resident)
+          require(a[0].rows == F && a[0].cols == L && a[1].rows == L &&
+                  a[1].cols == F);
+        const size_t at = (size_t(idx) * E + size_t(id)) * 2;
+        e0[at] = resident ? HcpExpert{a[0].trellis, a[0].suh, a[0].svh, a[0].rows,
+                                      a[0].cols}
+                          : HcpExpert{nullptr, nullptr, nullptr, F, L};
+        e0[at + 1] = resident
+                         ? HcpExpert{a[1].trellis, a[1].suh, a[1].svh, a[1].rows,
+                                     a[1].cols}
+                         : HcpExpert{nullptr, nullptr, nullptr, L, F};
+        e1[at] = {u[0].trellis, u[0].suh, u[0].svh, u[0].rows, u[0].cols};
+        e1[at + 1] = {u[1].trellis, u[1].suh, u[1].svh, u[1].rows, u[1].cols};
+        hot0[size_t(idx) * E + id] = resident ? 1 : 0;
+        hot1[size_t(idx) * E + id] = hot0[size_t(idx) * E + id];
+        bias[size_t(idx) * E + id] = b[size_t(id)];
+        hcp_cold[size_t(idx)] |= hot[size_t(id)] ? 0 : 1;
+      }
+      idx++;
+    }
+    for (int d = 0; d < 2; d++) {
+      use(d);
+      HIP(hipMalloc(&hcp_expert_dev[d], e0.size() * sizeof(HcpExpert)));
+      HIP(hipMalloc(&hcp_group_dev[d], size_t(groups) * sizeof(HcpGroup)));
+      HIP(hipMalloc(&hcp_bias_dev[d], bias.size() * sizeof(float)));
+      HIP(hipMalloc(&hcp_hot_dev[d], size_t(groups) * E));
+      HIP(hipMemcpy(hcp_expert_dev[d], d ? e1.data() : e0.data(),
+                    e0.size() * sizeof(HcpExpert), hipMemcpyHostToDevice));
+      HIP(hipMemcpy(hcp_bias_dev[d], bias.data(), bias.size() * sizeof(float),
+                    hipMemcpyHostToDevice));
+      HIP(hipMemcpy(hcp_hot_dev[d], d ? hot1.data() : hot0.data(),
+                    size_t(groups) * E, hipMemcpyHostToDevice));
+      HIP(hipMalloc(&hcp_ids[d], size_t(chunk) * A * sizeof(int)));
+      HIP(hipMalloc(&hcp_w[d], size_t(chunk) * A * sizeof(float)));
+      HIP(hipMalloc(&hcp_mask[d], size_t(chunk) * A));
+      HIP(hipMalloc(&hcp_rowfault[d], hcp_rows_max * sizeof(unsigned)));
+      HIP(hipMemset(hcp_rowfault[d], 0, hcp_rows_max * sizeof(unsigned)));
+      HIP(hipMalloc(&hcp_mbox[d], hcp_ring.slots() * sizeof(HcpMailbox)));
+      HIP(hipMemset(hcp_mbox[d], 0, hcp_ring.slots() * sizeof(HcpMailbox)));
+      std::vector<HcpGroup> gd(static_cast<size_t>(groups));
+      for (int i = 0; i < groups; i++)
+        gd[size_t(i)] = HcpGroup{hcp_expert_dev[d] + size_t(i) * E * 2,
+                                 hcp_bias_dev[d] + size_t(i) * E,
+                                 hcp_hot_dev[d] + size_t(i) * E};
+      HIP(hipMemcpy(hcp_group_dev[d], gd.data(), size_t(groups) * sizeof(HcpGroup),
+                    hipMemcpyHostToDevice));
+    }
+    use(1);
+    HIP(hipMalloc(&hcp_proj1, size_t(chunk) * (E + L) * sizeof(float)));
+    use(0);
+    HIP(hipMalloc(&hcp_eout1, size_t(chunk) * A * L * sizeof(float)));
+    // The 8060S's fault words come home with the expert output, so one wait
+    // covers both payloads.
+    HIP(hipMalloc(&hcp_fault_dev, 2 * hcp_rows_max * sizeof(unsigned)));
+    HIP(hipMemset(hcp_fault_dev, 0, 2 * hcp_rows_max * sizeof(unsigned)));
+    HIP(hipMalloc(&hcp_ring_dev, hcp_ring.slots() * sizeof(HcpRecord)));
+    // The first lap is numbered from slots, so slot i has to start out holding
+    // epoch i: then a slot's "one lap ago" epoch is exactly what a device
+    // writes there and a slot that was never retired still looks consistent.
+    std::vector<HcpRecord> ring_init(hcp_ring.slots());
+    for (size_t i = 0; i < ring_init.size(); i++)
+      ring_init[i].epoch = unsigned(i);
+    HIP(hipMemcpy(hcp_ring_dev, ring_init.data(),
+                  ring_init.size() * sizeof(HcpRecord), hipMemcpyHostToDevice));
+    HIP(hipHostMalloc(&hcp_rec_pin, hcp_ring.slots() * sizeof(HcpRecord)));
+    std::memset(hcp_rec_pin, 0, hcp_ring.slots() * sizeof(HcpRecord));
+    HIP(hipHostMalloc(&hcp_fault_pin, 2 * hcp_rows_max * sizeof(unsigned)));
+    std::memset(hcp_fault_pin, 0, 2 * hcp_rows_max * sizeof(unsigned));
+    // One staging buffer per ring slot and direction: the staged backend must
+    // never have a copy in flight land in a buffer the next layer overwrote.
+    const size_t proj_slot = size_t(hcp_rows_max) * (E + L);
+    const size_t eout_slot = size_t(hcp_rows_max) * A * L;
+    HIP(hipHostMalloc(&hcp_stage_proj,
+                      hcp_ring.slots() * proj_slot * sizeof(float)));
+    HIP(hipHostMalloc(&hcp_stage_eout,
+                      hcp_ring.slots() * eout_slot * sizeof(float)));
+    HIP(hipStreamCreateWithFlags(&hcp_copy, hipStreamNonBlocking));
+    // An event belongs to the device it was created on and can only be
+    // recorded there, though either stream may wait on it. The two forward
+    // signals are the R9700's, the return signal is the 8060S's. One set per
+    // ring slot, so a slot's events are only reused after the host validated
+    // the record that owns them.
+    for (int k = 0; k < 2; k++)
+      for (int i = 0; i < hcp_events; i++)
+        HIP(hipEventCreateWithFlags(&hcp_ev[k][i], hipEventDisableTiming));
+    use(1);
+    for (int i = 0; i < hcp_events; i++)
+      HIP(hipEventCreateWithFlags(&hcp_ev[2][i], hipEventDisableTiming));
+    use(0);
+    // The dispatch scratch is allocated once, so a plan never has to resize a
+    // buffer while a queued batch still points into it.
+    for (int d = 0; d < 2; d++) {
+      use(d);
+      HIP(hipMalloc(&hcp_xh[d], size_t(jobs) * F * sizeof(float)));
+      HIP(hipMalloc(&hcp_raw[d],
+                    size_t(jobs) * size_t(rawmax) * sizeof(float)));
+      HIP(hipMalloc(&hcp_jobs[d], size_t(jobs) * sizeof(Exl3Job)));
+    }
+    use(0);
+    hcp_sup.emplace(hcp_mode, caps);
+    hcp_ready = hcp_sup->active();
+    std::cout << "hcp=" << hcp_sup->status() << " ring=" << hcp_ring.slots()
+              << " groups=" << groups << " stride=" << dual_stride
+              << " route=" << (hcp_mbox_route ? "mailbox" : "both")
+              << " transfer="
+              << (hcp_transfer == 0 ? "peer"
+                                    : hcp_transfer == 1 ? "staged" : "auto")
+              << std::endl;
+  }
+
+  void hcp_release() {
+    if (!hcp_sup && !hcp_ready)
+      return;
+    use(0);
+    if (hcp_copy)
+      HIP(hipStreamDestroy(hcp_copy));
+    for (int k = 0; k < 2; k++)
+      for (int i = 0; i < hcp_events; i++)
+        if (hcp_ev[k][i])
+          HIP(hipEventDestroy(hcp_ev[k][i]));
+    // The return signal is an event of the 8060S, so it is destroyed with that
+    // device selected.
+    use(1);
+    for (int i = 0; i < hcp_events; i++)
+      if (hcp_ev[2][i])
+        HIP(hipEventDestroy(hcp_ev[2][i]));
+    use(0);
+    if (hcp_rec_pin)
+      HIP(hipHostFree(hcp_rec_pin));
+    if (hcp_fault_pin)
+      HIP(hipHostFree(hcp_fault_pin));
+    if (hcp_stage_proj)
+      HIP(hipHostFree(hcp_stage_proj));
+    if (hcp_stage_eout)
+      HIP(hipHostFree(hcp_stage_eout));
+    for (int d : {1, 0}) {
+      use(d);
+      for (void **p : {(void **)&hcp_expert_dev[d], (void **)&hcp_group_dev[d],
+                       (void **)&hcp_bias_dev[d], (void **)&hcp_hot_dev[d],
+                       (void **)&hcp_ids[d], (void **)&hcp_w[d],
+                       (void **)&hcp_mask[d], (void **)&hcp_rowfault[d],
+                       (void **)&hcp_mbox[d], (void **)&hcp_xh[d],
+                       (void **)&hcp_raw[d], (void **)&hcp_jobs[d]})
+        if (*p) {
+          HIP(hipFree(*p));
+          *p = nullptr;
+        }
+    }
+    use(1);
+    if (hcp_proj1)
+      HIP(hipFree(hcp_proj1));
+    use(0);
+    if (hcp_eout1)
+      HIP(hipFree(hcp_eout1));
+    if (hcp_fault_dev)
+      HIP(hipFree(hcp_fault_dev));
+    if (hcp_ring_dev)
+      HIP(hipFree(hcp_ring_dev));
+    hcp_ready = false;
+  }
+
+  // Publish this layer's plan on the R9700 and start the router input on its way
+  // to the 8060S, both before the shared expert runs. Returns false when the
+  // layer has to keep the host path; the dense batch is already submitted
+  // either way, so the fallback costs nothing extra.
+  template <size_t M> bool hcp_begin(const std::string &base, const float *proj,
+                                     Route &rt) {
+    rt.hcp_group = -1;
+    if (!hcp_active() || !hcp_allow(M) || record_hits ||
+        (M != 1 && M != hcp_rows_max))
+      return false;
+    auto it = hcp_index.find(base);
+    if (it == hcp_index.end())
+      return false;
+    // A Plain row is admissible on the cold set alone; a four row block also
+    // needs the 8060S copy, because that is the case that splits the hot set.
+    if (M == hcp_rows_max && !dual_moe)
+      return false;
+    const int idx = it->second;
+    const unsigned epoch = hcp_ring.reserve(idx, int(M));
+    if (!epoch) {
+      hcp_sup->fault("completion ring out of credit");
+      return false;
+    }
+    rt.hcp_group = idx;
+    rt.hcp_epoch = epoch;
+    rt.split = dual_moe && M == 4;
+    rt.used[0] = true;
+    rt.used[1] = hcp_cold[size_t(idx)] || rt.split;
+    const int slot = int(epoch % unsigned(hcp_events));
+    use(0);
+    hcp_route<E, A><<<int(M), E, 0, 0>>>(
+        hcp_group_dev[0][idx], proj, hcp_plan_of(0, idx, epoch, M), hcp_ids[0],
+        hcp_w[0], hcp_mask[0], rt.split ? dual_stride : 0, int(M), A,
+        hcp_ring_dev, hcp_ring.slots(), epoch, idx, hcp_rowfault[0],
+        hcp_mbox[0], unsigned(slot));
+    HIP(hipGetLastError());
+    // Close the mailbox record only after every row's ids and mask are written,
+    // so the copy the second card receives is never a half written plan.
+    hcp_publish<<<1, 1, 0, 0>>>(hcp_mbox[0], unsigned(slot), epoch, idx, int(M),
+                                A);
+    HIP(hipGetLastError());
+    if (const char *e = std::getenv("UKA_HCP_CHECK"))
+      if (std::atoi(e) > hcp_checked) {
+        // One-shot cross-check: the same proj read back and routed on the host
+        // has to give the same ids, weights and placement, bit for bit.
+        hcp_checked++;
+        Vec back = take_from(proj, size_t(M) * (E + L));
+        std::vector<int> ids(size_t(M) * A);
+        Vec w(size_t(M) * A);
+        std::vector<int8_t> mask(size_t(M) * A);
+        HIP(hipMemcpy(ids.data(), hcp_ids[0], ids.size() * sizeof(int),
+                      hipMemcpyDeviceToHost));
+        HIP(hipMemcpy(w.data(), hcp_w[0], w.size() * sizeof(float),
+                      hipMemcpyDeviceToHost));
+        HIP(hipMemcpy(mask.data(), hcp_mask[0], mask.size(),
+                      hipMemcpyDeviceToHost));
+        auto &hot_of = hot_set.at(base);
+        int bad = 0;
+        for (int m = 0; m < int(M); m++) {
+          auto want = route(Input(back).subspan(size_t(m) * E, E),
+                            vectors.at(base + "router_biases"));
+          for (int j = 0; j < A; j++) {
+            const size_t at = size_t(m) * A + size_t(j);
+            const int want_dev =
+                hcp::expert_device(m, j, hot_of.at(size_t(want[size_t(j)].id)),
+                                   rt.split ? dual_stride : 0, int(M), A);
+            const bool same = ids[at] == want[size_t(j)].id &&
+                              w[at] == want[size_t(j)].weight &&
+                              mask[at] == want_dev;
+            if (!same && !bad) {
+              std::cout << "hcp_check dev ids:";
+              for (int q = 0; q < A; q++)
+                std::cout << " " << ids[size_t(m) * A + size_t(q)];
+              std::cout << "\nhost ids:";
+              for (int q = 0; q < A; q++)
+                std::cout << " " << want[size_t(q)].id;
+              std::cout << "\nlogits:";
+              for (int q = 0; q < 6; q++)
+                std::cout << " " << back[size_t(m) * E + size_t(q)];
+              HcpGroup g{};
+              HIP(hipMemcpy(&g, hcp_group_dev[0] + idx, sizeof(g),
+                            hipMemcpyDeviceToHost));
+              std::vector<float> hb(E);
+              HIP(hipMemcpy(hb.data(), g.bias, E * sizeof(float),
+                            hipMemcpyDeviceToHost));
+              std::cout << "\ndev bias:";
+              for (int q = 0; q < 6; q++)
+                std::cout << " " << hb[size_t(q)];
+              std::cout << "\nhost bias:";
+              auto &hbb = vectors.at(base + "router_biases");
+              for (int q = 0; q < 6; q++)
+                std::cout << " " << hbb[size_t(q)];
+              std::cout << std::endl;
+              std::cout << "hcp_check first: row=" << m << " j=" << j
+                        << " id=" << ids[at] << "/" << want[size_t(j)].id
+                        << " w=" << w[at] << "/" << want[size_t(j)].weight
+                        << " dev=" << int(mask[at]) << "/" << want_dev
+                        << std::endl;
+            }
+            bad += same ? 0 : 1;
+          }
+        }
+        std::cout << "hcp_check group=" << idx << " rows=" << M
+                  << " mismatches=" << bad << std::endl;
+      }
+    if (rt.used[1]) {
+      const size_t bytes = size_t(M) * (E + L) * sizeof(float);
+      // The copy rides a stream of its own: the source card must not stall on
+      // it. `auto` stages a payload below hcp_peer_min through pinned host
+      // memory, where a peer DMA of a few kilobytes costs more than the copy.
+      const bool peer = hcp_peer(bytes);
+      if (!peer)
+        HIP(hipMemcpyAsync(hcp_stage_proj + size_t(slot) * hcp_proj_slot, proj,
+                           bytes, hipMemcpyDeviceToHost, 0));
+      HIP(hipEventRecord(hcp_ev[0][slot], 0));
+      HIP(hipStreamWaitEvent(hcp_copy, hcp_ev[0][slot], 0));
+      // The plan itself always crosses by peer copy: it is 256 bytes and the
+      // second card has to have it before it can build a single descriptor.
+      HIP(hipMemcpyPeerAsync(hcp_mbox[1] + slot, gpu[1].id, hcp_mbox[0] + slot,
+                             gpu[0].id, sizeof(HcpMailbox), hcp_copy));
+      if (peer)
+        HIP(hipMemcpyPeerAsync(hcp_proj1, gpu[1].id, proj, gpu[0].id, bytes,
+                               hcp_copy));
+      HIP(hipEventRecord(hcp_ev[1][slot], hcp_copy));
+      HIP(hipGetLastError());
+    }
+    return true;
+  }
+
+  // Whether a payload of `bytes` goes by peer DMA rather than through pinned
+  // host memory.
+  bool hcp_peer(size_t bytes) const {
+    return hcp_transfer == 0 ||
+           (hcp_transfer == 2 && bytes >= hcp_peer_min);
+  }
+
+  // The plan one card needs for one layer: the router fills both passes' job
+  // descriptors as it publishes the ids, so a layer costs no extra launch.
+  HcpPlan hcp_plan_of(int d, int idx, unsigned epoch, size_t M) {
+    HcpPlan p{};
+    p.tab = hcp_expert_dev[d] + size_t(idx) * E * 2;
+    p.dev = hcp_mask[d];
+    p.jobs = hcp_jobs[d];
+    p.per_row = A;
+    p.m = 1;
+    p.dsel = d;
+    p.epoch = epoch;
+    p.layer = idx;
+    const int s1 = splits_of(F), s2 = splits_of(L);
+    // The first pass reads the latent of the job's row; the second reads the
+    // job's own activation, which is already indexed by (row, expert).
+    p.up = HcpPass{d ? hcp_proj1 : dproj, hcp_xh[d], hcp_raw[d], pre[d],
+                   F, L, s1, (L / 16 + s1 - 1) / s1, L, 0};
+    p.down = HcpPass{pre[d], hcp_xh[d], hcp_raw[d], eout[d],
+                     L, F, s2, (F / 16 + s2 - 1) / s2, F, 1};
+    // The up pass starts at the latent of row 0, which follows the gate logits
+    // of every row.
+    p.up.z += size_t(M) * E;
+    return p;
+  }
+
+  // One expert pass on one card. The descriptors came from the router, so this
+  // is the same three launches the host path issues for the same jobs.
+  template <size_t M> void hcp_pass(int d, int idx, int pass) {
+    const bool first = pass == 0;
+    const int rows = first ? F : L, cols = first ? L : F;
+    const int splits = splits_of(rows);
+    const int jobs = int(M) * A;
+    const int rate = (d ? hcp_rate_uma : hcp_rate)[size_t(idx)][first ? 0 : 1];
+    const Exl3Job *j = hcp_jobs[d] + (first ? 0 : size_t(jobs));
+    switch (rate) {
+    case 6: hcp_batch<6>(j, stream_of(d), jobs, rows, cols, splits); break;
+    case 7: hcp_batch<7>(j, stream_of(d), jobs, rows, cols, splits); break;
+    case 8: hcp_batch<8>(j, stream_of(d), jobs, rows, cols, splits); break;
+    case 12: hcp_batch<12>(j, stream_of(d), jobs, rows, cols, splits); break;
+    default: throw std::invalid_argument("unsupported EXL3 rate");
+    }
+    HIP(hipGetLastError());
+  }
+
+  // A dispatched job is one row of one expert, the shape the host path uses for
+  // the same work, so the batched kernels run with M = 1 and a job's scratch is
+  // a single row wide.
+  template <int RATE>
+  void hcp_batch(const Exl3Job *j, hipStream_t s, int jobs, int rows, int cols,
+                 int splits) {
+    hcp_input_batch<1><<<dim3(cols / 128, 1, jobs), 32, 0, s>>>(j);
+    hcp_matvec_batch<1, RATE><<<dim3(rows / 128, splits, jobs), 128, 0, s>>>(j);
+    hcp_output_batch<1><<<dim3(rows / 128, 1, jobs), 32, 0, s>>>(j);
+  }
+
+  // Debug only: a checksum of one layer's MoE output, so the two paths can be
+  // compared layer by layer instead of by the tokens that come out.
+  void dump_moe(const std::string &base) {
+    const char *dump_env = std::getenv("UKA_MOE_DUMP");
+    if (!dump_env || moe_dumped >= std::atoi(dump_env))
+      return;
+    moe_dumped++;
+    use(0);
+    HIP(hipStreamSynchronize(0));
+    Vec v(static_cast<size_t>(L));
+    HIP(hipMemcpy(v.data(), dcomb, v.size() * sizeof(float),
+                  hipMemcpyDeviceToHost));
+    double sum = 0, abs = 0, sq = 0;
+    for (float x : v) {
+      sum += x;
+      abs += std::abs(x);
+      sq += double(x) * x;
+    }
+    std::cout << std::setprecision(9) << "moe_dump " << base << " sum=" << sum
+              << " abs=" << abs << " sq=" << sq << " first=" << v[0] << ","
+              << v[1] << "," << v[2] << std::endl;
+    for (int d = 0; d < 2; d++) {
+      use(d);
+      HIP(hipStreamSynchronize(0));
+      std::vector<float> pv(size_t(8) * A * F), ev(size_t(8) * A * L);
+      HIP(hipMemcpy(pv.data(), pre[d], pv.size() * sizeof(float),
+                    hipMemcpyDeviceToHost));
+      HIP(hipMemcpy(ev.data(), eout[d], ev.size() * sizeof(float),
+                    hipMemcpyDeviceToHost));
+      double ps = 0, pa = 0, es = 0, ea = 0;
+      for (float x : pv) {
+        ps += x;
+        pa += std::abs(x);
+      }
+      for (float x : ev) {
+        es += x;
+        ea += std::abs(x);
+      }
+      std::cout << "moe_dump d" << d << " pre=" << ps << "/" << pa
+                << " eout=" << es << "/" << ea << " pre0=" << pv[0] << ","
+                << pv[1] << " eout0=" << ev[0] << "," << ev[1] << std::endl;
+    }
+    use(0);
+  }
+
+  template <size_t M> void hcp_finish(const std::string &base, Route &rt) {
+    const int idx = rt.hcp_group;
+    // The epoch the begin half reserved, not `next_epoch() - 1`: a layer that
+    // reserved nothing must never address a slot it does not own.
+    const unsigned epoch = rt.hcp_epoch;
+    const int slot = int(epoch % unsigned(hcp_events));
+    dbg_epoch = epoch;
+    dbg_layer = idx;
+    dbg_slot = slot;
+    dbg_rows = int(M);
+    use(0);
+    hcp_pass<M>(0, idx, 0);
+    exl3_activate<<<(size_t(M) * A * F + 255) / 256, 256, 0, 0>>>(
+        pre[0], int(size_t(M) * A * F));
+    hcp_pass<M>(0, idx, 1);
+    if (rt.used[1]) {
+      const size_t bytes = size_t(M) * (E + L) * sizeof(float);
+      const bool peer = hcp_peer(bytes);
+      use(1);
+      HIP(hipStreamWaitEvent(streams[1], hcp_ev[1][slot], 0));
+      if (!peer)
+        HIP(hipMemcpyAsync(hcp_proj1, hcp_stage_proj + size_t(slot) * hcp_proj_slot,
+                           bytes, hipMemcpyHostToDevice, streams[1]));
+      if (hcp_mbox_route)
+        // The batch is the plan the R9700 decided, not a second opinion: the
+        // mailbox record carries the ids and the placement, and the check
+        // inside rejects an epoch or a layer that does not match this launch.
+        hcp_plan_from<A><<<1, 64, 0, streams[1]>>>(
+            hcp_mbox[1][slot], hcp_plan_of(1, idx, epoch, M), int(M), 1,
+            hcp_rowfault[1], E);
+      else
+        hcp_route<E, A><<<int(M), E, 0, streams[1]>>>(
+            hcp_group_dev[1][idx], hcp_proj1, hcp_plan_of(1, idx, epoch, M),
+            hcp_ids[1], hcp_w[1], hcp_mask[1], rt.split ? dual_stride : 0,
+            int(M), A, nullptr, 0, 0, idx, hcp_rowfault[1], nullptr, 0);
+      HIP(hipGetLastError());
+      hcp_pass<M>(1, idx, 0);
+      if (const char *e = std::getenv("UKA_HCP_CHECK"))
+        if (std::atoi(e) > hcp_checked) {
+          hcp_checked++;
+          std::vector<int> i0(size_t(M) * A), i1(size_t(M) * A);
+          HIP(hipStreamSynchronize(streams[1]));
+          HIP(hipMemcpy(i1.data(), hcp_ids[1], i1.size() * sizeof(int),
+                        hipMemcpyDeviceToHost));
+          use(0);
+          HIP(hipMemcpy(i0.data(), hcp_ids[0], i0.size() * sizeof(int),
+                        hipMemcpyDeviceToHost));
+          int bad = 0;
+          for (size_t q = 0; q < i0.size(); q++)
+            bad += i0[q] == i1[q] ? 0 : 1;
+          std::cout << "hcp_check peer ids: " << bad << "/" << i0.size()
+                    << " differ" << std::endl;
+          HIP(hipStreamSynchronize(streams[1]));
+          std::vector<float> p1(size_t(M) * (E + L));
+          HIP(hipMemcpy(p1.data(), hcp_proj1, p1.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+          use(0);
+          std::vector<float> p0(size_t(M) * (E + L));
+          HIP(hipMemcpy(p0.data(), dproj, p0.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+          int fbad = 0;
+          for (size_t q = 0; q < p0.size(); q++)
+            fbad += p0[q] == p1[q] ? 0 : 1;
+          std::cout << "hcp_check peer proj: " << fbad << "/" << p0.size()
+                    << " differ; first " << p1[0] << " vs " << p0[0]
+                    << std::endl;
+          for (int d = 0; d < 2; d++) {
+            HcpGroup g{};
+            HIP(hipMemcpy(&g, hcp_group_dev[d] + idx, sizeof(g),
+                          hipMemcpyDeviceToHost));
+            std::vector<float> hb(E);
+            std::vector<unsigned char> hh(E);
+            HIP(hipMemcpy(hb.data(), g.bias, E * sizeof(float),
+                          hipMemcpyDeviceToHost));
+            HIP(hipMemcpy(hh.data(), g.hot, E, hipMemcpyDeviceToHost));
+            std::cout << "hcp_check tab d" << d << " bias=" << hb[0] << ","
+                      << hb[1] << "," << hb[2] << " hot=" << int(hh[0])
+                      << int(hh[1]) << int(hh[2]) << std::endl;
+          }
+        }
+      use(1);
+      exl3_activate<<<(size_t(M) * A * F + 255) / 256, 256, 0, streams[1]>>>(
+          pre[1], int(size_t(M) * A * F));
+      hcp_pass<M>(1, idx, 1);
+      const size_t ebytes = size_t(M) * A * L * sizeof(float);
+      const bool epeer = hcp_peer(ebytes);
+      // Ordered on the source stream, so the 8060S's own queue carries the
+      // copy; the R9700 waits on it by event and never on the host. The 8060S's
+      // fault words ride along, so one wait covers the output and the check.
+      if (epeer)
+        HIP(hipMemcpyPeerAsync(hcp_eout1, gpu[0].id, eout[1], gpu[1].id, ebytes,
+                               streams[1]));
+      else
+        HIP(hipMemcpyAsync(hcp_stage_eout + size_t(slot) * hcp_eout_slot,
+                           eout[1], ebytes, hipMemcpyDeviceToHost, streams[1]));
+      HIP(hipMemcpyPeerAsync(hcp_fault_dev + hcp_rows_max, gpu[0].id,
+                             hcp_rowfault[1], gpu[1].id,
+                             hcp_rows_max * sizeof(unsigned), streams[1]));
+      HIP(hipEventRecord(hcp_ev[2][slot], streams[1]));
+      use(0);
+      HIP(hipStreamWaitEvent(0, hcp_ev[2][slot], 0));
+      if (!epeer)
+        HIP(hipMemcpyAsync(hcp_eout1, hcp_stage_eout + size_t(slot) * hcp_eout_slot,
+                           ebytes, hipMemcpyHostToDevice, 0));
+      if (const char *e = std::getenv("UKA_HCP_CHECK"))
+        if (std::atoi(e) > hcp_checked) {
+          hcp_checked++;
+          HIP(hipStreamSynchronize(0));
+          std::vector<float> a(size_t(M) * A * L), b(a.size());
+          HIP(hipMemcpy(a.data(), hcp_eout1, a.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+          use(1);
+          HIP(hipMemcpy(b.data(), eout[1], b.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+          use(0);
+          int bad = 0;
+          for (size_t q = 0; q < a.size(); q++)
+            bad += a[q] == b[q] ? 0 : 1;
+          std::cout << "hcp_check peer eout: " << bad << "/" << a.size()
+                    << " differ; first " << a[0] << " vs " << b[0] << std::endl;
+        }
+    }
+    hcp_combine<<<int(M), 256, 0, 0>>>(
+        eout[0], rt.used[1] ? hcp_eout1 : nullptr, hcp_mask[0], hcp_w[0],
+        vdev(base + "routed_expert_norm.weight"), dcomb, A, L);
+    push_dense(base + "routed_expert_up_proj.weight", dcomb, dmoe);
+    submit_dense(0, int(M));
+    HIP(hipGetLastError());
+    dump_moe(base);
+    hcp_sup->note_layer();
+  }
+
+  // Queue the ring read-back on the stream the head is about to sync, so the
+  // check costs no round trip of its own.
+  void hcp_poll() {
+    if (!hcp_active() || hcp_ring.retired() == hcp_ring.next_epoch() - 1)
+      return;
+    use(0);
+    HIP(hipMemcpyAsync(hcp_rec_pin, hcp_ring_dev,
+                       hcp_ring.slots() * sizeof(HcpRecord),
+                       hipMemcpyDeviceToHost, 0));
+    // Both cards' row faults come back on the same wait: the R9700's own
+    // accumulator and the 8060S's, which the last dispatched layer brought home
+    // next to its expert output.
+    HIP(hipMemcpyAsync(hcp_fault_pin, hcp_rowfault[0],
+                       hcp_rows_max * sizeof(unsigned), hipMemcpyDeviceToHost,
+                       0));
+    HIP(hipMemcpyAsync(hcp_fault_pin + hcp_rows_max, hcp_fault_dev + hcp_rows_max,
+                       hcp_rows_max * sizeof(unsigned), hipMemcpyDeviceToHost,
+                       0));
+  }
+
+  // Every dispatched layer has to have published a well formed record for the
+  // epoch the host handed it. A gap, a duplicate, a stale slot or a fault bit
+  // turns dispatch off and the host path takes the next layer.
+  // The last layer the dispatcher launched, for the fault report.
+  unsigned dbg_epoch = 0;
+  int dbg_layer = -1, dbg_slot = -1, dbg_rows = 0;
+
+  void hcp_validate() {
+    if (!hcp_active())
+      return;
+    // A row fault on either card means the plan that ran was not the plan the
+    // router decided. Emitting a token from it would be worse than no answer,
+    // so the request fails here and the session falls back to the host path.
+    unsigned f = 0;
+    for (int i = 0; i < 2 * hcp_rows_max; i++)
+      f |= hcp_fault_pin[i];
+    if (f) {
+      for (int d = 0; d < 2; d++)
+        for (int r = 0; r < hcp_rows_max; r++)
+          if (hcp_fault_pin[d * hcp_rows_max + r])
+            std::cerr << "hcp_fault card=" << d << " row=" << r
+                      << " bits=" << hcp_fault_pin[d * hcp_rows_max + r]
+                      << std::endl;
+      if (std::getenv("UKA_HCP_DEBUG")) {
+        // The peer card's fault is either a blanked record or one from another
+        // layer. Both records and the layer that raised it say which.
+        std::cerr << "hcp_dbg last epoch=" << dbg_epoch << " layer=" << dbg_layer
+                  << " slot=" << dbg_slot << " rows=" << dbg_rows << std::endl;
+        for (int d = 0; d < 2; d++) {
+          HcpMailbox m{};
+          use(d);
+          HIP(hipMemcpy(&m, hcp_mbox[d] + dbg_slot, sizeof(m),
+                        hipMemcpyDeviceToHost));
+          use(0);
+          std::cerr << "hcp_dbg mbox" << d << " epoch=" << m.epoch
+                    << " tag=" << m.tag << " layer=" << m.layer
+                    << " rows=" << m.rows << " per_row=" << m.per_row
+                    << " valid=" << m.valid << " abort=" << m.abort << " ids="
+                    << m.ids[0] << "," << m.ids[1] << "," << m.ids[2]
+                    << std::endl;
+        }
+      }
+      hcp_sup->fault("row plan fault " + std::to_string(f));
+      throw std::runtime_error("uka-hcp row plan fault " + std::to_string(f) +
+                               ": the dispatched plan was not the one the "
+                               "router decided");
+    }
+    const unsigned last = hcp_ring.next_epoch() - 1;
+    while (hcp_ring.retired() != last) {
+      const unsigned epoch = hcp_ring.retired() + 1;
+      const hcp::Record &r = hcp_rec_pin[hcp_ring.slot_of(epoch)];
+      if (!hcp_ring.accept(r)) {
+        if (std::getenv("UKA_HCP_DEBUG"))
+          std::cout << "hcp reject epoch=" << epoch << " slot="
+                    << hcp_ring.slot_of(epoch) << " got_epoch=" << r.epoch
+                    << " tag=" << r.tag << " want_tag="
+                    << (hcp::tag_magic ^ epoch) << " pub=" << int(r.published)
+                    << " fault=" << int(r.fault) << " layer=" << r.layer
+                    << " rows=" << int(r.rows) << std::endl;
+        hcp_sup->fault("plan record rejected");
+        return;
+      }
+    }
+  }
 
   template <size_t M> void moe_begin(const std::string &base, const float *src,
                                      Route &rt) {
@@ -1341,6 +2505,8 @@ struct Exl3Model {
     push_dense(base + "routed_expert_down_proj.weight", src,
                dproj + size_t(M) * E);
     submit_dense(0, int(M));
+    if (hcp_begin<M>(base, dproj, rt))
+      return;
     auto &hot_of = hot_set.at(base);
     auto &bias = vectors.at(base + "router_biases");
     // Only the router logits and the latent rows come back, 1280 floats per
@@ -1376,6 +2542,10 @@ struct Exl3Model {
   }
 
   template <size_t M> void moe_finish(const std::string &base, Route &rt) {
+    if (rt.hcp_group >= 0) {
+      hcp_finish<M>(base, rt);
+      return;
+    }
     auto &group = experts.at(base);
     auto &uma = dual_moe ? experts_uma.at(base) : group;
     auto &gain = vectors.at(base + "routed_expert_norm.weight");
@@ -1467,6 +2637,7 @@ struct Exl3Model {
     }
     push_dense(base + "routed_expert_up_proj.weight", dcomb, dmoe);
     submit_dense(0, int(M));
+    dump_moe(base);
     HIP(hipGetLastError());
   }
 
@@ -1494,6 +2665,13 @@ struct Exl3Model {
     std::array<int, M> best{};
     for (int m = 0; m < rows; m++)
       best[size_t(every_row ? m : int(M) - 1)] = idpin[m];
+    // A row whose 262144 logits held no finite value has no token. Picking one
+    // anyway (the old code returned index 0) hides a broken head behind a
+    // plausible token, so the request fails here, before anything is emitted.
+    for (int m = 0; m < rows; m++)
+      if (idpin[m] < 0)
+        throw std::runtime_error(
+            "head argmax found no finite logit; refusing to emit a token");
     return best;
   }
 
@@ -1531,7 +2709,8 @@ struct Exl3Model {
                          hipMemcpyHostToDevice, 0));
     }
     auto &te = int8.at("tok_embeddings");
-    int8w32_rows<<<1, 64, 0, 0>>>(te.q, te.scales, ids_dev + row, 1, D, dtmp);
+    int8w32_rows<<<1, 64, 0, 0>>>(te.q, te.scales, ids_dev + row, 1, D, dtmp,
+                                 te.rows);
     rms_norm<<<1, 256, 0, 0>>>(dtmp, vdev("mtp_norm_e.weight"), D);
     HIP(hipMemcpyAsync(dtmp + D, dhid, D * sizeof(float),
                        hipMemcpyDeviceToDevice, 0));
@@ -1581,11 +2760,9 @@ struct Exl3Model {
   // One MTP round: three drafts, one Verify row of four, then commit the
   // matching prefix. The recurrent banks and the convolution history advance
   // by the committed length only.
-  int verify(std::vector<int> &out, bool repeat) {
+  int verify(std::vector<int> &out, bool repeat, int budget) {
     use(0);
-    idpin[0] = out.back();
-    HIP(hipMemcpyAsync(ids_dev, idpin, sizeof(int32_t), hipMemcpyHostToDevice,
-                       0));
+    put_ids(ids_dev, &out.back(), 1);
     // The draft chain starts from the row the last verify committed, which is
     // hidden[0]; dhid still holds row 0 of the target block that produced it.
     HIP(hipMemcpyAsync(dhid, hidden[0].data(), D * sizeof(float),
@@ -1597,15 +2774,37 @@ struct Exl3Model {
     auto target = forward<4>(std::array<int, 4>{}, true, true);
     speculative = false;
     auto ids = draft_ids;
-    int n = 0;
-    while (true) {
-      out.push_back(target[size_t(n++)]);
-      if (n == 4 || out.back() != ids[size_t(n)])
-        break;
-      ++accepted_by_depth[size_t(n - 1)];
+    // A draft whose own argmax found no finite logit is reported as -1 and can
+    // never match a target row, so it ends the chain here instead of feeding a
+    // token id into the next draft. The plan trace only accepts non-negative
+    // ids, so the sentinel is a legal id above the vocabulary: it still cannot
+    // equal a target row.
+    for (int m = 1; m < 4; m++)
+      if (ids[size_t(m)] < 0)
+        ids[size_t(m)] = hcp_no_match;
+    const int n = commit_count(target.data(), ids.data(), 4, eos, repeat);
+    // The same round through the common plan ABI: the plan state machine
+    // re-derives the committed prefix, the EOS stop and the token budget, and
+    // the two results have to agree bit for bit. A disagreement is a contract
+    // failure, not a token, so the request fails instead of emitting one.
+    {
+      const auto committed =
+          hcp::plan_commit(hcp_plan[1], target.data(), ids.data(), eos, repeat,
+                           size_t(std::max(4, budget)));
+      if (int(committed.size()) != n ||
+          !std::equal(committed.begin(), committed.end(), target.begin())) {
+        if (hcp_sup)
+          hcp_sup->fault("plan trace rejected");
+        throw std::runtime_error(
+            "uka-hcp plan trace rejected: the Verify round does not satisfy "
+            "the plan contract");
+      }
+    }
+    for (int m = 0; m < n; m++)
+      out.push_back(target[size_t(m)]);
+    for (int m = 1; m < n; m++) {
+      ++accepted_by_depth[size_t(m - 1)];
       ++accepted;
-      if (!repeat && out.back() == eos)
-        break;
     }
     // Replay the committed rows through the draft layer so its KV cache holds
     // the accepted tokens instead of the rejected candidates.
@@ -1616,7 +2815,7 @@ struct Exl3Model {
     live_slot = (live_slot + n) % state_banks;
     position += n;
     ++rounds;
-    note_round(n - 1);
+    note_round(n);
     return n;
   }
 
@@ -1624,6 +2823,11 @@ struct Exl3Model {
   template <size_t M>
   std::array<int, M> forward(const std::array<int, M> &ids,
                              bool every_row = true, bool ids_ready = false) {
+    // The step the autotuner measures is the whole forward pass: it ends in the
+    // head wait, so the elapsed time is the same critical path the decode loop
+    // reports, with no extra synchronisation added for the measurement.
+    const auto hcp_step_start = std::chrono::steady_clock::now();
+    hcp_tune_start(M);
     require(position + int(M) <= limit);
     require(!ids_ready || !engram);
     if (ids_ready)
@@ -1685,7 +2889,12 @@ struct Exl3Model {
       HIP(hipMemcpyAsync(download, dhid, size_t(M) * D * sizeof(float),
                          hipMemcpyDeviceToHost, 0));
     }
+    hcp_poll();
     auto result = head_dev<M>(every_row);
+    hcp_validate();
+    hcp_tune_note(M, std::chrono::duration<double>(
+                         std::chrono::steady_clock::now() - hcp_step_start)
+                         .count());
     if (mtp)
       for (int m = 0; m < int(M); m++)
         hidden[size_t(m)].assign(download + size_t(m) * D,
@@ -1721,13 +2930,15 @@ struct Exl3Model {
       } else {
         next = forward<1>({rest.front()}, true)[0];
         if (mtp && rest.size() > 1) {
-          idpin[0] = rest[1];
-          HIP(hipMemcpyAsync(ids_dev, idpin, sizeof(int32_t),
-                             hipMemcpyHostToDevice, 0));
+          put_ids(ids_dev, &rest[1], 1);
           draft_dev(0, position - 1, &hidden[0], true);
         }
       }
     }
+    // The prompt is done, so the steps that follow are the decode steps the
+    // autotuner measures. A prefill chunk is never one of them: hcp_begin only
+    // admits M=1 and M=4, and the M=8/M=chunk path stays on the host.
+    hcp_prompt_done = true;
     return next;
   }
 };

@@ -672,11 +672,23 @@ public:
       const float g = engram_sigmoid(z) * engram_stream_mask[size_t(s)];
       out.gate[size_t(s)] = std::max(0.f, g - options_.tau);
     }
+    // The injection is committed only if every element it would write is a
+    // finite value. alpha is a free parameter and gate is a sigmoid, so
+    // alpha=FLT_MAX with gate ~1 makes every product infinite; a delta that
+    // reaches the stream would then poison the whole layer, and a request that
+    // failed half way through a layer cannot be resumed. A non-finite delta
+    // therefore reports "did not fire" and writes nothing.
     const float gain = options_.alpha * out.gate[2];
-    out.fired = gain > 0.f;
-    if (out.fired)
-      for (uint32_t j = 0; j < adapter_.recipient_dim; ++j)
+    out.fired = gain > 0.f && std::isfinite(gain);
+    if (out.fired) {
+      for (uint32_t j = 0; j < adapter_.recipient_dim; ++j) {
         out.delta[size_t(j)] = gain * acc[size_t(j)];
+        if (!std::isfinite(out.delta[size_t(j)]))
+          out.fired = false;
+      }
+      if (!out.fired)
+        std::fill(out.delta.begin(), out.delta.end(), 0.f);
+    }
     return out;
   }
 
@@ -688,6 +700,11 @@ public:
       return false;
     if (streams[2].size() != size_t(adapter_.recipient_dim))
       throw std::invalid_argument("engram Stream 2 width mismatch");
+    // Every element is validated before any element is written, so a sum that
+    // overflows leaves the stream as it was instead of half injected.
+    for (uint32_t j = 0; j < adapter_.recipient_dim; ++j)
+      if (!std::isfinite(streams[2][size_t(j)] + out.delta[size_t(j)]))
+        throw std::runtime_error("engram injection overflowed");
     for (uint32_t j = 0; j < adapter_.recipient_dim; ++j)
       streams[2][size_t(j)] += out.delta[size_t(j)];
     return true;

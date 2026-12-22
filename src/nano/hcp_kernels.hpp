@@ -1,0 +1,378 @@
+#pragma once
+// Device half of uka-hcp. Inspired by Shelf's GPU-MCU (kusuriya-labs): the
+// device publishes its own plan and dispatches the work instead of asking the
+// CPU, which is what uka's decode loop still did for every MoE layer. Here that
+// is one router kernel plus one descriptor kernel per card; the expert
+// arithmetic stays in the batched trellis kernels, so a dispatched layer is bit
+// identical to the host-routed one by construction.
+#include "exl3_kernels.hpp"
+#define HCP_DEVICE_CODE 1
+#include "hcp.hpp"
+
+namespace nano {
+
+using HcpRecord = hcp::Record;
+using HcpMailbox = hcp::Mailbox;
+// The mailbox is one 256-byte slot per ring slot and its fixed extents have to
+// match the model's: A routed experts per row, at most four rows.
+static_assert(hcp::max_top == A, "mailbox experts per row must match A");
+static_assert(hcp::max_rows == 4, "mailbox rows must match the widest block");
+
+// One routed expert as the device sees it: everything a batch descriptor needs,
+// so the descriptor can be built from a device-resident table instead of from
+// pointers the host assembled per (row, expert) pair.
+struct HcpExpert {
+  const uint32_t *trellis;
+  const __half *suh, *svh;
+  int rows, cols;
+};
+
+// The router inputs of one MoE group, resident on each card.
+struct HcpGroup {
+  const HcpExpert *experts;      // [E]
+  const float *bias;             // [E]
+  const unsigned char *hot;      // [E]
+};
+
+// The host router's sigmoid, evaluated with the same expression. A float expf
+// here was the tempting spelling and is wrong: the device's float exp and the
+// host's expf differ in the last bit for a small minority of inputs, which made
+// the published weight a rounding step apart from the host's. Both libms round
+// a double exponential to within half an ulp, so this expression is the same
+// float on both sides; device_test.cpp proves it on the machine.
+__device__ __forceinline__ float hcp_sigmoid(float x) {
+  return hcp::sigmoid(x);
+}
+
+// The host router (reference.hpp route(), exl3_int8.hpp exl3_route()) as a
+// device kernel: one block per row, one thread per expert. An entry's rank is
+// its position in the (key descending, id ascending) order, so a bitonic sort of
+// the E (key, id) pairs yields the published order directly; that comparator is
+// a strict total order, which is the stability the host's bounded insertion gets
+// from scanning ids in ascending order.
+//
+// One pass of one expert: the shape of the matrix plus where the pass reads its
+// input and where the per-card scratch for slot `job` lives.
+struct HcpPass {
+  const float *z;  // [rows][zcols]
+  float *xh, *raw; // per-card scratch, indexed by the job's own slot
+  float *y;        // [jobs][rows]
+  int rows, cols, splits, per, zcols;
+  int zjob;  // 0: the input row is job / per_row, 1: the input row is job
+};
+
+// Everything one card needs to turn the router's answer into its own batch.
+struct HcpPlan {
+  const HcpExpert *tab;  // both matrices of an expert, back to back
+  const int8_t *dev;
+  Exl3Job *jobs;  // [2][rows][experts]: the up pass first, then the down pass
+  int per_row, m, dsel;
+  HcpPass up, down;
+  // The epoch and layer this plan belongs to, so the second card can check the
+  // mailbox record against the layer it is about to run.
+  unsigned epoch;
+  int layer;
+};
+
+// Fill the descriptor of one job. A pair the other card owns keeps a zero shape
+// so the launch grid still has a slot for it and nothing else has to know.
+HCP_HOST_DEVICE inline void hcp_make_job(Exl3Job &j, const HcpPlan &p,
+                                         const HcpPass &pass, int job, int id,
+                                         int owned, int down) {
+  j = Exl3Job{};
+  if (!owned)
+    return;
+  const HcpExpert &e = p.tab[size_t(id) * 2 + size_t(down)];
+  j.trellis = e.trellis;
+  j.suh = e.suh;
+  j.svh = e.svh;
+  j.x = pass.z + (pass.zjob ? size_t(job) : size_t(job / p.per_row)) *
+                     size_t(pass.zcols);
+  j.xh = pass.xh + size_t(job) * size_t(p.m) * size_t(pass.cols);
+  j.raw = pass.raw + size_t(job) * size_t(pass.splits) * size_t(p.m) *
+                         size_t(pass.rows);
+  j.y = pass.y + size_t(job) * size_t(pass.rows);
+  j.rows = pass.rows;
+  j.cols = pass.cols;
+  j.nblocks = pass.rows / 128;
+  j.splits = pass.splits;
+  j.per = pass.per;
+}
+
+// The plan it publishes is the layer's own decision: the top-A ids, their
+// weights, which card each job runs on and the two descriptors of every job.
+// `ring` is written only by the card that owns the completion ring (device 0),
+// and so is the plan mailbox; the second card reads both. `rowfault` is a
+// per-row accumulator: a row whose plan could not be trusted raises its bits,
+// zeroes its weights and leaves every job of that row unowned, so a bad
+// descriptor is never read and a non-finite weight never reaches the combine.
+// The host reads the accumulator at the next wait it already performs and fails
+// the request instead of emitting tokens from a plan it cannot trust.
+template <int E_, int A_>
+__global__ __launch_bounds__(E_) void hcp_route(
+    const HcpGroup &g, const float *__restrict__ proj, const HcpPlan plan,
+    int *__restrict__ ids, float *__restrict__ weight,
+    int8_t *__restrict__ dev, int split, int rows, int per_row,
+    HcpRecord *__restrict__ ring, unsigned slots, unsigned epoch, int layer,
+    unsigned *__restrict__ rowfault, HcpMailbox *__restrict__ mbox,
+    unsigned mslot) {
+  Exl3Job *jobs = plan.jobs;
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  // The router pass writes the gate logits of all rows as one [M][E] block, so
+  // a row starts at row * E, not at row * (E + L).
+  const float *logits = proj + size_t(row) * E_;
+  __shared__ float sk[E_];
+  __shared__ int si[E_];
+  __shared__ float sw[A_];
+  __shared__ float ssum;
+  __shared__ int sfault;
+  const float raw = logits[tid], b = g.bias[tid];
+  const float key = hcp_sigmoid(raw) + b;
+  sk[tid] = key;
+  si[tid] = tid;
+  if (!tid)
+    sfault = 0;
+  __syncthreads();
+  // reference.hpp's route() rejects a non-finite logit or bias. A +Inf logit
+  // passes through sigmoid as 1, so testing the sigmoid output alone would
+  // accept it; test the inputs the host tests.
+  if (raw - raw != 0.f || b - b != 0.f)
+    atomicOr(&sfault, int(hcp::fault_non_finite));
+  // Bitonic sort over the whole array, descending: 45 stages for E = 512. A
+  // 512-wide block sorts one row in about a microsecond, which the layer it
+  // belongs to cannot notice next to the expert passes it precedes.
+  for (int size = 2; size <= E_; size <<= 1)
+    for (int step = size >> 1; step > 0; step >>= 1) {
+      if (tid < E_ / 2) {
+        const int low = tid + (tid / step) * step;
+        const int high = low + step;
+        const bool down = (low & size) == 0;
+        const bool better =
+            sk[low] > sk[high] || (sk[low] == sk[high] && si[low] < si[high]);
+        if (better != down) {
+          const float tk = sk[low];
+          sk[low] = sk[high];
+          sk[high] = tk;
+          const int ti = si[low];
+          si[low] = si[high];
+          si[high] = ti;
+        }
+      }
+      __syncthreads();
+    }
+  if (tid < A_)
+    sw[tid] = hcp_sigmoid(logits[si[tid]]);
+  __syncthreads();
+  if (!tid) {
+    float sum = 0;
+    for (int i = 0; i < A_; i++)
+      sum += sw[i];
+    ssum = sum;
+    if (!(sum > 0))
+      sfault |= hcp::fault_empty_plan;
+  }
+  __syncthreads();
+  // Every fault bit this row produced is visible here; a row that raised one
+  // runs nothing, so neither card reads a descriptor it cannot trust.
+  const unsigned rowf = unsigned(sfault);
+  if (rowf && rowfault)
+    atomicOr(rowfault + row, rowf);
+  const bool bad = rowf != 0;
+  if (tid < A_) {
+    const int id = si[tid];
+    const int job = row * A_ + tid;
+    const int ok = id >= 0 && id < E_;
+    if (!ok) {
+      atomicOr(&sfault, int(hcp::fault_bad_expert));
+      if (rowfault)
+        atomicOr(rowfault + row, unsigned(hcp::fault_bad_expert));
+    }
+    // Nothing outside the table is read for an id the sort could not produce;
+    // a fault bit is raised instead and the host path takes the next layer.
+    const int mine =
+        ok ? hcp::expert_device(row, tid, g.hot[id] != 0, split, rows, per_row)
+           : 0;
+    ids[size_t(job)] = id;
+    // A plan whose weights do not sum to a positive value cannot be scaled;
+    // zero is the only weight that keeps the combine finite.
+    weight[size_t(job)] = bad ? 0.f : sw[tid] * (3.16f / ssum);
+    dev[size_t(job)] = int8_t(mine);
+    if (mbox) {
+      const int at = row * A_ + tid;
+      mbox[mslot].ids[at] = id;
+      mbox[mslot].mask[at] = int8_t(mine);
+    }
+    // The plan is filled here, from the answer this block just produced, so the
+    // layer needs no second launch and no round trip to size its batch.
+    const int owned = ok && !bad && mine == plan.dsel;
+    hcp_make_job(jobs[size_t(job)], plan, plan.up, job, id, owned, 0);
+    hcp_make_job(jobs[size_t(rows) * size_t(per_row) + size_t(job)], plan,
+                 plan.down, job, id, owned, 1);
+  }
+  if (ring && !row) {
+    __syncthreads();
+    if (!tid) {
+      HcpRecord &r = ring[epoch % slots];
+      unsigned f = unsigned(sfault);
+      if (r.epoch != epoch - slots)
+        f |= hcp::fault_ring_overrun;
+      r.epoch = epoch;
+      r.tag = hcp::tag_magic ^ epoch;
+      r.layer = layer;
+      r.rows = rows;
+      r.fault = f;
+      r.published = 1;
+    }
+  }
+}
+
+// Close the mailbox record the router just filled. The header is written after
+// every row's ids and mask, so the copy the second card receives can never be a
+// half written plan; `valid` is the last field written.
+__global__ void hcp_publish(HcpMailbox *mbox, unsigned slot, unsigned epoch,
+                            int layer, int rows, int per_row) {
+  HcpMailbox &m = mbox[slot];
+  m.epoch = epoch;
+  m.tag = hcp::tag_magic ^ epoch;
+  m.layer = layer;
+  m.rows = rows;
+  m.per_row = per_row;
+  m.abort = 0;
+  m.valid = 1;
+}
+
+// The second card turns the published plan into its own batch. One block is
+// enough: the mailbox is 256 bytes and the descriptors are at most 2 * 4 * A.
+// A rejected record leaves the card with an empty batch and a fault bit for
+// every row, so the host fails the request at the next wait instead of running
+// work the producer did not ask for.
+template <int A_>
+__global__ __launch_bounds__(64) void hcp_plan_from(
+    const HcpMailbox &m, const HcpPlan plan, int rows, int dsel,
+    unsigned *__restrict__ rowfault, int experts) {
+  __shared__ int ok;
+  if (!threadIdx.x)
+    ok = hcp::mailbox_ok(m, plan.epoch, plan.layer, rows, A_, experts) ? 1 : 0;
+  __syncthreads();
+  const int jobs = rows * A_;
+  for (int job = int(threadIdx.x); job < jobs; job += int(blockDim.x)) {
+    const int row = job / A_;
+    const int id = ok ? m.ids[job] : 0;
+    const int mine = ok ? m.mask[job] : 0;
+    if (!ok && rowfault)
+      atomicOr(rowfault + row, unsigned(hcp::fault_peer_plan));
+    const int owned = ok && mine == dsel;
+    hcp_make_job(plan.jobs[job], plan, plan.up, job, id, owned, 0);
+    hcp_make_job(plan.jobs[jobs + job], plan, plan.down, job, id, owned, 1);
+  }
+}
+
+// The batched trellis kernels above index jobs[blockIdx.z], which only works
+// when the host assembled the list. A device-built plan fills the same array,
+// one slot per (row, expert) pair, and marks the pairs the other card owns with
+// a zero shape so their grid slots exit before touching a descriptor. The
+// bodies are the host-path ones, so a dispatched job is reduced exactly as the
+// same job is on the host path.
+template <int M>
+__global__ void hcp_input_batch(const Exl3Job *__restrict__ jobs) {
+  const Exl3Job &j = jobs[blockIdx.z];
+  if (int(blockIdx.x) >= j.cols / 128)
+    return;
+  int lane = threadIdx.x;
+  int col = blockIdx.x * 128 + lane * 4;
+  size_t base = size_t(blockIdx.y) * j.cols + col;
+  float4 v = *reinterpret_cast<const float4 *>(j.x + base);
+  for (int i = 0; i < 4; ++i)
+    v[i] *= float(j.suh[col + i]) * exl3_hscale;
+  v = exl3_rotate128(v, lane);
+  *reinterpret_cast<float4 *>(j.xh + base) = v;
+}
+
+template <int M, int RATE>
+__global__ void hcp_matvec_batch(const Exl3Job *__restrict__ jobs) {
+  const Exl3Job &j = jobs[blockIdx.z];
+  if (int(blockIdx.x) >= j.nblocks || int(blockIdx.y) >= j.splits)
+    return;
+  int lane = threadIdx.x & 31;
+  int row = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * 32 + lane;
+  exl3_matvec_body<M, RATE>(j.trellis, j.rows, j.cols, j.xh, j.raw, j.per, row,
+                            blockIdx.y);
+}
+
+template <int M>
+__global__ void hcp_output_batch(const Exl3Job *__restrict__ jobs) {
+  const Exl3Job &j = jobs[blockIdx.z];
+  if (int(blockIdx.x) >= j.rows / 128)
+    return;
+  int lane = threadIdx.x;
+  int m = blockIdx.y, row = blockIdx.x * 128 + lane * 4;
+  float4 v{};
+  for (int s = 0; s < j.splits; s++)
+    for (int i = 0; i < 4; ++i)
+      v[i] += j.raw[(size_t(s) * M + m) * j.rows + row + i];
+  v = exl3_rotate128(v, lane);
+  for (int i = 0; i < 4; ++i)
+    v[i] = (v[i] * float(j.svh[row + i])) * exl3_hscale;
+  *reinterpret_cast<float4 *>(j.y + size_t(m) * j.rows + row) = v;
+}
+
+// r[m] = rms(sum_j weight[m][j] * eout[m][j], gain), where job j reads whichever
+// card ran it. The reduction is the one the host path would have used for the
+// same layer, so a dispatched layer is bit identical either way: with every job
+// on the R9700 the host path calls moe_combine (a per-thread double sum folded by
+// a tree), and with a job on the 8060S it brings both result buffers home and
+// calls rms() (one double sum in ascending order). Both are reproduced here.
+__global__ __launch_bounds__(256) void hcp_combine(
+    const float *__restrict__ e0, const float *__restrict__ e1,
+    const int8_t *__restrict__ dev, const float *__restrict__ weight,
+    const float *__restrict__ gain, float *__restrict__ r, int experts,
+    int dim) {
+  const int base = blockIdx.x * experts;
+  float *dst = r + size_t(blockIdx.x) * dim;
+  bool home = false;
+  for (int j = 0; j < experts; j++)
+    home = home || dev[base + j] != 0;
+  double acc = 0;
+  for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+    float s = 0;
+    for (int j = 0; j < experts; j++) {
+      const int job = base + j;
+      const float *src = (dev[job] && e1) ? e1 + size_t(job) * dim
+                                          : e0 + size_t(job) * dim;
+      s += src[i] * weight[job];
+    }
+    dst[i] = s;
+    acc += double(s * s);
+  }
+  __shared__ double sd[256];
+  __shared__ float sinv;
+  if (home) {
+    __syncthreads();
+    if (!threadIdx.x) {
+      // rms() accumulates the float square of each element into a double; a
+      // double square here would round the other way once in a while and give
+      // the layer a different norm when the job ran on the 8060S.
+      double seq = 0;
+      for (int i = 0; i < dim; i++)
+        seq += double(dst[i] * dst[i]);
+      sinv = float(1.0 / sqrt(seq / dim + 1e-5f));
+    }
+  } else {
+    sd[threadIdx.x] = acc;
+    __syncthreads();
+    for (int step = 1; step < 256; step *= 2) {
+      if (!(threadIdx.x & (2 * step - 1)))
+        sd[threadIdx.x] += sd[threadIdx.x + step];
+      __syncthreads();
+    }
+    if (!threadIdx.x)
+      sinv = float(1.0 / sqrt(sd[0] / dim + 1e-5f));
+  }
+  __syncthreads();
+  const float inv = sinv;
+  for (int i = threadIdx.x; i < dim; i += blockDim.x)
+    dst[i] = dst[i] * inv * gain[i];
+}
+
+} // namespace nano

@@ -1,4 +1,6 @@
 #include "gdp_prefill.hpp"
+#include "hcp_kernels.hpp"
+#include "kv_store.hpp"
 #include "long_mqa.hpp"
 #include "prefill.hpp"
 #include <cstring>
@@ -356,6 +358,200 @@ void check_head() {
   check_head_m<4>(weights, xs, norm);
   std::cout << "head screen rows=" << headRows << " cols=" << headCols << "\n";
 }
+// A KV position whose group peak is zero has to be written as zeros. The cache
+// is append-only, so skipping the write would leave the previous request's key
+// in place and the next request would attend over it.
+static void check_kv_store() {
+  // rows is the grid width: the kernel takes one block per row, and the k/v
+  // projections of all rows are contiguous, k first and v after.
+  constexpr int rows = 2, query = 4096, pos = 3, n = pos + 4;
+  const size_t qkv_n = size_t(rows) * (query + 512);
+  Vec qkv(qkv_n, 0.f);
+  Vec kv(size_t(n) * 512, 7.5f);
+  Buffer<float> q(qkv_n), k(size_t(n) * 512);
+  q.put(qkv.data());
+  k.put(kv.data());
+  kv_store<<<rows, 128>>>(q.p, k.p, rows, pos, query, false);
+  HIP(hipGetLastError());
+  auto out = k.get();
+  int bad = 0;
+  for (int r = 0; r < n; r++)
+    for (int i = 0; i < 512; i++) {
+      const float v = out[size_t(r) * 512 + size_t(i)];
+      const bool written = r == pos || r == pos + 1;
+      const bool ok = v == (written ? 0.f : 7.5f);
+      if (!ok && bad < 3)
+        std::cout << "  kv mismatch r=" << r << " i=" << i << " v=" << v
+                  << std::endl;
+      bad += ok ? 0 : 1;
+    }
+  require(bad == 0);
+  // The FP8 path has to write too, and has to quantise a non-zero row. Both
+  // values land exactly on the codebook at the scale the peak picks, so the
+  // round trip is bit exact: 1 / 2^-8 = 256 and -0.5 / 2^-9 = -256.
+  qkv.assign(qkv_n, 0.f);
+  for (int r = 0; r < rows; r++) {
+    for (int i = 0; i < 256; i++)
+      qkv[size_t(rows) * query + size_t(r) * 256 + size_t(i)] = 1.f;
+    for (int i = 0; i < 256; i++)
+      qkv[size_t(rows) * (query + 256) + size_t(r) * 256 + size_t(i)] = -0.5f;
+  }
+  kv.assign(size_t(n) * 512, 7.5f);
+  q.put(qkv.data());
+  k.put(kv.data());
+  kv_store<<<rows, 128>>>(q.p, k.p, rows, pos, query, true);
+  HIP(hipGetLastError());
+  out = k.get();
+  for (int i = 0; i < 512; i++) {
+    const float want = i < 256 ? 1.f : -0.5f;
+    const float got = out[size_t(pos) * 512 + size_t(i)];
+    const float same = out[size_t(pos + 1) * 512 + size_t(i)];
+    if (got != want || got != same)
+      std::cout << "  fp8 i=" << i << " want=" << want << " got=" << got
+                << " next=" << same << std::endl;
+    require(got == want);
+    require(got == same);
+  }
+  std::cout << "kv zero peak writes zeros, fp8 roundtrip exact\n";
+}
+
+// A row whose router input is not finite, and a plan the second card receives
+// with a stale epoch, must both raise that row's fault and leave no weight
+// behind. The host fails the request on these bits instead of emitting a token.
+static void check_hcp_faults() {
+  constexpr int E = 64, A = 2, rows = 4;
+  std::vector<float> proj(static_cast<size_t>(E) * rows, 0.f), bias(static_cast<size_t>(E));
+  for (int i = 0; i < E; i++)
+    bias[size_t(i)] = float(i) / 1000.f;
+  proj[size_t(E) + 3] = std::numeric_limits<float>::quiet_NaN();
+  proj[size_t(2 * E) + 5] = std::numeric_limits<float>::infinity();
+  std::vector<uint8_t> hot(static_cast<size_t>(E), 1);
+  std::vector<int> ids(static_cast<size_t>(rows) * A);
+  std::vector<float> weight(static_cast<size_t>(rows) * A, -1.f);
+  std::vector<int8_t> dev(static_cast<size_t>(rows) * A, 9);
+  std::vector<unsigned> fault(static_cast<size_t>(rows), 0);
+  std::vector<Exl3Job> jobs(static_cast<size_t>(2) * rows * A);
+  std::vector<HcpExpert> tab(static_cast<size_t>(E) * 2);
+  Buffer<float> p(proj.size()), b(bias.size());
+  Buffer<uint8_t> h(hot.size());
+  Buffer<int> i(ids.size());
+  Buffer<float> w(weight.size());
+  Buffer<int8_t> d(dev.size());
+  Buffer<unsigned> f(fault.size());
+  Buffer<Exl3Job> j(jobs.size());
+  Buffer<HcpExpert> t(tab.size());
+  p.put(proj.data());
+  b.put(bias.data());
+  h.put(hot.data());
+  w.put(weight.data());
+  d.put(dev.data());
+  f.put(fault.data());
+  t.put(tab.data());
+  HcpGroup g{t.p, b.p, h.p};
+  // A reference parameter is passed as an address, not copied, so the group
+  // has to live on the device.
+  Buffer<HcpGroup> gd(1);
+  gd.put(&g);
+  HcpPlan plan{};
+  plan.tab = t.p;
+  plan.dev = d.p;
+  plan.jobs = j.p;
+  plan.per_row = 1;
+  plan.m = 1;
+  plan.dsel = -1;  // nothing is owned, so no descriptor is read
+  plan.epoch = 7;
+  plan.layer = 11;
+  HcpMailbox *mbox = nullptr;
+  hcp_route<E, A><<<rows, E>>>(*gd.p, p.p, plan, i.p, w.p, d.p, 0, rows, 1,
+                              nullptr, 0, plan.epoch, plan.layer, f.p, mbox,
+                              0);
+  HIP(hipGetLastError());
+  const auto got = f.get();
+  const auto wt = w.get();
+  require(got[0] == 0 && got[3] == 0);
+  // The NaN row also fails the weight-sum check, so the bit to require is the
+  // one that says the input was rejected, not the exact word.
+  require((got[1] & unsigned(hcp::fault_non_finite)) != 0);
+  require((got[2] & unsigned(hcp::fault_non_finite)) != 0);
+
+  for (int m = 0; m < rows; m++)
+    for (int a = 0; a < A; a++) {
+      const float v = wt[size_t(m) * A + a];
+      require((m == 1 || m == 2) ? v == 0.f : v > 0.f);
+    }
+  // A mailbox record the consumer accepts, then the same record one epoch
+  // later: the second card must run nothing and fault every row, because a
+  // record from the previous layer is not this layer's plan.
+  HcpMailbox rec{};
+  rec.epoch = plan.epoch;
+  rec.tag = hcp::tag_magic ^ plan.epoch;
+  rec.layer = plan.layer;
+  rec.rows = rows;
+  rec.per_row = hcp::max_top;
+  for (int i = 0; i < rows * hcp::max_top; i++) {
+    rec.ids[i] = i % E;
+    rec.mask[i] = int8_t(i & 1);
+  }
+  rec.valid = 1;
+  require(hcp::mailbox_ok(rec, plan.epoch, plan.layer, rows, hcp::max_top, E));
+  std::vector<unsigned> again(static_cast<size_t>(rows), 0);
+  f.put(again.data());
+  std::vector<Exl3Job> jobs2(static_cast<size_t>(2) * rows * hcp::max_top);
+  Buffer<Exl3Job> j2(jobs2.size());
+  HcpPlan same = plan;
+  same.jobs = j2.p;
+  same.per_row = hcp::max_top;
+  Buffer<HcpMailbox> mbd(1);
+  mbd.put(&rec);
+  hcp_plan_from<hcp::max_top><<<1, 64>>>(*mbd.p, same, rows, -1, f.p, E);
+  HIP(hipGetLastError());
+  for (unsigned v : f.get())
+    require(v == 0);
+  f.put(again.data());
+  HcpPlan stale = same;
+  stale.epoch = plan.epoch + 1;
+  hcp_plan_from<hcp::max_top><<<1, 64>>>(*mbd.p, stale, rows, -1, f.p, E);
+  HIP(hipGetLastError());
+  for (unsigned v : f.get())
+    require(v == unsigned(hcp::fault_peer_plan));
+  std::cout << "hcp row faults isolate a bad row, stale mailbox rejected\n";
+}
+
+// The HCP router's sigmoid is the host reference's sigmoid, evaluated on the
+// device. The dispatched plan publishes this weight, so the two have to agree
+// bit for bit or a top-A order can differ near a tie.
+__global__ void hcp_sigmoid_probe(const float *x, float *y, int n) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n)
+    y[i] = nano::hcp_sigmoid(x[i]);
+}
+
+static void check_hcp_sigmoid() {
+  constexpr int n = 1 << 18;
+  std::vector<float> xs(static_cast<size_t>(n));
+  for (int i = 0; i < n; i++)
+    xs[size_t(i)] = -20.f + 40.f * float(i) / float(n - 1);
+  // The audit's counterexample, where the float exp and the double exp rounded
+  // apart, and the values where a last bit decides a top-A tie.
+  xs[0] = -0x1.697532p+1;
+  xs[1] = 0.f;
+  xs[2] = -0.f;
+  xs[3] = 1.f;
+  Buffer<float> x(static_cast<size_t>(n)), y(static_cast<size_t>(n));
+  x.put(xs.data());
+  hcp_sigmoid_probe<<<(n + 255) / 256, 256>>>(x.p, y.p, n);
+  HIP(hipGetLastError());
+  const auto ys = y.get();
+  int bad = 0;
+  for (int i = 0; i < n; i++)
+    bad += std::bit_cast<unsigned>(nano::sigmoid(xs[size_t(i)])) ==
+                   std::bit_cast<unsigned>(ys[size_t(i)])
+               ? 0
+               : 1;
+  std::cout << "hcp sigmoid device vs host: " << bad << "/" << n << " differ\n";
+  require(bad == 0);
+}
+
 int main() {
   int count;
   HIP(hipGetDeviceCount(&count));
@@ -370,6 +566,9 @@ int main() {
       std::cout << "wmma exact=1024\n";
     }
     check_sparse();
+    check_kv_store();
+    check_hcp_faults();
+    check_hcp_sigmoid();
     check_head();
     Buffer<BF> w(256);
     Buffer<byte> packed(256);

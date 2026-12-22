@@ -29,6 +29,7 @@
 // Embeddings and the LM head use Int8W32 instead: symmetric int8 with one F16
 // scale per 32 contiguous weights.
 #include "reference.hpp"
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -56,6 +57,17 @@ inline bool exl3_rate_ok(int rate) {
 inline int exl3_units(int rate) { return rate * 8; }
 inline int exl3_words(int rate) { return rate * 4; }
 inline size_t exl3_tile_bytes(int rate) { return size_t(rate) * 16; }
+
+// The k-split count of one EXL3 pass, i.e. how many partial reductions a row is
+// cut into. It depends on the matrix's row count only and never on the batch
+// width: a reduction order that changes with M makes the same token reach a
+// different rounding step in Plain decode (M=1), a Verify block (M=4) and a
+// prefill chunk (M=8), and the three stop agreeing token by token. One rule for
+// every M keeps the paths bit identical; the count is the one a single decode
+// row already needed to fill the card.
+inline int exl3_splits(int rows) {
+  return std::clamp(32768 / (rows > 0 ? rows : 1), 1, 64);
+}
 
 inline _Float16 exl3_half(uint16_t bits) { return std::bit_cast<_Float16>(bits); }
 inline uint16_t exl3_bits(_Float16 v) { return std::bit_cast<uint16_t>(v); }
