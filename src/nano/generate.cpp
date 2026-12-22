@@ -827,6 +827,14 @@ static int exl3_generate(const std::string &dir, int count,
       auto prefill = elapsed(begin);
       std::vector<int> out{next};
       auto decoding = Clock::now();
+      // UKA_ITL records the per-token interval of the decode, which a mean
+      // decode_tps hides: a step that commits four rows is one interval but
+      // four tokens, so each step is divided by the rows it committed. Off by
+      // default, and it only prints.
+      const bool want_itl = std::getenv("UKA_ITL") != nullptr;
+      std::vector<double> itl;
+      auto last_step = Clock::now();
+      size_t last_rows = out.size();
       while (int(out.size()) < count &&
              (fixed || repeat || out.back() != Tekken::eos)) {
         bool draft_rows = mtp && count - int(out.size()) >= 4 &&
@@ -836,6 +844,16 @@ static int exl3_generate(const std::string &dir, int count,
         else {
           out.push_back(model.forward<1>({out.back()}, true)[0]);
           ++model.plain;
+        }
+        if (want_itl) {
+          auto now = Clock::now();
+          const double ms =
+              std::chrono::duration<double, std::milli>(now - last_step).count();
+          const size_t rows = out.size() - last_rows;
+          for (size_t r = 0; r < rows; r++)
+            itl.push_back(ms / double(rows));
+          last_step = now;
+          last_rows = out.size();
         }
       }
       auto decode = elapsed(decoding);
@@ -851,6 +869,15 @@ static int exl3_generate(const std::string &dir, int count,
                   << model.accepted_by_depth[2]
                   << " rounds=" << model.rounds
                   << " plain_steps=" << model.plain;
+      if (want_itl && !itl.empty()) {
+        std::vector<double> s_itl = itl;
+        std::sort(s_itl.begin(), s_itl.end());
+        auto q = [&](double f) {
+          return s_itl[std::min(s_itl.size() - 1, size_t(f * s_itl.size()))];
+        };
+        std::cout << " itl_ms=" << q(0.50) << '/' << q(0.95) << '/' << q(0.99)
+                  << " itl_n=" << s_itl.size();
+      }
       std::cout << " visible_tokens=" << (end - out.begin())
                 << " finish=" << (end == out.end() ? "length" : "eos");
       if (hcp_mode != hcp::Mode::Off)
@@ -1167,6 +1194,14 @@ int main(int argc, char **argv) try {
       auto prefill = elapsed(begin);
       std::vector<int> out{next};
       auto decoding = Clock::now();
+      // UKA_ITL records the per-token interval of the decode, which a mean
+      // decode_tps hides: a step that commits four rows is one interval but
+      // four tokens, so each step is divided by the rows it committed. Off by
+      // default, and it only prints.
+      const bool want_itl = std::getenv("UKA_ITL") != nullptr;
+      std::vector<double> itl;
+      auto last_step = Clock::now();
+      size_t last_rows = out.size();
       // Drafts only pay off while the recent rounds still commit rows, so
       // --mtp-auto follows the measured rate instead of a fixed choice.
       int speculative = 0, plain = 0;
@@ -1181,6 +1216,16 @@ int main(int argc, char **argv) try {
           out.push_back(model.forward<1>({out.back()})[0]);
           ++plain;
         }
+        if (want_itl) {
+          auto now = Clock::now();
+          const double ms =
+              std::chrono::duration<double, std::milli>(now - last_step).count();
+          const size_t rows = out.size() - last_rows;
+          for (size_t r = 0; r < rows; r++)
+            itl.push_back(ms / double(rows));
+          last_step = now;
+          last_rows = out.size();
+        }
       }
       auto decode = elapsed(decoding);
       auto end = std::find(out.begin(), out.end(), Tekken::eos);
@@ -1194,6 +1239,15 @@ int main(int argc, char **argv) try {
                   << model.accepted_by_depth[1] << ','
                   << model.accepted_by_depth[2] << " rounds=" << speculative
                   << " plain_steps=" << plain;
+      if (want_itl && !itl.empty()) {
+        std::vector<double> s_itl = itl;
+        std::sort(s_itl.begin(), s_itl.end());
+        auto q = [&](double f) {
+          return s_itl[std::min(s_itl.size() - 1, size_t(f * s_itl.size()))];
+        };
+        std::cout << " itl_ms=" << q(0.50) << '/' << q(0.95) << '/' << q(0.99)
+                  << " itl_n=" << s_itl.size();
+      }
       if (record.size()) {
         // The recorded stream is only useful if the hottest experts of each
         // layer can carry most of the accesses, so report that share.

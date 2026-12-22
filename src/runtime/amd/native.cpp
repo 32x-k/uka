@@ -286,6 +286,109 @@ public:
   }
 };
 
+// Diagnostic-only: the process doorbell page as a KFD BO that the GPU can
+// write. KFD exposes this with KFD_IOC_ALLOC_MEM_FLAGS_DOORBELL (the size must
+// equal kfd_doorbell_process_slice, 8192 bytes on current kernels) and maps it
+// into a GPU VM like any other BO. libhsakmt uses the same path in
+// map_doorbell_dgpu().
+struct GpuDoorbell {
+  std::shared_ptr<detail::DeviceImpl> device;
+  uint32_t queue = 0;
+  uint64_t va = 0, handle = 0, mmap_offset = 0;
+  size_t length = 0;
+  void *cpu = nullptr;
+  bool allocated = false, mapped = false, cpu_from_bo = false;
+
+  GpuDoorbell(std::shared_ptr<detail::DeviceImpl> owner, uint32_t queue_id,
+              uint64_t kfd_doorbell_offset)
+      : device(std::move(owner)), queue(queue_id) {
+    // KFD rounds up 8 bytes * KFD_MAX_NUM_OF_QUEUES_PER_PROCESS (1024) to a
+    // page, and MES uses the same 1024 * 8 slice. Older kernels used 512
+    // queues, so fall back to 4096 only when the size check rejects 8192.
+    for (const size_t candidate : {size_t(8192), size_t(4096)}) {
+      void *reservation = mmap(nullptr, candidate, PROT_NONE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      check(reservation != MAP_FAILED, "reserve doorbell VA");
+      kfd_ioctl_alloc_memory_of_gpu_args args{};
+      args.va_addr = uint64_t(reservation);
+      args.size = candidate;
+      args.gpu_id = device->info.gpu;
+      args.flags = KFD_IOC_ALLOC_MEM_FLAGS_DOORBELL |
+                   KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE |
+                   KFD_IOC_ALLOC_MEM_FLAGS_COHERENT;
+      if (ioctl(device->kfd.fd, AMDKFD_IOC_ALLOC_MEMORY_OF_GPU, &args)) {
+        const int error = errno;
+        munmap(reservation, candidate);
+        if (error == EINVAL)
+          continue;
+        throw std::system_error(error, std::generic_category(),
+                                "allocate GPU-visible doorbell");
+      }
+      va = uint64_t(reservation);
+      handle = args.handle;
+      mmap_offset = args.mmap_offset;
+      length = candidate;
+      allocated = true;
+      break;
+    }
+    if (!allocated)
+      throw std::runtime_error(
+          "doorbell slice size rejected (tried 8192 and 4096)");
+    try {
+      const std::array<uint32_t, 1> gpus{device->info.gpu};
+      kfd_ioctl_map_memory_to_gpu_args mapping{handle,
+                                               uint64_t(gpus.data()), 1, 0};
+      if (ioctl(device->kfd.fd, AMDKFD_IOC_MAP_MEMORY_TO_GPU, &mapping) ||
+          mapping.n_success != 1)
+        throw std::system_error(errno, std::generic_category(),
+                                "map GPU-visible doorbell");
+      mapped = true;
+      device->log(Action::map, va, device->info.gpu, queue, 0);
+      // The BO is GPU-only. create_sg_table() fills sg_dma_address but not a
+      // struct page, so mapping its GEM mmap_offset on the render node faults
+      // with SIGBUS on first touch. libhsakmt maps the same doorbell page
+      // through /dev/kfd for host access; do the same here. The BO's
+      // mmap_offset is kept for the record, not for a CPU mapping.
+      const uint64_t within = kfd_doorbell_offset % length;
+      void *by_kfd = mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_SHARED,
+                          device->kfd.fd, kfd_doorbell_offset - within);
+      if (by_kfd != MAP_FAILED)
+        cpu = by_kfd;
+    } catch (...) {
+      release();
+      throw;
+    }
+  }
+  ~GpuDoorbell() { release(); }
+  GpuDoorbell(const GpuDoorbell &) = delete;
+  GpuDoorbell &operator=(const GpuDoorbell &) = delete;
+  void release() {
+    if (cpu) {
+      munmap(cpu, length);
+      cpu = nullptr;
+    }
+    if (mapped) {
+      const std::array<uint32_t, 1> gpus{device->info.gpu};
+      kfd_ioctl_unmap_memory_from_gpu_args args{handle,
+                                                uint64_t(gpus.data()), 1, 0};
+      if (ioctl(device->kfd.fd, AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU, &args) ||
+          args.n_success != 1)
+        std::terminate();
+      mapped = false;
+    }
+    if (allocated) {
+      kfd_ioctl_free_memory_of_gpu_args args{handle};
+      if (ioctl(device->kfd.fd, AMDKFD_IOC_FREE_MEMORY_OF_GPU, &args))
+        std::terminate();
+      allocated = false;
+    }
+    if (va) {
+      munmap(reinterpret_cast<void *>(va), length);
+      va = 0;
+    }
+  }
+};
+
 } // namespace
 
 struct detail::AllocationImpl {
@@ -553,6 +656,8 @@ struct NativeQueue::Impl {
   std::vector<Slot> slots;
   std::unique_ptr<ExceptionEvent> fault, hardware;
   std::optional<DoorbellMapping> doorbell;
+  std::optional<GpuDoorbell> gpu_doorbell;
+  uint64_t doorbell_mmap_offset = 0, doorbell_offset = 0;
   std::optional<QueueHandle> queue;
   uint64_t write = 0, completed = 0, next_fence = 0, submitted_count = 0,
       ring_wait_count = 0, slot_wait_count = 0, host_wait_count = 0,
@@ -630,6 +735,8 @@ struct NativeQueue::Impl {
     hardware = std::make_unique<ExceptionEvent>(device, queue->id,
                                                 KFD_IOC_EVENT_HW_EXCEPTION);
     doorbell.emplace(device->kfd.fd, args.doorbell_offset);
+    doorbell_mmap_offset = args.doorbell_offset;
+    doorbell_offset = args.doorbell_offset % 8192;
   }
   volatile uint32_t &read_pointer() const {
     return *reinterpret_cast<volatile uint32_t *>(timeline->control.va + 128);
@@ -1180,6 +1287,62 @@ QueueStats NativeQueue::stats() const {
   impl->update_completed();
   return impl->snapshot();
 }
+RingProbeView NativeQueue::probe_ring() const {
+  RingProbeView view;
+  view.ring_va = impl->ring->va;
+  view.wptr_va = impl->timeline->control.va + 56;
+  view.rptr_va = impl->timeline->control.va + 128;
+  view.fence_va = impl->fence_address();
+  view.write = impl->write;
+  view.host = reinterpret_cast<const uint32_t *>(impl->ring->cpu().data());
+  view.ring_dwords = impl->ring_dwords;
+  view.publication_dwords = impl->publication_dwords;
+  view.gpu = impl->device->info.gpu;
+  view.arch = impl->device->info.arch;
+  view.queue = impl->queue->id;
+  return view;
+}
+uint64_t NativeQueue::probe_control_wptr() {
+  return impl->write_pointer();
+}
+uint64_t NativeQueue::probe_code_entry(const KernelImage &kernel) {
+  return impl->code_for(kernel).memory->va + kernel.entry;
+}
+uint64_t NativeQueue::probe_ring_doorbell() {
+  if (!impl->doorbell)
+    throw std::runtime_error("queue has no doorbell mapping");
+  const uint64_t position = impl->write_pointer();
+  impl->doorbell->ring(position);
+  return position;
+}
+uint64_t NativeQueue::probe_gpu_doorbell() {
+  if (!impl->gpu_doorbell)
+    impl->gpu_doorbell.emplace(impl->device, impl->queue->id,
+                               impl->doorbell_mmap_offset);
+  return impl->gpu_doorbell->va;
+}
+uint64_t NativeQueue::probe_doorbell_offset() const {
+  return impl->doorbell_offset;
+}
+uint64_t NativeQueue::probe_doorbell_mmap_offset() const {
+  return impl->gpu_doorbell ? impl->gpu_doorbell->mmap_offset : 0;
+}
+bool NativeQueue::probe_doorbell_cpu_from_bo() const {
+  return impl->gpu_doorbell && impl->gpu_doorbell->cpu_from_bo;
+}
+bool NativeQueue::probe_ring_gpu_doorbell(uint64_t value) {
+  if (!impl->gpu_doorbell || !impl->gpu_doorbell->cpu)
+    return false;
+  *reinterpret_cast<volatile uint64_t *>(
+      uint64_t(impl->gpu_doorbell->cpu) + impl->doorbell_offset) = value;
+  return true;
+}
+void NativeQueue::probe_reserve_fence(uint64_t fence) {
+  if (fence > impl->next_fence)
+    impl->next_fence = fence;
+}
+void NativeQueue::probe_poll_exceptions() { impl->poll_exceptions(); }
+void NativeQueue::probe_sync_write() { impl->write = impl->write_pointer(); }
 uint64_t NativeQueue::last_submitted() const { return impl->next_fence; }
 
 struct NativeSdmaQueue::Impl {

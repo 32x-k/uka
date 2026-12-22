@@ -33,3 +33,11 @@
 - CPU test lanes (run from the configured CMake build directory):
   - `ctest -L cpu-fast --output-on-failure -j4`
   - `ctest -L cpu-integration --output-on-failure -j4`
+
+## 5. Rules for Concluding "Unsupported / Impossible / No API"
+Before concluding that a capability is unsupported, impossible, or lacks a public API:
+1. Explicitly separate **"not implemented in our current code"** from **"impossible by hardware/OS mechanism"**.
+2. Record the exact headers, kernel sources, and official runtime locations inspected, along with the search terms used.
+3. Search for existing implementations that achieve the same capability (e.g., `libhsakmt`, ROCm, Linux kernel); if one exists, explain why it cannot be used in our environment—otherwise mark it **"unverified"** rather than **"unsupported"**.
+4. Verify that every measured value directly supports the conclusion; never cite metrics from an unrelated mechanism (e.g., DRM userqueue `userq_ip_mask` for a KFD queue).
+5. Any conclusion requiring kernel changes or a system reboot must be counter-checked by a separate reviewer before being finalized.

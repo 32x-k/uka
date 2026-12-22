@@ -96,6 +96,23 @@ struct QueueTimeout final : std::runtime_error {
   QueueTimeout(uint64_t fence, uint64_t completed, uint64_t write_pointer,
                uint64_t read_pointer);
 };
+// Diagnostic-only view of one compute queue, for the R2 capability probe. The
+// serving path never calls it: it exists so a probe can build and publish a
+// command from the device and establish whether the host doorbell write is the
+// only remaining step of a GPU-initiated launch.
+struct RingProbeView {
+  uint64_t ring_va = 0;
+  uint64_t wptr_va = 0;
+  uint64_t rptr_va = 0;
+  uint64_t fence_va = 0;
+  uint64_t write = 0;
+  const uint32_t *host = nullptr; // CPU mapping of the ring
+  uint32_t ring_dwords = 0;
+  uint32_t publication_dwords = 0;
+  uint32_t gpu = 0;
+  uint32_t arch = 0;
+  uint32_t queue = 0;
+};
 class NativeQueue {
 public:
   static constexpr uint32_t default_ring_dwords = 16384;
@@ -155,6 +172,42 @@ public:
   QueueStats stats() const;
   uint64_t poll_completed();
   uint64_t last_submitted() const;
+  // Diagnostic-only, see RingProbeView.
+  RingProbeView probe_ring() const;
+  // The write pointer as the control page currently holds it. After a
+  // device-authored publication this is ahead of the host's own counter.
+  uint64_t probe_control_wptr();
+  // Ring the doorbell with probe_control_wptr(). Returns the value written.
+  uint64_t probe_ring_doorbell();
+  // Diagnostic-only: allocate the process doorbell page as a KFD BO with
+  // KFD_IOC_ALLOC_MEM_FLAGS_DOORBELL and map it into this queue's GPU VM.
+  // Returns the GPU VA of the page base; add probe_doorbell_offset() for this
+  // queue's doorbell. The allocation is owned by the queue and freed with it.
+  uint64_t probe_gpu_doorbell();
+  // This queue's offset within the process doorbell page.
+  uint64_t probe_doorbell_offset() const;
+  // The BO's mmap offset and whether the CPU mapping came from the BO. Current
+  // kernels map doorbell BOs as sg tables without a struct page, so this is
+  // false and the CPU mapping comes from /dev/kfd. Diagnostic only.
+  uint64_t probe_doorbell_mmap_offset() const;
+  bool probe_doorbell_cpu_from_bo() const;
+  // Write the doorbell through the process doorbell page mapping. The GPU sees
+  // the same page through the BO; the host sees it through /dev/kfd because
+  // the BO's GEM mmap is not CPU-faultable. Returns false when no CPU mapping
+  // exists.
+  bool probe_ring_gpu_doorbell(uint64_t value);
+  // Reserve a completion-fence number for a packet the device publishes. The
+  // next host submission starts after it, so a device-authored signal does not
+  // collide with the queue's ordinary fence sequence.
+  void probe_reserve_fence(uint64_t fence);
+  // Poll the queue's memory and hardware exception events. Throws on a fault.
+  void probe_poll_exceptions();
+  // Adopt the control write pointer as the host publication position after a
+  // device-authored packet advanced it. Diagnostic only.
+  void probe_sync_write();
+  // Load a kernel image into this queue's VM and return its entry address, so a
+  // device-authored packet can name a kernel the host never launched.
+  uint64_t probe_code_entry(const KernelImage &kernel);
 
 private:
   struct Impl;

@@ -1,0 +1,678 @@
+// Inspired by Shelf's GPU-MCU (kusuriya-labs)
+#pragma once
+
+// R1/U1: cost-based execution-plan specialization.
+//
+// The plan cache in hcp_autotune.hpp keys on the workload only. This header
+// answers a different question: given the quantization format, the context
+// length, where the weights and the state actually live, and the directional
+// cost of moving a partial result between those devices, which plan should be
+// built in the first place?
+//
+// The engine is host-only (no HIP, no KFD, no allocation), deterministic, and
+// fail-closed: a candidate that cannot be shown to be feasible is rejected with
+// a reason instead of being selected, and an empty survivor set yields the
+// caller's existing baseline plan rather than an invented one.
+//
+// Costs are a bandwidth-bound first-order model: the decode path on an
+// A7B-class MoE is bandwidth bound, not FLOP bound. Coefficients are nominal
+// and overridable through Costs; PlanSelection::margin reports how far ahead
+// the winner is, so a caller can tell a robust choice from a fragile one.
+
+#include "hcp_autotune.hpp"
+#include "hcp_plan.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <string_view>
+#include <vector>
+
+namespace nano::hcp {
+namespace specialize {
+
+inline constexpr size_t npos = std::numeric_limits<size_t>::max();
+inline constexpr size_t max_layers = 512;
+
+enum class QuantFormat : uint8_t { Mxfp4, Exl3Int8, GlimmerInt4 };
+
+struct QuantProfile {
+  QuantFormat format;
+  double weight_bits;        // effective bits per weight, scales included
+  double decode_efficiency;  // fraction of peak bandwidth a decode kernel keeps
+  double prefill_efficiency;
+  uint64_t workspace_per_row; // activation scratch, bytes
+};
+
+// Nominal values. weight_bits counts the scale/zero-point overhead of each
+// format, which is what decides whether a layer fits in the small GPU.
+constexpr QuantProfile quant_profile(QuantFormat format) {
+  switch (format) {
+  case QuantFormat::Mxfp4:
+    return {format, 4.25, 0.58, 0.78, 64u << 10};
+  case QuantFormat::Exl3Int8:
+    return {format, 8.50, 0.54, 0.74, 128u << 10};
+  case QuantFormat::GlimmerInt4:
+    return {format, 4.50, 0.56, 0.76, 96u << 10};
+  }
+  return {QuantFormat::Exl3Int8, 8.50, 0.54, 0.74, 128u << 10};
+}
+
+inline constexpr QuantFormat quant_of(Model model) {
+  switch (model) {
+  case Model::MXFP4:
+    return QuantFormat::Mxfp4;
+  case Model::Exl3Int8:
+    return QuantFormat::Exl3Int8;
+  case Model::Glimmer:
+    return QuantFormat::GlimmerInt4;
+  }
+  return QuantFormat::Exl3Int8;
+}
+
+enum class PlanPhase : uint8_t { Decode, Verify, Prefill };
+
+inline constexpr PlanPhase plan_phase(Workload workload) {
+  switch (workload) {
+  case Workload::Prefill:
+    return PlanPhase::Prefill;
+  case Workload::Mtp:
+    return PlanPhase::Verify;
+  default:
+    return PlanPhase::Decode;
+  }
+}
+
+enum class LinkKind : uint8_t { None, Xgmi, Pcie, Host };
+
+// One heterogeneous device as it actually presents itself to the planner.
+struct DeviceProfile {
+  uint32_t arch = 0;
+  double bandwidth_gbps = 0;   // 1 GB/s == 1 byte/ns
+  uint64_t usable_bytes = 0;   // capacity available to this process
+  bool device_publish = false; // GPU can publish the next command (R2)
+  bool quiesce = false;        // control loop can be suspended (U4)
+  uint32_t queues = 0;
+};
+
+struct LinkProfile {
+  LinkKind kind = LinkKind::None;
+  double latency_ns = 0;
+  double bandwidth_gbps = 0;
+};
+
+// Per-layer demand. weight_bytes is the whole layer; hot_bytes is the part that
+// stays resident on the layer's device (MoE hot set) and the remainder is
+// streamed from cold_device when the router selects a cold expert.
+struct LayerDemand {
+  Layer layer = Layer::Dense;
+  uint64_t weight_bytes = 0;
+  uint64_t hot_bytes = 0;
+  uint64_t kv_bytes_per_token = 0;
+  uint32_t experts = 0;
+  uint32_t active_experts = 0;
+  uint64_t activation_bytes = 0;
+};
+
+struct Costs {
+  double launch_ns = 4500;             // host-submitted kernel dispatch
+  double sync_ns = 1800;               // cross-device handoff bookkeeping
+  double expert_ns = 900;              // router + gather latency per active expert
+  double chunk_tokens = 2048;          // prefill chunk size
+  double host_stage_efficiency = 0.35; // host staging fraction of link bandwidth
+  double joule_per_byte = 0.0;         // 0 disables the energy term (U5)
+  double energy_weight = 0.0;          // ns per joule, 0 keeps selection latency-only
+  double async_overlap = 0.75;         // fraction of a transfer hidden by U3
+  double publish_launch_scale = 0.85;  // device-side launch cost (U2)
+  double elastic_launch_scale = 0.90;  // wave packing gain (U6)
+};
+
+enum Feature : uint32_t {
+  NoFeature = 0,
+  AsyncPipeline = 1u << 0,   // U3
+  DevicePublish = 1u << 1,   // U2
+  QuiesceControl = 1u << 2,  // U4
+  EnergyAware = 1u << 3,     // U5
+  ElasticOccupancy = 1u << 4 // U6
+};
+
+constexpr std::string_view feature_name(uint32_t feature) {
+  switch (feature) {
+  case NoFeature: return "baseline";
+  case AsyncPipeline: return "u3-async";
+  case DevicePublish: return "u2-publish";
+  case QuiesceControl: return "u4-quiesce";
+  case EnergyAware: return "u5-energy";
+  case ElasticOccupancy: return "u6-elastic";
+  }
+  return "unknown";
+}
+
+enum class RejectReason : uint8_t {
+  None,
+  UnsupportedModel,
+  EmptyGraph,
+  NonFiniteCost,
+  InfeasibleVram,
+  FeatureUnsupported,
+  InvalidPlan,
+  NoCandidate
+};
+
+constexpr std::string_view describe(RejectReason reason) {
+  switch (reason) {
+  case RejectReason::None: return "none";
+  case RejectReason::UnsupportedModel: return "unsupported-model";
+  case RejectReason::EmptyGraph: return "empty-graph";
+  case RejectReason::NonFiniteCost: return "non-finite-cost";
+  case RejectReason::InfeasibleVram: return "infeasible-vram";
+  case RejectReason::FeatureUnsupported: return "feature-unsupported";
+  case RejectReason::InvalidPlan: return "invalid-plan";
+  case RejectReason::NoCandidate: return "no-candidate";
+  }
+  return "unknown";
+}
+
+struct Estimate {
+  double ns = 0; // end-to-end for the request
+  double joules = 0;
+  uint64_t vram[3] = {};
+  uint64_t host_bytes = 0;
+  uint64_t comm_bytes = 0;
+  bool finite = true;
+};
+
+struct Request {
+  Model model = Model::Exl3Int8;
+  Workload workload = Workload::Plain;
+  int rows = 1;
+  uint32_t ctx = 8192;
+  uint32_t output = 256;
+  uint32_t mtp_depth = 0;
+  double acceptance = 0;
+  std::vector<LayerDemand> layers;
+  std::array<DeviceProfile, 3> devices{}; // indexed by Device
+  std::array<std::array<LinkProfile, 3>, 3> links{};
+  Costs costs{};
+  uint64_t reserve_bytes = 1536ull << 20;
+  ExecutionPlan baseline{}; // returned unchanged when nothing survives
+};
+
+struct Candidate {
+  std::string_view name;
+  std::string_view feature;
+  std::vector<Device> layer_device;
+  std::vector<Device> cold_device;
+  uint32_t features = NoFeature;
+  Estimate est{};
+  std::optional<RejectReason> rejection;
+  ExecutionPlan plan{};
+  uint32_t devices_used = 0;
+};
+
+// A validity signature: when any of these change the cached plan must be
+// rebuilt. Link and load classes are deliberately absent, because they only
+// re-rank candidates that remain valid.
+struct Signature {
+  Model model = Model::MXFP4;
+  QuantFormat quant = QuantFormat::Mxfp4;
+  uint32_t arch_bits = 0;
+  PlanPhase phase = PlanPhase::Decode;
+  uint32_t rows = 0;
+  uint32_t ctx_class = 0;
+  uint32_t layers = 0;
+  uint64_t residency = 0;
+  bool operator==(const Signature &) const = default;
+};
+
+struct PerfKey {
+  Signature validity{};
+  uint32_t link_class = 0;
+  uint32_t load_class = 0;
+  bool operator==(const PerfKey &) const = default;
+};
+
+struct PlanSelection {
+  bool ok = false;
+  RejectReason failure = RejectReason::None;
+  Signature signature{};
+  PerfKey key{};
+  std::vector<Candidate> candidates;
+  size_t chosen = npos;
+  double margin = 0; // (runner-up - winner) / winner
+  ExecutionPlan fallback{};
+
+  bool using_fallback() const { return !ok || chosen == npos; }
+  const Candidate *selected() const {
+    return using_fallback() ? nullptr : &candidates[chosen];
+  }
+};
+
+namespace impl {
+
+constexpr uint32_t ctx_class(uint32_t ctx) {
+  if (ctx <= 8192) return 8192;
+  if (ctx <= 16384) return 16384;
+  if (ctx <= 32768) return 32768;
+  if (ctx <= 65536) return 65536;
+  return 131072;
+}
+
+constexpr uint64_t fnv1a(uint64_t hash, uint64_t value) {
+  for (int shift = 0; shift < 64; shift += 8) {
+    hash ^= (value >> shift) & 0xffu;
+    hash *= 0x100000001b3ull;
+  }
+  return hash;
+}
+
+inline uint64_t residency_hash(const std::vector<Device> &layers,
+                               const std::vector<Device> &cold) {
+  uint64_t hash = 0xcbf29ce484222325ull;
+  for (size_t i = 0; i < layers.size(); ++i) {
+    hash = fnv1a(hash, uint64_t(layers[i]) * 8u + uint64_t(cold[i]));
+    hash = fnv1a(hash, i);
+  }
+  return hash;
+}
+
+inline uint32_t link_class(const Request &request) {
+  // Only device-to-device paths: a host staging link is a fallback, not the
+  // fabric the placement decision is about.
+  double lowest = std::numeric_limits<double>::max();
+  for (size_t a = 0; a < 2; ++a)
+    for (size_t b = 0; b < 2; ++b)
+      if (a != b && request.links[a][b].kind != LinkKind::None &&
+          request.links[a][b].kind != LinkKind::Host &&
+          request.links[a][b].bandwidth_gbps > 0)
+        lowest = std::min(lowest, request.links[a][b].bandwidth_gbps);
+  if (lowest == std::numeric_limits<double>::max())
+    return 0;
+  // 8 buckets of 32 GB/s, saturating; enough to notice a link change without
+  // re-keying on every measurement noise sample.
+  return std::min<uint32_t>(7, uint32_t(lowest / 32.0));
+}
+
+inline double link_bytes_per_ns(const LinkProfile &link, double staging) {
+  if (link.kind == LinkKind::None || link.bandwidth_gbps <= 0)
+    return 0;
+  return link.bandwidth_gbps * (link.kind == LinkKind::Host ? staging : 1.0);
+}
+
+// Per-layer cost in nanoseconds for one request phase.
+struct LayerCost {
+  double compute_ns = 0;
+  double transfer_ns = 0;
+  uint64_t transfer_bytes = 0;
+  uint64_t resident_bytes = 0;
+  uint64_t state_bytes = 0;
+};
+
+inline LayerCost layer_cost(const Request &request, const QuantProfile &quant,
+                            size_t index, Device device, Device cold,
+                            PlanPhase phase) {
+  const auto &demand = request.layers[index];
+  const auto &profile = request.devices[size_t(device)];
+  LayerCost cost;
+  const double bandwidth = profile.bandwidth_gbps;
+  const bool prefill = phase == PlanPhase::Prefill;
+  const double efficiency = prefill ? quant.prefill_efficiency
+                                    : quant.decode_efficiency;
+  const uint64_t hot = std::min(demand.hot_bytes, demand.weight_bytes);
+  const uint64_t resident = cold == device ? demand.weight_bytes : hot;
+  const uint64_t cold_bytes = demand.weight_bytes - resident;
+  cost.resident_bytes = resident;
+  cost.state_bytes = demand.kv_bytes_per_token * request.ctx;
+
+  // Tokens that touch the weights in one step. Plain/MTP reuse the same weight
+  // stream across rows; prefill re-streams it once per chunk.
+  double weight_streams = 1;
+  double state_multiplier = double(request.rows);
+  if (prefill) {
+    const double chunks = std::ceil(
+        double(request.ctx) / std::max(1.0, request.costs.chunk_tokens));
+    weight_streams = chunks;
+    state_multiplier = 1; // KV is written once per prompt token
+  }
+  const double bytes = double(resident) * weight_streams +
+                       double(cost.state_bytes) * state_multiplier +
+                       double(demand.activation_bytes) * state_multiplier;
+  cost.compute_ns =
+      request.costs.launch_ns +
+      (bandwidth > 0 ? bytes / (bandwidth * efficiency)
+                     : std::numeric_limits<double>::infinity());
+  if (!prefill && demand.active_experts)
+    cost.compute_ns += demand.active_experts * request.costs.expert_ns;
+
+  if (cold_bytes) {
+    const auto &link = request.links[size_t(device)][size_t(cold)];
+    const double transfer_bw =
+        link_bytes_per_ns(link, request.costs.host_stage_efficiency);
+    cost.transfer_ns =
+        transfer_bw > 0
+            ? link.latency_ns + request.costs.sync_ns +
+                  double(cold_bytes) * weight_streams / transfer_bw
+            : std::numeric_limits<double>::infinity();
+    cost.transfer_bytes = cold_bytes;
+  }
+  return cost;
+}
+
+inline uint32_t devices_used(const std::vector<Device> &layers) {
+  uint32_t mask = 0;
+  for (auto device : layers)
+    mask |= 1u << uint32_t(device);
+  uint32_t count = 0;
+  while (mask) {
+    count += mask & 1u;
+    mask >>= 1;
+  }
+  return count;
+}
+
+// Only the devices a candidate actually uses have to support its features.
+inline bool feature_supported(uint32_t features, const Request &request,
+                              const std::vector<Device> &layers) {
+  if (features == NoFeature)
+    return true;
+  uint32_t mask = 0;
+  for (auto device : layers)
+    mask |= 1u << uint32_t(device);
+  for (size_t i = 0; i < 3; ++i) {
+    if (!(mask & (1u << i)))
+      continue;
+    const auto &device = request.devices[i];
+    if ((features & DevicePublish) && !device.device_publish)
+      return false;
+    if ((features & QuiesceControl) && !device.quiesce)
+      return false;
+    if ((features & (AsyncPipeline | ElasticOccupancy)) && device.queues < 2)
+      return false;
+  }
+  return true;
+}
+
+// Serial-layer pipeline: every layer consumes the previous layer's output, so
+// the makespan is the sum of per-layer time plus the handoff cost whenever the
+// producing device changes.
+inline Estimate estimate(const Request &request, const std::vector<Device> &layers,
+                         const std::vector<Device> &cold, uint32_t features) {
+  const auto quant = quant_profile(quant_of(request.model));
+  const PlanPhase phase = plan_phase(request.workload);
+  Estimate total;
+  std::array<double, 3> ready{};
+  double finish = 0;
+  Device previous = layers.empty() ? Device::R9700 : layers.front();
+  double overlap_credit = 0;
+  for (size_t i = 0; i < layers.size(); ++i) {
+    const Device device = layers[i];
+    const auto cost = layer_cost(request, quant, i, device, cold[i], phase);
+    double start = ready[size_t(device)];
+    if (i && device != previous) {
+      // The previous layer's output has to cross the link before this layer can
+      // start, so the directional bandwidth of that ordered pair is part of the
+      // decision, not just its latency.
+      const auto &link = request.links[size_t(previous)][size_t(device)];
+      const double link_bw =
+          link_bytes_per_ns(link, request.costs.host_stage_efficiency);
+      const double handoff =
+          link.latency_ns + request.costs.sync_ns +
+          (link_bw > 0
+               ? double(request.layers[i].activation_bytes) / link_bw
+               : std::numeric_limits<double>::infinity());
+      start = std::max(start, finish + handoff);
+      if (features & AsyncPipeline)
+        overlap_credit +=
+            std::min(cost.transfer_ns, 0.5 * cost.compute_ns) *
+            request.costs.async_overlap;
+    }
+    double launch = request.costs.launch_ns;
+    if (features & DevicePublish)
+      launch *= request.costs.publish_launch_scale;
+    if ((features & ElasticOccupancy) && phase == PlanPhase::Prefill)
+      launch *= request.costs.elastic_launch_scale;
+    const double span =
+        std::max(0.0, cost.compute_ns - request.costs.launch_ns) +
+        cost.transfer_ns + launch;
+    finish = start + span;
+    ready[size_t(device)] = finish;
+    previous = device;
+    total.vram[size_t(device)] += cost.resident_bytes + cost.state_bytes +
+                                  quant.workspace_per_row * uint64_t(request.rows);
+    total.comm_bytes += cost.transfer_bytes;
+    if (cold[i] == Device::Host && cost.transfer_bytes)
+      total.host_bytes += cost.transfer_bytes;
+    total.joules += double(cost.resident_bytes) * request.costs.joule_per_byte;
+  }
+  finish = std::max(0.0, finish - overlap_credit);
+
+  // Convert one pass into a per-request latency.
+  double per_request = finish;
+  if (request.workload == Workload::Prefill) {
+    per_request = finish; // one prompt, already chunked
+  } else if (request.workload == Workload::Mtp) {
+    const double committed =
+        1.0 + request.acceptance * double(std::max(1u, request.mtp_depth));
+    per_request = finish / std::max(1.0, committed);
+  }
+  total.ns = request.workload == Workload::Prefill
+                 ? finish
+                 : per_request * double(std::max(1u, request.output));
+  total.finite = std::isfinite(total.ns) && std::isfinite(total.joules);
+  return total;
+}
+
+inline ExecutionPlan to_plan(const Request &request,
+                             const std::vector<Device> &layers,
+                             const std::vector<Device> &cold) {
+  ExecutionPlan plan;
+  plan.model = request.model;
+  plan.rows = request.rows;
+  plan.recovery = Recovery::Stop;
+  plan.steps.reserve(layers.size());
+  for (size_t i = 0; i < layers.size(); ++i) {
+    Step step{request.layers[i].layer, layers[i], int(layers[i]), {}};
+    if (i)
+      step.waits.push_back(i - 1);
+    if (cold[i] == Device::Host)
+      plan.recovery = Recovery::RestoreHost;
+    plan.steps.push_back(std::move(step));
+  }
+  return plan;
+}
+
+inline bool finite_estimate(const Estimate &estimate) {
+  if (!estimate.finite || !std::isfinite(estimate.ns) || estimate.ns <= 0)
+    return false;
+  for (auto bytes : estimate.vram)
+    if (bytes == std::numeric_limits<uint64_t>::max())
+      return false;
+  return true;
+}
+
+} // namespace impl
+
+// A layout is a candidate placement before features are attached.
+struct Layout {
+  std::string_view name;
+  std::vector<Device> layers;
+  std::vector<Device> cold;
+};
+
+// Greedy depth split: place each layer where it finishes earliest given what
+// has already been assigned. This is the "balanced" candidate, not a search.
+inline Layout balanced(const Request &request) {
+  Layout layout{"balanced", std::vector<Device>(request.layers.size(), Device::R9700),
+                std::vector<Device>(request.layers.size(), Device::R9700)};
+  const auto quant = quant_profile(quant_of(request.model));
+  const PlanPhase phase = plan_phase(request.workload);
+  std::array<double, 3> ready{};
+  for (size_t i = 0; i < request.layers.size(); ++i) {
+    double best = std::numeric_limits<double>::max();
+    Device choice = Device::R9700;
+    for (Device device : {Device::R9700, Device::Igpu}) {
+      const auto &profile = request.devices[size_t(device)];
+      if (profile.arch == 0)
+        continue;
+      const auto cost = impl::layer_cost(request, quant, i, device, device, phase);
+      const double candidate = ready[size_t(device)] + cost.compute_ns;
+      if (candidate < best) {
+        best = candidate;
+        choice = device;
+      }
+    }
+    layout.layers[i] = choice;
+    layout.cold[i] = choice;
+    ready[size_t(choice)] = best;
+  }
+  return layout;
+}
+
+inline std::vector<Layout> layouts(const Request &request) {
+  std::vector<Layout> out;
+  const size_t n = request.layers.size();
+  out.push_back({"primary", std::vector<Device>(n, Device::R9700),
+                 std::vector<Device>(n, Device::R9700)});
+  out.push_back({"secondary", std::vector<Device>(n, Device::Igpu),
+                 std::vector<Device>(n, Device::Igpu)});
+  out.push_back(balanced(request));
+
+  // Attention and dense layers keep the fast device; MoE expert weights split
+  // hot/cold. The cold set is streamed only when the router reaches it.
+  Layout split{"hot-cold", std::vector<Device>(n, Device::R9700),
+               std::vector<Device>(n, Device::R9700)};
+  for (size_t i = 0; i < n; ++i) {
+    const auto &demand = request.layers[i];
+    if (demand.experts && demand.hot_bytes < demand.weight_bytes)
+      split.cold[i] = Device::Igpu;
+  }
+  out.push_back(std::move(split));
+
+  if (request.workload == Workload::Prefill) {
+    Layout prefill{"prefill-split", std::vector<Device>(n, Device::R9700),
+                   std::vector<Device>(n, Device::R9700)};
+    for (size_t i = 0; i < n; ++i) {
+      const bool attention = request.layers[i].kv_bytes_per_token != 0;
+      prefill.layers[i] = attention ? Device::R9700 : Device::Igpu;
+      prefill.cold[i] = prefill.layers[i];
+    }
+    out.push_back(std::move(prefill));
+  }
+  return out;
+}
+
+inline PlanSelection specialize_plan(const Request &request) {
+  PlanSelection result;
+  result.fallback = request.baseline;
+  if (request.model < Model::MXFP4 || request.model > Model::Glimmer) {
+    result.failure = RejectReason::UnsupportedModel;
+    return result;
+  }
+  if (request.layers.empty() || request.layers.size() > max_layers ||
+      request.rows <= 0 || !request.ctx) {
+    result.failure = RejectReason::EmptyGraph;
+    return result;
+  }
+  if (request.workload == Workload::Unsupported) {
+    result.failure = RejectReason::UnsupportedModel;
+    return result;
+  }
+
+  const auto quant = quant_profile(quant_of(request.model));
+  result.signature.model = request.model;
+  result.signature.quant = quant.format;
+  result.signature.arch_bits = request.devices[0].arch | request.devices[1].arch;
+  result.signature.phase = plan_phase(request.workload);
+  result.signature.rows = uint32_t(request.rows);
+  result.signature.ctx_class = impl::ctx_class(request.ctx);
+  result.signature.layers = uint32_t(request.layers.size());
+  result.key.validity = result.signature;
+  result.key.link_class = impl::link_class(request);
+
+  static constexpr std::array<uint32_t, 6> feature_sets{
+      NoFeature,     AsyncPipeline,    DevicePublish,
+      QuiesceControl, EnergyAware,     ElasticOccupancy};
+
+  const auto base_layouts = layouts(request);
+  for (const auto &layout : base_layouts) {
+    for (const uint32_t features : feature_sets) {
+      if (features == DevicePublish && request.workload == Workload::Prefill)
+        continue; // prefill already owns the device for the whole prompt
+      Candidate candidate;
+      candidate.name = layout.name;
+      candidate.feature = feature_name(features);
+      candidate.layer_device = layout.layers;
+      candidate.cold_device = layout.cold;
+      candidate.features = features;
+      candidate.devices_used = impl::devices_used(layout.layers);
+      candidate.est =
+          impl::estimate(request, layout.layers, layout.cold, features);
+      candidate.plan = impl::to_plan(request, layout.layers, layout.cold);
+      if (!impl::feature_supported(features, request, layout.layers)) {
+        candidate.rejection = RejectReason::FeatureUnsupported;
+      } else if (!impl::finite_estimate(candidate.est)) {
+        candidate.rejection = RejectReason::NonFiniteCost;
+      } else if (!candidate.plan.valid()) {
+        candidate.rejection = RejectReason::InvalidPlan;
+      } else {
+        for (size_t d = 0; d < 3; ++d)
+          if (candidate.est.vram[d] &&
+              candidate.est.vram[d] + request.reserve_bytes >
+                  request.devices[d].usable_bytes)
+            candidate.rejection = RejectReason::InfeasibleVram;
+      }
+      result.candidates.push_back(std::move(candidate));
+    }
+  }
+
+  double best = std::numeric_limits<double>::max();
+  double runner_up = std::numeric_limits<double>::max();
+  size_t best_index = npos;
+  uint32_t best_devices = 0;
+  size_t best_steps = 0;
+  for (size_t i = 0; i < result.candidates.size(); ++i) {
+    const auto &candidate = result.candidates[i];
+    if (candidate.rejection)
+      continue;
+    const double score =
+        candidate.est.ns + candidate.est.joules * request.costs.energy_weight;
+    const size_t steps = candidate.plan.steps.size();
+    const bool better =
+        score < best ||
+        (score == best && candidate.devices_used < best_devices) ||
+        (score == best && candidate.devices_used == best_devices &&
+         steps < best_steps);
+    if (better) {
+      if (best_index != npos)
+        runner_up = std::min(runner_up, best);
+      best = score;
+      best_index = i;
+      best_devices = candidate.devices_used;
+      best_steps = steps;
+    } else {
+      runner_up = std::min(runner_up, score);
+    }
+  }
+
+  if (best_index == npos) {
+    result.failure = RejectReason::NoCandidate;
+    return result;
+  }
+  result.ok = true;
+  result.chosen = best_index;
+  result.margin = std::isfinite(runner_up) && best > 0
+                      ? (runner_up - best) / best
+                      : 0.0;
+  result.signature.residency = impl::residency_hash(
+      result.candidates[best_index].layer_device,
+      result.candidates[best_index].cold_device);
+  result.key.validity = result.signature;
+  return result;
+}
+
+} // namespace specialize
+} // namespace nano::hcp

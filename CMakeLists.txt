@@ -622,6 +622,19 @@ target_include_directories(uka-p4-kernel-parity PRIVATE src/runtime/amd include)
 target_compile_options(uka-p4-kernel-parity PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(uka-p4-kernel-parity PRIVATE amdhip64 OpenSSL::Crypto ${UKA_P4_LLVM_LIBRARY})
 
+# R2 capability probe: can a GPU kernel initiate the next GPU kernel launch on
+# this machine through public interfaces? It compiles the native KFD runtime
+# directly, like the parity harness, so it stays outside the audited native
+# dependency set. The CPU self test checks the packet encoding; the device
+# experiment is opt-in with --hsaco.
+add_executable(uka-native-r2-probe
+    tools/native_r2_probe.cpp
+    src/runtime/amd/native.cpp src/runtime/amd/hsaco.cpp)
+target_include_directories(uka-native-r2-probe PRIVATE src/runtime/amd include)
+target_compile_options(uka-native-r2-probe PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(uka-native-r2-probe PRIVATE OpenSSL::Crypto ${UKA_P4_LLVM_LIBRARY})
+uka_add_test(uka-native-r2-probe-cpu cpu-fast uka-native-r2-probe --self-test)
+
 add_executable(uka-ple-ng8-test src/ple_ng8_test.cpp src/checkpoint_disk.cpp)
 target_include_directories(uka-ple-ng8-test PRIVATE include)
 target_compile_options(uka-ple-ng8-test PRIVATE -Wall -Wextra -Werror)
@@ -855,6 +868,17 @@ uka_add_test(uka-nano-test cpu-fast uka-nano-test)
 add_executable(uka-nano-hcp-plan-test src/nano/hcp_plan_test.cpp)
 target_compile_options(uka-nano-hcp-plan-test PRIVATE -Wall -Wextra -Werror -fno-fast-math)
 uka_add_test(uka-nano-hcp-plan-test cpu-fast uka-nano-hcp-plan-test)
+
+# R1/U1: cost-based plan specialization (quantization, context, placement,
+# directional link cost) and U4: control-loop suspension/occupancy shaping.
+# Both are host-only and carry no model or GPU dependency.
+add_executable(uka-nano-hcp-specialize-test src/nano/hcp_specialize_test.cpp)
+target_compile_options(uka-nano-hcp-specialize-test PRIVATE -Wall -Wextra -Werror -fno-fast-math)
+uka_add_test(uka-nano-hcp-specialize-test cpu-fast uka-nano-hcp-specialize-test)
+
+add_executable(uka-nano-hcp-control-test src/nano/hcp_control_test.cpp)
+target_compile_options(uka-nano-hcp-control-test PRIVATE -Wall -Wextra -Werror -fno-fast-math)
+uka_add_test(uka-nano-hcp-control-test cpu-fast uka-nano-hcp-control-test)
 
 # Synthetic Conditional Memory (Engram) sidecar: UTF-8 suffix bridge, Q8_0
 # mmap table and the Layer 1 Stream 2 gate. No model or GPU dependency.
