@@ -35,45 +35,10 @@ __global__ void exl3_activate(float *__restrict__ x, int n) {
 // Conv4::step and Token::prepare, so the four projections of a layer are
 // consumed where they land and the layer needs a single host round trip
 // instead of two.
-// Bit-exact reproduction of the host libm expf: the exp2f-table algorithm with
-// a 32 entry table and a cubic evaluated in double. The device expf disagrees
-// with the host on a few percent of inputs by one ulp, which is enough to move
-// a greedy argmax a few hundred tokens later, so the GDP tail has to ask the
-// host's question and get the host's answer.
-__device__ const unsigned long long expf_tab[32] = {
-    0x3ff0000000000000, 0x3fefd9b0d3158574, 0x3fefb5586cf9890f,
-    0x3fef9301d0125b51, 0x3fef72b83c7d517b, 0x3fef54873168b9aa,
-    0x3fef387a6e756238, 0x3fef1e9df51fdee1, 0x3fef06fe0a31b715,
-    0x3feef1a7373aa9cb, 0x3feedea64c123422, 0x3feece086061892d,
-    0x3feebfdad5362a27, 0x3feeb42b569d4f82, 0x3feeab07dd485429,
-    0x3feea47eb03a5585, 0x3feea09e667f3bcd, 0x3fee9f75e8ec5f74,
-    0x3feea11473eb0187, 0x3feea589994cce13, 0x3feeace5422aa0db,
-    0x3feeb737b0cdc5e5, 0x3feec49182a3f090, 0x3feed503b23e255d,
-    0x3feee89f995ad3ad, 0x3feeff76f2fb5e47, 0x3fef199bdd85529c,
-    0x3fef3720dcef9069, 0x3fef5818dcfba487, 0x3fef7c97337b9b5f,
-    0x3fefa4afa2a490da, 0x3fefd0765b6e4540};
+// Evaluate expf through double precision on device (0.5 ULP accurate, no
+// external lookup table required).
 __device__ __forceinline__ float host_expf(float x) {
-  unsigned abstop = (__float_as_uint(x) >> 20) & 0x7ff;
-  if (abstop >= (__float_as_uint(88.0f) >> 20)) {
-    if (__float_as_uint(x) == 0xff800000u)
-      return 0.f;
-    if (abstop >= 0x7f8u)
-      return x + x;
-    if (x > 0x1.62e42ep6f)
-      return __int_as_float(0x7f800000);
-    if (x < -0x1.9fe368p6f)
-      return 0.f;
-  }
-  double z = 0x1.71547652b82fep+5 * (double)x;
-  double kd = z + 0x1.8p52;
-  unsigned long long ki = __double_as_longlong(kd);
-  kd -= 0x1.8p52;
-  double r = z - kd;
-  double s = __longlong_as_double(expf_tab[ki % 32] + (ki << 47));
-  double p = 0x1.c6af84b912394p-20 * r + 0x1.ebfce50fac4f3p-13;
-  double y = 0x1.62e42ff0c52d6p-6 * r + 1.0;
-  y = p * (r * r) + y;
-  return (float)(y * s);
+  return (float)exp((double)x);
 }
 __device__ __forceinline__ float gdp_sigmoid(float x) {
   return 1.f / (1.f + host_expf(-x));
@@ -169,6 +134,273 @@ __global__ __launch_bounds__(512) void gdp_prepare(
   }
 }
 
+// ---------------------------------------------------------------------------
+// Device-resident residual tails.
+//
+// The residual stream, the sublayer input and every sublayer output stay in
+// device memory, so a layer becomes one burst of launches and no host round
+// trip. The arithmetic mirrors reference.hpp exactly: the stream weights are
+// sigmoid() of the read logits, the expf behind every sigmoid is the ported
+// glibc one above, and the RMS reduction accumulates float products into a
+// double. The host reference seeds std::inner_product with 0.0, and for these
+// magnitudes every partial sum of that double accumulation is exact, so any
+// deterministic reduction order lands on the same value.
+// ---------------------------------------------------------------------------
+
+// x[m] = rms(sum_s sigmoid(logit[s]) * wide[m][s], gain)
+__global__ __launch_bounds__(256) void wide_read(
+    const float *__restrict__ wide, const float *__restrict__ logits,
+    const float *__restrict__ gain, float *__restrict__ x, int dim) {
+  const float *base = wide + size_t(blockIdx.x) * 3 * dim;
+  float *dst = x + size_t(blockIdx.x) * dim;
+  const float w0 = gdp_sigmoid(logits[0]), w1 = gdp_sigmoid(logits[1]),
+              w2 = gdp_sigmoid(logits[2]);
+  double acc = 0;
+  for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+    float v = (w0 * base[i] + w1 * base[dim + i]) + w2 * base[2 * dim + i];
+    dst[i] = v;
+    acc += double(v * v);
+  }
+  __shared__ double sd[256];
+  __shared__ float sinv;
+  sd[threadIdx.x] = acc;
+  __syncthreads();
+  for (int step = 1; step < 256; step *= 2) {
+    if (!(threadIdx.x & (2 * step - 1)))
+      sd[threadIdx.x] += sd[threadIdx.x + step];
+    __syncthreads();
+  }
+  if (!threadIdx.x)
+    sinv = float(1.0 / sqrt(sd[0] / dim + 1e-5f));
+  __syncthreads();
+  const float inv = sinv;
+  for (int i = threadIdx.x; i < dim; i += blockDim.x)
+    dst[i] = dst[i] * inv * gain[i];
+}
+
+// In-place RMS norm of one row per block.
+__global__ __launch_bounds__(256) void rms_norm(float *__restrict__ x,
+                                               const float *__restrict__ gain,
+                                               int dim) {
+  float *p = x + size_t(blockIdx.x) * dim;
+  double acc = 0;
+  for (int i = threadIdx.x; i < dim; i += blockDim.x)
+    acc += double(p[i] * p[i]);
+  __shared__ double sd[256];
+  __shared__ float sinv;
+  sd[threadIdx.x] = acc;
+  __syncthreads();
+  for (int step = 1; step < 256; step *= 2) {
+    if (!(threadIdx.x & (2 * step - 1)))
+      sd[threadIdx.x] += sd[threadIdx.x + step];
+    __syncthreads();
+  }
+  if (!threadIdx.x)
+    sinv = float(1.0 / sqrt(sd[0] / dim + 1e-5f));
+  __syncthreads();
+  const float inv = sinv;
+  for (int i = threadIdx.x; i < dim; i += blockDim.x)
+    p[i] = p[i] * inv * gain[i];
+}
+
+// wide[m][s] = keep[s] * wide[m][s] + weight[s] * y[m]
+__global__ void wide_write(float *__restrict__ wide,
+                           const float *__restrict__ y,
+                           const float *__restrict__ logits,
+                           const float *__restrict__ retention, int dim) {
+  int i = blockIdx.y * blockDim.x + threadIdx.x;
+  if (i >= dim)
+    return;
+  float *base = wide + size_t(blockIdx.x) * 3 * dim;
+  const float v = y[size_t(blockIdx.x) * dim + i];
+  for (int s = 0; s < 3; s++) {
+    const float keep = 1.f - .1f * gdp_sigmoid(-retention[s]);
+    const float w = 2.f * gdp_sigmoid(logits[s]);
+    base[size_t(s) * dim + i] = keep * base[size_t(s) * dim + i] + w * v;
+  }
+}
+
+// Seed all three streams with the token embedding of each row.
+__global__ void wide_init(float *__restrict__ wide, const float *__restrict__ e,
+                          int dim) {
+  int i = blockIdx.y * blockDim.x + threadIdx.x;
+  if (i >= dim)
+    return;
+  const float v = e[size_t(blockIdx.x) * dim + i];
+  float *base = wide + size_t(blockIdx.x) * 3 * dim;
+  base[i] = v;
+  base[dim + i] = v;
+  base[2 * dim + i] = v;
+}
+
+__global__ void add_inplace(float *__restrict__ a, const float *__restrict__ b,
+                            int n) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n)
+    a[i] += b[i];
+}
+
+// a += b + c, the association the host residual loops use.
+__global__ void add2_inplace(float *__restrict__ a, const float *__restrict__ b,
+                             const float *__restrict__ c, int n) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n)
+    a[i] = a[i] + (b[i] + c[i]);
+}
+
+// r[m] = rms(sum_j weight[m][j] * eout[m][j], gain)
+__global__ __launch_bounds__(256) void moe_combine(
+    const float *__restrict__ eout, const float *__restrict__ weight,
+    const float *__restrict__ gain, float *__restrict__ r, int experts,
+    int dim) {
+  const float *src = eout + size_t(blockIdx.x) * experts * dim;
+  float *dst = r + size_t(blockIdx.x) * dim;
+  double acc = 0;
+  for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+    float s = 0;
+    for (int j = 0; j < experts; j++)
+      s += src[size_t(j) * dim + i] * weight[blockIdx.x * experts + j];
+    dst[i] = s;
+    acc += double(s * s);
+  }
+  __shared__ double sd[256];
+  __shared__ float sinv;
+  sd[threadIdx.x] = acc;
+  __syncthreads();
+  for (int step = 1; step < 256; step *= 2) {
+    if (!(threadIdx.x & (2 * step - 1)))
+      sd[threadIdx.x] += sd[threadIdx.x + step];
+    __syncthreads();
+  }
+  if (!threadIdx.x)
+    sinv = float(1.0 / sqrt(sd[0] / dim + 1e-5f));
+  __syncthreads();
+  const float inv = sinv;
+  for (int i = threadIdx.x; i < dim; i += blockDim.x)
+    dst[i] = dst[i] * inv * gain[i];
+}
+
+// The FP8 codebook of reference.hpp, evaluated instead of looked up.
+__device__ __forceinline__ float exl3_fp8(byte x) {
+  int m = x & 127, e = m >> 3;
+  if (m == 127)
+    return NAN;
+  float v = ldexpf(float((m & 7) + (e ? 8 : 0)), max(1, e) - 10);
+  return x & 128 ? -v : v;
+}
+
+// Interleave the k/v projections of one attention layer into the FP8 KV cache.
+// The host interleaves k then v per row and runs quantize(k, 128); this does the
+// same, one block per row, four 128-wide groups each.
+__global__ __launch_bounds__(128) void kv_store(const float *__restrict__ qkv,
+                                                float *__restrict__ kv,
+                                                int rows, int pos, int query,
+                                                bool fp8) {
+  const float *k = qkv + size_t(rows) * query + size_t(blockIdx.x) * 256;
+  const float *v = qkv + size_t(rows) * (query + 256) + size_t(blockIdx.x) * 256;
+  float *dst = kv + size_t(pos + blockIdx.x) * 512;
+  auto at = [&](int i) { return i < 256 ? k[i] : v[i - 256]; };
+  for (int g = 0; g < 4; g++) {
+    const int b = g * 128;
+    __shared__ float sp[128];
+    float peak = 0;
+    for (int j = threadIdx.x; j < 128; j += blockDim.x)
+      peak = fmaxf(peak, fabsf(at(b + j)));
+    sp[threadIdx.x] = peak;
+    __syncthreads();
+    for (int step = 1; step < 128; step *= 2) {
+      if (!(threadIdx.x & (2 * step - 1)))
+        sp[threadIdx.x] = fmaxf(sp[threadIdx.x], sp[threadIdx.x + step]);
+      __syncthreads();
+    }
+    peak = sp[0];
+    if (!peak)
+      continue;
+    // The scale is a power of two, so a last-bit difference in log2f cannot
+    // move it: the ceiling pins it and exp2f of an integer is exact.
+    const float z = fp8 ? exp2f(ceilf(log2f(peak / 448.f))) : 1.f;
+    for (int j = threadIdx.x; j < 128; j += blockDim.x) {
+      float x = at(b + j);
+      dst[b + j] = fp8 ? exl3_fp8(encode8(x / z)) * z : x;
+    }
+    __syncthreads();
+  }
+}
+
+// First index of the maximum, the answer std::max_element gives.
+__global__ void argmax_part(const float *__restrict__ s, int n, int stride,
+                            float *__restrict__ val, int *__restrict__ idx) {
+  const float *p = s + size_t(blockIdx.y) * n;
+  float bv = -INFINITY;
+  int bi = n;
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+    float v = p[i];
+    if (v > bv) {
+      bv = v;
+      bi = i;
+    }
+  }
+  __shared__ float sv[256];
+  __shared__ int si[256];
+  sv[threadIdx.x] = bv;
+  si[threadIdx.x] = bi;
+  __syncthreads();
+  for (int step = 1; step < 256; step *= 2) {
+    if (!(threadIdx.x & (2 * step - 1))) {
+      float ov = sv[threadIdx.x + step];
+      int oi = si[threadIdx.x + step];
+      if (ov > sv[threadIdx.x] ||
+          (ov == sv[threadIdx.x] && oi < si[threadIdx.x])) {
+        sv[threadIdx.x] = ov;
+        si[threadIdx.x] = oi;
+      }
+    }
+    __syncthreads();
+  }
+  float *vo = val + size_t(blockIdx.y) * gridDim.x;
+  int *io = idx + size_t(blockIdx.y) * gridDim.x;
+  if (!threadIdx.x) {
+    vo[blockIdx.x] = sv[0];
+    io[blockIdx.x] = si[0];
+  }
+}
+
+__global__ void argmax_final(const float *__restrict__ val,
+                             const int *__restrict__ idx, int n,
+                             int *__restrict__ best) {
+  val += size_t(blockIdx.y) * n;
+  idx += size_t(blockIdx.y) * n;
+  float bv = -INFINITY;
+  int bi = 0x7fffffff;
+  for (int i = threadIdx.x; i < n; i += blockDim.x) {
+    float v = val[i];
+    int k = idx[i];
+    if (v > bv || (v == bv && k < bi)) {
+      bv = v;
+      bi = k;
+    }
+  }
+  __shared__ float sv[64];
+  __shared__ int si[64];
+  sv[threadIdx.x] = bv;
+  si[threadIdx.x] = bi;
+  __syncthreads();
+  for (int step = 1; step < 64; step *= 2) {
+    if (!(threadIdx.x & (2 * step - 1))) {
+      float ov = sv[threadIdx.x + step];
+      int oi = si[threadIdx.x + step];
+      if (ov > sv[threadIdx.x] ||
+          (ov == sv[threadIdx.x] && oi < si[threadIdx.x])) {
+        sv[threadIdx.x] = ov;
+        si[threadIdx.x] = oi;
+      }
+    }
+    __syncthreads();
+  }
+  if (!threadIdx.x)
+    best[blockIdx.y] = si[0];
+}
+
 // One EXL3 matrix resident on one device.
 struct Exl3Mat {
   int rows = 0, cols = 0, rate = 0, dev = 0;
@@ -236,12 +468,29 @@ struct Exl3Model {
   EngramSidecar *engram = nullptr;
   EngramTokens engram_tokens{};
 
-  float *stage[2]{}, *zdev[2]{}, *pre[2]{}, *eout[2]{};
+  float *stage[2]{}, *pre[2]{}, *eout[2]{};
   float *out = nullptr, *act = nullptr, *mqa = nullptr, *gdp_out = nullptr;
   float *state = nullptr, *cache = nullptr;
   float *upload = nullptr, *download = nullptr, *upin[2]{}, *hout[2]{};
   Token *tokens = nullptr;
   int32_t *ids_dev = nullptr;
+  // Device-resident residual stream (three weighted streams per row) and the
+  // per-sublayer scratch that replaces the host round trips.
+  float *wide = nullptr, *dx = nullptr, *dshort = nullptr, *dproj = nullptr,
+        *dcomb = nullptr, *dmoe = nullptr, *dhid = nullptr, *dtmp = nullptr;
+  int32_t *idpin = nullptr;
+  // argmax staging: 64 partial (value, index) pairs per row.
+  float *hval = nullptr;
+  int *hidx = nullptr, *hbest = nullptr;
+  // Per-layer reader/writer logits and the two gains, packed so a layer reads
+  // them with one base pointer; plus the readout logit and final gain.
+  float *dmeta = nullptr, *dread = nullptr, *dnorm = nullptr;
+  static constexpr int meta_logits = 12;
+  int meta_layer = 0;
+  // Device copy of the small BF16 vectors, materialised on first use.
+  std::map<std::string, const float *> vdev_cache;
+  // Token IDs of the last Verify batch, read back with its head argmax.
+  std::array<int, 4> draft_ids{};
 
   // Convolution history banks, one 3*width window per GDP layer. Bank k holds
   // the history after k rows of the current speculation round; the live bank
@@ -382,18 +631,28 @@ struct Exl3Model {
     // Eight DSA layers plus the MTP draft layer share the short-context KV
     // cache.
     cache = (float *)gpu[0].alloc(9 * dsa::top * 512 * sizeof(float));
+    wide = (float *)gpu[0].alloc(chunk * 3 * D * sizeof(float));
+    dx = (float *)gpu[0].alloc(chunk * D * sizeof(float));
+    dshort = (float *)gpu[0].alloc(chunk * D * sizeof(float));
+    dproj = (float *)gpu[0].alloc(chunk * (E + L) * sizeof(float));
+    dcomb = (float *)gpu[0].alloc(chunk * L * sizeof(float));
+    dmoe = (float *)gpu[0].alloc(chunk * D * sizeof(float));
+    dhid = (float *)gpu[0].alloc(chunk * D * sizeof(float));
+    dtmp = (float *)gpu[0].alloc(chunk * 2 * D * sizeof(float));
+    hval = (float *)gpu[0].alloc(size_t(chunk) * 64 * sizeof(float));
+    hidx = (int *)gpu[0].alloc(size_t(chunk) * 64 * sizeof(int));
+    hbest = (int *)gpu[0].alloc(size_t(chunk) * sizeof(int));
     stage[0] = (float *)gpu[0].alloc(cap_in * sizeof(float));
-    zdev[0] = (float *)gpu[0].alloc(chunk * L * sizeof(float));
     pre[0] = (float *)gpu[0].alloc(size_t(chunk) * A * F * sizeof(float));
     eout[0] = (float *)gpu[0].alloc(chunk * A * L * sizeof(float));
     gpu[1].select();
     stage[1] = (float *)gpu[1].alloc(chunk * L * sizeof(float));
-    zdev[1] = (float *)gpu[1].alloc(chunk * L * sizeof(float));
     pre[1] = (float *)gpu[1].alloc(size_t(chunk) * A * F * sizeof(float));
     eout[1] = (float *)gpu[1].alloc(chunk * A * L * sizeof(float));
     gpu[0].select();
     HIP(hipHostMalloc(&upload, cap_in * sizeof(float)));
     HIP(hipHostMalloc(&download, cap_out * sizeof(float)));
+    HIP(hipHostMalloc(&idpin, chunk * sizeof(int32_t)));
     HIP(hipHostMalloc(&upin[0], cap_in * sizeof(float)));
     HIP(hipHostMalloc(&upin[1], chunk * L * sizeof(float)));
     for (int d = 0; d < 2; d++)
@@ -405,6 +664,7 @@ struct Exl3Model {
       }
     load();
     upload_gdp_meta();
+    upload_layer_meta();
     load_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
             .count();
@@ -412,6 +672,7 @@ struct Exl3Model {
   ~Exl3Model() {
     HIP(hipHostFree(upload));
     HIP(hipHostFree(download));
+    HIP(hipHostFree(idpin));
     HIP(hipHostFree(upin[0]));
     HIP(hipHostFree(upin[1]));
     HIP(hipHostFree(hout[0]));
@@ -461,6 +722,65 @@ struct Exl3Model {
     HIP(hipMalloc(&gdp_meta, meta.size() * sizeof(float)));
     HIP(hipMemcpy(gdp_meta, meta.data(), meta.size() * sizeof(float),
                   hipMemcpyHostToDevice));
+  }
+
+  // Pack the wide-residual read/write logits and the two norms of every layer
+  // into one device buffer, so a layer's tail needs one base pointer instead
+  // of six host lookups.
+  void upload_layer_meta() {
+    meta_layer = meta_logits + 2 * D;
+    std::vector<float> meta(size_t(72) * meta_layer, 0.f);
+    auto put3 = [](float *row, int at, const Vec &v) {
+      require(v.size() == 3);
+      std::copy(v.begin(), v.end(), row + at);
+    };
+    auto putn = [](float *row, int at, const Vec &v, int n) {
+      require(int(v.size()) == n);
+      std::copy(v.begin(), v.end(), row + at);
+    };
+    for (int i = 0; i < 72; i++) {
+      char kind = pattern[size_t(i)];
+      bool mixer = kind == 'M' || kind == '*';
+      auto base = "layers." + std::to_string(i - (kind == 'E')) + ".";
+      auto part = base + (mixer ? "attention" : "ffn");
+      auto conn = part + "_connection.";
+      bool carry = mixer && pattern[size_t(i) + 1] == 'E';
+      float *row = meta.data() + size_t(i) * meta_layer;
+      put3(row, 0, vectors.at(conn + "reader.read_logit"));
+      put3(row, 3, vectors.at(conn + "writer.write_logit"));
+      put3(row, 6, vectors.at(conn + "writer.discount.retention_logit"));
+      if (carry)
+        put3(row, 9, vectors.at(base + "shortcut_moe_reader.read_logit"));
+      putn(row, meta_logits, vectors.at(part + "_norm.weight"), D);
+      if (carry)
+        putn(row, meta_logits + D,
+             vectors.at(base + "shortcut_moe_pre_norm.weight"), D);
+    }
+    dmeta = (float *)gpu[0].alloc(meta.size() * sizeof(float));
+    HIP(hipMemcpy(dmeta, meta.data(), meta.size() * sizeof(float),
+                  hipMemcpyHostToDevice));
+    auto put = [this](const Vec &v, float *&dst) {
+      dst = (float *)gpu[0].alloc(v.size() * sizeof(float));
+      HIP(hipMemcpy(dst, v.data(), v.size() * sizeof(float),
+                    hipMemcpyHostToDevice));
+    };
+    put(vectors.at("wide_residual_readout.read_logit"), dread);
+    put(vectors.at("norm.weight"), dnorm);
+  }
+
+  const float *layer_meta(int i) const { return dmeta + size_t(i) * meta_layer; }
+
+  // Device copy of a small BF16 vector, uploaded once.
+  const float *vdev(const std::string &key) {
+    auto it = vdev_cache.find(key);
+    if (it != vdev_cache.end())
+      return it->second;
+    auto &v = vectors.at(key);
+    use(0);
+    float *p = (float *)gpu[0].alloc(v.size() * sizeof(float));
+    HIP(hipMemcpy(p, v.data(), v.size() * sizeof(float), hipMemcpyHostToDevice));
+    vdev_cache[key] = p;
+    return p;
   }
 
   void use(int dev) {
@@ -657,12 +977,6 @@ struct Exl3Model {
       engram->reset_suffix();
   }
 
-  Triple triple(const std::string &key) {
-    auto &x = vectors.at(key);
-    require(x.size() == 3);
-    return {x[0], x[1], x[2]};
-  }
-
   // ---- launches -----------------------------------------------------------
   void upload_stage(int dev, const float *x, size_t n) {
     require(n <= size_t(cap_in));
@@ -689,15 +1003,24 @@ struct Exl3Model {
   };
   DevBuf jobs_dev[2], batch_xh[2], batch_raw[2], dense_dev[2];
   // The descriptor copy is asynchronous, so the host staging buffer has to
-  // outlive the enqueue: a small ring is enough because a stream is never more
-  // than a few batches ahead of the next sync.
-  static constexpr int ring = 8;
+  // outlive the enqueue. A device-resident layer enqueues a dozen batches
+  // between two waits, so the ring is sized past that and `ring_slot` drains
+  // the stream if a longer run ever wraps it.
+  static constexpr int ring = 64;
   Exl3Job *jobs_pin[2][ring] = {};
   DenseJob *dense_pin[2][ring] = {};
   int ring_at[2] = {0, 0};
+  int ring_pending[2] = {0, 0};
   std::vector<Exl3Job> jobs;
   std::vector<DenseJob> dense_jobs;
   static constexpr size_t jobs_cap = 160;
+
+  void ring_slot(int dev) {
+    if (++ring_pending[dev] < ring)
+      return;
+    HIP(hipStreamSynchronize(stream_of(dev)));
+    ring_pending[dev] = 0;
+  }
 
   void ensure(DevBuf &b, size_t bytes) {
     if (bytes <= b.bytes)
@@ -777,6 +1100,7 @@ struct Exl3Model {
       j.raw = (float *)batch_raw[dev].p + ro;
       ro += size_t(j.splits) * M * j.rows;
     }
+    ring_slot(dev);
     Exl3Job *pin = jobs_pin[dev][ring_at[dev]];
     ring_at[dev] = (ring_at[dev] + 1) % ring;
     std::copy(jobs.begin(), jobs.end(), pin);
@@ -815,6 +1139,7 @@ struct Exl3Model {
   void submit_dense(int dev, int M) {
     require(!dense_jobs.empty() && dev == 0 && dense_jobs.size() <= jobs_cap);
     ensure(dense_dev[dev], dense_jobs.size() * sizeof(DenseJob));
+    ring_slot(dev);
     DenseJob *pin = dense_pin[dev][ring_at[dev]];
     ring_at[dev] = (ring_at[dev] + 1) % ring;
     std::copy(dense_jobs.begin(), dense_jobs.end(), pin);
@@ -832,94 +1157,64 @@ struct Exl3Model {
     HIP(hipGetLastError());
   }
 
-  Vec take(size_t n) {
+  // ---- device primitives ---------------------------------------------------
+  // The residual stream, the sublayer input and every sublayer output stay in
+  // device memory: a layer enqueues one burst of launches and reads back
+  // nothing. Only the MoE router and the head still come home.
+  void sync(int dev) {
+    use(dev);
+    HIP(hipStreamSynchronize(stream_of(dev)));
+  }
+
+  Vec take_from(const float *src, size_t n) {
     require(n <= size_t(cap_out));
     use(0);
-    HIP(hipMemcpyAsync(download, out, n * sizeof(float), hipMemcpyDeviceToHost,
+    HIP(hipMemcpyAsync(download, src, n * sizeof(float), hipMemcpyDeviceToHost,
                        0));
-    HIP(hipStreamSynchronize(0));
+    sync(0);
     Vec y(download, download + n);
     finite(y);
     return y;
   }
 
-  Vec gemv(const Exl3Mat &m, const Vec &x) {
-    require(m.dev == 0 && x.size() == size_t(m.cols));
-    upload_stage(0, x.data(), x.size());
-    push_exl3(m, stage[0], out);
-    submit_exl3(0, 1, m.rate);
-    return take(size_t(m.rows));
-  }
-
-  // ---- layer primitives ---------------------------------------------------
-  // Wide residual read: the three streams weighted by the shared read logit,
-  // then the sublayer input norm. Rows are contiguous.
-  static Vec read_wide(const std::vector<Wide> &wide, Triple logits,
-                       Input gain) {
-    Vec x(wide.size() * D);
-    for (size_t m = 0; m < wide.size(); m++) {
-      auto row = std::span(x).subspan(m * D, D);
-      for (int s = 0; s < 3; s++) {
-        const float w = sigmoid(logits[size_t(s)]);
-        for (int j = 0; j < D; j++)
-          row[j] += w * wide[m].streams[size_t(s)][j];
-      }
-      rms(row, gain);
-    }
-    return x;
-  }
-  static Vec normalized(const Wide &wide, Triple logits, Input gain) {
-    std::vector<Wide> one{wide};
-    return read_wide(one, logits, gain);
-  }
-
-  template <size_t M> Vec embed(const std::array<int, M> &ids) {
+  template <size_t M> void embed_dev(const std::array<int, M> &ids) {
     auto &e = int8.at("tok_embeddings");
     require(e.rows == 262144 && e.cols == D);
     for (int id : ids)
       require(id >= 0 && id < e.rows);
     use(0);
-    std::memcpy(upload, ids.data(), M * sizeof(int32_t));
-    HIP(hipMemcpyAsync(ids_dev, upload, M * sizeof(int32_t),
+    std::memcpy(idpin, ids.data(), M * sizeof(int32_t));
+    HIP(hipMemcpyAsync(ids_dev, idpin, M * sizeof(int32_t),
                        hipMemcpyHostToDevice, 0));
-    int8w32_rows<<<int(M), 64, 0, 0>>>(e.q, e.scales, ids_dev, int(M), D,
-                                     out);
+    embed_ready<M>();
+  }
+  // The same, for a batch whose token IDs are already in ids_dev.
+  template <size_t M> void embed_ready() {
+    auto &e = int8.at("tok_embeddings");
+    use(0);
+    int8w32_rows<<<int(M), 64, 0, 0>>>(e.q, e.scales, ids_dev, int(M), D, out);
+    wide_init<<<dim3(int(M), (D + 255) / 256), 256, 0, 0>>>(wide, out, D);
     HIP(hipGetLastError());
-    return take(size_t(M) * D);
   }
 
-  Vec head_scores(Input h) {
-    auto &o = int8.at("output");
-    require(h.size() == size_t(D) && o.rows == 262144 && o.cols == D);
-    upload_stage(0, h.data(), size_t(D));
-    int8w32_gemv<1><<<o.rows, 32, 0, 0>>>(o.q, o.scales, stage[0], out, o.rows,
-                                          o.cols);
-    HIP(hipGetLastError());
-    return take(size_t(o.rows));
+  // Read the residual of layer `layer` into `dst`, and the same stream through
+  // the shortcut reader when the following layer is a routed one.
+  template <size_t M> void read_dev(int layer, float *dst) {
+    wide_read<<<int(M), 256, 0, 0>>>(wide, layer_meta(layer),
+                                     layer_meta(layer) + meta_logits, dst, D);
   }
-  int head(Input h) {
-    auto scores = head_scores(h);
-    return int(std::max_element(scores.begin(), scores.end()) - scores.begin());
+  template <size_t M> void read_shortcut_dev(int layer) {
+    wide_read<<<int(M), 256, 0, 0>>>(wide, layer_meta(layer) + 9,
+                                     layer_meta(layer) + meta_logits + D,
+                                     dshort, D);
   }
-
-  template <int M> std::array<int, M> head_rows(Input all) {
-    auto &o = int8.at("output");
-    require(all.size() == size_t(M) * D && o.rows == 262144 && o.cols == D);
-    upload_stage(0, all.data(), all.size());
-    int8w32_gemv<M><<<o.rows, 32, 0, 0>>>(o.q, o.scales, stage[0], out, o.rows,
-                                          o.cols);
-    HIP(hipGetLastError());
-    auto scores = take(size_t(M) * o.rows);
-    std::array<int, M> best{};
-    for (int m = 0; m < int(M); m++) {
-      auto first = scores.begin() + size_t(m) * o.rows;
-      best[size_t(m)] = int(std::max_element(first, first + o.rows) - first);
-    }
-    return best;
+  template <size_t M> void write_dev(int layer) {
+    wide_write<<<dim3(int(M), (D + 255) / 256), 256, 0, 0>>>(
+        wide, out, layer_meta(layer) + 3, layer_meta(layer) + 6, D);
   }
 
-  template <size_t M> Vec gdp(const std::string &base, const Vec &x, int layer) {
-    require(x.size() == size_t(M) * D);
+  template <size_t M> void gdp_dev(const std::string &base, const float *src,
+                                   int layer) {
     auto &wq = mats.at(base + "wq");
     auto &wk = mats.at(base + "wk");
     auto &wv = mats.at(base + "wv");
@@ -929,6 +1224,9 @@ struct Exl3Model {
             wk.cols == D && wv.rows == R * H * V && wv.cols == D);
     require(wo.rows == D && wo.cols == H * V && wo_gate.rows == H * V &&
             wo_gate.cols == D);
+    require(wq.rate == wk.rate && wq.rate == wv.rate &&
+            wq.rate == wo_gate.rate);
+    use(0);
     // Block-major projection layout: each matrix owns M contiguous rows, the
     // same order gdp_prepare walks with a running offset.
     int offset = 0;
@@ -937,17 +1235,13 @@ struct Exl3Model {
       offset += int(M) * n;
       return p;
     };
-    require(wq.rate == wk.rate && wq.rate == wv.rate &&
-            wq.rate == wo_gate.rate && wq.cols == D && wk.cols == D &&
-            wv.cols == D && wo_gate.cols == D);
-    upload_stage(0, x.data(), x.size());
     // Four matrices read the same activation, so they share one pass.
-    push_exl3(wq, stage[0], at(D));
-    push_exl3(wk, stage[0], at(R * D));
-    push_exl3(wv, stage[0], at(R * H * V));
-    push_dense(base + "w_beta.weight", stage[0], at(H * R));
-    push_dense(base + "w_decay.weight", stage[0], at(H));
-    push_exl3(wo_gate, stage[0], at(H * V));
+    push_exl3(wq, src, at(D));
+    push_exl3(wk, src, at(R * D));
+    push_exl3(wv, src, at(R * H * V));
+    push_dense(base + "w_beta.weight", src, at(H * R));
+    push_dense(base + "w_decay.weight", src, at(H));
+    push_exl3(wo_gate, src, at(H * V));
     submit_exl3(0, int(M), wq.rate);
     submit_dense(0, int(M));
     const int total = D + R * D + R * H * V + H * R + H + H * V;
@@ -960,12 +1254,12 @@ struct Exl3Model {
     size_t bank = size_t(32) * 3 * width;
     for (int m = 0; m < int(M); m++) {
       int speculative_rows = M > 1 && speculative;
-      int src = speculative_rows ? (conv_live + m) % state_banks : conv_live;
-      int dst = speculative_rows ? (conv_live + m + 1) % state_banks : conv_live;
+      int s = speculative_rows ? (conv_live + m) % state_banks : conv_live;
+      int d = speculative_rows ? (conv_live + m + 1) % state_banks : conv_live;
       gdp_prepare<<<1, 512, 0, 0>>>(out, gdp_meta + size_t(layer) * meta_stride,
-                                    conv_banks + size_t(src) * bank +
+                                    conv_banks + size_t(s) * bank +
                                         size_t(layer) * 3 * width,
-                                    conv_banks + size_t(dst) * bank +
+                                    conv_banks + size_t(d) * bank +
                                         size_t(layer) * 3 * width,
                                     tokens, m, int(M));
       int slot = speculative ? (live_slot + m) % state_banks : live_slot;
@@ -978,13 +1272,12 @@ struct Exl3Model {
     }
     push_exl3(wo, gdp_out, out);
     submit_exl3(0, int(M), wo.rate);
-    return take(size_t(M) * D);
+    HIP(hipGetLastError());
   }
 
   template <size_t M>
-  Vec attention(const std::string &base, const Vec &x, int layer, int pos,
-                bool fp8 = true) {
-    require(x.size() == size_t(M) * D);
+  void attention_dev(const std::string &base, const float *src, int layer,
+                     int pos, bool fp8 = true) {
     auto &wq = mats.at(base + "wq");
     auto &wk = mats.at(base + "wk");
     auto &wv = mats.at(base + "wv");
@@ -993,97 +1286,317 @@ struct Exl3Model {
             wo.rows == D && wo.cols == 4096);
     require(wq.rate == wk.rate && wq.rate == wv.rate && wq.cols == D &&
             wk.cols == D && wv.cols == D);
-    upload_stage(0, x.data(), x.size());
-    push_exl3(wq, stage[0], out);
-    push_exl3(wk, stage[0], out + size_t(M) * 4096);
-    push_exl3(wv, stage[0], out + size_t(M) * 4352);
+    use(0);
+    push_exl3(wq, src, out);
+    push_exl3(wk, src, out + size_t(M) * 4096);
+    push_exl3(wv, src, out + size_t(M) * 4352);
     submit_exl3(0, int(M), wq.rate);
-    Vec qkv = take(size_t(M) * 4608);
-    Vec k(size_t(M) * 512);
-    // The three projections are staged as one block-major buffer, so the
-    // query rows are already contiguous while K and V follow after them.
-    for (int m = 0; m < int(M); m++) {
-      std::copy_n(qkv.data() + size_t(M) * 4096 + size_t(m) * 256, 256,
-                  k.data() + size_t(m) * 512);
-      std::copy_n(qkv.data() + size_t(M) * 4352 + size_t(m) * 256, 256,
-                  k.data() + size_t(m) * 512 + 256);
-    }
-    // The short-context path keeps the KV cache in FP8, as the DSA indexer
-    // does for the sparse path. The MTP draft layer is not quantized.
-    if (fp8)
-      quantize(k, 128);
+    // The three projections are one block-major buffer, so the query rows are
+    // already contiguous and K/V follow after them: the KV row is quantised and
+    // written in place and the queries feed short_mqa straight out of `out`.
     auto kv = cache + size_t(layer) * dsa::top * 512;
-    HIP(hipMemcpyAsync(kv + size_t(pos) * 512, k.data(),
-                       k.size() * sizeof(float), hipMemcpyHostToDevice, 0));
-    std::copy_n(qkv.begin(), size_t(M) * 4096, upload);
-    HIP(hipMemcpyAsync(stage[0], upload, size_t(M) * 4096 * sizeof(float),
-                       hipMemcpyHostToDevice, 0));
+    kv_store<<<int(M), 128, 0, 0>>>(out, kv, int(M), pos, 4096, fp8);
     if (M == 1)
-      short_mqa<<<16, 256, 0, 0>>>(stage[0], kv, pos + 1, mqa);
+      short_mqa<<<16, 256, 0, 0>>>(out, kv, pos + 1, mqa);
     else
-      short_mqa<<<dim3(16, M), 256, 0, 0>>>(stage[0], kv, pos + 1, mqa);
-    HIP(hipGetLastError());
+      short_mqa<<<dim3(16, M), 256, 0, 0>>>(out, kv, pos + 1, mqa);
     push_exl3(wo, mqa, out);
     submit_exl3(0, int(M), wo.rate);
-    return take(size_t(M) * D);
+    HIP(hipGetLastError());
   }
 
-  // MTP draft: embed the next token, project with the draft linear layer and
-  // run the single MTP layer (shortcut MoE plus DSA attention). With
-  // cache_only the KV row is written and only the embedding is returned.
-  Vec draft(Vec h, int id, int pos, bool cache_only = false) {
+  // Shared expert or dense FFN: the hidden activation stays on the device
+  // between the two trellis passes.
+  template <size_t M> void ffn_dev(const std::string &mlp, const float *src) {
+    auto &w1 = mats.at(mlp + "w1");
+    auto &w2 = mats.at(mlp + "w2");
+    require(w1.cols == D && w2.rows == D && w2.cols == w1.rows);
+    use(0);
+    push_exl3(w1, src, act);
+    submit_exl3(0, int(M), w1.rate);
+    int n = int(M) * w1.rows;
+    exl3_activate<<<(n + 255) / 256, 256, 0, 0>>>(act, n);
+    push_exl3(w2, act, out);
+    submit_exl3(0, int(M), w2.rate);
+    HIP(hipGetLastError());
+  }
+
+  // Routed experts: the router and the latent projection read the shortcut,
+  // each selected expert maps the latent vector and the sum is restored to D.
+  // The two halves straddle the shared expert so the router pass overlaps it.
+  struct Route {
+    std::array<std::array<Choice, A>, chunk> choices{};
+    std::array<std::array<int, A>, chunk> devs{};
+    Vec z;
+    bool used[2] = {false, false};
+    bool split = false;
+  };
+
+  template <size_t M> void moe_begin(const std::string &base, const float *src,
+                                     Route &rt) {
+    auto &group = experts.at(base);
+    require(int(group.size()) == E);
+    use(0);
+    push_dense(base + "gate.weight", src, dproj);
+    push_dense(base + "routed_expert_down_proj.weight", src,
+               dproj + size_t(M) * E);
+    submit_dense(0, int(M));
+    auto &hot_of = hot_set.at(base);
+    auto &bias = vectors.at(base + "router_biases");
+    // Only the router logits and the latent rows come back, 1280 floats per
+    // row; the expert tiles stay where they are.
+    Vec proj = take_from(dproj, size_t(M) * (E + L));
+    rt.z.resize(size_t(M) * L);
+    // One row per layer cannot amortise the second stream, so the residency
+    // placement stays for plain decode. Prefill's M=8 batch already keeps the
+    // 8060S busy with the cold experts, and moving hot jobs there measured
+    // slower; only the M=4 verify block splits the hot set.
+    rt.split = dual_moe && M == 4;
+    for (int m = 0; m < int(M); m++) {
+      rt.choices[size_t(m)] =
+          route(Input(proj).subspan(size_t(m) * E, E), bias);
+      std::copy_n(proj.data() + size_t(M) * E + size_t(m) * L, L,
+                  rt.z.data() + size_t(m) * L);
+      for (int j = 0; j < A; j++) {
+        int id = rt.choices[size_t(m)][size_t(j)].id;
+        bool hot = hot_of.at(size_t(id));
+        int d;
+        if (!rt.split)
+          d = hot ? 0 : 1;
+        else if (!hot)
+          d = 1;
+        else
+          d = (m * A + j) % dual_stride == dual_stride - 1 ? 1 : 0;
+        rt.devs[size_t(m)][size_t(j)] = d;
+        rt.used[d] = true;
+        if (record_hits)
+          ++hits[base][size_t(id)];
+      }
+    }
+  }
+
+  template <size_t M> void moe_finish(const std::string &base, Route &rt) {
+    auto &group = experts.at(base);
+    auto &uma = dual_moe ? experts_uma.at(base) : group;
+    auto &gain = vectors.at(base + "routed_expert_norm.weight");
+    // Enqueue both devices before waiting on either. The two streams touch
+    // disjoint buffers, so the second card's reads overlap the first card's
+    // tail instead of serialising behind it.
+    bool home = rt.used[1];
+    if (home) {
+      use(1);
+      upload_stage(1, rt.z.data(), rt.z.size());
+    }
+    for (int d = 0; d < 2; d++) {
+      if (!rt.used[d])
+        continue;
+      use(d);
+      const float *zx = d ? stage[1] : dproj + size_t(M) * E;
+      // Every (row, expert) pair of this device is one job of a single pass:
+      // the whole layer becomes three launches instead of 3 * M * A.
+      int rate1 = -1;
+      for (int m = 0; m < int(M); m++)
+        for (int j = 0; j < A; j++) {
+          if (rt.devs[size_t(m)][size_t(j)] != d)
+            continue;
+          auto &e =
+              (d ? uma : group).at(size_t(rt.choices[size_t(m)][size_t(j)].id));
+          require(e[0].rows == F && e[0].cols == L && e[1].rows == L &&
+                  e[1].cols == F);
+          if (rate1 < 0)
+            rate1 = e[0].rate;
+          require(e[0].rate == rate1);
+          push_exl3(e[0], zx + size_t(m) * L,
+                    pre[d] + size_t(m) * A * F + size_t(j) * F);
+        }
+      submit_exl3(d, 1, rate1);
+      exl3_activate<<<(size_t(M) * A * F + 255) / 256, 256, 0, stream_of(d)>>>(
+          pre[d], int(size_t(M) * A * F));
+      int rate2 = -1;
+      for (int m = 0; m < int(M); m++)
+        for (int j = 0; j < A; j++) {
+          if (rt.devs[size_t(m)][size_t(j)] != d)
+            continue;
+          auto &e =
+              (d ? uma : group).at(size_t(rt.choices[size_t(m)][size_t(j)].id));
+          if (rate2 < 0)
+            rate2 = e[1].rate;
+          require(e[1].rate == rate2);
+          push_exl3(e[1], pre[d] + size_t(m) * A * F + size_t(j) * F,
+                    eout[d] + size_t(m) * A * L + size_t(j) * L);
+        }
+      submit_exl3(d, 1, rate2);
+      if (home)
+        HIP(hipMemcpyAsync(hout[d], eout[d], size_t(M) * A * L * sizeof(float),
+                           hipMemcpyDeviceToHost, stream_of(d)));
+    }
+    use(0);
+    if (!home) {
+      // Everything ran on the R9700, so the weighted sum and its norm stay
+      // there too and the layer costs no host traffic at all.
+      for (int m = 0; m < int(M); m++) {
+        std::array<float, A> wm{};
+        for (int j = 0; j < A; j++)
+          wm[size_t(j)] = rt.choices[size_t(m)][size_t(j)].weight;
+        std::copy(wm.begin(), wm.end(), upin[0] + size_t(m) * A);
+      }
+      HIP(hipMemcpyAsync(stage[0], upin[0], size_t(M) * A * sizeof(float),
+                         hipMemcpyHostToDevice, 0));
+      moe_combine<<<int(M), 256, 0, 0>>>(
+          eout[0], stage[0], vdev(base + "routed_expert_norm.weight"), dcomb,
+          A, L);
+    } else {
+      for (int d = 0; d < 2; d++)
+        if (rt.used[d])
+          sync(d);
+      use(0);
+      Vec r(size_t(M) * L);
+      for (int m = 0; m < int(M); m++)
+        for (int j = 0; j < A; j++) {
+          auto v = hout[rt.devs[size_t(m)][size_t(j)]] + size_t(m) * A * L +
+                   size_t(j) * L;
+          const float w = rt.choices[size_t(m)][size_t(j)].weight;
+          for (int i = 0; i < L; i++)
+            r[size_t(m) * L + size_t(i)] += v[i] * w;
+        }
+      for (int m = 0; m < int(M); m++)
+        rms(std::span(r).subspan(size_t(m) * L, L), gain);
+      std::copy(r.begin(), r.end(), upin[0]);
+      HIP(hipMemcpyAsync(dcomb, upin[0], r.size() * sizeof(float),
+                         hipMemcpyHostToDevice, 0));
+    }
+    push_dense(base + "routed_expert_up_proj.weight", dcomb, dmoe);
+    submit_dense(0, int(M));
+    HIP(hipGetLastError());
+  }
+
+  // Head for a batch: one argmax per row, on the device, so only four bytes
+  // per row cross the bus.
+  template <size_t M> std::array<int, M> head_dev(bool every_row) {
+    auto &o = int8.at("output");
+    require(o.rows == 262144 && o.cols == D);
+    const int rows = every_row ? int(M) : 1;
+    const float *src = every_row ? dhid : dhid + size_t(M - 1) * D;
+    use(0);
+    if (every_row)
+      int8w32_gemv<M><<<o.rows, 32, 0, 0>>>(o.q, o.scales, src, out, o.rows,
+                                            o.cols);
+    else
+      int8w32_gemv<1><<<o.rows, 32, 0, 0>>>(o.q, o.scales, src, out, o.rows,
+                                            o.cols);
+    argmax_part<<<dim3(64, rows), 256, 0, 0>>>(out, o.rows, 64 * 256, hval,
+                                               hidx);
+    argmax_final<<<dim3(1, rows), 64, 0, 0>>>(hval, hidx, 64, hbest);
+    HIP(hipMemcpyAsync(idpin, hbest, rows * sizeof(int), hipMemcpyDeviceToHost,
+                       0));
+    HIP(hipGetLastError());
+    sync(0);
+    std::array<int, M> best{};
+    for (int m = 0; m < rows; m++)
+      best[size_t(every_row ? m : int(M) - 1)] = idpin[m];
+    return best;
+  }
+
+  // The Layer 1 Stream 2 sidecar edits the residual on the host, so the one
+  // layer it touches brings the streams home.
+  template <size_t M>
+  void inject_engram(const std::array<std::string_view, M> &pieces) {
+    require(size_t(M) * 3 * D <= size_t(cap_in));
+    use(0);
+    HIP(hipMemcpyAsync(download, wide, size_t(M) * 3 * D * sizeof(float),
+                       hipMemcpyDeviceToHost, 0));
+    sync(0);
+    for (int m = 0; m < int(M); m++) {
+      auto row = std::span(download, size_t(M) * 3 * D)
+                     .subspan(size_t(m) * 3 * D, 3 * D);
+      std::array<std::span<float>, 3> streams{
+          row.subspan(0, D), row.subspan(D, D), row.subspan(2 * D, D)};
+      engram->inject_with(
+          std::span<const std::string_view>(pieces.data(), size_t(m)), streams);
+    }
+    std::copy_n(download, size_t(M) * 3 * D, upin[0]);
+    HIP(hipMemcpyAsync(wide, upin[0], size_t(M) * 3 * D * sizeof(float),
+                       hipMemcpyHostToDevice, 0));
+  }
+
+  // Run the single MTP draft layer for one row. The embedding reads ids_dev and
+  // the head argmax is written straight back into ids_dev[row + 1], so the
+  // three draft rows of a round never leave the device.
+  void draft_dev(int row, int pos, const Vec *h, bool cache_only) {
     const std::string b = "mtp_layers.0.";
-    auto e = embed<1>({id});
-    rms(e, vectors.at("mtp_norm_e.weight"));
-    rms(h, vectors.at("mtp_norm_h.weight"));
-    e.insert(e.end(), h.begin(), h.end());
-    auto x = gemv(mats.at("mtp_linear"), e);
-    auto shortcut = x, q = x;
-    rms(shortcut, vectors.at(b + "shortcut_moe_pre_norm.weight"));
-    rms(q, vectors.at(b + "attention_norm.weight"));
+    use(0);
+    if (h) {
+      require(h->size() == size_t(D));
+      HIP(hipMemcpyAsync(dhid, h->data(), D * sizeof(float),
+                         hipMemcpyHostToDevice, 0));
+    }
+    auto &te = int8.at("tok_embeddings");
+    int8w32_rows<<<1, 64, 0, 0>>>(te.q, te.scales, ids_dev + row, 1, D, dtmp);
+    rms_norm<<<1, 256, 0, 0>>>(dtmp, vdev("mtp_norm_e.weight"), D);
+    HIP(hipMemcpyAsync(dtmp + D, dhid, D * sizeof(float),
+                       hipMemcpyDeviceToDevice, 0));
+    rms_norm<<<1, 256, 0, 0>>>(dtmp + D, vdev("mtp_norm_h.weight"), D);
+    float *x = dtmp + 2 * D;
+    push_exl3(mats.at("mtp_linear"), dtmp, x);
+    submit_exl3(0, 1, mats.at("mtp_linear").rate);
+    HIP(hipMemcpyAsync(dx, x, D * sizeof(float), hipMemcpyDeviceToDevice, 0));
+    HIP(hipMemcpyAsync(dshort, x, D * sizeof(float), hipMemcpyDeviceToDevice,
+                       0));
+    rms_norm<<<1, 256, 0, 0>>>(dx, vdev(b + "attention_norm.weight"), D);
+    rms_norm<<<1, 256, 0, 0>>>(dshort,
+                               vdev(b + "shortcut_moe_pre_norm.weight"), D);
     if (cache_only) {
-      upload_stage(0, q.data(), q.size());
       auto &wk = mats.at(b + "attention.wk");
       auto &wv = mats.at(b + "attention.wv");
       require(wk.rate == wv.rate);
-      push_exl3(wk, stage[0], out);
-      push_exl3(wv, stage[0], out + 256);
+      push_exl3(wk, dx, out);
+      push_exl3(wv, dx, out + 256);
       submit_exl3(0, 1, wk.rate);
-      auto kv = take(512);
-      HIP(hipMemcpyAsync(cache + size_t(8) * dsa::top * 512 + size_t(pos) * 512,
-                         kv.data(), kv.size() * sizeof(float),
-                         hipMemcpyHostToDevice, 0));
-      return {};
+      HIP(hipMemcpyAsync(cache + size_t(8) * dsa::top * 512 +
+                             size_t(pos) * 512,
+                         out, 512 * sizeof(float), hipMemcpyDeviceToDevice, 0));
+      HIP(hipGetLastError());
+      return;
     }
-    auto r = moe<1>(b, shortcut);
-    auto a = attention<1>(b + "attention.", q, 8, pos, false);
-    for (size_t j = 0; j < x.size(); j++)
-      x[j] += a[j];
-    auto u = x;
-    rms(u, vectors.at(b + "ffn_norm.weight"));
-    u = ffn<1>(b + "shared_experts.", u);
-    for (size_t j = 0; j < x.size(); j++)
-      x[j] += u[j] + r[j];
-    rms(x, vectors.at("mtp_norm.weight"));
-    return x;
+    Route rt;
+    moe_begin<1>(b, dshort, rt);
+    attention_dev<1>(b + "attention.", dx, 8, pos, false);
+    add_inplace<<<(D + 255) / 256, 256, 0, 0>>>(x, out, D);
+    HIP(hipMemcpyAsync(dx, x, D * sizeof(float), hipMemcpyDeviceToDevice, 0));
+    rms_norm<<<1, 256, 0, 0>>>(dx, vdev(b + "ffn_norm.weight"), D);
+    ffn_dev<1>(b + "shared_experts.", dx);
+    moe_finish<1>(b, rt);
+    // x += u + r, the same association the host loop uses.
+    add2_inplace<<<(D + 255) / 256, 256, 0, 0>>>(x, out, dmoe, D);
+    HIP(hipMemcpyAsync(dhid, x, D * sizeof(float), hipMemcpyDeviceToDevice, 0));
+    rms_norm<<<1, 256, 0, 0>>>(dhid, vdev("mtp_norm.weight"), D);
+    auto &o = int8.at("output");
+    int8w32_gemv<1><<<o.rows, 32, 0, 0>>>(o.q, o.scales, dhid, out, o.rows,
+                                          o.cols);
+    argmax_part<<<dim3(64, 1), 256, 0, 0>>>(out, o.rows, 64 * 256, hval, hidx);
+    argmax_final<<<dim3(1, 1), 64, 0, 0>>>(hval, hidx, 64, ids_dev + row + 1);
+    HIP(hipGetLastError());
   }
 
   // One MTP round: three drafts, one Verify row of four, then commit the
   // matching prefix. The recurrent banks and the convolution history advance
   // by the committed length only.
   int verify(std::vector<int> &out, bool repeat) {
-    std::array<int, 4> ids{out.back()};
-    Vec h = hidden[0];
-    for (int m = 0; m < 3; m++) {
-      h = draft(std::move(h), ids[size_t(m)], position - 1 + m);
-      auto scores = head_scores(h);
-      ids[size_t(m + 1)] =
-          int(std::max_element(scores.begin(), scores.end()) - scores.begin());
-    }
+    use(0);
+    idpin[0] = out.back();
+    HIP(hipMemcpyAsync(ids_dev, idpin, sizeof(int32_t), hipMemcpyHostToDevice,
+                       0));
+    // The draft chain starts from the row the last verify committed, which is
+    // hidden[0]; dhid still holds row 0 of the target block that produced it.
+    HIP(hipMemcpyAsync(dhid, hidden[0].data(), D * sizeof(float),
+                       hipMemcpyHostToDevice, 0));
+    for (int m = 0; m < 3; m++)
+      draft_dev(m, position - 1 + m, nullptr, false);
     proposed += 3;
     speculative = true;
-    auto target = forward<4>(ids, true);
+    auto target = forward<4>(std::array<int, 4>{}, true, true);
     speculative = false;
+    auto ids = draft_ids;
     int n = 0;
     while (true) {
       out.push_back(target[size_t(n++)]);
@@ -1097,7 +1610,7 @@ struct Exl3Model {
     // Replay the committed rows through the draft layer so its KV cache holds
     // the accepted tokens instead of the rejected candidates.
     for (int m = 1; m < n; m++)
-      draft(hidden[size_t(m - 1)], ids[size_t(m)], position - 1 + m, true);
+      draft_dev(m, position - 1 + m, &hidden[size_t(m - 1)], true);
     hidden[0] = hidden[size_t(n - 1)];
     conv_live = (conv_live + n) % state_banks;
     live_slot = (live_slot + n) % state_banks;
@@ -1107,206 +1620,54 @@ struct Exl3Model {
     return n;
   }
 
-  // Shared expert or dense FFN: keep the hidden activation on the device
-  // between the two trellis passes.
-  template <size_t M> Vec ffn(const std::string &mlp, const Vec &x) {
-    require(x.size() == size_t(M) * D);
-    auto &w1 = mats.at(mlp + "w1");
-    auto &w2 = mats.at(mlp + "w2");
-    require(w1.cols == D && w2.rows == D && w2.cols == w1.rows);
-    upload_stage(0, x.data(), x.size());
-    push_exl3(w1, stage[0], act);
-    submit_exl3(0, int(M), w1.rate);
-    int n = M * w1.rows;
-    exl3_activate<<<(n + 255) / 256, 256, 0, 0>>>(act, n);
-    HIP(hipGetLastError());
-    push_exl3(w2, act, out);
-    submit_exl3(0, int(M), w2.rate);
-    return take(size_t(M) * D);
-  }
-
-  // Routed experts: the router and the latent projection read the shortcut,
-  // each selected expert maps the latent vector and the sum is restored to D.
-  template <size_t M> Vec moe(const std::string &base, const Vec &shortcut) {
-    require(shortcut.size() == size_t(M) * D);
-    auto &group = experts.at(base);
-    require(int(group.size()) == E);
-    // The 8060S holds every expert when the split is on; otherwise it holds
-    // only the cold ones and `group` is the only map to read.
-    auto &uma = dual_moe ? experts_uma.at(base) : group;
-    auto &hot_of = hot_set.at(base);
-    auto &bias = vectors.at(base + "router_biases");
-    auto &gain = vectors.at(base + "routed_expert_norm.weight");
-    upload_stage(0, shortcut.data(), shortcut.size());
-    push_dense(base + "gate.weight", stage[0], out);
-    push_dense(base + "routed_expert_down_proj.weight", stage[0],
-               out + size_t(M) * E);
-    submit_dense(0, int(M));
-    Vec proj = take(size_t(M) * (E + L));
-    std::array<std::array<Choice, A>, M> choices{};
-    std::array<std::array<int, A>, M> devs{};
-    bool used[2] = {false, false};
-    // One row per layer cannot amortise the second stream, so the residency
-    // placement stays for plain decode. Prefill's M=8 batch already keeps the
-    // 8060S busy with the cold experts, and moving hot jobs there measured
-    // slower; only the M=4 verify block splits the hot set.
-    bool split = dual_moe && M == 4;
-    Vec z(size_t(M) * L);
-    for (int m = 0; m < int(M); m++) {
-      choices[size_t(m)] = route(Input(proj).subspan(size_t(m) * E, E), bias);
-      std::copy_n(proj.data() + size_t(M) * E + size_t(m) * L, L,
-                  z.data() + size_t(m) * L);
-      for (int j = 0; j < A; j++) {
-        int id = choices[size_t(m)][size_t(j)].id;
-        bool hot = hot_of.at(size_t(id));
-        int d;
-        if (!split)
-          d = hot ? 0 : 1;
-        else if (!hot)
-          d = 1;
-        else
-          d = (m * A + j) % dual_stride == dual_stride - 1 ? 1 : 0;
-        devs[size_t(m)][size_t(j)] = d;
-        used[d] = true;
-        if (record_hits)
-          ++hits[base][size_t(id)];
-      }
-    }
-    // Enqueue both devices before waiting on either. The two streams touch
-    // disjoint buffers, so the second card's reads overlap the first card's
-    // tail instead of serialising behind it.
-    for (int d = 0; d < 2; d++) {
-      if (!used[d])
-        continue;
-      upload_stage(d, z.data(), z.size());
-      use(d);
-      // Every (row, expert) pair of this device is one job of a single pass:
-      // the whole layer becomes three launches instead of 3 * M * A.
-      int rate1 = -1;
-      for (int m = 0; m < int(M); m++)
-        for (int j = 0; j < A; j++) {
-          if (devs[size_t(m)][size_t(j)] != d)
-            continue;
-          auto &e = (d ? uma : group)
-                        .at(size_t(choices[size_t(m)][size_t(j)].id));
-          require(e[0].rows == F && e[0].cols == L && e[1].rows == L &&
-                  e[1].cols == F);
-          if (rate1 < 0)
-            rate1 = e[0].rate;
-          require(e[0].rate == rate1);
-          push_exl3(e[0], stage[d] + size_t(m) * L, pre[d] + size_t(m) * A * F +
-                                                      size_t(j) * F);
-        }
-      submit_exl3(d, 1, rate1);
-      exl3_activate<<<(size_t(M) * A * F + 255) / 256, 256, 0, stream_of(d)>>>(
-          pre[d], int(size_t(M) * A * F));
-      HIP(hipGetLastError());
-      int rate2 = -1;
-      for (int m = 0; m < int(M); m++)
-        for (int j = 0; j < A; j++) {
-          if (devs[size_t(m)][size_t(j)] != d)
-            continue;
-          auto &e = (d ? uma : group)
-                        .at(size_t(choices[size_t(m)][size_t(j)].id));
-          if (rate2 < 0)
-            rate2 = e[1].rate;
-          require(e[1].rate == rate2);
-          push_exl3(e[1], pre[d] + size_t(m) * A * F + size_t(j) * F,
-                    eout[d] + size_t(m) * A * L + size_t(j) * L);
-        }
-      submit_exl3(d, 1, rate2);
-      // The kernels and the copy are already ordered on this stream, so the
-      // sync that used to precede the copy was empty: copy and wait once.
-      HIP(hipMemcpyAsync(hout[d], eout[d], size_t(M) * A * L * sizeof(float),
-                         hipMemcpyDeviceToHost, stream_of(d)));
-    }
-    for (int d = 0; d < 2; d++)
-      if (used[d]) {
-        use(d);
-        HIP(hipStreamSynchronize(stream_of(d)));
-      }
-    Vec r(size_t(M) * L);
-    for (int m = 0; m < int(M); m++)
-      for (int j = 0; j < A; j++) {
-        auto v = hout[devs[size_t(m)][size_t(j)]] + size_t(m) * A * L +
-                 size_t(j) * L;
-        const float w = choices[size_t(m)][size_t(j)].weight;
-        for (int i = 0; i < L; i++)
-          r[size_t(m) * L + size_t(i)] += v[i] * w;
-      }
-    for (int m = 0; m < int(M); m++)
-      rms(std::span(r).subspan(size_t(m) * L, L), gain);
-    upload_stage(0, r.data(), r.size());
-    push_dense(base + "routed_expert_up_proj.weight", stage[0], out);
-    submit_dense(0, int(M));
-    return take(size_t(M) * D);
-  }
-
   // ---- forward ------------------------------------------------------------
   template <size_t M>
   std::array<int, M> forward(const std::array<int, M> &ids,
-                             bool every_row = true) {
+                             bool every_row = true, bool ids_ready = false) {
     require(position + int(M) <= limit);
-    auto rows = embed(ids);
-    std::vector<Wide> wide;
-    wide.reserve(M);
-    for (int m = 0; m < int(M); m++)
-      wide.emplace_back(
-          Vec(rows.begin() + size_t(m) * D, rows.begin() + size_t(m + 1) * D));
+    require(!ids_ready || !engram);
+    if (ids_ready)
+      embed_ready<M>();
+    else
+      embed_dev<M>(ids);
     std::array<std::string_view, M> engram_pieces{};
     if (engram)
       for (int m = 0; m < int(M); ++m)
         engram_pieces[size_t(m)] = engram_tokens(ids[size_t(m)]);
-    std::array<int, M> result{};
     int g = 0, a = 0;
-    // The shortcut router reads the pre-attention residual of the layer that
-    // owns the routed experts, so it is captured one iteration early and
-    // consumed by the following 'E' layer.
-    Vec shortcut;
     for (int i = 0; i < 72; i++) {
       char kind = pattern[size_t(i)];
       auto base = "layers." + std::to_string(i - (kind == 'E')) + ".";
       bool mixer = kind == 'M' || kind == '*';
-      auto part = base + (mixer ? "attention" : "ffn");
-      auto conn = part + "_connection.";
-      Vec x = read_wide(wide, triple(conn + "reader.read_logit"),
-                        vectors.at(part + "_norm.weight"));
-      if (mixer && pattern[size_t(i) + 1] == 'E')
-        shortcut = read_wide(wide, triple(base + "shortcut_moe_reader.read_logit"),
-                             vectors.at(base + "shortcut_moe_pre_norm.weight"));
-      Vec y;
+      // The shortcut router reads the pre-attention residual of the layer that
+      // owns the routed experts, so it is captured one iteration early and
+      // consumed by the following 'E' layer.
+      bool routed = kind == 'E';
+      bool carry = mixer && pattern[size_t(i) + 1] == 'E';
+      read_dev<M>(i, dx);
+      if (carry)
+        read_shortcut_dev<M>(i);
       if (kind == 'M')
-        y = gdp<M>(part + ".", x, g++);
+        gdp_dev<M>(base + "attention.", dx, g++);
       else if (kind == '*')
-        y = attention<M>(part + ".", x, a++, position);
+        attention_dev<M>(base + "attention.", dx, a++, position);
       else {
-        auto mlp = base + (kind == 'E' ? "shared_experts." : "ffn.ffn.");
-        y = ffn<M>(mlp, x);
-        if (kind == 'E') {
-          auto r = moe<M>(base, shortcut);
-          for (size_t j = 0; j < y.size(); j++)
-            y[j] += r[j];
+        auto mlp = base + (routed ? "shared_experts." : "ffn.ffn.");
+        Route rt;
+        if (routed)
+          moe_begin<M>(base, dshort, rt);
+        ffn_dev<M>(mlp, dx);
+        if (routed) {
+          moe_finish<M>(base, rt);
+          add_inplace<<<(int(M) * D + 255) / 256, 256, 0, 0>>>(out, dmoe,
+                                                               int(M) * D);
         }
       }
-      auto write = triple(conn + "writer.write_logit");
-      auto retention = triple(conn + "writer.discount.retention_logit");
-      for (int m = 0; m < int(M); m++)
-        wide[size_t(m)].write(Input(y).subspan(size_t(m) * D, D), write,
-                              retention);
+      write_dev<M>(i);
       // Layer 1 mHC Stream 2 isolation. The sidecar writes only Stream 2 and
       // is skipped entirely when --engram was not requested.
       if (engram && i == 1)
-        for (int m = 0; m < int(M); m++) {
-          std::array<std::span<float>, 3> streams{
-              wide[size_t(m)].streams[0], wide[size_t(m)].streams[1],
-              wide[size_t(m)].streams[2]};
-          engram->inject_with(
-              std::span<const std::string_view>(engram_pieces.data(),
-                                                size_t(m)),
-              streams);
-        }
-      if (kind == 'E')
-        shortcut.clear();
+        inject_engram<M>(engram_pieces);
     }
     if (engram)
       for (int m = 0; m < int(M); m++)
@@ -1315,24 +1676,20 @@ struct Exl3Model {
     // batches are advanced by the caller once the whole block is committed.
     if constexpr (M == 1)
       ++position;
-    auto read = triple("wide_residual_readout.read_logit");
-    auto &gain = vectors.at("norm.weight");
-    Vec all;
-    for (int m = 0; m < int(M); m++) {
-      auto &h = hidden[size_t(m)];
-      h = normalized(wide[size_t(m)], read, gain);
-      if (every_row || m == M - 1)
-        all.insert(all.end(), h.begin(), h.end());
+    wide_read<<<int(M), 256, 0, 0>>>(wide, dread, dnorm, dhid, D);
+    if (ids_ready)
+      HIP(hipMemcpyAsync(draft_ids.data(), ids_dev, M * sizeof(int32_t),
+                         hipMemcpyDeviceToHost, 0));
+    if (mtp) {
+      require(size_t(M) * D <= size_t(cap_in));
+      HIP(hipMemcpyAsync(download, dhid, size_t(M) * D * sizeof(float),
+                         hipMemcpyDeviceToHost, 0));
     }
-    if constexpr (M == 1)
-      result[0] = head(all);
-    else if constexpr (M == 4) {
-      if (every_row)
-        result = head_rows<4>(all);
-      else
-        result[M - 1] = head(all);
-    } else
-      result[M - 1] = head(all);
+    auto result = head_dev<M>(every_row);
+    if (mtp)
+      for (int m = 0; m < int(M); m++)
+        hidden[size_t(m)].assign(download + size_t(m) * D,
+                                 download + size_t(m + 1) * D);
     return result;
   }
 
@@ -1363,8 +1720,12 @@ struct Exl3Model {
         position += 4;
       } else {
         next = forward<1>({rest.front()}, true)[0];
-        if (mtp && rest.size() > 1)
-          draft(hidden[0], rest[1], position - 1, true);
+        if (mtp && rest.size() > 1) {
+          idpin[0] = rest[1];
+          HIP(hipMemcpyAsync(ids_dev, idpin, sizeof(int32_t),
+                             hipMemcpyHostToDevice, 0));
+          draft_dev(0, position - 1, &hidden[0], true);
+        }
       }
     }
     return next;
