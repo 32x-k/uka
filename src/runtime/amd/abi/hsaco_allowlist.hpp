@@ -58,17 +58,25 @@ struct HsacoKernelFeatures {
     unsigned fixed_lds_bytes;
     unsigned fixed_private_bytes;
     bool has_dynamic_stack;
-    bool has_register_spills;
+    bool has_vgpr_spills;
     bool valid_descriptor;
     bool supported_kernargs;
 };
 
+// Scratch memory is the disqualifier, not the spill counters. The runtime does
+// not allocate a private segment or a dynamic stack, so a kernel that needs
+// either cannot run; those two predicates already reject it. SGPR spills land
+// in VGPR space and need no scratch, so a nonzero .sgpr_spill_count on its own
+// (with zero private segment, as measured on the EXL3 matvec family) is
+// harmless. VGPR spills are still rejected: they do need scratch, so a nonzero
+// count with zero private segment would mean the metadata and the code
+// disagree, which is not a state to dispatch from.
 constexpr bool allowed(ArchTraits arch, HsacoKernelFeatures kernel) {
     return kernel.wavefront_size == arch.wavefront_size &&
            std::has_single_bit(kernel.kernarg_alignment) &&
            kernel.fixed_lds_bytes <= arch.max_fixed_lds_bytes &&
            kernel.fixed_private_bytes == 0 && !kernel.has_dynamic_stack &&
-           !kernel.has_register_spills && kernel.valid_descriptor &&
+           !kernel.has_vgpr_spills && kernel.valid_descriptor &&
            kernel.supported_kernargs;
 }
 

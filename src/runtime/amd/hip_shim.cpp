@@ -232,6 +232,14 @@ struct State {
     std::unordered_map<void**, std::shared_ptr<ModuleImage>> modules;
     std::unordered_map<hipModule_t, std::shared_ptr<ModuleImage>> driver_modules;
     std::unordered_map<const void*, std::shared_ptr<ModuleImage>> kernel_module;
+    // __hipRegisterVar records the host shadow variable, the module it lives in
+    // and the ELF symbol name, so hipMemcpyToSymbol can resolve a GPU address.
+    struct DeviceVar {
+        std::shared_ptr<ModuleImage> module;
+        std::string name;
+        size_t bytes = 0;
+    };
+    std::unordered_map<const void*, DeviceVar> device_vars;
     std::unordered_map<void*, AllocationRecord> allocations;
     std::unordered_map<hipStream_t, std::unique_ptr<StreamState>> streams;
     std::unordered_map<hipEvent_t, std::unique_ptr<EventState>> events;
@@ -1273,6 +1281,56 @@ const char* hsaco_arch(const void* image) {
     throw std::invalid_argument("unsupported HSACO target flags");
 }
 
+// A code object's ELF symbol value is an offset from the start of the loaded
+// image, which the queue maps as one allocation. Device globals live in the
+// PT_LOAD extent, so base + st_value is the address the GPU reads.
+uint64_t hsaco_symbol_value(std::span<const std::byte> image, std::string_view name) {
+    Elf64_Ehdr header{};
+    if (image.size() < sizeof(header)) throw std::invalid_argument("truncated HSACO");
+    std::memcpy(&header, image.data(), sizeof(header));
+    if (header.e_shentsize != sizeof(Elf64_Shdr)) throw std::invalid_argument("malformed HSACO sections");
+    const auto section = [&](size_t index) {
+        Elf64_Shdr sh{};
+        std::memcpy(&sh, image.data() + header.e_shoff + index * sizeof(sh), sizeof(sh));
+        return sh;
+    };
+    for (size_t index = 0; index < header.e_shnum; ++index) {
+        const auto symtab = section(index);
+        if (symtab.sh_type != SHT_SYMTAB && symtab.sh_type != SHT_DYNSYM) continue;
+        if (symtab.sh_entsize < sizeof(Elf64_Sym) || symtab.sh_link >= header.e_shnum) continue;
+        const auto strtab = section(symtab.sh_link);
+        if (symtab.sh_offset > image.size() || symtab.sh_size > image.size() - symtab.sh_offset ||
+            strtab.sh_offset > image.size() || strtab.sh_size > image.size() - strtab.sh_offset)
+            continue;
+        for (size_t off = 0; off + sizeof(Elf64_Sym) <= symtab.sh_size; off += symtab.sh_entsize) {
+            Elf64_Sym symbol{};
+            std::memcpy(&symbol, image.data() + symtab.sh_offset + off, sizeof(symbol));
+            if (!symbol.st_name || symbol.st_name >= strtab.sh_size) continue;
+            const char* text = reinterpret_cast<const char*>(image.data() + strtab.sh_offset + symbol.st_name);
+            const size_t room = strtab.sh_size - symbol.st_name;
+            const size_t length = strnlen(text, room);
+            if (length == room) continue;
+            if (std::string_view(text, length) == name) return symbol.st_value;
+        }
+    }
+    throw std::runtime_error("device symbol not found: " + std::string(name));
+}
+
+// The render minor for a topology node comes from the node's own properties;
+// amdgpu then publishes whole-GPU VRAM counters under that render node.
+uint32_t render_minor(const std::filesystem::path& node) {
+    std::ifstream file(node / "properties");
+    if (!file) throw std::runtime_error("cannot read KFD node properties");
+    std::string key;
+    while (file >> key) {
+        if (key != "drm_render_minor") continue;
+        uint32_t value = 0;
+        file >> value;
+        return value;
+    }
+    throw std::runtime_error("KFD node has no render minor");
+}
+
 std::shared_ptr<ModuleImage> load_module_hsaco_image(const void* image) {
     const size_t bytes = hsaco_image_size(image);
     auto module = std::make_shared<ModuleImage>();
@@ -1460,6 +1518,16 @@ void __hipRegisterFunction(void** modules, const void* hostFunction, char*,
     if (it == s.modules.end()) return;
     it->second->kernel_names[hostFunction] = deviceName;
     s.kernel_module[hostFunction] = it->second;
+}
+
+void __hipRegisterVar(void** modules, void* hostVar, char*, const char* deviceName,
+                      int, size_t size, int, int) {
+    if (!modules || !hostVar || !deviceName) return;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    auto it = s.modules.find(modules);
+    if (it == s.modules.end()) return;
+    s.device_vars[hostVar] = State::DeviceVar{it->second, deviceName, size};
 }
 
 void __hipUnregisterFatBinary(void**) {}
@@ -1683,6 +1751,117 @@ hipError_t hipMemset(void* dst, int value, size_t bytes) {
 
 hipError_t hipMemsetAsync(void* dst, int value, size_t bytes, hipStream_t stream) {
     return memset_impl(state(), dst, value, bytes, stream, false);
+}
+
+hipError_t hipMemcpyToSymbol(const void* symbol, const void* src, size_t count,
+                             size_t offset, hipMemcpyKind kind) {
+    if (!symbol || (!src && count)) return hipErrorInvalidValue;
+    if (!count) return hipSuccess;
+    if (kind != hipMemcpyHostToDevice && kind != hipMemcpyDefault)
+        return fail(hipErrorInvalidValue, "hipMemcpyToSymbol supports host sources only");
+    if (count % 4 || offset % 4)
+        return fail(hipErrorInvalidValue, "hipMemcpyToSymbol requires dword alignment");
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    const auto registered = s.device_vars.find(const_cast<void*>(symbol));
+    if (registered == s.device_vars.end())
+        return fail(hipErrorInvalidSymbol, "unregistered device symbol");
+    const State::DeviceVar& var = registered->second;
+    const int device = valid_device_locked(s, tls_current_device) ? tls_current_device : 0;
+    if (!ensure_device_locked(s, device))
+        return fail(hipErrorNotInitialized, device_context_locked(s, device).init_error.c_str());
+    auto& ctx = device_context_locked(s, device);
+    const auto hsaco = var.module->hsaco.find(ctx.arch_name);
+    if (hsaco == var.module->hsaco.end())
+        return fail(hipErrorNoBinaryForGpu, "module has no HSACO for this architecture");
+    try {
+        // Any kernel of the module materializes the shared load image, so the
+        // symbol's image offset can be turned into a GPU address.
+        const void* anchor = nullptr;
+        for (const auto& [function, module] : s.kernel_module)
+            if (module == var.module) { anchor = function; break; }
+        if (!anchor) return fail(hipErrorInvalidSymbol, "module has no registered kernel");
+        const KernelImage& image = kernel_image_locked(s, anchor, device);
+        const uint64_t base = ctx.queue->image_va(image);
+        const uint64_t address = base + hsaco_symbol_value(hsaco->second, var.name) + offset;
+        const auto bytes = std::span<const std::byte>(static_cast<const std::byte*>(src), count);
+        const uint64_t fence = ctx.queue->submit_write_bytes(address, bytes);
+        ctx.queue->wait(fence, kWaitTimeout);
+        return hipSuccess;
+    } catch (const std::exception& e) {
+        return fail_exception(hipErrorUnknown, "hipMemcpyToSymbol", e);
+    }
+}
+
+hipError_t hipMemGetInfo(size_t* free_bytes, size_t* total_bytes) {
+    if (!free_bytes || !total_bytes) return hipErrorInvalidValue;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    const int device = valid_device_locked(s, tls_current_device) ? tls_current_device : 0;
+    if (!valid_device_locked(s, device)) return hipErrorInvalidDevice;
+    const auto& ctx = device_context_locked(s, device);
+    try {
+        if (ctx.integrated) {
+            // An APU carves out a small VRAM window and serves large allocations
+            // from system memory, so the render node's counters say nothing
+            // about what this process can still map. Report the device's
+            // allocatable size minus what this process already holds, which is
+            // what HIP reports for the same device.
+            size_t used = 0;
+            for (const auto& [address, record] : s.allocations) {
+                (void)address;
+                if (record.device == device && !record.registration)
+                    used += record.requested_bytes;
+            }
+            *total_bytes = ctx.memory_bytes;
+            *free_bytes = ctx.memory_bytes > used ? ctx.memory_bytes - used : 0;
+            return hipSuccess;
+        }
+        // amdgpu publishes whole-GPU VRAM counters for the render node, which is
+        // what HIP reports as well: free memory is process independent.
+        const auto counter = [&](const char* name) {
+            std::ifstream file("/sys/class/drm/renderD" + std::to_string(render_minor(ctx.node)) +
+                               "/device/" + name);
+            size_t value = 0;
+            if (!(file >> value)) throw std::runtime_error(std::string("cannot read ") + name);
+            return value;
+        };
+        const size_t total = counter("mem_info_vram_total");
+        const size_t used = counter("mem_info_vram_used");
+        *total_bytes = total;
+        *free_bytes = total > used ? total - used : 0;
+        return hipSuccess;
+    } catch (const std::exception& e) {
+        return fail_exception(hipErrorUnknown, "hipMemGetInfo", e);
+    }
+}
+
+hipError_t hipDeviceEnablePeerAccess(int peerDevice, unsigned int) {
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    if (!valid_device_locked(s, peerDevice)) return hipErrorInvalidDevice;
+    // Every device this shim exposes lives in the same KFD process, so their
+    // allocations are already addressable from each other's VM.
+    return peerDevice == tls_current_device ? hipErrorInvalidDevice : hipSuccess;
+}
+
+hipError_t hipMemcpyPeerAsync(void* dst, int dstDevice, const void* src, int srcDevice,
+                              size_t bytes, hipStream_t stream) {
+    if (!bytes) return hipSuccess;
+    {
+        State& s = state();
+        std::lock_guard lock(s.mutex);
+        if (!valid_device_locked(s, dstDevice) || !valid_device_locked(s, srcDevice))
+            return hipErrorInvalidDevice;
+    }
+    // Both endpoints are shared allocations, so the copy runs on the
+    // destination device's queue and the peer VM sees the same addresses.
+    const int saved = tls_current_device;
+    tls_current_device = dstDevice;
+    const hipError_t status = copy_memory_impl(state(), dst, src, bytes,
+                                               hipMemcpyDeviceToDevice, stream, false);
+    tls_current_device = saved;
+    return status;
 }
 
 hipError_t hipStreamCreate(hipStream_t* stream) {

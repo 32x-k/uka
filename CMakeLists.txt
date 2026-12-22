@@ -635,6 +635,38 @@ target_compile_options(uka-native-r2-probe PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(uka-native-r2-probe PRIVATE OpenSSL::Crypto ${UKA_P4_LLVM_LIBRARY})
 uka_add_test(uka-native-r2-probe-cpu cpu-fast uka-native-r2-probe --self-test)
 
+# R3 prerequisite probe: HIP and the native KFD queue share one GPU VM inside
+# one process, so the launch channel can work on the model's own buffers. The
+# probe links both runtimes on purpose and is opt-in with --hsaco.
+add_executable(uka-native-hip-interop-probe EXCLUDE_FROM_ALL
+    tools/native_hip_interop_probe.cpp
+    src/runtime/amd/native.cpp src/runtime/amd/hsaco.cpp)
+target_include_directories(uka-native-hip-interop-probe PRIVATE src/runtime/amd include)
+target_compile_options(uka-native-hip-interop-probe PRIVATE -O3 -Wall -Wextra -Werror -ffp-contract=off)
+target_link_libraries(uka-native-hip-interop-probe PRIVATE amdhip64 ${UKA_P4_LLVM_LIBRARY})
+find_program(UKA_R2_OFFLOAD_BUNDLER clang-offload-bundler
+             HINTS /opt/rocm/lib/llvm/bin /opt/rocm/llvm/bin REQUIRED)
+set(UKA_R2_HSACO_ARCHES gfx1201 gfx1151)
+set(UKA_R2_HSACO_FILES "")
+foreach(uka_r2_arch IN LISTS UKA_R2_HSACO_ARCHES)
+    set(uka_r2_hsaco "${CMAKE_CURRENT_BINARY_DIR}/r2_dispatch_probe.${uka_r2_arch}.hsaco")
+    add_custom_command(
+        OUTPUT "${uka_r2_hsaco}"
+        BYPRODUCTS "${uka_r2_hsaco}.bundle"
+        COMMAND "${CMAKE_CXX_COMPILER}" -std=c++23 -O3 -DNDEBUG -ffp-contract=off
+                -mcode-object-version=5 --offload-arch=${uka_r2_arch} --cuda-device-only
+                -x hip -c "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/r2_dispatch_probe.hip"
+                -o "${uka_r2_hsaco}.bundle"
+        COMMAND "${UKA_R2_OFFLOAD_BUNDLER}" --type=o
+                --targets=hipv4-amdgcn-amd-amdhsa--${uka_r2_arch},host-x86_64-unknown-linux-gnu-
+                --input=${uka_r2_hsaco}.bundle --output=${uka_r2_hsaco} --output=/dev/null --unbundle
+        DEPENDS src/kernels/r2_dispatch_probe.hip
+        VERBATIM)
+    list(APPEND UKA_R2_HSACO_FILES "${uka_r2_hsaco}")
+endforeach()
+add_custom_target(uka-r2-hsaco ALL DEPENDS ${UKA_R2_HSACO_FILES})
+add_dependencies(uka-native-hip-interop-probe uka-r2-hsaco)
+
 add_executable(uka-ple-ng8-test src/ple_ng8_test.cpp src/checkpoint_disk.cpp)
 target_include_directories(uka-ple-ng8-test PRIVATE include)
 target_compile_options(uka-ple-ng8-test PRIVATE -Wall -Wextra -Werror)
@@ -916,6 +948,27 @@ if(UKA_PCRE2_8)
     add_custom_target(uka-nano
         COMMAND ${CMAKE_COMMAND} -E create_symlink $<TARGET_FILE_NAME:uka-nano-generate> $<TARGET_FILE_DIR:uka-nano-generate>/uka-nano
         DEPENDS uka-nano-generate)
+    # Same Nano inference path with the HIP host API replaced by the native
+    # KFD/PM4 shim, so the process owns its GPU VM, its queues and its
+    # doorbells. The GPU-originated launch channel needs that ownership: KFD
+    # binds a VM to the render node file that acquired it, so a second runtime
+    # inside a libamdhip64 process cannot dispatch into the model's buffers.
+    add_executable(uka-nano-generate-native EXCLUDE_FROM_ALL
+        src/nano/generate.cpp
+        src/kernels/native_runtime_ops.hip
+        src/runtime/amd/native.cpp
+        src/runtime/amd/hsaco.cpp
+        src/runtime/amd/hsaco_audit.cpp
+        src/runtime/amd/hip_shim.cpp)
+    target_compile_features(uka-nano-generate-native PRIVATE cxx_std_23)
+    target_include_directories(uka-nano-generate-native PRIVATE include src/runtime/amd)
+    target_compile_definitions(uka-nano-generate-native PRIVATE UKA_NATIVE_PROCESS=1)
+    target_compile_options(uka-nano-generate-native PRIVATE -O3 -Wall -Wextra -Werror
+        -Wno-unused-parameter -Wno-unused-result -Wno-unused-value
+        -ffp-contract=off -Rpass-analysis=kernel-resource-usage ${HIP_ARCH_FLAGS})
+    target_link_options(uka-nano-generate-native PRIVATE -no-hip-rt)
+    target_link_libraries(uka-nano-generate-native PRIVATE ${UKA_PCRE2_8}
+        OpenSSL::Crypto ${UKA_LLVM_LIBRARY})
     if(DEFINED ENV{UKA_NANO_MODEL_DIR})
         uka_add_test(uka-nano-tekken cpu-fast uka-nano-tekken-test "$ENV{UKA_NANO_MODEL_DIR}")
     endif()

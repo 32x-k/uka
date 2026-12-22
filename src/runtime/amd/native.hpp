@@ -58,6 +58,11 @@ public:
   std::string kfd_version() const;
   uint32_t gpu() const;
   uint32_t arch() const;
+  // True when this process already owned the GPU VM for this node, so this
+  // context shares the address space (and the page tables) with the runtime
+  // that acquired it first. A native queue can then dispatch onto that
+  // runtime's buffers by address.
+  bool vm_shared() const;
 
 private:
   std::shared_ptr<detail::DeviceImpl> impl;
@@ -208,6 +213,14 @@ public:
   // Load a kernel image into this queue's VM and return its entry address, so a
   // device-authored packet can name a kernel the host never launched.
   uint64_t probe_code_entry(const KernelImage &kernel);
+  // Base GPU address of the load image that carries this kernel, so an ELF
+  // symbol value from the same module resolves to a device address.
+  uint64_t image_va(const KernelImage &kernel);
+  // Copy host bytes to an arbitrary GPU address in this queue's VM (a module's
+  // device globals, for instance). Retires in queue order.
+  uint64_t submit_write_bytes(uint64_t address, std::span<const std::byte> bytes,
+                              std::chrono::milliseconds timeout =
+                                  std::chrono::milliseconds(5000));
 
 private:
   struct Impl;

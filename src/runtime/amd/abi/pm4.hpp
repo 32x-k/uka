@@ -2,7 +2,9 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <span>
 #include <stdexcept>
+#include <vector>
 namespace uka::amd::abi {
 // Linux gfx_v11_0_ring_emit_fence and gfx_v12_0_ring_emit_fence.
 constexpr uint32_t end_of_pipe =
@@ -72,6 +74,21 @@ constexpr auto wait_memory_packet(uint64_t address, uint32_t value,
 constexpr auto write_memory_packet(uint64_t address, uint32_t value) {
   return std::array{packet3(0x37, 4), (5u << 8) | (1u << 20),
                     uint32_t(address), uint32_t(address >> 32), value};
+}
+// Same destination selector with a dword count, for host data that has to land
+// at an address the host cannot write directly (a module's device globals).
+inline std::vector<uint32_t> write_memory_block_packet(
+    uint64_t address, std::span<const uint32_t> values) {
+  if (values.empty() || values.size() > 0x3ffu)
+    throw std::invalid_argument("bad write block length");
+  std::vector<uint32_t> out;
+  out.reserve(values.size() + 4);
+  out.push_back(packet3(0x37, uint32_t(values.size() + 3)));
+  out.push_back((5u << 8) | (uint32_t(values.size()) << 20));
+  out.push_back(uint32_t(address));
+  out.push_back(uint32_t(address >> 32));
+  out.insert(out.end(), values.begin(), values.end());
+  return out;
 }
 constexpr uint32_t set_sh_reg(uint32_t registers) {
   return packet3(0x76, registers + 1);

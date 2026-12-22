@@ -404,7 +404,7 @@ KernelImage HsacoModule::Impl::load(std::string_view kernel) {
   require(abi::allowed(
       *arch,
       {num(".wavefront_size"), align, lds, num(".private_segment_fixed_size"),
-       dynamic, bool(num(".vgpr_spill_count") || num(".sgpr_spill_count")),
+       dynamic, bool(num(".vgpr_spill_count")),
        true, last != 0 || block == 0}));
   auto sym = descriptors.at(string(field(k, ".symbol")));
   require(sym.st_size == 64 && sym.st_value % 64 == 0 &&

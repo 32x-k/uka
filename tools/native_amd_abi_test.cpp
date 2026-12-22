@@ -19,6 +19,9 @@ static_assert(!allowed(gfx1201, {32, 3, 0, 0, false, false, true, true}));
 static_assert(!allowed(gfx1201, {32, 8, 65537, 0, false, false, true, true}));
 static_assert(!allowed(gfx1201, {32, 8, 0, 4, false, false, true, true}));
 static_assert(!allowed(gfx1201, {32, 8, 0, 0, true, false, true, true}));
+// Field 6 is "needs scratch for VGPR spills". A nonzero .sgpr_spill_count is
+// not a rejection reason on its own: SGPR spills land in VGPR space, so the
+// EXL3 matvec family runs with zero private segment despite reporting them.
 static_assert(!allowed(gfx1201, {32, 8, 0, 0, false, true, true, true}));
 static_assert(!allowed(gfx1201, {32, 8, 0, 0, false, false, false, true}));
 static_assert(!allowed(gfx1201, {32, 8, 0, 0, false, false, true, false}));

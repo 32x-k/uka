@@ -8,6 +8,9 @@
 #include "sdma_submission.hpp"
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <climits>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <fcntl.h>
@@ -16,6 +19,7 @@
 #include <memory>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
@@ -30,12 +34,20 @@ void check(bool ok, const char *op) {
     throw std::system_error(errno, std::generic_category(), op);
 }
 struct File {
-  int fd;
+  int fd = -1;
+  File() = default;
   explicit File(const std::string &path)
       : fd(open(path.c_str(), O_RDWR | O_CLOEXEC)) {
     check(fd >= 0, path.c_str());
   }
-  ~File() { close(fd); }
+  // Take over a descriptor. Duplicating one this process already has keeps the
+  // kernel-side file object shared, which is what lets a second runtime join a
+  // GPU VM instead of trying to acquire a fresh one.
+  void adopt(int existing) { fd = existing; }
+  ~File() {
+    if (fd >= 0)
+      close(fd);
+  }
   File(const File &) = delete;
   File &operator=(const File &) = delete;
 };
@@ -68,6 +80,77 @@ NodeInfo read_node(const std::filesystem::path &node) {
     throw std::runtime_error("unsupported context layout");
   return result;
 }
+// Render node files this process already has open for the same device.
+//
+// KFD binds a process's GPU VM to the render node file that acquired it, so
+// every runtime in one process that wants to share that VM has to reach the
+// same file object: duplicating a descriptor this process already owns does
+// that, while opening the node again would create a second VM and be refused.
+std::vector<int> same_device_render_fds(const std::string &path) {
+  std::vector<int> fds;
+  struct stat target {};
+  if (::stat(path.c_str(), &target) != 0 || !S_ISCHR(target.st_mode))
+    return fds;
+  std::error_code ec;
+  for (std::filesystem::directory_iterator it("/proc/self/fd", ec), end;
+       !ec && it != end; it.increment(ec)) {
+    const std::string name = it->path().filename().string();
+    char *stop = nullptr;
+    const long fd = std::strtol(name.c_str(), &stop, 10);
+    if (!stop || *stop || fd < 0 || fd > INT_MAX)
+      continue;
+    struct stat status {};
+    if (::fstat(int(fd), &status) != 0 || !S_ISCHR(status.st_mode) ||
+        status.st_rdev != target.st_rdev)
+      continue;
+    const int adopted = ::dup(int(fd));
+    if (adopted >= 0)
+      fds.push_back(adopted);
+  }
+  return fds;
+}
+// Join the GPU VM this process already owns for the device, and fall back to a
+// private VM when no other runtime has one. Both outcomes are normal: a
+// standalone tool owns its VM, a runtime embedded in a HIP process joins the
+// one HIP acquired.
+bool acquire_render_node(File &drm, int kfd_fd, uint32_t gpu,
+                         const std::string &path) {
+  std::vector<int> candidates = same_device_render_fds(path);
+  candidates.push_back(-1);
+  int refused = -1;
+  for (const int candidate : candidates) {
+    const bool own = candidate < 0;
+    const int fd = own ? ::open(path.c_str(), O_RDWR | O_CLOEXEC) : candidate;
+    if (fd < 0)
+      continue;
+    kfd_ioctl_acquire_vm_args vm{uint32_t(fd), gpu};
+    if (::ioctl(kfd_fd, AMDKFD_IOC_ACQUIRE_VM, &vm) == 0) {
+      for (const int other : candidates)
+        if (other >= 0 && other != fd)
+          ::close(other);
+      drm.adopt(fd);
+      return !own;
+    }
+    const int error = errno;
+    if (error == EBUSY) {
+      if (refused >= 0)
+        ::close(refused);
+      refused = fd;
+      continue;
+    }
+    ::close(fd);
+  }
+  for (const int other : candidates)
+    if (other >= 0 && other != refused)
+      ::close(other);
+  if (refused < 0)
+    throw std::system_error(ENODEV, std::generic_category(), "acquire VM");
+  // Every file this process has for the device is a different VM from ours and
+  // the kernel will not hand one over. Keep the descriptor so allocations still
+  // reach the right device, and let the caller see the address space is shared.
+  drm.adopt(refused);
+  return true;
+}
 size_t page_size(size_t bytes) {
   if (!bytes || bytes > SIZE_MAX - 4095)
     throw std::invalid_argument("invalid allocation size");
@@ -86,13 +169,12 @@ struct detail::DeviceImpl {
   uint32_t kfd_major = 0, kfd_minor = 0;
   std::atomic<uint64_t> live_allocations{0}, live_bytes{0},
       total_allocations{0};
+
   DeviceImpl(const std::filesystem::path &node, Recorder &history,
              const std::shared_ptr<DeviceImpl> &other = {})
       : info(read_node(node)),
         process(other ? other->process : std::make_shared<File>("/dev/kfd")),
         kfd(*process),
-        drm("/dev/dri/renderD" +
-            std::to_string(info.props.at("drm_render_minor"))),
         recorder(history) {
     if (other && other->info.gpu == info.gpu)
       throw std::invalid_argument("duplicate KFD GPU in native context");
@@ -100,18 +182,39 @@ struct detail::DeviceImpl {
     call(kfd.fd, AMDKFD_IOC_GET_VERSION, version, "KFD version");
     kfd_major = version.major_version;
     kfd_minor = version.minor_version;
-    kfd_ioctl_acquire_vm_args vm{uint32_t(drm.fd), info.gpu};
-    call(kfd.fd, AMDKFD_IOC_ACQUIRE_VM, vm, "acquire VM");
-    if (!other) {
+    // KFD keys its process state on the process's mm, so a second runtime in
+    // the same process finds the first one's kfd_process and its per-GPU page
+    // tables. What it does not share automatically is the render node file the
+    // VM was acquired with, so this joins that file when one is open and only
+    // creates a VM when nothing else in the process has one.
+    vm_shared = acquire_render_node(
+        drm, kfd.fd, info.gpu,
+        "/dev/dri/renderD" + std::to_string(info.props.at("drm_render_minor")));
+    // The VM owner enabled the runtime (MES/HWS) when it acquired the VM, and a
+    // second request is rejected because there is nothing left to enable.
+    if (!other && !vm_shared) {
       kfd_ioctl_runtime_enable_args enable{};
-      call(kfd.fd, AMDKFD_IOC_RUNTIME_ENABLE, enable, "runtime enable");
+      if (ioctl(kfd.fd, AMDKFD_IOC_RUNTIME_ENABLE, &enable) != 0 &&
+          errno != EBUSY && errno != EEXIST)
+        check(false, "runtime enable");
     }
   }
+  // True when this process already had a GPU VM for this node before this
+  // context opened it, so the address space is shared with another runtime.
+  bool vm_shared = false;
   void log(Action action, uint64_t va, uint64_t value, uint32_t queue,
            uint64_t completed) {
     recorder.add(info.gpu, info.arch, queue, action, va, value, completed);
   }
 };
+// Host-visible GPU memory. Standalone contexts use a KFD GTT BO and map it
+// through their own render node. A context that adopted a VM another runtime
+// acquired cannot: the BO belongs to that runtime's render node file, so the
+// CPU mapping is refused, and only registered user pages are both host-visible
+// and GPU-addressable. The two domains differ in nothing else the queue needs.
+MemoryDomain host_domain(const detail::DeviceImpl &device) {
+  return device.vm_shared ? MemoryDomain::userptr : MemoryDomain::gtt;
+}
 
 NativeDevice::NativeDevice(const std::filesystem::path &node,
                            Recorder &history)
@@ -449,7 +552,7 @@ struct detail::FenceState {
   Memory control;
   explicit FenceState(const std::shared_ptr<DeviceImpl> &device,
                       const std::shared_ptr<DeviceImpl> &peer = {})
-      : control(device, 4096, MemoryDomain::gtt, true, 0, peer) {
+      : control(device, 4096, host_domain(*device), true, 0, peer) {
     std::ranges::fill(control.cpu(), std::byte{0});
   }
 
@@ -474,6 +577,7 @@ std::string NativeDevice::kfd_version() const {
 }
 uint32_t NativeDevice::gpu() const { return impl->info.gpu; }
 uint32_t NativeDevice::arch() const { return impl->info.arch; }
+bool NativeDevice::vm_shared() const { return impl->vm_shared; }
 
 QueueTimeout::QueueTimeout(uint64_t target, uint64_t done, uint64_t write,
                            uint64_t read)
@@ -574,6 +678,10 @@ struct CodeEntry {
 };
 MemoryDomain queue_local_memory_domain(
     const std::shared_ptr<detail::DeviceImpl> &device) {
+  // Kernarg memory has to be host writable; a shared VM only leaves user pages
+  // for that, and user pages are system memory on both architectures.
+  if (device->vm_shared)
+    return MemoryDomain::userptr;
   return device->info.arch == 120001 ? MemoryDomain::visible_vram
                                      : MemoryDomain::gtt;
 }
@@ -695,7 +803,7 @@ struct NativeQueue::Impl {
         publication_dwords % 4 || publication_dwords >= ring_dwords)
       throw std::invalid_argument("unsupported queue geometry");
     ring = std::make_unique<Memory>(device, ring_dwords * 4,
-                                    MemoryDomain::gtt, true, 0);
+                                    host_domain(*device), true, 0);
     timeline = std::make_shared<detail::FenceState>(device, peer);
     eop = std::make_unique<Memory>(device, 4096, MemoryDomain::vram, true, 0);
     save = std::make_unique<Memory>(
@@ -724,8 +832,8 @@ struct NativeQueue::Impl {
     save->set_queue(queue->id);
     slots.resize(slot_count);
     for (auto &slot : slots) {
-      slot.ib = std::make_unique<Memory>(device, 4096, MemoryDomain::gtt, true,
-                                         queue->id);
+      slot.ib = std::make_unique<Memory>(device, 4096, host_domain(*device),
+                                         true, queue->id);
       slot.kernarg = std::make_unique<Memory>(device, 4096,
                                               queue_local_memory_domain(device),
                                               false, queue->id);
@@ -1308,6 +1416,19 @@ uint64_t NativeQueue::probe_control_wptr() {
 uint64_t NativeQueue::probe_code_entry(const KernelImage &kernel) {
   return impl->code_for(kernel).memory->va + kernel.entry;
 }
+uint64_t NativeQueue::image_va(const KernelImage &kernel) {
+  return impl->code_for(kernel).memory->va;
+}
+uint64_t NativeQueue::submit_write_bytes(uint64_t address,
+                                        std::span<const std::byte> bytes,
+                                        std::chrono::milliseconds timeout) {
+  if (address == 0 || address % 4 || bytes.empty() || bytes.size() % 4)
+    throw std::invalid_argument("bad write block");
+  std::vector<uint32_t> values(bytes.size() / 4);
+  std::memcpy(values.data(), bytes.data(), bytes.size());
+  const auto packet = abi::write_memory_block_packet(address, values);
+  return impl->submit_control(packet, timeout);
+}
 uint64_t NativeQueue::probe_ring_doorbell() {
   if (!impl->doorbell)
     throw std::runtime_error("queue has no doorbell mapping");
@@ -1367,8 +1488,8 @@ struct NativeSdmaQueue::Impl {
       : device(std::move(owner)), capacity(dwords) {
     if (!std::has_single_bit(capacity) || capacity < 1024 || capacity > (1u << 20))
       throw std::invalid_argument("unsupported SDMA ring geometry");
-    ring = std::make_unique<Memory>(device, capacity * 4u, MemoryDomain::gtt,
-                                    true, 0);
+    ring = std::make_unique<Memory>(device, capacity * 4u,
+                                    host_domain(*device), true, 0);
     timeline = std::make_shared<detail::FenceState>(device, peer);
     kfd_ioctl_create_queue_args args{};
     args.gpu_id = device->info.gpu;

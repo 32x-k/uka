@@ -302,8 +302,10 @@ void classify_kernel(KernelAudit &kernel, const HsacoAudit &audit) {
     kernel.issues.push_back("fixed scratch/private segment is nonzero");
   if (kernel.uses_dynamic_stack)
     kernel.issues.push_back("dynamic private stack is unsupported");
-  if (kernel.sgpr_spill_count || kernel.vgpr_spill_count)
-    kernel.issues.push_back("register spills are outside the initial native allowlist");
+  // SGPR spills are satisfied from VGPR space and need no scratch, so only a
+  // VGPR spill count can disagree with a zero private segment.
+  if (kernel.vgpr_spill_count)
+    kernel.issues.push_back("VGPR register spills are outside the native allowlist");
   if (kernel.unsupported_argument_count)
     kernel.issues.push_back("unsupported kernarg value kind");
   if (kernel.group_segment_fixed_size > 65536)
