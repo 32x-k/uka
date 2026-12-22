@@ -53,3 +53,5 @@ UKA implements and adapts ideas from the following papers, technical specificati
   https://github.com/torvalds/linux/blob/master/include/uapi/linux/kfd_ioctl.h
 - **tinygrad (AMD HCQ / KFD / PM4 / SDMA reference)**  
   https://github.com/tinygrad/tinygrad
+- **uka-hcp (Heterogeneous GPU Control Plane)** — Inspired by Shelf's GPU-MCU (kusuriya-labs)  
+  https://github.com/kusuriya-labs/shelf
