@@ -1656,7 +1656,7 @@ constexpr int kGlimmerHeadDim = 128;
 // head of the GQA group and shares the dequantised K/V tile in LDS. Stage 2
 // merges the partial (max, sum, accumulator) triples with the same online
 // softmax algebra as the in-block merge of attention_kernel_n.
-template <bool DevicePosition>
+template <bool DevicePosition, bool EightLane = false>
 __global__ void attention_global_splitk_kernel(
     const float* __restrict__ q, const uint8_t* __restrict__ k_packed,
     const uint8_t* __restrict__ v_packed, const uint16_t* __restrict__ k_scale,
@@ -1701,6 +1701,16 @@ __global__ void attention_global_splitk_kernel(
     float qreg[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) qreg[j] = qrow[d0 + j];
+
+    // Each octet owns one key. Its lanes take the four float4 fragments
+    // formerly owned by lanes i, i+8, i+16 and i+24 of the full wave.
+    const int col = (lane & 7) * 4;
+    float4 query[4];
+    if constexpr (EightLane) {
+#pragma unroll
+        for (int f = 0; f < 4; ++f)
+            query[f] = *reinterpret_cast<const float4*>(qrow + col + 32 * f);
+    }
 
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float m = -3.4028234663852886e+38f;
@@ -1772,7 +1782,53 @@ __global__ void attention_global_splitk_kernel(
         acc[3] = acc[3] * alpha + p_weight * vreg.w;                                               \
     }
 
-        if (n == kTile) {
+        if constexpr (EightLane) {
+            // Process complete quartets only. The last 0..3 keys use the
+            // original wave-wide update, with no padded reads or weights.
+            int r = 0;
+            for (; r + 4 <= n; r += 4) {
+                const int key = lane >> 3;
+                float dots[4];
+#pragma unroll
+                for (int f = 0; f < 4; ++f) {
+                    const float4 k = *reinterpret_cast<const float4*>(&s_k[r + key][col + 32 * f]);
+                    const float4 x = query[f];
+                    dots[f] = x.x * k.x + x.y * k.y + x.z * k.z + x.w * k.w;
+                }
+                // Reproduce wave_sum_f32's XOR 16,8 steps locally, then 4,2,1.
+                float dot = (dots[0] + dots[2]) + (dots[1] + dots[3]);
+#pragma unroll
+                for (int delta = 4; delta > 0; delta >>= 1) dot += __shfl_xor(dot, delta, 8);
+                const float score = dot * inv_scale;
+
+                // Exclusive prefix max over the four keys gives each octet
+                // the running max immediately before its sequential update.
+                float prefix = fmaxf(m, score);
+                prefix = fmaxf(prefix, __shfl_up(prefix, 8, 32));
+                prefix = fmaxf(prefix, __shfl_up(prefix, 16, 32));
+                const float prev = __shfl_up(prefix, 8, 32);
+                const float diff = score - (key == 0 ? m : prev);
+                const float e = expf(-fabsf(diff));
+                const float scale = diff > 0.0f ? e : 1.0f;
+                const float weight = diff > 0.0f ? 1.0f : e;
+                m = __shfl(prefix, 24, 32);
+
+                // Keep V distributed across all 32 lanes and accumulate in
+                // key order to preserve rounding, including every rescale.
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float alpha = __shfl(scale, j * 8, 32);
+                    const float p = __shfl(weight, j * 8, 32);
+                    const float4 v = *reinterpret_cast<const float4*>(&s_v[r + j][d0]);
+                    l = l * alpha + p;
+                    acc[0] = acc[0] * alpha + p * v.x;
+                    acc[1] = acc[1] * alpha + p * v.y;
+                    acc[2] = acc[2] * alpha + p * v.z;
+                    acc[3] = acc[3] * alpha + p * v.w;
+                }
+            }
+            for (; r < n; ++r) UKA_SPLITK_ROW(r)
+        } else if (n == kTile) {
 #pragma unroll 4
             for (int r = 0; r < kTile; ++r) UKA_SPLITK_ROW(r)
         } else {
@@ -2677,8 +2733,8 @@ void attention(hipStream_t stream, Cache& cache, int64_t layer_index, const floa
             const dim3 sgrid(static_cast<unsigned>(splits), static_cast<unsigned>(cfg.kv_heads),
                              static_cast<unsigned>(tokens));
             const unsigned threads = static_cast<unsigned>(gqa * 32);
-#define UKA_ATTN_SPLITK(TAG, DEVPOS)                                                               \
-    attention_global_splitk_kernel<TAG><<<sgrid, threads, 0, stream>>>(                            \
+#define UKA_ATTN_SPLITK(TAG, OCTET, DEVPOS)                                                         \
+    attention_global_splitk_kernel<TAG, OCTET><<<sgrid, threads, 0, stream>>>(                      \
         q, static_cast<const uint8_t*>(layer.k_packed),                                             \
         static_cast<const uint8_t*>(layer.v_packed),                                                \
         static_cast<const uint16_t*>(layer.k_scale),                                                \
@@ -2687,10 +2743,18 @@ void attention(hipStream_t stream, Cache& cache, int64_t layer_index, const floa
         static_cast<const uint16_t*>(layer.v_offset), static_cast<int>(cfg.q_heads),                \
         static_cast<int>(cfg.kv_heads), cache.capacity, start_position, DEVPOS,                     \
         static_cast<int>(tokens), cache.split_o, cache.split_m, cache.split_l)
-            if (position_dev != nullptr) {
-                UKA_ATTN_SPLITK(true, position_dev);
+            // Opt in for decode only until device parity and timing are verified.
+            const char* octet = std::getenv("UKA_GLIMMER_GLOBAL_8LANE");
+            if (tokens == 1 && cfg.global_kv_group == 32 && octet && std::strcmp(octet, "1") == 0) {
+                if (position_dev != nullptr) {
+                    UKA_ATTN_SPLITK(true, true, position_dev);
+                } else {
+                    UKA_ATTN_SPLITK(false, true, nullptr);
+                }
+            } else if (position_dev != nullptr) {
+                UKA_ATTN_SPLITK(true, false, position_dev);
             } else {
-                UKA_ATTN_SPLITK(false, nullptr);
+                UKA_ATTN_SPLITK(false, false, nullptr);
             }
 #undef UKA_ATTN_SPLITK
             const dim3 mgrid(static_cast<unsigned>(tokens), static_cast<unsigned>(cfg.q_heads));

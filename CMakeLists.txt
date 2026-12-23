@@ -684,6 +684,43 @@ set_tests_properties(uka-native-gpu-ts PROPERTIES
     SKIP_RETURN_CODE 77
     ENVIRONMENT "TMPDIR=${CMAKE_BINARY_DIR}/ctest-work/uka-native-gpu-ts;PYTHONDONTWRITEBYTECODE=1;UKA_NATIVE_GPU_TS=1")
 
+# N2-N4: the real DirectSink on NativeQueue/NativeSdmaQueue/NativeFence. The
+# kernels are unsigned-integer probes, so a pass is bit-exact. The gate is
+# opt-in and fail-closed; the CTest entry sets UKA_NATIVE_DIRECT=1, and the
+# CPU self test proves the default stays off.
+set(UKA_ND_HSACO_FILES "")
+foreach(uka_nd_arch IN LISTS UKA_R2_HSACO_ARCHES)
+    set(uka_nd_hsaco "${CMAKE_CURRENT_BINARY_DIR}/native_direct_probe.${uka_nd_arch}.hsaco")
+    add_custom_command(
+        OUTPUT "${uka_nd_hsaco}"
+        BYPRODUCTS "${uka_nd_hsaco}.bundle"
+        COMMAND "${CMAKE_CXX_COMPILER}" -std=c++23 -O3 -DNDEBUG -ffp-contract=off
+                -mcode-object-version=5 --offload-arch=${uka_nd_arch} --cuda-device-only
+                -x hip -c "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/native_direct_probe.hip"
+                -o "${uka_nd_hsaco}.bundle"
+        COMMAND "${UKA_R2_OFFLOAD_BUNDLER}" --type=o
+                --targets=hipv4-amdgcn-amd-amdhsa--${uka_nd_arch},host-x86_64-unknown-linux-gnu-
+                --input=${uka_nd_hsaco}.bundle --output=${uka_nd_hsaco} --output=/dev/null --unbundle
+        DEPENDS src/kernels/native_direct_probe.hip
+        VERBATIM)
+    list(APPEND UKA_ND_HSACO_FILES "${uka_nd_hsaco}")
+endforeach()
+add_custom_target(uka-native-direct-hsaco ALL DEPENDS ${UKA_ND_HSACO_FILES})
+
+add_executable(uka-native-direct-gpu-test
+    tools/native_direct_gpu_test.cpp
+    src/runtime/amd/native.cpp src/runtime/amd/hsaco.cpp)
+target_include_directories(uka-native-direct-gpu-test PRIVATE src/runtime/amd include)
+target_compile_options(uka-native-direct-gpu-test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(uka-native-direct-gpu-test PRIVATE OpenSSL::Crypto ${UKA_P4_LLVM_LIBRARY})
+add_dependencies(uka-native-direct-gpu-test uka-native-direct-hsaco)
+uka_add_test(uka-native-direct-gpu gpu-smoke uka-native-direct-gpu-test
+    --hsaco-dir "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(uka-native-direct-gpu PROPERTIES
+    SKIP_RETURN_CODE 77
+    ENVIRONMENT "TMPDIR=${CMAKE_BINARY_DIR}/ctest-work/uka-native-direct-gpu;PYTHONDONTWRITEBYTECODE=1;UKA_NATIVE_DIRECT=1")
+uka_add_test(uka-native-direct-selftest cpu-fast uka-native-direct-gpu-test --self-test)
+
 add_executable(uka-ple-ng8-test src/ple_ng8_test.cpp src/checkpoint_disk.cpp)
 target_include_directories(uka-ple-ng8-test PRIVATE include)
 target_compile_options(uka-ple-ng8-test PRIVATE -Wall -Wextra -Werror)
@@ -937,6 +974,14 @@ uka_add_test(uka-nano-hcp-specialize-test cpu-fast uka-nano-hcp-specialize-test)
 add_executable(uka-nano-hcp-exec-test src/nano/hcp_exec_test.cpp)
 target_compile_options(uka-nano-hcp-exec-test PRIVATE -Wall -Wextra -Werror -fno-fast-math)
 uka_add_test(uka-nano-hcp-exec-test cpu-fast uka-nano-hcp-exec-test)
+
+add_executable(uka-native-direct-bind-test src/runtime/amd/native_direct_bind_test.cpp)
+target_compile_options(uka-native-direct-bind-test PRIVATE -Wall -Wextra -Werror)
+uka_add_test(uka-native-direct-bind-test cpu-fast uka-native-direct-bind-test)
+
+add_executable(uka-native-direct-exec-test src/runtime/amd/native_direct_exec_test.cpp)
+target_compile_options(uka-native-direct-exec-test PRIVATE -Wall -Wextra -Werror)
+uka_add_test(uka-native-direct-exec-test cpu-fast uka-native-direct-exec-test)
 
 add_executable(uka-nano-desc-slots-test src/nano/descriptor_slots_test.cpp)
 target_compile_options(uka-nano-desc-slots-test PRIVATE -Wall -Wextra -Werror -fno-fast-math)

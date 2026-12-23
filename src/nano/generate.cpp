@@ -981,7 +981,8 @@ int main(int argc, char **argv) try {
                  "[--hcp=off|probe|dispatch|auto]  (default auto: the "
                  "workload decides after ten measured blocks)\n"
                  "uka-nano --serve DIR [--port "
-                 "N] [--max-seq N]\n";
+                 "N] [--max-seq N] [--hcp=off|probe|dispatch|auto] "
+                 "(plain engine: the MTP depth policy is generator-only)\n";
     return 2;
   }
   int limit = dsa::top;
@@ -1020,7 +1021,16 @@ int main(int argc, char **argv) try {
       if (!ok)
         throw std::invalid_argument("--hcp takes off|probe|dispatch|auto");
       hcp_cli = true;
-    } else
+    } else if (serving)
+      // The served engine is the plain one: the MTP depth policy is driven by
+      // the generator loop, which a request never runs. Reject the leftover
+      // option by name here instead of letting it break the argv shape later
+      // with a message that says nothing about what was wrong.
+      throw std::invalid_argument(
+          "--serve takes DIR [--port N] [--max-seq N] "
+          "[--hcp=off|probe|dispatch|auto]; got " +
+          option);
+    else
       argv[dest++] = argv[i];
   }
   argc = dest;
