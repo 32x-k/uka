@@ -64,6 +64,12 @@ inline bool wants_dispatch(Mode m) {
   return m == Mode::Dispatch || m == Mode::Auto;
 }
 
+// The EXL3 Nano generator's default. `dispatch` is the path this machine was
+// measured faster on, and admission stays fail-closed: when the 8060S is absent
+// or the probe rejects the pair, the Supervisor stays inactive and the run uses
+// the host path, so the default can never dispatch on an unproven placement.
+inline constexpr Mode nano_default = Mode::Dispatch;
+
 // ---------------------------------------------------------------------------
 // Capability record. Admission is fail-closed: every field has to be proven by
 // the probe before a single layer is dispatched from the device.

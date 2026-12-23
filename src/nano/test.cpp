@@ -497,6 +497,8 @@ static void hcp_test() {
     require(parse_mode("nonsense", ok) == Mode::Off && !ok);
     require(wants_dispatch(Mode::Dispatch) && wants_dispatch(Mode::Auto));
     require(!wants_dispatch(Mode::Off) && !wants_dispatch(Mode::Probe));
+    // The generator's default is dispatch, and a rejected probe leaves it off.
+    require(nano_default == Mode::Dispatch);
   }
   // Admission is fail-closed on every field.
   {
@@ -596,7 +598,7 @@ static void hcp_test() {
     require(!off.active() && off.status() == "off");
     Caps bad;
     bad.devices = 2;
-    Supervisor rejected(Mode::Dispatch, bad);
+    Supervisor rejected(nano_default, bad);
     require(!rejected.active() && rejected.status().starts_with("dispatch: off"));
     Caps good;
     good.devices = 2;

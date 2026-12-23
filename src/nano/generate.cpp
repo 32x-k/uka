@@ -985,8 +985,8 @@ int main(int argc, char **argv) try {
                  "[--expert-profile=PATH] [--record-experts=PATH] "
                  "[--engram PATH --engram-adapter PATH] "
                  "[--engram-tau F] [--engram-alpha F] [--engram-shuffled] "
-                 "[--hcp=off|probe|dispatch|auto]  (default auto: the "
-                 "workload decides after ten measured blocks)\n"
+                 "[--hcp=off|probe|dispatch|auto]  (default dispatch: the "
+                 "8060S carries the routed experts; off when the probe fails)\n"
                  "uka-nano --serve DIR [--port "
                  "N] [--max-seq N] [--hcp=off|probe|dispatch|auto] "
                  "(plain engine: the MTP depth policy is generator-only)\n";
@@ -1001,12 +1001,13 @@ int main(int argc, char **argv) try {
   bool serving = std::string(argv[1]) == "--serve";
   int port = 18080;
   // The control plane is a per-run choice in every mode, `--serve` included:
-  // an explicit flag wins, then the environment, then auto.
-  // auto is the default because it is the only mode that has evidence for the
-  // machine it runs on: it measures Plain and MTP in chronological ABBA order
-  // and keeps the host path unless the dispatched path wins by a margin that
-  // survives a sign test. --hcp=off is still the exact pre-change host path.
-  hcp::Mode hcp_mode = hcp::Mode::Auto;
+  // an explicit flag wins, then the environment, then dispatch.
+  // dispatch is the default because the two-card plane is the measured fast
+  // path on this machine; admission is fail-closed, so an absent or unusable
+  // 8060S leaves the supervisor inactive and the run on the host path.
+  // --hcp=auto still measures Plain and MTP in chronological ABBA order and
+  // keeps the host path unless dispatch wins by a sign-test margin.
+  hcp::Mode hcp_mode = hcp::nano_default;
   bool hcp_cli = false;
   int dest = serving ? 3 : 2;
   for (int i = dest; i < argc; i++) {
