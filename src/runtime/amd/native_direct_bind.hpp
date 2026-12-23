@@ -89,7 +89,14 @@ inline bool gpu(Device d) { return d == Device::R9700 || d == Device::Igpu; }
 template <class Context>
 [[nodiscard]] bool
 bind_direct(const u1::Subplan &plan, const u1::RuntimeFacts &facts,
-            const s::Registry &registry, const Binding &b, const Context &ctx) {
+            const s::Registry &registry, const Binding &b, const Context &ctx,
+            const char **why = nullptr) {
+  // `why` names the fact that refused the binding. It is a diagnostic only: a
+  // caller that passes nothing gets the same boolean answer.
+  const auto bad = [why](const char *w) {
+    if (why) *why = w;
+    return false;
+  };
   const auto ops = b.operations;
   const auto &steps = plan.plan.steps;
   const bool fold = plan.kernel == u1::KernelVariant::FoldOutput;
@@ -106,11 +113,11 @@ bind_direct(const u1::Subplan &plan, const u1::RuntimeFacts &facts,
       !b.allocation_epoch || b.allocation_epoch != facts.allocation_epoch ||
       !b.ticket.session || !b.ticket.epoch || !ctx.current(b.ticket) ||
       ops.empty())
-    return false;
+    return bad("plan id, validity or epoch");
   for (size_t i = 0; i < facts.usable_bytes.size(); ++i)
     if (facts.reserved_bytes[i] > facts.usable_bytes[i] ||
         plan.est.vram[i] > facts.usable_bytes[i] - facts.reserved_bytes[i])
-      return false;
+      return bad("vram budget");
 
   auto owned = [&](Owner o) {
     return gpu(o.device) && o.context && o.epoch &&
@@ -127,7 +134,7 @@ bind_direct(const u1::Subplan &plan, const u1::RuntimeFacts &facts,
     if (!owned(buf.owner) || a.device != buf.owner.device ||
         !buf.view.payload() || buf.domain < MemoryDomain::vram ||
         buf.domain > MemoryDomain::gtt)
-      return false;
+      return bad("owner or memory fact");
     const Memory *m = ctx.memory(a.id);
     return m && m->retired && m->owner == buf.owner && m->allocation == a &&
            m->domain == buf.domain && m->mapped[size_t(a.device)] &&
@@ -154,21 +161,21 @@ bind_direct(const u1::Subplan &plan, const u1::RuntimeFacts &facts,
           c.arch !=
               (d == Device::R9700 ? s::Arch::gfx1201 : s::Arch::gfx1151) ||
           (d == Device::R9700 && op->kernel != plan.kernel_id))
-        return false;
+        return bad("dispatch shape or access");
       const auto dst = op->output.view.allocation.id;
       if (dst == op->weights.view.allocation.id)
-        return false;
+        return bad("dispatch output aliases weights");
       auto ids = registry.candidates(
           c, op->weights.view, fold || dst == op->input.view.allocation.id);
       if (std::find(ids.begin(), ids.end(), op->kernel) == ids.end() ||
           !ctx.launch(plan, *op))
-        return false;
+        return bad("dispatch registry or launch");
       dispatches.push_back(i);
       queues.emplace_back(op->queue);
     } else {
       auto *copy = std::get_if<Copy>(&ops[i]);
       if (!copy || !ready(copy->queue))
-        return false;
+        return bad("copy queue");
       auto d = copy->queue.owner.device;
       const auto &src = copy->source.view, &dst = copy->destination.view;
       auto cost = s::conversion(src, dst);
@@ -180,13 +187,13 @@ bind_direct(const u1::Subplan &plan, const u1::RuntimeFacts &facts,
                             dst.stride != copy->bytes / dst.rows)) ||
           cost->transfer_bytes > UINT64_MAX - transferred ||
           !ctx.transfer(*copy))
-        return false;
+        return bad("copy shape or access");
       transferred += cost->transfer_bytes;
       queues.emplace_back(copy->queue);
     }
   }
   if (dispatches.size() != steps.size() || transferred != facts.layout_bytes)
-    return false;
+    return bad("plan step count or layout bytes");
 
   // Small fixed subgraphs only. Propagate reachability through queue order
   // and the single dependency supported by each Native submit.
@@ -205,11 +212,11 @@ bind_direct(const u1::Subplan &plan, const u1::RuntimeFacts &facts,
         slot.owner !=
             std::visit([](auto q) { return q.owner; }, queues[from]) ||
         !ctx.visible(slot, queues[from], queues[to]))
-      return false;
+      return bad("dependency");
     // A single published completion can fan out, but never re-signal.
     if (signals[from] != slot.id &&
         (signals[from] || std::ranges::find(signals, slot.id) != signals.end()))
-      return false;
+      return bad("dependency re-signals a slot");
     signals[from] = slot.id;
     waits[to] = from;
   }
@@ -238,13 +245,13 @@ bind_direct(const u1::Subplan &plan, const u1::RuntimeFacts &facts,
         const auto previous = access(ops[j]);
         if (std::ranges::find(current, previous[2]) != current.end() ||
             std::ranges::find(previous, current[2]) != previous.end())
-          return false;
+          return bad("unordered write");
       }
     }
     if (auto *op = std::get_if<Dispatch>(&ops[i]))
       for (auto dep : steps[op->step].waits)
         if (!ordered[dispatches[dep]])
-          return false;
+          return bad("unordered step wait");
   }
   return true;
 }

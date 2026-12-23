@@ -53,6 +53,25 @@ bool gpu_ts_enabled() {
   return env && env[0] != '0';
 }
 
+// Retaining every executing interval is what turns the per-queue stamps into a
+// GPU-wide overlay (compute and SDMA queues of one device merged). It is only
+// useful with UKA_NATIVE_GPU_TS and it makes the stamp table big enough that a
+// window is not lost to the wrap.
+bool intervals_enabled() {
+  // Read per call, not cached: a queue decides at construction whether it
+  // retains intervals, and a probe that measures both modes in one process
+  // flips the switch between two queues.
+  const char *env = std::getenv("UKA_NATIVE_GPU_TS_INTERVALS");
+  return gpu_ts_enabled() && env && env[0] != '0';
+}
+
+// Stamp table size. The default is the ring's publication capacity plus a
+// margin, which is enough for the per-queue counters and wraps on purpose so a
+// probe can exercise the wrap. An overlay window must not wrap, so the
+// interval mode raises the default and UKA_NATIVE_GPU_TS_ENTRIES overrides both.
+constexpr size_t kOverlayStampEntries = 1u << 20;
+constexpr size_t kMaxStampEntries = 1u << 22;
+
 void check(bool ok, const char *op) {
   if (!ok)
     throw std::system_error(errno, std::generic_category(), op);
@@ -803,31 +822,47 @@ struct NativeQueue::Impl {
   uint64_t write = 0, completed = 0, next_fence = 0, submitted_count = 0,
       ring_wait_count = 0, slot_wait_count = 0, host_wait_count = 0,
       host_wait_ns = 0;
-  // Exposed stall: a doorbell published while the queue was already drained
-  // means the GPU had nothing to execute at that instant. The measured gap
-  // starts at the last completion this thread observed, so it undercounts the
-  // real idle window by the polling delay; the count of such doorbells is
-  // exact. Both are only maintained when UKA_NATIVE_PERF is on.
-  uint64_t empty_submit_count = 0, exposed_idle_ns = 0, exposed_idle_max_ns = 0;
-  std::chrono::steady_clock::time_point last_complete_at{};
-  bool completion_seen = false;
+  // Drained doorbell: a doorbell published after the last published fence
+  // generation had already retired means the GPU had nothing to run at that
+  // instant. The count is exact. The host-clock idle *time* that used to be
+  // accumulated next to it is gone: it measured the host's polling delay, not
+  // GPU idle (a deliberate 1 ms gap read as 0.000). See native.hpp.
+  uint64_t empty_submit_count = 0;
   // The fence generation of the last publication. Drain is "this generation
   // has retired", not "the publication count equals the fence word".
   uint64_t last_published_fence = 0;
-  // GPU-timestamp probe, see gpu_ts_enabled(). One entry per publication, each
-  // holding the GPU clock at the publication's first packet and the clock just
-  // before its completion fence. Entries are committed at the doorbell and read
-  // back when their fence retires, in publication order.
+  // GPU-timestamp probe, see gpu_ts_enabled(). One entry per publication, four
+  // 64-bit words: the GPU clock at the publication's first packet, the clock
+  // just after a WAIT_REG_MEM packet when the publication has one, the clock
+  // just before its completion fence, and a reserved word. Entries are
+  // committed at the doorbell and read back when their fence retires, in
+  // publication order.
   const bool gpu_ts = gpu_ts_enabled();
   std::unique_ptr<Memory> stamps;
   std::vector<uint64_t> stamp_fence;
+  // Whether that publication carries a WAIT_REG_MEM stamp. Host bookkeeping:
+  // the second word is only written when there is a wait, so a stale value
+  // from the previous occupant of the slot must never be read as this one's.
+  std::vector<uint8_t> stamp_wait;
   size_t stamp_entries = 0;
   uint64_t stamp_write = 0, stamp_read = 0;
   bool stamp_have_prev = false, stamp_calibrating = false;
   uint64_t stamp_prev_end = 0, stamp_clock_hz = 0;
   double stamp_ticks_per_ns = 0.0;
+  // Epoch shift and shared rate installed by align_clock(); see native.hpp.
+  int64_t stamp_offset_ticks = 0;
+  double aligned_ticks_per_ns = 0.0;
+  double clock_ticks_per_ns() const {
+    return aligned_ticks_per_ns > 0 ? aligned_ticks_per_ns : stamp_ticks_per_ns;
+  }
   uint64_t gpu_idle_ticks = 0, gpu_idle_max_ticks = 0, gpu_busy_ticks = 0;
-  uint64_t gpu_gaps = 0, gpu_stamp_errors = 0;
+  uint64_t gpu_wait_ticks = 0, gpu_wait_max_ticks = 0;
+  uint64_t gpu_gaps = 0, gpu_stamp_errors = 0, gpu_stamp_dropped = 0;
+  uint64_t gpu_stamp_skipped = 0;
+  // Executing intervals since the last reset, in ticks. Merged per device by
+  // hip_shim; a per-queue total must never be summed into GPU-wide idle.
+  std::vector<std::pair<uint64_t, uint64_t>> intervals;
+  const bool retain_intervals = intervals_enabled();
   size_t acquire_cursor = 0, retire_cursor = 0, in_use_slots = 0;
   bool batch_open = false;
   size_t batch_slot = 0, batch_count = 0, batch_kernarg_used = 0;
@@ -945,6 +980,14 @@ struct NativeQueue::Impl {
   // and Mesa use for timestamps; COPY_DATA with SRC_SEL(5) did not land on
   // either installed ASIC (see docs/internal/uka-reaudit-gpu-ts-dispatch-jp-*.md).
   static constexpr size_t stamp_dwords = 10;
+  // One table entry per publication: [start][wait_end][end][reserved]. The
+  // wait word is only written when the publication has a WAIT_REG_MEM packet,
+  // and the host records whether it did (stamp_wait) so a stale word is never
+  // read as a wait.
+  static constexpr size_t stamp_words = 4;
+  static constexpr size_t stamp_field_start = 0;
+  static constexpr size_t stamp_field_wait = 1;
+  static constexpr size_t stamp_field_end = 2;
   std::array<uint32_t, stamp_dwords> stamp_packet(uint64_t address) const {
     return abi::clock_release_packet(abi::pm4(device->info.arch), address);
   }
@@ -952,61 +995,112 @@ struct NativeQueue::Impl {
   // entry. Wrapping here and not at the call sites is deliberate: the ring and
   // the stamp table wrap at different points, and mixing the two turned into a
   // write past the end of the table once the counter passed `stamp_entries`.
-  uint64_t stamp_address(uint64_t index, size_t half) const {
-    return stamps->va + (index % stamp_entries) * 16 + half * 8;
+  uint64_t stamp_address(uint64_t index, size_t field) const {
+    return stamps->va + (index % stamp_entries) * (stamp_words * 8) + field * 8;
+  }
+  size_t configured_stamp_entries() const {
+    if (const char *env = std::getenv("UKA_NATIVE_GPU_TS_ENTRIES")) {
+      const auto requested = strtoull(env, nullptr, 10);
+      if (requested >= 64)
+        return std::min<size_t>(size_t(requested), kMaxStampEntries);
+    }
+    if (retain_intervals) return kOverlayStampEntries;
+    // One entry per publication the command ring can hold, plus a margin for
+    // the lag between the device read pointer and the fence word.
+    return size_t(ring_dwords / publication_dwords) + 8;
   }
   void allocate_stamps() {
     if (stamps) return;
-    // One entry per publication the command ring can hold, plus a margin for
-    // the lag between the device read pointer and the fence word.
-    stamp_entries = size_t(ring_dwords / publication_dwords) + 8;
-    stamps = std::make_unique<Memory>(device, stamp_entries * 16,
+    stamp_entries = configured_stamp_entries();
+    stamps = std::make_unique<Memory>(device, stamp_entries * stamp_words * 8,
                                       host_domain(*device), false, queue->id);
     stamp_fence.assign(stamp_entries, 0);
+    stamp_wait.assign(stamp_entries, 0);
     std::memset(stamps->cpu().data(), 0, stamps->size());
   }
   // Reserves the entry for the next publication. SIZE_MAX means this
   // publication goes out without stamps, which can only happen when the host
-  // is more than a full ring ahead of the fence word.
+  // is more than a full window ahead of the fence word. The drop is counted so
+  // a window that lost publications cannot be reported as complete.
   uint64_t stamp_reserve() {
     if (!gpu_ts || stamp_calibrating || !stamps) return SIZE_MAX;
     if (stamp_write - stamp_read >= stamp_entries) {
       update_completed();
-      if (stamp_write - stamp_read >= stamp_entries) return SIZE_MAX;
+      if (stamp_write - stamp_read >= stamp_entries) {
+        ++gpu_stamp_dropped;
+        return SIZE_MAX;
+      }
     }
     return stamp_write;
   }
-  void stamp_commit(uint64_t index, uint64_t fence) {
+  // A publication that reserved an entry and then failed must not leave the
+  // sequence stalled: stamp_commit() only accepts the entry at stamp_write, so
+  // one abandoned reservation would silently disable stamping for every later
+  // publication on this queue. The entry is marked skipped instead, which keeps
+  // the alignment and is counted.
+  void stamp_skip(uint64_t index, uint64_t fence) {
     if (index == SIZE_MAX || index != stamp_write) return;
     stamp_fence[index % stamp_entries] = fence;
+    stamp_wait[index % stamp_entries] = 2;
+    ++stamp_write;
+    ++gpu_stamp_skipped;
+  }
+  void stamp_commit(uint64_t index, uint64_t fence, bool has_wait = false) {
+    if (index == SIZE_MAX || index != stamp_write) return;
+    stamp_fence[index % stamp_entries] = fence;
+    stamp_wait[index % stamp_entries] = has_wait ? 1 : 0;
     ++stamp_write;
   }
-  // Converts retired stamps into idle and busy time. Called with `completed`
-  // already advanced, in publication order, so entry n is only read after its
-  // fence is visible; the GPU writes both stamps before that fence.
+  // Converts retired stamps into executing, waiting and idle time. Called with
+  // `completed` already advanced, in publication order, so entry n is only read
+  // after its fence is visible; the GPU writes every stamp before that fence.
+  //
+  // The WAIT_REG_MEM word is what separates a queue that is blocked on memory
+  // from a GPU that has nothing to do: the wait is reported on its own and the
+  // executing interval starts after it, so a queue parked on a gate does not
+  // inflate busy time and does not look like idle either.
   void read_stamps() {
     if (!stamps) return;
     const auto *words =
         reinterpret_cast<const volatile uint64_t *>(stamps->cpu().data());
     while (stamp_read != stamp_write) {
-      const size_t index = stamp_read % stamp_entries;
-      if (stamp_fence[index] > completed) break;
-      const uint64_t start = words[index * 2], end = words[index * 2 + 1];
+      const size_t slot = stamp_read % stamp_entries;
+      if (stamp_fence[slot] > completed) break;
+      const uint64_t start = words[slot * stamp_words + stamp_field_start];
+      const uint64_t wait_end = stamp_wait[slot]
+                                    ? words[slot * stamp_words + stamp_field_wait]
+                                    : 0;
+      const uint64_t end = words[slot * stamp_words + stamp_field_end];
+      // 0 = no wait, 1 = waited, 2 = the publication was abandoned after it
+      // reserved the entry; it has no stamps to read.
+      const bool skipped = stamp_wait[slot] == 2;
+      const bool has_wait = stamp_wait[slot] == 1;
       ++stamp_read;
-      if (!start || !end || end < start) {
+      if (skipped) continue;
+      const uint64_t begin = has_wait ? wait_end : start;
+      if (!start || !end || end < start || (has_wait && !wait_end) ||
+          end < begin) {
         ++gpu_stamp_errors;
         continue;
       }
+      if (has_wait) {
+        const uint64_t wait = wait_end - start;
+        gpu_wait_ticks += wait;
+        if (wait > gpu_wait_max_ticks) gpu_wait_max_ticks = wait;
+      }
       if (stamp_have_prev) {
-        const uint64_t gap =
-            start > stamp_prev_end ? start - stamp_prev_end : 0;
+        // Per-queue idle starts at the next publication's first packet, not at
+        // its post-wait boundary: the wait is reported on its own, and counting
+        // it as idle too would report the same time twice.
+        const uint64_t gap = start > stamp_prev_end ? start - stamp_prev_end : 0;
         gpu_idle_ticks += gap;
         if (gap > gpu_idle_max_ticks) gpu_idle_max_ticks = gap;
         ++gpu_gaps;
       }
       stamp_prev_end = end;
       stamp_have_prev = true;
-      gpu_busy_ticks += end - start;
+      gpu_busy_ticks += end - begin;
+      if (retain_intervals) intervals.emplace_back(begin, end);
     }
   }
   // One publication whose only packet is a clock write, used by the probe and
@@ -1014,7 +1108,7 @@ struct NativeQueue::Impl {
   uint64_t publish_clock_probe() {
     allocate_stamps();
     const uint64_t index = stamp_write;
-    const uint64_t address = stamp_address(index, 1);
+    const uint64_t address = stamp_address(index, stamp_field_end);
     const auto packet = stamp_packet(address);
     const auto timeout = std::chrono::milliseconds(5000);
     const bool previous = stamp_calibrating;
@@ -1028,8 +1122,9 @@ struct NativeQueue::Impl {
       throw;
     }
     stamp_calibrating = previous;
-    return *reinterpret_cast<const volatile uint64_t *>(stamps->cpu().data() +
-                                                        (index % stamp_entries) * 16 + 8);
+    return *reinterpret_cast<const volatile uint64_t *>(
+        stamps->cpu().data() +
+        (index % stamp_entries) * (stamp_words * 8) + stamp_field_end * 8);
   }
   // The counter rate comes from one ~50 ms window on the GPU timeline. The
   // host clock brackets each probe, so the window is measured rather than
@@ -1061,6 +1156,7 @@ struct NativeQueue::Impl {
                    (unsigned long long)second);
       stamps.reset();
       stamp_fence.clear();
+      stamp_wait.clear();
       stamp_entries = 0;
       return;
     }
@@ -1072,9 +1168,8 @@ struct NativeQueue::Impl {
     stamp_read = stamp_write = 0;
     submitted_count = 0;
     empty_submit_count = 0;
-    exposed_idle_ns = 0;
-    exposed_idle_max_ns = 0;
-    completion_seen = false;
+    gpu_stamp_dropped = 0;
+    intervals.clear();
     last_published_fence = next_fence;
     std::fprintf(stderr,
                  "[native-gpu-ts] gpu=%u queue=%u clock=%.3f MHz "
@@ -1086,10 +1181,6 @@ struct NativeQueue::Impl {
     const uint32_t observed = timeline->word();
     if (observed > completed) {
       completed = observed;
-      if (perf_enabled()) {
-        last_complete_at = std::chrono::steady_clock::now();
-        completion_seen = true;
-      }
       std::atomic_thread_fence(std::memory_order_seq_cst);
       // Slots are acquired in FIFO circular order and the queue retires in
       // submission order, so only the contiguous completed prefix needs
@@ -1203,23 +1294,16 @@ struct NativeQueue::Impl {
   }
   void publish_indirect(uint64_t ib_va, uint32_t ib_dwords, uint64_t fence,
                         uint64_t stamp_index,
-                        std::chrono::steady_clock::time_point deadline) {
+                        std::chrono::steady_clock::time_point deadline,
+                        bool stamped_wait = false) {
     if (perf_enabled() || gpu_ts) {
       // The queue is drained when the last published fence generation has
       // retired. The GPU is then idle from that point until this doorbell,
       // which is the window a GPU-originated launch could remove and a
       // host-only change cannot.
       update_completed();
-      if (last_published_fence && completed >= last_published_fence) {
+      if (last_published_fence && completed >= last_published_fence)
         ++empty_submit_count;
-        if (perf_enabled() && completion_seen) {
-          const auto idle = uint64_t(std::chrono::duration_cast<
-              std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
-                                        last_complete_at).count());
-          exposed_idle_ns += idle;
-          if (idle > exposed_idle_max_ns) exposed_idle_max_ns = idle;
-        }
-      }
     }
     wait_ring_space(deadline);
     std::array<uint32_t, 512> publication;
@@ -1246,14 +1330,15 @@ struct NativeQueue::Impl {
     doorbell->ring(write);
     ++submitted_count;
     last_published_fence = fence;
-    stamp_commit(stamp_index, fence);
+    stamp_commit(stamp_index, fence, stamped_wait);
     device->log(Action::submit, ring->va, write, queue->id, completed);
   }
   void publish(size_t slot, uint32_t ib_dwords, uint64_t fence,
                uint64_t stamp_index,
-               std::chrono::steady_clock::time_point deadline) {
+               std::chrono::steady_clock::time_point deadline,
+               bool stamped_wait = false) {
     publish_indirect(slots[slot].ib->va, ib_dwords, fence, stamp_index,
-                     deadline);
+                     deadline, stamped_wait);
   }
   CodeEntry &code_for(const KernelImage &kernel) {
     if (!kernel.image)
@@ -1319,7 +1404,7 @@ struct NativeQueue::Impl {
     if (used + (stamping ? stamp_dwords : 0) + signal.size() > capacity)
       throw std::logic_error("batched indirect buffer overflow");
     if (stamping) {
-      const auto stamp = stamp_packet(stamp_address(batch_stamp_index, 1));
+      const auto stamp = stamp_packet(stamp_address(batch_stamp_index, stamp_field_end));
       batch_end = std::copy(stamp.begin(), stamp.end(), batch_end);
     }
     batch_end = std::copy(signal.begin(), signal.end(), batch_end);
@@ -1371,7 +1456,7 @@ struct NativeQueue::Impl {
         batch_last_fence = 0;
         batch_stamp_index = stamp_reserve();
         if (batch_stamp_index != SIZE_MAX) {
-          const auto stamp = stamp_packet(stamp_address(batch_stamp_index, 0));
+          const auto stamp = stamp_packet(stamp_address(batch_stamp_index, stamp_field_start));
           batch_end = std::copy(stamp.begin(), stamp.end(), batch_end);
         }
       }
@@ -1493,8 +1578,14 @@ struct NativeQueue::Impl {
           abi::dispatch_execution_packet(pm4_traits, dispatch_spec);
       const auto signal = abi::completion_signal_packet(
           pm4_traits, fence_address(), uint32_t(fence));
+      // A publication that has to wait for another queue carries a second stamp
+      // right after its WAIT_REG_MEM packet, so the wait is measured on the GPU
+      // timeline and taken out of the executing interval instead of being
+      // reported as work.
+      const size_t wait_stamp_dwords = dependency ? stamping : 0;
       const size_t payload_dwords = stamping + dependency_dwords +
-                                    execution.size() + stamping + signal.size();
+                                    wait_stamp_dwords + execution.size() +
+                                    stamping + signal.size();
       const size_t dispatch_offset = uses_dispatch_ptr
           ? ((payload_dwords * sizeof(uint32_t)) + 63u) & ~size_t(63u)
           : size_t(0);
@@ -1509,7 +1600,7 @@ struct NativeQueue::Impl {
       auto *commands = reinterpret_cast<uint32_t *>(slots[slot].ib->va);
       auto *end = commands;
       if (stamping) {
-        const auto stamp = stamp_packet(stamp_address(stamp_index, 0));
+        const auto stamp = stamp_packet(stamp_address(stamp_index, stamp_field_start));
         end = std::copy(stamp.begin(), stamp.end(), end);
       }
       if (dependency) {
@@ -1517,10 +1608,14 @@ struct NativeQueue::Impl {
         slots[slot].dependency = dependency;
         device->log(Action::wait_fence, dependency->address(), wait_value,
                     queue->id, completed);
+        if (wait_stamp_dwords) {
+          const auto stamp = stamp_packet(stamp_address(stamp_index, stamp_field_wait));
+          end = std::copy(stamp.begin(), stamp.end(), end);
+        }
       }
       end = std::copy(packet.begin(), packet.end(), end);
       if (stamping) {
-        const auto stamp = stamp_packet(stamp_address(stamp_index, 1));
+        const auto stamp = stamp_packet(stamp_address(stamp_index, stamp_field_end));
         end = std::copy(stamp.begin(), stamp.end(), end);
       }
       end = std::copy(signal.begin(), signal.end(), end);
@@ -1532,12 +1627,14 @@ struct NativeQueue::Impl {
                            Action::dispatch, entry_point, fence, completed,
                            {slots[slot].kernarg->va, fence_address(), groups,
                             threads});
-      publish(slot, uint32_t(end - commands), fence, stamp_index, deadline);
+      publish(slot, uint32_t(end - commands), fence, stamp_index, deadline,
+              dependency != nullptr);
       published = true;
       next_fence = fence;
       return fence;
     } catch (...) {
       if (!published) {
+        stamp_skip(stamp_index, fence);
         slots[slot].in_use = false;
         slots[slot].retirement = 0;
         slots[slot].dependency.reset();
@@ -1549,7 +1646,8 @@ struct NativeQueue::Impl {
   uint64_t submit_control(std::span<const uint32_t> prefix,
                           std::chrono::milliseconds timeout,
                           const std::shared_ptr<detail::FenceState> &dependency = {},
-                          uint32_t dependency_value = 0) {
+                          uint32_t dependency_value = 0,
+                          bool prefix_waits = false) {
     if (timeout.count() < 0)
       throw std::invalid_argument("negative timeout");
     if (next_fence == UINT32_MAX)
@@ -1568,14 +1666,22 @@ struct NativeQueue::Impl {
                                        fence_address(), uint32_t(fence));
       std::array<uint32_t, 7> wait{};
       const size_t wait_dwords = dependency ? wait.size() : 0;
+      // The wait stamp goes after the WAIT_REG_MEM packet, whichever of the two
+      // shapes the wait has: a dependency fence, or a wait packet passed as the
+      // prefix (submit_wait32). An empty control publication that waits on a
+      // fence is the clearest case: its executing interval is ~0 and the wait
+      // is the whole publication, which the old single-interval reading
+      // reported as busy time.
+      const bool waits = dependency != nullptr || prefix_waits;
+      const size_t wait_stamp_dwords = waits ? stamping : 0;
       const size_t total_dwords = stamping + wait_dwords + prefix.size() +
-                                  stamping + packet.size();
+                                  wait_stamp_dwords + stamping + packet.size();
       if (total_dwords > size_t(1024))
         throw std::invalid_argument("control packet exceeds indirect buffer");
       auto *commands = reinterpret_cast<uint32_t *>(slots[slot].ib->va);
       auto *end = commands;
       if (stamping) {
-        const auto stamp = stamp_packet(stamp_address(stamp_index, 0));
+        const auto stamp = stamp_packet(stamp_address(stamp_index, stamp_field_start));
         end = std::copy(stamp.begin(), stamp.end(), end);
       }
       if (dependency) {
@@ -1586,17 +1692,23 @@ struct NativeQueue::Impl {
                     queue->id, completed);
       }
       end = std::copy(prefix.begin(), prefix.end(), end);
+      if (wait_stamp_dwords) {
+        const auto stamp = stamp_packet(stamp_address(stamp_index, stamp_field_wait));
+        end = std::copy(stamp.begin(), stamp.end(), end);
+      }
       if (stamping) {
-        const auto stamp = stamp_packet(stamp_address(stamp_index, 1));
+        const auto stamp = stamp_packet(stamp_address(stamp_index, stamp_field_end));
         end = std::copy(stamp.begin(), stamp.end(), end);
       }
       end = std::copy(packet.begin(), packet.end(), end);
-      publish(slot, uint32_t(end - commands), fence, stamp_index, deadline);
+      publish(slot, uint32_t(end - commands), fence, stamp_index, deadline,
+              waits);
       published = true;
       next_fence = fence;
       return fence;
     } catch (...) {
       if (!published) {
+        stamp_skip(stamp_index, fence);
         slots[slot].in_use = false;
         slots[slot].retirement = 0;
         slots[slot].dependency.reset();
@@ -1610,37 +1722,42 @@ struct NativeQueue::Impl {
   }
   QueueStats snapshot() const {
     const auto to_ns = [this](uint64_t ticks) {
-      return stamp_ticks_per_ns > 0
-                 ? uint64_t(double(ticks) / stamp_ticks_per_ns)
+      return clock_ticks_per_ns() > 0
+                 ? uint64_t(double(ticks) / clock_ticks_per_ns())
                  : uint64_t(0);
     };
-    return {write,
-            submitted_count,
-            completed,
-            read_pointer(),
-            ring_wait_count,
-            slot_wait_count,
-            ring_dwords,
-            publication_dwords,
-            device->info.gpu,
-            device->info.arch,
-            queue->id,
-            slots.size(),
-            slots_in_use(),
-            host_wait_count,
-            host_wait_ns,
-            ib_replays,
-            ib_builds,
-            empty_submit_count,
-            exposed_idle_ns,
-            exposed_idle_max_ns,
-            to_ns(gpu_idle_ticks),
-            to_ns(gpu_idle_max_ticks),
-            to_ns(gpu_busy_ticks),
-            gpu_gaps,
-            gpu_stamp_errors,
-            stamp_clock_hz,
-            stamp_entries};
+    return {.write_pointer = write,
+            .submitted = submitted_count,
+            .completed = completed,
+            .last_published = next_fence,
+            .read_pointer = read_pointer(),
+            .ring_waits = ring_wait_count,
+            .slot_waits = slot_wait_count,
+            .ring_dwords = ring_dwords,
+            .publication_dwords = publication_dwords,
+            .gpu = device->info.gpu,
+            .arch = device->info.arch,
+            .queue = queue->id,
+            .slot_count = slots.size(),
+            .slots_in_use = slots_in_use(),
+            .host_waits = host_wait_count,
+            .host_wait_ns = host_wait_ns,
+            .ib_replays = ib_replays,
+            .ib_builds = ib_builds,
+            .empty_submits = empty_submit_count,
+            .gpu_idle_ns = to_ns(gpu_idle_ticks),
+            .gpu_idle_max_ns = to_ns(gpu_idle_max_ticks),
+            .gpu_busy_ns = to_ns(gpu_busy_ticks),
+            .gpu_wait_ns = to_ns(gpu_wait_ticks),
+            .gpu_wait_max_ns = to_ns(gpu_wait_max_ticks),
+            .gpu_gaps = gpu_gaps,
+            .gpu_stamp_errors = gpu_stamp_errors,
+            .gpu_clock_hz = stamp_clock_hz,
+            .gpu_stamp_dropped = gpu_stamp_dropped,
+            .gpu_stamp_entries = stamp_entries,
+            .gpu_stamp_written = stamp_write,
+            .gpu_stamp_read = stamp_read,
+            .gpu_stamp_skipped = gpu_stamp_skipped};
   }
 };
 
@@ -1717,7 +1834,7 @@ uint64_t NativeQueue::submit_wait32(uint64_t address, uint32_t value,
                                     uint32_t function, uint32_t mask,
                                     std::chrono::milliseconds timeout) {
   const auto packet = abi::wait_memory_packet(address, value, function, mask);
-  return impl->submit_control(packet, timeout);
+  return impl->submit_control(packet, timeout, {}, 0, true);
 }
 uint64_t NativeQueue::submit_wait(const NativeFence &dependency,
                                   std::chrono::milliseconds timeout) {
@@ -1739,19 +1856,107 @@ QueueStats NativeQueue::stats() const {
   impl->update_completed();
   return impl->snapshot();
 }
-void NativeQueue::reset_exposed_peak() { impl->exposed_idle_max_ns = 0; }
+std::vector<GpuInterval> NativeQueue::gpu_intervals() const {
+  impl->update_completed();
+  impl->read_stamps();
+  std::vector<GpuInterval> result;
+  result.reserve(impl->intervals.size());
+  const double rate = impl->clock_ticks_per_ns();
+  if (rate <= 0.0) return result;
+  for (const auto &[begin, end] : impl->intervals) {
+    GpuInterval interval;
+    interval.start_ns =
+        uint64_t(double(int64_t(begin) + impl->stamp_offset_ticks) / rate);
+    interval.end_ns =
+        uint64_t(double(int64_t(end) + impl->stamp_offset_ticks) / rate);
+    if (interval.end_ns < interval.start_ns) continue;
+    result.push_back(interval);
+  }
+  return result;
+}
 void NativeQueue::reset_gpu_ts() {
   // Only the accumulators restart: the stamp table and its monotonic counter
   // keep running, so a window that starts between a publication's start and end
   // stamp cannot make the next gap look like idle from before the window. The
   // previous end stamp is dropped instead, because the gap that spans the reset
   // is the host's own window boundary, not a queue idle.
+  //
+  // Publications that were still in the table are dropped with it: every entry
+  // below stamp_write was published before the window opened, and reading one
+  // later would put an interval from the weight load inside a decode window.
+  impl->stamp_read = impl->stamp_write;
   impl->gpu_idle_ticks = 0;
   impl->gpu_idle_max_ticks = 0;
   impl->gpu_busy_ticks = 0;
+  impl->gpu_wait_ticks = 0;
+  impl->gpu_wait_max_ticks = 0;
   impl->gpu_gaps = 0;
   impl->gpu_stamp_errors = 0;
+  impl->gpu_stamp_dropped = 0;
+  impl->gpu_stamp_skipped = 0;
+  impl->intervals.clear();
   impl->stamp_have_prev = false;
+}
+GpuWindow merge_gpu_intervals(std::span<const GpuInterval> intervals,
+                              uint64_t floor_ns) {
+  GpuWindow window;
+  window.intervals = intervals.size();
+  std::vector<GpuInterval> sorted;
+  sorted.reserve(intervals.size());
+  for (const auto &interval : intervals)
+    if (interval.end_ns > interval.start_ns) sorted.push_back(interval);
+  if (sorted.empty())
+    return window;
+  std::sort(sorted.begin(), sorted.end(), [](const auto &a, const auto &b) {
+    return a.start_ns != b.start_ns ? a.start_ns < b.start_ns
+                                    : a.end_ns < b.end_ns;
+  });
+  // Union: busy time is the covered length, and an uncovered stretch only
+  // counts when every queue is between intervals. Summing the per-queue idle
+  // figures would count the same wall time once per overlapping queue, which is
+  // exactly the number a GPU-originated launch cannot recover.
+  std::vector<uint64_t> gaps;
+  window.start_ns = sorted.front().start_ns;
+  uint64_t covered_from = sorted.front().start_ns;
+  uint64_t covered_to = sorted.front().end_ns;
+  for (size_t i = 1; i < sorted.size(); ++i) {
+    const auto &interval = sorted[i];
+    if (interval.start_ns > covered_to) {
+      gaps.push_back(interval.start_ns - covered_to);
+      window.busy_ns += covered_to - covered_from;
+      covered_from = interval.start_ns;
+      covered_to = interval.end_ns;
+    } else if (interval.end_ns > covered_to) {
+      covered_to = interval.end_ns;
+    }
+  }
+  window.busy_ns += covered_to - covered_from;
+  window.end_ns = covered_to;
+  window.idle_ns = (window.end_ns - window.start_ns) - window.busy_ns;
+  window.gaps = gaps.size();
+  if (gaps.empty())
+    return window;
+  std::sort(gaps.begin(), gaps.end());
+  const auto percentile = [&gaps](size_t percent) {
+    return gaps[(gaps.size() - 1) * percent / 100];
+  };
+  window.min_gap_ns = gaps.front();
+  window.p1_gap_ns = percentile(1);
+  window.p5_gap_ns = percentile(5);
+  window.median_gap_ns = gaps[gaps.size() / 2];
+  // A gap shorter than the floor is the hardware's own submission interval,
+  // not an opportunity: no launch mechanism, host- or device-originated, can
+  // put work into it. Only the excess is recoverable idle.
+  for (const auto gap : gaps)
+    if (gap > floor_ns) window.recoverable_ns += gap - floor_ns;
+  return window;
+}
+
+void NativeQueue::align_clock(uint64_t reference_ticks, uint64_t own_ticks,
+                              double ticks_per_ns) {
+  if (!impl->stamps || ticks_per_ns <= 0.0) return;
+  impl->stamp_offset_ticks = int64_t(reference_ticks) - int64_t(own_ticks);
+  impl->aligned_ticks_per_ns = ticks_per_ns;
 }
 uint64_t NativeQueue::probe_gpu_clock() { return impl->publish_clock_probe(); }
 uint64_t NativeQueue::probe_gpu_clock_hz() const { return impl->stamp_clock_hz; }
@@ -1842,6 +2047,38 @@ struct NativeSdmaQueue::Impl {
   std::optional<QueueHandle> queue;
   uint64_t write_bytes = 0;
   uint32_t submitted = 0, completed = 0;
+  // GPU-timestamp probe for the copy engine, enabled by the overlay mode
+  // (UKA_NATIVE_GPU_TS_INTERVALS). An SDMA publication is
+  // [start][POLL_REGMEM][wait_end][flush][copies][end][fence], so the same
+  // three numbers come out of it as out of a compute publication. Entries are
+  // three 64-bit words: start, wait_end, end.
+  const bool gpu_ts = intervals_enabled();
+  std::unique_ptr<Memory> stamps;
+  std::vector<uint32_t> stamp_generation;
+  std::vector<uint8_t> stamp_wait;
+  size_t stamp_entries = 0;
+  uint64_t stamp_write = 0, stamp_read = 0;
+  uint64_t stamp_clock_hz = 0;
+  double stamp_ticks_per_ns = 0.0;
+  bool stamp_calibrating = false;
+  // Offset into the device's compute-clock epoch, and the rate both queues use
+  // once the shim has aligned them. Without an alignment the raw global counter
+  // is used as-is, which is right for one queue and wrong to merge with a
+  // compute queue.
+  bool clock_aligned = false;
+  int64_t stamp_offset_ticks = 0;
+  double aligned_ticks_per_ns = 0.0;
+  double clock_ticks_per_ns() const {
+    return aligned_ticks_per_ns > 0 ? aligned_ticks_per_ns : stamp_ticks_per_ns;
+  }
+  uint64_t to_ns(int64_t ticks) const {
+    const double rate = clock_ticks_per_ns();
+    if (rate <= 0 || ticks <= 0) return 0;
+    return uint64_t(double(ticks) / rate);
+  }
+  uint64_t gpu_busy_ticks = 0, gpu_wait_ticks = 0;
+  uint64_t gpu_stamp_errors = 0, gpu_stamp_dropped = 0;
+  std::vector<std::pair<uint64_t, uint64_t>> intervals;
 
   Impl(std::shared_ptr<detail::DeviceImpl> owner,
        const std::shared_ptr<detail::DeviceImpl> &peer, uint32_t dwords)
@@ -1866,6 +2103,158 @@ struct NativeSdmaQueue::Impl {
     fault.emplace(device, queue->id, KFD_IOC_EVENT_MEMORY);
     hardware.emplace(device, queue->id, KFD_IOC_EVENT_HW_EXCEPTION);
     doorbell.emplace(device->kfd.fd, args.doorbell_offset);
+    if (gpu_ts) calibrate_gpu_clock();
+  }
+
+  static constexpr size_t stamp_words = 3;
+  static constexpr size_t stamp_field_start = 0;
+  static constexpr size_t stamp_field_wait = 1;
+  static constexpr size_t stamp_field_end = 2;
+  uint64_t stamp_address(uint64_t index, size_t field) const {
+    return stamps->va + (index % stamp_entries) * (stamp_words * 8) + field * 8;
+  }
+  void allocate_stamps() {
+    if (stamps) return;
+    stamp_entries = intervals_enabled() ? kOverlayStampEntries : 64;
+    if (const char *env = std::getenv("UKA_NATIVE_GPU_TS_ENTRIES")) {
+      const auto requested = strtoull(env, nullptr, 10);
+      if (requested >= 64)
+        stamp_entries = std::min<size_t>(size_t(requested), kMaxStampEntries);
+    }
+    stamps = std::make_unique<Memory>(device, stamp_entries * stamp_words * 8,
+                                      host_domain(*device), false, queue->id);
+    stamp_generation.assign(stamp_entries, 0);
+    stamp_wait.assign(stamp_entries, 0);
+    std::memset(stamps->cpu().data(), 0, stamps->size());
+  }
+  // Publishes `packets` followed by the completion fence, waits for the fence,
+  // and returns. Only the calibration uses the blocking form.
+  void publish_and_wait(std::vector<uint32_t> packets,
+                        std::chrono::milliseconds timeout) {
+    const uint32_t generation = submitted + 1;
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+      retire();
+      const auto plan = plan_sdma_publication(write_bytes, read_pointer(),
+                                             uint32_t(packets.size()), capacity);
+      if (plan) {
+        write_sdma_ring({reinterpret_cast<uint32_t *>(ring->va), capacity},
+                        packets, *plan);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        write_bytes = plan->next_bytes;
+        *reinterpret_cast<volatile uint64_t *>(timeline->control.va + 56) =
+            write_bytes;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        doorbell->ring(write_bytes);
+        submitted = generation;
+        break;
+      }
+      wait_step(generation, deadline);
+    }
+    while (completed < generation) {
+      retire();
+      if (completed >= generation) break;
+      wait_step(generation, deadline);
+    }
+  }
+  // One publication whose only packets are a clock write and the fence. Used by
+  // the rate calibration, so the stamp machinery is bypassed.
+  uint64_t publish_clock_probe() {
+    allocate_stamps();
+    const uint64_t index = stamp_write;
+    std::vector<uint32_t> packets;
+    const auto stamp = abi::sdma::timestamp(stamp_address(index, stamp_field_end));
+    packets.insert(packets.end(), stamp.begin(), stamp.end());
+    const auto fence = abi::sdma::fence(timeline->address(), submitted + 1);
+    packets.insert(packets.end(), fence.begin(), fence.end());
+    const bool previous = stamp_calibrating;
+    stamp_calibrating = true;
+    try {
+      publish_and_wait(std::move(packets), std::chrono::milliseconds(5000));
+    } catch (...) {
+      stamp_calibrating = previous;
+      throw;
+    }
+    stamp_calibrating = previous;
+    return *reinterpret_cast<const volatile uint64_t *>(
+        stamps->cpu().data() +
+        (index % stamp_entries) * (stamp_words * 8) + stamp_field_end * 8);
+  }
+  // The copy engine's clock is the same counter the compute queues stamp with
+  // (the probe checks the two against each other), but the rate is measured per
+  // queue rather than assumed: SDMA_OP_TIMESTAMP GET_GLOBAL is a hardware
+  // packet the kernel driver does not use, so nothing guarantees the units.
+  void calibrate_gpu_clock() {
+    allocate_stamps();
+    using Clock = std::chrono::steady_clock;
+    (void)publish_clock_probe();
+    const uint64_t first = publish_clock_probe();
+    const auto first_at = Clock::now();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const uint64_t second = publish_clock_probe();
+    const auto second_at = Clock::now();
+    const auto window_ns = uint64_t(std::chrono::duration_cast<
+        std::chrono::nanoseconds>(second_at - first_at).count());
+    if (second <= first || window_ns == 0) {
+      std::fprintf(stderr,
+                   "[native-gpu-ts-sdma] gpu=%u queue=%u clock write did not "
+                   "advance (first=%llu second=%llu); SDMA intervals disabled\n",
+                   device->info.gpu, queue->id, (unsigned long long)first,
+                   (unsigned long long)second);
+      stamps.reset();
+      stamp_generation.clear();
+      stamp_wait.clear();
+      stamp_entries = 0;
+      return;
+    }
+    stamp_clock_hz = uint64_t((second - first) / double(window_ns) * 1e9);
+    stamp_ticks_per_ns = double(second - first) / double(window_ns);
+    std::fprintf(stderr,
+                 "[native-gpu-ts-sdma] gpu=%u queue=%u clock=%.3f MHz "
+                 "kind=sdma-get-global window_ms=%.3f\n",
+                 device->info.gpu, queue->id, double(stamp_clock_hz) / 1e6,
+                 double(window_ns) / 1e6);
+  }
+  void read_stamps() {
+    if (!stamps) return;
+    const auto *words =
+        reinterpret_cast<const volatile uint64_t *>(stamps->cpu().data());
+    while (stamp_read != stamp_write) {
+      const size_t slot = stamp_read % stamp_entries;
+      if (stamp_generation[slot] > completed) break;
+      const uint64_t start = words[slot * stamp_words + stamp_field_start];
+      const bool has_wait = stamp_wait[slot] != 0;
+      const uint64_t wait_end =
+          has_wait ? words[slot * stamp_words + stamp_field_wait] : 0;
+      const uint64_t end = words[slot * stamp_words + stamp_field_end];
+      ++stamp_read;
+      const uint64_t begin = has_wait ? wait_end : start;
+      if (!start || !end || end < start || (has_wait && !wait_end) ||
+          end < begin) {
+        ++gpu_stamp_errors;
+        continue;
+      }
+      if (has_wait) gpu_wait_ticks += wait_end - start;
+      gpu_busy_ticks += end - begin;
+      intervals.emplace_back(begin, end);
+    }
+  }
+  uint64_t reserve_stamp() {
+    if (!gpu_ts || stamp_calibrating || !stamps) return SIZE_MAX;
+    if (stamp_write - stamp_read >= stamp_entries) {
+      retire();
+      if (stamp_write - stamp_read >= stamp_entries) {
+        ++gpu_stamp_dropped;
+        return SIZE_MAX;
+      }
+    }
+    return stamp_write;
+  }
+  void commit_stamp(uint64_t index, uint32_t generation, bool has_wait) {
+    if (index == SIZE_MAX || index != stamp_write) return;
+    stamp_generation[index % stamp_entries] = generation;
+    stamp_wait[index % stamp_entries] = has_wait ? 1 : 0;
+    ++stamp_write;
   }
 
   uint64_t read_pointer() const {
@@ -1880,6 +2269,7 @@ struct NativeSdmaQueue::Impl {
     completed = observed;
     while (!pending.empty() && pending.front().generation <= completed)
       pending.pop_front();
+    read_stamps();
     device->log(Action::complete, timeline->address(), observed, queue->id,
                 completed);
   }
@@ -1912,13 +2302,22 @@ struct NativeSdmaQueue::Impl {
       throw std::overflow_error("SDMA fence counter exhausted");
     const uint32_t generation = submitted + 1;
     const uint64_t wait_address = dependency.state ? dependency.state->address() : 0;
-    if (sdma_copy_dwords(bytes, wait_address != 0) > capacity / 2)
+    const uint64_t stamp_index = reserve_stamp();
+    SdmaStampPlan stamps_plan;
+    if (stamp_index != SIZE_MAX) {
+      stamps_plan.start = stamp_address(stamp_index, stamp_field_start);
+      stamps_plan.wait_end = stamp_address(stamp_index, stamp_field_wait);
+      stamps_plan.end = stamp_address(stamp_index, stamp_field_end);
+    }
+    if (sdma_copy_dwords(bytes, wait_address != 0, stamp_index != SIZE_MAX) >
+        capacity / 2)
       throw std::invalid_argument("SDMA submission exceeds ring capacity");
     const auto packets = sdma_copy_commands(src.va + source_offset,
                                            dst.va + destination_offset, bytes,
                                            timeline->address(), generation,
                                            wait_address, dependency.value(),
-                                           device->info.arch == 120001);
+                                           device->info.arch == 120001,
+                                           stamps_plan);
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     retire();
     auto plan = plan_sdma_publication(write_bytes, read_pointer(),
@@ -1938,6 +2337,10 @@ struct NativeSdmaQueue::Impl {
     std::atomic_thread_fence(std::memory_order_seq_cst);
     doorbell->ring(write_bytes);
     submitted = generation;
+    // The wait word is only written when the publication has a POLL_REGMEM
+    // packet; the host records which shape it was so a stale word from the
+    // slot's previous occupant is never read as this publication's wait.
+    commit_stamp(stamp_index, generation, wait_address != 0);
     if (wait_address)
       device->log(Action::wait_fence, wait_address, dependency.value(),
                   queue->id, completed);
@@ -1985,6 +2388,57 @@ bool NativeSdmaQueue::complete(const NativeFence &fence) {
 
 bool NativeSdmaQueue::owns(const NativeFence &fence) const {
   return fence.state && fence.state == impl->timeline;
+}
+SdmaQueueStats NativeSdmaQueue::stats() const {
+  impl->retire();
+  SdmaQueueStats stats;
+  stats.submitted = impl->submitted;
+  stats.completed = impl->completed;
+  stats.queue = impl->queue ? impl->queue->id : 0;
+  stats.gpu = impl->device->info.gpu;
+  stats.gpu_clock_hz = impl->stamp_clock_hz;
+  stats.gpu_stamp_errors = impl->gpu_stamp_errors;
+  stats.gpu_stamp_dropped = impl->gpu_stamp_dropped;
+  stats.gpu_stamp_entries = impl->stamp_entries;
+  stats.gpu_busy_ns = impl->to_ns(int64_t(impl->gpu_busy_ticks));
+  stats.gpu_wait_ns = impl->to_ns(int64_t(impl->gpu_wait_ticks));
+  stats.clock_aligned = impl->clock_aligned;
+  return stats;
+}
+void NativeSdmaQueue::align_clock(uint64_t reference_ticks, uint64_t own_ticks,
+                                  double ticks_per_ns) {
+  if (!impl->stamps || ticks_per_ns <= 0.0) return;
+  impl->stamp_offset_ticks = int64_t(reference_ticks) - int64_t(own_ticks);
+  impl->aligned_ticks_per_ns = ticks_per_ns;
+  impl->clock_aligned = true;
+}
+
+std::vector<GpuInterval> NativeSdmaQueue::gpu_intervals() const {
+  impl->retire();
+  std::vector<GpuInterval> result;
+  result.reserve(impl->intervals.size());
+  if (impl->clock_ticks_per_ns() <= 0.0) return result;
+  for (const auto &[begin, end] : impl->intervals) {
+    GpuInterval interval;
+    interval.start_ns = impl->to_ns(int64_t(begin) + impl->stamp_offset_ticks);
+    interval.end_ns = impl->to_ns(int64_t(end) + impl->stamp_offset_ticks);
+    if (interval.end_ns < interval.start_ns) continue;
+    result.push_back(interval);
+  }
+  return result;
+}
+uint64_t NativeSdmaQueue::probe_gpu_clock() {
+  return impl->publish_clock_probe();
+}
+void NativeSdmaQueue::reset_gpu_ts() {
+  // Same rule as the compute queue: an entry published before the window opened
+  // is not part of the window, so it is dropped rather than read later.
+  impl->stamp_read = impl->stamp_write;
+  impl->gpu_busy_ticks = 0;
+  impl->gpu_wait_ticks = 0;
+  impl->gpu_stamp_errors = 0;
+  impl->gpu_stamp_dropped = 0;
+  impl->intervals.clear();
 }
 
 void NativeSdmaQueue::wait(const NativeFence &fence,

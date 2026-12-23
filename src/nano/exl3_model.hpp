@@ -30,6 +30,11 @@
 #include "hcp_selective_gpu.hpp"
 #include "hcp_state_tx.hpp"
 #include "kv_store.hpp"
+#if defined(UKA_NATIVE_PROCESS)
+// N5: only the native shim can bracket a model section; the HIP build has no
+// direct path and takes the launches below unchanged.
+#include "native_direct_section.hpp"
+#endif
 #include "mtp_depth.hpp"
 #include "short_mqa.hpp"
 #include <chrono>
@@ -430,6 +435,26 @@ struct Exl3Model {
   bool mtp;
   Arena gpu[2];
   hipStream_t streams[2]{};
+  // N5: a bracket around one device's share of a dispatched layer. It records
+  // the launches, then issues them through the direct sink instead of the shim.
+  // Fail-closed: when it is not admitted nothing was recorded and the same
+  // launches run through the shim.
+  static bool direct_section_begin(hipStream_t stream, size_t rows) {
+#if defined(UKA_NATIVE_PROCESS)
+    return uka::amd::direct::section_begin(stream, uint32_t(rows));
+#else
+    (void)stream;
+    (void)rows;
+    return false;
+#endif
+  }
+  static bool direct_section_end() {
+#if defined(UKA_NATIVE_PROCESS)
+    return uka::amd::direct::section_end();
+#else
+    return false;
+#endif
+  }
   int current = -1;
 
   std::map<std::string, Exl3Mat> mats;
@@ -3681,6 +3706,10 @@ struct Exl3Model {
     dbg_slot = slot;
     dbg_rows = int(M);
     use(0);
+    // The R9700 half is not bracketed. Its two passes each pick their own rate,
+    // so the run can mix kernel spellings, and a plan on the primary GPU names
+    // exactly one: `bind_direct` refuses a second there. Bracketing it would
+    // only add a rejected binding per layer.
     hcp_pass<M>(0, idx, 0);
     exl3_activate<<<(size_t(M) * A * F + 255) / 256, 256, 0, 0>>>(
         pre[0], int(size_t(M) * A * F));
@@ -3694,6 +3723,11 @@ struct Exl3Model {
       const bool peer = hcp_peer(bytes);
       use(1);
       HIP(hipStreamWaitEvent(streams[1], hcp_ev[1][slot], 0));
+      // Everything from here to the output copy is the 8060S's share of this
+      // layer: a straight line of launches on one stream. The bracket ends
+      // before the hand-back, which is a cross-device peer copy and has no
+      // single-queue form.
+      direct_section_begin(streams[1], M);
       if (!peer)
         HIP(hipMemcpyAsync(hcp_proj1, hcp_stage_proj + size_t(slot) * hcp_proj_slot,
                            bytes, hipMemcpyHostToDevice, streams[1]));
@@ -3764,6 +3798,10 @@ struct Exl3Model {
       hcp_comm_eout_copies++;
       hcp_comm_fault_bytes += hcp_rows_max * sizeof(unsigned);
       hcp_comm_fault_copies++;
+      // The bracket ends here: the output hand-back is a cross-device peer
+      // copy, which has no single-queue form in the binding (it bounces through
+      // a shared slot on both cards' copy engines), so it stays with the shim.
+      direct_section_end();
       const bool epeer = hcp_peer(ebytes);
       // Ordered on the source stream, so the 8060S's own queue carries the
       // copy; the R9700 waits on it by event and never on the host. The 8060S's

@@ -14,6 +14,7 @@
 // marks where the decode starts, and a whole-process dump cannot separate a
 // per-token idle from the weight load that precedes it. main.cpp does this.
 extern "C" void uka_native_perf_reset();
+extern "C" void uka_native_perf_dump(int generated_tokens);
 #endif
 
 struct Model : PrefillDevice {
@@ -876,6 +877,12 @@ static int exl3_generate(const std::string &dir, int count,
         }
       }
       auto decode = elapsed(decoding);
+#ifdef UKA_NATIVE_PROCESS
+      // Close the native perf window with the token count: the counters are
+      // reset at the start of the decode, so this dump is the decode only and
+      // its per-token figures are the ones a report can quote.
+      uka_native_perf_dump(int(out.size()));
+#endif
       auto end = std::find(out.begin(), out.end(), Tekken::eos);
       std::cout << "run=" << run << " ttft_s=" << prefill
                 << " prefill_tps=" << ids.size() / prefill << " decode_tps="
@@ -1279,6 +1286,12 @@ int main(int argc, char **argv) try {
         }
       }
       auto decode = elapsed(decoding);
+#ifdef UKA_NATIVE_PROCESS
+      // Close the native perf window with the token count: the counters are
+      // reset at the start of the decode, so this dump is the decode only and
+      // its per-token figures are the ones a report can quote.
+      uka_native_perf_dump(int(out.size()));
+#endif
       auto end = std::find(out.begin(), out.end(), Tekken::eos);
       std::cout << "run=" << run << " ttft_s=" << prefill
                 << " prefill_tps=" << ids.size() / prefill << " decode_tps="

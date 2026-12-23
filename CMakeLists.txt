@@ -680,6 +680,10 @@ target_link_libraries(uka-native-gpu-ts-probe PRIVATE OpenSSL::Crypto ${UKA_P4_L
 add_dependencies(uka-native-gpu-ts-probe uka-r2-hsaco)
 uka_add_test(uka-native-gpu-ts gpu-smoke uka-native-gpu-ts-probe
     --hsaco-dir "${CMAKE_CURRENT_BINARY_DIR}")
+# The GPU-wide overlay is a merge of intervals, so it is checked exactly on
+# hand-made intervals: no GPU, no clock, no noise. A model measurement depends
+# on this arithmetic, and a GPU run cannot make a wrong merge obvious.
+uka_add_test(uka-native-gpu-ts-merge cpu-fast uka-native-gpu-ts-probe --self-test)
 set_tests_properties(uka-native-gpu-ts PROPERTIES
     SKIP_RETURN_CODE 77
     ENVIRONMENT "TMPDIR=${CMAKE_BINARY_DIR}/ctest-work/uka-native-gpu-ts;PYTHONDONTWRITEBYTECODE=1;UKA_NATIVE_GPU_TS=1")

@@ -97,34 +97,87 @@ private:
 };
 
 struct QueueStats {
-  uint64_t write_pointer, submitted, completed, read_pointer, ring_waits, slot_waits;
+  // `submitted` counts publications and `completed` is the retired fence
+  // generation, so they are different units: one publication can carry more
+  // than one fence, and a skipped generation never appears in `completed`.
+  // `last_published` is the generation of the most recent publication, which is
+  // the only thing a drain test may compare `completed` against.
+  uint64_t write_pointer, submitted, completed, last_published, read_pointer,
+      ring_waits, slot_waits;
   uint32_t ring_dwords, publication_dwords, gpu, arch, queue;
   size_t slot_count, slots_in_use;
   uint64_t host_waits = 0, host_wait_ns = 0;
   // Prebuilt dispatch packets replayed from the queue's cache, see
   // UKA_NATIVE_IB_REPLAY. Both are zero unless that switch is on.
   uint64_t ib_replays = 0, ib_builds = 0;
-  // Exposed-stall probe (UKA_NATIVE_PERF): doorbells that found the queue
-  // drained, i.e. the GPU had nothing to run when the host published. A
-  // doorbell counts as drained when the last *published fence generation* has
-  // retired; comparing the publication count against the fence word was a unit
-  // mismatch that read as "never drained" once a publication carried more than
-  // one fence. The idle time here is measured on the host clock from the last
-  // completion this thread observed, so it is only a lower bound.
-  uint64_t empty_submits = 0, exposed_idle_ns = 0, exposed_idle_max_ns = 0;
-  // GPU-timestamp probe (UKA_NATIVE_GPU_TS): the same drain question answered
-  // on the GPU timeline. Every publication writes a clock stamp at its first
-  // packet and one before its completion fence; the gap between one
-  // publication's end stamp and the next one's start stamp is the queue's real
-  // idle window, including the fence write and the host turnaround that the
-  // host-observed number cannot see. Both are per queue: two queues that
-  // overlap must not be summed into a GPU-wide idle figure.
+  // Drained-doorbell count (UKA_NATIVE_PERF): a doorbell that found the last
+  // *published fence generation* already retired, i.e. the GPU had nothing to
+  // run when the host published. The count is exact. There is deliberately no
+  // idle *time* next to it: the only clock this thread can read is the host
+  // clock, and it observes a completion when it polls, not when the GPU wrote
+  // it. The host-clock accumulator that used to live here (`exposed_idle_ns`)
+  // read 0.000 for a deliberate 1 ms gap, so it is removed rather than kept as
+  // a number nobody should use. Idle time is measured on the GPU clock below.
+  uint64_t empty_submits = 0;
+  // GPU-timestamp probe (UKA_NATIVE_GPU_TS): the drain question answered on the
+  // GPU timeline. Every publication writes a clock stamp at its first packet,
+  // one after a WAIT_REG_MEM packet when it has one, and one before its
+  // completion fence. `gpu_busy_ns` is executing time only (the wait is taken
+  // out), `gpu_wait_ns` is the WAIT_REG_MEM time, and `gpu_idle_ns` is the time
+  // between one publication's executing end and the next one's executing
+  // start, so busy + wait + idle covers the window. All of these are per queue:
+  // two queues that overlap must not be summed into a GPU-wide figure. Use
+  // gpu_intervals() and merge_gpu_intervals() for the GPU-wide answer.
   uint64_t gpu_idle_ns = 0, gpu_idle_max_ns = 0, gpu_busy_ns = 0;
+  uint64_t gpu_wait_ns = 0, gpu_wait_max_ns = 0;
   uint64_t gpu_gaps = 0, gpu_stamp_errors = 0, gpu_clock_hz = 0;
+  // Publications that went out without stamps because the table was a full
+  // window behind. Nonzero means the window is incomplete.
+  uint64_t gpu_stamp_dropped = 0;
   // Entries in the per-publication stamp table. A probe that publishes more
   // than this exercises the wrap.
   uint64_t gpu_stamp_entries = 0;
+  // Publications that took a stamp entry, publications whose entry has been
+  // read back, and publications that were abandoned between reserving an entry
+  // and publishing (a failed submission). `written` larger than `read` means
+  // the window has publications whose stamps were never collected, so the
+  // window is incomplete and must not be quoted as an idle figure.
+  uint64_t gpu_stamp_written = 0, gpu_stamp_read = 0, gpu_stamp_skipped = 0;
 };
+// One interval of real execution, on the GPU clock of one device, converted to
+// nanoseconds with the calibrating queue's measured rate. Intervals from
+// different queues of the same device share a clock and can be merged; see
+// merge_gpu_intervals().
+struct GpuInterval {
+  uint64_t start_ns = 0, end_ns = 0;
+};
+// The GPU-wide answer for one device: the union of every queue's executing
+// intervals (compute and SDMA), the uncovered time inside the window, and the
+// same uncovered time after subtracting the smallest gap the hardware leaves
+// when the host feeds it continuously.
+struct GpuWindow {
+  uint64_t start_ns = 0, end_ns = 0;
+  uint64_t busy_ns = 0;        // union of executing intervals
+  uint64_t idle_ns = 0;        // uncovered time inside [start_ns, end_ns]
+  uint64_t recoverable_ns = 0; // uncovered minus one floor gap per gap
+  uint64_t gaps = 0;
+  uint64_t min_gap_ns = 0, p1_gap_ns = 0, p5_gap_ns = 0, median_gap_ns = 0;
+  size_t intervals = 0, queues = 0;
+};
+// `floor_ns` is the hardware submission interval measured when the host feeds
+// the queue back to back (probe `GPU_TS_FLOOD`, or UKA_NATIVE_MIN_GAP_NS). A gap
+// shorter than that cannot be recovered by any launch mechanism, so it is not
+// counted as opportunity. `floor_ns == 0` subtracts nothing.
+GpuWindow merge_gpu_intervals(std::span<const GpuInterval> intervals,
+                              uint64_t floor_ns = 0);
+// A queue is drained when every fence generation it published has retired and
+// no slot is still in flight. Comparing `submitted` with `completed` was a unit
+// mismatch that read as "never drained" once a publication carried more than
+// one fence, and as "drained" for a queue that had published nothing yet.
+inline bool queue_drained(const QueueStats &stats) {
+  return !stats.slots_in_use &&
+         (!stats.last_published || stats.completed >= stats.last_published);
+}
 struct QueueTimeout final : std::runtime_error {
   uint64_t fence, completed, write_pointer;
   uint64_t read_pointer;
@@ -205,10 +258,13 @@ public:
   void wait_idle(std::chrono::milliseconds timeout =
                      std::chrono::milliseconds(5000));
   QueueStats stats() const;
-  // Drops the per-queue idle maximum so the next window reports its own peak.
-  void reset_exposed_peak();
-  // Restart the GPU-timestamp accumulators at a measurement window boundary.
-  // Diagnostic-only, and only meaningful with UKA_NATIVE_GPU_TS.
+  // Executing intervals retained since the last reset, on this queue's GPU
+  // clock. Diagnostic-only; empty unless UKA_NATIVE_GPU_TS is on. Merge the
+  // queues of one device with merge_gpu_intervals() to get the GPU-wide idle.
+  std::vector<GpuInterval> gpu_intervals() const;
+  // Restart the GPU-timestamp accumulators (including the retained intervals)
+  // at a measurement window boundary. Diagnostic-only, and only meaningful with
+  // UKA_NATIVE_GPU_TS.
   void reset_gpu_ts();
   uint64_t poll_completed();
   uint64_t last_submitted() const;
@@ -224,6 +280,14 @@ public:
   // Diagnostic-only: the GPU clock rate this queue calibrated at creation,
   // in Hz. Zero when UKA_NATIVE_GPU_TS is off or the calibration failed.
   uint64_t probe_gpu_clock_hz() const;
+  // Every queue on one device must report intervals in the same epoch and at
+  // the same rate, or the overlay's union is meaningless: the counter's
+  // absolute value is ~1e9 s (machine uptime), so a 2e-5 relative rate
+  // difference between two queues puts their epochs tens of seconds apart. The
+  // shim measures the tick offset once, bracketed by readings on the device's
+  // reference queue, and installs it here.
+  void align_clock(uint64_t reference_ticks, uint64_t own_ticks,
+                   double ticks_per_ns);
   // Ring the doorbell with probe_control_wptr(). Returns the value written.
   uint64_t probe_ring_doorbell();
   // Diagnostic-only: allocate the process doorbell page as a KFD BO with
@@ -270,6 +334,23 @@ private:
   friend class NativeHcqChain;
 };
 
+// The SDMA queue's half of the GPU-timestamp probe. An SDMA publication is
+// [start stamp][POLL_REGMEM][wait stamp][flush][copies][end stamp][fence], so
+// the same three numbers as a compute publication: executing time, WAIT_REGMEM
+// time, and the interval the overlay merges. All zero unless
+// UKA_NATIVE_GPU_TS is on.
+struct SdmaQueueStats {
+  uint32_t submitted = 0, completed = 0, queue = 0, gpu = 0;
+  uint64_t gpu_busy_ns = 0, gpu_wait_ns = 0, gpu_clock_hz = 0;
+  uint64_t gpu_stamp_errors = 0, gpu_stamp_dropped = 0;
+  uint64_t gpu_stamp_entries = 0;
+  // False until the shim has shifted this queue's global counter into the
+  // device's compute-clock epoch. Intervals from an unaligned copy queue must
+  // not be merged with compute intervals: the epochs differ by a constant that
+  // can be tens of minutes.
+  bool clock_aligned = false;
+};
+
 // Single producer, like NativeQueue. Allocations and dependencies are retained
 // until the submitted copies complete or the queue is destroyed.
 class NativeSdmaQueue {
@@ -295,6 +376,26 @@ public:
   bool complete(const NativeFence &fence);
   // True when this queue's timeline is the one that retires `fence`.
   bool owns(const NativeFence &fence) const;
+  // The copy engine reads a global counter and the compute queue reads the
+  // device's own clock: the same rate, a different epoch (measured, not
+  // assumed -- tools/native_gpu_ts_probe.cpp --extended). The overlay needs one
+  // epoch per device, so the shim measures the offset once and installs it
+  // here. `reference_ticks` is the compute queue's reading taken around
+  // `own_ticks`, and `ticks_per_ns` is that queue's calibrated rate, which both
+  // queues then share so their intervals cannot drift apart.
+  void align_clock(uint64_t reference_ticks, uint64_t own_ticks,
+                   double ticks_per_ns);
+  // Diagnostic-only, see SdmaQueueStats.
+  SdmaQueueStats stats() const;
+  // Executing intervals retained since the last reset, on the GPU clock this
+  // queue calibrated at creation. Merge with the compute queues of the same
+  // device via merge_gpu_intervals().
+  std::vector<GpuInterval> gpu_intervals() const;
+  void reset_gpu_ts();
+  // One publication whose only packet is a clock write, and the counter value
+  // it produced. Diagnostic-only, for checking that the copy engine and the
+  // compute queues read the same counter.
+  uint64_t probe_gpu_clock();
 
 private:
   struct Impl;

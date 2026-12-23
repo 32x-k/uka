@@ -292,9 +292,13 @@ std::string stats_text(const NativeDirectBackend::Stats &stats) {
 
 void check_drained(NativeQueue &queue, const char *name) {
   const auto stats = queue.stats();
-  require(stats.submitted == stats.completed,
-          std::string(name) + ": queue did not retire");
-  require(stats.slots_in_use == 0, std::string(name) + ": slots still in use");
+  // `completed` is a fence generation and `submitted` a publication count, so
+  // the drain test is against the last published generation.
+  require(queue_drained(stats),
+          std::string(name) + ": queue did not retire (completed=" +
+              std::to_string(stats.completed) + " last=" +
+              std::to_string(stats.last_published) + " slots=" +
+              std::to_string(stats.slots_in_use) + ")");
 }
 
 // N2: two dependent dispatches on one physical compute FIFO.
@@ -792,7 +796,37 @@ int self_test() {
   const std::array<Bytes, 4> short_args{};
   require(!pack_arguments(image, short_args, {1, 1, 1}, {1, 1, 1}).has_value(),
           "pack_arguments accepted a short argument list");
-  std::printf("ND_SELFTEST gate_default=%d gate_enabled=%d pack=1\n",
+
+  // Fence units. `completed` is a generation, `submitted` a publication count;
+  // a drain test that compares them is wrong in both directions. A queue that
+  // published two generations in one publication reports submitted=1,
+  // completed=2, and an idle queue that published nothing reports 0 and 0.
+  QueueStats idle{};
+  require(queue_drained(idle), "an untouched queue is not drained");
+  QueueStats one_publication_two_fences{};
+  one_publication_two_fences.submitted = 1;
+  one_publication_two_fences.completed = 2;
+  one_publication_two_fences.last_published = 2;
+  require(queue_drained(one_publication_two_fences),
+          "a retired publication was called outstanding");
+  QueueStats skipped{};
+  skipped.submitted = 3;
+  skipped.completed = 5;
+  skipped.last_published = 5;
+  require(queue_drained(skipped), "a skipped generation was called outstanding");
+  QueueStats pending{};
+  pending.submitted = 4;
+  pending.completed = 3;
+  pending.last_published = 4;
+  require(!queue_drained(pending), "an unretired generation was called drained");
+  QueueStats in_flight{};
+  in_flight.submitted = 4;
+  in_flight.completed = 4;
+  in_flight.last_published = 4;
+  in_flight.slots_in_use = 1;
+  require(!queue_drained(in_flight),
+          "a queue with a slot in flight was called drained");
+  std::printf("ND_SELFTEST gate_default=%d gate_enabled=%d pack=1 drain=1\n",
               default_gate ? 1 : 0, enabled_gate ? 1 : 0);
   return 0;
 }

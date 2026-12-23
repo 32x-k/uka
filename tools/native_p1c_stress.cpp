@@ -375,9 +375,10 @@ int gpu_stress(std::string_view arch_name, const std::filesystem::path &hsaco,
             "persistent queue writes did not exceed four ring capacities");
     require(wrap_verified == wrap_dispatches,
             "not every wraparound dispatch output was verified exactly");
-    require(wrap_stats.submitted == wrap_dispatches &&
-                wrap_stats.completed == wrap_stats.submitted,
-            "persistent queue fence accounting mismatch");
+    require(wrap_stats.submitted == wrap_dispatches,
+            "persistent queue publication count mismatch");
+    require(queue_drained(wrap_stats),
+            "persistent queue did not retire every published fence");
 
     const auto missing = queue.last_submitted() + 1;
     const auto before = Clock::now();
@@ -398,9 +399,10 @@ int gpu_stress(std::string_view arch_name, const std::filesystem::path &hsaco,
     verify_lane(lanes.front(), 0x20000000u, 0);
     ++wrap_verified;
     final_stats = queue.stats();
-    require(final_stats.submitted == wrap_dispatches + 1 &&
-                final_stats.completed == final_stats.submitted,
-            "post-timeout recovery fence accounting mismatch");
+    require(final_stats.submitted == wrap_dispatches + 1,
+            "post-timeout recovery publication count mismatch");
+    require(queue_drained(final_stats),
+            "post-timeout recovery did not retire every published fence");
 
     const auto snapshot = recorder.snapshot();
     require(snapshot.size() <= 256 && !snapshot.empty(),

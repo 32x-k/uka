@@ -184,6 +184,24 @@ public:
         throw std::invalid_argument("invalid native fence slot");
   }
 
+  // N5: a model section appends to a queue that is already carrying the
+  // previous layer's work, so requiring a drained FIFO would refuse every
+  // section of a pipelined run. Readiness then means the handle's identity and
+  // generation are current: the section's commands are ordered behind what the
+  // queue already holds, and every fence slot it publishes is fresh. Opt-in, so
+  // the N2-N4 contract (a drained queue) stays the default.
+  void admit_inflight_queues(bool admit) { admit_inflight_ = admit; }
+
+  // The fence of the last copy this backend issued on `handle`. A caller that
+  // keeps the section asynchronous hands this to the surrounding stream instead
+  // of waiting for it.
+  std::optional<NativeFence> last_sdma(Sdma handle) const {
+    const auto it = sdma_last_.find(key(handle));
+    if (it == sdma_last_.end())
+      return std::nullopt;
+    return it->second;
+  }
+
   // Context interface. bind_direct() calls these while it validates the plan;
   // none of them mutate the queues or the allocation table.
   bool current(s::Ticket ticket) const { return ticket == ticket_; }
@@ -194,8 +212,7 @@ public:
     const auto *ref = find(compute_, handle);
     if (!ref)
       return false;
-    const auto stats = ref->queue->stats();
-    return stats.submitted == stats.completed && !stats.slots_in_use;
+    return admit_inflight_ || queue_drained(ref->queue->stats());
   }
   bool ready(Sdma handle) const {
     const auto *ref = find(sdma_, handle);
@@ -464,6 +481,7 @@ private:
   std::vector<NativeFenceRef> fences_;
   std::vector<DirectLaunch> launches_;
   std::chrono::milliseconds timeout_;
+  bool admit_inflight_ = false;
   Keyed<uint64_t> compute_last_;
   Keyed<NativeFence> sdma_last_;
   Keyed<NativeFence> sdma_wait_;

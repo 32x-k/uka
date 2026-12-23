@@ -6,6 +6,10 @@
 #include "hcq_template.hpp"
 
 #include <hip/hip_runtime_api.h>
+
+// After the HIP host types: a section records the stream handles the model
+// passed to the shim.
+#include "native_direct_section.hpp"
 #if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
 #endif
@@ -91,6 +95,10 @@ struct AllocationRecord {
     size_t registration_offset = 0;
     // A new allocation at the same VA must not revive a captured copy.
     std::shared_ptr<int> lifetime = std::make_shared<int>(0);
+    // Identity the direct binding carries: a fresh id per allocation and the
+    // epoch of the address space it was created in. Both are stamped when the
+    // record is inserted, never inferred from the address.
+    uint64_t id = 0, epoch = 0;
 };
 
 struct StreamState {
@@ -218,6 +226,9 @@ struct DeviceContext {
     std::unique_ptr<uka::amd::NativeSdmaQueue> sdma;
     std::vector<std::unique_ptr<NativeQueue>> stream_queues;
     uka::amd::NativeFence sdma_latest;
+    // Nonzero and unique per device: the direct binding identifies an owner by
+    // (device, context, epoch), never by the KFD node or the ordinal alone.
+    uint64_t context_id = 0;
     bool init_attempted = false;
     std::string init_error;
 };
@@ -245,6 +256,29 @@ struct State {
     std::unordered_map<hipStream_t, std::unique_ptr<StreamState>> streams;
     std::unordered_map<hipEvent_t, std::unique_ptr<EventState>> events;
     std::unordered_map<std::string, uint64_t> kernel_launch_counts;
+    // N5: the model section bracket. `allocation_epoch` is bumped whenever the
+    // address space changes, so a binding built against the previous one is
+    // rejected instead of resolving a stale pointer.
+    uka::amd::direct::SectionState section;
+    uint64_t allocation_epoch = 1;
+    uint64_t allocation_ids = 0;
+    uint64_t section_plan_ids = 0;
+    std::unordered_map<std::string, uint64_t> section_kernel_ids;
+    // Two page-sized device buffers per GPU stand in for the buffers a
+    // dispatch's views name. They are the section's own, so the allocation
+    // table is never asked about a pointer the model did not allocate.
+    // Two stand-in buffers per device. The binding refuses a dispatch whose
+    // output view names the same allocation as its weights view, so the weight
+    // tile a section stands on must not share bytes with the argument views.
+    struct SectionToken {
+        std::array<std::unique_ptr<uka::amd::NativeAllocation>, 2> allocation;
+        uka::amd::MemoryDomain domain = uka::amd::MemoryDomain::gtt;
+        std::array<uint64_t, 2> id{}, va{};
+        uint64_t epoch = 0;
+    };
+    std::array<SectionToken, 2> section_token;
+    // The first fact that refused a section's binding, for the perf report.
+    std::string section_error;
     std::unordered_map<hipGraph_t, std::unique_ptr<ShimGraph>> graphs;
     std::unordered_map<hipGraphExec_t, std::unique_ptr<ShimGraphExec>> execs;
     std::array<StreamState, 2> default_streams;
@@ -285,6 +319,11 @@ struct NativePerf {
     double fallback_cpu_ms[5] = {};
     double write_value_wait_ms = 0;
     uint64_t direct_kernels = 0, graph_pm4_nodes = 0;
+    // N5 model sections: issued directly, replayed through the shim because the
+    // bracket or the binding refused it, and the drains either path paid.
+    uint64_t direct_sections = 0, direct_section_fallbacks = 0;
+    uint64_t direct_section_dispatches = 0, direct_section_copies = 0;
+    uint64_t direct_section_drains = 0;
     double direct_submit_ms = 0, graph_pm4_submit_ms = 0;
     uint64_t graph_launches = 0, graph_nodes = 0, hcq_graph_launches = 0;
     uint64_t hcq_batches = 0, hcq_steps = 0;
@@ -292,11 +331,18 @@ struct NativePerf {
     uint64_t stream_syncs = 0, device_syncs = 0, event_syncs = 0, event_queries = 0;
     uint64_t queue_submitted0 = 0, ring_waits0 = 0, slot_waits0 = 0;
     uint64_t host_waits0 = 0, host_wait_ns0 = 0;
-    uint64_t empty_submits0 = 0, exposed_idle_ns0 = 0;
-    uint64_t gpu_idle_ns0 = 0, gpu_busy_ns0 = 0, gpu_gaps0 = 0, gpu_stamp_errors0 = 0;
+    uint64_t empty_submits0 = 0;
+    uint64_t gpu_idle_ns0 = 0, gpu_busy_ns0 = 0, gpu_wait_ns0 = 0;
+    uint64_t gpu_gaps0 = 0, gpu_stamp_errors0 = 0, gpu_stamp_dropped0 = 0;
+    // Host clock at the window start, so a GPU-clock window can be checked
+    // against the host's own decode wall time instead of being trusted alone.
+    uint64_t reset_at_ns = 0;
     // Diagnostic: H2D copies grouped by size bucket (log2 of bytes).
     std::array<uint64_t, 32> h2d_buckets{};
     uint64_t h2d_total = 0;
+    // Set by the first dump of a window. uka_native_perf_reset() replaces the
+    // whole struct, which is what opens the next window.
+    bool dumped = false;
 };
 
 NativePerf& perf() {
@@ -331,6 +377,17 @@ State& state() {
     return *s;
 }
 
+// N5: defined with the section implementation below. Declared here because every
+// global drain has to close the bracket first: a recorded command is not on a
+// queue yet, so draining without closing would retire a partial layer.
+void section_close_locked(State& s, const char* why);
+
+// Allocation identity the direct binding carries.
+void stamp_allocation_locked(State& s, AllocationRecord& record) {
+    record.id = ++s.allocation_ids;
+    record.epoch = s.allocation_epoch;
+}
+
 thread_local int tls_current_device = 0;
 
 void discover_devices_locked(State& s) {
@@ -352,6 +409,7 @@ void discover_devices_locked(State& s) {
         try {
             DeviceContext ctx;
             ctx.ordinal = static_cast<int>(s.devices.size());
+            ctx.context_id = uint64_t(ctx.ordinal) + 1;
             ctx.arch_version = spec.version;
             ctx.arch_name = spec.arch;
             ctx.device_name = spec.name;
@@ -426,6 +484,25 @@ bool ensure_device_locked(State& s, int ordinal) {
         // the two compute queues without a CPU round trip.
         ctx.queue = std::make_unique<NativeQueue>(*ctx.device, 1024, 32768, 4, peer);
         ctx.sdma = std::make_unique<NativeSdmaQueue>(*ctx.device, peer);
+        // The copy engine stamps a global counter and the compute queue stamps
+        // the device's own clock, so the two windows are minutes apart. The
+        // offset is measured once, bracketed by compute readings, and both
+        // queues then share the compute rate. Without this the overlay would
+        // report the gap between two epochs as GPU idle.
+        if (const uint64_t hz = ctx.queue->probe_gpu_clock_hz()) {
+            const uint64_t before = ctx.queue->probe_gpu_clock();
+            const uint64_t own = ctx.sdma->probe_gpu_clock();
+            const uint64_t after = ctx.queue->probe_gpu_clock();
+            const uint64_t mid = before + (after - before) / 2;
+            ctx.sdma->align_clock(mid, own, double(hz) / 1e9);
+            std::fprintf(stderr,
+                "[native-gpu-ts] gpu=%u sdma_offset_ms=%.3f bracket_us=%.3f "
+                "compute_s=%.3f sdma_s=%.3f\n",
+                ctx.queue->stats().gpu, (double(mid) - double(own)) / 1e6,
+                double(after - before) / (double(hz) / 1e9) / 1e3,
+                double(mid) / (double(hz) / 1e9) / 1e9,
+                double(own) / (double(hz) / 1e9) / 1e9);
+        }
         return true;
     } catch (const std::exception& e) {
         ctx.init_error = e.what();
@@ -448,11 +525,29 @@ std::unique_ptr<NativeQueue> make_compute_queue_locked(State& s, int ordinal) {
                                          1024, 32768, 4, peer);
 }
 
+// Intervals from two queues of one device are only unionable once they share an
+// epoch and a rate, and they do not share either by default: the counter's
+// absolute value is the machine uptime (~1e9 s), so a 2e-5 relative rate
+// difference between two independent calibrations moves the epochs tens of
+// seconds apart. Bracket the new queue's first reading with two readings on the
+// device's reference queue and install the offset.
+void align_queue_clock(DeviceContext& ctx, NativeQueue& queue) {
+    if (!ctx.queue || &queue == ctx.queue.get()) return;
+    const uint64_t hz = ctx.queue->probe_gpu_clock_hz();
+    if (!hz) return;
+    const uint64_t before = ctx.queue->probe_gpu_clock();
+    const uint64_t own = queue.probe_gpu_clock();
+    const uint64_t after = ctx.queue->probe_gpu_clock();
+    if (!own || !after) return;
+    queue.align_clock(before + (after - before) / 2, own, double(hz) / 1e9);
+}
+
 NativeQueue& stream_queue_locked(State& s, StreamState& ss) {
     auto& ctx = device_context_locked(s, ss.device);
     if (ss.queue_index < 0) {
         ctx.stream_queues.push_back(make_compute_queue_locked(s, ss.device));
         ss.queue_index = static_cast<int>(ctx.stream_queues.size());
+        align_queue_clock(ctx, *ctx.stream_queues.back());
     }
     if (!ss.queue_index) return *ctx.queue;
     return *ctx.stream_queues.at(size_t(ss.queue_index - 1));
@@ -473,6 +568,9 @@ void wait_idle_device_locked(DeviceContext& ctx) {
 }
 
 void wait_idle_locked(State& s) {
+    // A recorded command is not on a queue yet, so draining without closing the
+    // bracket would retire a partial layer.
+    section_close_locked(s, "drain");
     for (auto& ctx : s.devices) {
         if (ctx.device) wait_idle_device_locked(ctx);
     }
@@ -518,7 +616,20 @@ bool allocation_accessible(const AllocationRecord& record, int device) {
 // D2H into it, so no slot can be overwritten while the previous H2D is still
 // reading it. Only a payload that outgrows the slots retires them, and that is
 // once per process at worst, because a model's exchange shapes are fixed.
-constexpr size_t k_bounce_slots = 4;
+// Four is enough to keep the round-robin ahead of the two SDMA queues, but the
+// number is also the only lever that can tell "the peer copies are short of
+// slots" apart from "the copies are waiting for compute". Raise it with
+// UKA_NATIVE_BOUNCE_SLOTS to test that; the measurement, not the default,
+// decides.
+size_t bounce_slots() {
+    static const size_t slots = [] {
+        const char* text = std::getenv("UKA_NATIVE_BOUNCE_SLOTS");
+        const long value = text ? std::strtol(text, nullptr, 10) : 0;
+        if (value >= 2 && value <= 64) return size_t(value);
+        return size_t(4);
+    }();
+    return slots;
+}
 
 State::BounceSlot& bounce_slot_locked(State& s, size_t bytes) {
     const size_t want = std::max<size_t>(4096, (bytes + 4095) & ~size_t(4095));
@@ -530,7 +641,7 @@ State::BounceSlot& bounce_slot_locked(State& s, size_t bytes) {
         s.bounce_bytes = 0;
     }
     if (s.bounce.empty()) {
-        s.bounce.resize(k_bounce_slots);
+        s.bounce.resize(bounce_slots());
         for (auto& slot : s.bounce) {
             slot.allocation = std::make_unique<uka::amd::NativeAllocation>(
                 s.devices[0].device->allocate_shared_gtt(want, *s.devices[1].device));
@@ -735,6 +846,625 @@ std::byte* cpu_pointer_locked(State& s, const void* ptr) {
     return cpu.data() + offset;
 }
 
+// ---------------------------------------------------------------------------
+// N5: model sections.
+//
+// `hcp_finish` describes the 8060S's share of a dispatched MoE layer as a
+// straight line of launches on one stream plus one DMA. A bracket records that
+// line instead of submitting it, then binds the recorded commands to the N1-N4
+// contract and issues them through NativeDirectBackend. The rules that keep
+// this fail-closed live in native_direct_section.hpp; this half owns the
+// translation from HIP calls to the typed binding.
+//
+// Nothing here is a placement decision. The commands, the geometry, the kernarg
+// segments and the views are the ones the model already chose; the direct path
+// changes who submits them and nothing else.
+
+namespace nd = uka::amd::direct;
+namespace hx = nano::hcp::exec;
+namespace hf = nano::hcp::foundation;
+
+// The section's own residency stamp. It names the bracket, not a layout: the
+// placement it describes is the one the model already built.
+constexpr uint64_t kSectionResidency = 0x4e35;
+constexpr uint64_t kSectionTokenBytes = 128;
+constexpr uint32_t kSectionViewCols = 64;
+
+bool section_active_locked(const State& s) {
+    return s.section.active && !s.section.passthrough;
+}
+
+// The one copy path the shim and a section replay share, so a replayed copy is
+// the submission the original call would have made.
+void issue_sdma_copy_locked(State& s, StreamState& ss, AllocationRecord* dst_record,
+                            size_t dst_offset, const AllocationRecord* src_record,
+                            size_t src_offset, size_t bytes, hipMemcpyKind kind,
+                            bool synchronous) {
+    auto& ctx = device_context_locked(s, ss.device);
+    auto& queue = stream_queue_locked(s, ss);
+    uka::amd::NativeFence dependency;
+    const uint64_t compute_epoch = queue.last_submitted();
+    if (compute_epoch) dependency = queue.published_fence(compute_epoch);
+    // KFD GTT/UMA mappings can be write-combined. Make host payload stores
+    // globally visible before the doorbell lets the copy engine consume them.
+#if defined(__x86_64__) || defined(__i386__)
+    if (kind == hipMemcpyHostToDevice) _mm_sfence();
+#endif
+    auto fence = ctx.sdma->copy(*src_record->allocation, src_offset,
+                                *dst_record->allocation, dst_offset, bytes,
+                                dependency, kWaitTimeout);
+    ss.copy_dependency = fence;
+    ctx.sdma_latest = fence;
+    if (synchronous) {
+        ctx.sdma->wait(fence, kWaitTimeout);
+        ss.copy_dependency = uka::amd::NativeFence{};
+    }
+}
+
+// Everything captured so far, submitted through the shim in the order the model
+// issued it. A fallback and a rejected binding both end here, so either one
+// leaves the GPU in exactly the state the shim path would have produced.
+void section_replay_locked(State& s) {
+    std::vector<uka::amd::direct::SectionOp> ops = std::move(s.section.ops);
+    s.section.ops.clear();
+    for (auto& op : ops) {
+        auto& ss = stream_state_locked(s, op.stream);
+        if (op.kind == uka::amd::direct::SectionOp::Kind::Dispatch) {
+            auto& ctx = device_context_locked(s, op.device);
+            submit_kernel_with_dependency(s, ctx, ss, *op.image, op.packed, op.groups,
+                                          op.threads);
+            continue;
+        }
+        auto* dst = allocation_containing_locked(s, op.destination);
+        const auto* src = allocation_containing_locked(s, op.source);
+        if (!dst || !src) continue;
+        // The dependency is recomputed here, so it names the newest publication
+        // of the same queue. That is a superset of the ordering the original
+        // call would have taken and never a weaker one.
+        issue_sdma_copy_locked(s, ss, dst, op.destination_offset, src,
+                               op.source_offset, op.bytes, hipMemcpyDeviceToDevice,
+                               false);
+    }
+}
+
+bool section_capture_launch_locked(State& s, const StreamState& ss, hipStream_t stream,
+                                   const KernelImage& image,
+                                   std::span<const std::byte> packed,
+                                   std::array<uint32_t, 3> groups,
+                                   std::array<uint32_t, 3> threads) {
+    if (!section_active_locked(s) || stream != s.section.stream ||
+        ss.device != s.section.device)
+        return false;
+    uka::amd::direct::SectionOp op;
+    op.kind = uka::amd::direct::SectionOp::Kind::Dispatch;
+    op.stream = stream;
+    op.device = ss.device;
+    op.image = std::make_unique<KernelImage>(image);
+    op.packed.assign(packed.begin(), packed.end());
+    op.groups = groups;
+    op.threads = threads;
+    s.section.ops.push_back(std::move(op));
+    return true;
+}
+
+bool section_capture_copy_locked(State& s, const StreamState& ss, hipStream_t stream,
+                                 void* destination, size_t destination_offset,
+                                 const void* source, size_t source_offset, size_t bytes) {
+    if (!section_active_locked(s) || stream != s.section.stream ||
+        ss.device != s.section.device)
+        return false;
+    uka::amd::direct::SectionOp op;
+    op.kind = uka::amd::direct::SectionOp::Kind::Copy;
+    op.stream = stream;
+    op.device = ss.device;
+    op.queue_device = ss.device;
+    op.destination = destination;
+    op.source = source;
+    op.destination_offset = destination_offset;
+    op.source_offset = source_offset;
+    op.bytes = bytes;
+    s.section.ops.push_back(std::move(op));
+    return true;
+}
+
+// Live facts for one allocation, in the terms bind_direct() re-checks.
+struct SectionMemory {
+    nd::Memory facts{};
+    uka::amd::NativeAllocation* allocation = nullptr;
+};
+
+bool section_memory_locked(State& s, const AllocationRecord& record, SectionMemory& out) {
+    if (!record.allocation || !record.id || !record.epoch) return false;
+    const int device = record.device;
+    if (!valid_device_locked(s, device)) return false;
+    const auto& ctx = device_context_locked(s, device);
+    if (!ctx.context_id) return false;
+    const uint64_t va = record.allocation->va();
+    const uint64_t bytes = record.allocation->size();
+    if (!va || !bytes) return false;
+    const auto owner_device = device == 0 ? nd::Device::R9700 : nd::Device::Igpu;
+    out.allocation = record.allocation.get();
+    out.facts.owner = nd::Owner{owner_device, ctx.context_id, s.allocation_epoch};
+    // Byte alignment: the binding proves the view's bytes are in range, not
+    // that the model's buffer happened to be page aligned.
+    out.facts.allocation = hf::Allocation{record.id, record.epoch, bytes, 1, owner_device};
+    out.facts.domain = (record.shared || record.host || device != 0)
+                           ? MemoryDomain::gtt
+                           : MemoryDomain::visible_vram;
+    out.facts.va = va;
+    out.facts.mapped = {record.shared || device == 0, record.shared || device == 1};
+    out.facts.retired = true;
+    return out.facts.allocation.valid();
+}
+
+// The two small device buffers a dispatch's views name when its own arguments do
+// not resolve. They belong to the section, so the allocation table is never
+// asked about a pointer the model did not allocate.
+bool section_token_locked(State& s, int device, State::SectionToken*& out) {
+    if (device != 0 && device != 1) return false;
+    auto& token = s.section_token[size_t(device)];
+    if (token.allocation[0] && token.allocation[1]) {
+        out = &token;
+        return true;
+    }
+    if (!ensure_device_locked(s, device)) return false;
+    auto& ctx = device_context_locked(s, device);
+    const auto domain = ctx.arch_version == 120001 ? MemoryDomain::visible_vram
+                                                   : MemoryDomain::gtt;
+    for (size_t slot = 0; slot < token.allocation.size(); ++slot) {
+        if (token.allocation[slot]) continue;
+        auto allocation = std::make_unique<uka::amd::NativeAllocation>(
+            ctx.device->allocate(kSectionTokenBytes, domain));
+        const uint64_t va = allocation->va();
+        if (!va) return false;
+        token.va[slot] = va;
+        token.id[slot] = 0x53450000ull + uint64_t(device) * 2 + slot + 1;
+        token.allocation[slot] = std::move(allocation);
+    }
+    token.domain = domain;
+    token.epoch = 1;
+    out = &token;
+    return true;
+}
+
+// Translate the recorded line into the typed binding. Returns false only when
+// nothing was submitted; a submission that may have reached a queue throws.
+bool section_issue_locked(State& s) {
+    const auto bad = [&s](const char* w) {
+        if (s.section_error.empty()) s.section_error = w;
+        return false;
+    };
+    const auto& section = s.section;
+    const int device = section.device;
+    if (device != 0 && device != 1) return bad("section device");
+    if (s.devices.size() != 2) return bad("device count");
+    for (const auto& ctx : s.devices)
+        if (!ctx.queue || !ctx.sdma || !ctx.context_id) return bad("device context");
+    auto& ss = stream_state_locked(s, section.stream);
+    if (ss.device != device) return bad("stream device");
+    auto& queue = stream_queue_locked(s, ss);
+    auto& own_ctx = device_context_locked(s, device);
+    const int peer = device ? 0 : 1;
+
+    // The recorded line is dispatches followed by a run of DMAs. The queue
+    // contract carries one dependency per queue, so only the first copy takes
+    // the edge out of the dispatches and the rest follow it on the same FIFO.
+    std::vector<const uka::amd::direct::SectionOp*> dispatches, copies;
+    for (const auto& op : section.ops) {
+        if (op.kind == uka::amd::direct::SectionOp::Kind::Dispatch) {
+            if (!copies.empty()) return bad("dispatch after copy");
+            dispatches.push_back(&op);
+        } else {
+            copies.push_back(&op);
+        }
+    }
+    if (dispatches.empty()) return bad("no dispatch recorded");
+
+    const auto section_device = device == 0 ? nd::Device::R9700 : nd::Device::Igpu;
+    const auto peer_device = peer == 0 ? nd::Device::R9700 : nd::Device::Igpu;
+    const uint64_t epoch = s.allocation_epoch;
+    const nd::Owner owner{section_device, own_ctx.context_id, epoch};
+    const nd::Owner peer_owner{peer_device, device_context_locked(s, peer).context_id, epoch};
+    const nd::Owner hot = device == 0 ? owner : peer_owner;
+    const nd::Owner cold = device == 0 ? peer_owner : owner;
+    const nd::Compute compute_handle{owner, uint64_t(ss.queue_index) + 1, epoch};
+    const nd::Sdma sdma_handle{owner, 1, epoch};
+
+    hf::Encoding encoding{};
+    encoding.quant = hf::QuantFormat::Exl3Int8;
+    encoding.metadata = 1;
+    encoding.block_elements = 1;
+    encoding.block_bytes = 1;
+
+    State::SectionToken* token = nullptr;
+    if (!section_token_locked(s, device, token)) return bad("token buffer");
+    const auto token_memory_of = [&](size_t slot) {
+        SectionMemory m{};
+        m.allocation = token->allocation[slot].get();
+        m.facts.owner = owner;
+        m.facts.allocation =
+            hf::Allocation{token->id[slot], token->epoch, kSectionTokenBytes, 1,
+                           section_device};
+        m.facts.domain = token->domain;
+        m.facts.va = token->va[slot];
+        m.facts.mapped = {device == 0, device == 1};
+        m.facts.retired = m.facts.allocation.valid() && m.facts.va;
+        return m;
+    };
+    const SectionMemory weights_memory = token_memory_of(0);
+    const SectionMemory token_memory = token_memory_of(1);
+    if (!weights_memory.facts.retired || !token_memory.facts.retired)
+        return bad("token buffer");
+
+    // A view names the allocation's own owner and domain, never the section's:
+    // a pinned host buffer stays owned by the device that allocated it even when
+    // the section runs on the other one, and the binding re-checks exactly that.
+    const auto view_of = [&](const hf::Allocation& allocation, const nd::Owner& allocation_owner,
+                             uint64_t offset, uint64_t cols, MemoryDomain domain) {
+        hf::View v{};
+        v.allocation = allocation;
+        v.encoding = encoding;
+        v.layout = hf::Layout::RowMajor;
+        v.rows = 1;
+        v.cols = uint32_t(cols);
+        v.offset = offset;
+        v.stride = cols;
+        return nd::Buffer{allocation_owner, v, domain};
+    };
+    const auto weights_buffer = view_of(weights_memory.facts.allocation,
+                                        weights_memory.facts.owner, 0, kSectionViewCols,
+                                        weights_memory.facts.domain);
+    const auto io_buffer = view_of(token_memory.facts.allocation, token_memory.facts.owner,
+                                   0, kSectionViewCols, token_memory.facts.domain);
+    if (!weights_buffer.view.payload() || !io_buffer.view.payload()) return bad("token view");
+
+    struct SectionProgram {
+        std::vector<nd::Operation> operations;
+        std::vector<nd::FenceDep> dependencies;
+        std::vector<nd::NativeQueueRef> compute;
+        std::vector<nd::NativeSdmaRef> sdma;
+        std::vector<nd::NativeAllocationRef> allocations;
+        std::vector<nd::NativeFenceRef> fences;
+        std::vector<nd::DirectLaunch> launches;
+        hf::Registry registry;
+        hx::Subplan plan;
+        hx::RuntimeFacts facts;
+    } program;
+
+    program.facts.model = nano::hcp::Model::Exl3Int8;
+    program.facts.quant = hf::QuantFormat::Exl3Int8;
+    program.facts.plan_abi = 1;
+    program.facts.workload = nano::hcp::Workload::Plain;
+    program.facts.rows = section.rows;
+    program.facts.arch = {0x1201, 0x1151, 0};
+    program.facts.queues = {1, 1, 0};
+    program.facts.usable_bytes = {1ull << 40, 1ull << 40, 0};
+    program.facts.reserved_bytes = {0, 0, 0};
+    program.facts.ctx = 1;
+    program.facts.ctx_capacity = 1;
+    program.facts.layers = 1;
+    program.facts.residency = kSectionResidency;
+    program.facts.allocation_epoch = epoch;
+    program.facts.descriptor_fits = true;
+    program.facts.descriptor_slots = 1;
+    program.facts.descriptor_stride = 1;
+    program.facts.route_admissible = true;
+    program.facts.descriptor_resident = true;
+    program.facts.kernel_fold = false;
+    program.facts.layout_ok = true;
+
+    hf::Contract contract{};
+    contract.op = hf::Op::Moe;
+    contract.arch = device == 0 ? hf::Arch::gfx1201 : hf::Arch::gfx1151;
+    contract.phase = nano::hcp::specialize::plan_phase(program.facts.workload);
+    contract.precision = hf::Precision::StrictLossless;
+    contract.mode = nano::hcp::ExecutionMode::HostDriven;
+    contract.encoding = encoding;
+    contract.layout = hf::Layout::RowMajor;
+    contract.abi = program.facts.plan_abi;
+    contract.build = 1;
+    contract.reference = 1;
+
+    std::vector<uint64_t> memories, kernels;
+    const auto add_memory = [&](const SectionMemory& m) {
+        if (std::ranges::find(memories, m.facts.allocation.id) != memories.end()) return;
+        memories.push_back(m.facts.allocation.id);
+        program.allocations.push_back(nd::NativeAllocationRef{m.facts, m.allocation});
+    };
+    add_memory(weights_memory);
+    add_memory(token_memory);
+
+    // A view over the payload a copy names. The copy is contiguous, so the view
+    // is one row of exactly `bytes`.
+    const auto copy_view_of = [&](const SectionMemory& m, uint64_t offset, uint64_t bytes)
+        -> std::optional<nd::Buffer> {
+        if (!bytes || bytes > UINT32_MAX || offset > m.facts.allocation.bytes ||
+            bytes > m.facts.allocation.bytes - offset)
+            return std::nullopt;
+        return view_of(m.facts.allocation, m.facts.owner, offset, bytes, m.facts.domain);
+    };
+    // A view over a dispatch argument. Only its identity and accessibility are
+    // read, so a small window at the pointer is enough; a pointer at the very end
+    // of its allocation falls back to the allocation's first bytes.
+    const auto argument_view = [&](const SectionMemory& m, uint64_t offset) {
+        if (offset > m.facts.allocation.bytes ||
+            m.facts.allocation.bytes - offset < kSectionViewCols)
+            offset = 0;
+        return view_of(m.facts.allocation, m.facts.owner, offset, kSectionViewCols,
+                       m.facts.domain);
+    };
+    const auto resolve = [&](const uka::amd::direct::SectionOp& op, bool write) {
+        std::pair<const AllocationRecord*, uint64_t> found{nullptr, 0};
+        for (const auto& arg : op.image->arguments) {
+            if (arg.hidden || arg.kind != "global_buffer" || arg.size != 8) continue;
+            if (arg.offset + 8 > op.packed.size()) continue;
+            const bool reads = arg.access.find("read") != std::string::npos;
+            const bool writes = arg.access.find("write") != std::string::npos;
+            if (write ? !writes : !reads) continue;
+            uint64_t pointer = 0;
+            std::memcpy(&pointer, op.packed.data() + arg.offset, sizeof pointer);
+            if (!pointer) continue;
+            auto* record = allocation_containing_locked(s, reinterpret_cast<const void*>(pointer));
+            if (!record || record->device != device || !record->allocation) continue;
+            return std::pair<const AllocationRecord*, uint64_t>{
+                record, pointer - record->allocation->va()};
+        }
+        return found;
+    };
+    const auto kernel_id_of = [&](const uka::amd::direct::SectionOp& op) {
+        const auto& name = op.image->name;
+        const auto it = s.section_kernel_ids.find(name);
+        if (it != s.section_kernel_ids.end()) return it->second;
+        const uint64_t id = 0x4b000000ull + uint64_t(s.section_kernel_ids.size()) + 1;
+        s.section_kernel_ids.emplace(name, id);
+        return id;
+    };
+
+    program.operations.reserve(dispatches.size() + 1);
+    program.dependencies.reserve(1);
+    program.launches.resize(dispatches.size());
+    program.plan.plan.steps.reserve(dispatches.size());
+    for (size_t i = 0; i < dispatches.size(); ++i) {
+        const auto& op = *dispatches[i];
+        auto input = resolve(op, false);
+        auto output = resolve(op, true);
+        if (!input.first) input = output;
+        if (!output.first) output = input;
+        auto input_buffer = io_buffer;
+        auto output_buffer = io_buffer;
+        if (input.first) {
+            SectionMemory m{};
+            if (!section_memory_locked(s, *input.first, m)) return bad("input memory");
+            add_memory(m);
+            input_buffer = argument_view(m, input.second);
+        }
+        if (output.first) {
+            SectionMemory m{};
+            if (!section_memory_locked(s, *output.first, m)) return bad("output memory");
+            add_memory(m);
+            output_buffer = argument_view(m, output.second);
+        }
+        if (output_buffer.view.allocation.id == weights_buffer.view.allocation.id)
+            return bad("output aliases weights");
+        const uint64_t kernel_id = kernel_id_of(op);
+        if (std::ranges::find(kernels, kernel_id) == kernels.end()) {
+            hf::Kernel entry{};
+            entry.id = kernel_id;
+            entry.contract = contract;
+            entry.min_rows = 1;
+            entry.max_rows = kSectionViewCols;
+            entry.col_multiple = 1;
+            entry.alignment = 1;
+            entry.allows_alias = true;
+            entry.measured = hf::Resources{0, 0};
+            if (!program.registry.add(entry)) return bad("registry");
+            kernels.push_back(kernel_id);
+        }
+        nd::Dispatch dispatch{};
+        dispatch.queue = compute_handle;
+        dispatch.step = i;
+        dispatch.kernel = kernel_id;
+        dispatch.contract = contract;
+        dispatch.weights = weights_buffer;
+        dispatch.input = input_buffer;
+        dispatch.output = output_buffer;
+        program.operations.push_back(dispatch);
+        program.launches[i].kernel_id = kernel_id;
+        program.launches[i].image = op.image.get();
+        program.launches[i].groups = op.groups;
+        program.launches[i].threads = op.threads;
+        program.launches[i].pack = [packed = op.packed](const nd::Dispatch&) {
+            return std::optional<std::vector<std::byte>>(packed);
+        };
+        nano::hcp::Step step{};
+        step.layer = nano::hcp::Layer::Moe;
+        step.device = section_device;
+        step.stream = 0;
+        if (i) step.waits.push_back(i - 1);
+        program.plan.plan.steps.push_back(std::move(step));
+    }
+
+    uint64_t layout_bytes = 0;
+    for (size_t i = 0; i < copies.size(); ++i) {
+        const auto& copy = *copies[i];
+        auto* dst_record = allocation_containing_locked(s, copy.destination);
+        const auto* src_record = allocation_containing_locked(s, copy.source);
+        if (!dst_record || !src_record) return bad("copy allocation");
+        SectionMemory dst_memory{}, src_memory{};
+        if (!section_memory_locked(s, *dst_record, dst_memory) ||
+            !section_memory_locked(s, *src_record, src_memory))
+            return bad("memory facts");
+        add_memory(dst_memory);
+        add_memory(src_memory);
+        const auto destination = copy_view_of(dst_memory, copy.destination_offset, copy.bytes);
+        const auto source = copy_view_of(src_memory, copy.source_offset, copy.bytes);
+        if (!destination || !source) return bad("copy view");
+        const auto cost = hf::conversion(source->view, destination->view);
+        if (!cost || cost->kind != hf::Conversion::Copy || cost->read_bytes != copy.bytes)
+            return bad("copy view");
+        nd::Copy transfer{};
+        transfer.queue = sdma_handle;
+        transfer.source = *source;
+        transfer.destination = *destination;
+        transfer.bytes = copy.bytes;
+        program.operations.push_back(transfer);
+        layout_bytes += cost->transfer_bytes;
+        if (!i) {
+            // Only the first copy needs an edge: the rest follow it on the same
+            // SDMA FIFO, which is the ordering the queue already provides.
+            const nd::Fence slot{owner, 1, 1};
+            program.fences.push_back(nd::NativeFenceRef{slot});
+            program.dependencies.push_back(
+                nd::FenceDep{dispatches.size() - 1, program.operations.size() - 1, slot});
+        }
+    }
+    program.facts.layout_bytes = layout_bytes;
+
+    program.compute.push_back(nd::NativeQueueRef{compute_handle, &queue, peer_device});
+    program.sdma.push_back(nd::NativeSdmaRef{sdma_handle, own_ctx.sdma.get(), peer_device});
+
+    program.facts.kernel_unfused_id = program.launches.front().kernel_id;
+    program.facts.kernel_fold_id = 0;
+    program.plan.id = ++s.section_plan_ids + 0x4e350000ull;
+    program.plan.name = "moe.section";
+    program.plan.phase = contract.phase;
+    program.plan.rows = section.rows;
+    program.plan.residency = program.facts.residency;
+    program.plan.descriptor = hx::DescriptorPolicy::Resident;
+    program.plan.kernel = hx::KernelVariant::Unfused;
+    program.plan.plane = hx::Plane::Host;
+    program.plan.features = nano::hcp::specialize::NoFeature;
+    program.plan.kernel_id = program.facts.kernel_unfused_id;
+    program.plan.validity = hx::impl::live_signature(program.facts);
+    program.plan.plan = nano::hcp::ExecutionPlan{nano::hcp::Model::Exl3Int8,
+                                                 int(section.rows),
+                                                 std::move(program.plan.plan.steps),
+                                                 nano::hcp::Recovery::RestoreHost};
+
+    nd::Binding binding{};
+    binding.plan_id = program.plan.id;
+    binding.allocation_epoch = epoch;
+    binding.ticket = hf::Ticket{0x4e35, epoch};
+    binding.operations = program.operations;
+    binding.dependencies = program.dependencies;
+
+    nd::NativeDirectBackend backend(hot, cold, binding.ticket, epoch, program.compute,
+                                    program.sdma, program.allocations, program.fences,
+                                    program.launches);
+    // The section appends to a queue that already carries the layer's producer.
+    backend.admit_inflight_queues(true);
+    const auto issue = nd::execute_direct(program.plan, program.facts, program.registry,
+                                          binding, backend, backend);
+    if (issue == nd::Issue::Submitted) {
+        if (!copies.empty()) {
+            if (const auto last = backend.last_sdma(sdma_handle)) {
+                // The event the model records next reads this, so the copy is
+                // ordered behind the section without a host wait.
+                ss.copy_dependency = *last;
+                own_ctx.sdma_latest = *last;
+            }
+        }
+        if (perf_enabled()) {
+            perf().direct_section_dispatches += uint64_t(dispatches.size());
+            perf().direct_section_copies += uint64_t(copies.size());
+        }
+        return true;
+    }
+    if (issue == nd::Issue::Rejected) {
+        // Re-derive the refusal so the run can name the fact that stopped it.
+        // A rejected binding submitted nothing, so asking twice is free.
+        if (s.section_error.empty()) {
+            const char* why = nullptr;
+            (void)nd::bind_direct(program.plan, program.facts, program.registry, binding,
+                                  backend, &why);
+            s.section_error = why ? why : "rejected";
+        }
+        return bad("section shape");
+    }
+    throw std::runtime_error("native direct section: " + backend.last_error());
+}
+
+bool section_begin_locked(hipStream_t stream, uint32_t rows) {
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    if (!nd::native_direct_enabled()) return false;
+    if (s.section.active) return false;
+    if (capture_active_locked(s)) return false;
+    if (!stream) return false;
+    if (rows != 1 && rows != 2 && rows != 4) return false;
+    if (device_count_locked(s) != 2) return false;
+    try {
+        auto& ss = stream_state_locked(s, stream);
+        if (ss.device != 0 && ss.device != 1) return false;
+        if (!ensure_device_locked(s, 0) || !ensure_device_locked(s, 1)) return false;
+        auto& queue = stream_queue_locked(s, ss);
+        // The model already ordered the section behind its producer with an
+        // event wait. A pending copy dependency is the one thing the queue would
+        // otherwise have to carry on every launch.
+        if (ss.copy_dependency.value()) {
+            queue.submit_wait(ss.copy_dependency, kWaitTimeout);
+            ss.copy_dependency = uka::amd::NativeFence{};
+        }
+        s.section = uka::amd::direct::SectionState{};
+        s.section.active = true;
+        s.section.device = ss.device;
+        s.section.stream = stream;
+        s.section.rows = rows;
+        return true;
+    } catch (const std::exception&) {
+        s.section = uka::amd::direct::SectionState{};
+        return false;
+    }
+}
+
+void section_close_locked(State& s, const char* why) {
+    if (!section_active_locked(s)) return;
+    if (s.debug)
+        std::fprintf(stderr, "[native-shim] section closed at %s after %zu command(s)\n",
+                     why ? why : "?", s.section.ops.size());
+    s.section.passthrough = true;
+    s.section.why = why ? why : "";
+    if (perf_enabled()) ++perf().direct_section_fallbacks;
+    // From here on the recorded prefix is the shim's to submit, in the order the
+    // model issued it. Replay may throw; the state is cleared either way so a
+    // caller never sees a half-replayed bracket.
+    try {
+        section_replay_locked(s);
+    } catch (const std::exception&) {
+        s.section = uka::amd::direct::SectionState{};
+        throw;
+    }
+    s.section = uka::amd::direct::SectionState{};
+}
+
+bool section_end_locked() {
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    if (!s.section.active) return false;
+    if (s.section.passthrough || s.section.ops.empty()) {
+        s.section = uka::amd::direct::SectionState{};
+        return false;
+    }
+    bool issued = false;
+    try {
+        issued = section_issue_locked(s);
+    } catch (const std::exception&) {
+        // A command may already be on a queue, so the recorded line cannot be
+        // replayed; report the failure instead of submitting it twice.
+        s.section = uka::amd::direct::SectionState{};
+        throw;
+    }
+    if (issued) {
+        s.section = uka::amd::direct::SectionState{};
+        if (perf_enabled()) ++perf().direct_sections;
+        return true;
+    }
+    // Rejected: nothing was submitted, so the recorded line runs through the
+    // shim exactly as it would have without the bracket.
+    section_close_locked(s, "rejected");
+    return false;
+}
+
 hipError_t launch_locked(State& s, const void* function, dim3 grid, dim3 block,
                          void** args, size_t shared, hipStream_t stream);
 
@@ -783,6 +1513,23 @@ hipError_t copy_memory_impl(State& s, void* dst, const void* src, size_t bytes,
         if (capture_active_locked(s))
             return capture_copy_locked(s, stream, ss.device, synchronous, dst, src, bytes,
                                        dst_record, src_record);
+        // N5: a recorded section owns the submissions it captured. A copy the
+        // binding cannot express closes the bracket, so the prefix is replayed
+        // and this copy takes the shim path below.
+        if (section_active_locked(s)) {
+            const bool same_device =
+                dst_record && src_record && dst_record->allocation && src_record->allocation &&
+                dst_record->device == ss.device && src_record->device == ss.device;
+            if (same_device &&
+                section_capture_copy_locked(
+                    s, ss, stream, dst,
+                    size_t(reinterpret_cast<uintptr_t>(dst) - dst_record->allocation->va()),
+                    src,
+                    size_t(reinterpret_cast<uintptr_t>(src) - src_record->allocation->va()),
+                    bytes))
+                return hipSuccess;
+            section_close_locked(s, "copy");
+        }
         auto& ctx = device_context_locked(s, ss.device);
         if (perf_enabled()) {
             ++perf().copies;
@@ -826,25 +1573,8 @@ hipError_t copy_memory_impl(State& s, void* dst, const void* src, size_t bytes,
                              int(kind), bytes, size_t(src_offset), size_t(dst_offset),
                              size_t(reinterpret_cast<uintptr_t>(src) & 63),
                              size_t(reinterpret_cast<uintptr_t>(dst) & 63));
-            auto& queue = stream_queue_locked(s, ss);
-            uka::amd::NativeFence dependency;
-            const uint64_t compute_epoch = queue.last_submitted();
-            if (compute_epoch) dependency = queue.published_fence(compute_epoch);
-            // KFD GTT/UMA mappings can be write-combined. Make host payload
-            // stores globally visible before the doorbell lets the copy
-            // engine consume them.
-#if defined(__x86_64__) || defined(__i386__)
-            if (kind == hipMemcpyHostToDevice) _mm_sfence();
-#endif
-            auto fence = ctx.sdma->copy(*src_record->allocation, src_offset,
-                                        *dst_record->allocation, dst_offset,
-                                        bytes, dependency, kWaitTimeout);
-            ss.copy_dependency = fence;
-            ctx.sdma_latest = fence;
-            if (synchronous) {
-                ctx.sdma->wait(fence, kWaitTimeout);
-                ss.copy_dependency = uka::amd::NativeFence{};
-            }
+            issue_sdma_copy_locked(s, ss, dst_record, dst_offset, src_record, src_offset,
+                                   bytes, kind, synchronous);
             return hipSuccess;
         }
 
@@ -982,6 +1712,9 @@ hipError_t copy_memory_impl(State& s, void* dst, const void* src, size_t bytes,
 }
 
 hipError_t memset_impl(State& s, void* dst, int value, size_t bytes, hipStream_t stream, bool synchronous) {
+    // A memset is not one of the operations a binding carries, so it ends the
+    // bracket: the recorded prefix is replayed and the memset follows it.
+    section_close_locked(s, "memset");
     if (!bytes) return hipSuccess;
     std::lock_guard lock(s.mutex);
     try {
@@ -1066,6 +1799,18 @@ hipError_t launch_locked(State& s, const void* function, dim3 grid, dim3 block,
             return hipSuccess;
         }
         const auto packed = pack_kernel_arguments(image, args, groups, threads, uint32_t(shared));
+        // N5: a recorded section owns the submissions it captured, including the
+        // dynamic LDS a launch carries. A launch the binding cannot express
+        // closes the bracket, so the prefix is replayed and this launch takes
+        // the shim path below.
+        if (section_active_locked(s)) {
+            KernelImage dispatch_image = image;
+            dispatch_image.lds_bytes += uint32_t(shared);
+            if (section_capture_launch_locked(s, ss, stream, dispatch_image, packed, groups,
+                                              threads))
+                return hipSuccess;
+            section_close_locked(s, "launch");
+        }
         const double submit0 = perf_enabled() ? perf_now_ms() : 0.0;
         if (shared) {
             KernelImage dynamic_image = image;
@@ -1419,6 +2164,7 @@ hipError_t allocate_impl(void** ptr, size_t bytes, bool host) {
         }
         void* base = reinterpret_cast<void*>(allocation->va());
         AllocationRecord record{std::move(allocation), bytes, host, shared, false, owner};
+        stamp_allocation_locked(s, record);
         s.allocations.emplace(base, std::move(record));
         *ptr = base;
         return hipSuccess;
@@ -1436,6 +2182,9 @@ hipError_t free_impl(void* ptr) {
         const auto it = s.allocations.find(ptr);
         if (it == s.allocations.end()) return fail(hipErrorInvalidValue, "free of unknown native allocation");
         s.allocations.erase(it);
+        // The address may be handed out again, so every binding built against
+        // the previous address space is stale from here on.
+        ++s.allocation_epoch;
         return hipSuccess;
     } catch (const std::exception& e) {
         return fail_exception(hipErrorUnknown, "native allocation free", e);
@@ -1567,6 +2316,16 @@ hipModule_t register_driver_module(State& s, std::shared_ptr<ModuleImage> image)
 
 } // namespace
 
+// The N5 model adapter's only entry points. They are deliberately thin: the
+// bracket either records and issues a section, or reports that the section was
+// replayed through the shim and the model should keep going.
+namespace uka::amd::direct {
+bool section_begin(hipStream_t stream, uint32_t rows) {
+    return section_begin_locked(stream, rows);
+}
+bool section_end() { return section_end_locked(); }
+} // namespace uka::amd::direct
+
 extern "C" {
 
 void uka_native_perf_reset() {
@@ -1574,26 +2333,28 @@ void uka_native_perf_reset() {
     State& s = state();
     std::lock_guard lock(s.mutex);
     perf() = NativePerf{};
+    perf().reset_at_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
     uint64_t submitted = 0, ring = 0, slots = 0, waits = 0, wait_ns = 0;
-    uint64_t empty_submits = 0, exposed_idle_ns = 0;
-    uint64_t gpu_idle_ns = 0, gpu_busy_ns = 0, gpu_gaps = 0, gpu_stamp_errors = 0;
+    uint64_t empty_submits = 0;
+    uint64_t gpu_idle_ns = 0, gpu_busy_ns = 0, gpu_wait_ns = 0;
+    uint64_t gpu_gaps = 0, gpu_stamp_errors = 0, gpu_stamp_dropped = 0;
     const auto add_queue_stats = [&](NativeQueue& queue) {
         const auto q = queue.stats();
         submitted += q.submitted; ring += q.ring_waits; slots += q.slot_waits;
         waits += q.host_waits; wait_ns += q.host_wait_ns;
-        empty_submits += q.empty_submits; exposed_idle_ns += q.exposed_idle_ns;
+        empty_submits += q.empty_submits;
         gpu_idle_ns += q.gpu_idle_ns; gpu_busy_ns += q.gpu_busy_ns;
+        gpu_wait_ns += q.gpu_wait_ns;
         gpu_gaps += q.gpu_gaps; gpu_stamp_errors += q.gpu_stamp_errors;
+        gpu_stamp_dropped += q.gpu_stamp_dropped;
     };
     for (auto& ctx : s.devices) {
         if (!ctx.queue) continue;
-        ctx.queue->reset_exposed_peak();
         ctx.queue->reset_gpu_ts();
         for (auto& queue : ctx.stream_queues)
-            if (queue) {
-                queue->reset_exposed_peak();
-                queue->reset_gpu_ts();
-            }
+            if (queue) queue->reset_gpu_ts();
+        if (ctx.sdma) ctx.sdma->reset_gpu_ts();
     }
     for (auto& ctx : s.devices) {
         if (!ctx.queue) continue;
@@ -1607,30 +2368,38 @@ void uka_native_perf_reset() {
     perf().host_waits0 = waits;
     perf().host_wait_ns0 = wait_ns;
     perf().empty_submits0 = empty_submits;
-    perf().exposed_idle_ns0 = exposed_idle_ns;
     perf().gpu_idle_ns0 = gpu_idle_ns;
     perf().gpu_busy_ns0 = gpu_busy_ns;
+    perf().gpu_wait_ns0 = gpu_wait_ns;
     perf().gpu_gaps0 = gpu_gaps;
     perf().gpu_stamp_errors0 = gpu_stamp_errors;
+    perf().gpu_stamp_dropped0 = gpu_stamp_dropped;
 }
 
 void uka_native_perf_dump(int generated_tokens) {
     if (!perf_enabled()) return;
     State& s = state();
     std::lock_guard lock(s.mutex);
+    // One window, one dump. The generator closes the window at the end of its
+    // decode and the atexit hook would then print the same window again with a
+    // longer host span and no token count, which reads as a second, worse
+    // measurement. uka_native_perf_reset() opens a new window and clears this.
+    if (perf().dumped) return;
+    perf().dumped = true;
     uint64_t submits = 0, ring_waits = 0, slot_waits = 0, host_waits = 0, host_wait_ns = 0;
     uint64_t submitted = 0, ring = 0, slots = 0, waits = 0, wait_ns = 0;
-    uint64_t empty_submits = 0, exposed_idle_ns = 0, exposed_idle_max_ns = 0;
-    uint64_t gpu_idle_ns = 0, gpu_busy_ns = 0, gpu_gaps = 0, gpu_stamp_errors = 0;
+    uint64_t empty_submits = 0;
+    uint64_t gpu_idle_ns = 0, gpu_busy_ns = 0, gpu_wait_ns = 0;
+    uint64_t gpu_gaps = 0, gpu_stamp_errors = 0, gpu_stamp_dropped = 0;
     const auto add_queue_stats = [&](NativeQueue& queue) {
         const auto q = queue.stats();
         submitted += q.submitted; ring += q.ring_waits; slots += q.slot_waits;
         waits += q.host_waits; wait_ns += q.host_wait_ns;
         empty_submits += q.empty_submits;
-        exposed_idle_ns += q.exposed_idle_ns;
-        exposed_idle_max_ns = std::max(exposed_idle_max_ns, q.exposed_idle_max_ns);
         gpu_idle_ns += q.gpu_idle_ns; gpu_busy_ns += q.gpu_busy_ns;
+        gpu_wait_ns += q.gpu_wait_ns;
         gpu_gaps += q.gpu_gaps; gpu_stamp_errors += q.gpu_stamp_errors;
+        gpu_stamp_dropped += q.gpu_stamp_dropped;
     };
     for (auto& ctx : s.devices) {
         if (!ctx.queue) continue;
@@ -1644,11 +2413,12 @@ void uka_native_perf_dump(int generated_tokens) {
     host_waits = waits - perf().host_waits0;
     host_wait_ns = wait_ns - perf().host_wait_ns0;
     empty_submits -= perf().empty_submits0;
-    exposed_idle_ns -= perf().exposed_idle_ns0;
     gpu_idle_ns -= perf().gpu_idle_ns0;
     gpu_busy_ns -= perf().gpu_busy_ns0;
+    gpu_wait_ns -= perf().gpu_wait_ns0;
     gpu_gaps -= perf().gpu_gaps0;
     gpu_stamp_errors -= perf().gpu_stamp_errors0;
+    gpu_stamp_dropped -= perf().gpu_stamp_dropped0;
     const uint64_t acquire_mem = perf().direct_kernels + perf().graph_pm4_nodes + perf().hcq_steps;
     const uint64_t release_mem = perf().direct_kernels + perf().graph_pm4_nodes + perf().hcq_batches;
     const uint64_t partial_flush = perf().direct_kernels + perf().graph_pm4_nodes +
@@ -1659,20 +2429,91 @@ void uka_native_perf_dump(int generated_tokens) {
         generated_tokens, (unsigned long long)submits, (unsigned long long)host_waits,
         host_wait_ns / 1e6, (unsigned long long)ring_waits, (unsigned long long)slot_waits);
     std::fprintf(stderr,
-        "[native-perf] empty_doorbells=%llu exposed_idle_ms=%.3f "
-        "exposed_idle_max_ms=%.3f exposed_idle_per_token_ms=%.3f\n",
-        (unsigned long long)empty_submits, exposed_idle_ns / 1e6,
-        exposed_idle_max_ns / 1e6,
-        generated_tokens > 0 ? exposed_idle_ns / 1e6 / generated_tokens : 0.0);
-    // GPU-timestamp view of the same window. Summed over queues it is only a
-    // per-queue total: overlapping queues each count their own gaps, so it must
-    // not be read as GPU-wide idle. The per-queue lines below are authoritative.
-    std::fprintf(stderr,
-        "[native-perf] gpu_ts_idle_ms=%.3f gpu_ts_busy_ms=%.3f "
-        "gpu_ts_gaps=%llu gpu_ts_stamp_errors=%llu gpu_ts_idle_per_token_ms=%.3f\n",
-        gpu_idle_ns / 1e6, gpu_busy_ns / 1e6,
-        (unsigned long long)gpu_gaps, (unsigned long long)gpu_stamp_errors,
-        generated_tokens > 0 ? gpu_idle_ns / 1e6 / generated_tokens : 0.0);
+        "[native-perf] empty_doorbells=%llu empty_doorbells_per_token=%.3f\n",
+        (unsigned long long)empty_submits,
+        generated_tokens > 0 ? double(empty_submits) / generated_tokens : 0.0);
+    // There is deliberately no sum of the per-queue GPU-timestamp figures here.
+    // Overlapping queues each count their own gaps, so a sum over queues is not
+    // GPU-wide idle -- it can exceed wall clock -- and it was read as one often
+    // enough that the number is gone rather than deprecated. The per-queue
+    // lines below are authoritative for one queue; the overlay line below them
+    // is the GPU-wide answer.
+    (void)gpu_idle_ns; (void)gpu_busy_ns; (void)gpu_wait_ns;
+    (void)gpu_gaps; (void)gpu_stamp_errors; (void)gpu_stamp_dropped;
+    // GPU-wide overlay: every compute queue and the SDMA queue of one device
+    // merged on the GPU clock, so the uncovered time is time when *no* queue was
+    // executing. The floor is the smallest gap the hardware leaves when the host
+    // feeds it back to back (UKA_NATIVE_MIN_GAP_NS, measured by
+    // uka-native-gpu-ts-probe); a gap at or below it is not recoverable by any
+    // launch mechanism and is subtracted before the 3% judgement.
+    const bool floor_given = [] {
+        const char* env = std::getenv("UKA_NATIVE_MIN_GAP_NS");
+        return env && *env;
+    }();
+    const uint64_t floor_env = floor_given
+        ? strtoull(std::getenv("UKA_NATIVE_MIN_GAP_NS"), nullptr, 10) : 0;
+    for (auto& ctx : s.devices) {
+        if (!ctx.queue) continue;
+        std::vector<uka::amd::GpuInterval> intervals;
+        const auto append = [&intervals](const std::vector<uka::amd::GpuInterval>& more) {
+            intervals.insert(intervals.end(), more.begin(), more.end());
+        };
+        append(ctx.queue->gpu_intervals());
+        for (auto& queue : ctx.stream_queues)
+            if (queue) append(queue->gpu_intervals());
+        uka::amd::SdmaQueueStats sdma;
+        double sdma_window_ms = 0;
+        double sdma_window_start_s = 0, sdma_window_end_s = 0;
+        size_t sdma_intervals = 0;
+        if (ctx.sdma) {
+            sdma = ctx.sdma->stats();
+            const auto copies = ctx.sdma->gpu_intervals();
+            const auto own = uka::amd::merge_gpu_intervals(copies, 0);
+            sdma_window_ms = own.intervals
+                ? double(own.end_ns - own.start_ns) / 1e6 : 0.0;
+            sdma_window_start_s = double(own.start_ns) / 1e9;
+            sdma_window_end_s = double(own.end_ns) / 1e9;
+            sdma_intervals = own.intervals;
+            append(copies);
+        }
+        if (intervals.empty()) continue;
+        // Without an explicit floor, subtract the smallest gap this window
+        // actually saw: under continuous submission that is the interval the
+        // hardware cannot go below, so it is the part no launch can recover.
+        const auto raw = uka::amd::merge_gpu_intervals(intervals, 0);
+        const uint64_t floor_ns = floor_given ? floor_env : raw.min_gap_ns;
+        const auto window = floor_ns == 0
+            ? raw : uka::amd::merge_gpu_intervals(intervals, floor_ns);
+        std::fprintf(stderr,
+            "[native-perf-gpu] gpu=%u queues=%zu sdma_queue=%u intervals=%zu "
+            "window_ms=%.3f busy_ms=%.3f idle_ms=%.3f recoverable_ms=%.3f "
+            "floor_ns=%llu gaps=%llu gap_min_ns=%llu gap_p1_ns=%llu gap_p5_ns=%llu "
+            "gap_median_ns=%llu idle_per_token_ms=%.3f recoverable_per_token_ms=%.3f "
+            "sdma_busy_ms=%.3f sdma_wait_ms=%.3f sdma_clock_mhz=%.3f "
+            "sdma_window_ms=%.3f sdma_intervals=%zu sdma_start_s=%.6f "
+            "sdma_end_s=%.6f host_ms=%.3f\n",
+            ctx.queue->stats().gpu,
+            size_t(1) + ctx.stream_queues.size(),
+            sdma.queue, window.intervals,
+            double(window.end_ns - window.start_ns) / 1e6,
+            window.busy_ns / 1e6, window.idle_ns / 1e6,
+            window.recoverable_ns / 1e6, (unsigned long long)floor_ns,
+            (unsigned long long)window.gaps,
+            (unsigned long long)window.min_gap_ns,
+            (unsigned long long)window.p1_gap_ns,
+            (unsigned long long)window.p5_gap_ns,
+            (unsigned long long)window.median_gap_ns,
+            generated_tokens > 0 ? window.idle_ns / 1e6 / generated_tokens : 0.0,
+            generated_tokens > 0 ? window.recoverable_ns / 1e6 / generated_tokens : 0.0,
+            sdma.gpu_busy_ns / 1e6, sdma.gpu_wait_ns / 1e6,
+            double(sdma.gpu_clock_hz) / 1e6, sdma_window_ms, sdma_intervals,
+            sdma_window_start_s, sdma_window_end_s,
+            perf().reset_at_ns
+                ? double(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      std::chrono::steady_clock::now().time_since_epoch()).count()
+                      - perf().reset_at_ns) / 1e6
+                : 0.0);
+    }
     std::fprintf(stderr,
         "[native-perf] direct_kernels=%llu direct_submit_ms=%.3f graph_launches=%llu "
         "graph_nodes=%llu graph_pm4_nodes=%llu graph_pm4_submit_ms=%.3f graph_launch_ms=%.3f\n",
@@ -1701,6 +2542,18 @@ void uka_native_perf_dump(int generated_tokens) {
         (unsigned long long)perf().memsets, (unsigned long long)perf().memset_bytes,
         perf().memset_wait_ms, perf().memset_cpu_ms,
         (unsigned long long)perf().write_values, perf().write_value_wait_ms);
+    std::fprintf(stderr,
+        "[native-perf] direct_sections=%llu direct_section_fallbacks=%llu "
+        "direct_section_dispatches=%llu direct_section_copies=%llu "
+        "direct_section_drains=%llu\n",
+        (unsigned long long)perf().direct_sections,
+        (unsigned long long)perf().direct_section_fallbacks,
+        (unsigned long long)perf().direct_section_dispatches,
+        (unsigned long long)perf().direct_section_copies,
+        (unsigned long long)perf().direct_section_drains);
+    if (!s.section_error.empty())
+        std::fprintf(stderr, "[native-perf] direct_section_error=%s\n",
+                     s.section_error.c_str());
     std::fprintf(stderr,
         "[native-perf] peer_bounce_copies=%llu peer_bounce_bytes=%llu "
         "peer_bounce_slot_wait_ms=%.3f\n",
@@ -1732,16 +2585,26 @@ void uka_native_perf_dump(int generated_tokens) {
         if (!ctx.queue) continue;
         const auto print_queue = [&](NativeQueue& queue) {
             const auto q = queue.stats();
+            // One queue on its own: the window is this queue's own span, so a
+            // per-queue line can never be read as the device's idle.
+            const auto own = uka::amd::merge_gpu_intervals(queue.gpu_intervals(), 0);
             std::fprintf(stderr,
-                "[native-perf-queue] gpu=%u queue=%u submitted=%llu completed=%llu slot_waits=%llu ring_waits=%llu ib_replays=%llu ib_builds=%llu empty_doorbells=%llu exposed_idle_ms=%.3f gpu_ts_idle_ms=%.3f gpu_ts_idle_max_ms=%.3f gpu_ts_busy_ms=%.3f gpu_ts_gaps=%llu gpu_ts_stamp_errors=%llu gpu_clock_mhz=%.3f gpu_ts_stamp_entries=%llu\n",
+                "[native-perf-queue] gpu=%u queue=%u submitted=%llu completed=%llu slot_waits=%llu ring_waits=%llu ib_replays=%llu ib_builds=%llu empty_doorbells=%llu gpu_ts_window_ms=%.3f gpu_ts_start_s=%.6f gpu_ts_end_s=%.6f gpu_ts_idle_ms=%.3f gpu_ts_idle_max_ms=%.3f gpu_ts_busy_ms=%.3f gpu_ts_wait_ms=%.3f gpu_ts_wait_max_ms=%.3f gpu_ts_gaps=%llu gpu_ts_stamp_errors=%llu gpu_ts_stamp_dropped=%llu gpu_ts_stamped=%llu gpu_ts_read=%llu gpu_ts_skipped=%llu gpu_clock_mhz=%.3f gpu_ts_stamp_entries=%llu\n",
                 q.gpu, q.queue, (unsigned long long)q.submitted,
                 (unsigned long long)q.completed, (unsigned long long)q.slot_waits,
                 (unsigned long long)q.ring_waits, (unsigned long long)q.ib_replays,
                 (unsigned long long)q.ib_builds, (unsigned long long)q.empty_submits,
-                q.exposed_idle_ns / 1e6, q.gpu_idle_ns / 1e6,
+                own.intervals ? double(own.end_ns - own.start_ns) / 1e6 : 0.0,
+                double(own.start_ns) / 1e9, double(own.end_ns) / 1e9,
+                q.gpu_idle_ns / 1e6,
                 q.gpu_idle_max_ns / 1e6, q.gpu_busy_ns / 1e6,
+                q.gpu_wait_ns / 1e6, q.gpu_wait_max_ns / 1e6,
                 (unsigned long long)q.gpu_gaps,
                 (unsigned long long)q.gpu_stamp_errors,
+                (unsigned long long)q.gpu_stamp_dropped,
+                (unsigned long long)q.gpu_stamp_written,
+                (unsigned long long)q.gpu_stamp_read,
+                (unsigned long long)q.gpu_stamp_skipped,
                 double(q.gpu_clock_hz) / 1e6,
                 (unsigned long long)q.gpu_stamp_entries);
         };
@@ -1961,6 +2824,7 @@ hipError_t hipHostRegister(void* ptr, size_t bytes, unsigned int) {
         auto allocation = std::make_unique<NativeAllocation>(
             device_context_locked(s, device).device->register_userptr(base, length));
         AllocationRecord record{std::move(allocation), bytes, true, false, true, device, raw - begin};
+        stamp_allocation_locked(s, record);
         s.allocations.emplace(base, std::move(record));
         return hipSuccess;
     } catch (const std::exception& e) {
@@ -1981,6 +2845,9 @@ hipError_t hipHostUnregister(void* ptr) {
             const uintptr_t base = record.allocation->va();
             if (address >= base && address < base + record.allocation->size()) {
                 s.allocations.erase(it);
+                // The address may be registered again, so bindings built against
+                // the previous address space are stale from here on.
+                ++s.allocation_epoch;
                 return hipSuccess;
             }
         }
@@ -2168,6 +3035,7 @@ hipError_t hipStreamDestroy(hipStream_t stream) {
     if (reject_captured_stream_locked(s, stream, *it->second)) return hipErrorStreamCaptureUnsupported;
     try {
         const int device = it->second->device;
+        if (s.section.active && s.section.stream == stream) section_close_locked(s, "stream-destroy");
         if (ensure_device_locked(s, device)) {
             auto& ctx = device_context_locked(s, device);
             if (it->second->queue_index >= 0)
@@ -2189,6 +3057,7 @@ hipError_t hipStreamSynchronize(hipStream_t stream) {
     try {
         auto& ss = stream_state_locked(s, stream);
         if (reject_captured_stream_locked(s, stream, ss)) return hipErrorStreamCaptureUnsupported;
+        section_close_locked(s, "stream-sync");
         if (!ensure_device_locked(s, ss.device))
             return fail(hipErrorNotInitialized, device_context_locked(s, ss.device).init_error.c_str());
         wait_idle_queue(stream_queue_locked(s, ss));
@@ -2209,6 +3078,10 @@ hipError_t hipStreamWaitEvent(hipStream_t stream, hipEvent_t event, unsigned int
     if (it == s.events.end()) return hipErrorInvalidResourceHandle;
     try {
         auto& ss = stream_state_locked(s, stream);
+        // A wait is a submission, so it has to come after everything the bracket
+        // recorded; otherwise the section's commands could be issued behind a
+        // wait the model placed before them.
+        section_close_locked(s, "event-wait");
         if (capture_active_locked(s)) {
             auto node = std::make_unique<ShimGraphNode>();
             node->kind = ShimGraphNode::Kind::event_wait;
@@ -2288,6 +3161,9 @@ hipError_t hipEventRecordWithFlags(hipEvent_t event, hipStream_t stream, unsigne
         }
         if (!ensure_device_locked(s, ss.device))
             return fail(hipErrorNotInitialized, device_context_locked(s, ss.device).init_error.c_str());
+        // The event publishes everything recorded so far, so the bracket has to
+        // end before the fence is taken.
+        section_close_locked(s, "event-record");
         auto& queue = stream_queue_locked(s, ss);
         it->second->device = ss.device;
         it->second->queue = &queue;
@@ -2366,6 +3242,7 @@ hipError_t hipStreamBeginCapture(hipStream_t stream, hipStreamCaptureMode) {
     State& s = state();
     std::lock_guard lock(s.mutex);
     try {
+        section_close_locked(s, "begin-capture");
         auto& ss = stream_state_locked(s, stream);
         if (ss.capturing || capture_active_locked(s)) return hipErrorStreamCaptureIsolation;
         ss.capturing = true;
@@ -2591,6 +3468,7 @@ hipError_t hipGraphLaunch(hipGraphExec_t exec, hipStream_t stream) try {
         if (allocation.expired()) return hipErrorInvalidValue;
     if (!ensure_device_locked(s, graph.device))
         return fail(hipErrorNotInitialized, device_context_locked(s, graph.device).init_error.c_str());
+    section_close_locked(s, "graph-launch");
     auto& ss = stream_state_locked(s, stream);
     if (ss.device != graph.device)
         return fail(hipErrorInvalidDevice, "native graph launched on a different device stream");
@@ -2740,6 +3618,7 @@ hipError_t hipStreamWriteValue32(hipStream_t stream, void* ptr, uint32_t value, 
             push_capture_node_locked(s, std::move(node));
             return hipSuccess;
         }
+        section_close_locked(s, "write-value");
         if (!ensure_device_locked(s, ss.device))
             return fail(hipErrorNotInitialized, device_context_locked(s, ss.device).init_error.c_str());
         if (perf_enabled()) ++perf().write_values;
@@ -2774,6 +3653,7 @@ hipError_t hipStreamWaitValue32(hipStream_t stream, void* ptr, uint32_t value, u
             push_capture_node_locked(s, std::move(node));
             return hipSuccess;
         }
+        section_close_locked(s, "wait-value");
         if (!ensure_device_locked(s, ss.device))
             return fail(hipErrorNotInitialized, device_context_locked(s, ss.device).init_error.c_str());
         return execute_wait_value_locked(s, device_context_locked(s, ss.device),
