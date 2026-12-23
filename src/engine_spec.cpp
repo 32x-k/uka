@@ -496,6 +496,8 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
 
         const int32_t ple_prev_snap[2] = {ple_prev_[0], ple_prev_[1]};
         std::vector<int32_t> preds;
+        hcp_observe_verify(K + 1, pos0);
+        auto hcp_tx = hcp_open_verify(K + 1, pos0);
         const double abc_t_verify0 = abc_prof ? now_ms() : 0.0;
         if (!verify_tokens_batch(verify_toks, preds, err)) return false;
         if (abc_prof) {
@@ -554,6 +556,7 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
         }
         if (hybridspec_) hybridspec_ctl_.observe_accept(n_acc, vrows - 1);
         const int n_keep = n_acc + 1;
+        if (hcp_tx) hcp_note_verify(*hcp_tx, n_keep, n_acc);
         if (expert_aware_) expert_note_accepted(verify_toks.data(), n_keep);
         if (!update_sampling_history) {
             const size_t hist_base = cached_tokens_.size();
@@ -680,6 +683,8 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
     // 2. Verify all K + 1 tokens in ONE parallel batched pass of the main model!
     const int32_t ple_prev_snap[2] = {ple_prev_[0], ple_prev_[1]};
     std::vector<int32_t> preds;
+    hcp_observe_verify(K + 1, pos0);
+    auto hcp_tx = hcp_open_verify(K + 1, pos0);
     if (!verify_tokens_batch(verify_toks, preds, err)) return false;
     double t2 = prof ? now_ms() : 0.0;
 
@@ -724,6 +729,7 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
     if (hybridspec_) hybridspec_ctl_.observe_accept(n_acc, vrows - 1);
     if (mtp_adaptive_) mtp_policy_.observe_spec(K, n_acc);
     const int n_keep = n_acc + 1;
+    if (hcp_tx) hcp_note_verify(*hcp_tx, n_keep, n_acc);
     const size_t hist_base = cached_tokens_.size();
     cached_tokens_.insert(cached_tokens_.end(), verify_toks.begin(), verify_toks.begin() + n_keep);
     hist_note_appended(hist_base, n_keep);

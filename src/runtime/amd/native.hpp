@@ -80,6 +80,13 @@ class NativeFence {
 public:
   NativeFence() = default;
   uint32_t value() const { return state ? generation : 0; }
+  // Poll the fence's own completion word. A fence lives in a GTT page mapped
+  // into every VM this process owns, so the component that awaits one need not
+  // be the component that submitted it: a cross-device copy retires on the
+  // destination card's SDMA timeline while the issuing stream belongs to the
+  // source card. ready() is the poll, wait() is the bounded host wait.
+  bool ready() const;
+  bool wait(std::chrono::milliseconds timeout) const;
 
 private:
   NativeFence(std::shared_ptr<detail::FenceState> storage, uint32_t value);
@@ -97,6 +104,26 @@ struct QueueStats {
   // Prebuilt dispatch packets replayed from the queue's cache, see
   // UKA_NATIVE_IB_REPLAY. Both are zero unless that switch is on.
   uint64_t ib_replays = 0, ib_builds = 0;
+  // Exposed-stall probe (UKA_NATIVE_PERF): doorbells that found the queue
+  // drained, i.e. the GPU had nothing to run when the host published. A
+  // doorbell counts as drained when the last *published fence generation* has
+  // retired; comparing the publication count against the fence word was a unit
+  // mismatch that read as "never drained" once a publication carried more than
+  // one fence. The idle time here is measured on the host clock from the last
+  // completion this thread observed, so it is only a lower bound.
+  uint64_t empty_submits = 0, exposed_idle_ns = 0, exposed_idle_max_ns = 0;
+  // GPU-timestamp probe (UKA_NATIVE_GPU_TS): the same drain question answered
+  // on the GPU timeline. Every publication writes a clock stamp at its first
+  // packet and one before its completion fence; the gap between one
+  // publication's end stamp and the next one's start stamp is the queue's real
+  // idle window, including the fence write and the host turnaround that the
+  // host-observed number cannot see. Both are per queue: two queues that
+  // overlap must not be summed into a GPU-wide idle figure.
+  uint64_t gpu_idle_ns = 0, gpu_idle_max_ns = 0, gpu_busy_ns = 0;
+  uint64_t gpu_gaps = 0, gpu_stamp_errors = 0, gpu_clock_hz = 0;
+  // Entries in the per-publication stamp table. A probe that publishes more
+  // than this exercises the wrap.
+  uint64_t gpu_stamp_entries = 0;
 };
 struct QueueTimeout final : std::runtime_error {
   uint64_t fence, completed, write_pointer;
@@ -178,6 +205,11 @@ public:
   void wait_idle(std::chrono::milliseconds timeout =
                      std::chrono::milliseconds(5000));
   QueueStats stats() const;
+  // Drops the per-queue idle maximum so the next window reports its own peak.
+  void reset_exposed_peak();
+  // Restart the GPU-timestamp accumulators at a measurement window boundary.
+  // Diagnostic-only, and only meaningful with UKA_NATIVE_GPU_TS.
+  void reset_gpu_ts();
   uint64_t poll_completed();
   uint64_t last_submitted() const;
   // Diagnostic-only, see RingProbeView.
@@ -185,6 +217,13 @@ public:
   // The write pointer as the control page currently holds it. After a
   // device-authored publication this is ahead of the host's own counter.
   uint64_t probe_control_wptr();
+  // Diagnostic-only: publish one GPU-clock write and return the raw counter
+  // value. Lets a probe validate the timestamp packet and measure the counter
+  // rate without a kernel. Returns 0 when the GPU-clock write did not land.
+  uint64_t probe_gpu_clock();
+  // Diagnostic-only: the GPU clock rate this queue calibrated at creation,
+  // in Hz. Zero when UKA_NATIVE_GPU_TS is off or the calibration failed.
+  uint64_t probe_gpu_clock_hz() const;
   // Ring the doorbell with probe_control_wptr(). Returns the value written.
   uint64_t probe_ring_doorbell();
   // Diagnostic-only: allocate the process doorbell page as a KFD BO with
@@ -254,6 +293,8 @@ public:
   void wait(const NativeFence &fence, std::chrono::milliseconds timeout =
                                          std::chrono::milliseconds(5000));
   bool complete(const NativeFence &fence);
+  // True when this queue's timeline is the one that retires `fence`.
+  bool owns(const NativeFence &fence) const;
 
 private:
   struct Impl;

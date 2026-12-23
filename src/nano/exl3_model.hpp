@@ -661,7 +661,12 @@ struct Exl3Model {
   // a kernel with different arithmetic.
   static constexpr uint64_t hcp_kernel_build = 0x3300;
   // The OCuLink class the planner prices (`hcp_spec_request`): one handoff
-  // latency and the measured peer bandwidth.
+  // latency and the measured peer bandwidth. A cross-device exchange copy is
+  // two DMA halves through a shared GTT surface, so this latency is what the
+  // transfer path now achieves; before the shim bounced it, the copy was a host
+  // memcpy behind a full drain (0.16 ms a copy) and the planner's link was two
+  // orders of magnitude optimistic about the implementation, not about the
+  // fabric.
   static constexpr double hcp_link_ns = 1200.0;
   static constexpr double hcp_link_gbs = 7.5;
 

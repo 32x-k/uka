@@ -1083,6 +1083,7 @@ bool UkaEngine::forward_token_impl(int32_t token_id, int32_t& next_token, std::s
         return false;
     }
     *s_pos_ = cur_pos_;
+    hcp_observe_decode(cur_pos_);
 
     if (dfly2_exporter_ || dfly2_ckpt_.loaded) {
         dfly2_dec_tile_cnt_[0] = dfly2_dec_tile_cnt_[1] = dfly2_dec_tile_cnt_[2] = 0;

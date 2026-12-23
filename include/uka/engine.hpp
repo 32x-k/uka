@@ -32,6 +32,11 @@
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+
+namespace uka::engine::hcp {
+class Adapter;
+class Tx;
+}
 #include "uka/hybridspec.hpp"
 #include <cstdint>
 #include <cstdio>
@@ -173,6 +178,10 @@ public:
               const std::string& native_head_path = {}, const std::string& ple_path = {},
               const std::string& twx_path = {}, uint64_t mtp_weight_bytes = 0);
     bool kv_offloaded() const { return kv_offload_; }
+    // uka-hcp v3.3 accounting for this load. Empty when the contract lane is
+    // off or was disabled by a fault, so callers can print it unconditionally.
+    std::string hcp_summary() const;
+    bool hcp_active() const;
     void unload();
 
     // Optional zero-overhead Expert Routing Profiler (--expert-trace <path>); no GPU syncs
@@ -611,6 +620,18 @@ private:
                     const int32_t* position = nullptr, bool defer = false);
     bool helper_twx(int layer, int first, int rows, int tiles, int top_k, int count,
                     bool prefill, hipStream_t ps);
+    std::shared_ptr<engine::hcp::Adapter> hcp_;
+    // Packed-matrix proof collected while the tensors are uploaded; the
+    // adapter is built after the last one so it sees the whole layout.
+    struct HcpProof { int64_t rows, cols; int rate; uint64_t bytes, header; };
+    std::vector<HcpProof> hcp_proofs_;
+    // One call per plan phase, so the contract sees the same shapes the
+    // kernels do; each is a no-op when the lane is off or faulted.
+    void hcp_observe_decode(int pos);
+    void hcp_observe_verify(int rows, int pos);
+    void hcp_observe_prefill(int rows, int pos);
+    std::unique_ptr<engine::hcp::Tx> hcp_open_verify(int rows, int pos);
+    void hcp_note_verify(engine::hcp::Tx& tx, int n_keep, int n_acc);
     std::vector<std::unique_ptr<KvOffloadLayer>> kvoff_layers_;
     SharedBuffer kvoff_shared_;
     float* kvoff_qfull_ = nullptr;

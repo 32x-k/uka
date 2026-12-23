@@ -638,6 +638,8 @@ int main(int argc, char** argv) {
 #ifdef UKA_NATIVE_PROCESS
     uka_native_perf_dump(generated);
 #endif
+    if (const std::string hcp = engine.hcp_summary(); !hcp.empty())
+        std::fprintf(stderr, "[uka-hcp] %s\n", hcp.c_str());
 
     if (token_ids_file && std::fclose(token_ids_file) != 0) token_ids_ok = false;
     if (!token_ids_ok) {

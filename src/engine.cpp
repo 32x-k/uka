@@ -31,6 +31,43 @@ UkaEngine::~UkaEngine() {
     unload();
 }
 
+std::string UkaEngine::hcp_summary() const {
+    return hcp_ ? hcp_->summary() : std::string();
+}
+
+bool UkaEngine::hcp_active() const { return hcp_ && hcp_->active(); }
+
+void UkaEngine::hcp_observe_decode(int pos) {
+    // The context a plan has to cover is the KV length it reads, which is one
+    // past the position being written; `bucket(0)` is not a key, and a prefill
+    // that starts at position zero would otherwise fault on every run.
+    if (hcp_) hcp_->observe({engine::hcp::PlanPhase::Decode, 1u, uint32_t(pos) + 1u});
+}
+
+void UkaEngine::hcp_observe_verify(int rows, int pos) {
+    if (hcp_)
+        hcp_->observe({engine::hcp::PlanPhase::Verify, uint32_t(rows),
+                       uint32_t(pos) + uint32_t(rows)});
+}
+
+void UkaEngine::hcp_observe_prefill(int rows, int pos) {
+    if (hcp_)
+        hcp_->observe({engine::hcp::PlanPhase::Prefill, uint32_t(rows),
+                       uint32_t(pos) + uint32_t(rows)});
+}
+
+std::unique_ptr<engine::hcp::Tx> UkaEngine::hcp_open_verify(int rows, int pos) {
+    if (!hcp_ || !hcp_->active()) return nullptr;
+    auto tx = std::make_unique<engine::hcp::Tx>(*hcp_, pos, max_seq_ - pos, max_seq_,
+                                                max_seq_);
+    if (!tx->begin(rows)) return nullptr;
+    return tx;
+}
+
+void UkaEngine::hcp_note_verify(engine::hcp::Tx& tx, int n_keep, int n_acc) {
+    tx.commit(n_keep, n_acc == 0);
+}
+
 void UkaEngine::destroy_graphs() {
     if (rt_.primary().id >= 0) hipSetDevice(rt_.primary().id);
     destroy_m1_decode_graphs();

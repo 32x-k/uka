@@ -445,6 +445,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                                        fixed_prefix_pos, prefill_checkpoint_alignment());
         const int T = chunk_len;
         const int pos0 = cur_pos_;
+        hcp_observe_prefill(T, pos0);
         if (dfly2_exporter_) for (auto& v : dfly2_tile_segs_) v.clear();
 
         // DFlash2 Context-KV optimization: only positions >= this floor can
@@ -1268,6 +1269,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                                        fixed_prefix_pos, prefill_checkpoint_alignment());
         const int T = chunk_len;
         const int pos0 = cur_pos_;
+        hcp_observe_prefill(T, pos0);
         if (dfly2_exporter_) for (auto& v : dfly2_tile_segs_) v.clear();
 
         // DFlash2 Context-KV optimization: only positions >= this floor can

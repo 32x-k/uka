@@ -248,6 +248,19 @@ struct State {
     std::unordered_map<hipGraph_t, std::unique_ptr<ShimGraph>> graphs;
     std::unordered_map<hipGraphExec_t, std::unique_ptr<ShimGraphExec>> execs;
     std::array<StreamState, 2> default_streams;
+    // Cross-device copies of two device-local allocations bounce through a
+    // shim-owned shared GTT surface: D2H on the source card's SDMA queue, H2D
+    // on the destination card's, the second half waiting in hardware on the
+    // first half's fence. A slot's own last-use fence orders its next use, so
+    // neither device is drained and no host memcpy touches the payload.
+    struct BounceSlot {
+        std::unique_ptr<uka::amd::NativeAllocation> allocation;
+        uka::amd::NativeFence fence;
+        int device = -1; // whose SDMA timeline `fence` belongs to
+    };
+    std::vector<BounceSlot> bounce;
+    size_t bounce_bytes = 0;
+    size_t bounce_next = 0;
     // The null stream denotes a different default stream on each GPU.
     // Keep the original owner even when capture switches devices.
     StreamState* capture_owner = nullptr;
@@ -258,6 +271,18 @@ struct State {
 struct NativePerf {
     uint64_t copies = 0, copy_bytes = 0, memsets = 0, memset_bytes = 0, write_values = 0;
     double copy_wait_ms = 0, copy_cpu_ms = 0, memset_wait_ms = 0, memset_cpu_ms = 0;
+    // Peer copies that took the asynchronous bounce path, and the only host
+    // wait it can still need: reusing a bounce slot whose previous reader has
+    // not retired yet.
+    uint64_t bounce_copies = 0, bounce_bytes = 0;
+    double copy_slot_wait_ms = 0;
+    // Copies that fell through to the host memcpy, by hipMemcpyKind, with the
+    // full device drain they paid for. Indexed by kind so a drain is
+    // attributable to the transfers that caused it instead of only being
+    // visible in the total.
+    uint64_t fallback_copies[5] = {};
+    double fallback_wait_ms[5] = {};
+    double fallback_cpu_ms[5] = {};
     double write_value_wait_ms = 0;
     uint64_t direct_kernels = 0, graph_pm4_nodes = 0;
     double direct_submit_ms = 0, graph_pm4_submit_ms = 0;
@@ -267,6 +292,8 @@ struct NativePerf {
     uint64_t stream_syncs = 0, device_syncs = 0, event_syncs = 0, event_queries = 0;
     uint64_t queue_submitted0 = 0, ring_waits0 = 0, slot_waits0 = 0;
     uint64_t host_waits0 = 0, host_wait_ns0 = 0;
+    uint64_t empty_submits0 = 0, exposed_idle_ns0 = 0;
+    uint64_t gpu_idle_ns0 = 0, gpu_busy_ns0 = 0, gpu_gaps0 = 0, gpu_stamp_errors0 = 0;
     // Diagnostic: H2D copies grouped by size bucket (log2 of bytes).
     std::array<uint64_t, 32> h2d_buckets{};
     uint64_t h2d_total = 0;
@@ -451,8 +478,71 @@ void wait_idle_locked(State& s) {
     }
 }
 
+// A copy dependency retires on whichever copy engine ran the transfer, which
+// for a cross-device bounce is the destination card's, not the card the stream
+// belongs to. Await it on the queue that owns it (keeping its fault reporting)
+// and poll the fence itself otherwise: both timelines live in GTT pages mapped
+// into both VMs, so any component of this process can observe them.
+void wait_copy_dependency_locked(DeviceContext& ctx, const uka::amd::NativeFence& fence) {
+    if (!fence.value()) return;
+    if (ctx.sdma && ctx.sdma->owns(fence)) {
+        ctx.sdma->wait(fence, kWaitTimeout);
+        return;
+    }
+    if (!fence.wait(kWaitTimeout)) throw std::runtime_error("native copy fence timeout");
+}
+
+bool copy_dependency_ready_locked(DeviceContext& ctx, const uka::amd::NativeFence& fence) {
+    if (!fence.value()) return true;
+    if (ctx.sdma && ctx.sdma->owns(fence)) return ctx.sdma->complete(fence);
+    return fence.ready();
+}
+
 bool allocation_accessible(const AllocationRecord& record, int device) {
     return record.shared || record.device == device;
+}
+
+// A copy between two device-local allocations that live in different GPU VMs
+// cannot be issued as one transfer: neither card's copy engine can address the
+// other's VRAM, and `hipMalloc` has no peer-addressable form, so the shim cannot
+// make an existing allocation reachable from the other card's VM. It used to
+// fall through to a host memcpy behind a full drain of both devices, which
+// measured 0.16 ms per exchange copy - about 0.65 ms per layer across the four
+// copies a dispatched layer makes - and made the dispatched control plane 35 %
+// slower than the host route it replaces. Bounce instead through a shim-owned
+// shared GTT surface, which both VMs map at the same address: D2H on the source
+// card's SDMA queue, H2D on the destination card's, and the second half ordered
+// in hardware on the first half's fence.
+//
+// Slots are reused round-robin. A slot's own last-use fence orders the next
+// D2H into it, so no slot can be overwritten while the previous H2D is still
+// reading it. Only a payload that outgrows the slots retires them, and that is
+// once per process at worst, because a model's exchange shapes are fixed.
+constexpr size_t k_bounce_slots = 4;
+
+State::BounceSlot& bounce_slot_locked(State& s, size_t bytes) {
+    const size_t want = std::max<size_t>(4096, (bytes + 4095) & ~size_t(4095));
+    if (!s.bounce.empty() && want > s.bounce_bytes) {
+        // The live slots may still be in flight, so retire them through the
+        // same conservative drain the free path uses before unmapping.
+        wait_idle_locked(s);
+        s.bounce.clear();
+        s.bounce_bytes = 0;
+    }
+    if (s.bounce.empty()) {
+        s.bounce.resize(k_bounce_slots);
+        for (auto& slot : s.bounce) {
+            slot.allocation = std::make_unique<uka::amd::NativeAllocation>(
+                s.devices[0].device->allocate_shared_gtt(want, *s.devices[1].device));
+            slot.fence = uka::amd::NativeFence{};
+            slot.device = -1;
+        }
+        s.bounce_bytes = want;
+        s.bounce_next = 0;
+    }
+    auto& slot = s.bounce[s.bounce_next];
+    s.bounce_next = (s.bounce_next + 1) % s.bounce.size();
+    return slot;
 }
 
 hipError_t synchronize_unlocked(State& s) {
@@ -724,9 +814,9 @@ hipError_t copy_memory_impl(State& s, void* dst, const void* src, size_t bytes,
             (disable_sdma_h2d && kind == hipMemcpyHostToDevice) ||
             (disable_sdma_d2h && kind == hipMemcpyDeviceToHost) ||
             (disable_sdma_d2d && kind == hipMemcpyDeviceToDevice);
-        if (!disable_sdma && !direction_disabled && dst_record && src_record && ctx.sdma &&
-            allocation_accessible(*dst_record, ss.device) &&
-            allocation_accessible(*src_record, ss.device)) {
+        const bool dst_local = dst_record && allocation_accessible(*dst_record, ss.device);
+        const bool src_local = src_record && allocation_accessible(*src_record, ss.device);
+        if (!disable_sdma && !direction_disabled && dst_local && src_local && ctx.sdma) {
             const uintptr_t src_offset = reinterpret_cast<uintptr_t>(src) - src_record->allocation->va();
             const uintptr_t dst_offset = reinterpret_cast<uintptr_t>(dst) - dst_record->allocation->va();
             static const bool debug_copy = std::getenv("UKA_NATIVE_DEBUG_COPY") != nullptr;
@@ -758,14 +848,92 @@ hipError_t copy_memory_impl(State& s, void* dst, const void* src, size_t bytes,
             return hipSuccess;
         }
 
+        // Both endpoints are device-local and at least one is outside the
+        // issuing GPU's VM, so neither copy engine can address the whole
+        // transfer. Bounce through the shared GTT slot instead of draining both
+        // devices for a host memcpy.
+        static const bool disable_peer_bounce =
+            std::getenv("UKA_NATIVE_DISABLE_PEER_BOUNCE") != nullptr;
+        const bool both_device_local =
+            dst_record && src_record && dst_record->device >= 0 &&
+            src_record->device >= 0 && !dst_record->shared && !src_record->shared;
+        if (!disable_sdma && !disable_sdma_d2d && !disable_peer_bounce &&
+            both_device_local && !(dst_local && src_local) &&
+            s.devices.size() > 1 && s.devices[0].device && s.devices[1].device) {
+            const int src_device = src_record->device;
+            const int dst_device = dst_record->device;
+            if (!valid_device_locked(s, src_device) || !valid_device_locked(s, dst_device))
+                return fail(hipErrorInvalidValue, "native peer copy endpoint is not a native device");
+            if (!ensure_device_locked(s, src_device) || !ensure_device_locked(s, dst_device))
+                return fail(hipErrorNotInitialized, "native peer copy endpoint device is not initialized");
+            auto& src_ctx = device_context_locked(s, src_device);
+            auto& dst_ctx = device_context_locked(s, dst_device);
+            if (!src_ctx.sdma || !dst_ctx.sdma)
+                return fail(hipErrorNotInitialized, "native peer copy endpoint has no SDMA queue");
+            const uintptr_t src_offset =
+                reinterpret_cast<uintptr_t>(src) - src_record->allocation->va();
+            const uintptr_t dst_offset =
+                reinterpret_cast<uintptr_t>(dst) - dst_record->allocation->va();
+            // The issuing stream still orders this copy: the source was written
+            // by the kernels published on it before this call.
+            auto& queue = stream_queue_locked(s, ss);
+            uka::amd::NativeFence dependency;
+            const uint64_t compute_epoch = queue.last_submitted();
+            if (compute_epoch) dependency = queue.published_fence(compute_epoch);
+            if (src_device == dst_device) {
+                auto fence = src_ctx.sdma->copy(*src_record->allocation, src_offset,
+                                                *dst_record->allocation, dst_offset,
+                                                bytes, dependency, kWaitTimeout);
+                ss.copy_dependency = fence;
+                src_ctx.sdma_latest = fence;
+                if (synchronous) {
+                    src_ctx.sdma->wait(fence, kWaitTimeout);
+                    ss.copy_dependency = uka::amd::NativeFence{};
+                }
+                return hipSuccess;
+            }
+            auto& slot = bounce_slot_locked(s, bytes);
+            if (slot.fence.value() && slot.device >= 0) {
+                auto& holder = device_context_locked(s, slot.device);
+                if (holder.sdma && !holder.sdma->complete(slot.fence)) {
+                    const double wait0 = perf_enabled() ? perf_now_ms() : 0.0;
+                    holder.sdma->wait(slot.fence, kWaitTimeout);
+                    if (perf_enabled()) perf().copy_slot_wait_ms += perf_now_ms() - wait0;
+                }
+            }
+            const auto first = src_ctx.sdma->copy(*src_record->allocation, src_offset,
+                                                  *slot.allocation, 0, bytes,
+                                                  dependency, kWaitTimeout);
+            // Record the slot as owned by the source timeline straight away: if
+            // the second half fails, the next D2H into this slot still waits for
+            // the read that is already in flight.
+            slot.fence = first;
+            slot.device = src_device;
+            const auto second = dst_ctx.sdma->copy(*slot.allocation, 0,
+                                                   *dst_record->allocation, dst_offset,
+                                                   bytes, first, kWaitTimeout);
+            slot.fence = second;
+            slot.device = dst_device;
+            src_ctx.sdma_latest = first;
+            dst_ctx.sdma_latest = second;
+            ss.copy_dependency = second;
+            if (perf_enabled()) {
+                ++perf().bounce_copies;
+                perf().bounce_bytes += bytes;
+            }
+            if (synchronous) {
+                dst_ctx.sdma->wait(second, kWaitTimeout);
+                ss.copy_dependency = uka::amd::NativeFence{};
+            }
+            return hipSuccess;
+        }
+
         // If SDMA is disabled for this direction but both endpoints are in the
         // issuing GPU VM, use a queue-ordered copy kernel rather than draining
         // the device for a CPU memcpy. This preserves asynchronous stream
         // semantics and, unlike the copy engine, consumes the payload through
         // the same coherent shader memory path as the model kernels.
-        if (dst_record && src_record &&
-            allocation_accessible(*dst_record, ss.device) &&
-            allocation_accessible(*src_record, ss.device)) {
+        if (dst_local && src_local) {
             const void* function = reinterpret_cast<const void*>(&uka_native_memcpy_kernel);
             void* dst_arg = dst;
             const void* src_arg = src;
@@ -783,9 +951,15 @@ hipError_t copy_memory_impl(State& s, void* dst, const void* src, size_t bytes,
         // Unregistered ordinary host memory cannot be addressed by KFD SDMA.
         // Keep the conservative CPU fallback for those cases, preserving full
         // ordering by draining both device timelines before touching memory.
+        const size_t kind_index = size_t(kind) < 5 ? size_t(kind) : 4;
+        if (perf_enabled()) ++perf().fallback_copies[kind_index];
         const double wait0 = perf_enabled() ? perf_now_ms() : 0.0;
         wait_idle_locked(s);
-        if (perf_enabled()) perf().copy_wait_ms += perf_now_ms() - wait0;
+        if (perf_enabled()) {
+            const double drained = perf_now_ms() - wait0;
+            perf().copy_wait_ms += drained;
+            perf().fallback_wait_ms[kind_index] += drained;
+        }
         std::byte* d = cpu_pointer_locked(s, dst);
         std::byte* sp = cpu_pointer_locked(s, src);
         if (dst_record && !d)
@@ -796,7 +970,11 @@ hipError_t copy_memory_impl(State& s, void* dst, const void* src, size_t bytes,
         if (!sp) sp = reinterpret_cast<std::byte*>(const_cast<void*>(src));
         const double cpu0 = perf_enabled() ? perf_now_ms() : 0.0;
         std::memcpy(d, sp, bytes);
-        if (perf_enabled()) perf().copy_cpu_ms += perf_now_ms() - cpu0;
+        if (perf_enabled()) {
+            const double copied = perf_now_ms() - cpu0;
+            perf().copy_cpu_ms += copied;
+            perf().fallback_cpu_ms[kind_index] += copied;
+        }
         return hipSuccess;
     } catch (const std::exception& e) {
         return fail_exception(hipErrorUnknown, "native memory copy", e);
@@ -1397,11 +1575,26 @@ void uka_native_perf_reset() {
     std::lock_guard lock(s.mutex);
     perf() = NativePerf{};
     uint64_t submitted = 0, ring = 0, slots = 0, waits = 0, wait_ns = 0;
+    uint64_t empty_submits = 0, exposed_idle_ns = 0;
+    uint64_t gpu_idle_ns = 0, gpu_busy_ns = 0, gpu_gaps = 0, gpu_stamp_errors = 0;
     const auto add_queue_stats = [&](NativeQueue& queue) {
         const auto q = queue.stats();
         submitted += q.submitted; ring += q.ring_waits; slots += q.slot_waits;
         waits += q.host_waits; wait_ns += q.host_wait_ns;
+        empty_submits += q.empty_submits; exposed_idle_ns += q.exposed_idle_ns;
+        gpu_idle_ns += q.gpu_idle_ns; gpu_busy_ns += q.gpu_busy_ns;
+        gpu_gaps += q.gpu_gaps; gpu_stamp_errors += q.gpu_stamp_errors;
     };
+    for (auto& ctx : s.devices) {
+        if (!ctx.queue) continue;
+        ctx.queue->reset_exposed_peak();
+        ctx.queue->reset_gpu_ts();
+        for (auto& queue : ctx.stream_queues)
+            if (queue) {
+                queue->reset_exposed_peak();
+                queue->reset_gpu_ts();
+            }
+    }
     for (auto& ctx : s.devices) {
         if (!ctx.queue) continue;
         add_queue_stats(*ctx.queue);
@@ -1413,6 +1606,12 @@ void uka_native_perf_reset() {
     perf().slot_waits0 = slots;
     perf().host_waits0 = waits;
     perf().host_wait_ns0 = wait_ns;
+    perf().empty_submits0 = empty_submits;
+    perf().exposed_idle_ns0 = exposed_idle_ns;
+    perf().gpu_idle_ns0 = gpu_idle_ns;
+    perf().gpu_busy_ns0 = gpu_busy_ns;
+    perf().gpu_gaps0 = gpu_gaps;
+    perf().gpu_stamp_errors0 = gpu_stamp_errors;
 }
 
 void uka_native_perf_dump(int generated_tokens) {
@@ -1421,10 +1620,17 @@ void uka_native_perf_dump(int generated_tokens) {
     std::lock_guard lock(s.mutex);
     uint64_t submits = 0, ring_waits = 0, slot_waits = 0, host_waits = 0, host_wait_ns = 0;
     uint64_t submitted = 0, ring = 0, slots = 0, waits = 0, wait_ns = 0;
+    uint64_t empty_submits = 0, exposed_idle_ns = 0, exposed_idle_max_ns = 0;
+    uint64_t gpu_idle_ns = 0, gpu_busy_ns = 0, gpu_gaps = 0, gpu_stamp_errors = 0;
     const auto add_queue_stats = [&](NativeQueue& queue) {
         const auto q = queue.stats();
         submitted += q.submitted; ring += q.ring_waits; slots += q.slot_waits;
         waits += q.host_waits; wait_ns += q.host_wait_ns;
+        empty_submits += q.empty_submits;
+        exposed_idle_ns += q.exposed_idle_ns;
+        exposed_idle_max_ns = std::max(exposed_idle_max_ns, q.exposed_idle_max_ns);
+        gpu_idle_ns += q.gpu_idle_ns; gpu_busy_ns += q.gpu_busy_ns;
+        gpu_gaps += q.gpu_gaps; gpu_stamp_errors += q.gpu_stamp_errors;
     };
     for (auto& ctx : s.devices) {
         if (!ctx.queue) continue;
@@ -1437,6 +1643,12 @@ void uka_native_perf_dump(int generated_tokens) {
     slot_waits = slots - perf().slot_waits0;
     host_waits = waits - perf().host_waits0;
     host_wait_ns = wait_ns - perf().host_wait_ns0;
+    empty_submits -= perf().empty_submits0;
+    exposed_idle_ns -= perf().exposed_idle_ns0;
+    gpu_idle_ns -= perf().gpu_idle_ns0;
+    gpu_busy_ns -= perf().gpu_busy_ns0;
+    gpu_gaps -= perf().gpu_gaps0;
+    gpu_stamp_errors -= perf().gpu_stamp_errors0;
     const uint64_t acquire_mem = perf().direct_kernels + perf().graph_pm4_nodes + perf().hcq_steps;
     const uint64_t release_mem = perf().direct_kernels + perf().graph_pm4_nodes + perf().hcq_batches;
     const uint64_t partial_flush = perf().direct_kernels + perf().graph_pm4_nodes +
@@ -1446,6 +1658,21 @@ void uka_native_perf_dump(int generated_tokens) {
         "ring_waits=%llu slot_waits=%llu\n",
         generated_tokens, (unsigned long long)submits, (unsigned long long)host_waits,
         host_wait_ns / 1e6, (unsigned long long)ring_waits, (unsigned long long)slot_waits);
+    std::fprintf(stderr,
+        "[native-perf] empty_doorbells=%llu exposed_idle_ms=%.3f "
+        "exposed_idle_max_ms=%.3f exposed_idle_per_token_ms=%.3f\n",
+        (unsigned long long)empty_submits, exposed_idle_ns / 1e6,
+        exposed_idle_max_ns / 1e6,
+        generated_tokens > 0 ? exposed_idle_ns / 1e6 / generated_tokens : 0.0);
+    // GPU-timestamp view of the same window. Summed over queues it is only a
+    // per-queue total: overlapping queues each count their own gaps, so it must
+    // not be read as GPU-wide idle. The per-queue lines below are authoritative.
+    std::fprintf(stderr,
+        "[native-perf] gpu_ts_idle_ms=%.3f gpu_ts_busy_ms=%.3f "
+        "gpu_ts_gaps=%llu gpu_ts_stamp_errors=%llu gpu_ts_idle_per_token_ms=%.3f\n",
+        gpu_idle_ns / 1e6, gpu_busy_ns / 1e6,
+        (unsigned long long)gpu_gaps, (unsigned long long)gpu_stamp_errors,
+        generated_tokens > 0 ? gpu_idle_ns / 1e6 / generated_tokens : 0.0);
     std::fprintf(stderr,
         "[native-perf] direct_kernels=%llu direct_submit_ms=%.3f graph_launches=%llu "
         "graph_nodes=%llu graph_pm4_nodes=%llu graph_pm4_submit_ms=%.3f graph_launch_ms=%.3f\n",
@@ -1475,6 +1702,24 @@ void uka_native_perf_dump(int generated_tokens) {
         perf().memset_wait_ms, perf().memset_cpu_ms,
         (unsigned long long)perf().write_values, perf().write_value_wait_ms);
     std::fprintf(stderr,
+        "[native-perf] peer_bounce_copies=%llu peer_bounce_bytes=%llu "
+        "peer_bounce_slot_wait_ms=%.3f\n",
+        (unsigned long long)perf().bounce_copies,
+        (unsigned long long)perf().bounce_bytes, perf().copy_slot_wait_ms);
+    std::fprintf(stderr,
+        "[native-perf] copy_fallback h2h=%llu/%.3f/%.3f h2d=%llu/%.3f/%.3f "
+        "d2h=%llu/%.3f/%.3f d2d=%llu/%.3f/%.3f other=%llu/%.3f/%.3f\n",
+        (unsigned long long)perf().fallback_copies[0], perf().fallback_wait_ms[0],
+        perf().fallback_cpu_ms[0],
+        (unsigned long long)perf().fallback_copies[1], perf().fallback_wait_ms[1],
+        perf().fallback_cpu_ms[1],
+        (unsigned long long)perf().fallback_copies[2], perf().fallback_wait_ms[2],
+        perf().fallback_cpu_ms[2],
+        (unsigned long long)perf().fallback_copies[3], perf().fallback_wait_ms[3],
+        perf().fallback_cpu_ms[3],
+        (unsigned long long)perf().fallback_copies[4], perf().fallback_wait_ms[4],
+        perf().fallback_cpu_ms[4]);
+    std::fprintf(stderr,
         "[native-perf] syncs stream=%llu event=%llu device=%llu event_queries=%llu "
         "pm4_acquire_mem=%llu pm4_release_mem=%llu cs_partial_flush=%llu "
         "gl2_inv=%llu gl2_wb=%llu gli_inv=%llu\n",
@@ -1488,11 +1733,17 @@ void uka_native_perf_dump(int generated_tokens) {
         const auto print_queue = [&](NativeQueue& queue) {
             const auto q = queue.stats();
             std::fprintf(stderr,
-                "[native-perf-queue] gpu=%u queue=%u submitted=%llu completed=%llu slot_waits=%llu ring_waits=%llu ib_replays=%llu ib_builds=%llu\n",
+                "[native-perf-queue] gpu=%u queue=%u submitted=%llu completed=%llu slot_waits=%llu ring_waits=%llu ib_replays=%llu ib_builds=%llu empty_doorbells=%llu exposed_idle_ms=%.3f gpu_ts_idle_ms=%.3f gpu_ts_idle_max_ms=%.3f gpu_ts_busy_ms=%.3f gpu_ts_gaps=%llu gpu_ts_stamp_errors=%llu gpu_clock_mhz=%.3f gpu_ts_stamp_entries=%llu\n",
                 q.gpu, q.queue, (unsigned long long)q.submitted,
                 (unsigned long long)q.completed, (unsigned long long)q.slot_waits,
                 (unsigned long long)q.ring_waits, (unsigned long long)q.ib_replays,
-                (unsigned long long)q.ib_builds);
+                (unsigned long long)q.ib_builds, (unsigned long long)q.empty_submits,
+                q.exposed_idle_ns / 1e6, q.gpu_idle_ns / 1e6,
+                q.gpu_idle_max_ns / 1e6, q.gpu_busy_ns / 1e6,
+                (unsigned long long)q.gpu_gaps,
+                (unsigned long long)q.gpu_stamp_errors,
+                double(q.gpu_clock_hz) / 1e6,
+                (unsigned long long)q.gpu_stamp_entries);
         };
         print_queue(*ctx.queue);
         for (auto& queue : ctx.stream_queues)
@@ -1922,7 +2173,7 @@ hipError_t hipStreamDestroy(hipStream_t stream) {
             if (it->second->queue_index >= 0)
                 wait_idle_queue(stream_queue_locked(s, *it->second));
             if (it->second->copy_dependency.value() && ctx.sdma)
-                ctx.sdma->wait(it->second->copy_dependency, kWaitTimeout);
+                wait_copy_dependency_locked(ctx, it->second->copy_dependency);
         }
     } catch (...) {
         return hipErrorUnknown;
@@ -1943,7 +2194,7 @@ hipError_t hipStreamSynchronize(hipStream_t stream) {
         wait_idle_queue(stream_queue_locked(s, ss));
         auto& ctx = device_context_locked(s, ss.device);
         if (ss.copy_dependency.value() && ctx.sdma)
-            ctx.sdma->wait(ss.copy_dependency, kWaitTimeout);
+            wait_copy_dependency_locked(ctx, ss.copy_dependency);
         return hipSuccess;
     } catch (const std::exception& e) {
         return fail_exception(hipErrorUnknown, "native stream synchronize", e);
@@ -2072,7 +2323,7 @@ hipError_t hipEventQuery(hipEvent_t event) {
     NativeQueue* queue = it->second->queue ? it->second->queue : ctx.queue.get();
     if (queue && queue->poll_completed() < it->second->fence) return hipErrorNotReady;
     if (it->second->sdma_token.value() && ctx.sdma &&
-        !ctx.sdma->complete(it->second->sdma_token))
+        !copy_dependency_ready_locked(ctx, it->second->sdma_token))
         return hipErrorNotReady;
     return hipSuccess;
 }
@@ -2091,7 +2342,7 @@ hipError_t hipEventSynchronize(hipEvent_t event) {
                 return fail(hipErrorNotInitialized, device_context_locked(s, it->second->device).init_error.c_str());
             auto& ctx = device_context_locked(s, it->second->device);
             if (it->second->sdma_token.value() && ctx.sdma)
-                ctx.sdma->wait(it->second->sdma_token, kWaitTimeout);
+                wait_copy_dependency_locked(ctx, it->second->sdma_token);
             NativeQueue* queue = it->second->queue ? it->second->queue : ctx.queue.get();
             if (it->second->fence && queue) queue->wait(it->second->fence, kWaitTimeout);
         }

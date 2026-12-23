@@ -3,6 +3,8 @@
 #include "uka/engine.hpp"
 #include "uka/env_flags.hpp"
 
+#include "engine_hcp.hpp"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>

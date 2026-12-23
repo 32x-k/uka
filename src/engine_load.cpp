@@ -382,6 +382,8 @@ bool UkaEngine::upload_exl3_tensor(const std::string& name, DeviceTensor& dst, s
             device += bytes;
         }
         if (load_hash_) load_hash_regions_.push_back({dst.ptr, m.packed_bytes(), true});
+        hcp_proofs_.push_back({m.rows, m.cols, m.bits_x2(), m.packed_bytes(),
+                               2u * (uint64_t(m.cols) + uint64_t(m.rows))});
         return true;
     }
     const void* data;
@@ -465,6 +467,11 @@ bool UkaEngine::upload_exl3_experts(int layer, int hot, int next_hot, std::strin
             exl3_low_rates_only_ &= m->cb == Exl3Codebook::MUL1 &&
                                     (m->bits_x2() == 4 || m->bits_x2() == 5);
             expert_bytes[id] += m->packed_bytes();
+            // Every routed-expert matrix is a trellis view of its own payload;
+            // proving them here is what lets the contract lane cover a
+            // checkpoint whose dense weights are still GGUF.
+            hcp_proofs_.push_back({m->rows, m->cols, m->bits_x2(), m->packed_bytes(),
+                                   2u * (uint64_t(m->cols) + uint64_t(m->rows))});
         }
     }
     if (count > 0) {
@@ -1963,6 +1970,37 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         hipSetDevice(rt_.primary().id);
         hipDeviceSynchronize();
         hash_loaded_weights();
+    }
+    // uka-hcp v3.3 contract lane (UKA_HCP=auto|dispatch|probe|off). It only
+    // re-keys the plan and validates the state transaction; it never changes
+    // arithmetic, and a fault disables it for the rest of the session.
+    {
+        const char* env = std::getenv("UKA_HCP");
+        bool ok = true;
+        const auto mode = nano::hcp::parse_mode(env ? std::string_view(env) : std::string_view("off"), ok);
+        if (!ok)
+            std::fprintf(stderr, "[uka-hcp] unknown UKA_HCP=%s; keeping off\n", env);
+        const auto& cfg = model_.config();
+        const auto packing = !exl3_dir_.empty() ? engine::hcp::Packing::Exl3
+                              : mix_            ? engine::hcp::Packing::Mad1Iqr
+                                                : engine::hcp::Packing::None;
+        hcp_ = std::make_shared<engine::hcp::Adapter>(
+            ok ? mode : nano::hcp::Mode::Off,
+            packing == engine::hcp::Packing::Exl3 ? engine::hcp::Model::Exl3Int8
+                                                  : engine::hcp::Model::MXFP4,
+            packing, cfg.block_count, cfg.embedding_length, cfg.expert_ffn_length,
+            kv_offload_ ? uint32_t(kvoff_layers_.size()) : 0u, uint64_t(max_seq_),
+            rt_.primary().id >= 0, rt_.has_helper());
+        // Prove every packed matrix uploaded above, then seal the layout. A
+        // single illegal view disables the lane instead of mis-accounting it.
+        for (size_t i = 0; i < hcp_proofs_.size(); ++i) {
+            const auto& p = hcp_proofs_[i];
+            hcp_->check_packed({p.rows, p.cols, p.rate, p.bytes, p.header}, int64_t(i) + 1,
+                               engine::hcp::Device::R9700);
+        }
+        hcp_->finish_layout();
+        if (mode != nano::hcp::Mode::Off || !ok)
+            std::fprintf(stderr, "[uka-hcp] %s\n", hcp_->summary().c_str());
     }
     std::fprintf(stderr, "[uka] Model ready (HIP Graphs: %s).\n", graphs_ready_ ? "ON" : "OFF");
     load_guard.release();

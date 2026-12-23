@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
@@ -31,6 +32,27 @@
 
 namespace uka::amd {
 namespace {
+// The shim owns the counter dump; the queue only keeps the exposed-stall
+// probe when the same switch is on. Reading the environment once keeps the
+// default path free of any extra branch in the doorbell.
+bool perf_enabled() {
+  static const bool enabled = [] {
+    const char *env = std::getenv("UKA_NATIVE_PERF");
+    return env && env[0] != '0';
+  }();
+  return enabled;
+}
+
+// GPU-timestamp probe. Off by default: it adds two command-processor packets to
+// every publication and calibrates the counter once per queue, which is fine
+// for a measurement run and wrong for serving. The host-observed stall probe
+// above cannot see the fence write or the host turnaround, so this is the only
+// way to put the idle gap on the GPU timeline.
+bool gpu_ts_enabled() {
+  const char *env = std::getenv("UKA_NATIVE_GPU_TS");
+  return env && env[0] != '0';
+}
+
 void check(bool ok, const char *op) {
   if (!ok)
     throw std::system_error(errno, std::generic_category(), op);
@@ -567,6 +589,27 @@ struct detail::FenceState {
 NativeFence::NativeFence(std::shared_ptr<detail::FenceState> storage, uint32_t value)
     : state(std::move(storage)), generation(value) {}
 
+bool NativeFence::ready() const {
+  if (!state)
+    return true;
+  if (state->word() < generation)
+    return false;
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  return true;
+}
+
+bool NativeFence::wait(std::chrono::milliseconds timeout) const {
+  if (!state)
+    return true;
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (!ready()) {
+    if (std::chrono::steady_clock::now() >= deadline)
+      return false;
+    std::this_thread::yield();
+  }
+  return true;
+}
+
 DeviceStats NativeDevice::stats() const {
   return {impl->live_allocations.load(std::memory_order_relaxed),
           impl->live_bytes.load(std::memory_order_relaxed),
@@ -760,9 +803,35 @@ struct NativeQueue::Impl {
   uint64_t write = 0, completed = 0, next_fence = 0, submitted_count = 0,
       ring_wait_count = 0, slot_wait_count = 0, host_wait_count = 0,
       host_wait_ns = 0;
+  // Exposed stall: a doorbell published while the queue was already drained
+  // means the GPU had nothing to execute at that instant. The measured gap
+  // starts at the last completion this thread observed, so it undercounts the
+  // real idle window by the polling delay; the count of such doorbells is
+  // exact. Both are only maintained when UKA_NATIVE_PERF is on.
+  uint64_t empty_submit_count = 0, exposed_idle_ns = 0, exposed_idle_max_ns = 0;
+  std::chrono::steady_clock::time_point last_complete_at{};
+  bool completion_seen = false;
+  // The fence generation of the last publication. Drain is "this generation
+  // has retired", not "the publication count equals the fence word".
+  uint64_t last_published_fence = 0;
+  // GPU-timestamp probe, see gpu_ts_enabled(). One entry per publication, each
+  // holding the GPU clock at the publication's first packet and the clock just
+  // before its completion fence. Entries are committed at the doorbell and read
+  // back when their fence retires, in publication order.
+  const bool gpu_ts = gpu_ts_enabled();
+  std::unique_ptr<Memory> stamps;
+  std::vector<uint64_t> stamp_fence;
+  size_t stamp_entries = 0;
+  uint64_t stamp_write = 0, stamp_read = 0;
+  bool stamp_have_prev = false, stamp_calibrating = false;
+  uint64_t stamp_prev_end = 0, stamp_clock_hz = 0;
+  double stamp_ticks_per_ns = 0.0;
+  uint64_t gpu_idle_ticks = 0, gpu_idle_max_ticks = 0, gpu_busy_ticks = 0;
+  uint64_t gpu_gaps = 0, gpu_stamp_errors = 0;
   size_t acquire_cursor = 0, retire_cursor = 0, in_use_slots = 0;
   bool batch_open = false;
   size_t batch_slot = 0, batch_count = 0, batch_kernarg_used = 0;
+  uint64_t batch_stamp_index = SIZE_MAX;
   uint64_t batch_last_fence = 0;
   uint32_t *batch_end = nullptr;
   static constexpr uint32_t indirect_dwords = 4;
@@ -862,6 +931,7 @@ struct NativeQueue::Impl {
     doorbell.emplace(device->kfd.fd, args.doorbell_offset);
     doorbell_mmap_offset = args.doorbell_offset;
     doorbell_offset = args.doorbell_offset % 8192;
+    if (gpu_ts) calibrate_gpu_clock();
   }
   volatile uint32_t &read_pointer() const {
     return *reinterpret_cast<volatile uint32_t *>(timeline->control.va + 128);
@@ -870,10 +940,156 @@ struct NativeQueue::Impl {
     return *reinterpret_cast<volatile uint64_t *>(timeline->control.va + 56);
   }
   uint64_t fence_address() const { return timeline->address(); }
+  // RELEASE_MEM with DATA_SEL(3) writes the 64-bit GPU clock where the
+  // completion fence would write its value. It is the form the kernel driver
+  // and Mesa use for timestamps; COPY_DATA with SRC_SEL(5) did not land on
+  // either installed ASIC (see docs/internal/uka-reaudit-gpu-ts-dispatch-jp-*.md).
+  static constexpr size_t stamp_dwords = 10;
+  std::array<uint32_t, stamp_dwords> stamp_packet(uint64_t address) const {
+    return abi::clock_release_packet(abi::pm4(device->info.arch), address);
+  }
+  // `index` is the monotonic publication counter; only the low bits select the
+  // entry. Wrapping here and not at the call sites is deliberate: the ring and
+  // the stamp table wrap at different points, and mixing the two turned into a
+  // write past the end of the table once the counter passed `stamp_entries`.
+  uint64_t stamp_address(uint64_t index, size_t half) const {
+    return stamps->va + (index % stamp_entries) * 16 + half * 8;
+  }
+  void allocate_stamps() {
+    if (stamps) return;
+    // One entry per publication the command ring can hold, plus a margin for
+    // the lag between the device read pointer and the fence word.
+    stamp_entries = size_t(ring_dwords / publication_dwords) + 8;
+    stamps = std::make_unique<Memory>(device, stamp_entries * 16,
+                                      host_domain(*device), false, queue->id);
+    stamp_fence.assign(stamp_entries, 0);
+    std::memset(stamps->cpu().data(), 0, stamps->size());
+  }
+  // Reserves the entry for the next publication. SIZE_MAX means this
+  // publication goes out without stamps, which can only happen when the host
+  // is more than a full ring ahead of the fence word.
+  uint64_t stamp_reserve() {
+    if (!gpu_ts || stamp_calibrating || !stamps) return SIZE_MAX;
+    if (stamp_write - stamp_read >= stamp_entries) {
+      update_completed();
+      if (stamp_write - stamp_read >= stamp_entries) return SIZE_MAX;
+    }
+    return stamp_write;
+  }
+  void stamp_commit(uint64_t index, uint64_t fence) {
+    if (index == SIZE_MAX || index != stamp_write) return;
+    stamp_fence[index % stamp_entries] = fence;
+    ++stamp_write;
+  }
+  // Converts retired stamps into idle and busy time. Called with `completed`
+  // already advanced, in publication order, so entry n is only read after its
+  // fence is visible; the GPU writes both stamps before that fence.
+  void read_stamps() {
+    if (!stamps) return;
+    const auto *words =
+        reinterpret_cast<const volatile uint64_t *>(stamps->cpu().data());
+    while (stamp_read != stamp_write) {
+      const size_t index = stamp_read % stamp_entries;
+      if (stamp_fence[index] > completed) break;
+      const uint64_t start = words[index * 2], end = words[index * 2 + 1];
+      ++stamp_read;
+      if (!start || !end || end < start) {
+        ++gpu_stamp_errors;
+        continue;
+      }
+      if (stamp_have_prev) {
+        const uint64_t gap =
+            start > stamp_prev_end ? start - stamp_prev_end : 0;
+        gpu_idle_ticks += gap;
+        if (gap > gpu_idle_max_ticks) gpu_idle_max_ticks = gap;
+        ++gpu_gaps;
+      }
+      stamp_prev_end = end;
+      stamp_have_prev = true;
+      gpu_busy_ticks += end - start;
+    }
+  }
+  // One publication whose only packet is a clock write, used by the probe and
+  // by the rate calibration. The stamp machinery is bypassed.
+  uint64_t publish_clock_probe() {
+    allocate_stamps();
+    const uint64_t index = stamp_write;
+    const uint64_t address = stamp_address(index, 1);
+    const auto packet = stamp_packet(address);
+    const auto timeout = std::chrono::milliseconds(5000);
+    const bool previous = stamp_calibrating;
+    stamp_calibrating = true;
+    uint64_t fence = 0;
+    try {
+      fence = submit_control(packet, timeout);
+      wait_until(fence, std::chrono::steady_clock::now() + timeout);
+    } catch (...) {
+      stamp_calibrating = previous;
+      throw;
+    }
+    stamp_calibrating = previous;
+    return *reinterpret_cast<const volatile uint64_t *>(stamps->cpu().data() +
+                                                        (index % stamp_entries) * 16 + 8);
+  }
+  // The counter rate comes from one ~50 ms window on the GPU timeline. The
+  // host clock brackets each probe, so the window is measured rather than
+  // assumed: sleep_for(50ms) overshoots, and an assumed window would bias every
+  // idle figure by the same amount. The bracket is closed when the fence
+  // retires, which is a poll interval (<=100 us) after the GPU executed the
+  // write; that lateness is the same for both probes and cancels. A warm-up
+  // probe runs first because the very first publication into an empty queue
+  // pays page faults that would otherwise land inside the first bracket and
+  // shorten the measured window by percent.
+  void calibrate_gpu_clock() {
+    allocate_stamps();
+    using Clock = std::chrono::steady_clock;
+    (void)publish_clock_probe();
+    const auto bracket = [this] {
+      const uint64_t value = publish_clock_probe();
+      return std::pair{value, Clock::now()};
+    };
+    const auto [first, first_at] = bracket();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const auto [second, second_at] = bracket();
+    const auto window_ns = uint64_t(std::chrono::duration_cast<
+        std::chrono::nanoseconds>(second_at - first_at).count());
+    if (second <= first || window_ns == 0) {
+      std::fprintf(stderr,
+                   "[native-gpu-ts] gpu=%u queue=%u clock write did not "
+                   "advance (first=%llu second=%llu); idle stamps disabled\n",
+                   device->info.gpu, queue->id, (unsigned long long)first,
+                   (unsigned long long)second);
+      stamps.reset();
+      stamp_fence.clear();
+      stamp_entries = 0;
+      return;
+    }
+    stamp_clock_hz = uint64_t((second - first) / double(window_ns) * 1e9);
+    stamp_ticks_per_ns = double(second - first) / double(window_ns);
+    stamp_prev_end = second;
+    stamp_have_prev = true;
+    // The probes are not part of the measured window.
+    stamp_read = stamp_write = 0;
+    submitted_count = 0;
+    empty_submit_count = 0;
+    exposed_idle_ns = 0;
+    exposed_idle_max_ns = 0;
+    completion_seen = false;
+    last_published_fence = next_fence;
+    std::fprintf(stderr,
+                 "[native-gpu-ts] gpu=%u queue=%u clock=%.3f MHz "
+                 "kind=release window_ms=%.3f\n",
+                 device->info.gpu, queue->id,
+                 double(stamp_clock_hz) / 1e6, double(window_ns) / 1e6);
+  }
   void update_completed() {
     const uint32_t observed = timeline->word();
     if (observed > completed) {
       completed = observed;
+      if (perf_enabled()) {
+        last_complete_at = std::chrono::steady_clock::now();
+        completion_seen = true;
+      }
       std::atomic_thread_fence(std::memory_order_seq_cst);
       // Slots are acquired in FIFO circular order and the queue retires in
       // submission order, so only the contiguous completed prefix needs
@@ -893,6 +1109,7 @@ struct NativeQueue::Impl {
       }
       device->log(Action::complete, fence_address(), observed, queue->id,
                   completed);
+      read_stamps();
     }
   }
   size_t slots_in_use() const {
@@ -984,8 +1201,26 @@ struct NativeQueue::Impl {
     for (uint32_t i = 1; i < count; ++i)
       write_ring_dword(position, 0xffff1002u);
   }
-  void publish_indirect(uint64_t ib_va, uint32_t ib_dwords,
+  void publish_indirect(uint64_t ib_va, uint32_t ib_dwords, uint64_t fence,
+                        uint64_t stamp_index,
                         std::chrono::steady_clock::time_point deadline) {
+    if (perf_enabled() || gpu_ts) {
+      // The queue is drained when the last published fence generation has
+      // retired. The GPU is then idle from that point until this doorbell,
+      // which is the window a GPU-originated launch could remove and a
+      // host-only change cannot.
+      update_completed();
+      if (last_published_fence && completed >= last_published_fence) {
+        ++empty_submit_count;
+        if (perf_enabled() && completion_seen) {
+          const auto idle = uint64_t(std::chrono::duration_cast<
+              std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
+                                        last_complete_at).count());
+          exposed_idle_ns += idle;
+          if (idle > exposed_idle_max_ns) exposed_idle_max_ns = idle;
+        }
+      }
+    }
     wait_ring_space(deadline);
     std::array<uint32_t, 512> publication;
     size_t words = 0;
@@ -1010,11 +1245,15 @@ struct NativeQueue::Impl {
     std::atomic_thread_fence(std::memory_order_seq_cst);
     doorbell->ring(write);
     ++submitted_count;
+    last_published_fence = fence;
+    stamp_commit(stamp_index, fence);
     device->log(Action::submit, ring->va, write, queue->id, completed);
   }
-  void publish(size_t slot, uint32_t ib_dwords,
+  void publish(size_t slot, uint32_t ib_dwords, uint64_t fence,
+               uint64_t stamp_index,
                std::chrono::steady_clock::time_point deadline) {
-    publish_indirect(slots[slot].ib->va, ib_dwords, deadline);
+    publish_indirect(slots[slot].ib->va, ib_dwords, fence, stamp_index,
+                     deadline);
   }
   CodeEntry &code_for(const KernelImage &kernel) {
     if (!kernel.image)
@@ -1074,17 +1313,25 @@ struct NativeQueue::Impl {
     const auto signal = abi::completion_signal_packet(
         submission_pm4(device->info.arch, experiments.cache_mode),
         fence_address(), uint32_t(batch_last_fence));
+    const bool stamping = batch_stamp_index != SIZE_MAX;
     const size_t used = size_t(batch_end - begin);
-    if (used + signal.size() > batch_memory->size() / sizeof(uint32_t))
+    const size_t capacity = batch_memory->size() / sizeof(uint32_t);
+    if (used + (stamping ? stamp_dwords : 0) + signal.size() > capacity)
       throw std::logic_error("batched indirect buffer overflow");
+    if (stamping) {
+      const auto stamp = stamp_packet(stamp_address(batch_stamp_index, 1));
+      batch_end = std::copy(stamp.begin(), stamp.end(), batch_end);
+    }
     batch_end = std::copy(signal.begin(), signal.end(), batch_end);
-    publish(batch_slot, uint32_t(batch_end - begin), deadline);
+    publish(batch_slot, uint32_t(batch_end - begin), batch_last_fence,
+            batch_stamp_index, deadline);
     slots[batch_slot].retirement = batch_last_fence;
     batch_open = false;
     batch_end = nullptr;
     batch_count = 0;
     batch_kernarg_used = 0;
     batch_last_fence = 0;
+    batch_stamp_index = SIZE_MAX;
   }
 
   void append_batch(const KernelImage &kernel, std::span<const std::byte> arguments,
@@ -1096,6 +1343,10 @@ struct NativeQueue::Impl {
     const size_t completion_dwords = abi::completion_signal_packet(
                                          pm4_traits, 0, 0)
                                          .size();
+    // Room a publication needs after its last dispatch: the end stamp and the
+    // completion fence.
+    const size_t tail_dwords =
+        completion_dwords + (gpu_ts ? stamp_dwords : 0);
     for (;;) {
       if (batch_open) {
         auto *begin = reinterpret_cast<uint32_t *>(slots[batch_slot].ib->va);
@@ -1105,7 +1356,7 @@ struct NativeQueue::Impl {
             hcq::align_kernarg(batch_kernarg_used, kernel.kernarg_alignment);
         const size_t execution_dwords = 48;
         const bool fits = batch_count < batch_kernel_limit &&
-            used + execution_dwords + completion_dwords <= capacity &&
+            used + execution_dwords + tail_dwords <= capacity &&
             kernarg_offset + arguments.size() <= slots[batch_slot].kernarg->size();
         if (fits) break;
         flush_batch(deadline);
@@ -1118,6 +1369,11 @@ struct NativeQueue::Impl {
         batch_count = 0;
         batch_kernarg_used = 0;
         batch_last_fence = 0;
+        batch_stamp_index = stamp_reserve();
+        if (batch_stamp_index != SIZE_MAX) {
+          const auto stamp = stamp_packet(stamp_address(batch_stamp_index, 0));
+          batch_end = std::copy(stamp.begin(), stamp.end(), batch_end);
+        }
       }
     }
     const size_t kernarg_offset =
@@ -1217,6 +1473,8 @@ struct NativeQueue::Impl {
     }
     flush_batch(deadline);
     const size_t slot = acquire_slot(fence, deadline);
+    const uint64_t stamp_index = stamp_reserve();
+    const size_t stamping = stamp_index != SIZE_MAX ? stamp_dwords : 0;
     bool published = false;
     try {
       auto *kernarg = reinterpret_cast<std::byte *>(slots[slot].kernarg->va);
@@ -1231,9 +1489,12 @@ struct NativeQueue::Impl {
       const abi::ComputeDispatch dispatch_spec{
           entry_point, slots[slot].kernarg->va, 0, kernel.rsrc1, kernel.rsrc2,
           kernel.rsrc3, lds_bytes, groups, threads};
-      const auto empty_packet = abi::dispatch_packet(
-          pm4_traits, dispatch_spec, fence_address(), uint32_t(fence));
-      const size_t payload_dwords = dependency_dwords + empty_packet.size();
+      const auto execution =
+          abi::dispatch_execution_packet(pm4_traits, dispatch_spec);
+      const auto signal = abi::completion_signal_packet(
+          pm4_traits, fence_address(), uint32_t(fence));
+      const size_t payload_dwords = stamping + dependency_dwords +
+                                    execution.size() + stamping + signal.size();
       const size_t dispatch_offset = uses_dispatch_ptr
           ? ((payload_dwords * sizeof(uint32_t)) + 63u) & ~size_t(63u)
           : size_t(0);
@@ -1241,13 +1502,16 @@ struct NativeQueue::Impl {
         throw std::runtime_error("dispatch record does not fit indirect buffer");
       const uint64_t dispatch_record =
           uses_dispatch_ptr ? slots[slot].ib->va + dispatch_offset : 0;
-      auto packet = abi::dispatch_packet(
+      auto packet = abi::dispatch_execution_packet(
           pm4_traits,
           {entry_point, slots[slot].kernarg->va, dispatch_record, kernel.rsrc1,
-           kernel.rsrc2, kernel.rsrc3, lds_bytes, groups, threads},
-          fence_address(), uint32_t(fence));
+           kernel.rsrc2, kernel.rsrc3, lds_bytes, groups, threads});
       auto *commands = reinterpret_cast<uint32_t *>(slots[slot].ib->va);
       auto *end = commands;
+      if (stamping) {
+        const auto stamp = stamp_packet(stamp_address(stamp_index, 0));
+        end = std::copy(stamp.begin(), stamp.end(), end);
+      }
       if (dependency) {
         end = std::copy(wait.begin(), wait.end(), end);
         slots[slot].dependency = dependency;
@@ -1255,6 +1519,11 @@ struct NativeQueue::Impl {
                     queue->id, completed);
       }
       end = std::copy(packet.begin(), packet.end(), end);
+      if (stamping) {
+        const auto stamp = stamp_packet(stamp_address(stamp_index, 1));
+        end = std::copy(stamp.begin(), stamp.end(), end);
+      }
+      end = std::copy(signal.begin(), signal.end(), end);
       if (uses_dispatch_ptr)
         write_hsa_dispatch_record(
             reinterpret_cast<std::byte *>(slots[slot].ib->va) + dispatch_offset,
@@ -1263,7 +1532,7 @@ struct NativeQueue::Impl {
                            Action::dispatch, entry_point, fence, completed,
                            {slots[slot].kernarg->va, fence_address(), groups,
                             threads});
-      publish(slot, uint32_t(end - commands), deadline);
+      publish(slot, uint32_t(end - commands), fence, stamp_index, deadline);
       published = true;
       next_fence = fence;
       return fence;
@@ -1291,25 +1560,38 @@ struct NativeQueue::Impl {
     flush_batch(deadline);
     const uint64_t fence = next_fence + 1;
     const size_t slot = acquire_slot(fence, deadline);
+    const uint64_t stamp_index = stamp_reserve();
+    const size_t stamping = stamp_index != SIZE_MAX ? stamp_dwords : 0;
     bool published = false;
     try {
       auto packet = abi::signal_packet(abi::pm4(device->info.arch),
                                        fence_address(), uint32_t(fence));
+      std::array<uint32_t, 7> wait{};
+      const size_t wait_dwords = dependency ? wait.size() : 0;
+      const size_t total_dwords = stamping + wait_dwords + prefix.size() +
+                                  stamping + packet.size();
+      if (total_dwords > size_t(1024))
+        throw std::invalid_argument("control packet exceeds indirect buffer");
       auto *commands = reinterpret_cast<uint32_t *>(slots[slot].ib->va);
       auto *end = commands;
+      if (stamping) {
+        const auto stamp = stamp_packet(stamp_address(stamp_index, 0));
+        end = std::copy(stamp.begin(), stamp.end(), end);
+      }
       if (dependency) {
-        const auto wait = abi::wait_memory_packet(dependency->address(), dependency_value);
+        wait = abi::wait_memory_packet(dependency->address(), dependency_value);
         end = std::copy(wait.begin(), wait.end(), end);
         slots[slot].dependency = dependency;
         device->log(Action::wait_fence, dependency->address(), dependency_value,
                     queue->id, completed);
       }
-      if (prefix.size() > size_t(1024) ||
-          prefix.size() + size_t(end - commands) + packet.size() > size_t(1024))
-        throw std::invalid_argument("control packet exceeds indirect buffer");
       end = std::copy(prefix.begin(), prefix.end(), end);
+      if (stamping) {
+        const auto stamp = stamp_packet(stamp_address(stamp_index, 1));
+        end = std::copy(stamp.begin(), stamp.end(), end);
+      }
       end = std::copy(packet.begin(), packet.end(), end);
-      publish(slot, uint32_t(end - commands), deadline);
+      publish(slot, uint32_t(end - commands), fence, stamp_index, deadline);
       published = true;
       next_fence = fence;
       return fence;
@@ -1327,6 +1609,11 @@ struct NativeQueue::Impl {
     return submit_control({}, timeout);
   }
   QueueStats snapshot() const {
+    const auto to_ns = [this](uint64_t ticks) {
+      return stamp_ticks_per_ns > 0
+                 ? uint64_t(double(ticks) / stamp_ticks_per_ns)
+                 : uint64_t(0);
+    };
     return {write,
             submitted_count,
             completed,
@@ -1343,7 +1630,17 @@ struct NativeQueue::Impl {
             host_wait_count,
             host_wait_ns,
             ib_replays,
-            ib_builds};
+            ib_builds,
+            empty_submit_count,
+            exposed_idle_ns,
+            exposed_idle_max_ns,
+            to_ns(gpu_idle_ticks),
+            to_ns(gpu_idle_max_ticks),
+            to_ns(gpu_busy_ticks),
+            gpu_gaps,
+            gpu_stamp_errors,
+            stamp_clock_hz,
+            stamp_entries};
   }
 };
 
@@ -1442,6 +1739,22 @@ QueueStats NativeQueue::stats() const {
   impl->update_completed();
   return impl->snapshot();
 }
+void NativeQueue::reset_exposed_peak() { impl->exposed_idle_max_ns = 0; }
+void NativeQueue::reset_gpu_ts() {
+  // Only the accumulators restart: the stamp table and its monotonic counter
+  // keep running, so a window that starts between a publication's start and end
+  // stamp cannot make the next gap look like idle from before the window. The
+  // previous end stamp is dropped instead, because the gap that spans the reset
+  // is the host's own window boundary, not a queue idle.
+  impl->gpu_idle_ticks = 0;
+  impl->gpu_idle_max_ticks = 0;
+  impl->gpu_busy_ticks = 0;
+  impl->gpu_gaps = 0;
+  impl->gpu_stamp_errors = 0;
+  impl->stamp_have_prev = false;
+}
+uint64_t NativeQueue::probe_gpu_clock() { return impl->publish_clock_probe(); }
+uint64_t NativeQueue::probe_gpu_clock_hz() const { return impl->stamp_clock_hz; }
 RingProbeView NativeQueue::probe_ring() const {
   RingProbeView view;
   view.ring_va = impl->ring->va;
@@ -1664,8 +1977,14 @@ NativeFence NativeSdmaQueue::copy(const NativeAllocation &source,
 bool NativeSdmaQueue::complete(const NativeFence &fence) {
   if (!fence.state)
     return true;
+  if (fence.state != impl->timeline)
+    return fence.ready();
   impl->retire();
   return impl->completed >= fence.value();
+}
+
+bool NativeSdmaQueue::owns(const NativeFence &fence) const {
+  return fence.state && fence.state == impl->timeline;
 }
 
 void NativeSdmaQueue::wait(const NativeFence &fence,
@@ -1886,7 +2205,7 @@ uint64_t NativeHcqChain::replay(std::span<const HcqReplayStep> updates,
            queue.fence_address(), replay_groups[step], spec.threads});
     }
     queue.publish_indirect(slot.ib->va, uint32_t(impl->image.dword_count()),
-                           deadline);
+                           fence, SIZE_MAX, deadline);
     impl->generations.publish(slot_index, generation, fence);
     published = true;
     queue.next_fence = fence;

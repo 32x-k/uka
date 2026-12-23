@@ -40,6 +40,16 @@ constexpr std::array<uint32_t, 10> signal_packet(Pm4 arch, uint64_t va,
           0,
           0};
 }
+// RELEASE_MEM with DATA_SEL(3): instead of the two host data dwords the packet
+// writes the 64-bit GPU clock counter to `va`. The shape and the address
+// fields are the completion-fence ones, so the only difference from
+// signal_packet() is the payload selector; a wrong selector can therefore
+// only change the value that lands in the caller's own buffer.
+constexpr std::array<uint32_t, 10> clock_release_packet(Pm4 arch, uint64_t va) {
+  auto packet = signal_packet(arch, va, 0);
+  packet[4] = 3u << 29;
+  return packet;
+}
 using Dimensions = std::array<uint32_t, 3>;
 
 struct ComputeDispatch {

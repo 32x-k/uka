@@ -187,6 +187,15 @@ struct Costs {
   // charged at its full M*A*L length for the same reason: a second copy of it
   // measured inside noise, so no part of it is on the critical path.
   //
+  // Those copies are off the critical path because they are asynchronous, not
+  // because they are cheap. While the shim lowered a cross-device exchange to a
+  // host memcpy behind a drain of both devices, each copy cost 0.16 ms of
+  // drained time, four copies a layer and 112 a token, and dispatch ran 35%
+  // behind the host route it replaces. The shim now bounces them through a
+  // shared GTT surface: 28 560 copies of a 256-token answer with zero drains,
+  // and the same run is 2.9-6.5% ahead of the host route. The coefficients
+  // below are unchanged - the event wait they charge was never the drain.
+  //
   // Rows of a verify block that route to the same expert do not share a job, so
   // 29% of the (row, expert) pairs of a four-row block repeat a tile read. After
   // the depth policy settles on one draft a four-row block is 4 of 151 rounds,

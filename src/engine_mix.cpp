@@ -811,6 +811,11 @@ bool UkaEngine::upload_mix_tensor(const std::string& name, DeviceTensor& dst, st
             (head || (!prefill_wmma_.int8 && (name.ends_with("attn_qkv.weight") ||
                 name.ends_with("attn_gate.weight") || name.ends_with("ffn_down_shexp.weight"))));
         pack_matrix(reader, *e, layout, packed.data(), 8, g4);
+        // Only the tiled MAD1 layout is a legal IQR view; group i8 keeps its
+        // own row layout and is not claimed by the contract.
+        if (!g4 && layout.matrix.bits != 8 && std::string_view(enc.scheme) == "mix.mad1")
+            hcp_proofs_.push_back({int64_t(e->rows), int64_t(e->cols), int(layout.matrix.bits),
+                                   uint64_t(reader.plane_span(e->index, 0).size()), 0});
         void* dev = nullptr;
         if (!upload_bytes(packed.data(), packed.size(), dev, vram_allocs_, err)) return false;
         mix_->projections.push_back({{device_matrix(reader, *e, layout, static_cast<const uint8_t*>(dev)), g4},
@@ -844,6 +849,10 @@ bool UkaEngine::upload_mix_experts(int layer, std::string& err) {
             layouts[i] = layout_matrix(reader, *entry, bytes);
             if (!layouts[i].matrix.rotated) throw MixError("MIX1 routed experts require fwht128");
         }
+        for (size_t i = 0; i < count; ++i)
+            hcp_proofs_.push_back({int64_t(entries[i]->rows), int64_t(entries[i]->cols),
+                                   int(layouts[i].matrix.bits),
+                                   uint64_t(reader.plane_span(entries[i]->index, 0).size()), 0});
         std::vector<uint8_t> packed(bytes);
         std::array<std::exception_ptr, 8> failures{};
         std::atomic<size_t> next{0};
@@ -949,6 +958,9 @@ bool UkaEngine::prefill_mix(const std::vector<int32_t>& tokens, int32_t& next, s
             : boundary_prefill_chunk_rows(cur_pos_, int(remaining), kMixPrefillRows, boundaries, kMixPrefillRows);
         chunk.assign(tokens.begin() + off, tokens.begin() + off + count);
         off += count;
+        // The MIX1 prompt is executed through the verify batch, so the chunk is
+        // the prefill shape the contract has to key.
+        hcp_observe_prefill(int(count), cur_pos_);
         if (!verify_tokens_batch(chunk, unused, err, true, off == tokens.size())) return false;
         if (dflash2_.is_loaded() &&
             !dflash2_.commit_context(v_dflash_cap_, int(count), cur_pos_ - int(count), rt_.primary_stream(), err))

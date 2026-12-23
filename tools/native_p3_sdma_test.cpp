@@ -35,6 +35,14 @@ static_assert(sdma::nop() == 0 && sdma::nop(8) == 0x00070000);
 static_assert(wait_memory_packet(fence_address, 7) ==
               std::array{0xc0053c00u, 0x15u, 0xabcdef00u, 0x23456789u, 7u,
                          0xffffffffu, 4u});
+// GPU clock write: the completion-fence packet with DATA_SEL(3), so the only
+// difference from signal_packet() is the payload selector and the write can
+// only land in the caller's own buffer.
+static_assert(clock_release_packet(pm4(120001), fence_address) ==
+              std::array{0xc0001000u, 0u, 0xc0064900u,
+                         pm4(120001).release_event, 0x60000000u, 0xabcdef00u,
+                         0x23456789u, 0u, 0u, 0u});
+static_assert(clock_release_packet(pm4(120001), fence_address)[4] == 3u << 29);
 
 void require(bool condition, const char *message) {
   if (!condition)

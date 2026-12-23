@@ -9,6 +9,13 @@
 #include <memory>
 #include <sys/stat.h>
 
+#ifdef UKA_NATIVE_PROCESS
+// The native backend's perf dump covers the whole process unless the runner
+// marks where the decode starts, and a whole-process dump cannot separate a
+// per-token idle from the weight load that precedes it. main.cpp does this.
+extern "C" void uka_native_perf_reset();
+#endif
+
 struct Model : PrefillDevice {
   std::string pattern;
   std::array<Conv4, 32> history;
@@ -832,6 +839,9 @@ static int exl3_generate(const std::string &dir, int count,
       int next = model.prefill(ids);
       auto prefill = elapsed(begin);
       std::vector<int> out{next};
+#ifdef UKA_NATIVE_PROCESS
+      uka_native_perf_reset();
+#endif
       auto decoding = Clock::now();
       // UKA_ITL records the per-token interval of the decode, which a mean
       // decode_tps hides: a step that commits four rows is one interval but
@@ -1221,6 +1231,9 @@ int main(int argc, char **argv) try {
       int next = model.prefill_prompt(ids, serial);
       auto prefill = elapsed(begin);
       std::vector<int> out{next};
+#ifdef UKA_NATIVE_PROCESS
+      uka_native_perf_reset();
+#endif
       auto decoding = Clock::now();
       // UKA_ITL records the per-token interval of the decode, which a mean
       // decode_tps hides: a step that commits four rows is one interval but

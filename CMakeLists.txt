@@ -667,6 +667,23 @@ endforeach()
 add_custom_target(uka-r2-hsaco ALL DEPENDS ${UKA_R2_HSACO_FILES})
 add_dependencies(uka-native-hip-interop-probe uka-r2-hsaco)
 
+# GPU-timestamp validation: the exposed-stall counter must see an idle window
+# the host inserts on purpose, on both the single-kernel and the batched
+# publication path. The host clock cannot see it (it polls the fence word), so
+# this is the check that the GPU-clock path is really measuring the GPU.
+add_executable(uka-native-gpu-ts-probe
+    tools/native_gpu_ts_probe.cpp
+    src/runtime/amd/native.cpp src/runtime/amd/hsaco.cpp)
+target_include_directories(uka-native-gpu-ts-probe PRIVATE src/runtime/amd include)
+target_compile_options(uka-native-gpu-ts-probe PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(uka-native-gpu-ts-probe PRIVATE OpenSSL::Crypto ${UKA_P4_LLVM_LIBRARY})
+add_dependencies(uka-native-gpu-ts-probe uka-r2-hsaco)
+uka_add_test(uka-native-gpu-ts gpu-smoke uka-native-gpu-ts-probe
+    --hsaco-dir "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(uka-native-gpu-ts PROPERTIES
+    SKIP_RETURN_CODE 77
+    ENVIRONMENT "TMPDIR=${CMAKE_BINARY_DIR}/ctest-work/uka-native-gpu-ts;PYTHONDONTWRITEBYTECODE=1;UKA_NATIVE_GPU_TS=1")
+
 add_executable(uka-ple-ng8-test src/ple_ng8_test.cpp src/checkpoint_disk.cpp)
 target_include_directories(uka-ple-ng8-test PRIVATE include)
 target_compile_options(uka-ple-ng8-test PRIVATE -Wall -Wextra -Werror)
@@ -1075,6 +1092,13 @@ target_link_libraries(uka-glimmer-hcp-test PRIVATE uka_glimmer_graph)
 target_compile_options(uka-glimmer-hcp-test PRIVATE -O2 -Wall -Wextra -Werror
     -fno-fast-math -ffp-contract=off)
 uka_add_test(uka-glimmer-hcp cpu-fast uka-glimmer-hcp-test)
+
+# The engine-side contracts are header-only and host-only, so this lane needs
+# no card: it pins S5/S7/S8/S10 for the EXL3 and MIX1 decode paths.
+add_executable(uka-engine-hcp-test src/engine_hcp_test.cpp)
+target_compile_options(uka-engine-hcp-test PRIVATE -O2 -Wall -Wextra -Werror
+    -fno-fast-math -ffp-contract=off)
+uka_add_test(uka-engine-hcp cpu-fast uka-engine-hcp-test)
 
 add_executable(uka-glimmer-loader-test src/glimmer/glimmer_loader_test.cpp)
 target_link_libraries(uka-glimmer-loader-test PRIVATE uka_glimmer_graph)
