@@ -21,10 +21,15 @@ inline std::optional<Mode> resolve_mode(std::optional<std::string_view> cli,
 }
 
 enum class Workload { Unsupported, Plain, Mtp, Prefill };
+// A decode step is one row; a Verify block is two rows (one draft) or four (three
+// drafts). Both block widths are the MTP workload and each gets its own profile,
+// because the depth policy settles on one draft for English and on none for
+// Japanese, and a profile recorded for a four-row block does not describe a
+// two-row one.
 constexpr Workload workload(int rows) {
   if (rows == 1)
     return Workload::Plain;
-  if (rows == 4)
+  if (rows == 2 || rows == 4)
     return Workload::Mtp;
   return rows >= 8 ? Workload::Prefill : Workload::Unsupported;
 }

@@ -853,7 +853,7 @@ static int exl3_generate(const std::string &dir, int count,
         if (d > 0)
           model.verify(out, repeat || fixed, count - int(out.size()));
         else
-          model.plain_step(out);
+          model.plain_step(out, count - int(out.size()), repeat || fixed);
         if (want_itl) {
           auto now = Clock::now();
           const double ms =
@@ -892,7 +892,7 @@ static int exl3_generate(const std::string &dir, int count,
       }
       std::cout << " visible_tokens=" << (end - out.begin())
                 << " finish=" << (end == out.end() ? "length" : "eos");
-      if (hcp_mode != hcp::Mode::Off)
+      if (hcp_mode != hcp::Mode::Off || model.hcp_prompt_done)
         std::cout << " hcp=" << model.hcp_status();
       std::cout << "\n"
                 << t.decode(std::span(out.begin(), end), true) << "\nids=";

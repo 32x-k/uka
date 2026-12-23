@@ -901,6 +901,10 @@ add_executable(uka-nano-hcp-plan-test src/nano/hcp_plan_test.cpp)
 target_compile_options(uka-nano-hcp-plan-test PRIVATE -Wall -Wextra -Werror -fno-fast-math)
 uka_add_test(uka-nano-hcp-plan-test cpu-fast uka-nano-hcp-plan-test)
 
+add_executable(uka-nano-hcp-foundation-test src/nano/hcp_foundation_test.cpp)
+target_compile_options(uka-nano-hcp-foundation-test PRIVATE -Wall -Wextra -Werror -fno-fast-math)
+uka_add_test(uka-nano-hcp-foundation-test cpu-fast uka-nano-hcp-foundation-test)
+
 # R1/U1: cost-based plan specialization (quantization, context, placement,
 # directional link cost) and U4: control-loop suspension/occupancy shaping.
 # Both are host-only and carry no model or GPU dependency.
@@ -911,6 +915,12 @@ uka_add_test(uka-nano-hcp-specialize-test cpu-fast uka-nano-hcp-specialize-test)
 # R1: dynamic descriptor slot planning and the immutable/partial/dynamic reuse
 # contract. Host-only, so the boundary, non-collision and overflow fallback can
 # be checked without a GPU.
+# U1/S2: typed executable subplans. Selection, the fail-closed validation gate
+# and the determinism of both are host-only, so they are checked without a GPU.
+add_executable(uka-nano-hcp-exec-test src/nano/hcp_exec_test.cpp)
+target_compile_options(uka-nano-hcp-exec-test PRIVATE -Wall -Wextra -Werror -fno-fast-math)
+uka_add_test(uka-nano-hcp-exec-test cpu-fast uka-nano-hcp-exec-test)
+
 add_executable(uka-nano-desc-slots-test src/nano/descriptor_slots_test.cpp)
 target_compile_options(uka-nano-desc-slots-test PRIVATE -Wall -Wextra -Werror -fno-fast-math)
 uka_add_test(uka-nano-desc-slots-test cpu-fast uka-nano-desc-slots-test)
@@ -918,6 +928,10 @@ uka_add_test(uka-nano-desc-slots-test cpu-fast uka-nano-desc-slots-test)
 add_executable(uka-nano-hcp-control-test src/nano/hcp_control_test.cpp)
 target_compile_options(uka-nano-hcp-control-test PRIVATE -Wall -Wextra -Werror -fno-fast-math)
 uka_add_test(uka-nano-hcp-control-test cpu-fast uka-nano-hcp-control-test)
+
+add_executable(uka-nano-hcp-v33-test src/nano/hcp_v33_test.cpp)
+target_compile_options(uka-nano-hcp-v33-test PRIVATE -Wall -Wextra -Werror -fno-fast-math)
+uka_add_test(uka-nano-hcp-v33-test cpu-fast uka-nano-hcp-v33-test)
 
 # MTP depth: the probe schedule and the depth each measured round selects. The
 # policy is host-only and takes its numbers from the caller, so the choice can
@@ -1033,7 +1047,8 @@ add_library(uka_glimmer_graph STATIC
     src/glimmer/glimmer_tokenizer.cpp
     src/glimmer/glimmer_chat.cpp)
 target_link_libraries(uka_glimmer_graph PUBLIC uka_glimmer)
-target_include_directories(uka_glimmer_graph PUBLIC include)
+target_include_directories(uka_glimmer_graph PUBLIC include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/nano)
 target_compile_features(uka_glimmer_graph PUBLIC cxx_std_23)
 target_compile_options(uka_glimmer_graph PRIVATE -O3 -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off)
 
@@ -1054,6 +1069,12 @@ target_link_libraries(uka-glimmer-speculative-test PRIVATE uka_glimmer_graph)
 target_compile_options(uka-glimmer-speculative-test PRIVATE -O2 -Wall -Wextra -Werror
     -fno-fast-math -ffp-contract=off)
 uka_add_test(uka-glimmer-speculative cpu-fast uka-glimmer-speculative-test)
+
+add_executable(uka-glimmer-hcp-test src/glimmer/glimmer_hcp_test.cpp)
+target_link_libraries(uka-glimmer-hcp-test PRIVATE uka_glimmer_graph)
+target_compile_options(uka-glimmer-hcp-test PRIVATE -O2 -Wall -Wextra -Werror
+    -fno-fast-math -ffp-contract=off)
+uka_add_test(uka-glimmer-hcp cpu-fast uka-glimmer-hcp-test)
 
 add_executable(uka-glimmer-loader-test src/glimmer/glimmer_loader_test.cpp)
 target_link_libraries(uka-glimmer-loader-test PRIVATE uka_glimmer_graph)

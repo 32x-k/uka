@@ -187,7 +187,10 @@ static void tuning() {
   CHECK(resolve_mode("dispatch", "off") == Mode::Dispatch);
   CHECK(!resolve_mode("", "dispatch") && !resolve_mode(nullopt, "bad"));
 
-  CHECK(workload(1) == Workload::Plain && workload(4) == Workload::Mtp);
+  // A two-row block is a Verify block too: the depth policy settles on one
+  // draft for English, so the shape it actually runs must have a profile.
+  CHECK(workload(1) == Workload::Plain && workload(2) == Workload::Mtp);
+  CHECK(workload(4) == Workload::Mtp && workload(3) == Workload::Unsupported);
   CHECK(workload(8) == Workload::Prefill && workload(512) == Workload::Prefill);
   std::array<Abba, 10> samples;
   samples.fill({104, 99, 101, 106});
@@ -197,9 +200,13 @@ static void tuning() {
   };
   for (int rows : {-1, 0, 1, 2, 3, 4, 5, 7, 8, 16}) {
     profile.rows = rows;
-    CHECK(choose().mode ==
-          (rows == 1 || rows == 4 || rows >= 8 ? Mode::Dispatch : Mode::Off));
+    CHECK(choose().mode == (rows == 1 || rows == 2 || rows == 4 || rows >= 8
+                                ? Mode::Dispatch
+                                : Mode::Off));
   }
+  // A profile recorded for a four-row block says nothing about a two-row one.
+  profile.rows = 2;
+  CHECK(select_mode(Mode::Auto, 4, true, profile).mode == Mode::Off);
   profile.rows = 4;
   CHECK(choose().p_value == 2.0 / 1024);
   CHECK(select_mode(Mode::Auto, 1, true, profile).mode == Mode::Off);

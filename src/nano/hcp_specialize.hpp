@@ -124,6 +124,13 @@ struct LayerDemand {
   uint32_t experts = 0;
   uint32_t active_experts = 0;
   uint64_t activation_bytes = 0;
+  // Asymmetric placement: `split` says this layer runs on both cards at once
+  // (the four-row block mirrors every routed expert on the 8060S and gives it
+  // the jobs the placement rule sends there), and `replica_bytes` is the copy
+  // the second card holds for it. Both are zero for the decode placement, where
+  // the 8060S carries the cold experts only and a layer runs on one card.
+  bool split = false;
+  uint64_t replica_bytes = 0;
 };
 
 struct Costs {
@@ -229,6 +236,7 @@ enum class RejectReason : uint8_t {
   FeatureUnsupported,
   InvalidPlan,
   NoCriticalPathGain,
+  ContextOutOfRange,
   NoCandidate
 };
 
@@ -242,6 +250,7 @@ constexpr std::string_view describe(RejectReason reason) {
   case RejectReason::FeatureUnsupported: return "feature-unsupported";
   case RejectReason::InvalidPlan: return "invalid-plan";
   case RejectReason::NoCriticalPathGain: return "no-critical-path-gain";
+  case RejectReason::ContextOutOfRange: return "context-out-of-range";
   case RejectReason::NoCandidate: return "no-candidate";
   }
   return "unknown";
@@ -263,6 +272,10 @@ struct Estimate {
   uint64_t vram[3] = {};
   uint64_t host_bytes = 0;
   uint64_t comm_bytes = 0;
+  // Bytes the split placement keeps resident on the second card. They are part
+  // of vram[] and are repeated here so a caller can see what the mirror costs
+  // without subtracting two layouts.
+  uint64_t replica_bytes = 0;
   bool finite = true;
 };
 
@@ -270,7 +283,13 @@ struct Request {
   Model model = Model::Exl3Int8;
   Workload workload = Workload::Plain;
   int rows = 1;
+  // `ctx` is the context the cost model prices; `ctx_capacity` is the context
+  // the runtime reserved and allocated. They are separate because the KV
+  // reservation decides what is feasible (the validity signature) while the
+  // sequence actually read decides the per-step cost (the performance key). A
+  // plan built for the reserved capacity stays valid as the sequence grows.
   uint32_t ctx = 8192;
+  uint32_t ctx_capacity = 0; // 0: same as ctx
   uint32_t output = 256;
   uint32_t mtp_depth = 0;
   double acceptance = 0;
@@ -304,10 +323,13 @@ struct Candidate {
 struct Signature {
   Model model = Model::MXFP4;
   QuantFormat quant = QuantFormat::Mxfp4;
-  uint32_t arch_bits = 0;
+  // Ordered, not ORed: swapping which card is the primary is a different
+  // placement even when the same two architectures are present.
+  std::array<uint32_t, 3> arch{};
+  uint32_t plan_abi = 1;
   PlanPhase phase = PlanPhase::Decode;
   uint32_t rows = 0;
-  uint32_t ctx_class = 0;
+  uint32_t ctx_class = 0; // class of the reserved capacity
   uint32_t layers = 0;
   uint64_t residency = 0;
   bool operator==(const Signature &) const = default;
@@ -317,6 +339,7 @@ struct PerfKey {
   Signature validity{};
   uint32_t link_class = 0;
   uint32_t load_class = 0;
+  uint32_t ctx_active_class = 0; // class of the sequence actually decoded
   bool operator==(const PerfKey &) const = default;
 };
 
@@ -376,9 +399,11 @@ inline uint32_t link_class(const Request &request) {
         lowest = std::min(lowest, request.links[a][b].bandwidth_gbps);
   if (lowest == std::numeric_limits<double>::max())
     return 0;
-  // 8 buckets of 32 GB/s, saturating; enough to notice a link change without
-  // re-keying on every measurement noise sample.
-  return std::min<uint32_t>(7, uint32_t(lowest / 32.0));
+  // 4 GB/s buckets, saturating at 65535. The OCuLink pair measures 7.5 GB/s
+  // and an XGMI pair an order of magnitude more, so 32 GB/s buckets put both
+  // the measured fabric and the next one down in the same class and hid a real
+  // link change; 4 GB/s separates them and still absorbs measurement noise.
+  return std::min<uint32_t>(65535, uint32_t(std::lround(lowest / 4.0)));
 }
 
 inline double link_bytes_per_ns(const LinkProfile &link, double staging) {
@@ -420,10 +445,13 @@ struct LayerCost {
   double comm_wait_ns = 0;
 };
 
-inline LayerCost layer_cost(const Request &request, const QuantProfile &quant,
-                            size_t index, Device device, Device cold,
-                            PlanPhase phase, uint32_t features = NoFeature) {
-  const auto &demand = request.layers[index];
+// One layer on one card, with `job_share` of its (row, expert) jobs. A single
+// card runs all of them; the split placement gives each card a share and the
+// layer finishes when the slower share does.
+inline LayerCost layer_cost_of(const Request &request, const QuantProfile &quant,
+                               const LayerDemand &demand, Device device,
+                               Device cold, PlanPhase phase, uint32_t features,
+                               double job_share) {
   const auto &profile = request.devices[size_t(device)];
   LayerCost cost;
   const double bandwidth = profile.bandwidth_gbps;
@@ -448,13 +476,15 @@ inline LayerCost layer_cost(const Request &request, const QuantProfile &quant,
   }
   const double bytes = double(resident) * weight_streams +
                        double(cost.state_bytes) * state_multiplier +
-                       double(demand.activation_bytes) * state_multiplier;
+                       double(demand.activation_bytes) * state_multiplier *
+                           job_share;
   cost.compute_ns =
       request.costs.launch_ns +
       (bandwidth > 0 ? bytes / (bandwidth * efficiency)
                      : std::numeric_limits<double>::infinity());
   if (!prefill && demand.active_experts)
-    cost.compute_ns += demand.active_experts * request.costs.expert_ns;
+    cost.compute_ns +=
+        double(demand.active_experts) * job_share * request.costs.expert_ns;
 
   if (cold_bytes) {
     const auto &link = request.links[size_t(device)][size_t(cold)];
@@ -499,6 +529,13 @@ inline LayerCost layer_cost(const Request &request, const QuantProfile &quant,
   // transfer is a communication wait on the critical path, not hidden work.
   cost.comm_wait_ns = cost.transfer_ns;
   return cost;
+}
+
+inline LayerCost layer_cost(const Request &request, const QuantProfile &quant,
+                            size_t index, Device device, Device cold,
+                            PlanPhase phase, uint32_t features = NoFeature) {
+  return layer_cost_of(request, quant, request.layers[index], device, cold,
+                       phase, features, 1.0);
 }
 
 inline uint32_t devices_used(const std::vector<Device> &layers) {
@@ -558,8 +595,60 @@ inline Estimate estimate(const Request &request, const std::vector<Device> &laye
   double overlap_credit = 0;
   for (size_t i = 0; i < layers.size(); ++i) {
     const Device device = layers[i];
-    const auto cost = layer_cost(request, quant, i, device, cold[i], phase,
-                                 features);
+    const auto &demand = request.layers[i];
+    // The split placement runs one layer on both cards at once. It is only
+    // modelled when the layer says so and the peer has a compute device; every
+    // other layer is the single-card cost it always was.
+    Device peer = Device::Host;
+    if (demand.split && demand.replica_bytes && device != Device::Host) {
+      peer = device == Device::R9700 ? Device::Igpu : Device::R9700;
+      // Only a layout that actually places the cold set on the peer is the
+      // split placement; a single-card layout keeps its single-card cost even
+      // when the shape could be split.
+      if (request.devices[size_t(peer)].arch == 0 || cold[i] != peer)
+        peer = Device::Host;
+    }
+    const double workspace =
+        double(quant.workspace_per_row) * double(request.rows);
+    LayerCost cost;
+    uint64_t vram_here = 0, vram_peer = 0;
+    if (peer != Device::Host) {
+      // The primary keeps its hot set; the peer holds a full copy and takes
+      // the jobs the placement rule sends there. Each card runs half of the
+      // (row, expert) jobs, so the layer ends with the slower half, the host
+      // submits both batches, and the peer's output has to come back before
+      // the next layer's dense half can consume it.
+      LayerDemand hot = demand;
+      hot.weight_bytes = std::min(demand.hot_bytes, demand.weight_bytes);
+      hot.hot_bytes = hot.weight_bytes;
+      LayerDemand full = demand;
+      full.hot_bytes = demand.weight_bytes;
+      const auto a = layer_cost_of(request, quant, hot, device, device, phase,
+                                   features, 0.5);
+      const auto b = layer_cost_of(request, quant, full, peer, peer, phase,
+                                   features, 0.5);
+      cost.compute_ns = std::max(a.compute_ns, b.compute_ns);
+      cost.gpu_exposed_stall_ns =
+          std::max(a.gpu_exposed_stall_ns, b.gpu_exposed_stall_ns);
+      cost.cpu_build_ns = a.cpu_build_ns + b.cpu_build_ns;
+      cost.overlap_ns = a.overlap_ns + b.overlap_ns;
+      cost.resident_bytes = a.resident_bytes;
+      cost.state_bytes = a.state_bytes;
+      vram_here = a.resident_bytes + a.state_bytes + uint64_t(workspace);
+      vram_peer = b.resident_bytes + b.state_bytes + uint64_t(workspace);
+      const auto &link = request.links[size_t(peer)][size_t(device)];
+      const double link_bw =
+          link_bytes_per_ns(link, request.costs.host_stage_efficiency);
+      cost.comm_wait_ns =
+          link.latency_ns + request.costs.sync_ns +
+          (link_bw > 0 ? double(demand.activation_bytes) / link_bw
+                       : std::numeric_limits<double>::infinity());
+      total.replica_bytes += b.resident_bytes;
+    } else {
+      cost = layer_cost(request, quant, i, device, cold[i], phase, features);
+      vram_here =
+          cost.resident_bytes + cost.state_bytes + uint64_t(workspace);
+    }
     double start = ready[size_t(device)];
     if (i && device != previous) {
       // The previous layer's output has to cross the link before this layer can
@@ -595,8 +684,9 @@ inline Estimate estimate(const Request &request, const std::vector<Device> &laye
     finish = start + span;
     ready[size_t(device)] = finish;
     previous = device;
-    total.vram[size_t(device)] += cost.resident_bytes + cost.state_bytes +
-                                  quant.workspace_per_row * uint64_t(request.rows);
+    total.vram[size_t(device)] += vram_here;
+    if (peer != Device::Host)
+      total.vram[size_t(peer)] += vram_peer;
     total.comm_bytes += cost.transfer_bytes;
     if (cold[i] == Device::Host && cost.transfer_bytes)
       total.host_bytes += cost.transfer_bytes;
@@ -644,13 +734,33 @@ inline ExecutionPlan to_plan(const Request &request,
   plan.rows = request.rows;
   plan.recovery = Recovery::Stop;
   plan.steps.reserve(layers.size());
+  // A split layer is two steps on two devices that both wait for the previous
+  // layer and are both waited on by the next one: the plan states the real
+  // dependency, not a linearised stand-in for it.
+  std::vector<size_t> last;
   for (size_t i = 0; i < layers.size(); ++i) {
-    Step step{request.layers[i].layer, layers[i], int(layers[i]), {}};
-    if (i)
-      step.waits.push_back(i - 1);
+    const auto &demand = request.layers[i];
+    Step step{demand.layer, layers[i], int(layers[i]), last};
     if (cold[i] == Device::Host)
       plan.recovery = Recovery::RestoreHost;
     plan.steps.push_back(std::move(step));
+    std::vector<size_t> done{plan.steps.size() - 1};
+    // A layer whose cold set sits on the other card runs a second half there,
+    // whether that half is the mirrored copy of a four-row block or the cold
+    // experts the placement already put on the 8060S. The next layer consumes
+    // both halves, so the plan states the dual dependency instead of a
+    // linearised stand-in for it.
+    if (layers[i] != Device::Host && cold[i] != layers[i] &&
+        cold[i] != Device::Host) {
+      const Device peer = cold[i];
+      if (request.devices[size_t(peer)].arch != 0) {
+        Step second{demand.layer, peer, int(peer), last};
+        second.waits.push_back(plan.steps.size() - 1);
+        plan.steps.push_back(std::move(second));
+        done.push_back(plan.steps.size() - 1);
+      }
+    }
+    last = std::move(done);
   }
   return plan;
 }
@@ -751,17 +861,30 @@ inline PlanSelection specialize_plan(const Request &request) {
     result.failure = RejectReason::UnsupportedModel;
     return result;
   }
+  // The reserved capacity is what the KV cache was allocated for; a request
+  // whose active context exceeds it, or whose capacity the class table cannot
+  // express, is refused rather than rounded into a class that would let the
+  // plan look feasible for an allocation that does not exist.
+  const uint32_t capacity = request.ctx_capacity ? request.ctx_capacity
+                                                 : request.ctx;
+  if (request.ctx > capacity || capacity > 131072) {
+    result.failure = RejectReason::ContextOutOfRange;
+    return result;
+  }
 
   const auto quant = quant_profile(quant_of(request.model));
   result.signature.model = request.model;
   result.signature.quant = quant.format;
-  result.signature.arch_bits = request.devices[0].arch | request.devices[1].arch;
+  for (size_t d = 0; d < 3; ++d)
+    result.signature.arch[d] = request.devices[d].arch;
+  result.signature.plan_abi = 1;
   result.signature.phase = plan_phase(request.workload);
   result.signature.rows = uint32_t(request.rows);
-  result.signature.ctx_class = impl::ctx_class(request.ctx);
+  result.signature.ctx_class = impl::ctx_class(capacity);
   result.signature.layers = uint32_t(request.layers.size());
   result.key.validity = result.signature;
   result.key.link_class = impl::link_class(request);
+  result.key.ctx_active_class = impl::ctx_class(request.ctx);
 
   static constexpr std::array<uint32_t, 11> feature_sets{
       NoFeature,     AsyncPipeline,    DevicePublish,

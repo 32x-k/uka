@@ -516,6 +516,111 @@ void new_candidates_follow_the_measurement() {
       CHECK(candidate.rejection == RejectReason::FeatureUnsupported);
 }
 
+// The four-row block really runs one layer on both cards. The plan says so with
+// two steps and the cost says so with the slower half, the mirrored bytes and
+// the return path the next layer waits on.
+void split_placement_runs_both_cards() {
+  auto split = request(Workload::Mtp);
+  split.rows = 4;
+  // The primary holds the hot half plus the driver reserve; the 60-layer shape
+  // is a synthetic model, so it gets the reserve the real one leaves for the
+  // allocator rather than the default 1.5 GiB that tips it over by 20 MiB.
+  split.reserve_bytes = 512ull << 20;
+  size_t mirrored = 0;
+  for (auto &demand : split.layers)
+    if (demand.layer == Layer::Moe && demand.hot_bytes < demand.weight_bytes) {
+      demand.split = true;
+      demand.replica_bytes = demand.weight_bytes;
+      ++mirrored;
+    }
+  CHECK(mirrored > 0);
+  const auto selection = specialize_plan(split);
+  CHECK(selection.ok);
+  const auto *hot = find(selection, "hot-cold", NoFeature);
+  CHECK(hot != nullptr);
+  CHECK(!hot->rejection);
+  // Every split layer is two steps, and the second one waits on the first.
+  CHECK(hot->plan.steps.size() == layer_count + mirrored);
+  size_t paired = 0;
+  for (size_t s = 1; s < hot->plan.steps.size(); ++s) {
+    const auto &step = hot->plan.steps[s];
+    const auto &prev = hot->plan.steps[s - 1];
+    if (step.device == Device::Igpu && prev.device == Device::R9700 &&
+        step.layer == Layer::Moe && step.waits.size() == prev.waits.size() + 1)
+      ++paired;
+  }
+  CHECK(paired == mirrored);
+  // The mirror is resident on the second card and is accounted for.
+  CHECK(hot->est.replica_bytes == mirrored * split.layers[1].weight_bytes);
+  CHECK(hot->est.vram[1] > 0);
+  // The next layer waits for both halves, not just the one that happened last.
+  for (size_t s = 0; s + 1 < hot->plan.steps.size(); ++s) {
+    const auto &next = hot->plan.steps[s + 1];
+    if (next.device == Device::Igpu && next.layer == Layer::Moe)
+      continue; // the peer half itself
+    CHECK(next.waits.size() <= 2);
+  }
+  // Without the mirror the same layout is still two steps per routed layer -
+  // the cold half runs on the 8060S either way - but nothing is duplicated and
+  // the peer holds no copy.
+  auto single = request(Workload::Mtp);
+  single.rows = 4;
+  single.reserve_bytes = split.reserve_bytes;
+  const auto plain = specialize_plan(single);
+  const auto *one = find(plain, "hot-cold", NoFeature);
+  CHECK(one != nullptr && !one->rejection);
+  size_t cold_layers = 0;
+  for (const auto &demand : single.layers)
+    cold_layers += demand.experts && demand.hot_bytes < demand.weight_bytes;
+  CHECK(cold_layers == mirrored);
+  CHECK(one->plan.steps.size() == layer_count + cold_layers);
+  CHECK(one->est.replica_bytes == 0);
+  CHECK(one->est.vram[1] == 0);
+  CHECK(hot->est.vram[1] > 0);
+}
+
+// A plan is valid for the KV reservation that was allocated. Asking it to cover
+// a longer sequence than that is refused instead of rounded into an allocation
+// that does not exist.
+void context_capacity_bounds_the_plan() {
+  auto r = request(Workload::Plain, Model::Exl3Int8, 8192);
+  r.ctx_capacity = 8192;
+  CHECK(specialize_plan(r).ok);
+  // Zero means "the reservation is the context", which is the load-time case.
+  r.ctx_capacity = 0;
+  CHECK(specialize_plan(r).ok);
+  // A sequence longer than the reservation is not a plan.
+  r.ctx_capacity = 2048;
+  const auto over = specialize_plan(r);
+  CHECK(!over.ok);
+  CHECK(over.failure == RejectReason::ContextOutOfRange);
+  CHECK(over.selected() == nullptr);
+  // A reservation beyond what a KV pool is ever allocated for is refused too.
+  r.ctx = 200000;
+  r.ctx_capacity = 200000;
+  CHECK(specialize_plan(r).failure == RejectReason::ContextOutOfRange);
+}
+
+// The two cards are not interchangeable, so the device order is part of the
+// signature rather than a set: the same pair swapped is a different plan.
+void arch_order_is_part_of_the_signature() {
+  auto r = request(Workload::Plain);
+  const auto base = specialize_plan(r);
+  CHECK(base.ok);
+  CHECK(base.signature.arch[0] == 120001);
+  CHECK(base.signature.arch[1] == 110501);
+  auto swapped = r;
+  swapped.devices[0] = r.devices[1];
+  swapped.devices[1] = r.devices[0];
+  const auto other = specialize_plan(swapped);
+  CHECK(other.ok);
+  CHECK(!(other.signature == base.signature));
+  // The same order and the same everything is the same signature.
+  const auto again = specialize_plan(r);
+  CHECK(again.signature == base.signature);
+  CHECK(again.key.validity == base.key.validity);
+}
+
 void critical_path_separates_cpu_from_gpu() {
   auto r = request(Workload::Plain, Model::Exl3Int8, 8192);
   const auto selection = specialize_plan(r);
@@ -576,6 +681,9 @@ int main() {
   energy_term();
   host_staging_sets_recovery();
   new_candidates_follow_the_measurement();
+  split_placement_runs_both_cards();
+  context_capacity_bounds_the_plan();
+  arch_order_is_part_of_the_signature();
   critical_path_separates_cpu_from_gpu();
   verify_depth_pays_for_its_drafts();
   verify_depth_matches_the_measurement();

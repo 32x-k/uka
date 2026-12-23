@@ -8,6 +8,8 @@
 #include "uka/glimmer_speculative_gpu.hpp"
 #include "uka/glimmer_tokenizer.hpp"
 
+#include "glimmer_hcp.hpp"
+
 #include <hip/hip_runtime.h>
 
 #include <arpa/inet.h>
@@ -21,6 +23,7 @@
 #include <cctype>
 #include <cerrno>
 #include <functional>
+#include <memory>
 #include <span>
 #include <chrono>
 #include <cstdio>
@@ -37,6 +40,19 @@ namespace {
 volatile sig_atomic_t g_stopping = 0;
 
 void handle_signal(int) { g_stopping = 1; }
+
+bool gpu_arch_present(const char* arch) {
+    int count = 0;
+    if (hipGetDeviceCount(&count) != hipSuccess) return false;
+    for (int index = 0; index < count; ++index) {
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, index) == hipSuccess &&
+            std::strstr(prop.gcnArchName, arch) != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
 
 // ---------------------------------------------------------------------------
 // HTTP
@@ -650,6 +666,7 @@ struct Server {
     bool have_drafter = false;
     int64_t chunk = 0;
     int64_t capacity = 0;
+    hcp::Adapter hcp_adapter;
 };
 
 int32_t argmax(const float* values, int64_t count) {
@@ -676,6 +693,9 @@ bool prefill_plain(Server& server, std::span<const int32_t> prompt, std::vector<
                           out_logits, error)) {
             return false;
         }
+        server.hcp_adapter.observe({hcp::specialize::PlanPhase::Prefill,
+                                    static_cast<uint32_t>(rows),
+                                    static_cast<uint32_t>(position + rows)});
         position += rows;
     }
     return true;
@@ -698,6 +718,8 @@ bool generate_plain(Server& server, std::span<const int32_t> prompt, int64_t max
         if (!gpu::forward_decode(*server.model, *server.cache, next, position, logits, error)) {
             return false;
         }
+        server.hcp_adapter.observe({hcp::specialize::PlanPhase::Decode, 1,
+                                    static_cast<uint32_t>(position + 1)});
         ++position;
         next = argmax(logits.data(), server.config.vocab);
     }
@@ -715,13 +737,20 @@ bool generate_speculative(Server& server, std::span<const int32_t> prompt, int64
                                      server.drafter_config);
     SpeculativeResult result;
     const std::vector<int32_t> eos{200001, 200008};
+    std::unique_ptr<hcp::TxTarget> tx_target;
+    SpecTarget* spec_target = &target;
+    if (server.hcp_adapter.active()) {
+        tx_target = std::make_unique<hcp::TxTarget>(target, server.hcp_adapter, server.config, 0,
+                                                    server.capacity);
+        spec_target = tx_target.get();
+    }
     bool ok = false;
     if (server.options.adaptive_draft) {
         AdaptiveDraftWidth policy;
-        ok = speculative_greedy_adaptive(target, spec_drafter, prompt, max_new, policy, eos,
+        ok = speculative_greedy_adaptive(*spec_target, spec_drafter, prompt, max_new, policy, eos,
                                          result, error, on_token);
     } else {
-        ok = speculative_greedy(target, spec_drafter, prompt, max_new,
+        ok = speculative_greedy(*spec_target, spec_drafter, prompt, max_new,
                                 server.options.draft_width, eos, result, error, on_token);
     }
     if (!ok) return false;
@@ -957,12 +986,34 @@ int run_glimmer_server(const GlimmerServerOptions& options) {
         std::printf("error: cannot select HIP device %d\n", options.device);
         return 1;
     }
+    const char* hcp_env = std::getenv("UKA_GLIMMER_HCP");
+    const auto hcp_mode = nano::hcp::resolve_mode(
+        options.hcp.empty() ? std::nullopt : std::optional<std::string_view>(options.hcp),
+        hcp_env ? std::optional<std::string_view>(hcp_env) : std::nullopt);
+    if (!hcp_mode) {
+        std::printf("error: --hcp must be off, probe, dispatch or auto\n");
+        return 2;
+    }
+    const bool r9700_present = gpu_arch_present("gfx1201");
+    const bool igpu_present = gpu_arch_present("gfx1151");
+    server.capacity = options.max_seq;
+    server.hcp_adapter = hcp::Adapter(*hcp_mode, server.config, r9700_present, igpu_present,
+                                      static_cast<uint64_t>(server.capacity));
+    server.hcp_adapter.validate_weights(server.weights,
+                                        r9700_present ? hcp::Device::R9700
+                                                      : hcp::Device::Igpu);
+    if (*hcp_mode != nano::hcp::Mode::Off) {
+        std::printf("hcp: %s (%llu matrices, %.2f GiB packed)\n",
+                    server.hcp_adapter.status().c_str(),
+                    static_cast<unsigned long long>(server.hcp_adapter.matrices()),
+                    static_cast<double>(server.hcp_adapter.payload_bytes()) /
+                        (1024.0 * 1024.0 * 1024.0));
+    }
     server.model = gpu::create_model(server.weights, error);
     if (server.model == nullptr) {
         std::printf("error: %s\n", error.c_str());
         return 1;
     }
-    server.capacity = options.max_seq;
     server.cache = gpu::create_cache(server.config, server.capacity, error);
     if (server.cache == nullptr) {
         std::printf("error: %s\n", error.c_str());
@@ -1058,6 +1109,9 @@ int run_glimmer_server(const GlimmerServerOptions& options) {
     if (server.drafter != nullptr) gpu::destroy_drafter(server.drafter);
     if (server.cache != nullptr) gpu::destroy_cache(server.cache);
     if (server.model != nullptr) gpu::destroy_model(server.model);
+    if (*hcp_mode != nano::hcp::Mode::Off) {
+        std::printf("hcp: %s\n", server.hcp_adapter.summary().c_str());
+    }
     std::printf("server stopped\n");
     return 0;
 }

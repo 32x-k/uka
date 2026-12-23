@@ -19,10 +19,13 @@
 #include "uka/glimmer_speculative_gpu.hpp"
 #include "uka/glimmer_tokenizer.hpp"
 
+#include "glimmer_hcp.hpp"
+
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <chrono>
 #include <cstdio>
@@ -71,7 +74,8 @@ void usage() {
         "  --print-text   print the generated tokens decoded as text\n"
         "  --tokenize T   print the token ids for T and exit\n"
         "  --detokenize IDS  print the text for comma/space separated ids and exit\n"
-        "  --serve HOST:PORT  OpenAI-compatible HTTP server (needs --model)\n");
+        "  --serve HOST:PORT  OpenAI-compatible HTTP server (needs --model)\n"
+        "  --hcp MODE     uka-hcp v3.3 contracts: off, probe, dispatch, auto\n");
 }
 
 bool parse_ids(const char* text, std::vector<int32_t>& out) {
@@ -98,6 +102,19 @@ void print_vram(const char* stage) {
                 static_cast<double>(total_bytes - free_bytes) / gib,
                 static_cast<double>(total_bytes) / gib,
                 static_cast<double>(free_bytes) / gib);
+}
+
+bool gpu_arch_present(const char* arch) {
+    int count = 0;
+    if (hipGetDeviceCount(&count) != hipSuccess) return false;
+    for (int index = 0; index < count; ++index) {
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, index) == hipSuccess &&
+            std::strstr(prop.gcnArchName, arch) != nullptr) {
+            return true;
+        }
+    }
+    return false;
 }
 
 double now_seconds() {
@@ -334,6 +351,7 @@ int main(int argc, char** argv) {
     std::string dump_features_dir;
     std::string prompt_batch_file;
     std::string serve_addr;
+    std::string hcp_text;
     std::string tokenizer_path;
     std::string prompt_text;
     std::string prompt_text_file;
@@ -400,6 +418,8 @@ int main(int argc, char** argv) {
         else if (arg == "--tokenize") tokenize_text = value("--tokenize");
         else if (arg == "--detokenize") detokenize_ids = value("--detokenize");
         else if (arg == "--serve") serve_addr = value("--serve");
+        else if (arg == "--hcp") hcp_text = value("--hcp");
+        else if (arg.rfind("--hcp=", 0) == 0) hcp_text = arg.substr(6);
         else if (arg == "--chunk") chunk = std::atoll(value("--chunk"));
         else if (arg == "--prompt-file") {
             std::ifstream file(value("--prompt-file"));
@@ -446,6 +466,18 @@ int main(int argc, char** argv) {
     }
     if (model_dir.empty() && !synthetic && tokenize_text.empty() && detokenize_ids.empty()) {
         usage();
+        return 2;
+    }
+    const char* hcp_env = std::getenv("UKA_GLIMMER_HCP");
+    const auto hcp_mode = nano::hcp::resolve_mode(
+        hcp_text.empty() ? std::nullopt : std::optional<std::string_view>(hcp_text),
+        hcp_env ? std::optional<std::string_view>(hcp_env) : std::nullopt);
+    if (!hcp_mode) {
+        std::printf("error: --hcp must be off, probe, dispatch or auto\n");
+        return 2;
+    }
+    if (cpu && *hcp_mode != nano::hcp::Mode::Off) {
+        std::printf("error: --hcp needs the GPU executor (drop --cpu)\n");
         return 2;
     }
     if (max_new < 0 || chunk <= 0) {
@@ -572,6 +604,7 @@ int main(int argc, char** argv) {
         options.chunk = chunk;
         options.draft_width = draft_width;
         options.adaptive_draft = adaptive;
+        options.hcp = hcp_text;
         return run_glimmer_server(options);
     }
 
@@ -700,6 +733,7 @@ int main(int argc, char** argv) {
 
     std::vector<float> logits(static_cast<size_t>(vocab), 0.0f);
     std::vector<int32_t> generated;
+    hcp::Adapter hcp_adapter;
     // Canonical stop tokens of the Muse Glimmer chat format: <|end_of_text|> and
     // <|eot|>. Both plain and speculative greedy emit the stop token and then
     // stop; without this the plain loop runs on past EOS and repeats it.
@@ -755,6 +789,19 @@ int main(int argc, char** argv) {
         hipDeviceProp_t properties{};
         if (hipGetDeviceProperties(&properties, device) == hipSuccess) {
             std::printf("device %d: %s (%s)\n", device, properties.name, properties.gcnArchName);
+        }
+        const bool r9700_present = gpu_arch_present("gfx1201");
+        const bool igpu_present = gpu_arch_present("gfx1151");
+        hcp_adapter = hcp::Adapter(*hcp_mode, config, r9700_present, igpu_present,
+                                   static_cast<uint64_t>(capacity));
+        hcp_adapter.validate_weights(weights, r9700_present ? hcp::Device::R9700
+                                                            : hcp::Device::Igpu);
+        if (*hcp_mode != nano::hcp::Mode::Off) {
+            std::printf("hcp: %s (%llu matrices, %.2f GiB packed)\n",
+                        hcp_adapter.status().c_str(),
+                        static_cast<unsigned long long>(hcp_adapter.matrices()),
+                        static_cast<double>(hcp_adapter.payload_bytes()) /
+                            (1024.0 * 1024.0 * 1024.0));
         }
         gpu::Model* model = gpu::create_model(weights, error);
         if (model == nullptr) {
@@ -909,6 +956,9 @@ int main(int argc, char** argv) {
                 std::printf("error: %s\n", error.c_str());
                 return 1;
             }
+            hcp_adapter.observe({hcp::specialize::PlanPhase::Prefill,
+                                 static_cast<uint32_t>(count),
+                                 static_cast<uint32_t>(position + static_cast<int64_t>(count))});
             position += static_cast<int64_t>(count);
         }
         if (have_drafter) {
@@ -919,12 +969,19 @@ int main(int argc, char** argv) {
                                              drafter_config);
             SpeculativeResult result;
             AdaptiveDraftWidth adaptive_policy;
+            std::unique_ptr<hcp::TxTarget> tx_target;
+            SpecTarget* target = &spec_target;
+            if (hcp_adapter.active()) {
+                tx_target = std::make_unique<hcp::TxTarget>(spec_target, hcp_adapter, config, 0,
+                                                            capacity);
+                target = tx_target.get();
+            }
             const double spec_start = now_seconds();
             const bool ok = adaptive
-                                ? speculative_greedy_adaptive(spec_target, spec_drafter, prompt,
+                                ? speculative_greedy_adaptive(*target, spec_drafter, prompt,
                                                               max_new, adaptive_policy, eos, result,
                                                               error)
-                                : speculative_greedy(spec_target, spec_drafter, prompt, max_new,
+                                : speculative_greedy(*target, spec_drafter, prompt, max_new,
                                                      draft_width, eos, result, error);
             if (!ok) {
                 std::printf("error: %s\n", error.c_str());
@@ -981,6 +1038,8 @@ int main(int argc, char** argv) {
                 std::printf("error: %s\n", error.c_str());
                 return 1;
             }
+            hcp_adapter.observe({hcp::specialize::PlanPhase::Decode, 1,
+                                 static_cast<uint32_t>(position + 1)});
             ++position;
             next = argmax(logits.data(), vocab);
         }
@@ -1004,6 +1063,9 @@ int main(int argc, char** argv) {
     std::printf("\n");
     if (print_text) {
         std::printf("text: %s\n", tokenizer.decode(generated, true).c_str());
+    }
+    if (*hcp_mode != nano::hcp::Mode::Off && !cpu) {
+        std::printf("hcp: %s\n", hcp_adapter.summary().c_str());
     }
     return 0;
 }

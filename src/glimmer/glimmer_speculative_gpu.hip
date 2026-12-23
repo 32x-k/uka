@@ -43,6 +43,22 @@ bool GpuSpecTarget::forward(std::span<const int32_t> tokens, int64_t start,
     }
     const int64_t slack = config_.slack_rows;
     const int64_t row = taps_n * width;
+    if (count == 1 && !want_taps) {
+        // A plain decode row cannot be followed by a rollback, so it must not
+        // pay the verify block's SWA/global staging. This is the same graph
+        // path the non-speculative runner uses.
+        return forward_decode(model_, cache_, tokens[0], start, logits, error);
+    }
+    if (count == 1) {
+        // One row with drafter taps still needs the verify epilogue, but the
+        // accept length is known (one), so nothing is staged.
+        VerifyOptions options;
+        options.commit_rows = 1;
+        options.tap_layers = std::span<const int64_t>(tap_layers_);
+        options.tap_rows = taps;
+        options.keep_rollback_staging = false;
+        return forward_verify(model_, cache_, tokens, start, 0, logits, options, error);
+    }
     if (count <= slack) {
         // A verify block: every row needs logits and every row is staged, because
         // the accept length is only known after this call returns.

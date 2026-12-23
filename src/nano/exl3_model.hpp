@@ -22,6 +22,13 @@
 #include "hcp_control.hpp"
 #include "hcp_plan.hpp"
 #include "hcp_specialize.hpp"
+#include "hcp_exec.hpp"
+#include "hcp_layout.hpp"
+#include "hcp_memory_lifecycle.hpp"
+#include "hcp_multidim.hpp"
+#include "hcp_op_registry.hpp"
+#include "hcp_selective_gpu.hpp"
+#include "hcp_state_tx.hpp"
 #include "kv_store.hpp"
 #include "mtp_depth.hpp"
 #include "short_mqa.hpp"
@@ -560,8 +567,17 @@ struct Exl3Model {
   // M=4, so that workload is recorded as off rather than left ambiguous.
   static constexpr int hcp_no_match = hcp::no_match; // a draft that cannot match
 
-  hcp::ExecutionPlan hcp_plan[2]; // rows 1 and 4
-  bool hcp_plan_ok[2] = {false, false};
+  // The shape slots, in the order the arrays below use them. Slot 1 stays the
+  // four-row plan because the Verify commit rule reads it.
+  static constexpr int hcp_shapes = 3;
+  static constexpr int hcp_shape_rows(int k) {
+    return k == 0 ? 1 : k == 1 ? 4 : 2;
+  }
+  static constexpr int hcp_shape_slot(size_t M) {
+    return M == 1 ? 0 : M == hcp_rows_max ? 1 : M == 2 ? 2 : -1;
+  }
+  hcp::ExecutionPlan hcp_plan[hcp_shapes]; // rows 1, 4 and 2
+  bool hcp_plan_ok[hcp_shapes] = {false, false, false};
 
   struct HcpTune {
     hcp::Workload workload = hcp::Workload::Unsupported;
@@ -576,7 +592,7 @@ struct Exl3Model {
     hcp::Reason reason = hcp::Reason::Missing;
     double median = 0, p = 1;
   };
-  HcpTune hcp_tune[3]; // Plain, MTP, Prefill
+  HcpTune hcp_tune[4]; // Plain, MTP M=4, Prefill, MTP M=2
   int hcp_tune_in_flight = -1;
   bool hcp_prompt_done = false;
 
@@ -587,10 +603,31 @@ struct Exl3Model {
   // the checkpoint's own byte counts (one routed expert, the non-routed
   // remainder) and from the placement that was actually built, so the answer
   // is about this model on this pair of cards, not a nominal one.
-  hcp::specialize::Signature hcp_sig[2]{};
-  bool hcp_sig_ok[2] = {false, false};
-  double hcp_sig_margin[2] = {0, 0};
-  std::string hcp_sig_choice[2], hcp_sig_feature[2];
+  hcp::specialize::Signature hcp_sig[hcp_shapes]{};
+  bool hcp_sig_ok[hcp_shapes] = {false, false, false};
+  double hcp_sig_margin[hcp_shapes] = {0, 0, 0};
+  std::string hcp_sig_choice[hcp_shapes], hcp_sig_feature[hcp_shapes];
+  // U1/S2: the executable subplans for each shape, the variant bound to the
+  // current allocation epoch, and the counters the run reports. `hcp_exec` is
+  // built once per shape; a bind only re-validates what already exists.
+  hcp::exec::Selection hcp_exec[hcp_shapes];
+  hcp::exec::RuntimeFacts hcp_exec_facts[hcp_shapes];
+  size_t hcp_exec_bound[hcp_shapes] = {hcp::exec::npos, hcp::exec::npos,
+                                       hcp::exec::npos};
+  size_t hcp_exec_route[hcp_shapes] = {hcp::exec::npos, hcp::exec::npos,
+                                       hcp::exec::npos};
+  uint64_t hcp_exec_epoch[hcp_shapes] = {0, 0, 0};
+  hcp::exec::Trace hcp_exec_trace;
+  // The allocation epoch moves whenever a device pointer does, so a bound
+  // subplan is re-validated at the next pass instead of being trusted.
+  uint64_t hcp_alloc_epoch = 1;
+  uint32_t hcp_ctx_active = 0; // sequence length the next pass will read
+  // The execution policy the runtime was built and measured with. A bound
+  // subplan may replace it, but an operator's explicit env choice wins.
+  bool desc_resident_ = true;
+  int desc_fuse_ = 0;
+  bool desc_resident_forced_ = false;
+  bool desc_fuse_forced_ = false;
   Exl3Stats hcp_stats{};
   // U4: the control loop's governor. On hardware where the loop cannot live on
   // the GPU (R2 unsupported) its suspend action has nothing to stop, so what it
@@ -598,12 +635,571 @@ struct Exl3Model {
   hcp::control::Governor hcp_gov;
   std::chrono::steady_clock::time_point hcp_gov_t0;
 
+  // ---- U1 v3.3 S3-S10: the foundation contracts on the live runtime --------
+  using Flayout = hcp::foundation::Layout;
+  using ExecMode = hcp::ExecutionMode;
+  //
+  // Each of these is a contract the existing decode path now runs *through*,
+  // not a second implementation beside it:
+  //
+  //   S7  a kernel spelling is executable only if the verified catalog holds an
+  //       entry for this operation, architecture, phase and tensor geometry;
+  //   S8  the peer payload is checked as a layout conversion before the pass, so
+  //       a view the kernels cannot read refuses the dispatched plane instead of
+  //       corrupting a tile;
+  //   S9  the scratch a pass uses is leased from a single-owner ledger and
+  //       cannot be leased again before the completion that pass needs;
+  //   S10 the committed prefix is published as one snapshot per step, and a
+  //       step whose state does not match the contract fails the request.
+  //
+  // None of them changes arithmetic: they are gates and accounting, so a run
+  // that passes them is bit-identical to the same binary without them. That is
+  // what lets the foundation work land before any of it is an optimization.
+  static constexpr uint64_t hcp_plan_abi = 1;
+  // The build the catalog was verified against. A change to a kernel's spelling
+  // or reduction order has to move this, otherwise a stale id would resolve to
+  // a kernel with different arithmetic.
+  static constexpr uint64_t hcp_kernel_build = 0x3300;
+  // The OCuLink class the planner prices (`hcp_spec_request`): one handoff
+  // latency and the measured peer bandwidth.
+  static constexpr double hcp_link_ns = 1200.0;
+  static constexpr double hcp_link_gbs = 7.5;
+
+  // S7: the verified implementations of this build, keyed by spelling, arch and
+  // phase.
+  hcp::foundation::Registry hcp_catalog;
+  uint32_t hcp_catalog_size = 0;
+
+  // S8: the peer payload views of the shape being bound.
+  mutable uint32_t hcp_layout_checks = 0;
+  mutable uint64_t hcp_layout_xfer = 0;
+
+  // S9: the scratch ledger and the leases of the pass that is running. The
+  // regions are registered in the order they are leased, so the i-th lease of a
+  // size class is the i-th buffer of that class.
+  hcp::foundation::ReusePool hcp_pool;
+  static constexpr int hcp_pool_slots = 11;
+  std::array<hcp::foundation::Allocation, hcp_pool_slots> hcp_lease{};
+  std::array<uint64_t, hcp_pool_slots> hcp_pool_bytes{};
+  bool hcp_leased = false;
+  uint64_t hcp_pool_step = 0, hcp_pool_leases = 0, hcp_pool_reuses = 0;
+
+  // S10: one transaction per request, armed at the first step that has a budget.
+  std::optional<hcp::foundation::StateTx> hcp_tx;
+  uint64_t hcp_tx_commits = 0, hcp_tx_plain = 0;
+
+  // S3: the post-commit interval and the shadow chain.
+  uint64_t hcp_s3_rounds = 0, hcp_s3_chain_ok = 0, hcp_s3_chain_fault = 0;
+  double hcp_s3_exposed_ns = 0, hcp_s3_exposed_max_ns = 0;
+  hcp::ExecutionMode hcp_s3_mode = ExecMode::HostDriven;
+
+  // S4/S5: the multidimensional key of each shape and what it decided.
+  std::optional<hcp::multidim::PerfKey> hcp_md_last[hcp_shapes];
+  hcp::multidim::Change hcp_md_change[hcp_shapes] = {
+      hcp::multidim::Change::Rebuild, hcp::multidim::Change::Rebuild,
+      hcp::multidim::Change::Rebuild};
+  uint64_t hcp_md_rebuilds = 0, hcp_md_reranks = 0, hcp_md_reuses = 0;
+  uint64_t hcp_topology = 0, hcp_generation = 0;
+  // S7/S8: resolved once per shape at load, because the catalog and the payload
+  // are properties of the build and the placement rather than of the control
+  // plane's mode. A run with the control plane off still reports what the
+  // catalog resolved and whether the peer payload binds.
+  uint64_t hcp_kid_unfused[hcp_shapes] = {0, 0, 0};
+  uint64_t hcp_kid_fold[hcp_shapes] = {0, 0, 0};
+  bool hcp_lay_ok[hcp_shapes] = {true, true, true};
+  uint64_t hcp_lay_bytes[hcp_shapes] = {0, 0, 0};
+
+  static uint64_t hcp_hash(uint64_t h, uint64_t v) {
+    return hcp::specialize::impl::fnv1a(h, v);
+  }
+
+  // S7: a spelling's catalog id. One entry exists per launchable combination,
+  // so the id names the spelling, the card it runs on and the phase.
+  static uint64_t hcp_kernel_key(uint64_t spelling, int dev,
+                                 hcp::specialize::PlanPhase phase) {
+    return spelling | (uint64_t(dev + 1) << 8) | (uint64_t(phase) << 12);
+  }
+
+  // The EXL3 trellis holds rate*16 bytes per 256 weights in 128-wide blocks, so
+  // a 128-wide block is 8*rate bytes and a row is cols*rate/16 bytes. The
+  // kernels load whole 16-byte units, which is the alignment they are verified
+  // at; the arena itself is 256-byte aligned.
+  hcp::foundation::Encoding hcp_expert_encoding(int rate) const {
+    return {hcp::specialize::QuantFormat::Exl3Int8, 1, 128,
+            uint32_t(8 * rate)};
+  }
+  // An int8w32 table is one int8 per weight in 32-wide blocks with one half
+  // scale; the rows start on a 32-byte boundary.
+
+  // S7: build the catalog from the spellings this build launches. Every entry
+  // claims the resources the build was audited at (no scratch buffer, no
+  // dynamic stack, no register spill), so a variant that needs one is not
+  // admissible on this hardware.
+  void hcp_catalog_build() {
+    using namespace hcp::foundation;
+    using hcp::specialize::PlanPhase;
+    for (int dev = 0; dev < 2; dev++) {
+      const Arch arch = dev ? Arch::gfx1151 : Arch::gfx1201;
+      for (PlanPhase phase : {PlanPhase::Decode, PlanPhase::Verify}) {
+        const int rate = hcp_expert_rate(dev);
+        if (!rate)
+          continue;
+        auto add = [&](uint64_t spelling, Op op, const Encoding &enc,
+                       Flayout layout, bool alias, uint32_t min_rows,
+                       uint32_t max_rows, uint32_t col_multiple,
+                       uint64_t alignment) {
+          const uint64_t id = hcp_kernel_key(spelling, dev, phase);
+          const Contract contract{op,           arch,
+                                  phase,        Precision::StrictLossless,
+                                  ExecMode::HostDriven, enc,
+                                  layout,       hcp_plan_abi,
+                                  hcp_kernel_build, id};
+          if (hcp_catalog.add(Kernel{id, contract, min_rows, max_rows,
+                                     col_multiple, alignment, alias,
+                                     Resources{0, 0}}))
+            ++hcp_catalog_size;
+        };
+        // The routed-expert matvec has two spellings: three launches with the
+        // output Hadamard separate, or the folded one that stages the Hadamard
+        // of its own tile in LDS and can therefore read and write the same
+        // tile (it needs no activation buffer of its own).
+        add(1, Op::Moe, hcp_expert_encoding(rate), Flayout::Exl3Trellis, false,
+            128, 65536, 128, 16);
+        add(2, Op::Moe, hcp_expert_encoding(rate), Flayout::Exl3Trellis, true,
+            128, 65536, 128, 16);
+      }
+    }
+  }
+
+  // The trellis rate of the routed experts on one card. Zero when the card
+  // holds none, which is the honest answer for a card the placement does not
+  // use.
+  int hcp_expert_rate(int dev) const {
+    const auto &tables = dev ? experts_uma : experts;
+    for (const auto &[name, group] : tables) {
+      if (group.empty())
+        continue;
+      const auto &m = group.front().at(0);
+      if (m.dev == dev && m.rate)
+        return m.rate;
+    }
+    return 0;
+  }
+
+  // S8: the weight view of one routed expert on one card, as the kernels read
+  // it. The payload is the trellis the kernel indexes; suh/svh are separate
+  // allocations named by the encoding's metadata.
+  std::optional<hcp::foundation::View> hcp_expert_view(int dev) const {
+    using namespace hcp::foundation;
+    const auto &tables = dev ? experts_uma : experts;
+    for (const auto &[name, group] : tables) {
+      if (group.empty())
+        continue;
+      const auto &m = group.front().at(0);
+      if (m.dev != dev || m.rows <= 0 || m.cols <= 0 || !m.rate)
+        continue;
+      View v;
+      v.allocation = {0x3000 + uint64_t(dev), hcp_alloc_epoch,
+                      uint64_t(m.rows) * uint64_t(m.cols) * uint64_t(m.rate) /
+                          16,
+                      256, dev ? hcp::Device::Igpu : hcp::Device::R9700};
+      v.encoding = hcp_expert_encoding(m.rate);
+      v.layout = Flayout::Exl3Trellis;
+      v.rows = uint32_t(m.rows);
+      v.cols = uint32_t(m.cols);
+      v.offset = 0;
+      v.stride = uint64_t(m.cols) * uint64_t(m.rate) / 16;
+      return v;
+    }
+    return std::nullopt;
+  }
+
+  // S7: whether a routed layer of this shape runs on the 8060S as well, which is
+  // what makes the peer architecture part of the shape's admissibility.
+  bool hcp_peer_shape(int rows) const {
+    if (rows == 4)
+      return dual_moe;
+    for (char c : hcp_cold)
+      if (c)
+        return true;
+    return false;
+  }
+
+  // S7: resolve the two spellings of the routed-expert matvec to the entries
+  // this placement can launch. A spelling that is not registered for every card
+  // the block runs on resolves to zero, and the selector refuses it instead of
+  // launching a kernel the build was not verified with.
+  void hcp_kernel_ids(int rows, uint64_t &unfused, uint64_t &fold) const {
+    using namespace hcp::foundation;
+    using hcp::specialize::PlanPhase;
+    unfused = fold = 0;
+    const auto phase = rows == 1   ? PlanPhase::Decode
+                       : rows >= 8 ? PlanPhase::Prefill
+                                   : PlanPhase::Verify;
+    const bool peer = hcp_peer_shape(rows);
+    for (int dev = 0; dev < 2; dev++) {
+      if (dev && !peer)
+        break;
+      const auto view = hcp_expert_view(dev);
+      if (!view)
+        return;
+      const Arch arch = dev ? Arch::gfx1151 : Arch::gfx1201;
+      auto resolve = [&](uint64_t spelling, bool alias) -> uint64_t {
+        const uint64_t id = hcp_kernel_key(spelling, dev, phase);
+        const Contract contract{Op::Moe,     arch,
+                                phase,       Precision::StrictLossless,
+                                ExecMode::HostDriven,
+                                view->encoding,
+                                Flayout::Exl3Trellis, hcp_plan_abi,
+                                hcp_kernel_build, id};
+        const auto ids = hcp_catalog.candidates(contract, *view, alias);
+        return ids.empty() ? uint64_t(0) : ids.front();
+      };
+      const uint64_t u = resolve(1, false), f = resolve(2, true);
+      if (!dev) {
+        unfused = u;
+        fold = f;
+      } else if (!u || !f) {
+        unfused = fold = 0;
+      }
+    }
+  }
+
+  // S8: the peer payload of one routed layer, as the layout contract sees it.
+  // The projection crosses to the 8060S and the expert output crosses back, so
+  // the plan prices two conversions of the bytes the copies actually move. An
+  // f32 tile has no quantization, so its encoding is the identity packing: one
+  // element per block of four bytes and no side metadata. A view that cannot
+  // carry the payload refuses the dispatched plane.
+  bool hcp_layout_check(int rows, uint64_t &xfer) const {
+    using namespace hcp::foundation;
+    xfer = 0;
+    ++hcp_layout_checks;
+    if (!hcp_peer_shape(rows))
+      return true; // this shape crosses no device
+    const Encoding f32{hcp::specialize::QuantFormat::Exl3Int8, 1, 1, 4};
+    auto tile = [&](hcp::Device device, uint64_t id, uint64_t bytes,
+                    uint32_t r, uint32_t c) {
+      View v;
+      v.allocation = {id, hcp_alloc_epoch, bytes, 256, device};
+      v.encoding = f32;
+      v.layout = Flayout::RowMajor;
+      v.rows = r;
+      v.cols = c;
+      v.offset = 0;
+      v.stride = uint64_t(c) * 4;
+      return v;
+    };
+    // Forward: the projection the 8060S builds its batch from. Return: the
+    // expert output the R9700 combines.
+    const auto proj = tile(hcp::Device::R9700, 0x1000,
+                           uint64_t(chunk) * (E + L) * sizeof(float),
+                           uint32_t(rows), uint32_t(E + L));
+    const auto proj1 = tile(hcp::Device::Igpu, 0x1001,
+                            uint64_t(chunk) * (E + L) * sizeof(float),
+                            uint32_t(rows), uint32_t(E + L));
+    const auto eout1 = tile(hcp::Device::Igpu, 0x1002,
+                            uint64_t(chunk) * A * L * sizeof(float),
+                            uint32_t(rows), uint32_t(A * L));
+    const auto eout = tile(hcp::Device::R9700, 0x1003,
+                           uint64_t(chunk) * A * L * sizeof(float),
+                           uint32_t(rows), uint32_t(A * L));
+    const auto fwd = conversion(proj, proj1);
+    const auto back = conversion(eout1, eout);
+    if (!fwd || !back)
+      return false;
+    // Every candidate binding of this payload needs a copy: the peer has no
+    // view of the source allocation, so the contract cannot offer a free one.
+    // The plan therefore records the bytes it has to move, and a zero-copy
+    // binding would have to be proven by the adapter before it could win.
+    if (fwd->kind != Conversion::Copy || back->kind != Conversion::Copy ||
+        !fwd->transfer_bytes || !back->transfer_bytes)
+      return false;
+    xfer = fwd->transfer_bytes + back->transfer_bytes;
+    hcp_layout_xfer = xfer;
+    return true;
+  }
+
+  // S9: register the scratch regions this model allocates. Each one is a
+  // distinct hipMalloc, so a region of the ledger is a buffer, and a pass that
+  // leases a size class gets the buffers of that class in registration order.
+  void hcp_pool_init() {
+    hcp_pool_bytes = {uint64_t(chunk) * D * sizeof(float),
+                      uint64_t(chunk) * D * sizeof(float),
+                      uint64_t(chunk) * D * sizeof(float),
+                      uint64_t(chunk) * D * sizeof(float),
+                      uint64_t(chunk) * (E + L) * sizeof(float),
+                      uint64_t(chunk) * L * sizeof(float),
+                      uint64_t(chunk) * 2 * D * sizeof(float),
+                      uint64_t(chunk) * 3 * D * sizeof(float),
+                      uint64_t(chunk) * A * F * sizeof(float),
+                      uint64_t(chunk) * A * L * sizeof(float),
+                      uint64_t(cap_in) * sizeof(float)};
+    for (int i = 0; i < hcp_pool_slots; i++)
+      require(hcp_pool.insert({uint64_t(0x2000 + i), 1, hcp_pool_bytes[i], 256,
+                               hcp::Device::R9700}));
+  }
+
+  // S9: lease the regions this pass uses for its own step, then give them back
+  // once the head wait has retired them. A lease that cannot be taken means a
+  // region is still owned by an earlier pass, which is a fault, not a reason to
+  // run with an unaccounted buffer.
+  void hcp_pool_open() {
+    const hcp::foundation::Lifetime life{hcp_pool_step, hcp_pool_step, 1};
+    for (int i = 0; i < hcp_pool_slots; i++) {
+      auto lease = hcp_pool.acquire(hcp::Device::R9700, hcp_pool_bytes[i], 256,
+                                    life);
+      if (!lease)
+        throw std::runtime_error(
+            "uka-hcp scratch ledger refused a lease: a region is still owned");
+      if (lease->epoch > 1)
+        ++hcp_pool_reuses;
+      hcp_lease[i] = *lease;
+      ++hcp_pool_leases;
+    }
+    hcp_leased = true;
+  }
+  void hcp_pool_close() {
+    if (!hcp_leased)
+      return;
+    for (int i = 0; i < hcp_pool_slots; i++)
+      if (!hcp_pool.complete(hcp_lease[i], 1) ||
+          !hcp_pool.retire(hcp_lease[i], hcp_pool_step))
+        throw std::runtime_error(
+            "uka-hcp scratch ledger could not retire a region");
+    hcp_leased = false;
+    ++hcp_pool_step;
+  }
+
+  // S10: the committed state as the transaction contract sees it. A bank handle
+  // is the state version plus the bank kind, so a handle from an earlier commit
+  // never compares equal; the physical ring slot is the version modulo the ring
+  // size, which is exactly what the contract's wrap arithmetic checks. The
+  // model keeps no sampling state (greedy), so `rng` stays zero.
+  hcp::foundation::State hcp_state(uint64_t at, uint64_t remaining,
+                                   bool eos_now) const {
+    auto handle = [](uint64_t kind, uint64_t version) {
+      return (version << 3) | kind;
+    };
+    hcp::foundation::State s{};
+    s.banks = {handle(0, at), handle(1, at), handle(2, at), handle(3, at)};
+    s.position = at;
+    s.ring = at % uint64_t(state_banks);
+    s.rng = 0;
+    s.remaining = remaining;
+    s.eos = eos_now;
+    return s;
+  }
+
+  // S10: open the transaction for one step. The request arms it at its first
+  // step, with the state the prefill left behind and the number of tokens the
+  // request can still commit.
+  std::optional<hcp::foundation::Ticket> hcp_tx_open(uint64_t proposed,
+                                                    int budget) {
+    if (!hcp_tx)
+      hcp_tx.emplace(1, hcp_state(uint64_t(position), uint64_t(std::max(0, budget)),
+                                  false),
+                     uint64_t(limit), uint64_t(state_banks));
+    if (budget <= 0)
+      return std::nullopt; // the request is over; the loop stops on its own
+    auto ticket = hcp_tx->begin(proposed);
+    if (!ticket)
+      throw std::runtime_error(
+          "uka-hcp state transaction refused the step: the position or the "
+          "remaining budget left the committed contract");
+    return ticket;
+  }
+
+  // The snapshot at the verified prefix boundary: the position and budget the
+  // step actually reached. The writes it covers (the recurrent and convolution
+  // banks of the new slot) completed at the head wait, which is why the
+  // retirement is visible here.
+  void hcp_tx_close(hcp::foundation::Ticket ticket, uint64_t accepted,
+                    int budget, bool eos_now) {
+    const auto prefix =
+        hcp_state(uint64_t(position), uint64_t(std::max(0, budget - int(accepted))),
+                  eos_now);
+    if (!hcp_tx->commit(ticket, accepted, prefix, true, true))
+      throw std::runtime_error(
+          "uka-hcp state transaction rejected the committed prefix");
+    ++hcp_tx_commits;
+  }
+
+  // S3: the post-commit interval. The host work between the head wait and the
+  // next round's issue is the only part a GPU-origin chain could remove, so it
+  // is measured here, and the chain contract is replayed in shadow against the
+  // decision the host just made: no device dispatch, only the decision compared.
+  void hcp_s3_note(std::span<const int> committed, double exposed_ns,
+                   int budget, bool fixed_run) {
+    hcp_s3_exposed_ns += exposed_ns;
+    hcp_s3_exposed_max_ns = std::max(hcp_s3_exposed_max_ns, exposed_ns);
+    ++hcp_s3_rounds;
+    // The measured policy: this driver cannot publish a decision from the
+    // device (R2), so `publish_verified` stays false and the publication cost is
+    // unknown. The contract therefore refuses the mode on the capability, not on
+    // a cost estimate.
+    hcp::selective::Policy policy;
+    policy.requested = ExecMode::Hybrid;
+    policy.publish_verified = false;
+    policy.next_round_verified = false;
+    policy.max_chain_steps = size_t(committed.size() + 1);
+    policy.exposed_saving_ns = exposed_ns;
+    hcp_s3_mode = hcp::selective::choose(policy);
+    // Shadow: the same commit through the contract the mode would use, with the
+    // capability granted and the publication priced at its lower bound of zero.
+    // What is checked is that the interval the host just walked satisfies the
+    // chain contract, not that the device could have published it.
+    auto shadow = policy;
+    shadow.publish_verified = true;
+    shadow.dispatch_ns = 0;
+    shadow.release_ns = 0;
+    shadow.max_chain_steps = 4;
+    const int eos_chain = fixed_run ? hcp::no_eos : eos;
+    hcp::selective::Chain chain(shadow, size_t(std::max(0, budget)), eos_chain,
+                                int8.at("output").rows);
+    if (chain.mode() == hcp::ExecutionMode::HostDriven) {
+      ++hcp_s3_chain_ok; // the contract kept the host decision for this interval
+      return;
+    }
+    auto action =
+        chain.commit({committed, int(committed.size()) - 1, depth});
+    while (action == hcp::selective::Action::Replay)
+      action = chain.retired(true);
+    // The contract's terminal states: a round that can be followed by another,
+    // one that spent the last token of the budget, and one that ended at EOS.
+    // All three are answers the host must honour, so all three are accepted;
+    // any other exit (Fault, Stopped, Host after a partial replay) is not.
+    bool ok = false;
+    if (action == hcp::selective::Action::Finalize)
+      ok = chain.replayed() == int(committed.size()) - 1 &&
+           chain.finalized(true, true) == hcp::selective::Action::Host;
+    else if (action == hcp::selective::Action::Budget)
+      ok = !chain.replayed() && !chain.remaining();
+    else if (action == hcp::selective::Action::Eos)
+      ok = !fixed_run && !committed.empty() && committed.back() == eos;
+    if (ok) {
+      ++hcp_s3_chain_ok;
+      return;
+    }
+    ++hcp_s3_chain_fault;
+    std::fprintf(stderr,
+                 "uka-hcp selective chain: n=%zu accepted=%d depth=%d budget=%d "
+                 "action=%d replayed=%d eos=%d vocab=%d left=%zu\n",
+                 committed.size(), int(committed.size()) - 1, depth, budget,
+                 int(action), chain.replayed(), eos_chain,
+                 int8.at("output").rows, chain.remaining());
+    throw std::runtime_error(
+        "uka-hcp selective chain rejected the round: the commit interval does "
+        "not satisfy the chain contract");
+  }
+
+  // S4/S5: the multidimensional key of a pass. It carries the ordered
+  // architecture, the plan ABI, the quantization, the context bucket, the
+  // placement, the direction-specific cost of the payload that crosses and a
+  // generation for the immutable catalog. A validity change rebuilds the
+  // binding; a perf-key change only re-ranks it.
+  std::optional<hcp::multidim::Input> hcp_md_input(int rows) const {
+    const int k = hcp_shape_slot(rows);
+    if (k < 0)
+      return std::nullopt;
+    const auto &facts = hcp_exec_facts[k];
+    if (!facts.residency || !facts.layers)
+      return std::nullopt;
+    hcp::multidim::Input in;
+    in.signature.base = hcp::exec::impl::live_signature(facts);
+    in.signature.topology = hcp_topology;
+    in.signature.generation = hcp_generation;
+    in.signature.context_limit = facts.ctx_capacity;
+    in.signature.weights = hcp::Device::R9700;
+    in.signature.kv = hcp::Device::R9700;
+    in.ctx = std::max(1u, facts.ctx);
+    in.load_class = 1;
+    // Direction-specific: the projection crosses to the 8060S and the expert
+    // output crosses back. Both are priced from the payload this shape moves and
+    // the OCuLink class the planner uses, and a shape with no peer half pays
+    // nothing in either direction.
+    const double ns_per_byte = 1e9 / (hcp_link_gbs * 1e9);
+    if (hcp_peer_shape(rows)) {
+      const double out_bytes = double(rows) * double(E + L) * 4.0;
+      const double back_bytes = double(rows) * double(A) * double(L) * 4.0;
+      in.links[size_t(hcp::Device::R9700)][size_t(hcp::Device::Igpu)].read =
+          hcp_link_ns + out_bytes * ns_per_byte;
+      in.links[size_t(hcp::Device::Igpu)][size_t(hcp::Device::R9700)].write =
+          hcp_link_ns + back_bytes * ns_per_byte;
+    } else {
+      in.links[size_t(hcp::Device::R9700)][size_t(hcp::Device::Igpu)].read = 0;
+      in.links[size_t(hcp::Device::Igpu)][size_t(hcp::Device::R9700)].write = 0;
+    }
+    return in;
+  }
+
+  // The decision for one shape, with the counters the run reports.
+  hcp::multidim::Change hcp_md_note(int rows) {
+    const int k = hcp_shape_slot(rows);
+    if (k < 0)
+      return hcp::multidim::Change::Rebuild;
+    auto in = hcp_md_input(rows);
+    if (!in)
+      return hcp::multidim::Change::Rebuild;
+    const auto now = hcp::multidim::key(*in);
+    if (!now)
+      return hcp::multidim::Change::Rebuild;
+    auto decision = hcp::multidim::Change::Rebuild;
+    if (hcp_md_last[k])
+      decision = hcp::multidim::change(*now, *hcp_md_last[k]);
+    if (decision == hcp::multidim::Change::Rebuild)
+      ++hcp_md_rebuilds;
+    else if (decision == hcp::multidim::Change::Rerank)
+      ++hcp_md_reranks;
+    else
+      ++hcp_md_reuses;
+    hcp_md_last[k] = *now;
+    hcp_md_change[k] = decision;
+    return decision;
+  }
+
+  static const char *hcp_md_name(hcp::multidim::Change c) {
+    switch (c) {
+    case hcp::multidim::Change::Rebuild: return "rebuild";
+    case hcp::multidim::Change::Rerank: return "rerank";
+    case hcp::multidim::Change::Reuse: return "reuse";
+    }
+    return "unknown";
+  }
+
+  // Built after load: the catalog, the topology/generation the multidimensional
+  // key needs, and the scratch ledger.
+  void hcp_foundation_init() {
+    hcp_catalog_build();
+    hcp_pool_init();
+    // Resolve the spellings and validate the peer payload for every shape the
+    // decode loop can run, whatever the control plane is set to.
+    for (int k = 0; k < hcp_shapes; k++) {
+      const int rows = hcp_shape_rows(k);
+      hcp_kernel_ids(rows, hcp_kid_unfused[k], hcp_kid_fold[k]);
+      hcp_lay_ok[k] = hcp_layout_check(rows, hcp_lay_bytes[k]);
+    }
+    for (char c : pattern)
+      hcp_topology = hcp_hash(hcp_topology, uint64_t(uint8_t(c)));
+    hcp_generation = hcp_hash(hcp_topology, hcp_plan_abi);
+    hcp_generation = hcp_hash(hcp_generation, hcp_kernel_build);
+    hcp_generation = hcp_hash(hcp_generation, hcp_catalog_size);
+  }
+
   hcp::specialize::Request hcp_spec_request(int rows) const {
     hcp::specialize::Request req;
     req.model = hcp::Model::Exl3Int8;
-    req.workload = rows == 4 ? hcp::Workload::Mtp : hcp::Workload::Plain;
+    // Two rows is a Verify block with one draft, not a Plain row: the depth
+    // policy settles on it for English, so it is priced as the round it is.
+    req.workload = rows == 1   ? hcp::Workload::Plain
+                   : rows >= 8 ? hcp::Workload::Prefill
+                               : hcp::Workload::Mtp;
     req.rows = rows;
+    // The plan is valid for the KV reservation that was allocated. The sequence
+    // actually decoded is a cost input and can grow inside it without
+    // invalidating the plan, which is why the two are separate fields.
     req.ctx = uint32_t(limit);
+    req.ctx_capacity = uint32_t(limit);
     req.output = 256;
     req.reserve_bytes = 0;
     req.baseline = hcp_plan_of_rows(rows);
@@ -626,6 +1222,17 @@ struct Exl3Model {
     // credit is set to zero because the measured gain was zero, which keeps the
     // selected feature honest.
     req.costs.async_overlap = 0;
+    // R3 was measured on both runtimes and both decode shapes: the HIP runtime
+    // is 5.3% faster with the output Hadamard folded on a Plain row and 0.3%
+    // faster on a round that drafts; the native runtime is 1.0% and 3.9%
+    // slower. The coefficient carries that difference, so the selector
+    // reproduces the measurement instead of assuming one runtime's answer for
+    // the other. A saving of 2200 ns is 1.0% of a 17.3 ms step over 72 layers.
+#ifdef UKA_NATIVE_PROCESS
+    req.costs.fusion_saving_ns = rows == 1 ? -2400.0 : -9300.0;
+#else
+    req.costs.fusion_saving_ns = rows == 1 ? 2200.0 : 120.0;
+#endif
     for (int d = 0; d < 2; d++) {
       hipDeviceProp_t prop{};
       HIP(hipGetDeviceProperties(&prop, gpu[d].id));
@@ -661,6 +1268,12 @@ struct Exl3Model {
         demand.hot_bytes = hot * hcp_stats.expert;
         demand.experts = uint32_t(E);
         demand.active_experts = uint32_t(A);
+        // The four-row block mirrors every routed expert on the 8060S and the
+        // placement rule sends it one job in `stride` of the hot set, so the
+        // layer really runs on both cards. The decode placement does not: the
+        // 8060S carries the cold set only and a layer runs on one card.
+        demand.split = rows == 4 && dual_moe;
+        demand.replica_bytes = demand.split ? demand.weight_bytes : 0;
       } else {
         demand.weight_bytes = share;
         demand.hot_bytes = share;
@@ -670,12 +1283,160 @@ struct Exl3Model {
     return req;
   }
 
+  // The placement the adapter actually built, as the planner's hash: every
+  // layer on the R9700 with the routed cold set on the 8060S. It is fixed after
+  // load, so it is hashed once and the hash is what a subplan is checked
+  // against.
+  uint64_t hcp_residency_hash() const {
+    std::vector<hcp::Device> layers(pattern.size(), hcp::Device::R9700);
+    std::vector<hcp::Device> cold = layers;
+    // `hcp_cold` is per expert table; the ordinal comes from the same index the
+    // build used, so the hash describes the placement that exists rather than
+    // an assumed layer order.
+    for (size_t i = 1; i < pattern.size(); i++) {
+      const int ordinal = hcp_routed_ordinal(int(i));
+      if (ordinal >= 0 && size_t(ordinal) < hcp_cold.size())
+        cold[i] = hcp_cold[size_t(ordinal)] ? hcp::Device::Igpu
+                                            : hcp::Device::R9700;
+    }
+    return hcp::specialize::impl::residency_hash(layers, cold);
+  }
+
+  // The facts a subplan is validated against. Everything here is either
+  // allocated or measured; nothing is inferred from the plan being checked.
+  hcp::exec::RuntimeFacts hcp_runtime_facts(int rows) const {
+    hcp::exec::RuntimeFacts facts;
+    facts.model = hcp::Model::Exl3Int8;
+    facts.quant = hcp::specialize::quant_of(facts.model);
+    facts.plan_abi = hcp_plan_abi;
+    facts.workload = rows == 1   ? hcp::Workload::Plain
+                     : rows >= 8 ? hcp::Workload::Prefill
+                                 : hcp::Workload::Mtp;
+    facts.rows = uint32_t(rows);
+    for (int d = 0; d < 2; d++) {
+      hipDeviceProp_t prop{};
+      HIP(hipGetDeviceProperties(&prop, gpu[d].id));
+      facts.arch[size_t(d)] = d ? 0x1151u : 0x1201u;
+      facts.queues[size_t(d)] = 2;
+      facts.usable_bytes[size_t(d)] = uint64_t(prop.totalGlobalMem);
+    }
+    facts.ctx = hcp_ctx_active ? hcp_ctx_active : uint32_t(limit);
+    facts.ctx_capacity = uint32_t(limit);
+    facts.layers = uint32_t(pattern.size());
+    facts.residency = hcp_residency_hash();
+    facts.allocation_epoch = hcp_alloc_epoch;
+    facts.descriptor_fits = desc_plan_.fits;
+    facts.descriptor_slots = desc_plan_.total_slots;
+    facts.descriptor_stride = desc_plan_.stride_bytes;
+    facts.route_admissible = hcp_active() && (rows != 4 || dual_moe);
+    facts.descriptor_resident = desc_resident_;
+    facts.kernel_fold = desc_fuse_ > 0;
+    // S7/S8: the verified implementation each spelling of this shape launches,
+    // and whether the payload the pass hands over is a legal binding. A shape
+    // whose spelling the catalog cannot resolve, or whose payload cannot be
+    // converted, is refused by the selector instead of running a kernel the
+    // build was not verified with.
+    const int k = hcp_shape_slot(size_t(rows));
+    if (k >= 0) {
+      facts.kernel_unfused_id = hcp_kid_unfused[k];
+      facts.kernel_fold_id = hcp_kid_fold[k];
+      facts.layout_ok = hcp_lay_ok[k];
+      facts.layout_bytes = hcp_lay_bytes[k];
+    }
+    return facts;
+  }
+
+  // Bind the executable subplan for this pass shape. Nothing is generated here:
+  // the variants were built once per shape, and a new allocation epoch only
+  // re-validates them, falling through to the next variant the same selection
+  // already offered when the bound one no longer fits.
+  void hcp_exec_bind(size_t M) {
+    const int k = hcp_shape_slot(M);
+    if (k < 0 || hcp_exec[k].candidates.empty())
+      return;
+    auto &facts = hcp_exec_facts[k];
+    facts.rows = uint32_t(M);
+    facts.workload = M == 1   ? hcp::Workload::Plain
+                     : M >= 8 ? hcp::Workload::Prefill
+                              : hcp::Workload::Mtp;
+    facts.allocation_epoch = hcp_alloc_epoch;
+    facts.ctx = hcp_ctx_active ? hcp_ctx_active : facts.ctx_capacity;
+    facts.descriptor_fits = desc_plan_.fits;
+    facts.descriptor_slots = desc_plan_.total_slots;
+    facts.descriptor_stride = desc_plan_.stride_bytes;
+    facts.route_admissible = hcp_active() && (M != 4 || dual_moe);
+    // S4/S5: the multidimensional key of this pass decides whether the binding
+    // still holds. A reuse means the validity and the perf key are unchanged, so
+    // there is nothing to re-validate; a rebuild or a re-rank re-runs the same
+    // validation, which is where a placement, a context bucket or a catalog
+    // change turns into a different variant instead of a stale one.
+    const auto md = hcp_md_note(int(M));
+    if (md == hcp::multidim::Change::Reuse &&
+        hcp_exec_epoch[k] == hcp_alloc_epoch)
+      return; // already bound (or already refused) for this epoch
+    const auto &selection = hcp_exec[k];
+    auto rebind = [&](size_t index) {
+      if (index == hcp::exec::npos)
+        return hcp::exec::npos;
+      if (!hcp::exec::validate(selection.candidates[index], facts))
+        return index;
+      for (size_t i = 0; i < selection.candidates.size(); i++)
+        if (selection.candidates[i].plane == selection.candidates[index].plane &&
+            !hcp::exec::validate(selection.candidates[i], facts))
+          return i;
+      return hcp::exec::npos;
+    };
+    const size_t host = rebind(selection.host);
+    const size_t route = rebind(selection.route);
+    const bool moved = (host != hcp_exec_bound[k] || route != hcp_exec_route[k]) &&
+                       hcp_exec_epoch[k] != 0;
+    if (moved)
+      ++hcp_exec_trace.switches;
+    hcp_exec_bound[k] = host;
+    hcp_exec_route[k] = route;
+    hcp_exec_epoch[k] = hcp_alloc_epoch;
+    ++hcp_exec_trace.passes;
+    // S7/S8: what the pass actually resolved, for the run summary. A rejected
+    // spelling is counted where it was refused, so the run can say the catalog
+    // or the payload was the reason the dispatched plane was not taken.
+    hcp_exec[k].layout_bytes = facts.layout_bytes;
+    if (host != hcp::exec::npos) {
+      const auto &bound = selection.candidates[host];
+      hcp_exec[k].kernel_bound = bound.kernel_id;
+    }
+    // The bound variant is what the pass runs: its descriptor policy and, where
+    // the shape has a measured kernel alternative, its kernel spelling.
+    if (host != hcp::exec::npos) {
+      const auto &plan = selection.candidates[host];
+      if (!desc_resident_forced_)
+        desc_resident_ = plan.descriptor == hcp::exec::DescriptorPolicy::Resident;
+      bool kernel_selectable = false;
+      for (const auto &candidate : selection.candidates)
+        if (candidate.plane == plan.plane &&
+            candidate.kernel == hcp::exec::KernelVariant::FoldOutput &&
+            !candidate.rejection)
+          kernel_selectable = true;
+      if (kernel_selectable && !desc_fuse_forced_)
+        desc_fuse_ = plan.kernel == hcp::exec::KernelVariant::FoldOutput ? 1 : 0;
+    }
+    if (route == hcp::exec::npos && hcp_prompt_done)
+      hcp_exec_trace.note_fallback();
+  }
+
+  bool hcp_exec_route_ok(size_t M) const {
+    const int k = hcp_shape_slot(M);
+    return k >= 0 && hcp_exec_route[k] != hcp::exec::npos &&
+           hcp_exec[k].candidates[hcp_exec_route[k]].valid();
+  }
+
   // Run the specialization once, after placement, and report what it decided.
+  // Every shape the decode loop can run is specialised and bound: a Plain row,
+  // a four-row Verify block and a two-row one.
   void hcp_specialize() {
-    for (int k = 0; k < 2; k++) {
-      const int rows = k ? 4 : 1;
-      if (k && !dual_moe)
-        continue;
+    for (int k = 0; k < hcp_shapes; k++) {
+      const int rows = hcp_shape_rows(k);
+      if (rows == 4 && !dual_moe)
+        continue; // no split to dispatch without the 8060S copy
       const auto req = hcp_spec_request(rows);
       const auto sel = hcp::specialize::specialize_plan(req);
       hcp_sig[k] = sel.signature;
@@ -685,67 +1446,84 @@ struct Exl3Model {
         hcp_sig_choice[k] = std::string(chosen->name);
         hcp_sig_feature[k] = std::string(chosen->feature);
       }
-      // The placement the adapter actually built: every layer on the R9700,
-      // with the routed cold set on the 8060S. Only the decode placement is
-      // gated: the four row block mirrors a second copy of every routed expert
-      // on the 8060S and splits the hot jobs across both cards, which is not a
-      // layout the planner models, so it neither vouches for nor rejects it.
-      size_t match = hcp::specialize::npos;
-      if (k) {
-        std::cout << "hcp_plan rows=" << rows << " specialize=analysis best="
-                  << hcp_sig_choice[k] << "/" << hcp_sig_feature[k]
-                  << " margin=" << hcp_sig_margin[k]
-                  << " ctx_class=" << hcp_sig[k].ctx_class
-                  << " layers=" << hcp_sig[k].layers << std::endl;
-        continue;
+      hcp_exec_facts[k] = hcp_runtime_facts(rows);
+      hcp_exec[k] = hcp::exec::select(req, hcp_exec_facts[k]);
+      // S7/S8: how many variants the catalog and the payload refused. The
+      // selection is built once, so these counts are a property of it.
+      for (const auto &candidate : hcp_exec[k].candidates) {
+        if (candidate.rejection == hcp::exec::Reject::Kernel)
+          ++hcp_exec[k].kernel_rejects;
+        if (candidate.rejection == hcp::exec::Reject::Layout)
+          ++hcp_exec[k].layout_rejects;
       }
-      for (size_t c = 0; c < sel.candidates.size() && match == hcp::specialize::npos;
-           c++) {
-        const auto &cand = sel.candidates[c];
-        if (cand.features != hcp::specialize::NoFeature)
-          continue;
-        bool same = true;
-        for (size_t j = 0; j < cand.layer_device.size(); j++) {
-          const auto &demand = req.layers[j];
-          const bool cold = demand.layer == hcp::Layer::Moe &&
-                            demand.hot_bytes < demand.weight_bytes &&
-                            !(k && dual_moe);
-          same = same && cand.layer_device[j] == hcp::Device::R9700 &&
-                 cand.cold_device[j] ==
-                     (cold ? hcp::Device::Igpu : hcp::Device::R9700);
-        }
-        if (same)
-          match = c;
+      hcp_exec[k].layout_bytes = hcp_exec_facts[k].layout_bytes;
+      hcp_exec_bound[k] = hcp::exec::npos;
+      hcp_exec_route[k] = hcp::exec::npos;
+      hcp_exec_epoch[k] = 0;
+      const auto *host = hcp_exec[k].bound(hcp::exec::Plane::Host);
+      const auto *route = hcp_exec[k].bound(hcp::exec::Plane::DeviceRoute);
+      // Dispatch is admitted only on a subplan that validated against this
+      // placement, this device order, this descriptor pool and this KV
+      // reservation. Anything else keeps the host path.
+      hcp_plan_ok[k] = route != nullptr && route->valid();
+      if (hcp_plan_ok[k])
+        ++hcp_exec_trace.selected;
+      if (!hcp_plan_ok[k]) {
+        HcpTune &tune = hcp_tune[hcp_tune_slot(size_t(rows))];
+        tune.decided = true;
+        tune.reason = hcp::Reason::Unsafe;
       }
-      if (match == hcp::specialize::npos) {
-        std::cout << "hcp_plan rows=" << rows << " specialize=no-match"
-                  << std::endl;
-      } else if (sel.candidates[match].rejection) {
-        // The model does run this way, but the cost model cannot show the
-        // placement feasible, so dispatch is not admitted on its word.
-        hcp_plan_ok[k] = false;
-        hcp_tune[k].decided = true;
-        hcp_tune[k].reason = hcp::Reason::Unsafe;
-        std::cout << "hcp_plan rows=" << rows << " specialize=rejected reason="
-                  << hcp::specialize::describe(*sel.candidates[match].rejection)
-                  << std::endl;
-      } else {
-        const auto &est = sel.candidates[match].est;
-        std::cout << "hcp_plan rows=" << rows << " specialize=ok exec="
-                  << sel.candidates[match].name << "/"
-                  << sel.candidates[match].feature << " best="
-                  << hcp_sig_choice[k] << "/" << hcp_sig_feature[k]
-                  << " margin=" << hcp_sig_margin[k]
-                  << " vram_GiB=" << double(est.vram[0]) / double(size_t(1) << 30)
-                  << "/" << double(est.vram[1]) / double(size_t(1) << 30)
-                  << " comm_MiB=" << double(est.comm_bytes) / (1024.0 * 1024.0)
-                  << " ctx_class=" << hcp_sig[k].ctx_class
-                  << " layers=" << hcp_sig[k].layers << std::endl;
+      std::cout << "hcp_plan rows=" << rows << " specialize="
+                << (sel.ok ? "ok" : "no-match");
+      if (!sel.ok)
+        std::cout << " reason=" << hcp::specialize::describe(sel.failure);
+      std::cout << " exec=";
+      if (route)
+        std::cout << route->name << "/"
+                  << hcp::exec::descriptor_name(route->descriptor) << "/"
+                  << hcp::exec::kernel_name(route->kernel);
+      else
+        std::cout << "none";
+      std::cout << " host=";
+      if (host)
+        std::cout << host->name << "/"
+                  << hcp::exec::descriptor_name(host->descriptor) << "/"
+                  << hcp::exec::kernel_name(host->kernel);
+      else
+        std::cout << "none";
+      if (!sel.ok || !route)
+        std::cout << " fail=" << hcp::exec::reject_name(hcp_exec[k].failure);
+      std::cout << " best=" << hcp_sig_choice[k] << "/" << hcp_sig_feature[k]
+                << " margin=" << hcp_sig_margin[k];
+      if (const auto *est = route ? route : host) {
+        std::cout << " vram_GiB="
+                  << double(est->est.vram[0]) / double(size_t(1) << 30) << "/"
+                  << double(est->est.vram[1]) / double(size_t(1) << 30)
+                  << " comm_MiB="
+                  << double(est->est.comm_bytes) / (1024.0 * 1024.0);
+        if (est->est.replica_bytes)
+          std::cout << " replica_GiB="
+                    << double(est->est.replica_bytes) /
+                           double(size_t(1) << 30);
       }
+      std::cout << " ctx_class=" << hcp_sig[k].ctx_class
+                << " layers=" << hcp_sig[k].layers << std::endl;
     }
     // The plan the run actually uses is part of the descriptor identity: a
     // different plan can reorder the submits, so every slot is stale.
     desc_invalidate();
+  }
+
+  // The ordinal of a routed layer among the expert tables, which is the order
+  // `hcp_cold` was filled in. -1 for a layer that has no experts.
+  int hcp_routed_ordinal(int i) const {
+    if (i < 1 || size_t(i) >= pattern.size() || pattern[size_t(i)] != 'E')
+      return -1;
+    // The expert tables are keyed by the layer name the checkpoint uses, so the
+    // ordinal is whatever index the build assigned, not the position of the
+    // layer in the trunk.
+    auto it = hcp_index.find("layers." + std::to_string(i - 1) + ".");
+    return it == hcp_index.end() ? -1 : it->second;
   }
 
   hcp::ExecutionPlan hcp_plan_of_rows(int rows) const {
@@ -762,22 +1540,31 @@ struct Exl3Model {
                                              : hcp::Layer::Dense;
       plan.steps.push_back({layer, hcp::Device::R9700, 0, last});
       last.assign(1, plan.steps.size() - 1);
-      // A routed layer also runs its experts on the 8060S, and the next layer
-      // consumes that half, so the plan carries the cross-card edge. M=4 only
-      // has that edge when the full copy is resident.
-      if (kind == 'E' && (rows == 1 || dual_moe)) {
-        plan.steps.push_back({hcp::Layer::Moe, hcp::Device::Igpu, 1, last});
-        last.assign(1, plan.steps.size() - 1);
-      }
+      // A routed layer runs a second half on the 8060S when the placement put
+      // its cold experts there (decode) or when the four-row block mirrors the
+      // hot set (M=4 with the full copy). A layer whose experts are all
+      // resident has no peer half, so the plan does not invent a wait edge for
+      // work that will not be submitted.
+      const int ordinal = hcp_routed_ordinal(i);
+      const bool peer =
+          kind == 'E' &&
+          (rows == 4 ? dual_moe
+                     : ordinal >= 0 && hcp_cold[size_t(ordinal)] != 0);
+      if (!peer)
+        continue;
+      plan.steps.push_back({hcp::Layer::Moe, hcp::Device::Igpu, 1, last});
+      last.assign(1, plan.steps.size() - 1);
     }
     plan.steps.push_back({hcp::Layer::Head, hcp::Device::R9700, 0, last});
     return plan;
   }
 
-  static const char *hcp_workload_name(hcp::Workload w) {
+  static const char *hcp_workload_name(hcp::Workload w, size_t rows = 0) {
     switch (w) {
     case hcp::Workload::Plain: return "plain";
-    case hcp::Workload::Mtp: return "mtp";
+    // Two shapes draft, and the depth policy settles on one draft or three, so
+    // the block width is part of the name: they have separate profiles.
+    case hcp::Workload::Mtp: return rows == 2 ? "mtp2" : "mtp4";
     case hcp::Workload::Prefill: return "prefill";
     case hcp::Workload::Unsupported: break;
     }
@@ -800,28 +1587,43 @@ struct Exl3Model {
   // The plan is built once, after placement, because whether the 8060S half is
   // part of a layer depends on the residency that was actually chosen.
   void hcp_plan_build() {
+    // One profile per shape the decode loop can run. A two-row block is a
+    // Verify block with one draft and the depth policy settles on it for
+    // English, so it gets its own profile instead of borrowing the four-row
+    // one, which the same policy reaches only in the probe.
     hcp_tune[0].workload = hcp::Workload::Plain;
     hcp_tune[0].rows = 1;
     hcp_tune[1].workload = hcp::Workload::Mtp;
     hcp_tune[1].rows = 4;
     hcp_tune[2].workload = hcp::Workload::Prefill;
     hcp_tune[2].rows = 8;
+    hcp_tune[3].workload = hcp::Workload::Mtp;
+    hcp_tune[3].rows = 2;
     // No dispatched plan exists for a Prefill batch, so that workload is off
     // from the start instead of "still calibrating" forever.
     hcp_tune[2].decided = true;
     hcp_tune[2].reason = hcp::Reason::Unsafe;
-    for (int k = 0; k < 2; k++) {
-      hcp_plan[k] = hcp_plan_of_rows(k ? 4 : 1);
+    for (int k = 0; k < hcp_shapes; k++) {
+      const int rows = hcp_shape_rows(k);
+      HcpTune &tune = hcp_tune[hcp_tune_slot(size_t(rows))];
+      hcp_plan[k] = hcp_plan_of_rows(rows);
       hcp_plan_ok[k] = hcp_plan[k].valid();
-      if (!hcp_plan_ok[k]) {
-        hcp_tune[k].decided = true;
-        hcp_tune[k].reason = hcp::Reason::Unsafe;
+      if (rows == 4 && !dual_moe) {
+        // A four-row block without the 8060S copy has no split to run, so its
+        // slot is decided off rather than left calibrating. The plan still
+        // exists: the Verify commit rule describes the block it would submit.
+        hcp_plan_ok[k] = false;
+        tune.decided = true;
+        tune.reason = hcp::Reason::Unsafe;
+      } else if (!hcp_plan_ok[k]) {
+        tune.decided = true;
+        tune.reason = hcp::Reason::Unsafe;
       }
     }
   }
 
   int hcp_tune_slot(size_t M) const {
-    return M == 1 ? 0 : M == hcp_rows_max ? 1 : -1;
+    return M == 1 ? 0 : M == hcp_rows_max ? 1 : M == 2 ? 3 : -1;
   }
 
   // Arm the policy for the forward pass that is about to run. Only a pass the
@@ -833,7 +1635,8 @@ struct Exl3Model {
     if (hcp_mode != hcp::Mode::Auto || !hcp_prompt_done || !hcp_active())
       return;
     const int k = hcp_tune_slot(M);
-    if (k < 0 || !hcp_plan_ok[k])
+    const int shape = hcp_shape_slot(M);
+    if (k < 0 || shape < 0 || !hcp_plan_ok[shape])
       return;
     HcpTune &t = hcp_tune[k];
     if (!t.decided)
@@ -847,7 +1650,8 @@ struct Exl3Model {
     if (hcp_mode != hcp::Mode::Auto)
       return true;
     const int k = hcp_tune_slot(M);
-    if (k < 0 || !hcp_plan_ok[k])
+    const int shape = hcp_shape_slot(M);
+    if (k < 0 || shape < 0 || !hcp_plan_ok[shape] || !hcp_exec_route_ok(M))
       return false;
     const HcpTune &t = hcp_tune[k];
     if (t.decided)
@@ -867,7 +1671,7 @@ struct Exl3Model {
       t.decided = true;
       t.selected = hcp::Mode::Off;
       t.reason = hcp::Reason::Unsafe;
-      std::cout << "hcp_tune workload=" << hcp_workload_name(t.workload)
+      std::cout << "hcp_tune workload=" << hcp_workload_name(t.workload, t.rows)
                 << " rows=" << t.rows << " decision=off reason=unsafe"
                 << std::endl;
       return;
@@ -889,7 +1693,8 @@ struct Exl3Model {
     // A profile is only evidence for this build and this placement: the plan
     // had to validate, the plane had to be admitted, and the run must not have
     // faulted while the blocks were taken.
-    const bool verified = hcp_plan_ok[k] && hcp_active() &&
+    const int shape = hcp_shape_slot(size_t(t.rows));
+    const bool verified = shape >= 0 && hcp_plan_ok[shape] && hcp_active() &&
                           hcp_sup->faults() == 0;
     hcp::Profile profile{t.rows, verified, std::span(t.blocks), t.selected};
     const auto sel =
@@ -899,7 +1704,7 @@ struct Exl3Model {
     t.reason = sel.reason;
     t.median = sel.median_speedup;
     t.p = sel.p_value;
-    std::cout << "hcp_tune workload=" << hcp_workload_name(t.workload)
+    std::cout << "hcp_tune workload=" << hcp_workload_name(t.workload, t.rows)
               << " rows=" << t.rows << " blocks=" << t.have
               << " speedup=" << t.median << " p=" << t.p
               << " decision="
@@ -1016,12 +1821,20 @@ struct Exl3Model {
   std::string depth_status() const { return depth_policy.status(); }
   // A Plain step in the decode loop. It is timed here because it is the unit
   // the depth policy divides every round by.
-  void plain_step(std::vector<int> &out) {
+  void plain_step(std::vector<int> &out, int budget, bool fixed_run) {
+    // S10: one token is the proposal of a Plain step, and the committed prefix
+    // is that token. The transaction is opened before the pass so the position
+    // it records is the one the pass reads.
+    const auto ticket = hcp_tx_open(1, budget);
     const auto t0 = std::chrono::steady_clock::now();
     out.push_back(forward<1>({out.back()})[0]);
     const double ns = std::chrono::duration<double>(
                           std::chrono::steady_clock::now() - t0)
                           .count();
+    if (ticket) {
+      hcp_tx_close(*ticket, 1, budget, !fixed_run && out.back() == eos);
+      ++hcp_tx_plain;
+    }
     if (auto_depth)
       depth_policy.note(0, ns * 1e9, 1);
     ++plain;
@@ -1029,7 +1842,7 @@ struct Exl3Model {
   // What the control plane ended up doing, for the run summary.
   std::string hcp_status() const {
     if (!hcp_sup)
-      return "off";
+      return "off" + hcp_foundation_status();
     std::string s = hcp_sup->status();
     if (hcp_mode == hcp::Mode::Auto) {
       // Name every workload the selection covers, including the one that is
@@ -1039,10 +1852,12 @@ struct Exl3Model {
       for (const auto &t : hcp_tune) {
         if (t.rows == 4 && !dual_moe)
           continue; // M=4 is not admissible without the 8060S copy
+        if (t.workload == hcp::Workload::Unsupported)
+          continue;
         if (!first)
           s += " ";
         first = false;
-        s += hcp_workload_name(t.workload);
+        s += hcp_workload_name(t.workload, t.rows);
         s += "=";
         if (!t.decided)
           s += "calibrating";
@@ -1091,7 +1906,46 @@ struct Exl3Model {
                     hcp_sig_margin[0]);
       s += buf;
     }
-    return s;
+    // U1/S2: what the executable subplans actually did, so a run reports the
+    // path it took rather than the path the planner intended.
+    if (hcp_exec_trace.selected)
+      s += " " + hcp_exec_trace.summary();
+    return s + hcp_foundation_status();
+  }
+
+  // v3.3 S3-S10: the foundation contracts, each on the pass that ran. The
+  // counts are decisions, not passes: a reuse is a pass the binding survived.
+  std::string hcp_foundation_status() const {
+    if (hcp_prompt_done) {
+      char buf[320];
+      std::snprintf(
+          buf, sizeof(buf),
+          " s3=%s exposed_us=%.1f/%.1f chain=%llu/%llu"
+          " s4=%s md=%llu/%llu/%llu"
+          " s7=%llx/%llx"
+          " s8=%s xfer=%.1fKiB"
+          " s9=%llu/%llu"
+          " s10=%llu/%llu",
+          hcp_s3_mode == hcp::ExecutionMode::Hybrid ? "hybrid" : "host",
+          hcp_s3_rounds ? hcp_s3_exposed_ns / double(hcp_s3_rounds) / 1e3 : 0.0,
+          hcp_s3_exposed_max_ns / 1e3, (unsigned long long)hcp_s3_chain_ok,
+          (unsigned long long)(hcp_s3_chain_ok + hcp_s3_chain_fault),
+          hcp_md_rebuilds + hcp_md_reranks + hcp_md_reuses
+              ? hcp_md_name(hcp_md_change[0])
+              : "none",
+          (unsigned long long)hcp_md_rebuilds,
+          (unsigned long long)hcp_md_reranks, (unsigned long long)hcp_md_reuses,
+          (unsigned long long)hcp_kid_unfused[0],
+          (unsigned long long)hcp_kid_fold[0],
+          hcp_lay_ok[0] ? "ok" : "refused",
+          double(hcp_lay_bytes[0]) / 1024.0,
+          (unsigned long long)hcp_pool_leases,
+          (unsigned long long)hcp_pool_reuses,
+          (unsigned long long)hcp_tx_commits,
+          (unsigned long long)hcp_tx_plain);
+      return buf;
+    }
+    return {};
   }
 
   void note_round(int committed_rows, double ns) {
@@ -1107,14 +1961,18 @@ struct Exl3Model {
       : ck(checkpoint), cfg(checkpoint.cfg), pattern(checkpoint.cfg.pattern),
         mtp(enable_mtp), limit(capacity) {
     hcp_mode = hcp;
+    // The execution policy this binary was built and measured with, before any
+    // descriptor or kernel is used. A bound subplan may replace the default at
+    // the first pass; an explicit env choice is never overridden.
+    if (const char *e = std::getenv("UKA_EXL3_RESIDENT_DESC")) {
+      desc_resident_ = std::string(e) != "0";
+      desc_resident_forced_ = true;
+    }
+    desc_fuse_ = env_fuse_mode(desc_fuse_forced_);
     if (const char *e = std::getenv("UKA_DUAL_MOE"))
       dual_moe = std::atoi(e) != 0;
     if (const char *e = std::getenv("UKA_DUAL_STRIDE"))
       dual_stride = std::clamp(std::atoi(e), 1, 16);
-    // The plan description only depends on the pattern and the placement mode,
-    // so it is built before any device work: the Verify path uses it even when
-    // the control plane is off.
-    hcp_plan_build();
     build_desc_plan();
     auto start = std::chrono::steady_clock::now();
     require(pattern.size() == 72);
@@ -1239,7 +2097,16 @@ struct Exl3Model {
     upload_gdp_meta();
     upload_layer_meta();
     hcp_init();
+    // S7-S9: the verified catalog, the topology/generation the multidimensional
+    // key needs, and the scratch ledger. Built before the plan so the plan's
+    // kernel spellings and payload layouts are resolved against them.
+    hcp_foundation_init();
     hcp_gov_t0 = std::chrono::steady_clock::now();
+    // The plan depends on the placement that was just built: which routed
+    // layers kept a cold set on the 8060S decides whether they have a second
+    // half to submit. It is therefore described after the load, and the Verify
+    // path still has it even when the control plane is off.
+    hcp_plan_build();
     if (hcp::wants_dispatch(hcp_mode) || hcp_mode == hcp::Mode::Probe)
       hcp_specialize();
     load_seconds =
@@ -1603,6 +2470,10 @@ struct Exl3Model {
     // A new request may reuse the pool from a different prompt, so no slot is
     // trusted across reset().
     desc_invalidate();
+    // S10: a request is one session. The transaction is armed again at its first
+    // step with the state this reset leaves behind, so a snapshot from the
+    // previous request can never be resumed.
+    hcp_tx.reset();
   }
 
   // ---- launches -----------------------------------------------------------
@@ -1672,13 +2543,9 @@ struct Exl3Model {
   descriptor::SlotPlan desc_plan_{};
   descriptor::Epoch desc_epoch_{};
 
-  static bool resident_desc() {
-    static const bool on = [] {
-      const char *env = std::getenv("UKA_EXL3_RESIDENT_DESC");
-      return !env || std::string(env) != "0";
-    }();
-    return on;
-  }
+  // The measured default is resident descriptors; a bound subplan may say
+  // otherwise (the pool did not fit), and an operator's env choice wins.
+  bool resident_desc() const { return desc_resident_; }
 
   // The pointer block of every job is the only part a routed expert set can
   // change; the shape tail is fixed for the epoch. `rows` is the first tail
@@ -1719,6 +2586,9 @@ struct Exl3Model {
   // reallocation, a reset or a plan change has to invalidate all of them.
   void desc_invalidate() {
     desc_epoch_.bump();
+    // Device pointers may have moved, so every bound subplan is re-validated at
+    // the next pass instead of being trusted across the boundary.
+    ++hcp_alloc_epoch;
     for (DescPool *pool :
          {&desc_exl3[0], &desc_exl3[1], &desc_dense[0], &desc_dense[1]})
       descriptor::invalidate_all(pool->slots);
@@ -1776,6 +2646,9 @@ struct Exl3Model {
           std::copy(jobs.begin(), jobs.end(), pin);
           HIP(hipMemcpyAsync(dst, pin, bytes, hipMemcpyHostToDevice,
                              stream_of(dev)));
+          ++hcp_exec_trace.descriptor_uploads;
+        } else {
+          ++hcp_exec_trace.descriptor_reuses;
         }
         return reinterpret_cast<const J *>(dst);
       }
@@ -1785,6 +2658,7 @@ struct Exl3Model {
     std::copy(jobs.begin(), jobs.end(), pin);
     HIP(hipMemcpyAsync(fallback.p, pin, bytes, hipMemcpyHostToDevice,
                        stream_of(dev)));
+    ++hcp_exec_trace.descriptor_scratch;
     return reinterpret_cast<const J *>(fallback.p);
   }
 
@@ -1814,20 +2688,25 @@ struct Exl3Model {
   // into the matvec, 2: the input Hadamard folded in as well. UKA_EXL3_NO_FUSE
   // keeps the old path and UKA_EXL3_FUSE=out|full picks a folded one, so all
   // three can be measured apart.
-  static int fuse_mode() {
-    static const int mode = [] {
-      if (std::getenv("UKA_EXL3_NO_FUSE"))
+  // The runtime's measured default, captured once. `forced` says an operator
+  // picked a spelling explicitly, which a bound subplan must not override.
+  static int env_fuse_mode(bool &forced) {
+    forced = false;
+    if (std::getenv("UKA_EXL3_NO_FUSE")) {
+      forced = true;
+      return 0;
+    }
+    if (const char *e = std::getenv("UKA_EXL3_FUSE")) {
+      std::string s(e);
+      forced = true;
+      if (s == "out" || s == "output")
+        return 1;
+      if (s == "full" || s == "all")
+        return 2;
+      if (s == "none" || s == "off" || s == "0")
         return 0;
-      if (const char *e = std::getenv("UKA_EXL3_FUSE")) {
-        std::string s(e);
-        if (s == "out" || s == "output")
-          return 1;
-        if (s == "full" || s == "all")
-          return 2;
-        if (s == "none" || s == "off" || s == "0")
-          return 0;
-      }
-      // Both runtimes ran the same binary with and without the fold. The HIP
+    }
+    // Both runtimes ran the same binary with and without the fold. The HIP
       // runtime is 5.3% faster on decode and 0.3% on MTP, so it takes the fold.
       // The native runtime is 1.0% faster on plain decode once the fixed
       // descriptors stay resident, but 3.9% slower on a run that drafts, and
@@ -1835,13 +2714,13 @@ struct Exl3Model {
       // cannot tell them apart: the native runtime keeps the three launches and
       // lets the caller ask for the fold with UKA_EXL3_FUSE=out|full.
 #ifdef UKA_NATIVE_PROCESS
-      return 0;
+    return 0;
 #else
-      return 1;
+    return 1;
 #endif
-    }();
-    return mode;
   }
+
+  int fuse_mode() const { return desc_fuse_; }
   // One warp per 32 rows, so a pass has rows/32 warps; the k dimension is
   // split to put enough warps in flight per matrix. The split depends on the
   // matrix's rows only: a batch must reduce in exactly the order a single row
@@ -2525,7 +3404,7 @@ struct Exl3Model {
                                      Route &rt) {
     rt.hcp_group = -1;
     if (!hcp_active() || !hcp_allow(M) || record_hits ||
-        (M != 1 && M != hcp_rows_max))
+        (M != 1 && M != 2 && M != hcp_rows_max))
       return false;
     auto it = hcp_index.find(base);
     if (it == hcp_index.end())
@@ -2544,6 +3423,9 @@ struct Exl3Model {
     rt.hcp_group = idx;
     rt.hcp_epoch = epoch;
     rt.split = dual_moe && M == 4;
+    // A layer whose subplan validated and whose ring slot was reserved is a
+    // dispatched pass: the trace reports passes that ran, not passes planned.
+    ++hcp_exec_trace.executed;
     rt.used[0] = true;
     rt.used[1] = hcp_cold[size_t(idx)] || rt.split;
     const int slot = int(epoch % unsigned(hcp_events));
@@ -3325,6 +4207,11 @@ struct Exl3Model {
     // decision is known, which is the head wait: that is the part the next
     // round cannot start before.
     const auto t_round = std::chrono::steady_clock::now();
+    // S10: the block is the proposal and the commit is its verified prefix.
+    // The transaction is opened before the pass, so the state it records is the
+    // one the block reads, and the proposal is the widest prefix the round could
+    // possibly commit.
+    const auto ticket = hcp_tx_open(uint64_t(rows), budget);
     put_ids(ids_dev, &out.back(), 1);
     // The draft chain starts from the row the last round committed, and each
     // draft then feeds the next through dhid.
@@ -3390,10 +4277,22 @@ struct Exl3Model {
     live_slot = (live_slot + n) % state_banks;
     position += n;
     ++rounds;
+    if (ticket)
+      hcp_tx_close(*ticket, uint64_t(n), budget, !repeat && out.back() == eos);
     // The round's cost is the part that is on the critical path: the drafts and
     // the Verify block, both of which end in the head wait. The replay is
     // queued behind it and costs the same at every depth.
     note_round(n, std::chrono::duration<double>(t_committed - t_round).count());
+    // S3: the result-dependent interval is what the host did between the head
+    // wait and the next round's issue. It is measured here and the chain
+    // contract is replayed in shadow against the decision the host just made.
+    hcp_s3_note(
+        std::span<const int>(target.data(), size_t(n)),
+        std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                      t_committed)
+                .count() *
+            1e9,
+        budget, repeat);
     return n;
   }
 
@@ -3405,9 +4304,17 @@ struct Exl3Model {
     // head wait, so the elapsed time is the same critical path the decode loop
     // reports, with no extra synchronisation added for the measurement.
     const auto hcp_step_start = std::chrono::steady_clock::now();
+    // S9: the pass leases the scratch regions it is about to use. The lease is
+    // released once the head wait has retired them, so a region cannot be reused
+    // before the completion this pass needs is visible.
+    hcp_pool_open();
     // The descriptor slots are keyed by position in the pass, so a new pass
     // starts at slot 0 and a shape change is a new epoch.
     desc_begin_pass(M);
+    // The sequence this pass will read is a cost input; the reservation it has
+    // to stay inside is the plan's validity signature.
+    hcp_ctx_active = uint32_t(position + int(M));
+    hcp_exec_bind(M);
     hcp_tune_start(M);
     require(position + int(M) <= limit);
     require(!ids_ready || !engram);
@@ -3484,6 +4391,7 @@ struct Exl3Model {
     }
     hcp_poll();
     auto result = head_dev<M>(every_row);
+    hcp_pool_close();
     hcp_validate();
     hcp_tune_note(M, std::chrono::duration<double>(
                          std::chrono::steady_clock::now() - hcp_step_start)
