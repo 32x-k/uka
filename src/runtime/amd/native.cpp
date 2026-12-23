@@ -1,4 +1,5 @@
 #include "native.hpp"
+#include "native_experiments.hpp"
 #include "hcq_template.hpp"
 #include "abi/kfd.hpp"
 #include "abi/pm4.hpp"
@@ -715,20 +716,8 @@ void write_hsa_dispatch_record(std::byte *out, abi::Dimensions groups,
   store64(out + 40, kernarg);
 }
 
-uint32_t experimental_cache_mode() {
-  static const uint32_t mode = [] {
-    const char *env = std::getenv("UKA_NATIVE_CACHE_MODE");
-    if (!env || !std::strcmp(env, "full")) return 0u;
-    if (!std::strcmp(env, "narrow")) return 1u;
-    if (!std::strcmp(env, "minimal")) return 2u;
-    return 0u;
-  }();
-  return mode;
-}
-
-abi::Pm4 submission_pm4(uint32_t arch) {
+abi::Pm4 submission_pm4(uint32_t arch, uint32_t mode) {
   auto traits = abi::pm4(arch);
-  const uint32_t mode = experimental_cache_mode();
   if (!mode) return traits;
   if (arch == 120001) {
     constexpr uint32_t gli = 1u, glk_inv = 1u << 7, glv_inv = 1u << 8;
@@ -777,10 +766,10 @@ struct NativeQueue::Impl {
   uint64_t batch_last_fence = 0;
   uint32_t *batch_end = nullptr;
   static constexpr uint32_t indirect_dwords = 4;
-  const bool batching_enabled = [] {
-    const char *env = std::getenv("UKA_NATIVE_BATCH");
-    return !env || std::string(env) != "0";
-  }();
+  // Switches and their measured verdicts live in native_experiments.hpp.
+  const detail::NativeExperiments experiments =
+      detail::NativeExperiments::from_environment();
+  const bool batching_enabled = experiments.batching;
   // A decode step resubmits the same (kernel, kernarg slot, grid, LDS) tuples in
   // the same order, so the 48-dword execution packet can be replayed instead of
   // re-encoded. Measured below the wall-clock noise of this workload, so it is
@@ -792,25 +781,10 @@ struct NativeQueue::Impl {
     std::array<uint32_t, 48> words{};
   };
   std::vector<IbCacheEntry> ib_cache;
-  // UKA_NATIVE_LAUNCH_SAFE is the stop switch for every launch-path change: it
-  // is read first and, unless it says "0", the new paths stay off.
-  const bool launch_safe = [] {
-    const char *env = std::getenv("UKA_NATIVE_LAUNCH_SAFE");
-    return env && std::string(env) != "0";
-  }();
-  const bool ib_replay_enabled = [this] {
-    if (launch_safe) return false;
-    const char *env = std::getenv("UKA_NATIVE_IB_REPLAY");
-    return env && std::string(env) != "0";
-  }();
+  const bool ib_replay_enabled = experiments.ib_replay;
   // Step cap: a replay that somehow ran away stops replaying and falls back to
-  // encoding instead of looping. Zero means "use the default".
-  const uint64_t ib_replay_cap = [] {
-    const char *env = std::getenv("UKA_NATIVE_IB_REPLAY_MAX");
-    if (!env || !*env) return uint64_t(4000000);
-    const auto value = std::strtoull(env, nullptr, 10);
-    return value ? uint64_t(value) : uint64_t(4000000);
-  }();
+  // encoding instead of looping.
+  const uint64_t ib_replay_cap = experiments.ib_replay_cap;
   bool ib_replay_capped = false;
   uint64_t ib_replays = 0, ib_builds = 0;
   static uint64_t ib_key(uint64_t entry_point, uint64_t kernarg, uint64_t rsrc1,
@@ -831,16 +805,7 @@ struct NativeQueue::Impl {
     mix(threads[0] | (uint64_t(threads[1]) << 11) | (uint64_t(threads[2]) << 22));
     return h ? h : 1;
   }
-  const size_t batch_kernel_limit = [this] {
-    if (!batching_enabled) return size_t(1);
-    const char *env = std::getenv("UKA_NATIVE_BATCH_KERNELS");
-    if (!env) return size_t(8);
-    char *end = nullptr;
-    const unsigned long value = std::strtoul(env, &end, 10);
-    if (!end || *end || value < 1 || value > 16)
-      throw std::invalid_argument("invalid UKA_NATIVE_BATCH_KERNELS");
-    return size_t(value);
-  }();
+  const size_t batch_kernel_limit = experiments.kernel_limit();
 
   Impl(std::shared_ptr<detail::DeviceImpl> owner, size_t slot_count,
        uint32_t capacity, uint32_t publication,
@@ -1107,8 +1072,8 @@ struct NativeQueue::Impl {
     auto &batch_memory = slots[batch_slot].ib;
     auto *begin = reinterpret_cast<uint32_t *>(batch_memory->va);
     const auto signal = abi::completion_signal_packet(
-        submission_pm4(device->info.arch), fence_address(),
-        uint32_t(batch_last_fence));
+        submission_pm4(device->info.arch, experiments.cache_mode),
+        fence_address(), uint32_t(batch_last_fence));
     const size_t used = size_t(batch_end - begin);
     if (used + signal.size() > batch_memory->size() / sizeof(uint32_t))
       throw std::logic_error("batched indirect buffer overflow");
@@ -1126,7 +1091,8 @@ struct NativeQueue::Impl {
                     uint64_t entry_point, abi::Dimensions groups,
                     abi::Dimensions threads, uint32_t lds_bytes, uint64_t fence,
                     std::chrono::steady_clock::time_point deadline) {
-    const auto pm4_traits = submission_pm4(device->info.arch);
+    const auto pm4_traits =
+        submission_pm4(device->info.arch, experiments.cache_mode);
     const size_t completion_dwords = abi::completion_signal_packet(
                                          pm4_traits, 0, 0)
                                          .size();
@@ -1164,7 +1130,7 @@ struct NativeQueue::Impl {
     const abi::ComputeDispatch dispatch_spec{
         entry_point, kernarg_va, 0, kernel.rsrc1, kernel.rsrc2,
         kernel.rsrc3, lds_bytes, groups, threads};
-    if (ib_replay_enabled && ib_replays < ib_replay_cap) {
+    if (ib_replay_enabled && ib_replays < ib_replay_cap) [[unlikely]] {
       const uint64_t key = ib_key(entry_point, kernarg_va, kernel.rsrc1,
                                   kernel.rsrc2, kernel.rsrc3, lds_bytes, groups,
                                   threads);
@@ -1240,7 +1206,8 @@ struct NativeQueue::Impl {
     if (entry_point >> 48)
       throw std::runtime_error("shader entry does not fit COMPUTE_PGM_HI");
     const bool uses_dispatch_ptr = (kernel.properties & 0x2u) != 0;
-    const auto pm4_traits = submission_pm4(device->info.arch);
+    const auto pm4_traits =
+        submission_pm4(device->info.arch, experiments.cache_mode);
     if (batching_enabled && !dependency && !uses_dispatch_ptr) {
       append_batch(kernel, arguments, entry_point, groups, threads, lds_bytes, fence, deadline);
       if (batch_count == 1 && in_use_slots == 1)

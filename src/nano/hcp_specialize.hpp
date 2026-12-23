@@ -144,9 +144,10 @@ struct Costs {
   double descriptor_ns = 2500;
   double descriptors_per_layer = 5.8;   // measured uploads per sublayer
   double fixed_descriptor_share = 0.55; // share byte-identical across steps
-  // R2: the host command build is pipelined behind the GPU, so only the part
-  // that is not hidden can be won back by replaying a prebuilt IB or by moving
-  // the doorbell to the device.
+  // R2: the host command build is pipelined behind the GPU, so replaying a
+  // prebuilt IB or moving the doorbell to the device only removes work that is
+  // already hidden. The submit/fence tail is what stays exposed, which is why a
+  // replay-only candidate has no critical-path gain (see NoCriticalPathGain).
   double host_overlap = 0.92;
   double ib_replay_share = 0.35;    // command-build share a replay removes
   double publish_host_share = 0.60; // doorbell share the device takes over
@@ -154,6 +155,38 @@ struct Costs {
   // EXL3 sublayer. Measured at +1.0% on a plain single-row decode step and
   // -3.9% on a step that also drafts, so it is a plain-decode candidate only.
   double fusion_saving_ns = 2200; // per layer, plain single-row decode
+  // U1, MTP: a round is a draft chain followed by one Verify block. Measured on
+  // the Nano EXL3-INT8 path (R9700, 72 layers, 256-token answers): a Plain step
+  // is 17.3 ms, a two-row round 26.4 ms and a four-row round 39.7 ms, and the
+  // draft chain is 1.5 ms per draft - 4.5 ms of a 38.7 ms four-row round. The
+  // block is 88% of the round and the host-side synchronisation between rounds
+  // is the GPU doing that block, not work on top of it, so a draft pass is
+  // charged here and the round's host bookkeeping is not.
+  double draft_ns = 1500000; // one draft pass, once per round
+  // Phase B split the round into the components above on the same path, one
+  // two-row round of 28 layers being 23.1 ms. Per layer: the head-of-layer
+  // read-back that waits for the dense half is 0.40 ms, the routed expert
+  // passes are 0.22 ms of GPU time (waited for at the cross-device sync), the
+  // host command build is 0.08 ms, and the weighted sum with its norm is
+  // 0.003 ms. The host is therefore not the critical path, and the constants
+  // here are confirmed rather than retuned.
+  //
+  // The cross-card handoff is charged by `sync_ns`: the R9700 waits 0.6-2.1 us
+  // on the 8060S output event of a dispatched layer, and the 8060S's whole
+  // peer pass - plan, both expert passes, activation - is 4.2-5.8 us. A layer
+  // whose experts are all resident on the R9700 still queues that pass, but at
+  // 3% of layers and a few microseconds each, skipping it is bounded by 0.002%
+  // of a round and did not separate from noise. The expert output copy-back is
+  // charged at its full M*A*L length for the same reason: a second copy of it
+  // measured inside noise, so no part of it is on the critical path.
+  //
+  // Rows of a verify block that route to the same expert do not share a job, so
+  // 29% of the (row, expert) pairs of a four-row block repeat a tile read. After
+  // the depth policy settles on one draft a four-row block is 4 of 151 rounds,
+  // which puts the sharing opportunity near 1% of a round even if it were free,
+  // and a two-row block - the shape the policy actually picks - repeats almost
+  // none. Sharing them needs a grouped descriptor build on the device, so it is
+  // not a candidate at that size.
 };
 
 enum Feature : uint32_t {
@@ -195,6 +228,7 @@ enum class RejectReason : uint8_t {
   InfeasibleVram,
   FeatureUnsupported,
   InvalidPlan,
+  NoCriticalPathGain,
   NoCandidate
 };
 
@@ -207,13 +241,24 @@ constexpr std::string_view describe(RejectReason reason) {
   case RejectReason::InfeasibleVram: return "infeasible-vram";
   case RejectReason::FeatureUnsupported: return "feature-unsupported";
   case RejectReason::InvalidPlan: return "invalid-plan";
+  case RejectReason::NoCriticalPathGain: return "no-critical-path-gain";
   case RejectReason::NoCandidate: return "no-candidate";
   }
   return "unknown";
 }
 
+// The request latency is described by the four components the critical path
+// actually cares about. `cpu_build_ns` and `overlap_ns` are reported for
+// diagnosis but are deliberately *not* part of `critical_ns`: host work that
+// the GPU hides behind its own arithmetic cannot shorten the wall clock, and a
+// selector that scores it would pick a change the measurement says is free.
 struct Estimate {
-  double ns = 0; // end-to-end for the request
+  double ns = 0;                  // end-to-end for the request
+  double critical_ns = 0;          // exposed path the request waits on
+  double cpu_build_ns = 0;         // CPU command build + descriptor staging
+  double overlap_ns = 0;           // CPU build hidden behind GPU arithmetic
+  double gpu_exposed_stall_ns = 0; // GPU waits on CPU / descriptor uploads
+  double comm_wait_ns = 0;         // inter-device critical-path waits
   double joules = 0;
   uint64_t vram[3] = {};
   uint64_t host_bytes = 0;
@@ -244,6 +289,10 @@ struct Candidate {
   std::vector<Device> cold_device;
   uint32_t features = NoFeature;
   Estimate est{};
+  // Critical-path nanoseconds this candidate saves against the same layout
+  // without any feature. A feature that only removes overlapped CPU work has
+  // a gain of zero and is not eligible.
+  double critical_gain_ns = 0;
   std::optional<RejectReason> rejection;
   ExecutionPlan plan{};
   uint32_t devices_used = 0;
@@ -338,6 +387,22 @@ inline double link_bytes_per_ns(const LinkProfile &link, double staging) {
   return link.bandwidth_gbps * (link.kind == LinkKind::Host ? staging : 1.0);
 }
 
+// Rows a Verify round commits: the first row always, then one per draft the
+// target reproduces. The acceptance belongs to the draft's position in the
+// chain, so the rows are 1 + a + a^2 + ..., not 1 + a * depth. Measured on the
+// English prompt (a = 0.66) a four-row round committed 2.18 rows: the chain
+// says 2.34 and the linear form says 2.98, which would credit a deep block with
+// rows it does not return.
+inline double committed_rows(double acceptance, uint32_t depth) {
+  const double a = std::clamp(acceptance, 0.0, 1.0);
+  double rows = 1, p = 1;
+  for (uint32_t i = 0; i < depth; ++i) {
+    p *= a;
+    rows += p;
+  }
+  return rows;
+}
+
 // Per-layer cost in nanoseconds for one request phase.
 struct LayerCost {
   double compute_ns = 0;
@@ -345,9 +410,14 @@ struct LayerCost {
   uint64_t transfer_bytes = 0;
   uint64_t resident_bytes = 0;
   uint64_t state_bytes = 0;
-  // Per-sublayer work that does not scale with bytes: the job-descriptor
-  // uploads and whatever is left of the host command build after overlap.
-  double command_ns = 0;
+  // Four explicitly separated components. `cpu_build_ns` is the host work to
+  // encode a submit; `overlap_ns` is the part of it the GPU hides; the
+  // descriptor uploads and the submit tail are on the GPU timeline and show up
+  // as `gpu_exposed_stall_ns`; `comm_wait_ns` is a device-to-device wait.
+  double cpu_build_ns = 0;
+  double overlap_ns = 0;
+  double gpu_exposed_stall_ns = 0;
+  double comm_wait_ns = 0;
 };
 
 inline LayerCost layer_cost(const Request &request, const QuantProfile &quant,
@@ -399,23 +469,35 @@ inline LayerCost layer_cost(const Request &request, const QuantProfile &quant,
   }
 
   // Descriptor uploads are a GPU-side cost: each one is a staging copy plus a
-  // copy-kernel dispatch, so it sits on the same timeline as the layer. A verify
-  // step runs the draft pass once per candidate, so it uploads that many times.
-  const double passes = phase == PlanPhase::Verify
-                            ? 1.0 + double(std::max(1u, request.mtp_depth))
-                            : 1.0;
-  double command = request.costs.descriptor_ns *
-                   request.costs.descriptors_per_layer * passes;
+  // copy-kernel dispatch, so it sits on the same timeline as the layer. A draft
+  // pass runs the MTP layer only, not the model, so it does not upload a
+  // descriptor set per layer; its measured cost is `draft_ns` once per round
+  // (see estimate), and multiplying the upload count by the depth would charge
+  // a full model pass of staging for one layer of work.
+  double descriptor_gpu = request.costs.descriptor_ns *
+                          request.costs.descriptors_per_layer;
   if (features & ResidentDescriptors)
-    command *= 1.0 - request.costs.fixed_descriptor_share;
-  // The host command build is hidden behind the GPU except for the tail.
-  double host = request.costs.launch_ns;
-  if (features & FixedIbReplay) host *= 1.0 - request.costs.ib_replay_share;
-  if (features & DevicePublish) host *= 1.0 - request.costs.publish_host_share;
-  command += host * (1.0 - request.costs.host_overlap);
+    descriptor_gpu *= 1.0 - request.costs.fixed_descriptor_share;
+  // The host command build is pipelined behind the GPU. A prebuilt IB replay
+  // or a device-published doorbell removes encoding work, but only the part
+  // that is hidden: the submit/fence tail stays on the timeline. That is why a
+  // replay-only candidate reduces cpu_build_ns and leaves the critical path
+  // exactly where it was.
+  double host_build = request.costs.launch_ns;
+  if (features & FixedIbReplay)
+    host_build *= 1.0 - request.costs.ib_replay_share;
+  if (features & DevicePublish)
+    host_build *= 1.0 - request.costs.publish_host_share;
+  cost.cpu_build_ns = host_build + descriptor_gpu;
+  cost.overlap_ns = host_build * request.costs.host_overlap;
+  double exposed = descriptor_gpu +
+                   request.costs.launch_ns * (1.0 - request.costs.host_overlap);
   if (features & KernelFusion)
-    command -= request.costs.fusion_saving_ns;
-  cost.command_ns = std::max(0.0, command);
+    exposed -= request.costs.fusion_saving_ns;
+  cost.gpu_exposed_stall_ns = std::max(0.0, exposed);
+  // A cold shard is streamed over the link before the layer can finish, so the
+  // transfer is a communication wait on the critical path, not hidden work.
+  cost.comm_wait_ns = cost.transfer_ns;
   return cost;
 }
 
@@ -492,6 +574,7 @@ inline Estimate estimate(const Request &request, const std::vector<Device> &laye
                ? double(request.layers[i].activation_bytes) / link_bw
                : std::numeric_limits<double>::infinity());
       start = std::max(start, finish + handoff);
+      total.comm_wait_ns += handoff;
       if (features & AsyncPipeline)
         overlap_credit +=
             std::min(cost.transfer_ns, 0.5 * cost.compute_ns) *
@@ -504,7 +587,11 @@ inline Estimate estimate(const Request &request, const std::vector<Device> &laye
       launch *= request.costs.elastic_launch_scale;
     const double span =
         std::max(0.0, cost.compute_ns - request.costs.launch_ns) +
-        cost.transfer_ns + launch + cost.command_ns;
+        cost.comm_wait_ns + launch + cost.gpu_exposed_stall_ns;
+    total.cpu_build_ns += cost.cpu_build_ns;
+    total.overlap_ns += cost.overlap_ns;
+    total.gpu_exposed_stall_ns += cost.gpu_exposed_stall_ns;
+    total.comm_wait_ns += cost.comm_wait_ns;
     finish = start + span;
     ready[size_t(device)] = finish;
     previous = device;
@@ -515,20 +602,36 @@ inline Estimate estimate(const Request &request, const std::vector<Device> &laye
       total.host_bytes += cost.transfer_bytes;
     total.joules += double(cost.resident_bytes) * request.costs.joule_per_byte;
   }
+  // The draft chain is one pass over the MTP layer per draft, so it is a cost
+  // of the round and not of a layer: charge it once, before the round is
+  // divided by the rows it commits.
+  if (phase == PlanPhase::Verify)
+    finish += double(request.mtp_depth) * request.costs.draft_ns;
   finish = std::max(0.0, finish - overlap_credit);
 
-  // Convert one pass into a per-request latency.
+  // Convert one pass into a per-request latency. Every component is scaled by
+  // the same factor so the reported parts stay comparable with `ns`; they are
+  // not a partition of it, because compute and launch are separate terms.
   double per_request = finish;
+  double scale = 1.0;
   if (request.workload == Workload::Prefill) {
     per_request = finish; // one prompt, already chunked
   } else if (request.workload == Workload::Mtp) {
     const double committed =
-        1.0 + request.acceptance * double(std::max(1u, request.mtp_depth));
+        committed_rows(request.acceptance, request.mtp_depth);
     per_request = finish / std::max(1.0, committed);
+    scale = double(std::max(1u, request.output)) / std::max(1.0, committed);
+  } else {
+    scale = double(std::max(1u, request.output));
   }
   total.ns = request.workload == Workload::Prefill
                  ? finish
                  : per_request * double(std::max(1u, request.output));
+  total.critical_ns = total.ns;
+  total.cpu_build_ns *= scale;
+  total.overlap_ns *= scale;
+  total.gpu_exposed_stall_ns *= scale;
+  total.comm_wait_ns *= scale;
   total.finite = std::isfinite(total.ns) && std::isfinite(total.joules);
   return total;
 }
@@ -660,15 +763,20 @@ inline PlanSelection specialize_plan(const Request &request) {
   result.key.validity = result.signature;
   result.key.link_class = impl::link_class(request);
 
-  static constexpr std::array<uint32_t, 10> feature_sets{
+  static constexpr std::array<uint32_t, 11> feature_sets{
       NoFeature,     AsyncPipeline,    DevicePublish,
       QuiesceControl, EnergyAware,     ElasticOccupancy,
-      ResidentDescriptors, ResidentDescriptors | KernelFusion,
+      ResidentDescriptors, FixedIbReplay,
+      ResidentDescriptors | KernelFusion,
       ResidentDescriptors | FixedIbReplay,
       ResidentDescriptors | FixedIbReplay | DevicePublish};
 
   const auto base_layouts = layouts(request);
   for (const auto &layout : base_layouts) {
+    // The critical path of this layout without any feature is the reference a
+    // feature has to beat. It is computed once per layout, not per candidate.
+    const Estimate layout_base =
+        impl::estimate(request, layout.layers, layout.cold, NoFeature);
     for (const uint32_t features : feature_sets) {
       if (features == DevicePublish && request.workload == Workload::Prefill)
         continue; // prefill already owns the device for the whole prompt
@@ -682,12 +790,26 @@ inline PlanSelection specialize_plan(const Request &request) {
       candidate.est =
           impl::estimate(request, layout.layers, layout.cold, features);
       candidate.plan = impl::to_plan(request, layout.layers, layout.cold);
+      if (features != NoFeature)
+        candidate.critical_gain_ns =
+            layout_base.critical_ns - candidate.est.critical_ns;
       if (!impl::feature_supported(features, request, layout.layers)) {
         candidate.rejection = RejectReason::FeatureUnsupported;
       } else if (!impl::finite_estimate(candidate.est)) {
         candidate.rejection = RejectReason::NonFiniteCost;
       } else if (!candidate.plan.valid()) {
         candidate.rejection = RejectReason::InvalidPlan;
+      } else if (features != NoFeature &&
+                 candidate.est.cpu_build_ns < layout_base.cpu_build_ns &&
+                 candidate.est.gpu_exposed_stall_ns >=
+                     layout_base.gpu_exposed_stall_ns &&
+                 candidate.est.critical_ns >= layout_base.critical_ns) {
+        // The candidate removes host work the GPU already hides. CPU time is
+        // not a win on its own, so it is rejected instead of being selected
+        // on a number the wall clock never sees. This is the measured IB
+        // replay case; ResidentDescriptors removes GPU-exposed uploads and
+        // stays eligible.
+        candidate.rejection = RejectReason::NoCriticalPathGain;
       } else {
         for (size_t d = 0; d < 3; ++d)
           if (candidate.est.vram[d] &&
@@ -708,8 +830,9 @@ inline PlanSelection specialize_plan(const Request &request) {
     const auto &candidate = result.candidates[i];
     if (candidate.rejection)
       continue;
-    const double score =
-        candidate.est.ns + candidate.est.joules * request.costs.energy_weight;
+    // Selection is on the exposed critical path, never on overlapped CPU work.
+    const double score = candidate.est.critical_ns +
+                         candidate.est.joules * request.costs.energy_weight;
     const size_t steps = candidate.plan.steps.size();
     const bool better =
         score < best ||

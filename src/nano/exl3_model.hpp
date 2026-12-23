@@ -10,6 +10,7 @@
 // decides placement and drives the same reference arithmetic the MXFP4 path
 // uses for the residual, routing, GDP recurrence and head selection.
 #include "commit.hpp"
+#include "descriptor_slots.hpp"
 #include "device.hpp"
 #include "engram_sidecar.hpp"
 #include "exl3_kernels.hpp"
@@ -22,6 +23,7 @@
 #include "hcp_plan.hpp"
 #include "hcp_specialize.hpp"
 #include "kv_store.hpp"
+#include "mtp_depth.hpp"
 #include "short_mqa.hpp"
 #include <chrono>
 #include <cstdlib>
@@ -741,6 +743,9 @@ struct Exl3Model {
                   << " layers=" << hcp_sig[k].layers << std::endl;
       }
     }
+    // The plan the run actually uses is part of the descriptor identity: a
+    // different plan can reorder the submits, so every slot is stale.
+    desc_invalidate();
   }
 
   hcp::ExecutionPlan hcp_plan_of_rows(int rows) const {
@@ -912,6 +917,17 @@ struct Exl3Model {
   // per-sublayer scratch that replaces the host round trips.
   float *wide = nullptr, *dx = nullptr, *dshort = nullptr, *dproj = nullptr,
         *dcomb = nullptr, *dmoe = nullptr, *dhid = nullptr, *dtmp = nullptr;
+  // The hidden state of every row a Verify block produced. It is the only thing
+  // a round needs from the block: the draft layer starts from the row the round
+  // committed and replays the accepted rows, all on the device. Keeping it here
+  // instead of in a host vector removes the block's device-to-host copy and the
+  // row-by-row copies back that the replay used to pay for.
+  float *drows = nullptr;
+  // The hidden row the next draft chain starts from: the row the last round
+  // committed. It has its own slot because the draft layer uses dhid as
+  // scratch, so dhid itself is only guaranteed to hold this row between the
+  // copy that restores it and the first draft that overwrites it.
+  float *dcarry = nullptr;
   int32_t *idpin = nullptr;
   // Token ids are staged through a rotating pinned ring. An async copy reads
   // the pinned source, so a slot must not be rewritten until the copy has
@@ -950,48 +966,65 @@ struct Exl3Model {
   // advances by the committed length instead of copying 6 MiB per round.
   float *conv_banks = nullptr, *gdp_meta = nullptr;
   int conv_live = 0;
-  std::array<Vec, chunk> hidden;
   int position = 0, live_slot = 0, limit = dsa::top, eos = -1;
   int hot = 0, hot_total = 0;
   double load_seconds = 0;
   // Speculative rows are candidates until Verify commits a prefix, so their
   // GDP convolution history and recurrent banks are staged separately.
   bool speculative = false;
-  double mtp_threshold = 2.8;
   int state_banks = 1;
   int accepted = 0, proposed = 0, rounds = 0, plain = 0;
   std::array<int, 3> accepted_by_depth{};
-  // Adaptive speculation keeps MTP only while the drafts of the last rounds
-  // still pay for the extra Verify row.
-  static constexpr int auto_window = 8;
-  std::array<int, auto_window> recent{};
-  int recent_at = 0, recent_n = 0;
-  bool auto_on = true, auto_decided = false;
-  double mtp_rate() const {
-    int total = 0;
-    for (int i = 0; i < recent_n; i++)
-      total += recent[i];
-    return recent_n ? double(total) / recent_n : 3;
+  // ---- MTP depth ---------------------------------------------------------
+  // A round proposes `depth` drafts and verifies `depth + 1` rows in one block.
+  // The tokens it commits are the same for every depth, so the depth is only a
+  // cost choice: a fixed depth is the configured shape, and --mtp-auto replaces
+  // it with the measured choice of mtp_depth.hpp (0 is a Plain step).
+  int depth_max = 3;
+  int depth = 3;
+  bool auto_depth = false;
+  mtp_depth::DepthPolicy depth_policy;
+  // The wall clock of the last round, which is the cost the depth policy
+  // divides the rows of a round by.
+  double round_ns = 0;
+  int verify_rows() const { return depth + 1; }
+  // Arm the policy for a request. The budget decides whether the probes fit:
+  // a short answer keeps the fixed depth instead of spending itself on
+  // calibration.
+  void arm_depth(int remaining) {
+    depth = depth_max;
+    depth_policy = mtp_depth::DepthPolicy(depth_max, remaining);
   }
-  // A Verify row of four costs about one Plain row here, because the trellis
-  // tile is read once and reused, but every round also pays three draft rows
-  // and three full 262144-row head passes. The measured break even on the
-  // R9700 is 2.7 committed rows per round, so an automatic switch keeps MTP
-  // only when the recent rounds clear that.
-  //
-  // The window therefore counts committed rows (the n a round commits), not
-  // accepted drafts (n - 1): a round that commits three rows used to be
-  // recorded as 2, so the threshold rejected exactly the rounds that pay off.
-  // The decision is taken once, when the first full window has been recorded,
-  // and then frozen for the rest of the request: alternating between the two
-  // paths would make one request's speed depend on its own first eight rounds.
-  // reset() re-arms it, so a new request decides again.
-  bool want_mtp() {
-    if (!auto_decided && recent_n == auto_window) {
-      auto_decided = true;
-      auto_on = mtp_rate() >= mtp_threshold;
-    }
-    return auto_on;
+  // The depth the next round should run at, 0 for a Plain step. A fixed depth
+  // answers with itself, so --mtp is exactly the shape it was.
+  int next_depth(int remaining) {
+    const int d = auto_depth ? depth_policy.next(remaining) : depth;
+    // A round commits at most d + 1 rows, so a round the remaining budget
+    // cannot cover is a Plain step: it must not run past the count. The policy
+    // holds this rule while it probes and the fixed path holds it always; after
+    // the decision it is the model that has to, so the tail of an answer is the
+    // same Plain tail the fixed path has.
+    if (d < 1 || remaining < d + 1)
+      return 0;
+    depth = d;
+    return d;
+  }
+  // The depth the request settled on, for the run summary.
+  int chosen_depth() const {
+    return auto_depth && depth_policy.decided() ? depth_policy.depth() : depth;
+  }
+  std::string depth_status() const { return depth_policy.status(); }
+  // A Plain step in the decode loop. It is timed here because it is the unit
+  // the depth policy divides every round by.
+  void plain_step(std::vector<int> &out) {
+    const auto t0 = std::chrono::steady_clock::now();
+    out.push_back(forward<1>({out.back()})[0]);
+    const double ns = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+    if (auto_depth)
+      depth_policy.note(0, ns * 1e9, 1);
+    ++plain;
   }
   // What the control plane ended up doing, for the run summary.
   std::string hcp_status() const {
@@ -1061,10 +1094,10 @@ struct Exl3Model {
     return s;
   }
 
-  void note_round(int committed_rows) {
-    recent[size_t(recent_at)] = committed_rows;
-    recent_at = (recent_at + 1) % auto_window;
-    recent_n = std::min(recent_n + 1, auto_window);
+  void note_round(int committed_rows, double ns) {
+    round_ns = ns;
+    if (auto_depth)
+      depth_policy.note(depth, ns * 1e9, committed_rows);
   }
 
   Exl3Model(Exl3Checkpoint &checkpoint, bool enable_mtp, int capacity,
@@ -1082,6 +1115,7 @@ struct Exl3Model {
     // so it is built before any device work: the Verify path uses it even when
     // the control plane is off.
     hcp_plan_build();
+    build_desc_plan();
     auto start = std::chrono::steady_clock::now();
     require(pattern.size() == 72);
     int count = 0;
@@ -1174,6 +1208,8 @@ struct Exl3Model {
     dcomb = (float *)gpu[0].alloc(chunk * L * sizeof(float));
     dmoe = (float *)gpu[0].alloc(chunk * D * sizeof(float));
     dhid = (float *)gpu[0].alloc(chunk * D * sizeof(float));
+    drows = (float *)gpu[0].alloc(4 * D * sizeof(float));
+    dcarry = (float *)gpu[0].alloc(D * sizeof(float));
     dtmp = (float *)gpu[0].alloc(chunk * 2 * D * sizeof(float));
     hval = (float *)gpu[0].alloc(size_t(chunk) * 64 * sizeof(float));
     hidx = (int *)gpu[0].alloc(size_t(chunk) * 64 * sizeof(int));
@@ -1530,16 +1566,14 @@ struct Exl3Model {
     speculative = false;
     accepted = proposed = rounds = plain = 0;
     accepted_by_depth.fill(0);
-    recent.fill(0);
-    recent_at = recent_n = 0;
-    auto_on = true;
-    auto_decided = false;
+    // The depth is re-armed per request from the configured maximum; the policy
+    // itself is armed by the decode loop, which knows how many tokens are left.
+    depth = depth_max;
+    round_ns = 0;
     // A new request may start from any id ring slot, so drain the copies the
     // previous request left in flight before the ring is written again.
     HIP(hipStreamSynchronize(0));
     id_at = 0;
-    for (auto &v : hidden)
-      v.clear();
     if (engram)
       engram->reset_suffix();
     // Calibration is per request: a new prompt is a new measurement context,
@@ -1566,6 +1600,9 @@ struct Exl3Model {
                          0));
       std::memset(hcp_fault_pin, 0, 2 * hcp_rows_max * sizeof(unsigned));
     }
+    // A new request may reuse the pool from a different prompt, so no slot is
+    // trusted across reset().
+    desc_invalidate();
   }
 
   // ---- launches -----------------------------------------------------------
@@ -1614,29 +1651,26 @@ struct Exl3Model {
   // ---- device-resident job descriptors -------------------------------------
   // A fixed-shape sublayer resubmits a byte-identical descriptor array on every
   // token: the weight pointers, the tile shape and the workspace offsets are all
-  // fixed, so only the first submit needs a host copy. The submits of one pass
-  // come in a fixed order, so the call order is the identity: slot n of a
-  // per-device pool belongs to the n-th submit of the pass. A repeat submit
-  // compares the array with the slot's shadow copy and, on a match, skips both
-  // the host staging copy and the H2D launch. A sublayer whose jobs do change
-  // (a routed expert set is picked per token) rewrites its own slot, so a
-  // changing array costs exactly what it costs today and the pool never grows.
-  struct DescSlice {
-    std::vector<std::byte> shadow;
-  };
+  // fixed, so only the first submit needs a host copy. A slot is identified by
+  // its *site* (layer index plus sublayer offset), not by call order, because a
+  // routed layer submits a data-dependent number of expert arrays. A repeat
+  // submit is classified instead of always compared:
+  //   Immutable - fixed by construction, reuse without memcmp;
+  //   Partial   - only each job's pointer block can change, compare those
+  //               windows and leave the shape tail alone;
+  //   Dynamic   - a routed expert set is picked per token, compare the array.
+  // The slot counts are derived from the model shape and pass (descriptor_slots
+  // .hpp), not from a fixed 512, and the draft gets the range after the target
+  // so it cannot evict it. Over the pool cap the path falls back to the shared
+  // scratch upload exactly as before.
   struct DescPool {
     DevBuf buf;
-    std::vector<DescSlice> slices;
+    std::vector<descriptor::Slot> slots;
   };
   DescPool desc_exl3[2], desc_dense[2];
-  // One pass submits ~250 exl3 and ~90 dense arrays; the MTP draft gets its own
-  // range so it does not evict the target pass. 16 MiB per device covers 512
-  // exl3 slots of 160 jobs and still fails closed to the shared scratch if a
-  // workload ever needs more.
-  static constexpr size_t desc_slices = 512;
-  static constexpr size_t desc_draft_base = 384;
   static constexpr size_t desc_pool_cap = size_t(16) << 20;
-  int desc_seq[2] = {0, 0};
+  descriptor::SlotPlan desc_plan_{};
+  descriptor::Epoch desc_epoch_{};
 
   static bool resident_desc() {
     static const bool on = [] {
@@ -1646,6 +1680,56 @@ struct Exl3Model {
     return on;
   }
 
+  // The pointer block of every job is the only part a routed expert set can
+  // change; the shape tail is fixed for the epoch. `rows` is the first tail
+  // field of both job types, and `stride` makes the window repeat per job.
+  template <class J> static descriptor::PartialRange desc_partial() {
+    return {0, offsetof(J, rows), sizeof(J)};
+  }
+
+  // Target and draft slot counts from the model shape, quantization and MTP
+  // depth. Each device owns its own pool, so a routed layer split over both
+  // cards uses the same keys on each and does not widen the plan.
+  void build_desc_plan() {
+    descriptor::Request r;
+    for (char kind : pattern) {
+      if (kind == 'M')
+        ++r.gdp_layers;
+      else if (kind == '*')
+        ++r.qsa_layers;
+      else if (kind == 'E')
+        ++r.routed_layers;
+      else
+        ++r.dense_layers;
+    }
+    r.mtp_depth = mtp ? uint32_t(cfg.depth) : 0;
+    r.quant = descriptor::Quant::Exl3Int8;
+    r.phase = mtp ? descriptor::Phase::Verify : descriptor::Phase::Plain;
+    desc_plan_ = descriptor::plan_slots(
+        r, jobs_cap * sizeof(Exl3Job), desc_pool_cap);
+    if (std::getenv("UKA_EXL3_RESIDENT_DESC_DEBUG"))
+      std::cout << "resident_desc target=" << desc_plan_.target_slots
+                << " draft=" << desc_plan_.draft_slots
+                << " total=" << desc_plan_.total_slots
+                << " bytes=" << desc_plan_.pool_bytes
+                << " fits=" << desc_plan_.fits << std::endl;
+  }
+
+  // Every resident descriptor array holds pointers into the workspaces, so a
+  // reallocation, a reset or a plan change has to invalidate all of them.
+  void desc_invalidate() {
+    desc_epoch_.bump();
+    for (DescPool *pool :
+         {&desc_exl3[0], &desc_exl3[1], &desc_dense[0], &desc_dense[1]})
+      descriptor::invalidate_all(pool->slots);
+  }
+
+  // A pass shape change (prefill chunk -> decode, verify width) moves the
+  // workspace offsets a slot points at, so it is an epoch boundary even when
+  // nothing was reallocated. The keys themselves are site-stable, so no counter
+  // is reset here.
+  void desc_begin_pass(size_t M) { desc_epoch_.note(uint64_t(M)); }
+
   template <class J> J *desc_staging(int dev, J *(&pins)[ring]) {
     ring_slot(dev);
     J *pin = pins[ring_at[dev]];
@@ -1654,15 +1738,18 @@ struct Exl3Model {
   }
 
   // Returns a device copy of `jobs` for the current position in the pass. The
-  // copy is only issued when the slot no longer holds this array. `fallback` is
-  // the shared scratch that keeps the old behaviour once the pool is full.
+  // copy is only issued when the slot no longer holds this array under the
+  // current epoch. `fallback` is the shared scratch that keeps the old
+  // behaviour once the pool is full or the plan does not fit.
   template <class J>
   const J *desc_device(int dev, DescPool &pool, const std::vector<J> &jobs,
-                       DevBuf &fallback, J *(&pins)[ring]) {
+                       DevBuf &fallback, J *(&pins)[ring], uint32_t key,
+                       descriptor::Class kind) {
     const size_t bytes = jobs.size() * sizeof(J);
     const size_t stride = jobs_cap * sizeof(J);
-    const size_t index = size_t(desc_seq[dev]++);
-    if (resident_desc() && index < desc_slices) {
+    const size_t index = size_t(key);
+    if (resident_desc() && desc_plan_.fits &&
+        descriptor::slot_in_range(desc_plan_, index)) {
       const size_t need = (index + 1) * stride;
       if (need > pool.buf.bytes) {
         size_t cap = size_t(1) << 20;
@@ -1675,24 +1762,20 @@ struct Exl3Model {
           pool.buf.bytes = cap;
           // The device copy went with the old allocation, so every slot has to
           // be uploaded again.
-          for (auto &slice : pool.slices)
-            slice.shadow.clear();
+          desc_invalidate();
         }
       }
       if (need <= pool.buf.bytes) {
-        if (index >= pool.slices.size())
-          pool.slices.resize(index + 1);
-        DescSlice &slice = pool.slices[index];
+        if (index >= pool.slots.size())
+          pool.slots.resize(index + 1);
+        descriptor::Slot &slot = pool.slots[index];
         std::byte *dst = static_cast<std::byte *>(pool.buf.p) + index * stride;
-        if (slice.shadow.size() != bytes ||
-            std::memcmp(slice.shadow.data(), jobs.data(), bytes) != 0) {
+        if (descriptor::needs_upload(slot, kind, desc_epoch_.value, jobs.data(),
+                                     bytes, desc_partial<J>())) {
           J *pin = desc_staging<J>(dev, pins);
           std::copy(jobs.begin(), jobs.end(), pin);
           HIP(hipMemcpyAsync(dst, pin, bytes, hipMemcpyHostToDevice,
                              stream_of(dev)));
-          slice.shadow.assign(
-              reinterpret_cast<const std::byte *>(jobs.data()),
-              reinterpret_cast<const std::byte *>(jobs.data()) + bytes);
         }
         return reinterpret_cast<const J *>(dst);
       }
@@ -1719,12 +1802,7 @@ struct Exl3Model {
       HIP(hipFree(b.p));
     HIP(hipMalloc(&b.p, bytes));
     b.bytes = bytes;
-    // Every resident descriptor array holds pointers into the workspaces, so a
-    // reallocation makes all of them stale.
-    for (DescPool *pool :
-         {&desc_exl3[0], &desc_exl3[1], &desc_dense[0], &desc_dense[1]})
-      for (auto &slice : pool->slices)
-        slice.shadow.clear();
+    desc_invalidate();
   }
   void ensure_tickets(int dev) {
     if (tickets[dev].p)
@@ -1801,7 +1879,10 @@ struct Exl3Model {
   }
 
   // Submit the queued matrices on `dev` and clear the queue. Does not sync.
-  void submit_exl3(int dev, int M, int rate) {
+  // `kind` says how the slot may be reused; the default is the fixed-shape
+  // sublayer whose array is byte-identical across steps.
+  void submit_exl3(int dev, int M, int rate, uint32_t key,
+                   descriptor::Class kind = descriptor::Class::Immutable) {
     require(!jobs.empty() && dev >= 0 && dev < 2 && M >= 1 && M <= chunk &&
             jobs.size() <= jobs_cap);
     const int mode = fuse_mode();
@@ -1850,7 +1931,7 @@ struct Exl3Model {
       ro += size_t(j.splits) * M * j.rows;
     }
     const Exl3Job *desc = desc_device<Exl3Job>(
-        dev, desc_exl3[dev], jobs, jobs_dev[dev], jobs_pin[dev]);
+        dev, desc_exl3[dev], jobs, jobs_dev[dev], jobs_pin[dev], key, kind);
     if (M == 1)
       dispatch_batch<1>(dev, rate, path, desc);
     else if (M == 2)
@@ -1881,10 +1962,11 @@ struct Exl3Model {
 
   // Dense BF16 matrices all live on the R9700 and the router/latent pair of a
   // layer reads the same activation, so they share one launch as well.
-  void submit_dense(int dev, int M) {
+  void submit_dense(int dev, int M, uint32_t key) {
     require(!dense_jobs.empty() && dev == 0 && dense_jobs.size() <= jobs_cap);
     const DenseJob *desc = desc_device<DenseJob>(
-        dev, desc_dense[dev], dense_jobs, dense_dev[dev], dense_pin[dev]);
+        dev, desc_dense[dev], dense_jobs, dense_dev[dev], dense_pin[dev], key,
+        descriptor::Class::Immutable);
     if (M == 1)
       submit_dense_m<1>(dev, desc);
     else if (M == 2)
@@ -1953,7 +2035,7 @@ struct Exl3Model {
   }
 
   template <size_t M> void gdp_dev(const std::string &base, const float *src,
-                                   int layer) {
+                                   int layer, uint32_t key) {
     auto &wq = mats.at(base + "wq");
     auto &wk = mats.at(base + "wk");
     auto &wv = mats.at(base + "wv");
@@ -1981,8 +2063,8 @@ struct Exl3Model {
     push_dense(base + "w_beta.weight", src, at(H * R));
     push_dense(base + "w_decay.weight", src, at(H));
     push_exl3(wo_gate, src, at(H * V));
-    submit_exl3(0, int(M), wq.rate);
-    submit_dense(0, int(M));
+    submit_exl3(0, int(M), wq.rate, key + 0);
+    submit_dense(0, int(M), key + 2);
     const int total = D + R * D + R * H * V + H * R + H + H * V;
     require(offset == int(M) * total);
     // Speculative rows stage their convolution history per candidate so a
@@ -2010,13 +2092,13 @@ struct Exl3Model {
       HIP(hipGetLastError());
     }
     push_exl3(wo, gdp_out, out);
-    submit_exl3(0, int(M), wo.rate);
+    submit_exl3(0, int(M), wo.rate, key + 1);
     HIP(hipGetLastError());
   }
 
   template <size_t M>
   void attention_dev(const std::string &base, const float *src, int layer,
-                     int pos, bool fp8 = true) {
+                     int pos, uint32_t key, bool fp8 = true) {
     auto &wq = mats.at(base + "wq");
     auto &wk = mats.at(base + "wk");
     auto &wv = mats.at(base + "wv");
@@ -2029,7 +2111,7 @@ struct Exl3Model {
     push_exl3(wq, src, out);
     push_exl3(wk, src, out + size_t(M) * 4096);
     push_exl3(wv, src, out + size_t(M) * 4352);
-    submit_exl3(0, int(M), wq.rate);
+    submit_exl3(0, int(M), wq.rate, key + 0);
     // The three projections are one block-major buffer, so the query rows are
     // already contiguous and K/V follow after them: the KV row is quantised and
     // written in place and the queries feed short_mqa straight out of `out`.
@@ -2040,23 +2122,24 @@ struct Exl3Model {
     else
       short_mqa<<<dim3(16, M), 256, 0, 0>>>(out, kv, pos + 1, mqa);
     push_exl3(wo, mqa, out);
-    submit_exl3(0, int(M), wo.rate);
+    submit_exl3(0, int(M), wo.rate, key + 1);
     HIP(hipGetLastError());
   }
 
   // Shared expert or dense FFN: the hidden activation stays on the device
   // between the two trellis passes.
-  template <size_t M> void ffn_dev(const std::string &mlp, const float *src) {
+  template <size_t M> void ffn_dev(const std::string &mlp, const float *src,
+                                   uint32_t key) {
     auto &w1 = mats.at(mlp + "w1");
     auto &w2 = mats.at(mlp + "w2");
     require(w1.cols == D && w2.rows == D && w2.cols == w1.rows);
     use(0);
     push_exl3(w1, src, act);
-    submit_exl3(0, int(M), w1.rate);
+    submit_exl3(0, int(M), w1.rate, key + 0);
     int n = int(M) * w1.rows;
     exl3_activate<<<(n + 255) / 256, 256, 0, 0>>>(act, n);
     push_exl3(w2, act, out);
-    submit_exl3(0, int(M), w2.rate);
+    submit_exl3(0, int(M), w2.rate, key + 1);
     HIP(hipGetLastError());
   }
 
@@ -2699,7 +2782,8 @@ struct Exl3Model {
     use(0);
   }
 
-  template <size_t M> void hcp_finish(const std::string &base, Route &rt) {
+  template <size_t M> void hcp_finish(const std::string &base, Route &rt,
+                                     uint32_t key) {
     const int idx = rt.hcp_group;
     // The epoch the begin half reserved, not `next_epoch() - 1`: a layer that
     // reserved nothing must never address a slot it does not own.
@@ -2834,7 +2918,7 @@ struct Exl3Model {
         eout[0], rt.used[1] ? hcp_eout1 : nullptr, hcp_mask[0], hcp_w[0],
         vdev(base + "routed_expert_norm.weight"), dcomb, A, L);
     push_dense(base + "routed_expert_up_proj.weight", dcomb, dmoe);
-    submit_dense(0, int(M));
+    submit_dense(0, int(M), key + 1);
     HIP(hipGetLastError());
     dump_moe(base);
     hcp_sup->note_layer();
@@ -2946,14 +3030,14 @@ struct Exl3Model {
   }
 
   template <size_t M> void moe_begin(const std::string &base, const float *src,
-                                     Route &rt) {
+                                     Route &rt, uint32_t key) {
     auto &group = experts.at(base);
     require(int(group.size()) == E);
     use(0);
     push_dense(base + "gate.weight", src, dproj);
     push_dense(base + "routed_expert_down_proj.weight", src,
                dproj + size_t(M) * E);
-    submit_dense(0, int(M));
+    submit_dense(0, int(M), key + 0);
     if (hcp_begin<M>(base, dproj, rt))
       return;
     auto &hot_of = hot_set.at(base);
@@ -2990,9 +3074,10 @@ struct Exl3Model {
     }
   }
 
-  template <size_t M> void moe_finish(const std::string &base, Route &rt) {
+  template <size_t M> void moe_finish(const std::string &base, Route &rt,
+                                      uint32_t key) {
     if (rt.hcp_group >= 0) {
-      hcp_finish<M>(base, rt);
+      hcp_finish<M>(base, rt, key);
       return;
     }
     auto &group = experts.at(base);
@@ -3028,7 +3113,7 @@ struct Exl3Model {
           push_exl3(e[0], zx + size_t(m) * L,
                     pre[d] + size_t(m) * A * F + size_t(j) * F);
         }
-      submit_exl3(d, 1, rate1);
+      submit_exl3(d, 1, rate1, key + 2, descriptor::Class::Partial);
       exl3_activate<<<(size_t(M) * A * F + 255) / 256, 256, 0, stream_of(d)>>>(
           pre[d], int(size_t(M) * A * F));
       int rate2 = -1;
@@ -3044,7 +3129,7 @@ struct Exl3Model {
           push_exl3(e[1], pre[d] + size_t(m) * A * F + size_t(j) * F,
                     eout[d] + size_t(m) * A * L + size_t(j) * L);
         }
-      submit_exl3(d, 1, rate2);
+      submit_exl3(d, 1, rate2, key + 3, descriptor::Class::Dynamic);
       if (home)
         HIP(hipMemcpyAsync(hout[d], eout[d], size_t(M) * A * L * sizeof(float),
                            hipMemcpyDeviceToHost, stream_of(d)));
@@ -3085,7 +3170,7 @@ struct Exl3Model {
                          hipMemcpyHostToDevice, 0));
     }
     push_dense(base + "routed_expert_up_proj.weight", dcomb, dmoe);
-    submit_dense(0, int(M));
+    submit_dense(0, int(M), key + 1);
     dump_moe(base);
     HIP(hipGetLastError());
   }
@@ -3149,15 +3234,18 @@ struct Exl3Model {
   // Run the single MTP draft layer for one row. The embedding reads ids_dev and
   // the head argmax is written straight back into ids_dev[row + 1], so the
   // three draft rows of a round never leave the device.
-  void draft_dev(int row, int pos, const Vec *h, bool cache_only) {
+  //
+  // `h` is the row this draft starts from, and it is a device pointer: either
+  // the row a previous draft wrote (nullptr keeps dhid as it stands) or one row
+  // of the Verify block's own hidden state in drows. The host never holds it.
+  void draft_dev(int row, int pos, const float *h, bool cache_only) {
     const std::string b = "mtp_layers.0.";
     use(0);
-    desc_seq[0] = int(desc_draft_base);
-    if (h) {
-      require(h->size() == size_t(D));
-      HIP(hipMemcpyAsync(dhid, h->data(), D * sizeof(float),
-                         hipMemcpyHostToDevice, 0));
-    }
+    const uint32_t key =
+        uint32_t(desc_plan_.draft_base) + uint32_t(row) * 8;
+    if (h)
+      HIP(hipMemcpyAsync(dhid, h, D * sizeof(float),
+                         hipMemcpyDeviceToDevice, 0));
     auto &te = int8.at("tok_embeddings");
     int8w32_rows<<<1, 64, 0, 0>>>(te.q, te.scales, ids_dev + row, 1, D, dtmp,
                                  te.rows);
@@ -3167,7 +3255,7 @@ struct Exl3Model {
     rms_norm<<<1, 256, 0, 0>>>(dtmp + D, vdev("mtp_norm_h.weight"), D);
     float *x = dtmp + 2 * D;
     push_exl3(mats.at("mtp_linear"), dtmp, x);
-    submit_exl3(0, 1, mats.at("mtp_linear").rate);
+    submit_exl3(0, 1, mats.at("mtp_linear").rate, key + 0);
     HIP(hipMemcpyAsync(dx, x, D * sizeof(float), hipMemcpyDeviceToDevice, 0));
     HIP(hipMemcpyAsync(dshort, x, D * sizeof(float), hipMemcpyDeviceToDevice,
                        0));
@@ -3180,7 +3268,7 @@ struct Exl3Model {
       require(wk.rate == wv.rate);
       push_exl3(wk, dx, out);
       push_exl3(wv, dx, out + 256);
-      submit_exl3(0, 1, wk.rate);
+      submit_exl3(0, 1, wk.rate, key + 2);
       HIP(hipMemcpyAsync(cache + size_t(8) * dsa::top * 512 +
                              size_t(pos) * 512,
                          out, 512 * sizeof(float), hipMemcpyDeviceToDevice, 0));
@@ -3188,13 +3276,13 @@ struct Exl3Model {
       return;
     }
     Route rt;
-    moe_begin<1>(b, dshort, rt);
-    attention_dev<1>(b + "attention.", dx, 8, pos, false);
+    moe_begin<1>(b, dshort, rt, key + 0);
+    attention_dev<1>(b + "attention.", dx, 8, pos, key + 2, false);
     add_inplace<<<(D + 255) / 256, 256, 0, 0>>>(x, out, D);
     HIP(hipMemcpyAsync(dx, x, D * sizeof(float), hipMemcpyDeviceToDevice, 0));
     rms_norm<<<1, 256, 0, 0>>>(dx, vdev(b + "ffn_norm.weight"), D);
-    ffn_dev<1>(b + "shared_experts.", dx);
-    moe_finish<1>(b, rt);
+    ffn_dev<1>(b + "shared_experts.", dx, key + 4);
+    moe_finish<1>(b, rt, key + 6);
     // x += u + r, the same association the host loop uses.
     add2_inplace<<<(D + 255) / 256, 256, 0, 0>>>(x, out, dmoe, D);
     HIP(hipMemcpyAsync(dhid, x, D * sizeof(float), hipMemcpyDeviceToDevice, 0));
@@ -3207,42 +3295,76 @@ struct Exl3Model {
     HIP(hipGetLastError());
   }
 
-  // One MTP round: three drafts, one Verify row of four, then commit the
-  // matching prefix. The recurrent banks and the convolution history advance
-  // by the committed length only.
+  // One MTP round: `depth` drafts, one Verify block of `depth + 1` rows, then
+  // commit the matching prefix. The recurrent banks and the convolution history
+  // advance by the committed length only.
+  //
+  // The committed tokens do not depend on the depth: the draft chain is a
+  // prefix chain and a target row only depends on the tokens before it, so a
+  // shallower round returns the same tokens as a deeper one, just fewer per
+  // round. What changes is the cost, which is why the depth is measured
+  // (mtp_depth.hpp) instead of assumed.
   int verify(std::vector<int> &out, bool repeat, int budget) {
+    // A Verify block is 2 or 4 rows wide, because the EXL3 batch kernels run
+    // those shapes: a three-row block would be launched as an eight-row tile
+    // over buffers sized for three. A depth with no shape is a fault, not a
+    // fallback, so the round cannot silently verify something else.
+    if (depth == 1)
+      return verify_rows<2>(out, repeat, budget);
+    if (depth == 3)
+      return verify_rows<4>(out, repeat, budget);
+    throw std::runtime_error("uka-nano: MTP depth " + std::to_string(depth) +
+                             " has no block shape");
+  }
+
+  template <size_t M>
+  int verify_rows(std::vector<int> &out, bool repeat, int budget) {
+    constexpr int rows = int(M), drafts = int(M) - 1;
     use(0);
+    // The round's cost starts at the draft chain and ends where the commit
+    // decision is known, which is the head wait: that is the part the next
+    // round cannot start before.
+    const auto t_round = std::chrono::steady_clock::now();
     put_ids(ids_dev, &out.back(), 1);
-    // The draft chain starts from the row the last verify committed, which is
-    // hidden[0]; dhid still holds row 0 of the target block that produced it.
-    HIP(hipMemcpyAsync(dhid, hidden[0].data(), D * sizeof(float),
-                       hipMemcpyHostToDevice, 0));
-    for (int m = 0; m < 3; m++)
+    // The draft chain starts from the row the last round committed, and each
+    // draft then feeds the next through dhid.
+    HIP(hipMemcpyAsync(dhid, dcarry, D * sizeof(float),
+                       hipMemcpyDeviceToDevice, 0));
+    for (int m = 0; m < drafts; m++)
       draft_dev(m, position - 1 + m, nullptr, false);
-    proposed += 3;
+    proposed += drafts;
     speculative = true;
-    auto target = forward<4>(std::array<int, 4>{}, true, true);
+    auto target = forward<M>(std::array<int, M>{}, true, true);
     speculative = false;
     auto ids = draft_ids;
     // A draft whose own argmax found no finite logit is reported as -1 and can
     // never match a target row, so it ends the chain here instead of feeding a
     // token id into the next draft. The plan trace only accepts non-negative
     // ids, so the sentinel is a legal id above the vocabulary: it still cannot
-    // equal a target row.
+    // equal a target row. A row this round did not draft cannot match either,
+    // which is what makes the commit rule of a shallow round the same rule as a
+    // deep one, with the same four-row trace the plan contract expects.
     for (int m = 1; m < 4; m++)
-      if (ids[size_t(m)] < 0)
+      if (m >= rows || ids[size_t(m)] < 0)
         ids[size_t(m)] = hcp_no_match;
-    const int n = commit_count(target.data(), ids.data(), 4, eos, repeat);
+    const int n = commit_count(target.data(), ids.data(), rows, eos, repeat);
+    const auto t_committed = std::chrono::steady_clock::now();
+    // The plan contract is written for the four-row block the fixed path runs,
+    // so a shallow round hands it a four-row trace. The rows it did not verify
+    // hold an id no draft can reproduce, which stops the trace at exactly the
+    // row this round stopped at, and keeps the check the same check.
+    std::array<int, 4> trace{0, 0, 0, 0};
+    std::copy(target.begin(), target.end(), trace.begin());
     // The same round through the common plan ABI: the plan state machine
     // re-derives the committed prefix, the EOS stop and the token budget, and
     // the two results have to agree bit for bit. A disagreement is a contract
     // failure, not a token, so the request fails instead of emitting one.
     {
       const auto committed =
-          hcp::plan_commit(hcp_plan[1], target.data(), ids.data(), eos, repeat,
+          hcp::plan_commit(hcp_plan[1], trace.data(), ids.data(), eos, repeat,
                            size_t(std::max(4, budget)));
       if (int(committed.size()) != n ||
-          !std::equal(committed.begin(), committed.end(), target.begin())) {
+          !std::equal(committed.begin(), committed.end(), trace.begin())) {
         if (hcp_sup)
           hcp_sup->fault("plan trace rejected");
         throw std::runtime_error(
@@ -3257,15 +3379,21 @@ struct Exl3Model {
       ++accepted;
     }
     // Replay the committed rows through the draft layer so its KV cache holds
-    // the accepted tokens instead of the rejected candidates.
+    // the accepted tokens instead of the rejected candidates. The rows are read
+    // from the block's own hidden state on the device, so a round makes no host
+    // round trip to replay itself.
     for (int m = 1; m < n; m++)
-      draft_dev(m, position - 1 + m, &hidden[size_t(m - 1)], true);
-    hidden[0] = hidden[size_t(n - 1)];
+      draft_dev(m, position - 1 + m, drows + size_t(m - 1) * D, true);
+    HIP(hipMemcpyAsync(dcarry, drows + size_t(n - 1) * D, D * sizeof(float),
+                       hipMemcpyDeviceToDevice, 0));
     conv_live = (conv_live + n) % state_banks;
     live_slot = (live_slot + n) % state_banks;
     position += n;
     ++rounds;
-    note_round(n);
+    // The round's cost is the part that is on the critical path: the drafts and
+    // the Verify block, both of which end in the head wait. The replay is
+    // queued behind it and costs the same at every depth.
+    note_round(n, std::chrono::duration<double>(t_committed - t_round).count());
     return n;
   }
 
@@ -3278,9 +3406,8 @@ struct Exl3Model {
     // reports, with no extra synchronisation added for the measurement.
     const auto hcp_step_start = std::chrono::steady_clock::now();
     // The descriptor slots are keyed by position in the pass, so a new pass
-    // starts at slot 0.
-    desc_seq[0] = 0;
-    desc_seq[1] = 0;
+    // starts at slot 0 and a shape change is a new epoch.
+    desc_begin_pass(M);
     hcp_tune_start(M);
     require(position + int(M) <= limit);
     require(!ids_ready || !engram);
@@ -3302,21 +3429,22 @@ struct Exl3Model {
       // consumed by the following 'E' layer.
       bool routed = kind == 'E';
       bool carry = mixer && pattern[size_t(i) + 1] == 'E';
+      const uint32_t key = uint32_t(i) * 4;
       read_dev<M>(i, dx);
       if (carry)
         read_shortcut_dev<M>(i);
       if (kind == 'M')
-        gdp_dev<M>(base + "attention.", dx, g++);
+        gdp_dev<M>(base + "attention.", dx, g++, key);
       else if (kind == '*')
-        attention_dev<M>(base + "attention.", dx, a++, position);
+        attention_dev<M>(base + "attention.", dx, a++, position, key);
       else {
         auto mlp = base + (routed ? "shared_experts." : "ffn.ffn.");
         Route rt;
         if (routed)
-          moe_begin<M>(base, dshort, rt);
-        ffn_dev<M>(mlp, dx);
+          moe_begin<M>(base, dshort, rt, key);
+        ffn_dev<M>(mlp, dx, key);
         if (routed) {
-          moe_finish<M>(base, rt);
+          moe_finish<M>(base, rt, key);
           add_inplace<<<(int(M) * D + 255) / 256, 256, 0, 0>>>(out, dmoe,
                                                                int(M) * D);
         }
@@ -3340,8 +3468,19 @@ struct Exl3Model {
                          hipMemcpyDeviceToHost, 0));
     if (mtp) {
       require(size_t(M) * D <= size_t(cap_in));
-      HIP(hipMemcpyAsync(download, dhid, size_t(M) * D * sizeof(float),
-                         hipMemcpyDeviceToHost, 0));
+      // The block's own hidden state stays on the device: the round's replay and
+      // the next round's draft chain read it there, so there is nothing to gain
+      // from a host copy that the host then copies back row by row.
+      HIP(hipMemcpyAsync(drows, dhid, size_t(M) * D * sizeof(float),
+                         hipMemcpyDeviceToDevice, 0));
+      // A single row is the whole block, so the row the next step starts from is
+      // this one. A wider block publishes the row it committed after the commit,
+      // which is the only row of it the next chain may start from. Both paths
+      // have to publish, because a Plain step and a Verify round alternate
+      // whenever the depth is being measured or the request chose Plain.
+      if constexpr (M == 1)
+        HIP(hipMemcpyAsync(dcarry, drows, D * sizeof(float),
+                           hipMemcpyDeviceToDevice, 0));
     }
     hcp_poll();
     auto result = head_dev<M>(every_row);
@@ -3349,10 +3488,6 @@ struct Exl3Model {
     hcp_tune_note(M, std::chrono::duration<double>(
                          std::chrono::steady_clock::now() - hcp_step_start)
                          .count());
-    if (mtp)
-      for (int m = 0; m < int(M); m++)
-        hidden[size_t(m)].assign(download + size_t(m) * D,
-                                 download + size_t(m + 1) * D);
     return result;
   }
 
@@ -3383,9 +3518,11 @@ struct Exl3Model {
         position += 4;
       } else {
         next = forward<1>({rest.front()}, true)[0];
+        // Every prefill row publishes the row the first round's chain starts
+        // from, including the last one, which drafts nothing.
         if (mtp && rest.size() > 1) {
           put_ids(ids_dev, &rest[1], 1);
-          draft_dev(0, position - 1, &hidden[0], true);
+          draft_dev(0, position - 1, drows, true);
         }
       }
     }

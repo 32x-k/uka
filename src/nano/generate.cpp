@@ -782,13 +782,19 @@ static int exl3_generate(const std::string &dir, int count,
                          bool auto_mtp, bool fixed, bool serial, int limit,
                          const std::string &profile,
                          const std::string &record,
-                         EngramSidecar *engram, hcp::Mode hcp_mode) {
+                         EngramSidecar *engram, hcp::Mode hcp_mode,
+                         int mtp_depth) {
   auto start = Clock::now();
   Exl3Checkpoint ck(dir);
   ExpertHits hits;
   if (!profile.empty())
     hits = read_expert_hits(profile);
   Exl3Model model(ck, mtp, limit, hits.empty() ? nullptr : &hits, hcp_mode);
+  // The depth is the deepest a round may run at. --mtp-auto lets the model
+  // replace it with the depth the request measured (mtp_depth.hpp); --mtp keeps
+  // exactly the configured shape.
+  model.depth_max = model.depth = mtp_depth;
+  model.auto_depth = auto_mtp;
   model.serial = serial;
   Tekken t(dir + "/tekken.json");
   // The engine has to know which id ends a turn, or a speculative block that
@@ -835,16 +841,19 @@ static int exl3_generate(const std::string &dir, int count,
       std::vector<double> itl;
       auto last_step = Clock::now();
       size_t last_rows = out.size();
+      // The depth policy is armed per request: the probes only pay for
+      // themselves when the answer is long enough to use what they learn.
+      if (auto_mtp)
+        model.arm_depth(count - 1);
       while (int(out.size()) < count &&
              (fixed || repeat || out.back() != Tekken::eos)) {
-        bool draft_rows = mtp && count - int(out.size()) >= 4 &&
-                          (!auto_mtp || model.want_mtp());
-        if (draft_rows)
+        // 0 means the next step is Plain: MTP is off, the answer is too short
+        // for the scheduled depth, or the measurement chose Plain.
+        const int d = mtp ? model.next_depth(count - int(out.size())) : 0;
+        if (d > 0)
           model.verify(out, repeat || fixed, count - int(out.size()));
-        else {
-          out.push_back(model.forward<1>({out.back()}, true)[0]);
-          ++model.plain;
-        }
+        else
+          model.plain_step(out);
         if (want_itl) {
           auto now = Clock::now();
           const double ms =
@@ -868,7 +877,10 @@ static int exl3_generate(const std::string &dir, int count,
                   << model.accepted_by_depth[1] << ','
                   << model.accepted_by_depth[2]
                   << " rounds=" << model.rounds
-                  << " plain_steps=" << model.plain;
+                  << " plain_steps=" << model.plain
+                  << " mtp_depth=" << model.chosen_depth();
+      if (mtp && auto_mtp)
+        std::cout << ' ' << model.depth_status();
       if (want_itl && !itl.empty()) {
         std::vector<double> s_itl = itl;
         std::sort(s_itl.begin(), s_itl.end());
@@ -1041,6 +1053,9 @@ int main(int argc, char **argv) try {
   int count = std::stoi(argv[2]);
   bool repeat = false, mtp = false, serial = false, fixed = false,
        auto_mtp = false;
+  // The deepest depth a speculative round may draft, 0 to 3. --mtp-auto is what
+  // turns the depth into a measured choice; this is the shape it starts from.
+  int mtp_depth = 3;
   std::string profile, record;
   auto engram_pair = [](const std::string &s) {
     return s == "--engram" || s == "--engram-adapter" ||
@@ -1102,6 +1117,13 @@ int main(int argc, char **argv) try {
       fixed = true;
     else if (option == "--mtp-auto")
       mtp = auto_mtp = true;
+    else if (option.rfind("--mtp-depth=", 0) == 0) {
+      mtp_depth = std::stoi(option.substr(12));
+      // A Verify block is 2 or 4 rows wide: those are the shapes the kernels
+      // run, so those are the depths a round can take.
+      if (mtp_depth != 1 && mtp_depth != 3)
+        throw std::invalid_argument("--mtp-depth takes 1 or 3");
+    }
     else if (option.rfind("--expert-profile=", 0) == 0)
       profile = option.substr(17);
     else if (option.rfind("--record-experts=", 0) == 0)
@@ -1155,8 +1177,14 @@ int main(int argc, char **argv) try {
   if (detect_format(argv[1]) == Exl3Format::Exl3Int8) {
     return exl3_generate(argv[1], count, std::span<char *>(argv + 3, argc - 3),
                          repeat, mtp, auto_mtp, fixed, serial, limit, profile,
-                         record, engram.get(), hcp_mode);
+                         record, engram.get(), hcp_mode, mtp_depth);
   }
+  // The depth is a property of the EXL3 draft layer this path runs; the other
+  // checkpoint format has one fixed shape, so asking for another is a mistake
+  // rather than something to ignore.
+  if (mtp_depth != 3)
+    throw std::invalid_argument(
+        "--mtp-depth is only available on the EXL3-INT8 path");
   Tekken t(std::string(argv[1]) + "/tekken.json");
   Checkpoint ck(argv[1], mtp);
   require(!mtp || !ck.cfg.draft_fp8);

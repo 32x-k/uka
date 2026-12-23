@@ -311,6 +311,100 @@ void validity_versus_perf_key() {
   CHECK(d.signature != a.signature);
 }
 
+// A round is a draft chain and one Verify block, and the depth trades the two
+// against the rows the block commits. The draft chain is charged once per round
+// at its measured cost, so a deeper depth is not free to draft and the model
+// stops preferring the deepest block by construction.
+void verify_depth_pays_for_its_drafts() {
+  auto deep = request(Workload::Mtp, Model::Exl3Int8, 8192);
+  deep.rows = 4;
+  deep.mtp_depth = 3;
+  deep.acceptance = 0.6;
+  // The default fixture is weight dominated: 60 large layers at a 32k context.
+  // The decode path the numbers come from is bound by the weight stream *and*
+  // the KV read, and at the 2k context of the measurements the two are the same
+  // order - a four-row block costs 2.3 Plain steps. Price the block rows from
+  // that ratio so the phase being tested is the measured one.
+  deep.ctx = 2048;
+  for (auto &demand : deep.layers)
+    demand.kv_bytes_per_token =
+        uint64_t(double(demand.weight_bytes) * 0.76 / double(deep.ctx));
+  auto shallow = deep;
+  shallow.rows = 2;
+  shallow.mtp_depth = 1;
+  const auto d = specialize_plan(deep);
+  const auto s = specialize_plan(shallow);
+  CHECK(d.ok && s.ok);
+  const auto *deep_base = find(d, "secondary", NoFeature);
+  const auto *shallow_base = find(s, "secondary", NoFeature);
+  CHECK(deep_base != nullptr && shallow_base != nullptr);
+  // At the measured English acceptance (0.65 committed rows per stage) a
+  // four-row block returns 2.8 rows for three drafts and a two-row block 1.6
+  // for one, so the deeper round costs more per committed token.
+  CHECK(deep_base->est.ns > shallow_base->est.ns);
+
+  // The draft chain is the term that decides it: with the drafts free, the
+  // deeper block wins on the rows it verifies at once.
+  auto free_drafts = deep;
+  free_drafts.costs.draft_ns = 0;
+  auto free_shallow = shallow;
+  free_shallow.costs.draft_ns = 0;
+  const auto fd = specialize_plan(free_drafts);
+  const auto fs = specialize_plan(free_shallow);
+  CHECK(fd.ok && fs.ok);
+  const auto *fd_base = find(fd, "secondary", NoFeature);
+  const auto *fs_base = find(fs, "secondary", NoFeature);
+  CHECK(fd_base != nullptr && fs_base != nullptr);
+  CHECK(fd_base->est.ns < deep_base->est.ns);
+  CHECK(fs_base->est.ns < shallow_base->est.ns);
+  // The deeper round pays three drafts and the shallower one pays one, so the
+  // draft term moves it by more.
+  CHECK(deep_base->est.ns - fd_base->est.ns >
+        shallow_base->est.ns - fs_base->est.ns);
+
+  // A workload that reproduces every draft commits four rows per round, and
+  // then the deepest block is the one to run.
+  auto certain = deep;
+  certain.acceptance = 1.0;
+  auto certain_shallow = shallow;
+  certain_shallow.acceptance = 1.0;
+  const auto c = specialize_plan(certain);
+  const auto cs = specialize_plan(certain_shallow);
+  CHECK(c.ok && cs.ok);
+  CHECK(find(c, "secondary", NoFeature)->est.ns <
+        find(cs, "secondary", NoFeature)->est.ns);
+}
+
+// The measured depth choices, replayed through the cost model: the English
+// prompt commits 0.66 rows per draft and runs fastest at a two-row block, the
+// Japanese prompt commits 0.16 and runs fastest with no drafts at all. A model
+// that says otherwise would plan a round the measurement says to skip.
+void verify_depth_matches_the_measurement() {
+  auto shape = [](double acceptance) {
+    auto r = request(Workload::Mtp, Model::Exl3Int8, 8192);
+    r.acceptance = acceptance;
+    r.ctx = 2048;
+    for (auto &demand : r.layers)
+      demand.kv_bytes_per_token =
+          uint64_t(double(demand.weight_bytes) * 0.76 / double(r.ctx));
+    return r;
+  };
+  auto per_token = [](const Request &r, uint32_t depth) {
+    auto one = r;
+    one.rows = depth + 1;
+    one.mtp_depth = depth;
+    const auto plan = specialize_plan(one);
+    const auto *base = find(plan, "secondary", NoFeature);
+    return base->est.ns / double(r.output);
+  };
+  const auto english = shape(0.66);
+  CHECK(per_token(english, 1) < per_token(english, 3));
+  CHECK(per_token(english, 1) < per_token(english, 0));
+  const auto japanese = shape(0.16);
+  CHECK(per_token(japanese, 0) < per_token(japanese, 1));
+  CHECK(per_token(japanese, 0) < per_token(japanese, 3));
+}
+
 void mtp_amortizes() {
   auto plain = request(Workload::Plain, Model::MXFP4, 8192);
   auto mtp = request(Workload::Mtp, Model::MXFP4, 8192);
@@ -393,8 +487,10 @@ void new_candidates_follow_the_measurement() {
   CHECK(replay->est.ns <= desc->est.ns);
   CHECK(replay->est.ns > 0.999 * desc->est.ns);
   CHECK(fuse->est.ns < desc->est.ns);
-  // A verify step uploads the draft pass once per candidate, so the same fixed
-  // descriptors are worth more there than in a single-row step.
+  // R1 removes the same uploads in both phases: one descriptor set per layer
+  // per round. A verify round is the same set plus the block's rows and the
+  // draft chain, so the saving is a smaller share of it - and the draft pass
+  // does not upload a set per layer, because it runs the MTP layer only.
   auto mtp_request = request(Workload::Mtp, Model::Exl3Int8, 8192);
   const auto mtp = specialize_plan(mtp_request);
   CHECK(mtp.ok);
@@ -403,7 +499,8 @@ void new_candidates_follow_the_measurement() {
   CHECK(mtp_base != nullptr && mtp_desc != nullptr);
   const double plain_gain = (base->est.ns - desc->est.ns) / base->est.ns;
   const double mtp_gain = (mtp_base->est.ns - mtp_desc->est.ns) / mtp_base->est.ns;
-  CHECK(mtp_gain > plain_gain);
+  CHECK(mtp_gain < plain_gain);
+  CHECK(mtp_desc->est.ns < mtp_base->est.ns);
   // The folded spelling exists for one row only: a wider step says so.
   for (const auto &candidate : mtp.candidates)
     if (candidate.features & KernelFusion)
@@ -417,6 +514,48 @@ void new_candidates_follow_the_measurement() {
   for (const auto &candidate : gated.candidates)
     if (candidate.features & DevicePublish)
       CHECK(candidate.rejection == RejectReason::FeatureUnsupported);
+}
+
+void critical_path_separates_cpu_from_gpu() {
+  auto r = request(Workload::Plain, Model::Exl3Int8, 8192);
+  const auto selection = specialize_plan(r);
+  CHECK(selection.ok);
+  const auto *base = find(selection, "secondary", NoFeature);
+  const auto *desc = find(selection, "secondary", ResidentDescriptors);
+  const auto *replay = find(selection, "secondary", FixedIbReplay);
+  CHECK(base != nullptr && desc != nullptr && replay != nullptr);
+
+  // R1 removes descriptor uploads that really are on the GPU timeline, so it
+  // shortens the exposed path and is eligible.
+  CHECK(desc->est.gpu_exposed_stall_ns < base->est.gpu_exposed_stall_ns);
+  CHECK(desc->est.critical_ns < base->est.critical_ns);
+  CHECK(desc->critical_gain_ns > 0);
+  CHECK(!desc->rejection);
+
+  // Replay removes CPU command build that the GPU already hides. The exposed
+  // path does not move, so the candidate has no critical-path gain and is
+  // rejected instead of being selected on a number the wall clock never sees.
+  CHECK(replay->est.cpu_build_ns < base->est.cpu_build_ns);
+  CHECK(replay->est.gpu_exposed_stall_ns == base->est.gpu_exposed_stall_ns);
+  CHECK(replay->est.critical_ns == base->est.critical_ns);
+  CHECK(replay->critical_gain_ns == 0);
+  CHECK(replay->rejection == RejectReason::NoCriticalPathGain);
+
+  // The selected plan still carries R1, and the replay-only candidate never
+  // displaces it.
+  CHECK(selection.selected()->features & ResidentDescriptors);
+  CHECK(!(selection.selected()->features & FixedIbReplay));
+
+  // Communication waits are their own component: the hot-cold layout streams
+  // the cold shard and pays it; the single-device layout does not.
+  const auto *hot = find(selection, "hot-cold", NoFeature);
+  CHECK(hot != nullptr);
+  CHECK(hot->est.comm_wait_ns > 0);
+  CHECK(base->est.comm_wait_ns == 0);
+  // The CPU build and the hidden part are both non-zero, but neither is part of
+  // the critical path the selector scores.
+  CHECK(base->est.overlap_ns > 0);
+  CHECK(base->est.cpu_build_ns > base->est.overlap_ns);
 }
 
 } // namespace
@@ -437,4 +576,7 @@ int main() {
   energy_term();
   host_staging_sets_recovery();
   new_candidates_follow_the_measurement();
+  critical_path_separates_cpu_from_gpu();
+  verify_depth_pays_for_its_drafts();
+  verify_depth_matches_the_measurement();
 }

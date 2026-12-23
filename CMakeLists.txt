@@ -908,9 +908,24 @@ add_executable(uka-nano-hcp-specialize-test src/nano/hcp_specialize_test.cpp)
 target_compile_options(uka-nano-hcp-specialize-test PRIVATE -Wall -Wextra -Werror -fno-fast-math)
 uka_add_test(uka-nano-hcp-specialize-test cpu-fast uka-nano-hcp-specialize-test)
 
+# R1: dynamic descriptor slot planning and the immutable/partial/dynamic reuse
+# contract. Host-only, so the boundary, non-collision and overflow fallback can
+# be checked without a GPU.
+add_executable(uka-nano-desc-slots-test src/nano/descriptor_slots_test.cpp)
+target_compile_options(uka-nano-desc-slots-test PRIVATE -Wall -Wextra -Werror -fno-fast-math)
+uka_add_test(uka-nano-desc-slots-test cpu-fast uka-nano-desc-slots-test)
+
 add_executable(uka-nano-hcp-control-test src/nano/hcp_control_test.cpp)
 target_compile_options(uka-nano-hcp-control-test PRIVATE -Wall -Wextra -Werror -fno-fast-math)
 uka_add_test(uka-nano-hcp-control-test cpu-fast uka-nano-hcp-control-test)
+
+# MTP depth: the probe schedule and the depth each measured round selects. The
+# policy is host-only and takes its numbers from the caller, so the choice can
+# be pinned without a GPU.
+add_executable(uka-nano-mtp-depth-test src/nano/mtp_depth_test.cpp)
+target_compile_features(uka-nano-mtp-depth-test PRIVATE cxx_std_20)
+target_compile_options(uka-nano-mtp-depth-test PRIVATE -Wall -Wextra -Werror -fno-fast-math)
+uka_add_test(uka-nano-mtp-depth-test cpu-fast uka-nano-mtp-depth-test)
 
 # Synthetic Conditional Memory (Engram) sidecar: UTF-8 suffix bridge, Q8_0
 # mmap table and the Layer 1 Stream 2 gate. No model or GPU dependency.
