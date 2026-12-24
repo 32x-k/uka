@@ -343,6 +343,29 @@ __global__ void add2_inplace(float *__restrict__ a, const float *__restrict__ b,
     a[i] = a[i] + (b[i] + c[i]);
 }
 
+// The routed-expert pass folds the pairs that share an expert into one job, so
+// its rows are read from an expert's own compact run and the results land back
+// in the (row, expert) layout the combine reads. gather_rows copies
+// dst[r] = src[idx[r]] and scatter_rows copies dst[idx[r]] = src[r]; both are
+// pure copies, so neither moves a bit.
+__global__ void gather_rows(float *__restrict__ dst,
+                            const float *__restrict__ src,
+                            const int *__restrict__ idx, int dim) {
+  const float *s = src + size_t(idx[blockIdx.x]) * dim;
+  float *d = dst + size_t(blockIdx.x) * dim;
+  for (int i = threadIdx.x; i < dim; i += blockDim.x)
+    d[i] = s[i];
+}
+
+__global__ void scatter_rows(float *__restrict__ dst,
+                             const float *__restrict__ src,
+                             const int *__restrict__ idx, int dim) {
+  const float *s = src + size_t(blockIdx.x) * dim;
+  float *d = dst + size_t(idx[blockIdx.x]) * dim;
+  for (int i = threadIdx.x; i < dim; i += blockDim.x)
+    d[i] = s[i];
+}
+
 // r[m] = rms(sum_j weight[m][j] * eout[m][j], gain)
 __global__ __launch_bounds__(256) void moe_combine(
     const float *__restrict__ eout, const float *__restrict__ weight,
@@ -475,19 +498,33 @@ struct Exl3Int8 {
   const __half *scales = nullptr;
 };
 
+// The widest prefill block, and the row count the chunk-scaled buffers are
+// sized for. UKA_NANO_PREFILL_CHUNK caps the block a run actually uses.
+#ifndef UKA_NANO_CHUNK
+#define UKA_NANO_CHUNK 256
+#endif
+
 struct Exl3Model {
-  // Prefill batch. 32 rows is the widest exl3_matvec instantiation that keeps
-  // the kernel resource gate (VGPR spill 0, scratch 0); the prefill loop may
-  // pick 16, 8 or 4 for a smaller tail. UKA_NANO_PREFILL_CHUNK caps it so the
-  // old shape stays reachable for an A/B.
-  static constexpr int chunk = 64;
+  // Prefill batch, and the row count every chunk-scaled buffer is sized for.
+  // The kernels carry the row count in their accumulators, so no single launch
+  // is wider than 64 rows: a wider chunk is split into 64-row sub-batches by
+  // submit_exl3 and 32-row ones by submit_dense, which is bit-exact because the
+  // rows are independent. The prefill loop may pick 16, 8 or 4 for a smaller
+  // tail. UKA_NANO_PREFILL_CHUNK caps it so the old shape stays reachable for
+  // an A/B.
+  static constexpr int chunk = UKA_NANO_CHUNK;
   // GDP recurrent banks. Plain decode updates the live bank in place; Verify
   // advances through the others and accepts by moving the live index.
   static constexpr int banks = 5;
   static constexpr int stride = H * V * K;
   static constexpr size_t state_size = size_t(32) * stride;
   static constexpr int cap_in = chunk * 4 * D;
-  static constexpr int cap_out = 4 * 262144;
+  // The widest burst one row writes into the residual buffer is the GDP
+  // layer's six projections, which land side by side: D + R*D + R*H*V + H*R +
+  // H + H*V floats. A chunk-width pass writes that burst once per row, so the
+  // buffer is sized by the row count and not by the widest single row.
+  static constexpr int out_row = D + R * D + R * H * V + H * R + H + H * V;
+  static constexpr int cap_out = chunk * out_row;
   static constexpr int tap_count = 4 * Conv4::width;
   // Four convolution taps, A_log, dt_bias and the output norm of one GDP
   // layer, packed so the device tail reads them with one pointer.
@@ -1894,9 +1931,10 @@ struct Exl3Model {
   // Token ids are staged through a rotating pinned ring. An async copy reads
   // the pinned source, so a slot must not be rewritten until the copy has
   // landed: writing idpin[0] again on the next round is exactly that mistake,
-  // and it is invisible until the timing shifts. 64 slots match the descriptor
-  // ring and the drain on wrap keeps one from being reused in flight.
-  static constexpr int id_ring = 64;
+  // and it is invisible until the timing shifts. A slot run is one pass wide,
+  // so the ring holds two chunks: a block of `chunk` rows always fits, and the
+  // drain on wrap keeps a run from being reused while its copy is in flight.
+  static constexpr int id_ring = 2 * chunk;
   int32_t *id_stage = nullptr;
   int id_at = 0;
   void put_ids(int32_t *dst, const int *ids, int n) {
@@ -1934,6 +1972,52 @@ struct Exl3Model {
   // The (row, expert) visit order of a chunked layer, kept across calls so a
   // step never allocates.
   std::vector<std::pair<int, int>> moe_order;
+  // The same list folded by expert: one run of rows per expert, then split into
+  // jobs of the widest supported width that fills each run. `moe_gjobs[d]` is
+  // {expert id, first compact row, rows}; `moe_gidx` and `moe_gpos` map a
+  // compact row back to its latent row and its (row, expert) slot.
+  std::array<std::vector<std::array<int, 3>>, 2> moe_gjobs;
+  std::array<std::vector<int>, 2> moe_gidx, moe_gpos;
+  // Gathered latent rows and the compact expert output, one run per expert.
+  float *gmoe_x[2] = {}, *gmoe_e[2] = {};
+  int *gmoe_idx[2] = {}, *gmoe_pos[2] = {};
+  int *gmoe_idx_pin[2] = {}, *gmoe_pos_pin[2] = {};
+  // Submit one pass of a grouped routed layer. A run is one job and a submit
+  // carries a single M, so the runs of a width go out together; the diagnostic
+  // spellings keep the one-row shape (`per_row`), which is the batch the
+  // grouped path replaces. Either way a submit carries at most `jobs_cap` jobs,
+  // and every row of a run is reduced in the order a single row reduces it.
+  void grouped_submit(int d, int pass, int rate, uint32_t key,
+                      descriptor::Class kind, bool per_row,
+                      const std::vector<std::array<Exl3Mat, 2>> &moe) {
+    auto &gjobs = moe_gjobs[size_t(d)];
+    float *xs = pass ? pre[d] : gmoe_x[d];
+    float *ys = pass ? gmoe_e[d] : pre[d];
+    const size_t sx = size_t(pass ? F : L), sy = size_t(pass ? L : F);
+    int n = 0, w = 1;
+    auto flush = [&] {
+      if (n)
+        submit_exl3(d, per_row ? 1 : w, rate, key, kind);
+      n = 0;
+    };
+    for (int b : {32, 16, 8, 4, 2, 1}) {
+      w = b;
+      for (auto &job : gjobs) {
+        if (job[2] != b)
+          continue;
+        auto &e = moe.at(size_t(job[0]))[pass];
+        for (int r = 0; r < (per_row ? job[2] : 1); r++) {
+          push_exl3(e, xs + size_t(job[1] + r) * sx,
+                    ys + size_t(job[1] + r) * sy);
+          if (++n == int(jobs_cap))
+            flush();
+        }
+      }
+      // One batch per width, because a submit carries a single M.
+      flush();
+    }
+  }
+
   int8_t *moe_devs = nullptr, *moe_devs_pin = nullptr;
   float *moe_w = nullptr, *moe_w_pin = nullptr;
   hipEvent_t moe_ev{};
@@ -2244,6 +2328,10 @@ struct Exl3Model {
     stage[0] = (float *)gpu[0].alloc(cap_in * sizeof(float));
     pre[0] = (float *)gpu[0].alloc(size_t(chunk) * A * F * sizeof(float));
     eout[0] = (float *)gpu[0].alloc(chunk * A * L * sizeof(float));
+    gmoe_x[0] = (float *)gpu[0].alloc(chunk * A * L * sizeof(float));
+    gmoe_e[0] = (float *)gpu[0].alloc(chunk * A * L * sizeof(float));
+    gmoe_idx[0] = (int *)gpu[0].alloc(chunk * A * sizeof(int));
+    gmoe_pos[0] = (int *)gpu[0].alloc(chunk * A * sizeof(int));
     // The cold half of a chunk's expert output, peer-copied here so the
     // weighted sum runs on the R9700 instead of the host.
     eout1c = (float *)gpu[0].alloc(chunk * A * L * sizeof(float));
@@ -2253,6 +2341,10 @@ struct Exl3Model {
     stage[1] = (float *)gpu[1].alloc(chunk * L * sizeof(float));
     pre[1] = (float *)gpu[1].alloc(size_t(chunk) * A * F * sizeof(float));
     eout[1] = (float *)gpu[1].alloc(chunk * A * L * sizeof(float));
+    gmoe_x[1] = (float *)gpu[1].alloc(chunk * A * L * sizeof(float));
+    gmoe_e[1] = (float *)gpu[1].alloc(chunk * A * L * sizeof(float));
+    gmoe_idx[1] = (int *)gpu[1].alloc(chunk * A * sizeof(int));
+    gmoe_pos[1] = (int *)gpu[1].alloc(chunk * A * sizeof(int));
     gpu[0].select();
     HIP(hipHostMalloc(&upload, cap_in * sizeof(float)));
     HIP(hipHostMalloc(&download, cap_out * sizeof(float)));
@@ -2263,6 +2355,15 @@ struct Exl3Model {
     for (int d = 0; d < 2; d++)
       HIP(hipHostMalloc(&hout[d], chunk * A * L * sizeof(float)));
     moe_order.reserve(size_t(chunk) * A);
+    for (int d = 0; d < 2; d++) {
+      moe_gjobs[d].reserve(size_t(chunk) * A);
+      moe_gidx[d].reserve(size_t(chunk) * A);
+      moe_gpos[d].reserve(size_t(chunk) * A);
+    }
+    for (int d = 0; d < 2; d++) {
+      HIP(hipHostMalloc(&gmoe_idx_pin[d], chunk * A * sizeof(int)));
+      HIP(hipHostMalloc(&gmoe_pos_pin[d], chunk * A * sizeof(int)));
+    }
     HIP(hipHostMalloc(&moe_devs_pin, chunk * A));
     HIP(hipHostMalloc(&moe_w_pin, chunk * A * sizeof(float)));
     HIP(hipEventCreateWithFlags(&moe_ev, hipEventDisableTiming));
@@ -2301,6 +2402,10 @@ struct Exl3Model {
     HIP(hipHostFree(upin[1]));
     HIP(hipHostFree(hout[0]));
     HIP(hipHostFree(hout[1]));
+    for (int d = 0; d < 2; d++) {
+      HIP(hipHostFree(gmoe_idx_pin[d]));
+      HIP(hipHostFree(gmoe_pos_pin[d]));
+    }
     for (int d = 0; d < 2; d++)
       for (int r = 0; r < ring; r++) {
         HIP(hipHostFree(jobs_pin[d][r]));
@@ -2695,9 +2800,13 @@ struct Exl3Model {
   int ring_pending[2] = {0, 0};
   std::vector<Exl3Job> jobs;
   std::vector<DenseJob> dense_jobs;
-  // A routed prefill layer submits one job per (row, expert), so the batch of
-  // a full chunk is chunk * A descriptors.
-  static constexpr size_t jobs_cap = size_t(chunk) * A;
+  // One submit never carries more than 64 rows of the widest routed batch, so
+  // the descriptor stride is that and not a whole chunk: a slot is 64 * A jobs,
+  // and a chunk four times wider must not quadruple every slot. A grouped pass
+  // packs one job per expert run, so its widest width bucket is at most one run
+  // per expert, which is under this cap as well; the submit sites split on it
+  // so the invariant is enforced where the jobs are queued.
+  static constexpr size_t jobs_cap = size_t(64) * A;
 
   // ---- device-resident job descriptors -------------------------------------
   // A fixed-shape sublayer resubmits a byte-identical descriptor array on every
@@ -2952,6 +3061,17 @@ struct Exl3Model {
     return n[size_t(dev ? 1 : 0)];
   }
 
+  // Group the (row, expert) pairs of a routed layer by expert, so a trellis
+  // tile is read once for every row that needs it instead of once per row.
+  // UKA_NANO_GROUPED_MOE=0 restores the one-row-per-job spelling for an A/B.
+  static int grouped_moe() {
+    static const int mode = [] {
+      const char *e = std::getenv("UKA_NANO_GROUPED_MOE");
+      return e ? std::atoi(e) : 1;
+    }();
+    return mode;
+  }
+
   // Only the one-row pass has a fused spelling; a wider batch keeps the three
   // launches, so it never instantiates one.
   template <int M>
@@ -2977,6 +3097,38 @@ struct Exl3Model {
                    descriptor::Class kind = descriptor::Class::Immutable) {
     require(!jobs.empty() && dev >= 0 && dev < 2 && M >= 1 && M <= chunk &&
             jobs.size() <= jobs_cap);
+    // A batch wider than 64 rows goes through in 64-row sub-batches with the
+    // row offset folded into every job pointer. The kernels carry the row count
+    // in their accumulators, so a wider spelling would spill; the rows are
+    // independent, so splitting them does not move a value. A job covers its
+    // rows with its own `cols` and `rows` strides, so the same fold lands a
+    // sub-batch on its own rows whether the site queued one job per matrix or
+    // one per row.
+    if (M > 64) {
+      require(M % 64 == 0);
+      for (int off = 0; off < M; off += 64) {
+        if (off)
+          for (auto &j : jobs) {
+            j.x += size_t(64) * j.cols;
+            j.y += size_t(64) * j.rows;
+          }
+        // The folded offset is inside the descriptors, so a later sub-batch is
+        // not the same descriptor under the same key: it has to be compared and
+        // uploaded rather than reused as an immutable slot.
+        submit_exl3_rows(dev, 64, rate, key,
+                         off ? descriptor::Class::Dynamic : kind);
+      }
+      jobs.clear();
+      HIP(hipGetLastError());
+      return;
+    }
+    submit_exl3_rows(dev, M, rate, key, kind);
+    jobs.clear();
+    HIP(hipGetLastError());
+  }
+
+  void submit_exl3_rows(int dev, int M, int rate, uint32_t key,
+                        descriptor::Class kind) {
     const int mode = fuse_mode();
     // The fused pass closes the output Hadamard of its own tile and, in mode
     // 2, stages the input Hadamard of its own split in LDS, so a folded batch
@@ -3044,8 +3196,6 @@ struct Exl3Model {
                    dev, int(jobs.size()), path, pending_exl3_bytes);
     }
     pending_exl3_bytes = 0;
-    jobs.clear();
-    HIP(hipGetLastError());
   }
 
   void push_dense(const Exl3Dense &m, const float *dx, float *dy) {
@@ -3072,11 +3222,12 @@ struct Exl3Model {
     const DenseJob *desc = desc_device<DenseJob>(
         dev, desc_dense[dev], dense_jobs, dense_dev[dev], dense_pin[dev], key,
         descriptor::Class::Immutable);
-    // A 64-row batch halves into two 32-row launches: the wide spelling needs
-    // more accumulators than a wave can hold and would spill.
-    if (M == 64) {
-      submit_dense_m<32>(dev, desc, 0);
-      submit_dense_m<32>(dev, desc, 32);
+    // A batch of 64 rows or more goes through in 32-row launches: the wide
+    // spelling needs more accumulators than a wave can hold and would spill.
+    if (M >= 64) {
+      require(M % 32 == 0);
+      for (int off = 0; off < M; off += 32)
+        submit_dense_m<32>(dev, desc, off);
     } else if (M == 1)
       submit_dense_m<1>(dev, desc, 0);
     else if (M == 2)
@@ -4280,9 +4431,9 @@ struct Exl3Model {
         continue;
       use(d);
       const float *zx = d ? stage[1] : dproj + size_t(M) * E;
-      // Every (row, expert) pair of this device is one job of a single pass:
-      // the whole layer becomes three launches instead of 3 * M * A.
-      int rate1 = -1;
+      // Both passes of a layer share one rate, and a job list carries a single
+      // rate, so read them off the pairs this device owns before queueing.
+      int rate1 = -1, rate2 = -1;
       for (int i = 0; i < pairs; i++) {
         const int m = ordered ? moe_order[size_t(i)].first : i / A;
         const int j = ordered ? moe_order[size_t(i)].second : i % A;
@@ -4294,28 +4445,124 @@ struct Exl3Model {
                 e[1].cols == F);
         if (rate1 < 0)
           rate1 = e[0].rate;
-        require(e[0].rate == rate1);
-        push_exl3(e[0], zx + size_t(m) * L,
-                  pre[d] + size_t(m) * A * F + size_t(j) * F);
-      }
-      submit_exl3(d, 1, rate1, key + 2, descriptor::Class::Partial);
-      exl3_activate<<<(size_t(M) * A * F + 255) / 256, 256, 0, stream_of(d)>>>(
-          pre[d], int(size_t(M) * A * F));
-      int rate2 = -1;
-      for (int i = 0; i < pairs; i++) {
-        const int m = ordered ? moe_order[size_t(i)].first : i / A;
-        const int j = ordered ? moe_order[size_t(i)].second : i % A;
-        if (rt.devs[size_t(m)][size_t(j)] != d)
-          continue;
-        auto &e =
-            (d ? uma : group).at(size_t(rt.choices[size_t(m)][size_t(j)].id));
         if (rate2 < 0)
           rate2 = e[1].rate;
-        require(e[1].rate == rate2);
-        push_exl3(e[1], pre[d] + size_t(m) * A * F + size_t(j) * F,
-                  eout[d] + size_t(m) * A * L + size_t(j) * L);
+        require(e[0].rate == rate1 && e[1].rate == rate2);
       }
-      submit_exl3(d, 1, rate2, key + 3, descriptor::Class::Dynamic);
+      // Grouped: a chunk draws A experts per row from the same 512, so the
+      // same expert is usually reached by several rows. One job per expert run
+      // reads its trellis tiles once for all of them, where the one-row
+      // spelling read them once per row. The rows of a run are gathered into a
+      // compact [rows][L] block and the result is scattered back into the
+      // (row, expert) layout the combine reads; both are copies, and each row
+      // is reduced in the same order as before, so the tokens do not move.
+      const int gmode = grouped_moe();
+      const bool grouped = gmode != 0 && ordered && int(M) >= 8;
+      if (grouped) {
+        auto &gjobs = moe_gjobs[size_t(d)];
+        auto &gidx = moe_gidx[size_t(d)];
+        auto &gpos = moe_gpos[size_t(d)];
+        gjobs.clear();
+        gidx.clear();
+        gpos.clear();
+        // The visit order is expert-major, so every expert's rows are one run.
+        for (int i = 0; i < pairs;) {
+          const int m = moe_order[size_t(i)].first;
+          const int j = moe_order[size_t(i)].second;
+          const int id = rt.choices[size_t(m)][size_t(j)].id;
+          int k = i + 1;
+          while (k < pairs &&
+                 rt.choices[size_t(moe_order[size_t(k)].first)]
+                           [size_t(moe_order[size_t(k)].second)]
+                               .id == id)
+            ++k;
+          if (rt.devs[size_t(m)][size_t(j)] == d) {
+            int base = int(gidx.size());
+            for (int q = i; q < k; q++) {
+              gidx.push_back(moe_order[size_t(q)].first);
+              gpos.push_back(moe_order[size_t(q)].first * A +
+                             moe_order[size_t(q)].second);
+            }
+            // Fill the run with the widest job the kernels have a shape for,
+            // so no row is padded and a short run costs no extra weight read.
+            for (int left = k - i; left > 0;) {
+              int w = 1;
+              for (int b = 32; b >= 1 && gmode != 4; b >>= 1)
+                if (b <= left) {
+                  w = b;
+                  break;
+                }
+              gjobs.push_back({id, base, w});
+              base += w;
+              left -= w;
+            }
+          }
+          i = k;
+        }
+        const int rows_d = int(gidx.size());
+        require(rows_d > 0 && rows_d <= int(M) * A);
+        std::copy(gidx.begin(), gidx.end(), gmoe_idx_pin[d]);
+        std::copy(gpos.begin(), gpos.end(), gmoe_pos_pin[d]);
+        HIP(hipMemcpyAsync(gmoe_idx[d], gmoe_idx_pin[d],
+                           size_t(rows_d) * sizeof(int), hipMemcpyHostToDevice,
+                           stream_of(d)));
+        HIP(hipMemcpyAsync(gmoe_pos[d], gmoe_pos_pin[d],
+                           size_t(rows_d) * sizeof(int), hipMemcpyHostToDevice,
+                           stream_of(d)));
+        gather_rows<<<rows_d, 256, 0, stream_of(d)>>>(gmoe_x[d], zx,
+                                                      gmoe_idx[d], L);
+        // The widths are visited in a fixed order and the runs are
+        // independent, so the order is a launch count and not an arithmetic
+        // choice. The diagnostic modes 2 and 3 keep the one-row shape on the
+        // pass they name, which is the spelling the grouped path replaces.
+        grouped_submit(d, 0, rate1, key + 2, descriptor::Class::Partial,
+                       gmode == 3, d ? uma : group);
+        exl3_activate<<<(size_t(rows_d) * F + 255) / 256, 256, 0,
+                        stream_of(d)>>>(pre[d], int(size_t(rows_d) * F));
+        grouped_submit(d, 1, rate2, key + 3, descriptor::Class::Dynamic,
+                       gmode == 2, d ? uma : group);
+        scatter_rows<<<rows_d, 256, 0, stream_of(d)>>>(eout[d], gmoe_e[d],
+                                                       gmoe_pos[d], L);
+      } else {
+        // The one-row spelling submits one row per job, so a chunk wider than
+        // the descriptor stride goes out in `jobs_cap`-row groups. The rows are
+        // independent and each is reduced in the same order, so the grouping is
+        // a launch count.
+        int n = 0;
+        auto flush = [&](int rate_, uint32_t k_, descriptor::Class kind_) {
+          if (n)
+            submit_exl3(d, 1, rate_, k_, kind_);
+          n = 0;
+        };
+        for (int i = 0; i < pairs; i++) {
+          const int m = ordered ? moe_order[size_t(i)].first : i / A;
+          const int j = ordered ? moe_order[size_t(i)].second : i % A;
+          if (rt.devs[size_t(m)][size_t(j)] != d)
+            continue;
+          const auto &e =
+              (d ? uma : group).at(size_t(rt.choices[size_t(m)][size_t(j)].id));
+          push_exl3(e[0], zx + size_t(m) * L,
+                    pre[d] + size_t(m) * A * F + size_t(j) * F);
+          if (++n == int(jobs_cap))
+            flush(rate1, key + 2, descriptor::Class::Partial);
+        }
+        flush(rate1, key + 2, descriptor::Class::Partial);
+        exl3_activate<<<(size_t(M) * A * F + 255) / 256, 256, 0,
+                        stream_of(d)>>>(pre[d], int(size_t(M) * A * F));
+        for (int i = 0; i < pairs; i++) {
+          const int m = ordered ? moe_order[size_t(i)].first : i / A;
+          const int j = ordered ? moe_order[size_t(i)].second : i % A;
+          if (rt.devs[size_t(m)][size_t(j)] != d)
+            continue;
+          const auto &e =
+              (d ? uma : group).at(size_t(rt.choices[size_t(m)][size_t(j)].id));
+          push_exl3(e[1], pre[d] + size_t(m) * A * F + size_t(j) * F,
+                    eout[d] + size_t(m) * A * L + size_t(j) * L);
+          if (++n == int(jobs_cap))
+            flush(rate2, key + 3, descriptor::Class::Dynamic);
+        }
+        flush(rate2, key + 3, descriptor::Class::Dynamic);
+      }
       if (home && !dev_combine)
         HIP(hipMemcpyAsync(hout[d], eout[d], size_t(M) * A * L * sizeof(float),
                            hipMemcpyDeviceToHost, stream_of(d)));
@@ -4806,7 +5053,7 @@ struct Exl3Model {
     static const int limit = [] {
       const char *e = std::getenv("UKA_NANO_PREFILL_CHUNK");
       const int n = e ? std::atoi(e) : chunk;
-      if (n == 4 || n == 8 || n == 16 || n == 32 || n == 64)
+      if (n >= 4 && n <= chunk)
         return n;
       return chunk;
     }();
@@ -4828,7 +5075,11 @@ struct Exl3Model {
     while (position < int(ids.size())) {
       auto rest = ids.subspan(size_t(position));
       int n = int(rest.size());
-      if (n >= 64 && cap >= 64 && !serial) {
+      if (n >= 256 && cap >= 256 && !serial) {
+        prefill_block<256>(rest, next);
+      } else if (n >= 128 && cap >= 128 && !serial) {
+        prefill_block<128>(rest, next);
+      } else if (n >= 64 && cap >= 64 && !serial) {
         prefill_block<64>(rest, next);
       } else if (n >= 32 && cap >= 32 && !serial) {
         prefill_block<32>(rest, next);
