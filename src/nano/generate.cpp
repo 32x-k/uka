@@ -883,6 +883,10 @@ static int exl3_generate(const std::string &dir, int count,
       // its per-token figures are the ones a report can quote.
       uka_native_perf_dump(int(out.size()));
 #endif
+      // Join the expert passes with the job counts their routers published, so
+      // the weight bytes line up with the per-dispatch table above. No-op
+      // unless UKA_NATIVE_KERNEL_BYTES is set.
+      model.dump_moe_bytes();
       auto end = std::find(out.begin(), out.end(), Tekken::eos);
       std::cout << "run=" << run << " ttft_s=" << prefill
                 << " prefill_tps=" << ids.size() / prefill << " decode_tps="
@@ -989,7 +993,8 @@ int main(int argc, char **argv) try {
                  "8060S carries the routed experts; off when the probe fails)\n"
                  "uka-nano --serve DIR [--port "
                  "N] [--max-seq N] [--hcp=off|probe|dispatch|auto] "
-                 "(plain engine: the MTP depth policy is generator-only)\n";
+                 "[--mtp-auto] (--mtp-auto is off by default and re-decides "
+                 "the depth for every request)\n";
     return 2;
   }
   int limit = dsa::top;
@@ -1000,6 +1005,11 @@ int main(int argc, char **argv) try {
   uint32_t engram_rows = 0, engram_dim = 0;
   bool serving = std::string(argv[1]) == "--serve";
   int port = 18080;
+  // Serving accepts the depth policy as an opt-in: without --mtp-auto the
+  // served engine is the Plain forward<1> path it has always been. The shape
+  // the policy starts from is the same --mtp-depth the generator takes.
+  bool serve_mtp = false;
+  int serve_depth = 3;
   // The control plane is a per-run choice in every mode, `--serve` included:
   // an explicit flag wins, then the environment, then dispatch.
   // dispatch is the default because the two-card plane is the measured fast
@@ -1029,14 +1039,20 @@ int main(int argc, char **argv) try {
       if (!ok)
         throw std::invalid_argument("--hcp takes off|probe|dispatch|auto");
       hcp_cli = true;
+    } else if (serving && option == "--mtp-auto") {
+      serve_mtp = true;
+    } else if (serving && option.rfind("--mtp-depth=", 0) == 0) {
+      serve_depth = std::stoi(option.substr(12));
+      if (serve_depth != 1 && serve_depth != 3)
+        throw std::invalid_argument("--mtp-depth takes 1 or 3");
     } else if (serving)
-      // The served engine is the plain one: the MTP depth policy is driven by
-      // the generator loop, which a request never runs. Reject the leftover
-      // option by name here instead of letting it break the argv shape later
-      // with a message that says nothing about what was wrong.
+      // Everything else is a leftover option from the generator's argv. Reject
+      // it by name here instead of letting it break the argv shape later with
+      // a message that says nothing about what was wrong.
       throw std::invalid_argument(
           "--serve takes DIR [--port N] [--max-seq N] "
-          "[--hcp=off|probe|dispatch|auto]; got " +
+          "[--hcp=off|probe|dispatch|auto] [--mtp-auto] "
+          "[--mtp-depth=1|3]; got " +
           option);
     else
       argv[dest++] = argv[i];
@@ -1059,15 +1075,25 @@ int main(int argc, char **argv) try {
     if (detect_format(dir) == Exl3Format::Exl3Int8) {
       int capacity = std::min(limit, dsa::top);
       Exl3Checkpoint ck(dir);
-      Exl3Model model(ck, false, capacity, nullptr, hcp_mode);
+      // The MTP draft layer is loaded only when the policy was asked for: a
+      // served run that does not opt in keeps the Plain path and its memory.
+      Exl3Model model(ck, serve_mtp, capacity, nullptr, hcp_mode);
       model.eos = Tekken::eos;
+      model.depth_max = model.depth = serve_depth;
+      model.auto_depth = serve_mtp;
       model.gpu[0].sample();
       std::cout << "max_seq=" << capacity << " hot=" << model.hot
+                << " mtp=" << (serve_mtp ? "auto" : "off")
                 << " hcp=" << model.hcp_status()
                 << " peak_GiB=" << double(model.gpu[0].peak) / GiB << std::endl;
       require(model.gpu[0].peak <= 31 * GiB);
       return http::serve(model, t, port);
     }
+    // The MXFP4 engine has no draft layer, so the policy cannot be served
+    // there. Say so by name instead of silently ignoring the flag.
+    if (serve_mtp)
+      throw std::invalid_argument(
+          "--serve --mtp-auto needs the EXL3-INT8 checkpoint");
     Checkpoint ck(dir);
     require(limit <= int(ck.cfg.context));
     Model model(ck, false, limit);

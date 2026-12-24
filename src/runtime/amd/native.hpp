@@ -151,6 +151,16 @@ struct QueueStats {
 struct GpuInterval {
   uint64_t start_ns = 0, end_ns = 0;
 };
+// One dispatch measured between two GPU-clock writes (UKA_NATIVE_GPU_KERNELS).
+// Diagnostic-only: each dispatch gets a RELEASE_MEM start and end stamp, so an
+// instrumented run is slower than the default path and the interval includes
+// that stamp's boundary. `index` is monotonic in submission order on one queue.
+struct KernelTiming {
+  uint64_t index = 0;
+  uint32_t gpu = 0, queue = 0;
+  uint64_t start_ns = 0, end_ns = 0;
+  std::string name;
+};
 // The GPU-wide answer for one device: the union of every queue's executing
 // intervals (compute and SDMA), the uncovered time inside the window, and the
 // same uncovered time after subtracting the smallest gap the hardware leaves
@@ -262,6 +272,25 @@ public:
   // clock. Diagnostic-only; empty unless UKA_NATIVE_GPU_TS is on. Merge the
   // queues of one device with merge_gpu_intervals() to get the GPU-wide idle.
   std::vector<GpuInterval> gpu_intervals() const;
+  // Diagnostic-only: one entry per dispatch since the last reset, empty unless
+  // UKA_NATIVE_GPU_KERNELS is on. The start and end stamps are RELEASE_MEM
+  // packets, so the interval is the dispatch plus the stamp boundary and a run
+  // with this on is slower than the default path; pair it with an uninstrumented
+  // run of the same shape. Kernel names come from the loaded image.
+  std::vector<KernelTiming> kernel_timings() const;
+  // Diagnostic-only: publish one raw PM4 indirect buffer, appending this
+  // queue's completion signal, and return its fence. The buffer is copied into
+  // a queue-owned allocation, so the caller keeps ownership of its own vector.
+  // It exists for the kernel-boundary probe and is not part of the serving
+  // path; nothing calls it unless an experiment asks.
+  uint64_t submit_probe_ib(std::span<const uint32_t> commands,
+                           std::chrono::milliseconds timeout);
+  // GPU address of the allocation that carries that raw PM4 stream. A memory
+  // exception names an address, and the first question is whether it is this
+  // buffer (the command processor could not read its commands) or the code
+  // image (the dispatch named the wrong entry). Diagnostic-only, zero before
+  // the first submit_probe_ib().
+  uint64_t probe_ib_va() const;
   // Restart the GPU-timestamp accumulators (including the retained intervals)
   // at a measurement window boundary. Diagnostic-only, and only meaningful with
   // UKA_NATIVE_GPU_TS.

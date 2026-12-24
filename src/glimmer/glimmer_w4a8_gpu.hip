@@ -2697,6 +2697,19 @@ bool attention_fast_enabled() {
     return value == nullptr || std::strcmp(value, "0") != 0;
 }
 
+// Eight-lane Split-KV is the default from 128K of capacity up. That is the one
+// length where the end-to-end A/B measured a gain (+3.75% at 128K, against
+// +1.95% at 32K and noise below it), and every check so far put its token ids
+// bit for bit on the wave-wide path. UKA_GLIMMER_GLOBAL_8LANE=0|1 still forces
+// the choice either way.
+constexpr int64_t kEightLaneMinCapacity = 131072;
+
+bool eight_lane_default(int64_t capacity) {
+    const char* value = std::getenv("UKA_GLIMMER_GLOBAL_8LANE");
+    if (value != nullptr) return std::strcmp(value, "1") == 0;
+    return capacity >= kEightLaneMinCapacity;
+}
+
 // Number of KV splits for the decode path. The default scales with the context
 // so every CU gets work; UKA_GLIMMER_ATTN_SPLITS overrides it for tuning.
 int split_kv_count(int64_t capacity) {
@@ -2743,9 +2756,10 @@ void attention(hipStream_t stream, Cache& cache, int64_t layer_index, const floa
         static_cast<const uint16_t*>(layer.v_offset), static_cast<int>(cfg.q_heads),                \
         static_cast<int>(cfg.kv_heads), cache.capacity, start_position, DEVPOS,                     \
         static_cast<int>(tokens), cache.split_o, cache.split_m, cache.split_l)
-            // Opt in for decode only until device parity and timing are verified.
-            const char* octet = std::getenv("UKA_GLIMMER_GLOBAL_8LANE");
-            if (tokens == 1 && cfg.global_kv_group == 32 && octet && std::strcmp(octet, "1") == 0) {
+            // Decode only: the eight-lane variant has only been checked for a
+            // single query row, so verify keeps the wave-wide path.
+            if (tokens == 1 && cfg.global_kv_group == 32 &&
+                eight_lane_default(cache.capacity)) {
                 if (position_dev != nullptr) {
                     UKA_ATTN_SPLITK(true, true, position_dev);
                 } else {

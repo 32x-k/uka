@@ -2611,6 +2611,25 @@ void uka_native_perf_dump(int generated_tokens) {
         print_queue(*ctx.queue);
         for (auto& queue : ctx.stream_queues)
             if (queue) print_queue(*queue);
+        // Per-dispatch clock table (UKA_NATIVE_GPU_KERNELS). Each line is one
+        // dispatch in submission order on that queue, so a reader can pair the
+        // kernel name with the GPU interval and with the bytes the model-side
+        // UKA_NATIVE_KERNEL_BYTES line reported for the same projection.
+        if (std::getenv("UKA_NATIVE_GPU_KERNELS")) {
+            const auto dump_kernels = [](uka::amd::NativeQueue& queue) {
+                for (const auto& timing : queue.kernel_timings())
+                    std::fprintf(stderr,
+                        "[native-kernel-ts] gpu=%u queue=%u index=%llu name=%s start_ns=%llu end_ns=%llu ns=%llu\n",
+                        timing.gpu, timing.queue,
+                        (unsigned long long)timing.index, timing.name.c_str(),
+                        (unsigned long long)timing.start_ns,
+                        (unsigned long long)timing.end_ns,
+                        (unsigned long long)(timing.end_ns - timing.start_ns));
+            };
+            dump_kernels(*ctx.queue);
+            for (auto& queue : ctx.stream_queues)
+                if (queue) dump_kernels(*queue);
+        }
     }
     std::vector<std::pair<std::string, uint64_t>> counts(
         s.kernel_launch_counts.begin(), s.kernel_launch_counts.end());

@@ -464,7 +464,7 @@ static void check_hcp_faults() {
   HcpMailbox *mbox = nullptr;
   hcp_route<E, A><<<rows, E>>>(*gd.p, p.p, plan, i.p, w.p, d.p, 0, rows, 1,
                               nullptr, 0, plan.epoch, plan.layer, f.p, mbox,
-                              0);
+                              0, nullptr);
   HIP(hipGetLastError());
   const auto got = f.get();
   const auto wt = w.get();
@@ -503,14 +503,16 @@ static void check_hcp_faults() {
   same.per_row = hcp::max_top;
   Buffer<HcpMailbox> mbd(1);
   mbd.put(&rec);
-  hcp_plan_from<hcp::max_top><<<1, 64>>>(*mbd.p, same, rows, -1, f.p, E);
+  hcp_plan_from<hcp::max_top><<<1, 64>>>(*mbd.p, same, rows, -1, f.p, E,
+                                          nullptr);
   HIP(hipGetLastError());
   for (unsigned v : f.get())
     require(v == 0);
   f.put(again.data());
   HcpPlan stale = same;
   stale.epoch = plan.epoch + 1;
-  hcp_plan_from<hcp::max_top><<<1, 64>>>(*mbd.p, stale, rows, -1, f.p, E);
+  hcp_plan_from<hcp::max_top><<<1, 64>>>(*mbd.p, stale, rows, -1, f.p, E,
+                                          nullptr);
   HIP(hipGetLastError());
   for (unsigned v : f.get())
     require(v == unsigned(hcp::fault_peer_plan));

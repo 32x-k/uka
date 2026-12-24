@@ -44,6 +44,15 @@
 
 namespace nano {
 
+// Diagnostic for the kernel-boundary measurement: report the weight bytes a
+// batched projection is about to read, so the per-kernel GPU-time table can be
+// joined with the bytes that kernel moved. Off by default; it only prints, and
+// it never runs unless UKA_NATIVE_KERNEL_BYTES is set.
+inline bool kernel_bytes_enabled() {
+  static const bool enabled = std::getenv("UKA_NATIVE_KERNEL_BYTES") != nullptr;
+  return enabled;
+}
+
 // reference.hpp applies the squared-scaled softplus in float. The MXFP4 path
 // rounds it to BF16 because its GEMMs consume BF16; EXL3 consumes float, so
 // keep the full product.
@@ -573,6 +582,69 @@ struct Exl3Model {
   int hcp_checked = 0;
   int moe_dumped = 0;
   bool hcp_ready = false;
+
+  // ---- kernel-byte diagnostic (UKA_NATIVE_KERNEL_BYTES) -------------------
+  // The router decides on the device which jobs each card reads, so the host
+  // cannot name the weight bytes of an expert pass at submit time without a
+  // wait inside the layer. Each router run instead increments one counter per
+  // job it owns, and each pass records the shape it read; the two are joined
+  // at the end of the run, when the GPU is idle anyway. Off by default.
+  struct HcpByteRec {
+    uint64_t seq;
+    int dev, layer, pass, jobs, rate, rows, cols, fused;
+  };
+  std::vector<HcpByteRec> hcp_byte_log;
+  unsigned *hcp_owned[2]{};
+  uint64_t hcp_route_calls[2]{}, hcp_route_slot[2]{};
+  static constexpr size_t hcp_owned_slots = size_t(1) << 14;
+
+  // The counter this router run increments, or nullptr when the diagnostic is
+  // off. Each run takes the next ring entry, so a pass that is submitted later
+  // can still be joined with the count its own router produced. The ring is
+  // allocated once at start-up, never inside a layer's direct section.
+  unsigned *hcp_owned_next(int d) {
+    if (!kernel_bytes_enabled() || !hcp_owned[d])
+      return nullptr;
+    hcp_route_slot[d] = hcp_route_calls[d]++;
+    return hcp_owned[d] + size_t(hcp_route_slot[d] % hcp_owned_slots);
+  }
+  // One line per expert pass: the bytes are the weight tiles the card's own
+  // job count reads, so the per-dispatch clock table and this line describe the
+  // same work. `fused=1` means the pass was one kernel, not input/matvec/output.
+  void dump_moe_bytes() {
+    if (!kernel_bytes_enabled() || hcp_byte_log.empty())
+      return;
+    HIP(hipDeviceSynchronize());
+    std::vector<unsigned> counts;
+    for (int d = 0; d < 2; d++) {
+      if (!hcp_owned[d])
+        continue;
+      use(d);
+      counts.assign(hcp_owned_slots, 0);
+      HIP(hipMemcpy(counts.data(), hcp_owned[d],
+                    hcp_owned_slots * sizeof(unsigned), hipMemcpyDeviceToHost));
+      if (hcp_route_calls[d] > hcp_owned_slots)
+        std::fprintf(stderr,
+                     "[native-moe-bytes] dev=%d WARNING %llu router runs "
+                     "wrapped %zu counters\n",
+                     d, (unsigned long long)hcp_route_calls[d],
+                     hcp_owned_slots);
+      for (const auto &r : hcp_byte_log) {
+        if (r.dev != d)
+          continue;
+        const unsigned owned = counts[size_t(r.seq % hcp_owned_slots)];
+        const size_t bytes =
+            size_t(owned) * exl3_weight_bytes(r.rows, r.cols, r.rate);
+        std::fprintf(stderr,
+                     "[native-moe-bytes] dev=%d layer=%d pass=%d jobs=%d "
+                     "owned=%u rate=%d rows=%d cols=%d fused=%d bytes=%zu\n",
+                     r.dev, r.layer, r.pass, r.jobs, owned, r.rate, r.rows,
+                     r.cols, r.fused, bytes);
+      }
+    }
+    use(0);
+    hcp_byte_log.clear();
+  }
 
   bool hcp_active() const { return hcp_ready && hcp_sup && hcp_sup->active(); }
 
@@ -2770,7 +2842,15 @@ struct Exl3Model {
     j.cols = m.cols;
     j.nblocks = m.rows / 128;
     jobs.push_back(j);
+    pending_exl3_bytes += exl3_weight_bytes(m.rows, m.cols, m.rate);
   }
+  // Bytes one batched projection reads: the trellis tile is rate*16 B per
+  // 16x16 tile, plus the two F16 Hadamard scales of its row/column count.
+  static size_t exl3_weight_bytes(int rows, int cols, int rate) {
+    return size_t(rows) * size_t(cols) / 256 * exl3_tile_bytes(rate) +
+           2 * (size_t(rows) + size_t(cols)) * sizeof(_Float16);
+  }
+  size_t pending_exl3_bytes = 0, pending_dense_bytes = 0;
 
   int batch_n = 0, batch_maxb = 0, batch_maxs = 1, batch_maxc = 0;
 
@@ -2849,6 +2929,12 @@ struct Exl3Model {
       dispatch_batch<4>(dev, rate, path, desc);
     else
       dispatch_batch<8>(dev, rate, path, desc);
+    if (kernel_bytes_enabled()) {
+      std::fprintf(stderr,
+                   "[native-bytes] dev=%d kind=exl3 jobs=%d path=%d bytes=%zu\n",
+                   dev, int(jobs.size()), path, pending_exl3_bytes);
+    }
+    pending_exl3_bytes = 0;
     jobs.clear();
     HIP(hipGetLastError());
   }
@@ -2856,6 +2942,7 @@ struct Exl3Model {
   void push_dense(const Exl3Dense &m, const float *dx, float *dy) {
     require(m.cols % 8 == 0 && current == 0);
     dense_jobs.push_back(DenseJob{m.p, dx, dy, m.rows, m.cols});
+    pending_dense_bytes += size_t(m.rows) * size_t(m.cols) * sizeof(_Float16);
   }
   void push_dense(const std::string &name, const float *dx, float *dy) {
     push_dense(dense.at(name), dx, dy);
@@ -2884,6 +2971,12 @@ struct Exl3Model {
       submit_dense_m<4>(dev, desc);
     else
       submit_dense_m<8>(dev, desc);
+    if (kernel_bytes_enabled()) {
+      std::fprintf(stderr,
+                   "[native-bytes] dev=%d kind=dense jobs=%d path=0 bytes=%zu\n",
+                   dev, int(dense_jobs.size()), pending_dense_bytes);
+    }
+    pending_dense_bytes = 0;
     dense_jobs.clear();
     HIP(hipGetLastError());
   }
@@ -3362,6 +3455,12 @@ struct Exl3Model {
                     size_t(2) * jobs * ticket_tiles * sizeof(unsigned)));
       HIP(hipMemset(hcp_tickets[d], 0,
                     size_t(2) * jobs * ticket_tiles * sizeof(unsigned)));
+      // Diagnostic ring: one counter per router run, zeroed once here so a
+      // layer never pays for a clear and the join happens after the run.
+      if (kernel_bytes_enabled()) {
+        HIP(hipMalloc(&hcp_owned[d], hcp_owned_slots * sizeof(unsigned)));
+        HIP(hipMemset(hcp_owned[d], 0, hcp_owned_slots * sizeof(unsigned)));
+      }
     }
     use(0);
     hcp_sup.emplace(hcp_mode, caps);
@@ -3407,7 +3506,8 @@ struct Exl3Model {
                        (void **)&hcp_ids[d], (void **)&hcp_w[d],
                        (void **)&hcp_mask[d], (void **)&hcp_rowfault[d],
                        (void **)&hcp_mbox[d], (void **)&hcp_xh[d],
-                       (void **)&hcp_raw[d], (void **)&hcp_jobs[d]})
+                       (void **)&hcp_raw[d], (void **)&hcp_jobs[d],
+                       (void **)&hcp_owned[d]})
         if (*p) {
           HIP(hipFree(*p));
           *p = nullptr;
@@ -3464,7 +3564,7 @@ struct Exl3Model {
         hcp_group_dev[0][idx], proj, hcp_plan_of(0, idx, epoch, M), hcp_ids[0],
         hcp_w[0], hcp_mask[0], rt.split ? dual_stride : 0, int(M), A,
         hcp_ring_dev, hcp_ring.slots(), epoch, idx, hcp_rowfault[0],
-        hcp_mbox[0], unsigned(slot));
+        hcp_mbox[0], unsigned(slot), hcp_owned_next(0));
     HIP(hipGetLastError());
     // Close the mailbox record only after every row's ids and mask are written,
     // so the copy the second card receives is never a half written plan.
@@ -3619,6 +3719,10 @@ struct Exl3Model {
     const int splits = splits_of(rows);
     const int jobs = int(M) * A;
     const int rate = (d ? hcp_rate_uma : hcp_rate)[size_t(idx)][first ? 0 : 1];
+    if (kernel_bytes_enabled())
+      hcp_byte_log.push_back(HcpByteRec{
+          hcp_route_slot[d], d, idx, pass, jobs, rate, rows, cols,
+          fuse_mode() > 0 && rows / 128 <= ticket_tiles ? 1 : 0});
     const Exl3Job *j = hcp_jobs[d] + (first ? 0 : size_t(jobs));
     unsigned *t = hcp_tickets[d] + (first ? 0 : size_t(jobs) * ticket_tiles);
     switch (rate) {
@@ -3737,12 +3841,13 @@ struct Exl3Model {
         // inside rejects an epoch or a layer that does not match this launch.
         hcp_plan_from<A><<<1, 64, 0, streams[1]>>>(
             hcp_mbox[1][slot], hcp_plan_of(1, idx, epoch, M, lat), int(M), 1,
-            hcp_rowfault[1], E);
+            hcp_rowfault[1], E, hcp_owned_next(1));
       else
         hcp_route<E, A><<<int(M), E, 0, streams[1]>>>(
             hcp_group_dev[1][idx], hcp_proj1, hcp_plan_of(1, idx, epoch, M),
             hcp_ids[1], hcp_w[1], hcp_mask[1], rt.split ? dual_stride : 0,
-            int(M), A, nullptr, 0, 0, idx, hcp_rowfault[1], nullptr, 0);
+            int(M), A, nullptr, 0, 0, idx, hcp_rowfault[1], nullptr, 0,
+            hcp_owned_next(1));
       HIP(hipGetLastError());
       hcp_pass<M>(1, idx, 0);
       if (const char *e = std::getenv("UKA_HCP_CHECK"))

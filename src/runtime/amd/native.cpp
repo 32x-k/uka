@@ -65,6 +65,16 @@ bool intervals_enabled() {
   return gpu_ts_enabled() && env && env[0] != '0';
 }
 
+// Per-dispatch GPU-clock probe. Off by default: it inserts a RELEASE_MEM start
+// and end stamp around every dispatch, which is a full cache-flushing barrier
+// and therefore changes the very boundary it is meant to measure. It is a
+// diagnostic for the kernel table, never a serving mode, and it implies the
+// publication clock (UKA_NATIVE_GPU_TS) because it borrows its calibration.
+bool kernel_ts_enabled() {
+  const char *env = std::getenv("UKA_NATIVE_GPU_KERNELS");
+  return gpu_ts_enabled() && env && env[0] != '0';
+}
+
 // Stamp table size. The default is the ring's publication capacity plus a
 // margin, which is enough for the per-queue counters and wraps on purpose so a
 // probe can exercise the wrap. An overlay window must not wrap, so the
@@ -863,6 +873,34 @@ struct NativeQueue::Impl {
   // hip_shim; a per-queue total must never be summed into GPU-wide idle.
   std::vector<std::pair<uint64_t, uint64_t>> intervals;
   const bool retain_intervals = intervals_enabled();
+  // Per-dispatch GPU-clock probe, see kernel_ts_enabled(). Two 64-bit words per
+  // dispatch (start, end), committed at the doorbell and read back when the
+  // dispatch's fence retires. It is separate from the publication table above
+  // because one publication can carry several dispatches.
+  const bool kernel_ts = kernel_ts_enabled();
+  std::unique_ptr<Memory> kernel_stamps;
+  std::vector<uint64_t> kernel_fence;
+  std::vector<std::string> kernel_names;
+  std::vector<KernelTiming> kernel_collected;
+  size_t kernel_entries = 0;
+  uint64_t kernel_write = 0, kernel_read = 0, kernel_dropped = 0,
+           kernel_stamp_errors = 0;
+  static constexpr size_t kernel_stamp_words = 2;
+  static constexpr size_t kernel_field_start = 0;
+  static constexpr size_t kernel_field_end = 1;
+  // One raw indirect buffer for the kernel-boundary probe, grown on demand. It
+  // is not a slot: the probe publishes it directly, so it can be much larger
+  // than a slot's ring publication and the experiment controls the whole packet
+  // stream. Nothing on the serving path allocates it.
+  std::unique_ptr<Memory> probe_ib;
+  size_t probe_ib_dwords = 0;
+  void ensure_probe_ib(size_t dwords) {
+    if (probe_ib && probe_ib_dwords >= dwords) return;
+    probe_ib_dwords = std::max<size_t>(dwords, size_t(1) << 16);
+    probe_ib = std::make_unique<Memory>(device, probe_ib_dwords * 4,
+                                        host_domain(*device), true, queue->id);
+    std::memset(probe_ib->cpu().data(), 0, probe_ib->size());
+  }
   size_t acquire_cursor = 0, retire_cursor = 0, in_use_slots = 0;
   bool batch_open = false;
   size_t batch_slot = 0, batch_count = 0, batch_kernarg_used = 0;
@@ -1051,6 +1089,92 @@ struct NativeQueue::Impl {
     stamp_wait[index % stamp_entries] = has_wait ? 1 : 0;
     ++stamp_write;
   }
+  // ---- per-dispatch clock probe (UKA_NATIVE_GPU_KERNELS) ------------------
+  size_t configured_kernel_entries() const {
+    if (const char *env = std::getenv("UKA_NATIVE_GPU_KERNELS_ENTRIES")) {
+      const auto requested = strtoull(env, nullptr, 10);
+      if (requested >= 64)
+        return std::min<size_t>(size_t(requested), kMaxStampEntries);
+    }
+    // One token of Nano decode is ~1.3k dispatches and a 256-token window is
+    // ~350k, so a million entries (16 MiB) covers a whole decode without a
+    // wrap. A run that drops entries says so instead of silently shortening.
+    return size_t(1) << 20;
+  }
+  void allocate_kernel_stamps() {
+    if (kernel_stamps) return;
+    kernel_entries = configured_kernel_entries();
+    kernel_stamps = std::make_unique<Memory>(
+        device, kernel_entries * kernel_stamp_words * 8, host_domain(*device),
+        false, queue->id);
+    kernel_fence.assign(kernel_entries, 0);
+    kernel_names.assign(kernel_entries, std::string{});
+    std::memset(kernel_stamps->cpu().data(), 0, kernel_stamps->size());
+  }
+  uint64_t kernel_stamp_address(uint64_t index, size_t field) const {
+    return kernel_stamps->va +
+           (index % kernel_entries) * (kernel_stamp_words * 8) + field * 8;
+  }
+  // Reserves the entry for the next dispatch. SIZE_MAX means this dispatch goes
+  // out without stamps because the host is a full window ahead of the fence
+  // word; the drop is counted so a table that lost entries is not quoted as
+  // complete.
+  uint64_t kernel_stamp_reserve() {
+    if (!kernel_ts) return SIZE_MAX;
+    allocate_kernel_stamps();
+    if (kernel_write - kernel_read >= kernel_entries) {
+      update_completed();
+      if (kernel_write - kernel_read >= kernel_entries) {
+        ++kernel_dropped;
+        return SIZE_MAX;
+      }
+    }
+    return kernel_write;
+  }
+  void kernel_stamp_commit(uint64_t index, uint64_t fence,
+                           const std::string &name) {
+    if (index == SIZE_MAX || index != kernel_write) return;
+    kernel_fence[index % kernel_entries] = fence;
+    kernel_names[index % kernel_entries] = name;
+    ++kernel_write;
+  }
+  // A dispatch that reserved an entry and then failed must not stall the
+  // sequence. An empty name marks the entry skipped, keeping the alignment.
+  void kernel_stamp_skip(uint64_t index, uint64_t fence) {
+    if (index == SIZE_MAX || index != kernel_write) return;
+    kernel_fence[index % kernel_entries] = fence;
+    kernel_names[index % kernel_entries].clear();
+    ++kernel_write;
+  }
+  void read_kernel_stamps() {
+    if (!kernel_stamps) return;
+    const auto *words =
+        reinterpret_cast<const volatile uint64_t *>(kernel_stamps->cpu().data());
+    const double rate = clock_ticks_per_ns();
+    while (kernel_read != kernel_write) {
+      const size_t slot = kernel_read % kernel_entries;
+      if (kernel_fence[slot] > completed) break;
+      const uint64_t start = words[slot * kernel_stamp_words + kernel_field_start];
+      const uint64_t end = words[slot * kernel_stamp_words + kernel_field_end];
+      std::string name = std::move(kernel_names[slot]);
+      kernel_names[slot].clear();
+      const uint64_t index = kernel_read;
+      ++kernel_read;
+      if (name.empty()) continue;
+      if (!start || !end || end < start || rate <= 0.0) {
+        ++kernel_stamp_errors;
+        continue;
+      }
+      KernelTiming timing;
+      timing.index = index;
+      timing.gpu = device->info.gpu;
+      timing.queue = queue->id;
+      timing.start_ns = uint64_t(double(start) / rate);
+      timing.end_ns = uint64_t(double(end) / rate);
+      timing.name = std::move(name);
+      kernel_collected.push_back(std::move(timing));
+    }
+  }
   // Converts retired stamps into executing, waiting and idle time. Called with
   // `completed` already advanced, in publication order, so entry n is only read
   // after its fence is visible; the GPU writes every stamp before that fence.
@@ -1201,6 +1325,7 @@ struct NativeQueue::Impl {
       device->log(Action::complete, fence_address(), observed, queue->id,
                   completed);
       read_stamps();
+      read_kernel_stamps();
     }
   }
   size_t slots_in_use() const {
@@ -1429,7 +1554,10 @@ struct NativeQueue::Impl {
                                          pm4_traits, 0, 0)
                                          .size();
     // Room a publication needs after its last dispatch: the end stamp and the
-    // completion fence.
+    // completion fence. A per-dispatch probe adds its own start and end stamp
+    // to every dispatch, so the fit check charges both.
+    const size_t dispatch_stamp_dwords =
+        kernel_ts ? 2 * stamp_dwords : 0;
     const size_t tail_dwords =
         completion_dwords + (gpu_ts ? stamp_dwords : 0);
     for (;;) {
@@ -1439,7 +1567,7 @@ struct NativeQueue::Impl {
         const size_t used = size_t(batch_end - begin);
         const size_t kernarg_offset =
             hcq::align_kernarg(batch_kernarg_used, kernel.kernarg_alignment);
-        const size_t execution_dwords = 48;
+        const size_t execution_dwords = 48 + dispatch_stamp_dwords;
         const bool fits = batch_count < batch_kernel_limit &&
             used + execution_dwords + tail_dwords <= capacity &&
             kernarg_offset + arguments.size() <= slots[batch_slot].kernarg->size();
@@ -1471,6 +1599,16 @@ struct NativeQueue::Impl {
     const abi::ComputeDispatch dispatch_spec{
         entry_point, kernarg_va, 0, kernel.rsrc1, kernel.rsrc2,
         kernel.rsrc3, lds_bytes, groups, threads};
+    // The start stamp is written immediately before the dispatch packet, so the
+    // interval covers the dispatch and the boundary after it, not the host-side
+    // packet build. The entry is committed with this dispatch's fence; the
+    // whole batch retires on its last fence, which is >= this one.
+    const uint64_t kernel_index = kernel_stamp_reserve();
+    if (kernel_index != SIZE_MAX) {
+      const auto stamp = stamp_packet(
+          kernel_stamp_address(kernel_index, kernel_field_start));
+      batch_end = std::copy(stamp.begin(), stamp.end(), batch_end);
+    }
     if (ib_replay_enabled && ib_replays < ib_replay_cap) [[unlikely]] {
       const uint64_t key = ib_key(entry_point, kernarg_va, kernel.rsrc1,
                                   kernel.rsrc2, kernel.rsrc3, lds_bytes, groups,
@@ -1500,6 +1638,12 @@ struct NativeQueue::Impl {
       static_assert(std::tuple_size_v<decltype(execution)> == 48);
       batch_end = std::copy(execution.begin(), execution.end(), batch_end);
     }
+    if (kernel_index != SIZE_MAX) {
+      const auto stamp =
+          stamp_packet(kernel_stamp_address(kernel_index, kernel_field_end));
+      batch_end = std::copy(stamp.begin(), stamp.end(), batch_end);
+    }
+    kernel_stamp_commit(kernel_index, fence, kernel.name);
     batch_kernarg_used = kernarg_offset + arguments.size();
     ++batch_count;
     batch_last_fence = fence;
@@ -1561,6 +1705,7 @@ struct NativeQueue::Impl {
     const uint64_t stamp_index = stamp_reserve();
     const size_t stamping = stamp_index != SIZE_MAX ? stamp_dwords : 0;
     bool published = false;
+    uint64_t kernel_index = SIZE_MAX;
     try {
       auto *kernarg = reinterpret_cast<std::byte *>(slots[slot].kernarg->va);
       if (!arguments.empty())
@@ -1583,9 +1728,13 @@ struct NativeQueue::Impl {
       // timeline and taken out of the executing interval instead of being
       // reported as work.
       const size_t wait_stamp_dwords = dependency ? stamping : 0;
+      // Per-dispatch probe: a start stamp just before the dispatch packet and
+      // an end stamp just after it. The start goes after any WAIT_REG_MEM, so a
+      // dispatch parked on another queue is not charged to the kernel.
+      const size_t kernel_stamping = kernel_ts ? 2 * stamp_dwords : 0;
       const size_t payload_dwords = stamping + dependency_dwords +
-                                    wait_stamp_dwords + execution.size() +
-                                    stamping + signal.size();
+                                    wait_stamp_dwords + kernel_stamping +
+                                    execution.size() + stamping + signal.size();
       const size_t dispatch_offset = uses_dispatch_ptr
           ? ((payload_dwords * sizeof(uint32_t)) + 63u) & ~size_t(63u)
           : size_t(0);
@@ -1597,6 +1746,7 @@ struct NativeQueue::Impl {
           pm4_traits,
           {entry_point, slots[slot].kernarg->va, dispatch_record, kernel.rsrc1,
            kernel.rsrc2, kernel.rsrc3, lds_bytes, groups, threads});
+      kernel_index = kernel_stamp_reserve();
       auto *commands = reinterpret_cast<uint32_t *>(slots[slot].ib->va);
       auto *end = commands;
       if (stamping) {
@@ -1613,7 +1763,17 @@ struct NativeQueue::Impl {
           end = std::copy(stamp.begin(), stamp.end(), end);
         }
       }
+      if (kernel_index != SIZE_MAX) {
+        const auto stamp =
+            stamp_packet(kernel_stamp_address(kernel_index, kernel_field_start));
+        end = std::copy(stamp.begin(), stamp.end(), end);
+      }
       end = std::copy(packet.begin(), packet.end(), end);
+      if (kernel_index != SIZE_MAX) {
+        const auto stamp =
+            stamp_packet(kernel_stamp_address(kernel_index, kernel_field_end));
+        end = std::copy(stamp.begin(), stamp.end(), end);
+      }
       if (stamping) {
         const auto stamp = stamp_packet(stamp_address(stamp_index, stamp_field_end));
         end = std::copy(stamp.begin(), stamp.end(), end);
@@ -1630,11 +1790,13 @@ struct NativeQueue::Impl {
       publish(slot, uint32_t(end - commands), fence, stamp_index, deadline,
               dependency != nullptr);
       published = true;
+      kernel_stamp_commit(kernel_index, fence, kernel.name);
       next_fence = fence;
       return fence;
     } catch (...) {
       if (!published) {
         stamp_skip(stamp_index, fence);
+        kernel_stamp_skip(kernel_index, fence);
         slots[slot].in_use = false;
         slots[slot].retirement = 0;
         slots[slot].dependency.reset();
@@ -1720,6 +1882,59 @@ struct NativeQueue::Impl {
   uint64_t submit_only_signal(std::chrono::milliseconds timeout) {
     return submit_control({}, timeout);
   }
+  // Raw PM4 publication for the kernel-boundary probe. The caller owns every
+  // packet in `commands` except the completion signal, which is appended here
+  // so the publication retires normally and, with UKA_NATIVE_GPU_TS on, the
+  // GPU clock brackets the whole stream in one interval.
+  uint64_t submit_probe_ib(std::span<const uint32_t> commands,
+                           std::chrono::milliseconds timeout) {
+    if (timeout.count() < 0)
+      throw std::invalid_argument("negative timeout");
+    if (next_fence == UINT32_MAX)
+      throw std::runtime_error("fence counter exhausted");
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    flush_batch(deadline);
+    const uint64_t fence = next_fence + 1;
+    const size_t slot = acquire_slot(fence, deadline);
+    const uint64_t stamp_index = stamp_reserve();
+    const size_t stamping = stamp_index != SIZE_MAX ? stamp_dwords : 0;
+    const auto pm4_traits =
+        submission_pm4(device->info.arch, experiments.cache_mode);
+    const auto signal = abi::completion_signal_packet(
+        pm4_traits, fence_address(), uint32_t(fence));
+    ensure_probe_ib(stamping + commands.size() + stamping + signal.size());
+    bool published = false;
+    try {
+      auto *begin = reinterpret_cast<uint32_t *>(probe_ib->va);
+      auto *end = begin;
+      if (stamping) {
+        const auto stamp =
+            stamp_packet(stamp_address(stamp_index, stamp_field_start));
+        end = std::copy(stamp.begin(), stamp.end(), end);
+      }
+      end = std::copy(commands.begin(), commands.end(), end);
+      if (stamping) {
+        const auto stamp =
+            stamp_packet(stamp_address(stamp_index, stamp_field_end));
+        end = std::copy(stamp.begin(), stamp.end(), end);
+      }
+      end = std::copy(signal.begin(), signal.end(), end);
+      publish_indirect(probe_ib->va, uint32_t(end - begin), fence, stamp_index,
+                       deadline);
+      published = true;
+      next_fence = fence;
+      return fence;
+    } catch (...) {
+      if (!published) {
+        stamp_skip(stamp_index, fence);
+        slots[slot].in_use = false;
+        slots[slot].retirement = 0;
+        slots[slot].dependency.reset();
+        if (in_use_slots) --in_use_slots;
+      }
+      throw;
+    }
+  }
   QueueStats snapshot() const {
     const auto to_ns = [this](uint64_t ticks) {
       return clock_ticks_per_ns() > 0
@@ -1768,6 +1983,10 @@ NativeQueue::NativeQueue(const NativeDevice &device, size_t slot_count,
                                   publication_dwords,
                                   fence_peer ? fence_peer->impl : nullptr)) {}
 NativeQueue::~NativeQueue() = default;
+uint64_t NativeQueue::submit_probe_ib(std::span<const uint32_t> commands,
+                                     std::chrono::milliseconds timeout) {
+  return impl->submit_probe_ib(commands, timeout);
+}
 uint64_t NativeQueue::poll_completed() {
   impl->update_completed();
   return impl->completed;
@@ -1874,6 +2093,13 @@ std::vector<GpuInterval> NativeQueue::gpu_intervals() const {
   }
   return result;
 }
+std::vector<KernelTiming> NativeQueue::kernel_timings() const {
+  impl->update_completed();
+  impl->read_kernel_stamps();
+  std::vector<KernelTiming> result;
+  result.swap(impl->kernel_collected);
+  return result;
+}
 void NativeQueue::reset_gpu_ts() {
   // Only the accumulators restart: the stamp table and its monotonic counter
   // keep running, so a window that starts between a publication's start and end
@@ -1896,6 +2122,12 @@ void NativeQueue::reset_gpu_ts() {
   impl->gpu_stamp_skipped = 0;
   impl->intervals.clear();
   impl->stamp_have_prev = false;
+  // The per-dispatch table restarts with the window: an entry published before
+  // the window opened must not land inside it.
+  impl->kernel_read = impl->kernel_write;
+  impl->kernel_collected.clear();
+  impl->kernel_dropped = 0;
+  impl->kernel_stamp_errors = 0;
 }
 GpuWindow merge_gpu_intervals(std::span<const GpuInterval> intervals,
                               uint64_t floor_ns) {
@@ -1977,6 +2209,9 @@ RingProbeView NativeQueue::probe_ring() const {
 }
 uint64_t NativeQueue::probe_control_wptr() {
   return impl->write_pointer();
+}
+uint64_t NativeQueue::probe_ib_va() const {
+  return impl->probe_ib ? impl->probe_ib->va : 0;
 }
 uint64_t NativeQueue::probe_code_entry(const KernelImage &kernel) {
   return impl->code_for(kernel).memory->va + kernel.entry;

@@ -115,7 +115,7 @@ __global__ __launch_bounds__(E_) void hcp_route(
     int8_t *__restrict__ dev, int split, int rows, int per_row,
     HcpRecord *__restrict__ ring, unsigned slots, unsigned epoch, int layer,
     unsigned *__restrict__ rowfault, HcpMailbox *__restrict__ mbox,
-    unsigned mslot) {
+    unsigned mslot, unsigned *__restrict__ owned_count) {
   Exl3Job *jobs = plan.jobs;
   const int row = blockIdx.x;
   const int tid = threadIdx.x;
@@ -206,6 +206,11 @@ __global__ __launch_bounds__(E_) void hcp_route(
     // The plan is filled here, from the answer this block just produced, so the
     // layer needs no second launch and no round trip to size its batch.
     const int owned = ok && !bad && mine == plan.dsel;
+    // Diagnostic (UKA_NATIVE_KERNEL_BYTES): one increment per job this card
+    // will actually read weights for, so the bytes an expert pass moved can be
+    // counted without asking the host to inspect the plan.
+    if (owned_count && owned)
+      atomicAdd(owned_count, 1u);
     hcp_make_job(jobs[size_t(job)], plan, plan.up, job, id, owned, 0);
     hcp_make_job(jobs[size_t(rows) * size_t(per_row) + size_t(job)], plan,
                  plan.down, job, id, owned, 1);
@@ -250,7 +255,8 @@ __global__ void hcp_publish(HcpMailbox *mbox, unsigned slot, unsigned epoch,
 template <int A_>
 __global__ __launch_bounds__(64) void hcp_plan_from(
     const HcpMailbox &m, const HcpPlan plan, int rows, int dsel,
-    unsigned *__restrict__ rowfault, int experts) {
+    unsigned *__restrict__ rowfault, int experts,
+    unsigned *__restrict__ owned_count) {
   __shared__ int ok;
   if (!threadIdx.x)
     ok = hcp::mailbox_ok(m, plan.epoch, plan.layer, rows, A_, experts) ? 1 : 0;
@@ -263,6 +269,8 @@ __global__ __launch_bounds__(64) void hcp_plan_from(
     if (!ok && rowfault)
       atomicOr(rowfault + row, unsigned(hcp::fault_peer_plan));
     const int owned = ok && mine == dsel;
+    if (owned_count && owned)
+      atomicAdd(owned_count, 1u);
     hcp_make_job(plan.jobs[job], plan, plan.up, job, id, owned, 0);
     hcp_make_job(plan.jobs[jobs + job], plan, plan.down, job, id, owned, 1);
   }
@@ -318,11 +326,13 @@ __global__ void hcp_output_batch(const Exl3Job *__restrict__ jobs) {
 }
 
 // r[m] = rms(sum_j weight[m][j] * eout[m][j], gain), where job j reads whichever
-// card ran it. The reduction is the one the host path would have used for the
-// same layer, so a dispatched layer is bit identical either way: with every job
-// on the R9700 the host path calls moe_combine (a per-thread double sum folded by
-// a tree), and with a job on the 8060S it brings both result buffers home and
-// calls rms() (one double sum in ascending order). Both are reproduced here.
+// card ran it. The norm is one double sum of the float squares, folded by the
+// same tree moe_combine uses. The host path has two spellings of that sum (the
+// per-thread double fold of moe_combine when every job is on the R9700, one
+// ascending sum in rms() when a job ran on the 8060S); on this model's data the
+// two land on the same double, and a probe that poisoned the norm whenever they
+// differed reproduced every id of five 256-token runs, so one tree serves both
+// and no thread has to walk the row alone.
 __global__ __launch_bounds__(256) void hcp_combine(
     const float *__restrict__ e0, const float *__restrict__ e1,
     const int8_t *__restrict__ dev, const float *__restrict__ weight,
@@ -330,9 +340,6 @@ __global__ __launch_bounds__(256) void hcp_combine(
     int dim) {
   const int base = blockIdx.x * experts;
   float *dst = r + size_t(blockIdx.x) * dim;
-  bool home = false;
-  for (int j = 0; j < experts; j++)
-    home = home || dev[base + j] != 0;
   double acc = 0;
   for (int i = threadIdx.x; i < dim; i += blockDim.x) {
     float s = 0;
@@ -343,32 +350,21 @@ __global__ __launch_bounds__(256) void hcp_combine(
       s += src[i] * weight[job];
     }
     dst[i] = s;
+    // rms() accumulates the float square of each element into a double; a
+    // double square here would round the other way once in a while.
     acc += double(s * s);
   }
   __shared__ double sd[256];
   __shared__ float sinv;
-  if (home) {
+  sd[threadIdx.x] = acc;
+  __syncthreads();
+  for (int step = 1; step < 256; step *= 2) {
+    if (!(threadIdx.x & (2 * step - 1)))
+      sd[threadIdx.x] += sd[threadIdx.x + step];
     __syncthreads();
-    if (!threadIdx.x) {
-      // rms() accumulates the float square of each element into a double; a
-      // double square here would round the other way once in a while and give
-      // the layer a different norm when the job ran on the 8060S.
-      double seq = 0;
-      for (int i = 0; i < dim; i++)
-        seq += double(dst[i] * dst[i]);
-      sinv = float(1.0 / sqrt(seq / dim + 1e-5f));
-    }
-  } else {
-    sd[threadIdx.x] = acc;
-    __syncthreads();
-    for (int step = 1; step < 256; step *= 2) {
-      if (!(threadIdx.x & (2 * step - 1)))
-        sd[threadIdx.x] += sd[threadIdx.x + step];
-      __syncthreads();
-    }
-    if (!threadIdx.x)
-      sinv = float(1.0 / sqrt(sd[0] / dim + 1e-5f));
   }
+  if (!threadIdx.x)
+    sinv = float(1.0 / sqrt(sd[0] / dim + 1e-5f));
   __syncthreads();
   const float inv = sinv;
   for (int i = threadIdx.x; i < dim; i += blockDim.x)

@@ -31,6 +31,11 @@ extern "C" __global__ void uka_r2_write_b(std::uint32_t *out,
     *launches += 1;
 }
 
+// A kernel with no body and no arguments. The boundary probe launches this
+// back to back inside one indirect buffer, so the measured time is the packet
+// sequence around a dispatch and not the work inside it.
+extern "C" __global__ void uka_r2_nop() {}
+
 extern "C" __global__ void uka_r2_author(
     std::uint64_t *ring, std::uint64_t ring_dwords, std::uint64_t *wptr,
     const std::uint64_t *selector, std::uint64_t selector_words,

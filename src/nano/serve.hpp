@@ -196,6 +196,42 @@ inline string tool_markup(const string &raw) {
          ",\"arguments\":" + uka::json_canonical(args) + "}]";
 }
 
+// One Plain step. The timed step is what the depth policy divides a round by,
+// so it is taken only while a policy is running: without one the served path is
+// the same forward<1> it has always been, down to the transaction it does not
+// open.
+template <class Engine>
+void plain_token(Engine &engine, std::vector<int> &out, int remaining) {
+  if constexpr (requires(Engine &e) { e.plain_step(out, remaining, false); }) {
+    if (engine.auto_depth) {
+      engine.plain_step(out, remaining, false);
+      return;
+    }
+  }
+  out.push_back(engine.template forward<1>({out.back()})[0]);
+}
+
+// One step of the decode. An engine with a depth policy (the EXL3 engine when
+// --mtp-auto was given) answers with the depth the request measured; 0 means
+// this step is Plain. An engine without one always takes a single row, which is
+// the path the server has always run.
+template <class Engine>
+void step_tokens(Engine &engine, std::vector<int> &out, int remaining) {
+  // The policy is only asked when the draft layer is loaded and the request
+  // opted in: a fixed depth on a model without MTP would verify rows against
+  // weights that were never loaded, so the served default stays Plain.
+  if constexpr (requires(Engine &e) { e.next_depth(0); e.mtp; e.auto_depth; }) {
+    if (engine.mtp && engine.auto_depth) {
+      const int d = engine.next_depth(remaining);
+      if (d > 0) {
+        engine.verify(out, false, remaining);
+        return;
+      }
+    }
+  }
+  plain_token(engine, out, remaining);
+}
+
 template <class Engine>
 void complete(int fd, const Request &r, const Tekken &t, Engine &engine) {
   static unsigned seq = 0;
@@ -216,32 +252,66 @@ void complete(int fd, const Request &r, const Tekken &t, Engine &engine) {
        !delta("\"role\":\"assistant\"")))
     return;
   engine.reset();
-  int id = engine.prefill_prompt(r.ids, false);
+  // The depth policy is armed per request, so a decision taken for an earlier
+  // request cannot leak into this one: a new prompt is a new measurement
+  // context, and the tokens an answer commits at a given depth depend on that
+  // answer's acceptance, not on the previous one's.
+  if constexpr (requires(Engine &e) { e.arm_depth(0); })
+    if (engine.auto_depth)
+      engine.arm_depth(r.count - 1);
+  // The request's tokens live here, in commit order: a Plain step appends one,
+  // an MTP round appends the prefix it committed. The loop below turns them
+  // into events one at a time, so a round that commits several tokens still
+  // produces the same ordered stream a Plain step would have produced.
+  std::vector<int> toks{engine.prefill_prompt(r.ids, false)};
+  size_t next = 0;
   uka::ChatMarkupParser parser(r.root.get("tools"));
   string content, reasoning, calls, pending, raw;
   bool tool = false;
   int used = 0;
   for (; !stopping;) {
-    bool done = used == r.count || id == Tekken::eos;
+    // Run another step only once every committed token has been emitted. The
+    // step is given the budget that is left, so a round cannot run past the
+    // request's count.
+    while (!stopping && next == toks.size() && int(toks.size()) < r.count) {
+      const int remaining = r.count - int(toks.size());
+      const size_t before = toks.size();
+      step_tokens(engine, toks, remaining);
+      if (toks.size() == before)
+        break; // a step that commits nothing ends the request, not the loop
+    }
+    const bool have = !stopping && next < toks.size() && int(next) < r.count;
+    const int id = have ? toks[next] : -1;
+    const bool done = !have || id == Tekken::eos;
     std::vector<uka::ChatOutputEvent> events;
-    if (done || id == 9) {
+    if (done) {
       if (tool)
         parser.feed(tool_markup(raw), events);
       raw.clear();
       tool = true;
-      if (done)
-        parser.finish(events);
+      parser.finish(events);
     } else {
-      auto piece = id == 34   ? "<think>"
-                   : id == 35 ? "</think>"
-                              : t.decode(std::span(&id, 1), true);
-      if (tool)
-        raw += piece;
-      else {
-        pending += piece;
-        auto n = uka::utf8_complete_prefix_len(pending);
-        parser.feed(pending.substr(0, n), events);
-        pending.erase(0, n);
+      // Every non-EOS token consumes one of the request's tokens, whether it
+      // starts a tool call (id 9, which is a marker and not text) or is text.
+      ++next;
+      ++used;
+      if (id == 9) {
+        if (tool)
+          parser.feed(tool_markup(raw), events);
+        raw.clear();
+        tool = true;
+      } else {
+        auto piece = id == 34   ? "<think>"
+                     : id == 35 ? "</think>"
+                                : t.decode(std::span(&id, 1), true);
+        if (tool)
+          raw += piece;
+        else {
+          pending += piece;
+          auto n = uka::utf8_complete_prefix_len(pending);
+          parser.feed(pending.substr(0, n), events);
+          pending.erase(0, n);
+        }
       }
     }
     for (auto &e : events) {
@@ -267,11 +337,21 @@ void complete(int fd, const Request &r, const Tekken &t, Engine &engine) {
     }
     if (done)
       break;
-    if (++used < r.count)
-      id = engine.template forward<1>({id})[0];
   }
   if (stopping)
     return;
+  // The depth policy's per-request summary, on stderr like the generator's:
+  // the counters are cleared by reset(), so this is the request's own rounds
+  // and the decision it took for them. A request that ran Plain all the way
+  // reports zero rounds, which is the honest answer for a short answer.
+  if constexpr (requires(Engine &e) { e.rounds; e.plain; e.chosen_depth(); }) {
+    if (engine.mtp && engine.auto_depth)
+      std::cerr << "mtp tokens=" << used << " rounds=" << engine.rounds
+                << " plain_steps=" << engine.plain << " accepted="
+                << engine.accepted << "/" << engine.proposed
+                << " depth=" << engine.chosen_depth() << " "
+                << engine.depth_status() << std::endl;
+  }
   auto finish = quote(!calls.empty()    ? "tool_calls"
                       : used == r.count ? "length"
                                         : "stop");

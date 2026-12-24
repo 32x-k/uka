@@ -688,6 +688,18 @@ set_tests_properties(uka-native-gpu-ts PROPERTIES
     SKIP_RETURN_CODE 77
     ENVIRONMENT "TMPDIR=${CMAKE_BINARY_DIR}/ctest-work/uka-native-gpu-ts;PYTHONDONTWRITEBYTECODE=1;UKA_NATIVE_GPU_TS=1")
 
+# Kernel-boundary cost: N empty kernels in one publication, four packet shapes,
+# differenced against the same shape at one kernel so the fixed cost of a
+# publication cancels. It needs the GPU clock, so it is a manual tool and not a
+# CTest entry; the queue surface it uses (submit_probe_ib) is diagnostic-only.
+add_executable(uka-native-kernel-boundary-probe
+    tools/native_kernel_boundary_probe.cpp
+    src/runtime/amd/native.cpp src/runtime/amd/hsaco.cpp)
+target_include_directories(uka-native-kernel-boundary-probe PRIVATE src/runtime/amd include)
+target_compile_options(uka-native-kernel-boundary-probe PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(uka-native-kernel-boundary-probe PRIVATE OpenSSL::Crypto ${UKA_P4_LLVM_LIBRARY})
+add_dependencies(uka-native-kernel-boundary-probe uka-r2-hsaco)
+
 # N2-N4: the real DirectSink on NativeQueue/NativeSdmaQueue/NativeFence. The
 # kernels are unsigned-integer probes, so a pass is bit-exact. The gate is
 # opt-in and fail-closed; the CTest entry sets UKA_NATIVE_DIRECT=1, and the
