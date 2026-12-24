@@ -84,11 +84,31 @@ __device__ __forceinline__ float gdp_sigmoid(float x) {
 // of `hist_dst[width + i]`, which is the same address. The shift is per index
 // (thread i reads and writes index i, width + i and 2 * width + i, read first),
 // so the alias is safe as long as the compiler is told it may exist.
+// One row's projection slot inside the block-major layout.
+__device__ __forceinline__ const float *gdp_proj_at(const float *proj, int ko,
+                                                    int vo, int p, int i) {
+  if (i < D)
+    return proj + size_t(p) * D + i;
+  if (i < D + R * D)
+    return proj + ko + size_t(p) * R * D + (i - D);
+  return proj + vo + size_t(p) * R * H * V + (i - D - R * D);
+}
+
+// `Chunk` selects the block-parallel spelling used by prefill: block m handles
+// row m and reads the rows before it from `proj` instead of the bank the
+// sequential form shifts after every row, so the M rows run in one launch.
+// The taps are still combined in the same order, so the result is identical.
+// A chunk launch never writes the bank; gdp_shift does that once at the end.
+// The choice is a template parameter rather than a flag because a decode step
+// launches this once per layer and the untaken branch alone measured 13% of it.
+template <bool Chunk>
 __global__ __launch_bounds__(512) void gdp_prepare(
     const float *__restrict__ proj, const float *__restrict__ meta,
     const float *hist_src, float *hist_dst, Token *__restrict__ out, int m,
     int M) {
   constexpr int width = Conv4::width;
+  if constexpr (Chunk)
+    m = int(blockIdx.x);
   const float *taps = meta;
   const float *log_a = meta + 4 * width;
   const float *bias = meta + 4 * width + H;
@@ -109,9 +129,22 @@ __global__ __launch_bounds__(512) void gdp_prepare(
       x = k[i - D];
     else
       x = v[i - D - R * D];
-    float a = x * taps[4 * i + 3] + hist_src[i] * taps[4 * i] +
-              hist_src[width + i] * taps[4 * i + 1] +
-              hist_src[2 * width + i] * taps[4 * i + 2];
+    float v0, v1, v2;
+    if constexpr (Chunk) {
+      const int p0 = m - 3, p1 = m - 2, p2 = m - 1;
+      v0 = p0 < 0 ? hist_src[(p0 + 3) * width + i]
+                  : *gdp_proj_at(proj, ko, vo, p0, i);
+      v1 = p1 < 0 ? hist_src[(p1 + 3) * width + i]
+                  : *gdp_proj_at(proj, ko, vo, p1, i);
+      v2 = p2 < 0 ? hist_src[(p2 + 3) * width + i]
+                  : *gdp_proj_at(proj, ko, vo, p2, i);
+    } else {
+      v0 = hist_src[i];
+      v1 = hist_src[width + i];
+      v2 = hist_src[2 * width + i];
+    }
+    float a = x * taps[4 * i + 3] + v0 * taps[4 * i] +
+              v1 * taps[4 * i + 1] + v2 * taps[4 * i + 2];
     float y = a * gdp_sigmoid(a);
     if (i < D)
       t.q[i] = y;
@@ -127,9 +160,11 @@ __global__ __launch_bounds__(512) void gdp_prepare(
     // The shift copies each index inside its own thread, so it is safe in
     // place: index i is read and written by the thread that owns i, and both
     // the read and the write happen before the next index is touched.
-    hist_dst[i] = hist_src[width + i];
-    hist_dst[width + i] = hist_src[2 * width + i];
-    hist_dst[2 * width + i] = x;
+    if constexpr (!Chunk) {
+      hist_dst[i] = hist_src[width + i];
+      hist_dst[width + i] = hist_src[2 * width + i];
+      hist_dst[2 * width + i] = x;
+    }
   }
   __syncthreads();
   for (int i = threadIdx.x; i < H * R; i += blockDim.x) {
@@ -173,6 +208,24 @@ __global__ __launch_bounds__(512) void gdp_prepare(
   for (int i = threadIdx.x; i < H * V; i += blockDim.x) {
     t.gate[i] *= gdp_sigmoid(t.gate[i]);
     t.gain[i] = gain[i];
+  }
+}
+
+// Shift the convolution bank once per chunk: the three positions after the
+// chunk are rows M-3..M-1 of `proj`, or the tail of the old bank while the
+// chunk is shorter than three rows. Pure copies, so the bank the sequential
+// form would have built row by row is reproduced exactly.
+__global__ __launch_bounds__(512) void gdp_shift(
+    const float *__restrict__ proj, const float *__restrict__ hist_src,
+    float *__restrict__ hist_dst, int M) {
+  constexpr int width = Conv4::width;
+  const int ko = M * D, vo = M * (D + R * D);
+  for (int j = 0; j < 3; j++) {
+    const int p = M - 3 + j;
+    for (int i = threadIdx.x; i < width; i += blockDim.x)
+      hist_dst[j * width + i] =
+          p < 0 ? hist_src[(p + 3) * width + i]
+                : *gdp_proj_at(proj, ko, vo, p, i);
   }
 }
 
@@ -423,9 +476,11 @@ struct Exl3Int8 {
 };
 
 struct Exl3Model {
-  // Prefill batch. 8 rows is the widest exl3_matvec instantiation and keeps
-  // the GDP scan, the KV cache and the reference tails on the host.
-  static constexpr int chunk = 8;
+  // Prefill batch. 32 rows is the widest exl3_matvec instantiation that keeps
+  // the kernel resource gate (VGPR spill 0, scratch 0); the prefill loop may
+  // pick 16, 8 or 4 for a smaller tail. UKA_NANO_PREFILL_CHUNK caps it so the
+  // old shape stays reachable for an A/B.
+  static constexpr int chunk = 64;
   // GDP recurrent banks. Plain decode updates the live bank in place; Verify
   // advances through the others and accepts by moving the live index.
   static constexpr int banks = 5;
@@ -1875,6 +1930,13 @@ struct Exl3Model {
   int conv_live = 0;
   int position = 0, live_slot = 0, limit = dsa::top, eos = -1;
   int hot = 0, hot_total = 0;
+  float *eout1c = nullptr;
+  // The (row, expert) visit order of a chunked layer, kept across calls so a
+  // step never allocates.
+  std::vector<std::pair<int, int>> moe_order;
+  int8_t *moe_devs = nullptr, *moe_devs_pin = nullptr;
+  float *moe_w = nullptr, *moe_w_pin = nullptr;
+  hipEvent_t moe_ev{};
   double load_seconds = 0;
   // Speculative rows are candidates until Verify commits a prefix, so their
   // GDP convolution history and recurrent banks are staged separately.
@@ -2182,6 +2244,11 @@ struct Exl3Model {
     stage[0] = (float *)gpu[0].alloc(cap_in * sizeof(float));
     pre[0] = (float *)gpu[0].alloc(size_t(chunk) * A * F * sizeof(float));
     eout[0] = (float *)gpu[0].alloc(chunk * A * L * sizeof(float));
+    // The cold half of a chunk's expert output, peer-copied here so the
+    // weighted sum runs on the R9700 instead of the host.
+    eout1c = (float *)gpu[0].alloc(chunk * A * L * sizeof(float));
+    moe_devs = (int8_t *)gpu[0].alloc(chunk * A);
+    moe_w = (float *)gpu[0].alloc(chunk * A * sizeof(float));
     gpu[1].select();
     stage[1] = (float *)gpu[1].alloc(chunk * L * sizeof(float));
     pre[1] = (float *)gpu[1].alloc(size_t(chunk) * A * F * sizeof(float));
@@ -2195,6 +2262,10 @@ struct Exl3Model {
     HIP(hipHostMalloc(&upin[1], chunk * L * sizeof(float)));
     for (int d = 0; d < 2; d++)
       HIP(hipHostMalloc(&hout[d], chunk * A * L * sizeof(float)));
+    moe_order.reserve(size_t(chunk) * A);
+    HIP(hipHostMalloc(&moe_devs_pin, chunk * A));
+    HIP(hipHostMalloc(&moe_w_pin, chunk * A * sizeof(float)));
+    HIP(hipEventCreateWithFlags(&moe_ev, hipEventDisableTiming));
     for (int d = 0; d < 2; d++)
       for (int r = 0; r < ring; r++) {
         HIP(hipHostMalloc(&jobs_pin[d][r], jobs_cap * sizeof(Exl3Job)));
@@ -2612,7 +2683,7 @@ struct Exl3Model {
   // the counter it took, so the buffer only has to be zeroed once.
   DevBuf tickets[2];
   static constexpr int ticket_tiles = 256;
-  static constexpr int ticket_jobs = 160;
+  static constexpr int ticket_jobs = 640; // chunk * A for the widest chunk
   // The descriptor copy is asynchronous, so the host staging buffer has to
   // outlive the enqueue. A device-resident layer enqueues a dozen batches
   // between two waits, so the ring is sized past that and `ring_slot` drains
@@ -2624,7 +2695,9 @@ struct Exl3Model {
   int ring_pending[2] = {0, 0};
   std::vector<Exl3Job> jobs;
   std::vector<DenseJob> dense_jobs;
-  static constexpr size_t jobs_cap = 160;
+  // A routed prefill layer submits one job per (row, expert), so the batch of
+  // a full chunk is chunk * A descriptors.
+  static constexpr size_t jobs_cap = size_t(chunk) * A;
 
   // ---- device-resident job descriptors -------------------------------------
   // A fixed-shape sublayer resubmits a byte-identical descriptor array on every
@@ -2859,17 +2932,42 @@ struct Exl3Model {
 
   int batch_n = 0, batch_maxb = 0, batch_maxs = 1, batch_maxc = 0;
 
+  // A routed prefill pass batches one job per (row, expert), so the batch of a
+  // 32-row chunk is 320 jobs on one device. The 8060S is much slower per byte
+  // once a single launch carries more than about eight rows of jobs: its
+  // per-launch time at 78 jobs measured 3.6x the 40-job one, while the R9700
+  // stayed flat. Splitting the same descriptor array into launches of at most
+  // `expert_slice()` jobs keeps every reduction's splits and offsets unchanged
+  // (the kernel reads jobs[blockIdx.z] from the slice it is handed), so the
+  // results stay bit identical and the wider chunk still amortises the
+  // attention and dense passes.
+  // The R9700 stays flat with the whole routed batch in one launch, so it
+  // keeps it; the 8060S is the one that needs the cap.
+  static int expert_slice(int dev) {
+    static const std::array<int, 2> n = [] {
+      const char *e = std::getenv("UKA_NANO_EXPERT_SLICE");
+      const int igpu = e ? std::atoi(e) : 8;
+      return std::array<int, 2>{0, igpu > 0 ? igpu : 8};
+    }();
+    return n[size_t(dev ? 1 : 0)];
+  }
+
   // Only the one-row pass has a fused spelling; a wider batch keeps the three
   // launches, so it never instantiates one.
   template <int M>
   void dispatch_batch(int dev, int rate, int mode, const Exl3Job *desc) {
-    if constexpr (M == 1)
-      exl3_batch_launch_rate<M>(desc, (unsigned *)tickets[dev].p, batch_n,
-                                batch_maxb, batch_maxs, batch_maxc, rate, mode,
-                                stream_of(dev));
-    else
-      exl3_batch_launch_rate_plain<M>(desc, batch_n, batch_maxb, batch_maxs,
-                                      batch_maxc, rate, stream_of(dev));
+    const int cap = expert_slice(dev);
+    const int slice = cap > 0 ? cap : batch_n;
+    for (int off = 0; off < batch_n; off += slice) {
+      const int n = std::min(slice, batch_n - off);
+      if constexpr (M == 1)
+        exl3_batch_launch_rate<M>(
+            desc + off, (unsigned *)tickets[dev].p + size_t(off) * batch_maxb,
+            n, batch_maxb, batch_maxs, batch_maxc, rate, mode, stream_of(dev));
+      else
+        exl3_batch_launch_rate_plain<M>(desc + off, n, batch_maxb, batch_maxs,
+                                        batch_maxc, rate, stream_of(dev));
+    }
   }
 
   // Submit the queued matrices on `dev` and clear the queue. Does not sync.
@@ -2932,8 +3030,14 @@ struct Exl3Model {
       dispatch_batch<2>(dev, rate, path, desc);
     else if (M == 4)
       dispatch_batch<4>(dev, rate, path, desc);
-    else
+    else if (M == 8)
       dispatch_batch<8>(dev, rate, path, desc);
+    else if (M == 16)
+      dispatch_batch<16>(dev, rate, path, desc);
+    else if (M == 32)
+      dispatch_batch<32>(dev, rate, path, desc);
+    else
+      dispatch_batch<64>(dev, rate, path, desc);
     if (kernel_bytes_enabled()) {
       std::fprintf(stderr,
                    "[native-bytes] dev=%d kind=exl3 jobs=%d path=%d bytes=%zu\n",
@@ -2953,12 +3057,12 @@ struct Exl3Model {
     push_dense(dense.at(name), dx, dy);
   }
 
-  template <int M> void submit_dense_m(int dev, const DenseJob *desc) {
+  template <int M> void submit_dense_m(int dev, const DenseJob *desc, int off) {
     int maxb = 0;
     for (auto &j : dense_jobs)
       maxb = std::max(maxb, (j.rows + 3) / 4);
     exl3_dense_batch<M><<<dim3(maxb, 1, int(dense_jobs.size())), 128, 0,
-                          stream_of(dev)>>>(desc);
+                          stream_of(dev)>>>(desc, off);
   }
 
   // Dense BF16 matrices all live on the R9700 and the router/latent pair of a
@@ -2968,14 +3072,23 @@ struct Exl3Model {
     const DenseJob *desc = desc_device<DenseJob>(
         dev, desc_dense[dev], dense_jobs, dense_dev[dev], dense_pin[dev], key,
         descriptor::Class::Immutable);
-    if (M == 1)
-      submit_dense_m<1>(dev, desc);
+    // A 64-row batch halves into two 32-row launches: the wide spelling needs
+    // more accumulators than a wave can hold and would spill.
+    if (M == 64) {
+      submit_dense_m<32>(dev, desc, 0);
+      submit_dense_m<32>(dev, desc, 32);
+    } else if (M == 1)
+      submit_dense_m<1>(dev, desc, 0);
     else if (M == 2)
-      submit_dense_m<2>(dev, desc);
+      submit_dense_m<2>(dev, desc, 0);
     else if (M == 4)
-      submit_dense_m<4>(dev, desc);
+      submit_dense_m<4>(dev, desc, 0);
+    else if (M == 8)
+      submit_dense_m<8>(dev, desc, 0);
+    else if (M == 16)
+      submit_dense_m<16>(dev, desc, 0);
     else
-      submit_dense_m<8>(dev, desc);
+      submit_dense_m<32>(dev, desc, 0);
     if (kernel_bytes_enabled()) {
       std::fprintf(stderr,
                    "[native-bytes] dev=%d kind=dense jobs=%d path=0 bytes=%zu\n",
@@ -3080,16 +3193,29 @@ struct Exl3Model {
     // after m+1, so a commit only moves conv_live.
     constexpr int width = Conv4::width;
     size_t bank = size_t(32) * 3 * width;
+    // A non-speculative chunk shares one bank, so its rows have no history
+    // dependency and all of them prepare in one launch. The bank moves once,
+    // after the launch, from the chunk's own rows. Speculative rows keep the
+    // sequential spelling: row m writes the bank row m+1 reads.
+    const bool chunked = M > 1 && !speculative;
+    if (chunked) {
+      auto *b = conv_banks + size_t(conv_live) * bank +
+                size_t(layer) * 3 * width;
+      gdp_prepare<true><<<int(M), 512, 0, 0>>>(
+          out, gdp_meta + size_t(layer) * meta_stride, b, b, tokens, 0,
+          int(M));
+      gdp_shift<<<1, 512, 0, 0>>>(out, b, b, int(M));
+    }
     for (int m = 0; m < int(M); m++) {
       int speculative_rows = M > 1 && speculative;
       int s = speculative_rows ? (conv_live + m) % state_banks : conv_live;
       int d = speculative_rows ? (conv_live + m + 1) % state_banks : conv_live;
-      gdp_prepare<<<1, 512, 0, 0>>>(out, gdp_meta + size_t(layer) * meta_stride,
-                                    conv_banks + size_t(s) * bank +
-                                        size_t(layer) * 3 * width,
-                                    conv_banks + size_t(d) * bank +
-                                        size_t(layer) * 3 * width,
-                                    tokens, m, int(M));
+      if (!chunked)
+        gdp_prepare<false><<<1, 512, 0, 0>>>(
+            out, gdp_meta + size_t(layer) * meta_stride,
+            conv_banks + size_t(s) * bank + size_t(layer) * 3 * width,
+            conv_banks + size_t(d) * bank + size_t(layer) * 3 * width, tokens,
+            m, int(M));
       int slot = speculative ? (live_slot + m) % state_banks : live_slot;
       int next = speculative && M > 1 ? (slot + 1) % state_banks : slot;
       recurrent<<<H, 1024, 0, 0>>>(
@@ -4122,9 +4248,32 @@ struct Exl3Model {
     // disjoint buffers, so the second card's reads overlap the first card's
     // tail instead of serialising behind it.
     bool home = rt.used[1];
+    // The peer copy and its event are worth it when a block amortises them. One
+    // row is 30 KiB and a cross-device wait on top of it, which costs more than
+    // the host spelling of the same sum; a chunk of rows does not.
+    const bool dev_combine = home && M >= 8;
     if (home) {
       use(1);
       upload_stage(1, rt.z.data(), rt.z.size());
+    }
+    // Visit the (row, expert) pairs in expert order. A chunk draws A experts
+    // per row from the same 512, so neighbours in this order read the same
+    // trellis while it is still in cache; the job list is otherwise
+    // independent, so the values do not change. A single row has nothing to
+    // reorder and its step is short enough that the sort would be visible, so
+    // the ordering is only built for a chunk. The list lives in a member so a
+    // step allocates nothing.
+    const bool ordered = M >= 8;
+    const int pairs = int(M) * A;
+    if (ordered) {
+      moe_order.clear();
+      for (int m = 0; m < int(M); m++)
+        for (int j = 0; j < A; j++)
+          moe_order.emplace_back(m, j);
+      std::sort(moe_order.begin(), moe_order.end(), [&](auto &a, auto &b) {
+        return rt.choices[size_t(a.first)][size_t(a.second)].id <
+               rt.choices[size_t(b.first)][size_t(b.second)].id;
+      });
     }
     for (int d = 0; d < 2; d++) {
       if (!rt.used[d])
@@ -4134,40 +4283,53 @@ struct Exl3Model {
       // Every (row, expert) pair of this device is one job of a single pass:
       // the whole layer becomes three launches instead of 3 * M * A.
       int rate1 = -1;
-      for (int m = 0; m < int(M); m++)
-        for (int j = 0; j < A; j++) {
-          if (rt.devs[size_t(m)][size_t(j)] != d)
-            continue;
-          auto &e =
-              (d ? uma : group).at(size_t(rt.choices[size_t(m)][size_t(j)].id));
-          require(e[0].rows == F && e[0].cols == L && e[1].rows == L &&
-                  e[1].cols == F);
-          if (rate1 < 0)
-            rate1 = e[0].rate;
-          require(e[0].rate == rate1);
-          push_exl3(e[0], zx + size_t(m) * L,
-                    pre[d] + size_t(m) * A * F + size_t(j) * F);
-        }
+      for (int i = 0; i < pairs; i++) {
+        const int m = ordered ? moe_order[size_t(i)].first : i / A;
+        const int j = ordered ? moe_order[size_t(i)].second : i % A;
+        if (rt.devs[size_t(m)][size_t(j)] != d)
+          continue;
+        auto &e =
+            (d ? uma : group).at(size_t(rt.choices[size_t(m)][size_t(j)].id));
+        require(e[0].rows == F && e[0].cols == L && e[1].rows == L &&
+                e[1].cols == F);
+        if (rate1 < 0)
+          rate1 = e[0].rate;
+        require(e[0].rate == rate1);
+        push_exl3(e[0], zx + size_t(m) * L,
+                  pre[d] + size_t(m) * A * F + size_t(j) * F);
+      }
       submit_exl3(d, 1, rate1, key + 2, descriptor::Class::Partial);
       exl3_activate<<<(size_t(M) * A * F + 255) / 256, 256, 0, stream_of(d)>>>(
           pre[d], int(size_t(M) * A * F));
       int rate2 = -1;
-      for (int m = 0; m < int(M); m++)
-        for (int j = 0; j < A; j++) {
-          if (rt.devs[size_t(m)][size_t(j)] != d)
-            continue;
-          auto &e =
-              (d ? uma : group).at(size_t(rt.choices[size_t(m)][size_t(j)].id));
-          if (rate2 < 0)
-            rate2 = e[1].rate;
-          require(e[1].rate == rate2);
-          push_exl3(e[1], pre[d] + size_t(m) * A * F + size_t(j) * F,
-                    eout[d] + size_t(m) * A * L + size_t(j) * L);
-        }
+      for (int i = 0; i < pairs; i++) {
+        const int m = ordered ? moe_order[size_t(i)].first : i / A;
+        const int j = ordered ? moe_order[size_t(i)].second : i % A;
+        if (rt.devs[size_t(m)][size_t(j)] != d)
+          continue;
+        auto &e =
+            (d ? uma : group).at(size_t(rt.choices[size_t(m)][size_t(j)].id));
+        if (rate2 < 0)
+          rate2 = e[1].rate;
+        require(e[1].rate == rate2);
+        push_exl3(e[1], pre[d] + size_t(m) * A * F + size_t(j) * F,
+                  eout[d] + size_t(m) * A * L + size_t(j) * L);
+      }
       submit_exl3(d, 1, rate2, key + 3, descriptor::Class::Dynamic);
-      if (home)
+      if (home && !dev_combine)
         HIP(hipMemcpyAsync(hout[d], eout[d], size_t(M) * A * L * sizeof(float),
                            hipMemcpyDeviceToHost, stream_of(d)));
+    }
+    // The cold half comes home by peer DMA on the 8060S's own queue, which
+    // already carries its expert kernels, and the R9700 waits on an event. The
+    // weighted sum then runs on the device: the host spelling costs a full
+    // copy of both halves and M*A*L scalar multiply-adds per layer, which is
+    // the largest host gap of a chunked pass.
+    if (home && dev_combine) {
+      const size_t ebytes = size_t(M) * A * L * sizeof(float);
+      HIP(hipMemcpyPeerAsync(eout1c, gpu[0].id, eout[1], gpu[1].id, ebytes,
+                             streams[1]));
+      HIP(hipEventRecord(moe_ev, streams[1]));
     }
     use(0);
     if (!home) {
@@ -4184,7 +4346,26 @@ struct Exl3Model {
       moe_combine<<<int(M), 256, 0, 0>>>(
           eout[0], stage[0], vdev(base + "routed_expert_norm.weight"), dcomb,
           A, L);
+    } else if (dev_combine) {
+      for (int m = 0; m < int(M); m++)
+        for (int j = 0; j < A; j++) {
+          moe_devs_pin[size_t(m) * A + size_t(j)] =
+              int8_t(rt.devs[size_t(m)][size_t(j)]);
+          moe_w_pin[size_t(m) * A + size_t(j)] =
+              rt.choices[size_t(m)][size_t(j)].weight;
+        }
+      use(0);
+      HIP(hipStreamWaitEvent(0, moe_ev, 0));
+      HIP(hipMemcpyAsync(moe_devs, moe_devs_pin, size_t(M) * A,
+                         hipMemcpyHostToDevice, 0));
+      HIP(hipMemcpyAsync(moe_w, moe_w_pin, size_t(M) * A * sizeof(float),
+                         hipMemcpyHostToDevice, 0));
+      hcp_combine<<<int(M), 256, 0, 0>>>(
+          eout[0], eout1c, moe_devs, moe_w,
+          vdev(base + "routed_expert_norm.weight"), dcomb, A, L);
     } else {
+      // A block too small to amortise the peer copy: both halves come to the
+      // host, which sums them and normalises the row in place.
       for (int d = 0; d < 2; d++)
         if (rt.used[d])
           sync(d);
@@ -4218,10 +4399,33 @@ struct Exl3Model {
     const int rows = every_row ? int(M) : 1;
     const float *src = every_row ? dhid : dhid + size_t(M - 1) * D;
     use(0);
-    if (every_row)
-      int8w32_gemv<M><<<o.rows, 32, 0, 0>>>(o.q, o.scales, src, out, o.rows,
-                                            o.cols);
-    else
+    if (every_row) {
+      // 32 rows already sit at the edge of a wave's registers, so a wider batch
+      // goes through in 32-row launches with the row offset folded in.
+      for (int off = 0; off < int(M); off += 32) {
+        const int n = std::min(32, int(M) - off);
+        const float *sx = src + size_t(off) * D;
+        float *sy = out + size_t(off) * o.rows;
+        if (n == 32)
+          int8w32_gemv<32><<<o.rows, 32, 0, 0>>>(o.q, o.scales, sx, sy, o.rows,
+                                                 o.cols);
+        else if (n == 16)
+          int8w32_gemv<16><<<o.rows, 32, 0, 0>>>(o.q, o.scales, sx, sy, o.rows,
+                                                 o.cols);
+        else if (n == 8)
+          int8w32_gemv<8><<<o.rows, 32, 0, 0>>>(o.q, o.scales, sx, sy, o.rows,
+                                                o.cols);
+        else if (n == 4)
+          int8w32_gemv<4><<<o.rows, 32, 0, 0>>>(o.q, o.scales, sx, sy, o.rows,
+                                                o.cols);
+        else if (n == 2)
+          int8w32_gemv<2><<<o.rows, 32, 0, 0>>>(o.q, o.scales, sx, sy, o.rows,
+                                                o.cols);
+        else
+          int8w32_gemv<1><<<o.rows, 32, 0, 0>>>(o.q, o.scales, sx, sy, o.rows,
+                                                o.cols);
+      }
+    } else
       int8w32_gemv<1><<<o.rows, 32, 0, 0>>>(o.q, o.scales, src, out, o.rows,
                                             o.cols);
     argmax_part<<<dim3(64, rows), 256, 0, 0>>>(out, o.rows, 64 * 256, hval,
@@ -4594,24 +4798,46 @@ struct Exl3Model {
                          D * sizeof(float), hipMemcpyDeviceToDevice, 0));
   }
 
+  // Widest prefill block this run may use. The measured default is the full
+  // chunk; UKA_NANO_PREFILL_CHUNK=8 restores the old shape for an A/B without
+  // a rebuild. The rows a block covers never change a token's arithmetic, so
+  // the cap is a performance knob and not a correctness one.
+  static int prefill_block_limit() {
+    static const int limit = [] {
+      const char *e = std::getenv("UKA_NANO_PREFILL_CHUNK");
+      const int n = e ? std::atoi(e) : chunk;
+      if (n == 4 || n == 8 || n == 16 || n == 32 || n == 64)
+        return n;
+      return chunk;
+    }();
+    return limit;
+  }
+
+  template <int M> void prefill_block(std::span<const int> ids, int &next) {
+    std::array<int, M> block;
+    std::copy_n(ids.begin(), M, block.begin());
+    next = forward<M>(block, false).back();
+    fill_draft_cache(ids, position, M);
+    position += M;
+  }
+
   int prefill(std::span<const int> ids) {
     require(position == 0);
     int next = -1;
+    const int cap = prefill_block_limit();
     while (position < int(ids.size())) {
       auto rest = ids.subspan(size_t(position));
       int n = int(rest.size());
-      if (n >= chunk && !serial) {
-        std::array<int, chunk> block;
-        std::copy_n(rest.begin(), chunk, block.begin());
-        next = forward<chunk>(block, false).back();
-        fill_draft_cache(ids, position, chunk);
-        position += chunk;
+      if (n >= 64 && cap >= 64 && !serial) {
+        prefill_block<64>(rest, next);
+      } else if (n >= 32 && cap >= 32 && !serial) {
+        prefill_block<32>(rest, next);
+      } else if (n >= 16 && cap >= 16 && !serial) {
+        prefill_block<16>(rest, next);
+      } else if (n >= 8 && cap >= 8 && !serial) {
+        prefill_block<8>(rest, next);
       } else if (n >= 4 && !serial) {
-        std::array<int, 4> block;
-        std::copy_n(rest.begin(), 4, block.begin());
-        next = forward<4>(block, false).back();
-        fill_draft_cache(ids, position, 4);
-        position += 4;
+        prefill_block<4>(rest, next);
       } else {
         next = forward<1>({rest.front()}, true)[0];
         // Every prefill row publishes the row the first round's chain starts
@@ -4624,7 +4850,7 @@ struct Exl3Model {
     }
     // The prompt is done, so the steps that follow are the decode steps the
     // autotuner measures. A prefill chunk is never one of them: hcp_begin only
-    // admits M=1 and M=4, and the M=8/M=chunk path stays on the host.
+    // admits M=1 and M=4, and the M>=8 path stays on the host.
     hcp_prompt_done = true;
     return next;
   }

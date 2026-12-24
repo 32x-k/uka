@@ -470,7 +470,8 @@ template <int M>
 __device__ __forceinline__ void exl3_dense_body(const BF *__restrict__ w,
                                                 const float *__restrict__ x,
                                                 float *__restrict__ y, int rows,
-                                                int cols, int row, int lane) {
+                                                int cols, int row, int lane,
+                                                int off = 0) {
   if (row >= rows)
     return;
   const BF *wr = w + size_t(row) * cols;
@@ -486,23 +487,23 @@ __device__ __forceinline__ void exl3_dense_body(const BF *__restrict__ w,
       float wv = expand(b[i]);
 #pragma unroll
       for (int m = 0; m < M; m++)
-        acc[m] = fmaf(wv, x[size_t(m) * cols + col + i], acc[m]);
+        acc[m] = fmaf(wv, x[size_t(off + m) * cols + col + i], acc[m]);
     }
   }
 #pragma unroll
   for (int m = 0; m < M; m++) {
     float v = sum32(acc[m]);
     if (!lane)
-      y[size_t(m) * rows + row] = v;
+      y[size_t(off + m) * rows + row] = v;
   }
 }
 
 template <int M>
-__global__ void exl3_dense_batch(const DenseJob *__restrict__ jobs) {
+__global__ void exl3_dense_batch(const DenseJob *__restrict__ jobs, int off) {
   const DenseJob &j = jobs[blockIdx.z];
   int lane = threadIdx.x & 31;
   int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-  exl3_dense_body<M>(j.w, j.x, j.y, j.rows, j.cols, row, lane);
+  exl3_dense_body<M>(j.w, j.x, j.y, j.rows, j.cols, row, lane, off);
 }
 
 // Int8W32: symmetric int8 with one FP16 scale per 32 weights.

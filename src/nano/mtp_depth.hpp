@@ -302,11 +302,19 @@ inline double DepthPolicy::score(int d) const {
   return rows(d) / (c.ns / c.rounds);
 }
 
-// A decision that can no longer change is taken now: once Plain has a sample and
-// the shallow depth is behind it, the remaining pairs would only spend rounds to
-// confirm it - and the deeper depth is not worth testing when the shallow one
-// does not pay. This is the one case where a measurement is not worth taking,
-// because the answer it would give is already known.
+// A pair that already shows Plain ahead stops probing: the remaining rounds
+// would only confirm it, and the deeper depth is not worth testing when the
+// shallow one does not pay. This is the one case where a measurement is not
+// worth taking, because the answer it would give is already known.
+//
+// What the pair does not do is conclude from it that the draft is worthless. One
+// shallow round that kept no draft is what a single miss looks like, and the
+// first round of a request is the one most likely to miss - the prompt's own
+// draft rows are the last thing the prefill wrote, so their low bits move with
+// the block it wrote them in. The choice therefore stays at the shallow depth,
+// and the rounds that follow demote it to Plain through step_down, which asks
+// the shallower arm to be ahead by down_margin instead of margin and averages
+// every round it has seen.
 inline void DepthPolicy::note_probe() {
   if (!probing_ || !cost_[0].rounds)
     return;
@@ -315,7 +323,6 @@ inline void DepthPolicy::note_probe() {
   probing_ = false;
   decided_ = frozen_ = true;
   test_ = -1;
-  depth_ = 0;
 }
 
 inline void DepthPolicy::decide_pair() {

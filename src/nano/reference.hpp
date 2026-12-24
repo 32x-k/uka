@@ -216,11 +216,19 @@ inline auto route(Input logits, Input bias) {
   // insertion keeps this off the allocation and comparison path per token.
   std::array<Choice, A> top;
   std::array<float, A> keys;
+  // The finiteness check keeps its own pass: with the throw out of the body the
+  // sigmoid loop vectorises, and a prefill chunk runs this once per row per
+  // layer.
+  for (int i = 0; i < E; i++)
+    require(std::isfinite(logits[i]) && std::isfinite(bias[i]));
   int kept = 0;
   for (int i = 0; i < E; i++) {
-    require(std::isfinite(logits[i]) && std::isfinite(bias[i]));
     Choice c{i, sigmoid(logits[i])};
     float key = c.weight + bias[i];
+    // A full window keeps its keys descending, so a key that does not beat the
+    // last one cannot enter and the insertion scan is skipped.
+    if (kept == A && !(key > keys[A - 1]))
+      continue;
     int p = 0;
     while (p < kept && !(key > keys[p]))
       p++;

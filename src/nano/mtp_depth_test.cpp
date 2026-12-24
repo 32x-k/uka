@@ -45,12 +45,15 @@ static std::vector<int> schedule(int deepest, int budget, int *depth_out = nullp
 }
 
 // Feed one measurement per round the policy asks for and return the depth it
-// settled on.
+// settled on. A frozen choice is not final until the re-check has had its
+// rounds: the pair can stop probing early and leave the demotion to step_down.
 static int choose(int deepest, const std::vector<Sample> &samples,
                   unsigned allowed = DepthPolicy::depths) {
   DepthPolicy p(deepest, 256, allowed);
+  int settled = 0;
   for (size_t i = 0; i < 512; ++i) {
-    if (p.frozen())
+    if (p.frozen() &&
+        (p.depth() == 0 || ++settled > DepthPolicy::probe_rounds))
       return p.depth();
     const int d = p.next(256);
     bool fed = false;
@@ -88,9 +91,9 @@ static void profiles() {
   // rows in 24.3 ms, and the extra drafts are work that was thrown away.
   CHECK(choose(3, {{0, 17.3, 1}, {1, 24.3, 2}, {3, 38.3, 2}}) == 1);
   // Japanese: the target keeps one draft in three, so a two-row round costs a
-  // third more than a Plain step and returns one row. Plain wins on the second
-  // round of the pair, which is where the schedule stops - and the deeper depth
-  // is never tested, because it cannot pay when the shallow one does not.
+  // third more than a Plain step and returns one row. The pair stops probing on
+  // its second round - and the deeper depth is never tested, because it cannot
+  // pay when the shallow one does not.
   CHECK(choose(3, {{0, 17.3, 1}, {1, 24.3, 1}, {3, 38.3, 1}}) == 0);
   {
     DepthPolicy jp(3, 256);
@@ -102,9 +105,16 @@ static void profiles() {
       if (jp.frozen())
         break;
     }
-    // The shallow depth and Plain: enough to see that no draft is kept.
+    // The shallow depth and Plain: enough to see that the pair is not worth
+    // finishing, and the schedule stops there. The choice is not taken from it -
+    // a single round that kept no draft is what a miss looks like - so the
+    // request keeps the shallow depth and the rounds that follow demote it, once
+    // Plain is ahead by the wider margin a step down asks for.
     CHECK(asked.size() == 2 && asked[0] == 1 && asked[1] == 0);
-    CHECK(jp.depth() == 0 && jp.testing() < 0);
+    CHECK(jp.depth() == 1 && jp.testing() < 0);
+    for (int i = 0; i < 16 && jp.depth() > 0; ++i)
+      jp.note(jp.next(256), 24.3e6, 1);
+    CHECK(jp.depth() == 0 && jp.frozen());
   }
   // A single draft that the target keeps is worth more than the Plain step it
   // costs, and nothing deeper is.

@@ -934,10 +934,18 @@ static int exl3_generate(const std::string &dir, int count,
     for (int run = 0; run <= repeat; run++) {
       model.reset();
       auto begin = Clock::now();
+#ifdef UKA_NATIVE_PROCESS
+      const bool prefill_profile =
+          std::getenv("UKA_NATIVE_PREFILL_PROFILE") != nullptr;
+      if (prefill_profile)
+        uka_native_perf_reset();
+#endif
       int next = model.prefill(ids);
       auto prefill = elapsed(begin);
       std::vector<int> out{next};
 #ifdef UKA_NATIVE_PROCESS
+      if (prefill_profile)
+        uka_native_perf_dump(int(ids.size()));
       uka_native_perf_reset();
 #endif
       auto decoding = Clock::now();
