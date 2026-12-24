@@ -216,6 +216,34 @@ void update_snaps_to_nearest_arm() {
     check(replayed, "update: snapped arm participates in selection");
 }
 
+// Engine wiring contract: speculative_step() passes the drafter's
+// max_draft_tokens(), so a block_size-8 checkpoint (7 tokens) must never be
+// offered the tabulated len-8 arm, and select() must still converge on the
+// deepest servable depth.
+void respects_dflash2_depth_feasibility() {
+    Bandit b;
+    std::mt19937 rng(11);
+    for (int i = 0; i < 40; ++i) {
+        const Arm a = b.select(false, 0, true, /*max_dflash2_len=*/7);
+        check(!(a.mode == Drafter::DFlash2 && a.draft_len > 7),
+              "depth: never drafts past the drafter max_draft_tokens()");
+        const auto [acc, ms] = simulate_step(a, false, rng);
+        b.update(a, acc, ms);
+    }
+    check(!(b.best_arm(false, 0, true, 7).mode == Drafter::DFlash2 &&
+            b.best_arm(false, 0, true, 7).draft_len > 7),
+          "depth: greedy arm respects the drafter depth");
+
+    // A depth below the shallowest tabulated arm (2) leaves no DFlash2 arm.
+    Bandit shallow;
+    for (int i = 0; i < 10; ++i) {
+        const Arm a = shallow.select(false, 0, true, /*max_dflash2_len=*/1);
+        check(a.mode == Drafter::None,
+              "depth: no DFlash2 arm fits a 1-token drafter");
+        shallow.update(a, 1, 5.0);
+    }
+}
+
 void falls_back_to_none() {
     Bandit b;
     for (int i = 0; i < 10; ++i) {
@@ -255,6 +283,7 @@ int main() {
     adapts_to_regime_shift();
     respects_match_feasibility();
     update_snaps_to_nearest_arm();
+    respects_dflash2_depth_feasibility();
     falls_back_to_none();
     latency();
     std::puts("All bandit spec tests passed.");

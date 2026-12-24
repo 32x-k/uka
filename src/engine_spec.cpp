@@ -384,9 +384,13 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
         BanditSpecController::Arm barm{BanditSpecController::Drafter::None, 0};
         const double bt0 = bandit_on ? now_ms() : 0.0;
         if (bandit_on) {
+            // The drafter's max_draft_tokens() (block_size - 1, capped at 15)
+            // is the hard depth contract; a checkpoint with block_size 8 must
+            // not be offered the tabulated len-8 arm.
             barm = bandit_spec_.select(!proposal.tokens.empty(),
                                        static_cast<int>(proposal.tokens.size()),
-                                       dflash2_.is_loaded());
+                                       dflash2_.is_loaded(),
+                                       dflash2_.max_draft_tokens());
             if (barm.mode == BanditSpecController::Drafter::None) {
                 if (!decode_one()) return false;
                 bandit_spec_.update(barm, 1, now_ms() - bt0);
@@ -417,7 +421,8 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
         int32_t q_toks[15][16];
         if (drafts.empty()) {
             if (!dflash2_.is_loaded()) return decode_one(); // under bandit, select() only yields feasible arms
-            const int limit = std::max(1, std::min(bandit_on ? barm.draft_len : dflash2_n_draft_, avail - 1));
+            const int limit = std::max(1, std::min(bandit_on ? std::min(barm.draft_len, dflash2_.max_draft_tokens())
+                                                            : dflash2_n_draft_, avail - 1));
             const float td = (sampling_.temperature > 0.0f) ? sampling_.draft_temp() : 0.0f;
             drafts_stochastic = (td > 0.0f);
             int draft_base_pos = pos0;

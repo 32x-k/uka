@@ -1019,6 +1019,11 @@ target_compile_features(uka-nano-mtp-depth-test PRIVATE cxx_std_20)
 target_compile_options(uka-nano-mtp-depth-test PRIVATE -Wall -Wextra -Werror -fno-fast-math)
 uka_add_test(uka-nano-mtp-depth-test cpu-fast uka-nano-mtp-depth-test)
 
+add_executable(uka-nano-mtp-depth-cache-test src/nano/mtp_depth_cache_test.cpp)
+target_compile_features(uka-nano-mtp-depth-cache-test PRIVATE cxx_std_20)
+target_compile_options(uka-nano-mtp-depth-cache-test PRIVATE -Wall -Wextra -Werror -fno-fast-math)
+uka_add_test(uka-nano-mtp-depth-cache-test cpu-fast uka-nano-mtp-depth-cache-test)
+
 # Synthetic Conditional Memory (Engram) sidecar: UTF-8 suffix bridge, Q8_0
 # mmap table and the Layer 1 Stream 2 gate. No model or GPU dependency.
 add_executable(uka-nano-engram-test src/nano/engram_test.cpp)

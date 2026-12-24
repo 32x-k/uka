@@ -237,11 +237,38 @@ static void missing() {
   CHECK(cut.cost(0).rounds == 0 && cut.cost(1).rounds == 0 && cut.depth() == 1);
 }
 
+// A depth an earlier run measured is adopted without probes: the request runs it
+// from the first round, and the run summary says so (probes=0).
+static void adopts_a_cached_depth() {
+  DepthPolicy p(3, 256);
+  p.adopt(1);
+  CHECK(p.decided() && p.frozen() && !p.probing());
+  CHECK(p.depth() == 1 && p.testing() < 0);
+  for (int i = 0; i < 8; ++i)
+    CHECK(p.next(256) == 1);
+  CHECK(p.probes() == 0);
+  CHECK(p.status().find("probes=0") != std::string::npos);
+  // Plain is a decision too.
+  DepthPolicy plain(3, 256);
+  plain.adopt(0);
+  CHECK(plain.decided() && plain.depth() == 0);
+  CHECK(plain.next(256) == 0);
+  // A depth the block shapes cannot run, or one deeper than this request may
+  // run, is ignored and the request calibrates as usual.
+  DepthPolicy bad(3, 256);
+  bad.adopt(2); // no 3-row block shape
+  CHECK(!bad.decided() && bad.probing() && bad.depth() == 1);
+  DepthPolicy deep(1, 256);
+  deep.adopt(3); // deeper than the request asked for
+  CHECK(!deep.decided() && deep.probing() && deep.depth() == 1);
+}
+
 int main() {
   profiles();
   schedules();
   head_is_not_the_middle();
   missing();
+  adopts_a_cached_depth();
   // The report line has to say what was measured, not just what was chosen.
   DepthPolicy p(3, 256);
   for (int i = 0; i < 2 * DepthPolicy::probe_rounds; ++i) {

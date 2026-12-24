@@ -2,12 +2,18 @@
 #include "exl3_model.hpp"
 #include "gdp_prefill.hpp"
 #include "long_mqa.hpp"
+#include "mtp_depth_cache.hpp"
 #include "prefill.hpp"
 #include "serve.hpp"
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <sys/stat.h>
+#include <vector>
 
 #ifdef UKA_NATIVE_PROCESS
 // The native backend's perf dump covers the whole process unless the runner
@@ -782,6 +788,66 @@ double elapsed(Clock::time_point start) {
 static std::string_view engram_piece(const void *context, int id) {
   return static_cast<const Tekken *>(context)->piece(id);
 }
+// ---- MTP depth cache identity (mtp_depth_cache.hpp) ----
+// Everything a measured depth depends on is folded into one key, so a cache
+// line can only match the run that produced it.
+static uint64_t hash_file(const std::string &path, uint64_t h) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in)
+    return h;
+  std::string buf(1 << 20, '\0');
+  while (in) {
+    in.read(buf.data(), std::streamsize(buf.size()));
+    h = nano::mtp_depth::hash_bytes(
+        std::string_view(buf.data(), size_t(in.gcount())), h);
+  }
+  return h;
+}
+// The checkpoint: its path, the metadata a build reads, and every shard by
+// name, size and mtime. A replaced or rebuilt checkpoint changes one of them.
+static uint64_t mtp_cache_model_id(const std::string &dir) {
+  namespace fs = std::filesystem;
+  uint64_t h = nano::mtp_depth::hash_bytes(dir);
+  for (const char *name : {"params.json", "config.json",
+                          "quantization_config.json",
+                          "model.safetensors.index.json"})
+    h = hash_file((fs::path(dir) / name).string(), h);
+  std::error_code ec;
+  std::vector<fs::directory_entry> shards;
+  for (const auto &e : fs::directory_iterator(dir, ec))
+    if (e.path().extension() == ".safetensors")
+      shards.push_back(e);
+  std::sort(shards.begin(), shards.end(), [](const auto &a, const auto &b) {
+    return a.path().filename() < b.path().filename();
+  });
+  for (const auto &e : shards) {
+    h = nano::mtp_depth::hash_bytes(e.path().filename().string(), h);
+    const auto size = fs::file_size(e.path(), ec);
+    h = nano::mtp_depth::hash_bytes(
+        std::to_string(ec ? 0 : size), h);
+    const auto mtime = fs::last_write_time(e.path(), ec);
+    h = nano::mtp_depth::hash_bytes(
+        std::to_string(ec ? 0 : int64_t(mtime.time_since_epoch().count())), h);
+  }
+  return h;
+}
+// Both devices, by name and architecture: the same depth is not assumed to be
+// the same choice on another card.
+static uint64_t mtp_cache_gpu_id(const Exl3Model &model) {
+  uint64_t h = 1469598103934665603ull;
+  for (int d = 0; d < 2; ++d) {
+    hipDeviceProp_t prop{};
+    if (hipGetDeviceProperties(&prop, model.gpu[d].id) != hipSuccess)
+      return 0;
+    h = nano::mtp_depth::hash_bytes(prop.name, h);
+    h = nano::mtp_depth::hash_bytes(prop.gcnArchName, h);
+  }
+  return h;
+}
+// The running executable, so a rebuild invalidates every line.
+static uint64_t mtp_cache_binary_id() {
+  return hash_file("/proc/self/exe", 1469598103934665603ull);
+}
 // The EXL3-INT8 checkpoint has the same module layout, prompts and flags as
 // the MXFP4 build, so the one-shot generator drives it through the same
 // report format. Serving is not wired to this path.
@@ -813,6 +879,19 @@ static int exl3_generate(const std::string &dir, int count,
   if (engram)
     model.attach_engram(engram, {&t, engram_piece});
   model.gpu[0].sample();
+  // A depth measured by an earlier launch is reused when the checkpoint, the
+  // GPU, the binary, the prompt row count, the token budget and the hcp mode
+  // all match (mtp_depth_cache.hpp). Only --mtp-auto consults it: a fixed depth
+  // is a configured shape, not a measurement.
+  const nano::mtp_depth::DepthCache depth_cache =
+      auto_mtp ? nano::mtp_depth::DepthCache::from_env()
+               : nano::mtp_depth::DepthCache{};
+  const uint64_t cache_model =
+      depth_cache.enabled() ? mtp_cache_model_id(dir) : 0;
+  const uint64_t cache_gpu =
+      depth_cache.enabled() ? mtp_cache_gpu_id(model) : 0;
+  const uint64_t cache_binary =
+      depth_cache.enabled() ? mtp_cache_binary_id() : 0;
   std::cout << "max_seq=" << limit << " hot=" << model.hot
             << " hot_total=" << model.hot_total;
   if (hits.size())
@@ -834,6 +913,24 @@ static int exl3_generate(const std::string &dir, int count,
       std::cout << id << ',';
     std::cout << std::endl;
     std::vector<int> first;
+    // The cache is keyed per request: the depth a 1,911-row prompt measured is
+    // not offered to a 27-row one.
+    nano::mtp_depth::DepthCacheKey cache_key{};
+    int cached_depth = -1;
+    if (depth_cache.enabled()) {
+      cache_key = {cache_model, cache_gpu, cache_binary, int(ids.size()), count,
+                   int(hcp_mode)};
+      cached_depth = depth_cache.lookup(cache_key);
+    }
+    if (auto_mtp) {
+      std::cout << "depth_cache="
+                << (!depth_cache.enabled() ? "off"
+                    : cached_depth >= 0     ? "hit"
+                                            : "miss");
+      if (cached_depth >= 0)
+        std::cout << '(' << cached_depth << ')';
+      std::cout << std::endl;
+    }
     for (int run = 0; run <= repeat; run++) {
       model.reset();
       auto begin = Clock::now();
@@ -853,9 +950,10 @@ static int exl3_generate(const std::string &dir, int count,
       auto last_step = Clock::now();
       size_t last_rows = out.size();
       // The depth policy is armed per request: the probes only pay for
-      // themselves when the answer is long enough to use what they learn.
+      // themselves when the answer is long enough to use what they learn. A
+      // cached decision starts the request at the measured depth instead.
       if (auto_mtp)
-        model.arm_depth(count - 1);
+        model.arm_depth(count - 1, cached_depth);
       while (int(out.size()) < count &&
              (fixed || repeat || out.back() != Tekken::eos)) {
         // 0 means the next step is Plain: MTP is off, the answer is too short
@@ -877,6 +975,11 @@ static int exl3_generate(const std::string &dir, int count,
         }
       }
       auto decode = elapsed(decoding);
+      // Keep a decision this run measured. A request that adopted a cached depth
+      // has nothing new to say, and one that never decided (too short for the
+      // probes) has no answer to keep.
+      if (auto_mtp && cached_depth < 0 && model.depth_policy.decided())
+        depth_cache.store(cache_key, model.chosen_depth());
 #ifdef UKA_NATIVE_PROCESS
       // Close the native perf window with the token count: the counters are
       // reset at the start of the decode, so this dump is the decode only and

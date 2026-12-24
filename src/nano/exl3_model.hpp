@@ -1897,10 +1897,13 @@ struct Exl3Model {
   int verify_rows() const { return depth + 1; }
   // Arm the policy for a request. The budget decides whether the probes fit:
   // a short answer keeps the fixed depth instead of spending itself on
-  // calibration.
-  void arm_depth(int remaining) {
+  // calibration. A `decided` depth comes from a previous launch (mtp_depth_cache
+  // .hpp) and skips the probes entirely.
+  void arm_depth(int remaining, int decided = -1) {
     depth = depth_max;
     depth_policy = mtp_depth::DepthPolicy(depth_max, remaining);
+    if (decided >= 0)
+      depth_policy.adopt(decided);
   }
   // The depth the next round should run at, 0 for a Plain step. A fixed depth
   // answers with itself, so --mtp is exactly the shape it was.
@@ -2168,7 +2171,9 @@ struct Exl3Model {
     dcomb = (float *)gpu[0].alloc(chunk * L * sizeof(float));
     dmoe = (float *)gpu[0].alloc(chunk * D * sizeof(float));
     dhid = (float *)gpu[0].alloc(chunk * D * sizeof(float));
-    drows = (float *)gpu[0].alloc(4 * D * sizeof(float));
+    // One row per chunk row: a chunked prefill copies the whole block's hidden
+    // state here, and the widest block is the chunk. A round uses the first four.
+    drows = (float *)gpu[0].alloc(size_t(chunk) * D * sizeof(float));
     dcarry = (float *)gpu[0].alloc(D * sizeof(float));
     dtmp = (float *)gpu[0].alloc(chunk * 2 * D * sizeof(float));
     hval = (float *)gpu[0].alloc(size_t(chunk) * 64 * sizeof(float));
@@ -4268,7 +4273,13 @@ struct Exl3Model {
   // `h` is the row this draft starts from, and it is a device pointer: either
   // the row a previous draft wrote (nullptr keeps dhid as it stands) or one row
   // of the Verify block's own hidden state in drows. The host never holds it.
-  void draft_dev(int row, int pos, const float *h, bool cache_only) {
+  // `emb` is the slot of ids_dev that holds the token this row embeds, which is
+  // `row` for a decode round (the chain numbers its rows from 0) and the chunk
+  // offset when a prefill fills several rows at once.
+  void draft_dev(int row, int pos, const float *h, bool cache_only,
+                 int emb = -1) {
+    if (emb < 0)
+      emb = row;
     const std::string b = "mtp_layers.0.";
     use(0);
     const uint32_t key =
@@ -4277,7 +4288,7 @@ struct Exl3Model {
       HIP(hipMemcpyAsync(dhid, h, D * sizeof(float),
                          hipMemcpyDeviceToDevice, 0));
     auto &te = int8.at("tok_embeddings");
-    int8w32_rows<<<1, 64, 0, 0>>>(te.q, te.scales, ids_dev + row, 1, D, dtmp,
+    int8w32_rows<<<1, 64, 0, 0>>>(te.q, te.scales, ids_dev + emb, 1, D, dtmp,
                                  te.rows);
     rms_norm<<<1, 256, 0, 0>>>(dtmp, vdev("mtp_norm_e.weight"), D);
     HIP(hipMemcpyAsync(dtmp + D, dhid, D * sizeof(float),
@@ -4321,7 +4332,8 @@ struct Exl3Model {
     int8w32_gemv<1><<<o.rows, 32, 0, 0>>>(o.q, o.scales, dhid, out, o.rows,
                                           o.cols);
     argmax_part<<<dim3(64, 1), 256, 0, 0>>>(out, o.rows, 64 * 256, hval, hidx);
-    argmax_final<<<dim3(1, 1), 64, 0, 0>>>(hval, hidx, 64, ids_dev + row + 1);
+    argmax_final<<<dim3(1, 1), 64, 0, 0>>>(hval, hidx, 64,
+                                             ids_dev + emb + 1);
     HIP(hipGetLastError());
   }
 
@@ -4556,21 +4568,49 @@ struct Exl3Model {
   // state, so this only consumes the prompt and returns the first token.
   int prefill_prompt(std::span<const int> ids, bool) { return prefill(ids); }
 
+  // The draft layer's KV row for a prompt position reads the token that follows
+  // the row and the row's own target hidden state. A chunked pass leaves both on
+  // the device, so the draft KV is filled for the whole chunk instead of
+  // decoding the prompt one row at a time: the target rows keep the batched
+  // prefill shapes, and only the draft cache stays per row. `block` is the
+  // number of rows the pass just computed and `base` the position of its first
+  // row.
+  void fill_draft_cache(std::span<const int> ids, int base, int block) {
+    if (!mtp)
+      return;
+    // The last prompt row drafts nothing: the first decode round starts from it.
+    const int rows = std::min(block, int(ids.size()) - 1 - base);
+    if (rows > 0) {
+      // The tokens this chunk's rows embed are the ones after them, and the KV
+      // row is the absolute position, so the two indices differ once a chunk
+      // starts past row 0.
+      put_ids(ids_dev, &ids[size_t(base) + 1], rows);
+      for (int m = 0; m < rows; ++m)
+        draft_dev(base + m, base + m, drows + size_t(m) * D, true, m);
+    }
+    // A wider pass does not publish the carry row the way a single row does.
+    if (base + block >= int(ids.size()))
+      HIP(hipMemcpyAsync(dcarry, drows + size_t(block - 1) * D,
+                         D * sizeof(float), hipMemcpyDeviceToDevice, 0));
+  }
+
   int prefill(std::span<const int> ids) {
     require(position == 0);
     int next = -1;
     while (position < int(ids.size())) {
       auto rest = ids.subspan(size_t(position));
       int n = int(rest.size());
-      if (!mtp && n >= chunk && !serial) {
+      if (n >= chunk && !serial) {
         std::array<int, chunk> block;
         std::copy_n(rest.begin(), chunk, block.begin());
         next = forward<chunk>(block, false).back();
+        fill_draft_cache(ids, position, chunk);
         position += chunk;
-      } else if (!mtp && n >= 4 && !serial) {
+      } else if (n >= 4 && !serial) {
         std::array<int, 4> block;
         std::copy_n(rest.begin(), 4, block.begin());
         next = forward<4>(block, false).back();
+        fill_draft_cache(ids, position, 4);
         position += 4;
       } else {
         next = forward<1>({rest.front()}, true)[0];

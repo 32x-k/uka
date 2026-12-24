@@ -27,6 +27,10 @@ public:
         constexpr bool operator==(const Arm&) const = default;
     };
 
+    // Deepest DFlash2 arm in kArms; callers clamp it to the loaded drafter's
+    // max_draft_tokens() so selection never proposes an unservable depth.
+    static constexpr int kMaxDraftLen = 8;
+
     static constexpr std::array<Arm, 9> kArms{{
         {Drafter::None,    0},
         {Drafter::Suffix,  2}, {Drafter::Suffix,  4},
@@ -51,16 +55,20 @@ public:
 
     // Pick the UCB-optimal feasible arm. A Suffix arm is only feasible when a
     // suffix match exists and its draft_len fits the match; DFlash2 arms
-    // require a loaded drafter. Feasible-but-never-played arms are swept once
-    // (table order, so the None baseline is measured first), then discounted
-    // UCB1 takes over.
-    Arm select(bool has_suffix_match, int max_suffix_len, bool has_dflash2) const {
+    // require a loaded drafter and must not exceed its `max_draft_tokens()`
+    // (a checkpoint with block_size 8 tops out at 7, so the len-8 arm is
+    // dropped rather than failing later in draft_block()). Feasible-but-never-
+    // played arms are swept once (table order, so the None baseline is measured
+    // first), then discounted UCB1 takes over.
+    Arm select(bool has_suffix_match, int max_suffix_len, bool has_dflash2,
+               int max_dflash2_len = kMaxDraftLen) const {
         Arm best = kArms[0];
         double best_score = -1e300;
         const double log_t = std::log(total_plays_ > 2.0 ? total_plays_ : 2.0);
         for (int i = 0; i < int(kArms.size()); ++i) {
             const Arm& a = kArms[i];
-            if (!feasible(a, has_suffix_match, max_suffix_len, has_dflash2)) continue;
+            if (!feasible(a, has_suffix_match, max_suffix_len, has_dflash2,
+                          max_dflash2_len)) continue;
             double score;
             if (!(played_ & (1u << i))) {
                 score = 1e18 - i; // cold arm: force one trial, deterministic order
@@ -77,12 +85,14 @@ public:
 
     // Greedy arm by current mean reward (no exploration bonus, unplayed arms
     // skipped). Useful for logging and tests.
-    Arm best_arm(bool has_suffix_match, int max_suffix_len, bool has_dflash2) const {
+    Arm best_arm(bool has_suffix_match, int max_suffix_len, bool has_dflash2,
+                 int max_dflash2_len = kMaxDraftLen) const {
         Arm best = kArms[0];
         double best_score = -1e300;
         for (int i = 0; i < int(kArms.size()); ++i) {
             const Arm& a = kArms[i];
-            if (!feasible(a, has_suffix_match, max_suffix_len, has_dflash2)) continue;
+            if (!feasible(a, has_suffix_match, max_suffix_len, has_dflash2,
+                          max_dflash2_len)) continue;
             if (!(played_ & (1u << i))) continue;
             if (stats_[i].mean() > best_score) {
                 best_score = stats_[i].mean();
@@ -129,11 +139,12 @@ private:
         double mean() const { return n > 1e-9 ? sum / n : 0.0; }
     };
 
-    static bool feasible(Arm a, bool has_suffix, int max_suffix, bool has_dflash2) {
+    static bool feasible(Arm a, bool has_suffix, int max_suffix, bool has_dflash2,
+                         int max_dflash2_len) {
         switch (a.mode) {
             case Drafter::None:    return true;
             case Drafter::Suffix:  return has_suffix && a.draft_len <= max_suffix;
-            case Drafter::DFlash2: return has_dflash2;
+            case Drafter::DFlash2: return has_dflash2 && a.draft_len <= max_dflash2_len;
         }
         return false;
     }

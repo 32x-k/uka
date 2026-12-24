@@ -95,6 +95,10 @@ public:
   // and leaves the schedule where it is, so the tail of an answer is Plain
   // without polluting a probe.
   int next(int remaining);
+  // Start from a depth an earlier run measured: the request runs that depth from
+  // its first round and spends nothing on probes. A depth the block shapes do
+  // not allow, or one deeper than this request may run, is ignored.
+  void adopt(int d);
   // Record the round that just ran: the depth it ran at, its wall clock and the
   // rows it committed. A round that did not run at the scheduled depth is not
   // evidence and is ignored.
@@ -102,6 +106,9 @@ public:
 
   bool probing() const { return probing_; }
   bool decided() const { return decided_; }
+  // Rounds measured as probes, for the run summary: a request that adopted a
+  // cached depth reports 0.
+  int probes() const { return probes_; }
   // No further depth will be tested, so the choice is what the request runs.
   bool frozen() const { return frozen_; }
   int deepest() const { return deepest_; }
@@ -138,6 +145,7 @@ private:
   // The pair: the shallow depth and Plain, alternating.
   int plan_[2 * probe_rounds]{};
   int steps_ = 0;
+  int probes_ = 0;
   int at_ = 0;
   int pending_ = -1;
   // The deeper depth being tested from the middle of the answer.
@@ -179,6 +187,15 @@ inline int DepthPolicy::shallow() const {
     if (allowed(d))
       return d;
   return 0;
+}
+
+inline void DepthPolicy::adopt(int d) {
+  if (!allowed(d) || d > deepest_)
+    return;
+  depth_ = d;
+  probing_ = false;
+  decided_ = frozen_ = true;
+  test_ = -1;
 }
 
 inline int DepthPolicy::next(int remaining) {
@@ -236,6 +253,7 @@ inline void DepthPolicy::note(int depth, double ns, int rows) {
         ++stage_[s].accepted;
     }
   if (probe) {
+    ++probes_;
     note_probe();
     return;
   }
@@ -365,12 +383,13 @@ inline std::string DepthPolicy::status() const {
     s += " fixed";
   char buf[256];
   std::snprintf(buf, sizeof(buf),
-                " round_ms=%.2f/%.2f/%.2f/%.2f rows=%.2f/%.2f/%.2f/%.2f",
+                " round_ms=%.2f/%.2f/%.2f/%.2f rows=%.2f/%.2f/%.2f/%.2f "
+                "probes=%d",
                 cost_[0].rounds ? cost_[0].ns / cost_[0].rounds / 1e6 : 0.0,
                 cost_[1].rounds ? cost_[1].ns / cost_[1].rounds / 1e6 : 0.0,
                 cost_[2].rounds ? cost_[2].ns / cost_[2].rounds / 1e6 : 0.0,
                 cost_[3].rounds ? cost_[3].ns / cost_[3].rounds / 1e6 : 0.0,
-                rows(0), rows(1), rows(2), rows(3));
+                rows(0), rows(1), rows(2), rows(3), probes_);
   s += buf;
   return s;
 }
