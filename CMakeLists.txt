@@ -1032,6 +1032,25 @@ target_compile_features(uka-nano-engram-test PRIVATE cxx_std_20)
 target_compile_options(uka-nano-engram-test PRIVATE -O3 -Wall -Wextra -Werror -ffp-contract=off)
 uka_add_test(uka-nano-engram-test cpu-fast uka-nano-engram-test)
 
+# Short-context MQA split-K: the host mirror of the softmax and the attention
+# merge (src/nano/short_mqa_math.hpp). The kernels themselves need a GPU, so the
+# arithmetic they share is pinned here: split boundaries, wave reductions, the
+# exp values, the merge order, the single-key and top-k clamp edges, and no
+# NaN/Inf for extreme logits.
+add_executable(uka-nano-short-mqa-test src/nano/short_mqa_test.cpp)
+target_compile_features(uka-nano-short-mqa-test PRIVATE cxx_std_20)
+target_compile_options(uka-nano-short-mqa-test PRIVATE -O3 -Wall -Wextra -Werror
+    -ffp-contract=off -fno-fast-math)
+uka_add_test(uka-nano-short-mqa-test cpu-fast uka-nano-short-mqa-test)
+
+# Self-sampling GVR and AttnEx streaming candidate selection: the host mirror
+# of the device kernels. The exact set, tie-break order and determinism are
+# pinned against the scalar reference on every shape the long-context path uses.
+add_executable(uka-nano-dsa-gvr-test src/nano/dsa_gvr_test.cpp)
+target_compile_features(uka-nano-dsa-gvr-test PRIVATE cxx_std_20)
+target_compile_options(uka-nano-dsa-gvr-test PRIVATE -O2 -Wall -Wextra -Werror -ffp-contract=off)
+uka_add_test(uka-nano-dsa-gvr-test cpu-fast uka-nano-dsa-gvr-test)
+
 add_executable(uka-nano-bench EXCLUDE_FROM_ALL src/nano/bench.cpp)
 target_include_directories(uka-nano-bench PRIVATE include)
 target_compile_features(uka-nano-bench PRIVATE cxx_std_20)
@@ -1041,6 +1060,7 @@ target_link_libraries(uka-nano-bench PRIVATE amdhip64)
 if("gfx1201" IN_LIST UKA_HIP_ARCHS)
     set_target_properties(uka-nano-bench PROPERTIES EXCLUDE_FROM_ALL FALSE)
     uka_add_test(uka-nano-dsa gpu-smoke uka-nano-bench --dsa)
+    uka_add_test(uka-nano-dsa-mqa gpu-smoke uka-nano-bench --dsa-mqa)
     uka_add_test(uka-nano-exl3 gpu-smoke uka-nano-bench --exl3)
 endif()
 

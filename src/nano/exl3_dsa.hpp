@@ -5,6 +5,7 @@
 // driven here against an FP8 Row8 cache. The two paths share the codebook and
 // the scale rule, so a position that still fits the short window selects every
 // key and reduces to the same arithmetic.
+#include "dsa_exec.hpp"
 #include "long_mqa.hpp"
 
 namespace nano {
@@ -16,6 +17,55 @@ struct DraftRow {
   Block8 key;
   float kv[512];
 };
+
+// Fused MQA for the draft layer: its KV is already float, so the gather buffer
+// is pure overhead. Same lane order and softmax as short_mqa, so it is bit
+// identical to gather_draft + short_mqa.
+__global__ void short_mqa_draft(const float *q, const DraftRow *rows,
+                                const int *ids, int count, float *out) {
+  int m = blockIdx.y;
+  q += m * 4096;
+  out += m * 4096;
+  const int *sel = ids + m * dsa::top;
+  count = min(count + m, dsa::top);
+  __shared__ float scores[dsa::top];
+  int t = threadIdx.x, base = blockIdx.x * 256;
+  for (int j = t / 32; j < count; j += 8) {
+    const float *kv = rows[sel[j]].kv;
+    float a = 0;
+    for (int k = t % 32; k < 256; k += 32)
+      a += q[base + k] * kv[k];
+    a = sum32(a);
+    if (t % 32 == 0)
+      scores[j] = a / 16;
+  }
+  __syncthreads();
+  if (!t) {
+    float peak = scores[0];
+    for (int j = 1; j < count; j++)
+      peak = fmaxf(scores[j], peak);
+    float mass = 0;
+    for (int j = 0; j < count; j++) {
+      scores[j] = expf(scores[j] - peak);
+      mass += scores[j];
+    }
+    for (int j = 0; j < count; j++)
+      scores[j] /= mass;
+  }
+  __syncthreads();
+  float a = 0;
+  for (int j = 0; j < count; j++)
+    a += scores[j] * rows[sel[j]].kv[256 + t];
+  out[base + t] = a;
+}
+
+inline void short_mqa_draft_launch(const float *q, const DraftRow *rows,
+                                   const int *ids, int count, float *out,
+                                   int tokens = 1) {
+  short_mqa_draft<<<dim3(dsa::heads, tokens), 256, 0, 0>>>(q, rows, ids, count,
+                                                           out);
+  HIP(hipGetLastError());
+}
 
 // One device block holding the long-context cache and the scratch the indexer
 // needs. A single Arena allocation keeps the 128 MiB allocator chunk that the
@@ -30,6 +80,25 @@ struct DsaLong {
   int *ids = nullptr;
   float *z = nullptr, *q_raw = nullptr, *key_raw = nullptr, *key_norm = nullptr,
         *mix_raw = nullptr, *norm = nullptr;
+  // Opt-in GVR / streaming candidate window. The two paths are never active
+  // together, so one window serves both.
+  unsigned *cand_keys = nullptr, *threshold = nullptr, *count = nullptr;
+  int *cand_ids = nullptr;
+  float *sample = nullptr;
+  dsa::Config cfg;
+
+  // Allocation happens before init() can query the device, so the static
+  // budget path must predict whether a window will be requested. Only the
+  // explicit opt-ins (and the explicit dosa++ mode) ever ask for one.
+  // One window per chunk row. Only charged when an opt-in path asks for it.
+  static size_t window_bytes() {
+    if (!dsa::window_requested())
+      return 0;
+    return size_t(Device::chunk) *
+           (size_t(dsa::gvr::cap_default) * (sizeof(unsigned) + sizeof(int)) +
+            size_t(dsa::gvr_sample_max) * sizeof(float) +
+            2 * sizeof(unsigned));
+  }
 
   static size_t bytes(int limit, bool with_draft, int rows_cap) {
     size_t n = 0;
@@ -39,7 +108,8 @@ struct DsaLong {
       add(size_t(limit) * sizeof(DraftRow));
     add(size_t(rows_cap) * sizeof(Query8));
     add(size_t(Device::chunk) * size_t(limit) * sizeof(float));
-    add(size_t(Device::chunk) * size_t(dsa::top) * 512 * sizeof(float));
+    if (!dsa::fusion_requested())
+      add(size_t(Device::chunk) * size_t(dsa::top) * 512 * sizeof(float));
     add(size_t(Device::chunk) * size_t(dsa::top) * sizeof(int));
     add(size_t(rows_cap) * size_t(D) * sizeof(float));
     add(size_t(rows_cap) * 512 * sizeof(float));
@@ -47,6 +117,7 @@ struct DsaLong {
     add(size_t(rows_cap) * 128 * sizeof(float));
     add(size_t(rows_cap) * 4 * sizeof(float));
     add(size_t(with_draft ? 9 : 8) * size_t(norm_stride) * sizeof(float));
+    add(window_bytes());
     return n;
   }
 
@@ -65,6 +136,13 @@ struct DsaLong {
   }
 
   void init(Arena &g, int limit, bool with_draft, int rows_cap) {
+    int device = 0;
+    hipDeviceProp_t props{};
+    if (hipGetDevice(&device) == hipSuccess &&
+        hipGetDeviceProperties(&props, device) == hipSuccess)
+      cfg = dsa::select(limit, dsa::arch_from_name(props.gcnArchName));
+    else
+      cfg = dsa::select(limit, 0);
     byte *p = (byte *)g.alloc(bytes(limit, with_draft, rows_cap));
     auto take = [&](size_t b) {
       byte *r = p;
@@ -77,8 +155,9 @@ struct DsaLong {
     queries = (Query8 *)take(size_t(rows_cap) * sizeof(Query8));
     scores = (float *)take(size_t(Device::chunk) * size_t(limit) *
                            sizeof(float));
-    selected = (float *)take(size_t(Device::chunk) * size_t(dsa::top) * 512 *
-                             sizeof(float));
+    if (!cfg.fp8_fusion)
+      selected = (float *)take(size_t(Device::chunk) * size_t(dsa::top) * 512 *
+                               sizeof(float));
     ids = (int *)take(size_t(Device::chunk) * size_t(dsa::top) * sizeof(int));
     z = (float *)take(size_t(rows_cap) * size_t(D) * sizeof(float));
     q_raw = (float *)take(size_t(rows_cap) * 512 * sizeof(float));
@@ -87,6 +166,17 @@ struct DsaLong {
     mix_raw = (float *)take(size_t(rows_cap) * 4 * sizeof(float));
     norm = (float *)take(size_t(with_draft ? 9 : 8) * size_t(norm_stride) *
                          sizeof(float));
+    if (cfg.gvr || cfg.stream) {
+      cand_keys = (unsigned *)take(size_t(Device::chunk) *
+                                   size_t(dsa::gvr::cap_default) *
+                                   sizeof(unsigned));
+      cand_ids = (int *)take(size_t(Device::chunk) *
+                             size_t(dsa::gvr::cap_default) * sizeof(int));
+      threshold = (unsigned *)take(size_t(Device::chunk) * sizeof(unsigned));
+      count = (unsigned *)take(size_t(Device::chunk) * sizeof(unsigned));
+      sample = (float *)take(size_t(Device::chunk) *
+                             size_t(dsa::gvr_sample_max) * sizeof(float));
+    }
   }
 };
 

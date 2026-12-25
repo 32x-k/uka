@@ -3599,29 +3599,85 @@ struct Exl3Model {
     for (int g = 0; g < rows; g += Device::chunk) {
       const int r = std::min<int>(Device::chunk, rows - g);
       const int p = pos + g;
-      if (select) {
-        if (draft)
-          rank_keys_draft<<<dim3((p + r + 3) / 4, r), 128, 0, 0>>>(
-              long_buf.queries + g, long_buf.draft_rows, long_buf.scores,
-              limit, p + 1);
-        else
-          rank_keys<<<dim3((p + r + 3) / 4, r), 128, 0, 0>>>(
-              long_buf.queries + g,
-              long_buf.rows + size_t(layer) * limit, long_buf.scores, limit,
-              p + 1);
+      auto *cache = long_buf.rows + size_t(layer) * limit;
+      // The draft layer is one Row8-equivalent block with float KV, so it keeps
+      // the exact full-range radix. The trunk can take the opt-in sampled
+      // window; both finalizers emit the same set choose() does.
+      if (select && !draft && long_buf.cfg.stream) {
+        HIP(hipMemsetAsync(long_buf.count, 0, r * sizeof(unsigned)));
+        const int ns = std::min(p + 1, dsa::gvr_sample_max);
+        rank_keys_sample<<<dim3((ns + 3) / 4, r), 128, 0, 0>>>(
+            long_buf.queries + g, cache, long_buf.sample, dsa::gvr_sample_max,
+            p + 1, dsa::gvr::sample_default);
+        gvr_estimate_sample<<<r, 256, 0, 0>>>(
+            long_buf.sample, dsa::gvr_sample_max, p + 1, dsa::top,
+            dsa::gvr::sample_default, long_buf.threshold);
+        rank_keys_stream<<<dim3((p + r + 3) / 4, r), 128, 0, 0>>>(
+            long_buf.queries + g, cache, long_buf.cand_keys, long_buf.cand_ids,
+            long_buf.count, long_buf.threshold, limit, p + 1,
+            dsa::gvr::cap_default);
+      } else if (select && !draft) {
+        rank_keys<<<dim3((p + r + 3) / 4, r), 128, 0, 0>>>(
+            long_buf.queries + g, cache, long_buf.scores, limit, p + 1);
+      } else if (select) {
+        rank_keys_draft<<<dim3((p + r + 3) / 4, r), 128, 0, 0>>>(
+            long_buf.queries + g, long_buf.draft_rows, long_buf.scores, limit,
+            p + 1);
       }
-      dsa::choose<<<r, 256, 0, 0>>>(long_buf.scores, p + 1, long_buf.ids,
-                                    limit);
-      if (draft)
-        gather_draft<<<dim3(std::min(p + r, dsa::top), r), 512, 0, 0>>>(
-            long_buf.draft_rows, long_buf.ids, long_buf.selected, p + 1);
+      if (draft) {
+        dsa::choose<<<r, 256, 0, 0>>>(long_buf.scores, p + 1, long_buf.ids,
+                                      limit);
+        if (!long_buf.cfg.fp8_fusion)
+          gather_draft<<<dim3(std::min(p + r, dsa::top), r), 512, 0, 0>>>(
+              long_buf.draft_rows, long_buf.ids, long_buf.selected, p + 1);
+      } else if (long_buf.cfg.stream) {
+        // Fills 0..len-1 itself while the prefix still fits the top-k.
+        stream_finalize<<<r, 256, 0, 0>>>(
+            long_buf.queries + g, cache, long_buf.scores, long_buf.cand_keys,
+            long_buf.cand_ids, long_buf.count, long_buf.ids, limit, p + 1,
+            dsa::gvr::cap_default, long_buf.cfg.approximate);
+        if (!long_buf.cfg.fp8_fusion)
+          gather_kv<<<dim3(std::min(p + r, dsa::top), r), 512, 0, 0>>>(
+              cache, long_buf.ids, long_buf.selected, p + 1);
+      } else if (long_buf.cfg.gvr) {
+        if (select) {
+          HIP(hipMemsetAsync(long_buf.count, 0, r * sizeof(unsigned)));
+          dsa::gvr_estimate<<<r, 256, 0, 0>>>(
+              long_buf.scores, limit, p + 1, dsa::top, long_buf.threshold,
+              dsa::gvr::sample_default);
+          const int blocks = std::min(64, (p + 255) / 256);
+          dsa::gvr_gather<<<dim3(blocks, r), 256, 0, 0>>>(
+              long_buf.scores, limit, p + 1, long_buf.threshold,
+              long_buf.cand_keys, long_buf.cand_ids, long_buf.count,
+              dsa::gvr::cap_default);
+          dsa::gvr_finalize<<<r, 256, 0, 0>>>(
+              long_buf.scores, limit, p + 1, long_buf.cand_keys,
+              long_buf.cand_ids, long_buf.count, long_buf.ids,
+              dsa::gvr::cap_default);
+        } else {
+          dsa::choose<<<r, 256, 0, 0>>>(long_buf.scores, p + 1, long_buf.ids,
+                                        limit);
+        }
+        if (!long_buf.cfg.fp8_fusion)
+          gather_kv<<<dim3(std::min(p + r, dsa::top), r), 512, 0, 0>>>(
+              cache, long_buf.ids, long_buf.selected, p + 1);
+      } else {
+        dsa::choose<<<r, 256, 0, 0>>>(long_buf.scores, p + 1, long_buf.ids,
+                                      limit);
+        if (!long_buf.cfg.fp8_fusion)
+          gather_kv<<<dim3(std::min(p + r, dsa::top), r), 512, 0, 0>>>(
+              cache, long_buf.ids, long_buf.selected, p + 1);
+      }
+      if (draft && long_buf.cfg.fp8_fusion)
+        short_mqa_draft_launch(qkv + size_t(g) * 4096, long_buf.draft_rows,
+                               long_buf.ids, p + 1,
+                               mqa_out + size_t(g) * 4096, r);
+      else if (!draft && long_buf.cfg.fp8_fusion)
+        short_mqa_fp8_launch(qkv + size_t(g) * 4096, cache, long_buf.ids,
+                             p + 1, mqa_out + size_t(g) * 4096, r);
       else
-        gather_kv<<<dim3(std::min(p + r, dsa::top), r), 512, 0, 0>>>(
-            long_buf.rows + size_t(layer) * limit, long_buf.ids,
-            long_buf.selected, p + 1);
-      short_mqa<<<dim3(16, r), 256, 0, 0>>>(
-          qkv + size_t(g) * 4096, long_buf.selected, p + 1,
-          mqa_out + size_t(g) * 4096, dsa::top * 512);
+        short_mqa_launch(qkv + size_t(g) * 4096, long_buf.selected, p + 1,
+                         mqa_out + size_t(g) * 4096, dsa::top * 512, r);
     }
     HIP(hipGetLastError());
   }
@@ -3650,10 +3706,7 @@ struct Exl3Model {
     } else {
       auto kv = cache + size_t(layer) * dsa::top * 512;
       kv_store<<<int(M), 128, 0, 0>>>(out, kv, int(M), pos, 4096, fp8);
-      if (M == 1)
-        short_mqa<<<16, 256, 0, 0>>>(out, kv, pos + 1, mqa);
-      else
-        short_mqa<<<dim3(16, M), 256, 0, 0>>>(out, kv, pos + 1, mqa);
+      short_mqa_launch(out, kv, pos + 1, mqa, 0, int(M));
     }
     push_exl3(wo, mqa, out);
     submit_exl3(0, int(M), wo.rate, key + 1);

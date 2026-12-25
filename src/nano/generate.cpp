@@ -379,7 +379,7 @@ struct Model : PrefillDevice {
     HIP(hipMemcpyAsync(kv + pos * 512, kv_staging, 512 * 4,
                        hipMemcpyHostToDevice, 0));
     put(Input(qkv).first(4096));
-    short_mqa<<<16, 256>>>(input, kv, pos + 1, output);
+    short_mqa_launch(input, kv, pos + 1, output);
     HIP(hipGetLastError());
     Vec y(4096);
     HIP(hipMemcpy(y.data(), output, y.size() * 4, hipMemcpyDeviceToHost));
@@ -416,7 +416,7 @@ struct Model : PrefillDevice {
     HIP(hipMemcpyAsync(kv + position * 512, kv_staging,
                        k.size() * sizeof(float), hipMemcpyHostToDevice, 0));
     put(Input(qkv).first(M * 4096));
-    short_mqa<<<dim3(16, M), 256>>>(input, kv, position + 1, output);
+    short_mqa_launch(input, kv, position + 1, output, 0, M);
     HIP(hipGetLastError());
     return gemv<M>(base + "wo", get(M * 4096));
   }
