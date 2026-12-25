@@ -25,6 +25,13 @@ def main(generator, fixture):
         check(caps["default"] == "xhigh", caps)
         for stream in (False, True):
             for bad in (
+                {"tool_choice": "required"},
+                {"tool_choice": "none", "parallel_tool_calls": True},
+                {"parallel_tool_calls": 0},
+                {"tool_choice": {"type": "function", "function": {"name": "unknown"}},
+                 "tools": [{"type": "function", "function": {"name": "f"}}]},
+                {"messages": [{"role": "assistant", "tool_calls": [
+                    {"function": {"name": "f", "arguments": "{bad"}}]}]},
                 {"reasoning_effort": "high"},
                 {"enable_thinking": 0},
                 {"chat_template_kwargs": []},
@@ -38,7 +45,7 @@ def main(generator, fixture):
                 try:
                     complete(base, stream=stream, **bad)
                 except urllib.error.HTTPError as exc:
-                    check(exc.code == 400, exc.code)
+                    check(exc.code == 400 and json.load(exc)["error"]["message"], exc.code)
                 else:
                     raise RuntimeError(f"accepted invalid request {bad}")
         plain = json.loads(complete(base, stop="STOP"))
@@ -64,6 +71,28 @@ def main(generator, fixture):
         disabled = read_ids(stdout)
         complete(base, chat_template_kwargs={"enable_thinking": False})
         check(disabled == read_ids(stdout) != ids, "off alias mismatch")
+
+    tools = [{"type": "function", "function": {"name": name}} for name in ("f", "g")]
+    output = "".join(
+        '<tool_call>{"name":"' + name + '","arguments":{}}</tool_call>'
+        for name in ("f", "g")
+    )
+    with server(fixture, model, output) as (base, stdout):
+        read_ids(stdout)
+        read_ids(stdout)
+        for opts, expected in (
+            ({"tool_choice": "none"}, []),
+            ({"tool_choice": "auto"}, ["f", "g"]),
+            ({"tool_choice": "required", "parallel_tool_calls": False}, ["f"]),
+            ({"tool_choice": tools[1]}, ["g"]),
+        ):
+            plain = json.loads(complete(base, tools=tools, enable_thinking=False, **opts))
+            ids = read_ids(stdout)
+            calls = plain["choices"][0]["message"].get("tool_calls", [])
+            check([c["function"]["name"] for c in calls] == expected, plain)
+            chunks = parse_sse(complete(base, tools=tools, enable_thinking=False, stream=True, **opts))
+            check(ids == read_ids(stdout), "tool controls changed prefill")
+            check([c["name"] for c in collect_stream(chunks)[2]] == expected, chunks)
 
 
 if __name__ == "__main__":

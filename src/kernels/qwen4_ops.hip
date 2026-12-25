@@ -1742,7 +1742,7 @@ __device__ __forceinline__ void rms_norm_and_neox_rope_row(
     int head_dim,
     int n_rot,
     int pos,
-    float freq_base,
+    RopeParams rope,
     float eps,
     int lane) {
     // head_dim = 256 -> 8 elems per lane in Wave32
@@ -1767,10 +1767,8 @@ __device__ __forceinline__ void rms_norm_and_neox_rope_row(
     // lane (0..31) holds vals[0] = dim[lane] and vals[1] = dim[32 + lane]!
     const int half = n_rot >> 1; // 32
     if (lane < half) {
-        const float inv_freq = powf(freq_base, -2.0f * float(lane) / float(n_rot));
-        const float ang = float(pos) * inv_freq;
         float s, c;
-        sincosf(ang, &s, &c);
+        rope.sincos(pos, lane, n_rot, s, c);
         const float x0 = vals[0];
         const float x1 = vals[1];
         vals[0] = x0 * c - x1 * s;
@@ -1791,14 +1789,14 @@ __global__ void qsa_q_norm_rope_kernel(
     int head_dim,
     int n_rot,
     const int32_t* __restrict__ pos_ptr,
-    float freq_base,
+    RopeParams rope,
     float eps) {
     const int pos = *pos_ptr;
     const int h = blockIdx.x;
     const int lane = threadIdx.x;
     const float* in_row = q_full + static_cast<size_t>(h) * (2 * head_dim);
     __half* out_row = q_out_fp16 + static_cast<size_t>(h) * head_dim;
-    rms_norm_and_neox_rope_row(in_row, q_norm, out_row, head_dim, n_rot, pos, freq_base, eps, lane);
+    rms_norm_and_neox_rope_row(in_row, q_norm, out_row, head_dim, n_rot, pos, rope, eps, lane);
 }
 
 __global__ void qsa_k_norm_rope_append_kernel(
@@ -1811,7 +1809,7 @@ __global__ void qsa_k_norm_rope_append_kernel(
     int n_rot,
     const int32_t* __restrict__ pos_ptr,
     int max_seq,
-    float freq_base,
+    RopeParams rope,
     float eps) {
     const int pos = *pos_ptr;
     const int kvh = blockIdx.x;
@@ -1821,7 +1819,7 @@ __global__ void qsa_k_norm_rope_append_kernel(
     __half* k_dst = k_cache + (static_cast<size_t>(kvh) * max_seq + pos) * head_dim;
     __half* v_dst = v_cache + (static_cast<size_t>(kvh) * max_seq + pos) * head_dim;
 
-    rms_norm_and_neox_rope_row(k_in, k_norm, k_dst, head_dim, n_rot, pos, freq_base, eps, lane);
+    rms_norm_and_neox_rope_row(k_in, k_norm, k_dst, head_dim, n_rot, pos, rope, eps, lane);
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int c = i * 32 + lane;
@@ -1840,7 +1838,7 @@ __global__ void qsa_k_norm_rope_append_slot_kernel(
     const int32_t* __restrict__ rope_pos_ptr,
     const int32_t* __restrict__ scratch_pos_ptr,
     int scratch_slots,
-    float freq_base,
+    RopeParams rope,
     float eps) {
     const int rope_pos = *rope_pos_ptr;
     const int slot = *scratch_pos_ptr;
@@ -1852,7 +1850,7 @@ __global__ void qsa_k_norm_rope_append_slot_kernel(
     __half* k_dst = k_scratch + (static_cast<size_t>(kvh) * scratch_slots + slot) * head_dim;
     __half* v_dst = v_scratch + (static_cast<size_t>(kvh) * scratch_slots + slot) * head_dim;
 
-    rms_norm_and_neox_rope_row(k_in, k_norm, k_dst, head_dim, n_rot, rope_pos, freq_base, eps, lane);
+    rms_norm_and_neox_rope_row(k_in, k_norm, k_dst, head_dim, n_rot, rope_pos, rope, eps, lane);
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int c = i * 32 + lane;
@@ -3318,14 +3316,14 @@ void launch_gdn_commit_replay(
     }
 }
 
-void launch_qsa_q_norm_rope(const float* q_full, const float* q_norm, __half* q_out_fp16, int n_head, int head_dim, int n_rot, const int32_t* pos_ptr, float freq_base, float eps, hipStream_t stream) {
+void launch_qsa_q_norm_rope(const float* q_full, const float* q_norm, __half* q_out_fp16, int n_head, int head_dim, int n_rot, const int32_t* pos_ptr, RopeParams rope, float eps, hipStream_t stream) {
     hipLaunchKernelGGL(qsa_q_norm_rope_kernel, dim3(n_head), dim3(32), 0, stream,
-                       q_full, q_norm, q_out_fp16, head_dim, n_rot, pos_ptr, freq_base, eps);
+                       q_full, q_norm, q_out_fp16, head_dim, n_rot, pos_ptr, rope, eps);
 }
 
-void launch_qsa_k_norm_rope_append(const float* k_raw, const float* v_raw, const float* k_norm, __half* k_cache, __half* v_cache, int n_kv, int head_dim, int n_rot, const int32_t* pos_ptr, int max_seq, float freq_base, float eps, hipStream_t stream) {
+void launch_qsa_k_norm_rope_append(const float* k_raw, const float* v_raw, const float* k_norm, __half* k_cache, __half* v_cache, int n_kv, int head_dim, int n_rot, const int32_t* pos_ptr, int max_seq, RopeParams rope, float eps, hipStream_t stream) {
     hipLaunchKernelGGL(qsa_k_norm_rope_append_kernel, dim3(n_kv), dim3(32), 0, stream,
-                       k_raw, v_raw, k_norm, k_cache, v_cache, head_dim, n_rot, pos_ptr, max_seq, freq_base, eps);
+                       k_raw, v_raw, k_norm, k_cache, v_cache, head_dim, n_rot, pos_ptr, max_seq, rope, eps);
 }
 
 void launch_qsa_k_norm_rope_append_slot(
@@ -3333,10 +3331,10 @@ void launch_qsa_k_norm_rope_append_slot(
     __half* k_scratch, __half* v_scratch,
     int n_kv, int head_dim, int n_rot,
     const int32_t* rope_pos_ptr, const int32_t* scratch_pos_ptr,
-    int scratch_slots, float freq_base, float eps, hipStream_t stream) {
+    int scratch_slots, RopeParams rope, float eps, hipStream_t stream) {
     hipLaunchKernelGGL(qsa_k_norm_rope_append_slot_kernel, dim3(n_kv), dim3(32), 0, stream,
                        k_raw, v_raw, k_norm, k_scratch, v_scratch, head_dim, n_rot,
-                       rope_pos_ptr, scratch_pos_ptr, scratch_slots, freq_base, eps);
+                       rope_pos_ptr, scratch_pos_ptr, scratch_slots, rope, eps);
 }
 
 void launch_qsa_kv_commit_rows(
@@ -4755,7 +4753,7 @@ __global__ void qsa_k_norm_rope_append_q8_kernel(
     __half* __restrict__ k_sc,
     int8_t* __restrict__ v_q8,
     __half* __restrict__ v_sc,
-    int n_kv, int hd, int n_rot, const int32_t* __restrict__ pos_ptr, int max_seq, float freq_base, float eps) {
+    int n_kv, int hd, int n_rot, const int32_t* __restrict__ pos_ptr, int max_seq, RopeParams rope, float eps) {
     const int kvh  = blockIdx.x;
     const int lane = threadIdx.x; // 0..31
     if (kvh >= n_kv) return;
@@ -4778,9 +4776,8 @@ __global__ void qsa_k_norm_rope_append_q8_kernel(
 
     // NeoX RoPE on first n_rot dims (n_rot = 64 -> half = 32 -> blocks 0 and 1!)
     if (n_rot == 64) {
-        const float theta = float(pos) * powf(freq_base, -2.0f * float(lane) / float(n_rot));
         float s, c;
-        sincosf(theta, &s, &c);
+        rope.sincos(pos, lane, n_rot, s, c);
         const float x0 = kv[0], x1 = kv[1];
         kv[0] = x0 * c - x1 * s;
         kv[1] = x1 * c + x0 * s;
@@ -4821,7 +4818,7 @@ __global__ void qsa_k_norm_rope_append_q8_kernel(
 // pools on either side of a checkpoint. Round to FP16 after every update.
 __global__ void prefill_pool_keys(const float* raw, const float* norm, __half* cache,
                                   const int32_t* positions, int count, int stride, int n_rot,
-                                  float base, float eps) {
+                                  RopeParams base, float eps) {
     __shared__ __half key[128];
     const int lane = threadIdx.x;
     const int start = positions[0];
@@ -4839,7 +4836,7 @@ __global__ void prefill_pool_keys(const float* raw, const float* norm, __half* c
 }
 
 __global__ void decode_pool_key(const float* raw, const float* norm, __half* cache,
-                                const int32_t* pos_ptr, int n_rot, float base, float eps) {
+                                const int32_t* pos_ptr, int n_rot, RopeParams base, float eps) {
     __shared__ __half key[128];
     const int lane = threadIdx.x;
     const int pos = *pos_ptr;
@@ -4889,15 +4886,14 @@ __global__ void qsa_twx_append_kernel(const __half* __restrict__ exact_keys,
                                       __half* __restrict__ codes,
                                       const float* __restrict__ mean,
                                       const float* __restrict__ proj_a,
-                                      int row0, float freq_base,
+                                      int row0, RopeParams rope,
                                       const int32_t* __restrict__ pos_ptr) {
     __shared__ float s_mean[128];
     const int tx = threadIdx.x;
     const int row = pos_ptr ? (*pos_ptr >> 2) : (row0 + blockIdx.x);
     if (tx < 32) {
-        const float inv_freq = powf(freq_base, -2.0f * float(tx) / 64.0f);
         float sn, cs;
-        sincosf(float(row * 4) * inv_freq, &sn, &cs);
+        rope.sincos(row * 4, tx, 64, sn, cs);
         const float m0 = mean[tx];
         const float m1 = mean[tx + 32];
         s_mean[tx] = m0 * cs - m1 * sn;
@@ -5446,13 +5442,13 @@ __global__ void qsa_q_norm_rope_tree_kernel(
     __half* __restrict__ q_out_fp16,    // [N][n_head, hd]
     int n_head, int head_dim, int n_rot,
     const int32_t* __restrict__ pos_arr, // [N]
-    float freq_base, float eps) {
+    RopeParams rope, float eps) {
     const int pos = pos_arr[blockIdx.y];
     const int h   = blockIdx.x;
     const int lane = threadIdx.x;
     const float* in_row = q_full + (static_cast<size_t>(blockIdx.y) * n_head + h) * (2 * head_dim);
     __half* out_row = q_out_fp16 + (static_cast<size_t>(blockIdx.y) * n_head + h) * head_dim;
-    rms_norm_and_neox_rope_row(in_row, q_norm, out_row, head_dim, n_rot, pos, freq_base, eps, lane);
+    rms_norm_and_neox_rope_row(in_row, q_norm, out_row, head_dim, n_rot, pos, rope, eps, lane);
 }
 
 __global__ void qsa_k_norm_rope_append_tree_kernel(
@@ -5463,7 +5459,7 @@ __global__ void qsa_k_norm_rope_append_tree_kernel(
     __half* __restrict__ anc_v,       // [N][n_kv, hd]
     int n_kv, int head_dim, int n_rot,
     const int32_t* __restrict__ pos_arr, // [N]
-    float freq_base, float eps) {
+    RopeParams rope, float eps) {
     const int node = blockIdx.y;
     const int pos  = pos_arr[node];
     const int kvh  = blockIdx.x;
@@ -5473,7 +5469,7 @@ __global__ void qsa_k_norm_rope_append_tree_kernel(
     const float* v_in = v_raw + src;
     __half* k_dst = anc_k + src;
     __half* v_dst = anc_v + src;
-    rms_norm_and_neox_rope_row(k_in, k_norm, k_dst, head_dim, n_rot, pos, freq_base, eps, lane);
+    rms_norm_and_neox_rope_row(k_in, k_norm, k_dst, head_dim, n_rot, pos, rope, eps, lane);
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int c = i * 32 + lane;
@@ -5491,7 +5487,7 @@ __global__ void qsa_k_norm_rope_append_tree_q8_kernel(
     __half* __restrict__ anc_vs,      // [N][n_kv, hd/32]
     int n_kv, int hd, int n_rot,
     const int32_t* __restrict__ pos_arr, // [N]
-    float freq_base, float eps) {
+    RopeParams rope, float eps) {
     const int node = blockIdx.y;
     const int pos  = pos_arr[node];
     const int kvh  = blockIdx.x;
@@ -5512,9 +5508,8 @@ __global__ void qsa_k_norm_rope_append_tree_q8_kernel(
     for (int b = 0; b < 8; ++b) kv[b] *= inv_rms * k_norm[b * 32 + lane];
 
     if (n_rot == 64) {
-        const float theta = float(pos) * powf(freq_base, -2.0f * float(lane) / float(n_rot));
         float s, c;
-        sincosf(theta, &s, &c);
+        rope.sincos(pos, lane, n_rot, s, c);
         const float x0 = kv[0], x1 = kv[1];
         kv[0] = x0 * c - x1 * s;
         kv[1] = x1 * c + x0 * s;
@@ -5990,14 +5985,14 @@ __global__ void qsa_tree_idx_q_norm_rope_kernel(
     const float* __restrict__ q_norm,
     __half* __restrict__ q_out_fp16,
     int q_node_stride, int n_rot, const int32_t* __restrict__ pos_arr,
-    float freq_base, float eps) {
+    RopeParams rope, float eps) {
     const int node = blockIdx.y;
     const int h    = blockIdx.x;
     const int lane = threadIdx.x;
     const int pos  = pos_arr[node];
     const float* in_row = qk_raw + static_cast<size_t>(node) * q_node_stride + size_t(h) * 128;
     __half* out_row = q_out_fp16 + (static_cast<size_t>(node) * 4 + h) * 128;
-    rms_norm_and_neox_rope_row(in_row, q_norm, out_row, 128, n_rot, pos, freq_base, eps, lane);
+    rms_norm_and_neox_rope_row(in_row, q_norm, out_row, 128, n_rot, pos, rope, eps, lane);
 }
 
 __global__ void qsa_tree_merge_gated_kernel(
@@ -6047,20 +6042,20 @@ void launch_qsa_k_norm_rope_append_q8(
     const float* k_raw, const float* v_raw, const float* k_norm,
     int8_t* k_q8, __half* k_sc, int8_t* v_q8, __half* v_sc,
     int n_kv, int head_dim, int n_rot, const int32_t* pos_ptr,
-    int max_seq, float freq_base, float eps, hipStream_t stream) {
+    int max_seq, RopeParams rope, float eps, hipStream_t stream) {
     hipLaunchKernelGGL(qsa_k_norm_rope_append_q8_kernel, dim3(n_kv), dim3(32), 0, stream,
-                       k_raw, v_raw, k_norm, k_q8, k_sc, v_q8, v_sc, n_kv, head_dim, n_rot, pos_ptr, max_seq, freq_base, eps);
+                       k_raw, v_raw, k_norm, k_q8, k_sc, v_q8, v_sc, n_kv, head_dim, n_rot, pos_ptr, max_seq, rope, eps);
 }
 
 void launch_qsa_prefill_pool_keys(const float* raw, const float* norm, __half* cache,
                                   const int32_t* positions, int count, int stride, int n_rot,
-                                  float base, float eps, hipStream_t stream) {
+                                  RopeParams base, float eps, hipStream_t stream) {
     prefill_pool_keys<<<(count + 6) / 4, 32, 0, stream>>>(
         raw, norm, cache, positions, count, stride, n_rot, base, eps);
 }
 
 void launch_qsa_decode_pool_key(const float* raw, const float* norm, __half* cache,
-                                const int32_t* pos, int n_rot, float base, float eps, hipStream_t stream) {
+                                const int32_t* pos, int n_rot, RopeParams base, float eps, hipStream_t stream) {
     decode_pool_key<<<1, 32, 0, stream>>>(raw, norm, cache, pos, n_rot, base, eps);
 }
 
@@ -6115,25 +6110,25 @@ void launch_gdn_tree_step_norm(
 
 void launch_qsa_q_norm_rope_tree(const float* q_full, const float* q_norm, __half* q_out_fp16,
                                  int n_head, int head_dim, int n_rot, const int32_t* pos_arr,
-                                 float freq_base, float eps, int N, hipStream_t stream) {
+                                 RopeParams rope, float eps, int N, hipStream_t stream) {
     qsa_q_norm_rope_tree_kernel<<<dim3(n_head, N), dim3(32), 0, stream>>>(
-        q_full, q_norm, q_out_fp16, n_head, head_dim, n_rot, pos_arr, freq_base, eps);
+        q_full, q_norm, q_out_fp16, n_head, head_dim, n_rot, pos_arr, rope, eps);
 }
 
 void launch_qsa_k_norm_rope_append_tree(const float* k_raw, const float* v_raw, const float* k_norm,
                                       __half* anc_k, __half* anc_v,
                                       int n_kv, int head_dim, int n_rot, const int32_t* pos_arr,
-                                      float freq_base, float eps, int N, hipStream_t stream) {
+                                      RopeParams rope, float eps, int N, hipStream_t stream) {
     qsa_k_norm_rope_append_tree_kernel<<<dim3(n_kv, N), dim3(32), 0, stream>>>(
-        k_raw, v_raw, k_norm, anc_k, anc_v, n_kv, head_dim, n_rot, pos_arr, freq_base, eps);
+        k_raw, v_raw, k_norm, anc_k, anc_v, n_kv, head_dim, n_rot, pos_arr, rope, eps);
 }
 
 void launch_qsa_k_norm_rope_append_tree_q8(const float* k_raw, const float* v_raw, const float* k_norm,
                                          int8_t* anc_k, __half* anc_ks, int8_t* anc_v, __half* anc_vs,
                                          int n_kv, int head_dim, int n_rot, const int32_t* pos_arr,
-                                         float freq_base, float eps, int N, hipStream_t stream) {
+                                         RopeParams rope, float eps, int N, hipStream_t stream) {
     qsa_k_norm_rope_append_tree_q8_kernel<<<dim3(n_kv, N), dim3(32), 0, stream>>>(
-        k_raw, v_raw, k_norm, anc_k, anc_ks, anc_v, anc_vs, n_kv, head_dim, n_rot, pos_arr, freq_base, eps);
+        k_raw, v_raw, k_norm, anc_k, anc_ks, anc_v, anc_vs, n_kv, head_dim, n_rot, pos_arr, rope, eps);
 }
 
 void launch_qsa_tree_attn(const __half* q_fp16, const float* q_full,
@@ -6190,10 +6185,10 @@ void launch_qsa_tree_attn_q8_sparse(
 
 void launch_qsa_tree_idx_q_norm_rope(
     const float* qk_raw, const float* q_norm, __half* q_out_fp16,
-    int q_node_stride, int n_rot, const int32_t* pos_arr, float freq_base, float eps,
+    int q_node_stride, int n_rot, const int32_t* pos_arr, RopeParams rope, float eps,
     int N, hipStream_t stream) {
     qsa_tree_idx_q_norm_rope_kernel<<<dim3(4, N), dim3(32), 0, stream>>>(
-        qk_raw, q_norm, q_out_fp16, q_node_stride, n_rot, pos_arr, freq_base, eps);
+        qk_raw, q_norm, q_out_fp16, q_node_stride, n_rot, pos_arr, rope, eps);
 }
 
 
@@ -6262,18 +6257,18 @@ void launch_qsa_twx_select_final(float* exact_scores, const int32_t* candidates,
 
 void launch_qsa_twx_append(const __half* exact_keys, float* mean_rows, __half* codes,
                            const float* mean, const float* proj_a,
-                           int row0, int rows, float freq_base, hipStream_t stream,
+                           int row0, int rows, RopeParams rope, hipStream_t stream,
                            const int32_t* pos_ptr) {
     if (rows <= 0) return;
-    qsa_twx_append_kernel<false><<<rows, 128, 0, stream>>>(exact_keys, mean_rows, codes, mean, proj_a, row0, freq_base, pos_ptr);
+    qsa_twx_append_kernel<false><<<rows, 128, 0, stream>>>(exact_keys, mean_rows, codes, mean, proj_a, row0, rope, pos_ptr);
 }
 
 void launch_qsa_twx_stage(const __half* exact_keys, float* mean_rows, __half* codes,
                            const float* mean, const float* proj_a,
-                           int row0, int rows, float freq_base, hipStream_t stream,
+                           int row0, int rows, RopeParams rope, hipStream_t stream,
                            const int32_t* pos_ptr) {
     if (rows <= 0) return;
-    qsa_twx_append_kernel<true><<<rows, 128, 0, stream>>>(exact_keys, mean_rows, codes, mean, proj_a, row0, freq_base, pos_ptr);
+    qsa_twx_append_kernel<true><<<rows, 128, 0, stream>>>(exact_keys, mean_rows, codes, mean, proj_a, row0, rope, pos_ptr);
 }
 
 void launch_qsa_twx_query(const __half* query, const float* proj_bt,

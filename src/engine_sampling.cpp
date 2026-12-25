@@ -146,7 +146,7 @@ int32_t UkaEngine::sample_from_logits(const float* d_logits, int vocab_size, hip
     const bool legacy = sampling_.legacy_greedy();
     // Allocate only for sampled requests. An allocation failure uses the
     // same distribution on the host, never an unconditional greedy pick.
-    if (!legacy && !mask && s_next_tok_ && !ban_penalty_ && (!penalize || d_tok_hist_)) {
+    if (!legacy && !sampling_.grammar && !mask && s_next_tok_ && !ban_penalty_ && (!penalize || d_tok_hist_)) {
         if (!d_sample_rows_ &&
             hipMalloc(&d_sample_rows_, size_t(vocab_size) * 2 * sizeof(sampling::Candidate)) == hipSuccess)
             vram_allocs_.push_back(d_sample_rows_);

@@ -436,6 +436,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
     if (expert_aware_)
         for (int t = 0; t < N; ++t) ea_node_sets_[t].clear();
     const auto& cfg = model_.config();
+    const auto rope = cfg.rope_params();
     const ModelGeometry geometry(cfg);
     const int H        = geometry.hidden();
     const int FFN      = geometry.expert_hidden();
@@ -766,7 +767,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                 kernels::launch_qsa_tree_idx_q_norm_rope(
                     v_idx_qk_[l], static_cast<const float*>(lw.idx_q_norm.ptr), v_idx_q16_,
                     static_cast<int>(idx_layout.q_node_stride),
-                    static_cast<int>(cfg.rope_dim), d_posids, cfg.rope_freq_base, eps, N, ps);
+                    static_cast<int>(cfg.rope_dim), d_posids, rope, eps, N, ps);
                 kernels::launch_qsa_decode_select_batched(
                     v_idx_q16_, idx_k_cache_[l], v_idx_scores_, (max_seq_ + 31) / 32,
                     v_idx_tiles_, kernels::kMaxSparseTiles, d_posids, N, idx_top_k, ps);
@@ -781,17 +782,17 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                                                                  static_cast<const float*>(lw.attn_k_norm.ptr),
                                                                  v_qsa_anc_k8_, v_qsa_anc_ks_, v_qsa_anc_v8_, v_qsa_anc_vs_,
                                                                  n_kv, hd, static_cast<int>(cfg.rope_dim),
-                                                                 d_posids, cfg.rope_freq_base, eps, N, ps);
+                                                                 d_posids, rope, eps, N, ps);
             } else {
                 kernels::launch_qsa_k_norm_rope_append_tree(v_qsa_rk_[l], v_qsa_rv_[l],
                                                               static_cast<const float*>(lw.attn_k_norm.ptr),
                                                               v_qsa_anc_k_, v_qsa_anc_v_,
                                                               n_kv, hd, static_cast<int>(cfg.rope_dim),
-                                                              d_posids, cfg.rope_freq_base, eps, N, ps);
+                                                              d_posids, rope, eps, N, ps);
             }
             kernels::launch_qsa_q_norm_rope_tree(vb_qfull_, static_cast<const float*>(lw.attn_q_norm.ptr),
                                                    vb_qfp16_, n_head, hd, static_cast<int>(cfg.rope_dim),
-                                                   d_posids, cfg.rope_freq_base, eps, N, ps);
+                                                   d_posids, rope, eps, N, ps);
             if (kv_int8_) {
                 if (tree_index) {
                     kernels::launch_qsa_tree_attn_q8_sparse(
@@ -1410,6 +1411,7 @@ bool UkaEngine::wait_tree_predictions(hipStream_t ps, std::string& err) {
 bool UkaEngine::commit_tree_state(const TreeSpec& spec, int n_keep, int pos0,
                                   hipStream_t ps, std::string& err) {
     const auto& cfg = model_.config();
+    const auto rope = cfg.rope_params();
     const ModelGeometry geometry(cfg);
     const int hc_dim   = geometry.hc_width();
     const int n_layers = static_cast<int>(cfg.block_count);
@@ -1456,7 +1458,7 @@ bool UkaEngine::commit_tree_state(const TreeSpec& spec, int n_keep, int pos0,
                                                               k_cache_q8_[l], k_scale_q8_[l],
                                                               v_cache_q8_[l], v_scale_q8_[l],
                                                               n_kv, hd, static_cast<int>(cfg.rope_dim),
-                                                              d_posids + r, max_seq_, cfg.rope_freq_base, eps, cs);
+                                                              d_posids + r, max_seq_, rope, eps, cs);
                     if (decode_index_enabled_ && lw.has_indexer && idx_k_cache_[l] && v_idx_qk_[l]) {
                         const auto idx_layout = tree_indexer_layout(lw.idx_k_proj.ptr != nullptr,
                                                                     cfg.indexer_head_count, cfg.indexer_key_length,
@@ -1464,14 +1466,14 @@ bool UkaEngine::commit_tree_state(const TreeSpec& spec, int n_keep, int pos0,
                         kernels::launch_qsa_decode_pool_key(
                             v_idx_qk_[l] + tree_indexer_k_offset(idx_layout, size_t(node)),
                             static_cast<const float*>(lw.idx_k_norm.ptr), idx_k_cache_[l],
-                            d_posids + r, static_cast<int>(cfg.rope_dim), cfg.rope_freq_base, eps, cs);
+                            d_posids + r, static_cast<int>(cfg.rope_dim), rope, eps, cs);
                     }
                 } else {
                     kernels::launch_qsa_k_norm_rope_append(v_qsa_rk_[l] + o_kv, v_qsa_rv_[l] + o_kv,
                                                            static_cast<const float*>(lw.attn_k_norm.ptr),
                                                            k_cache_[l], v_cache_[l],
                                                            n_kv, hd, static_cast<int>(cfg.rope_dim),
-                                                           d_posids + r, max_seq_, cfg.rope_freq_base, eps, cs);
+                                                           d_posids + r, max_seq_, rope, eps, cs);
                 }
             }
         } else {

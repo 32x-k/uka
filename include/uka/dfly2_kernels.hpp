@@ -7,6 +7,7 @@
 // K/V rows. The launchers here assume the QSA geometry constraints of the
 // target (hd % 32 == 0, hd <= 256 so each wave32 lane owns <= 8 dims).
 
+#include "uka/rope.hpp"
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include <cstdint>
@@ -27,7 +28,7 @@ void launch_dfly2_qkv_prepare(
     __half*         blk_v,     // [B, n_kv, hd] fp16 out
     const int32_t*  pos,       // [B] absolute row positions (device)
     int B, int n_q, int n_kv, int hd, int n_rot,
-    float freq_base, float eps, hipStream_t stream);
+    RopeParams rope, float eps, hipStream_t stream);
 
 // Gated sparse block attention — device twin of dfly2_qsa_attention_ref:
 // online softmax over the expanded sparse context positions followed by the
@@ -120,7 +121,8 @@ struct Dfly2DevCtx {
 struct Dfly2FwdGeom {
     int hidden, inter, head_dim, n_q, n_kv, block_rows, vocab;
     int rope_dim;
-    float rope_theta, rms_eps;
+    RopeParams rope{10000000.f};
+    float rms_eps;
     uint32_t mask_token_id;
     int causal_block;
     int has_tap_fusion, has_mtp_fusion, has_hidden_correction;

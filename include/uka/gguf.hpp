@@ -1,5 +1,6 @@
 #pragma once
 #include "uka/quant.hpp"
+#include "uka/rope.hpp"
 
 #include <cstdint>
 #include <string>
@@ -39,7 +40,10 @@ struct MmapShard {
     size_t size = 0;
 };
 
-struct Qwen4ExpConfig {
+struct Qwen4ExpConfig : RopeConfig {
+    bool load_rope(const std::unordered_map<std::string, GgufMetaValue>& meta,
+                   const std::string& config_path, std::string& err);
+
     std::string architecture = "qwen4exp";
 
     // GGUF qwen4exp.block_count includes the in-file NextN/MTP tail when
@@ -56,8 +60,6 @@ struct Qwen4ExpConfig {
     uint32_t head_count_kv = 2;
     uint32_t key_length = 256;
     uint32_t value_length = 256;
-    uint32_t rope_dim = 64;
-    float    rope_freq_base = 10000000.0f;
     float    rms_eps = 1e-6f;
     uint32_t full_attention_interval = 4;
 
@@ -133,6 +135,7 @@ struct GgufOpenOptions {
     // SHA256SUMS file in the shard directory. Off by default: verification is
     // a multi-GB sequential read and is therefore an explicit load-time choice.
     bool verify_sha256 = false;
+    std::string rope_config_path{}; // defaults to config.json beside the first shard
 };
 
 class GgufModel {

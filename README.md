@@ -92,6 +92,30 @@ UKA_TREE_EVICT=1 UKA_TREE_EVICT_COMPACT=1 \
 
 Native EXL3 tree replay requires GPU routing on every layer. With `UKA_EXL3_TREE_DEVICE_GROUP=0`, per-token routing (`UKA_EXL3_MOE_PERTOKEN=1`), or `--expert-trace`, tree verification uses direct launches so the CPU can read each layer’s router output.
 
+### Static YaRN for Qwen3.8 Flash Next
+
+UKA reads `qwen4exp.rope.*` from GGUF. Fields in `config.json` beside the
+first shard override the corresponding GGUF values. With `--exl3`, UKA
+looks for that file in the EXL3 directory instead. To use the
+[official long-context settings](https://huggingface.co/Qwen/Qwen3.8-Flash-Next),
+set the following fields in the existing `text_config.rope_parameters` object.
+Keep the existing multimodal fields.
+
+```json
+{
+  "rope_type": "yarn",
+  "rope_theta": 10000000,
+  "partial_rotary_factor": 0.25,
+  "factor": 4.0,
+  "original_max_position_embeddings": 262144
+}
+```
+
+YaRN applies at every position, including short prompts. Changing `--max-seq`
+alone leaves the scaling unchanged. Use `"rope_type": "default"` for native
+RoPE. Qwen4 35B always uses unscaled RoPE. The QSA kernels require 64 rotary
+dimensions. Prefix and disk checkpoints are tied to the effective settings.
+
 ### MIX1 Qwen4-35B-A3B
 
 ```bash

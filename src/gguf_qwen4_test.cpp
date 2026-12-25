@@ -172,6 +172,33 @@ bool sha256_hex(const fs::path& path, std::string& hex) {
     return len == 32;
 }
 
+int test_rope_sources() {
+    const auto dir = fs::current_path() / "rope-shards";
+    fs::create_directories(dir);
+    const auto file = dir / "flash.gguf";
+    std::vector<uint8_t> meta;
+    write_string_kv(meta, "general.architecture", "qwen4exp");
+    write_u32_kv(meta, "qwen4exp.block_count", 48);
+    write_u32_kv(meta, "qwen4exp.embedding_length", 2560);
+    write_u32_kv(meta, "qwen4exp.expert_count", 512);
+    write_string_kv(meta, "qwen4exp.rope.scaling.type", "yarn");
+    write_u32_kv(meta, "qwen4exp.rope.scaling.factor", 4);
+    write_u32_kv(meta, "qwen4exp.rope.scaling.original_context_length", 262144);
+    write_u32_kv(meta, "qwen4exp.rope.scaling.yarn_beta_fast", 16);
+    write_shard(file, {{"probe", uka::TensorType::F32, {32, 1}}}, meta, 8);
+    uka::GgufModel model;
+    std::string err;
+    CHECK(model.open(file.string(), err));
+    CHECK(model.config().yarn && model.config().factor == 4 && model.config().beta_fast == 16);
+    std::ofstream(dir / "config.json") << R"({"text_config":{"rope_parameters":{
+        "rope_type":"default","rope_theta":500000}}})";
+    CHECK(model.open(file.string(), err));
+    CHECK(!model.config().yarn && model.config().rope_freq_base == 500000);
+    model.close();
+    fs::remove_all(dir);
+    return 0;
+}
+
 int test_split_gguf() {
     const fs::path dir = fs::current_path() / "qwen4-test-shards";
     fs::create_directories(dir);
@@ -516,6 +543,7 @@ int test_router() {
 } // namespace
 
 int main() {
+    if (int rc = test_rope_sources()) return rc;
     if (int rc = test_split_gguf()) return rc;
     if (int rc = test_embedded_mtp_audit()) return rc;
     if (int rc = test_output_head()) return rc;

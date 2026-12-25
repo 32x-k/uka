@@ -1,6 +1,7 @@
 #include "uka/glimmer_chat.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <charconv>
@@ -253,10 +254,9 @@ std::string parameter_value_to_json(std::string_view raw) {
 }
 
 std::string make_call_id(size_t index) {
-    static uint32_t counter = 0;
-    ++counter;
+    static std::atomic<uint32_t> counter{0};
     char buffer[64];
-    std::snprintf(buffer, sizeof(buffer), "call_%zu_%08x", index, counter * 2654435761u);
+    std::snprintf(buffer, sizeof(buffer), "call_%zu_%08x", index, ++counter * 2654435761u);
     return std::string(buffer);
 }
 
@@ -265,8 +265,8 @@ void parse_atem_calls(std::string_view body, std::string_view fallback_name,
     size_t pos = 0;
     while ((pos = body.find("<atem:function_calls>", pos)) != std::string_view::npos) {
         const size_t block_end = body.find("</atem:function_calls>", pos);
-        const size_t block_limit =
-            block_end == std::string_view::npos ? body.size() : block_end;
+        if (block_end == std::string_view::npos) return;
+        const size_t block_limit = block_end;
         size_t invoke = pos + std::strlen("<atem:function_calls>");
         while (invoke < block_limit &&
                (invoke = body.find("<atem:invoke", invoke)) != std::string_view::npos &&
@@ -278,7 +278,7 @@ void parse_atem_calls(std::string_view body, std::string_view fallback_name,
             if (name.empty()) name = std::string(fallback_name);
             size_t invoke_end = body.find("</atem:invoke>", tag_end);
             if (invoke_end == std::string_view::npos || invoke_end > block_limit) {
-                invoke_end = block_limit;
+                return;
             }
             const std::string_view invoke_body =
                 body.substr(tag_end + 1, invoke_end - (tag_end + 1));
@@ -288,13 +288,13 @@ void parse_atem_calls(std::string_view body, std::string_view fallback_name,
             while ((param = invoke_body.find("<atem:parameter", param)) !=
                    std::string_view::npos) {
                 const size_t param_tag_end = invoke_body.find('>', param);
-                if (param_tag_end == std::string_view::npos) break;
+                if (param_tag_end == std::string_view::npos) return;
                 const std::string_view param_tag =
                     invoke_body.substr(param, param_tag_end - param + 1);
                 const std::string param_name = extract_attr(param_tag, "name");
                 const size_t param_close =
                     invoke_body.find("</atem:parameter>", param_tag_end);
-                if (param_close == std::string_view::npos) break;
+                if (param_close == std::string_view::npos || param_name.empty()) return;
                 const std::string_view param_value =
                     invoke_body.substr(param_tag_end + 1,
                                        param_close - (param_tag_end + 1));
@@ -307,94 +307,14 @@ void parse_atem_calls(std::string_view body, std::string_view fallback_name,
             }
             args += "}";
             GlimmerToolCall call;
-            call.id = make_call_id(calls.size());
+
             call.name = name;
             call.arguments = args;
             calls.push_back(std::move(call));
             invoke = invoke_end + std::strlen("</atem:invoke>");
         }
-        pos = block_end == std::string_view::npos
-                  ? body.size()
-                  : block_end + std::strlen("</atem:function_calls>");
+        pos = block_end + std::strlen("</atem:function_calls>");
     }
-}
-
-std::string strip_special_tokens(std::string_view raw) {
-    std::string out;
-    out.reserve(raw.size());
-    size_t i = 0;
-    while (i < raw.size()) {
-        if (raw[i] == '<' && i + 1 < raw.size() && raw[i + 1] == '|') {
-            const size_t end = raw.find("|>", i + 2);
-            if (end != std::string_view::npos) {
-                i = end + 2;
-                continue;
-            }
-        }
-        out.push_back(raw[i]);
-        ++i;
-    }
-    return out;
-}
-
-void parse_segment(std::string_view segment, bool end_of_turn, std::string_view fallback_name,
-                   GlimmerAssistantOutput& out) {
-    std::string body(segment);
-    if (body.rfind(kStart, 0) == 0) body.erase(0, kStart.size());
-    const size_t first = body.find_first_not_of(' ');
-    if (first == std::string::npos) return;
-    body.erase(0, first);
-    if (body.rfind("assistant", 0) == 0) {
-        body.erase(0, std::strlen("assistant"));
-        const size_t after = body.find_first_not_of(' ');
-        body.erase(0, after == std::string::npos ? body.size() : after);
-    }
-
-    std::string recipient;
-    if (body.rfind("to=", 0) == 0) {
-        const size_t marker = body.find(kMessage, 3);
-        if (marker != std::string::npos) {
-            recipient = body.substr(3, marker - 3);
-            const size_t spaces = recipient.find_last_not_of(' ');
-            if (spaces != std::string::npos) recipient.erase(spaces + 1);
-            body.erase(0, marker + kMessage.size());
-        }
-    }
-
-    if (recipient == "self") {
-        out.reasoning += body;
-        return;
-    }
-    if (recipient == "commentary") {
-        out.content += body;
-        return;
-    }
-    if (recipient == "user") {
-        out.content += body;
-        out.end_of_turn = end_of_turn;
-        return;
-    }
-
-    const size_t atem = body.find("<atem:function_calls>");
-    if (atem != std::string::npos) {
-        if (atem > 0) out.content += body.substr(0, atem);
-        parse_atem_calls(std::string_view(body).substr(atem),
-                         recipient.empty() ? fallback_name : std::string_view(recipient),
-                         out.tool_calls);
-        out.end_of_turn = end_of_turn;
-        return;
-    }
-
-    if (recipient.empty()) {
-        out.content += body;
-        out.end_of_turn = end_of_turn;
-        return;
-    }
-
-    // A recipient that is not a known role and has no atem block is still a
-    // tool-ish message; keep the text so nothing is silently dropped.
-    out.content += body;
-    out.end_of_turn = end_of_turn;
 }
 
 } // namespace
@@ -541,6 +461,7 @@ std::string glimmer_render_chat(const std::vector<GlimmerChatMessage>& messages,
     if (!current_date.empty()) parts.push_back("Current date: " + current_date + ".");
     if (!instructions.empty()) parts.push_back(instructions);
     if (!tools.empty()) parts.push_back(trim_copy(render_tool_defs(tools)));
+    if (!options.tool_instruction.empty()) parts.push_back(escape_text(options.tool_instruction));
     std::string lowered = instructions;
     for (char& ch : lowered) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     if (lowered.find("reasoning strength:") == std::string::npos) {
@@ -592,11 +513,34 @@ std::string glimmer_render_chat(const std::vector<GlimmerChatMessage>& messages,
             out += "\n</tool_output>";
             out += kEot;
         } else if (role == "assistant") {
+            if (!message.events.empty()) {
+                for (const auto& event : message.events) {
+                    out += kStart;
+                    out += "assistant to=";
+                    if (event.call_index != std::string::npos) {
+                        const auto& call = message.tool_calls.at(event.call_index);
+                        out += escape_header(call.name);
+                        out += kMessage;
+                        out += render_atem(call);
+                    } else {
+                        out += escape_header(event.recipient);
+                        out += kMessage;
+                        out += escape_text(event.content);
+                    }
+                    out += event.end_turn ? kEot : kEom;
+                }
+                continue;
+            }
             if (!message.reasoning_content.empty()) {
                 out += kStart;
                 out += "assistant to=self";
                 out += kMessage;
                 out += escape_text(message.reasoning_content);
+                out += kEom;
+            }
+            if (!message.commentary.empty()) {
+                out += "<|start|>assistant to=commentary<|message|>";
+                out += escape_text(message.commentary);
                 out += kEom;
             }
             const std::string body = escape_text(message.content);
@@ -618,12 +562,12 @@ std::string glimmer_render_chat(const std::vector<GlimmerChatMessage>& messages,
                     out += (call + 1 == message.tool_calls.size()) ? end_token
                                                                   : std::string(kEom);
                 }
-            } else if (!body.empty() || message.reasoning_content.empty()) {
+            } else if (!body.empty() || (message.reasoning_content.empty() && message.commentary.empty())) {
                 out += kStart;
-                out += "assistant to=user";
+                out += "assistant to=" + (message.recipient.empty() ? "user" : escape_header(message.recipient));
                 out += kMessage;
                 out += body;
-                out += kEot;
+                out += message.recipient.empty() || message.recipient == "user" ? kEot : kEom;
             }
         }
     }
@@ -634,46 +578,186 @@ std::string glimmer_render_chat(const std::vector<GlimmerChatMessage>& messages,
     return out;
 }
 
+std::string glimmer_events_json(const std::vector<GlimmerEvent>& events) {
+    std::string json = "[";
+    for (const auto& event : events) {
+        if (json.size() > 1) json += ",";
+        json += "{\"recipient\":" + glimmer_json_escape(event.recipient);
+        if (event.call_index == std::string::npos)
+            json += ",\"content\":" + glimmer_json_escape(event.content);
+        else json += ",\"tool_call_index\":" + std::to_string(event.call_index);
+        json += event.end_turn ? ",\"end_turn\":true}" : ",\"end_turn\":false}";
+    }
+    return json + "]";
+}
+
+bool glimmer_read_events(const JsonValue& message, GlimmerChatMessage& out, std::string& error) {
+    auto events = message.find("events");
+    if (!events) return true;
+    error = "invalid assistant events or tool call order";
+    if (!events->is_array() || events->array.empty() || out.role != "assistant") return false;
+    size_t next = 0;
+    std::vector<GlimmerEvent> validated;
+    for (const auto& item : events->array) {
+        auto recipient = item.find("recipient"), end = item.find("end_turn");
+        auto text = item.find("content"), index = item.find("tool_call_index");
+        if (!recipient || !recipient->is_string() || !end || !end->is_bool() ||
+            (end->boolean && &item != &events->array.back())) return false;
+        auto& event = validated.emplace_back();
+        event.recipient = recipient->string;
+        event.end_turn = end->boolean;
+        if (event.recipient == "tool") {
+            if (!index || !index->is_integer || index->integer != static_cast<int64_t>(next) ||
+                next >= out.tool_calls.size() || text) return false;
+            event.call_index = next++;
+        } else {
+            if (!text || !text->is_string() || index || (event.recipient != "self" &&
+                event.recipient != "commentary" && event.recipient != "user")) return false;
+            event.content = text->string;
+        }
+    }
+    if (next != out.tool_calls.size()) return false;
+    out.events = std::move(validated);
+    error.clear();
+    return true;
+}
+
+GlimmerParser::GlimmerParser(ToolPolicy tools, std::vector<std::string> markers, std::string name)
+    : policy(std::move(tools)), stops(std::move(markers)), fallback(std::move(name)) {}
+
+void GlimmerParser::segment(std::string_view text, bool complete, bool end_turn) {
+    if (recipient.empty()) {
+        auto header = text;
+        for (auto prefix : {kStart, std::string_view("assistant"), std::string_view("to=")}) {
+            while (header.starts_with(' ')) header.remove_prefix(1);
+            if (!complete && prefix.starts_with(header)) return;
+            if (!header.starts_with(prefix)) continue;
+            header.remove_prefix(prefix.size());
+            if (prefix == "to=") {
+                const auto pos = header.find(kMessage);
+                if (pos == std::string_view::npos) {
+                    if (!complete) return;
+                    header = text;
+                    break;
+                }
+                recipient = trim_copy(header.substr(0, pos));
+                header.remove_prefix(pos + kMessage.size());
+            }
+        }
+        if (recipient.empty()) {
+            if (header.empty()) return;
+            constexpr std::string_view atem = "<atem:function_calls>";
+            if (!complete && atem.starts_with(header)) return;
+            recipient = header.starts_with(atem) ? "tool" : "user";
+        }
+        text = header;
+    }
+
+    if (recipient != "user" && recipient != "self" && recipient != "commentary") {
+        if (!complete) {
+            pending.erase(0, pending.size() - text.size());
+            return;
+        }
+        std::vector<GlimmerToolCall> calls;
+        parse_atem_calls(text, recipient == "tool" ? fallback : recipient, calls);
+        for (auto& call : calls) {
+            if (call.name.empty() || !policy.accepts(call.name, result.tool_calls.size())) continue;
+            call.id = make_call_id(result.tool_calls.size());
+            result.events.push_back({"tool", {}, result.tool_calls.size(), false});
+            result.tool_calls.push_back(std::move(call));
+        }
+    } else {
+        if (!started) {
+            result.events.push_back({recipient, {}, std::string::npos, false});
+            started = true;
+        }
+        auto& event = result.events.back();
+        auto& aggregate = recipient == "self" ? result.reasoning :
+                          recipient == "commentary" ? result.commentary : result.content;
+        size_t visible = text.size();
+        if (recipient == "user") {
+            auto boundary = reasoning::stop_boundary(text, 0, stops);
+            if (!complete || boundary.stopped) visible = boundary.visible;
+            result.stop_hit = boundary.stopped;
+        }
+        std::string chunk(text.substr(0, visible));
+        chunk.resize(utf8_complete_prefix_len(chunk));
+        event.content += chunk;
+        aggregate += chunk;
+        if (!complete) pending.erase(0, pending.size() - text.size() + chunk.size());
+    }
+    if (end_turn && !result.events.empty()) result.events.back().end_turn = true;
+}
+
+void GlimmerParser::feed(std::string_view piece, bool final) {
+    if (result.end_of_turn || result.stop_hit) return;
+    pending += piece;
+    while (!pending.empty()) {
+        size_t pos = std::string::npos;
+        std::string_view marker;
+        size_t hold = 0;
+        for (auto token : {kEom, kEot, std::string_view("<|end_of_text|>")}) {
+            if (auto at = pending.find(token); at < pos) {
+                pos = at;
+                marker = token;
+            }
+            if (!final) {
+                for (size_t n = 1; n < token.size() && n <= pending.size(); ++n)
+                    if (pending.ends_with(token.substr(0, n))) hold = std::max(hold, n);
+            }
+        }
+        if (pos == std::string::npos) {
+            // Keep a possible split terminator out of the visible text.
+            auto suffix = pending.substr(pending.size() - hold);
+            pending.resize(pending.size() - hold);
+            segment(pending, final, false);
+            if (final) pending.clear();
+            pending += suffix;
+            return;
+        }
+        result.end_of_turn = marker != kEom;
+        segment(std::string_view(pending).substr(0, pos), true, result.end_of_turn);
+        pending.erase(0, pos + marker.size());
+        recipient.clear();
+        started = false;
+        if (result.end_of_turn || result.stop_hit) return;
+    }
+}
+
 GlimmerAssistantOutput glimmer_parse_assistant(std::string_view raw,
                                                std::string_view fallback_tool_name) {
-    // <|end_of_text|> is the canonical EOS; treat it exactly like <|eot|> so it
-    // cannot leak into the visible content.
-    std::string normalized(raw);
-    for (size_t at = normalized.find("<|end_of_text|>"); at != std::string::npos;
-         at = normalized.find("<|end_of_text|>", at)) {
-        normalized.replace(at, std::strlen("<|end_of_text|>"), kEot);
-    }
-    raw = normalized;
-    GlimmerAssistantOutput out;
-    size_t pos = 0;
-    while (pos < raw.size()) {
-        const size_t eom = raw.find(kEom, pos);
-        const size_t eot = raw.find(kEot, pos);
-        size_t end = std::string_view::npos;
-        bool is_eot = false;
-        if (eom != std::string_view::npos && eot != std::string_view::npos) {
-            if (eom < eot) {
-                end = eom;
-            } else {
-                end = eot;
-                is_eot = true;
+    GlimmerParser parser({}, {}, std::string(fallback_tool_name));
+    parser.feed(raw, true);
+    return parser.output();
+}
+
+std::vector<std::string> GlimmerStreamCursor::drain(const GlimmerAssistantOutput& output) {
+    std::vector<std::string> deltas;
+    while (index < output.events.size()) {
+        const auto& event = output.events[index];
+        auto delta = "{\"event_index\":" + std::to_string(index) +
+                     ",\"recipient\":" + glimmer_json_escape(event.recipient);
+        if (event.call_index != std::string::npos) {
+            const auto& call = output.tool_calls[event.call_index];
+            delta += ",\"tool_calls\":[{\"index\":" + std::to_string(event.call_index) +
+                     ",\"id\":" + glimmer_json_escape(call.id) +
+                     ",\"type\":\"function\",\"function\":{\"name\":" + glimmer_json_escape(call.name) +
+                     ",\"arguments\":" + glimmer_json_escape(call.arguments) + "}}]}";
+            deltas.push_back(std::move(delta));
+        } else {
+            if (event.content.size() > offset) {
+                delta += event.recipient == "self" ? ",\"reasoning_content\":" :
+                         event.recipient == "commentary" ? ",\"commentary\":" : ",\"content\":";
+                delta += glimmer_json_escape(std::string_view(event.content).substr(offset)) + "}";
+                deltas.push_back(std::move(delta));
+                offset = event.content.size();
             }
-        } else if (eom != std::string_view::npos) {
-            end = eom;
-        } else if (eot != std::string_view::npos) {
-            end = eot;
-            is_eot = true;
+            if (index + 1 == output.events.size()) break;
         }
-        const std::string_view segment =
-            end == std::string_view::npos ? raw.substr(pos) : raw.substr(pos, end - pos);
-        parse_segment(segment, is_eot, fallback_tool_name, out);
-        if (is_eot || end == std::string_view::npos) break;
-        pos = end + kEom.size();
+        ++index;
+        offset = 0;
     }
-    if (out.content.empty() && out.reasoning.empty() && out.tool_calls.empty()) {
-        out.content = trim_copy(strip_special_tokens(raw));
-    }
-    return out;
+    return deltas;
 }
 
 } // namespace uka::glimmer

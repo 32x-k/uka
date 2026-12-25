@@ -1,3 +1,4 @@
+#include "uka/structured_output.hpp"
 #pragma once
 #include "uka/sampling_options.hpp"
 #include "tekken.hpp"
@@ -114,14 +115,17 @@ inline string quote(const string &s) {
 }
 struct Request {
   Json root;
+  uka::ToolPolicy policy;
   uka::SamplingParams sampling;
+  std::unique_ptr<uka::structured::Grammar> grammar;
   std::vector<int> ids{Tekken::bos};
   int count;
   bool stream;
   bool include_usage = false;
   std::vector<string> stops;
   string model;
-  Request(const Tekken &t, const string &body, int limit,
+  template<class Tokenizer>
+  Request(const Tokenizer &t, const string &body, int limit,
           uka::SamplingParams defaults = {})
       : root(document(body)), sampling(defaults) {
     require(uka::sampling::read_json(root, sampling));
@@ -153,25 +157,37 @@ struct Request {
     uka::reasoning::Options options;
     string error;
     require(uka::reasoning::parse(root, options, error));
+    if (!policy.parse(root, error)) throw std::invalid_argument(error);
+    auto instruction = policy.instruction();
+    if (!instruction.empty() && str(messages.front(), "role") != "system")
+      section(17, instruction);
+    require(uka::structured::parse(root, grammar, error, body));
+    if (grammar) {
+      grammar->bind(262144, Tekken::eos, [&](int id) {
+        return id < 1000 ? std::string_view{} : t.piece(id);
+      });
+      sampling.grammar = grammar.get();
+    }
     bool first_user = true;
     for (auto &m : messages) {
       auto role = str(m, "role");
       if (role == "system")
-        section(17, str(m, "content"));
+        section(17, str(m, "content") + (&m == &messages.front() && !instruction.empty()
+                                            ? "\n\n" + instruction : ""));
       else if (role == "user") {
-        if (first_user && root.get("tools")) {
-          auto &list = field(root, "tools", Json::Array);
+        if (first_user && policy.tools()) {
+          // V15 inherits the V13 wire format. Function.strict is API-only.
+          const auto &list = *policy.tools();
           string schemas;
           for (auto &tool : list.arr) {
-            auto &fn = field(tool, "function");
-            require(str(tool, "type") == "function" && !str(fn, "name").empty());
+            auto &fn = uka::ToolPolicy::function(tool);
             if (!schemas.empty()) schemas += ", ";
             schemas += "{\"type\": \"function\", \"function\": {\"name\": " +
                        quote(str(fn, "name")) + ", \"description\": " +
                        quote(fn.get("description") ? str(fn, "description") : "") +
-                       ", \"parameters\": " + uka::json_template_python(field(fn, "parameters")) + "}}";
+                       ", \"parameters\": " + (fn.get("parameters") ? uka::json_template_python(*fn.get("parameters")) : "{}") + "}}";
           }
-          if (!schemas.empty()) section(5, "[" + schemas + "]");
+          if (!schemas.empty()) section(Tekken::tools, "[" + schemas + "]");
         }
         if (first_user) t.settings(ids, options);
         first_user = false;
@@ -181,12 +197,15 @@ struct Request {
         if (!thought.empty()) section(34, thought);
         if (auto c = m.get("content"); c && c->type == Json::String)
           text(c->sval);
-        if (m.get("tool_calls")) {
+        if (auto calls = m.get("tool_calls"); calls && calls->type != Json::Null) {
           for (auto &call : field(m, "tool_calls", Json::Array).arr) {
             auto &fn = field(call, "function");
-            ids.push_back(9);
+            auto id = call.get("id");
+            if (!id || id->sval.empty() || id->sval == "null")
+              throw std::invalid_argument("Nano requires a tool call id");
+            ids.push_back(Tekken::call);
             text(str(fn, "name"));
-            ids.push_back(32);
+            ids.push_back(Tekken::args);
             auto args = fn.get("arguments");
             require(args && (args->type == Json::Object || args->type == Json::String));
             text(uka::json_template_python(args->type == Json::String ? document(args->sval) : *args));
@@ -194,8 +213,16 @@ struct Request {
         }
         ids.push_back(Tekken::eos);
       } else if (role == "tool") {
-        require(!str(m, "tool_call_id").empty());
-        section(7, str(m, "content"));
+        if (!m.get("tool_call_id") || m.get("tool_call_id")->sval.empty())
+          throw std::invalid_argument("Nano requires tool_call_id for tool results");
+        ids.push_back(Tekken::results);
+        if (auto body = m.get("content"); body && body->type == Json::Array) {
+          for (const auto &chunk : body->arr) {
+            require(str(chunk, "type") == "text");
+            text(str(chunk, "text"));
+          }
+        } else text(str(m, "content"));
+        ids.push_back(Tekken::results + 1);
       } else
         require(false);
     }
@@ -299,13 +326,16 @@ void complete(int fd, const Request &r, const Tekken &t, Engine &engine) {
   // produces the same ordered stream a Plain step would have produced.
   std::vector<int> toks{engine.prefill_prompt(r.ids, false)};
   size_t next = 0;
-  uka::ChatMarkupParser parser(r.root.get("tools"));
+  uka::ChatMarkupParser parser(r.policy.tools());
+  size_t accepted = 0;
   string content, reasoning, calls, pending, raw;
   bool tool = false, stop_hit = false;
   auto flush = [&](size_t limit, std::vector<uka::ChatOutputEvent> &events) {
     auto chunk = pending.substr(0, limit);
     chunk.resize(uka::utf8_complete_prefix_len(chunk));
-    parser.feed(chunk, events);
+    if (r.grammar) {
+      if (!chunk.empty()) events.push_back({uka::ChatOutputEvent::Content, chunk, {}});
+    } else parser.feed(chunk, events);
     pending.erase(0, chunk.size());
   };
   for (; !stopping;) {
@@ -335,7 +365,7 @@ void complete(int fd, const Request &r, const Tekken &t, Engine &engine) {
       // starts a tool call (id 9, which is a marker and not text) or is text.
       ++next;
       ++used;
-      if (id == 9) {
+      if (id == Tekken::call) {
         if (!pending.empty()) flush(pending.size(), events);
         if (tool)
           parser.feed(tool_markup(raw), events);
@@ -362,7 +392,8 @@ void complete(int fd, const Request &r, const Tekken &t, Engine &engine) {
     for (auto &e : events) {
       string field;
       if (e.type == uka::ChatOutputEvent::ToolCall) {
-        auto i = std::to_string(e.tool.index);
+        if (!r.policy.accepts(e.tool.name, accepted)) continue;
+        auto i = std::to_string(accepted++);
         string call = "\"id\":\"call_" + std::to_string(seq) + "_" + i +
                       "\",\"type\":\"function\",\"function\":{\"name\":" +
                       quote(e.tool.name) +
@@ -396,6 +427,12 @@ void complete(int fd, const Request &r, const Tekken &t, Engine &engine) {
                 << engine.accepted << "/" << engine.proposed
                 << " depth=" << engine.chosen_depth() << " "
                 << engine.depth_status() << std::endl;
+  }
+  if (r.policy.required && !accepted) {
+    string error = R"({"error":{"message":"model did not produce the required tool call"}})";
+    if (r.stream) send_str(fd, "data: " + error + "\n\ndata: [DONE]\n\n");
+    else send_http_json(fd, 500, "Internal Server Error", error);
+    return;
   }
   auto finish = quote(!calls.empty()    ? "tool_calls"
                       : !stop_hit && used == r.count ? "length"
@@ -473,10 +510,11 @@ template <class Engine> int serve(Engine &engine, const Tekken &t, int port,
     std::unique_ptr<Request> request;
     try {
       request = std::make_unique<Request>(t, req.body, engine.limit, defaults);
-    } catch (const std::invalid_argument &) {
+    } catch (const std::invalid_argument &ex) {
       send_http_json(
           client.fd, 400, "Bad Request",
-          R"({"error":{"message":"invalid chat request or context limit exceeded"}})");
+          "{\"error\":{\"message\":" + quote(string(ex.what()) == "invalid Nano tensor"
+                  ? "invalid chat request or context limit exceeded" : ex.what()) + "}}");
       continue;
     }
     complete(client.fd, *request, t, engine);

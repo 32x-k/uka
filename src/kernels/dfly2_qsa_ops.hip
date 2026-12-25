@@ -30,7 +30,7 @@ __device__ __forceinline__ void dfly2_norm_rope_head(
     const float* __restrict__ gamma,
     float* __restrict__ s_row,
     __half* __restrict__ out_fp16,
-    int hd, int n_rot, int pos, float freq_base, float eps, int lane) {
+    int hd, int n_rot, int pos, RopeParams rope, float eps, int lane) {
     float vals[8];
     const int vec = hd >> 5;
     float sq = 0.0f;
@@ -50,10 +50,8 @@ __device__ __forceinline__ void dfly2_norm_rope_head(
     __syncwarp();
     const int half = n_rot >> 1;
     if (lane < half) {
-        const float inv_freq = powf(freq_base, -2.0f * float(lane) / float(n_rot));
-        const float ang = float(pos) * inv_freq;
         float s, c;
-        sincosf(ang, &s, &c);
+        rope.sincos(pos, lane, n_rot, s, c);
         const float x0 = s_row[lane], x1 = s_row[lane + half];
         s_row[lane]        = x0 * c - x1 * s;
         s_row[lane + half] = x0 * s + x1 * c;
@@ -79,7 +77,7 @@ __global__ void dfly2_qkv_prepare_kernel(
     __half* __restrict__ blk_v,
     const int32_t* __restrict__ pos,
     int n_q, int n_kv, int hd, int n_rot,
-    float freq_base, float eps) {
+    RopeParams rope, float eps) {
     __shared__ float s_row[256];
     const int r    = blockIdx.x;
     const int h    = blockIdx.y;
@@ -88,7 +86,7 @@ __global__ void dfly2_qkv_prepare_kernel(
     if (h < n_q) {
         const float* in = q_full + (size_t(r) * n_q + h) * (2 * hd);
         __half* out = q_gated + (size_t(r) * n_q + h) * (2 * hd);
-        dfly2_norm_rope_head(in, q_norm, s_row, out, hd, n_rot, p, freq_base, eps, lane);
+        dfly2_norm_rope_head(in, q_norm, s_row, out, hd, n_rot, p, rope, eps, lane);
         const int vec = hd >> 5;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -101,7 +99,7 @@ __global__ void dfly2_qkv_prepare_kernel(
         const float* vin = v_raw + (size_t(r) * n_kv + kvh) * hd;
         __half* kout = blk_k + (size_t(r) * n_kv + kvh) * hd;
         __half* vout = blk_v + (size_t(r) * n_kv + kvh) * hd;
-        dfly2_norm_rope_head(kin, k_norm, s_row, kout, hd, n_rot, p, freq_base, eps, lane);
+        dfly2_norm_rope_head(kin, k_norm, s_row, kout, hd, n_rot, p, rope, eps, lane);
         const int vec = hd >> 5;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -390,7 +388,7 @@ bool launch_dfly2_student_forward(const Dfly2DevWeights& w,
         }
         launch_dfly2_qkv_prepare(s.qf, s.kr, s.vr, L.q_norm, L.k_norm,
                                  s.q_gated, s.blk_k, s.blk_v, s.pos_dev,
-                                 B, n_q, n_kv, hd, g.rope_dim, g.rope_theta,
+                                 B, n_q, n_kv, hd, g.rope_dim, g.rope,
                                  g.rms_eps, stream);
         launch_dfly2_qsa_attn(s.q_gated, s.blk_k, s.blk_v, C.k, C.v,
                               C.pos, C.n_pos, C.len, s.attn,
@@ -446,11 +444,11 @@ void launch_dfly2_qkv_prepare(
     const float* q_norm, const float* k_norm,
     __half* q_gated, __half* blk_k, __half* blk_v,
     const int32_t* pos, int B, int n_q, int n_kv, int hd, int n_rot,
-    float freq_base, float eps, hipStream_t stream) {
+    RopeParams rope, float eps, hipStream_t stream) {
     hipLaunchKernelGGL(dfly2_qkv_prepare_kernel, dim3(B, n_q + n_kv), dim3(32),
                        0, stream, q_full, k_raw, v_raw, q_norm, k_norm,
                        q_gated, blk_k, blk_v, pos, n_q, n_kv, hd, n_rot,
-                       freq_base, eps);
+                       rope, eps);
 }
 
 void launch_dfly2_qsa_attn(

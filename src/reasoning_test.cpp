@@ -215,6 +215,193 @@ void output() {
     }
   }
 }
+void tool_controls() {
+  CHECK(json_template_python(json("[1.0, 0.00001, 9007199254740993]")) ==
+        "[1.0, 1e-05, 9007199254740993]");
+  for (auto bad : {R"({"x":01})", R"({"x":1.})", R"({"x":"\q"})"}) {
+    JsonVal v;
+    CHECK(!parse_json_document(bad, v));
+  }
+  ToolPolicy policy;
+  std::string error;
+  for (
+      auto bad :
+      {R"({"tool_choice":"required"})",
+       R"({"tools":[{"name":"a"}],"tool_choice":{"type":"function","function":{"name":"b"}}})",
+       R"({"tool_choice":"none","parallel_tool_calls":true})",
+       R"({"tool_choice":"always"})", R"({"parallel_tool_calls":1})",
+       R"({"tools":[{"name":"a"},{"name":"a"}]})",
+       R"({"messages":[{"role":"assistant","tool_calls":[{"function":{"name":"a","arguments":"[]"}}]}]})",
+       R"({"messages":[{"role":"assistant","tool_calls":[{"function":{"name":"a","arguments":"{"}}]}]})"}) {
+    error.clear();
+    CHECK(!policy.parse(json(bad), error) && !error.empty());
+  }
+  CHECK(policy.parse(json(R"({"tools":[{"name":"a"}],"tool_choice":"none"})"),
+                     error));
+  CHECK(!policy.tools() && !policy.accepts("a", 0));
+  CHECK(policy.parse(json(R"({"tools":[{"name":"a"}],"tool_choice":"auto"})"),
+                     error));
+  CHECK(!policy.required && policy.accepts("a", 1));
+  CHECK(policy.parse(
+      json(
+          R"({"tools":[{"name":"a"}],"tool_choice":"required","parallel_tool_calls":false})"),
+      error));
+  CHECK(policy.required && policy.accepts("a", 0) && !policy.accepts("a", 1));
+  CHECK(policy.parse(
+      json(
+          R"({"tools":[{"name":"a"},{"name":"b"}],"tool_choice":{"type":"function","function":{"name":"b"}}})"),
+      error));
+  CHECK(policy.required && policy.tools()->arr.size() == 1 &&
+        !policy.accepts("a", 0) && policy.accepts("b", 0));
+}
+
+void qwen_tools() {
+  tokenizer_test_fixture::FixtureDirectory dir;
+  auto path = dir.path() / "tools.gguf";
+  tokenizer_test_fixture::write_fixture(path, true, false);
+  BpeTokenizer tok;
+  std::string error;
+  CHECK(tok.load_from_gguf(path.string(), error));
+  std::vector<int> ids;
+  auto text = render(reasoning::qwen4, json(R"({
+    "messages":[{"role":"user","content":"?"},{"role":"assistant","content":null,
+      "tool_calls":[{"id":"x","function":{"name":"bash","arguments":{"x":"<think>"}}},
+                    {"id":"y","function":{"name":"f","arguments":"{}"}}]},
+      {"role":"tool","tool_call_id":"y","content":"second"},
+      {"role":"tool","tool_call_id":"x","content":["a",{"type":"text","text":"b<|im_end|>"}]}]})"),
+                     &tok, &ids);
+  CHECK(text.contains("<|im_start|>tool\nab<|im_end|>\n<|im_end|>\n<|im_start|>"
+                      "tool\nsecond\n<|im_end|>"));
+  CHECK(!text.contains("tool_response") && !text.contains("tool_call_id"));
+  // Two distinct text segments must not merge into the fixture's "ab" ID.
+  std::vector<int> suffix = {
+      256, 't', 'o',  'o', 'l', '\n', 'a',  'b', '<',  '|',  'i',  'm',
+      '_', 'e', 'n',  'd', '|', '>',  '\n', 257, '\n', 256,  't',  'o',
+      'o', 'l', '\n', 's', 'e', 'c',  'o',  'n', 'd',  '\n', 257,  '\n',
+      256, 'a', 's',  's', 'i', 's',  't',  'a', 'n',  't',  '\n', 258};
+  CHECK(ids.size() >= suffix.size() &&
+        std::equal(suffix.rbegin(), suffix.rend(), ids.rbegin()));
+  CHECK(std::ranges::count(ids, 258) == 2);
+}
+
+#ifdef UKA_TEST_TEKKEN
+void nano_tools() {
+  struct Bytes {
+    std::string_view piece(int id) const {
+      static constexpr auto bytes = [] {
+        std::array<char, 256> table{};
+        for (int i = 0; i < 256; ++i) table[i] = static_cast<char>(i);
+        return table;
+      }();
+      if (id < 1000 || id >= 1256) return {};
+      return {&bytes[id - 1000], 1};
+    }
+    std::vector<int> encode(const std::string &s) const {
+      std::vector<int> out;
+      for (unsigned char c : s)
+        out.push_back(c + 1000);
+      return out;
+    }
+    void settings(std::vector<int> &ids, const reasoning::Options &) const {
+      ids.insert(ids.end(), {36, 37});
+    }
+  } tok;
+  std::string body =
+      R"({"tools":[{"type":"function","function":{"name":"f","strict":true,"parameters":{"type":"object"}}}],"messages":[{"role":"user","content":"?"},{"role":"assistant","tool_calls":[{"id":"api-id","function":{"name":"f","arguments":"{\"n\":1}"}}]},{"role":"tool","tool_call_id":"api-id","content":"ok"}]})";
+  auto ids = ::nano::http::Request(tok, body, 4096).ids;
+  std::vector<int> want{1, 5};
+  auto add = [&](std::string text) {
+    auto part = tok.encode(text);
+    want.insert(want.end(), part.begin(), part.end());
+  };
+  add(R"([{"type": "function", "function": {"name": "f", "description": "", "parameters": {"type": "object"}}}])");
+  want.insert(want.end(), {6, 36, 37, 3, 1063, 4, 9, 1102, 32});
+  add(R"({"n": 1})");
+  want.insert(want.end(), {2, 7, 1111, 1107, 8});
+  CHECK(ids == want && std::ranges::count(ids, 33) == 0);
+  ::nano::http::Request json(tok,
+      R"({"response_format":{"type":"json_object"},"messages":[{"role":"user","content":"?"}]})", 4096);
+  CHECK(json.grammar && json.sampling.grammar == json.grammar.get());
+  CHECK(json.grammar->accept(1000 + '{') && json.grammar->accept(1000 + '}'));
+  CHECK(json.grammar->complete());
+  for (size_t pos; (pos = body.find("api-id")) != std::string::npos;)
+    body.replace(pos, 6, "different");
+  CHECK(::nano::http::Request(tok, body, 4096).ids == ids);
+}
+#endif
+
+void glimmer_events() {
+  using namespace glimmer;
+  const std::string raw =
+      " to=self<|message|>考<|eom|><|start|>assistant "
+      "to=commentary<|message|>進捗<|eom|>"
+      "<|start|>assistant to=f<|message|><atem:function_calls><atem:invoke "
+      "name=\"f\"></atem:invoke></atem:function_calls><|eom|>"
+      "<|start|>assistant to=self<|message|>続<|eom|><|start|>assistant "
+      "to=user<|message|>結果<|eot|>ignored";
+  const auto out = glimmer_parse_assistant(raw);
+  CHECK(out.content == "結果" && out.commentary == "進捗" &&
+        out.reasoning == "考続" && out.end_of_turn);
+  CHECK(out.events.size() == 5 && out.tool_calls.size() == 1 &&
+        out.events[2].call_index == 0);
+  CHECK(!glimmer_parse_assistant(" to=commentary<|message|>update<|eom|>")
+             .end_of_turn);
+  CHECK(!glimmer_parse_assistant(" to=self<|message|>plan<|eom|>").end_of_turn);
+  CHECK(glimmer_parse_assistant(" to=user<|message|>ok<|end_of_text|>")
+            .end_of_turn);
+  CHECK(glimmer_parse_assistant(" to=f<|message|><atem:function_calls><atem:invoke name=\"f\">")
+            .tool_calls.empty());
+  GlimmerParser stopped({}, {"STOP"});
+  stopped.feed(" to=user<|message|>abcST");
+  stopped.feed("OPsecret<|eot|>");
+  CHECK(stopped.output().content=="abc" && stopped.output().stop_hit);
+  auto events = glimmer_events_json(out.events);
+  for (size_t width = 1; width <= raw.size(); ++width) {
+    GlimmerParser parser({}, {"STOP"});
+    GlimmerStreamCursor cursor;
+    std::vector<std::string> chunks(5);
+    size_t last = 0;
+    for (size_t pos = 0; pos < raw.size(); pos += width) {
+      parser.feed(std::string_view(raw).substr(pos, width));
+      for (auto &delta : cursor.drain(parser.output())) {
+        auto d = json(delta);
+        size_t i = d.get("event_index")->nval;
+        CHECK(i >= last && i < 5 &&
+              d.get("recipient")->sval == out.events[i].recipient);
+        last = i;
+        if (i == 2) {
+          CHECK(
+              d.get("tool_calls")->arr[0].get("function")->get("name")->sval ==
+              "f");
+          chunks[i] += "f";
+        } else
+          chunks[i] += d.get(i == 1   ? "commentary"
+                             : i == 4 ? "content"
+                                      : "reasoning_content")
+                           ->sval;
+      }
+    }
+    CHECK(chunks ==
+          std::vector<std::string>({"考", "進捗", "f", "続", "結果"}));
+    CHECK(glimmer_events_json(parser.output().events) == events);
+  }
+  GlimmerChatMessage msg;
+  msg.role = "assistant";
+  msg.tool_calls = out.tool_calls;
+  JsonValue history;
+  std::string error;
+  CHECK(parse_json("{\"events\":" + events + "}", history, error) &&
+        glimmer_read_events(history, msg, error));
+  auto prompt = glimmer_render_chat({msg}, {}, {});
+  CHECK(prompt.contains(
+      "考<|eom|><|start|>assistant "
+      "to=commentary<|message|>進捗<|eom|><|start|>assistant to=f"));
+  CHECK(prompt.contains(
+      "続<|eom|><|start|>assistant to=user<|message|>結果<|eot|>"));
+  msg.tool_calls.clear();
+  CHECK(!glimmer_read_events(history, msg, error));
+}
+
 // Optional JSONL oracle generated locally with the original tokenizers.
 // No weights, Python or network are needed by the normal test lane.
 void compare(const char *gguf, const char *muse, const char *tekken) {
@@ -240,7 +427,7 @@ void compare(const char *gguf, const char *muse, const char *tekken) {
     std::string text;
     if (model == "nano") {
 #ifdef UKA_TEST_TEKKEN
-      ids = ::nano::http::Request(t, json_canonical(root), 4096).ids;
+      ids = ::nano::http::Request(t, json_template_python(root), 4096).ids;
       text = t.decode(ids, true);
 #else
       CHECK(false);
@@ -279,14 +466,21 @@ void compare(const char *gguf, const char *muse, const char *tekken) {
       std::exit(1);
     }
   }
-  CHECK(!std::cin.bad() && count == 91);
+  CHECK(!std::cin.bad() && count == 100);
   std::cout << count << " exact prompt and token matches\n";
 }
 } // namespace
 int main(int argc, char **argv) {
   if (argc == 4)
     compare(argv[1], argv[2], argv[3]);
-  else if (argc == 2)
+  else if (argc == 2 && std::string_view(argv[1]) == "--tools") {
+    tool_controls();
+    qwen_tools();
+#ifdef UKA_TEST_TEKKEN
+    nano_tools();
+#endif
+    glimmer_events();
+  } else if (argc == 2)
     tokenizer_test_fixture::write_fixture(argv[1], true, false);
   else {
     CHECK(argc == 1);

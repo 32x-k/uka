@@ -1,11 +1,14 @@
 # DoSA and DoSA++ index selection
 
-The default selector uses full scoring and ordered radix top-k. Explicit
-`UKA_NANO_DSA_MODE=dosa` requests interval screening. Explicit
-`UKA_NANO_DSA_MODE=dosa++` requests tiled full scoring during prefill.
-Both override GVR/stream flags and leave FP8 gather independent. The draft
-layer uses the original selector. Single-row, verification and short
-(through 3072 keys) passes keep the original scorer in DoSA++ mode.
+Multi-row prefill defaults to DoSA++ when the group ends beyond 2048
+keys. Short groups, single rows, decode, verification and draft keep
+their original paths. Set `UKA_NANO_DSA_MODE=legacy` to restore the
+original scorer and ordered radix top-k without optional KV optimizations.
+
+Explicit GVR and streaming selections retain their own paths.
+`UKA_NANO_DSA_MODE=dosa` requests interval screening and
+`UKA_NANO_DSA_MODE=dosa++` forces the tiled prefill policy.
+Both override GVR/stream flags and leave FP8 gather independent.
 
 ## DoSA
 

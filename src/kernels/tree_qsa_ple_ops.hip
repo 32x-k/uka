@@ -242,7 +242,7 @@ __global__ void tree_ple_commit_kernel(
 // (lane, lane+32) for lane < n_rot/2, pos given per node. hd <= 256.
 __device__ __forceinline__ void rms_norm_rope_row(
     const float* in_row, const float* gamma, __half* out_fp16,
-    int hd, int n_rot, int pos, float freq_base, float eps, int lane) {
+    int hd, int n_rot, int pos, RopeParams rope, float eps, int lane) {
     float vals[8];
     float sq = 0.0f;
     #pragma unroll
@@ -259,9 +259,8 @@ __device__ __forceinline__ void rms_norm_rope_row(
     }
     const int half = n_rot >> 1;
     if (lane < half) {
-        const float inv_freq = powf(freq_base, -2.0f * float(lane) / float(n_rot));
         float s, c;
-        sincosf(float(pos) * inv_freq, &s, &c);
+        rope.sincos(pos, lane, n_rot, s, c);
         const float x0 = vals[0], x1 = vals[1];
         vals[0] = x0 * c - x1 * s;
         vals[1] = x0 * s + x1 * c;
@@ -278,7 +277,7 @@ __global__ void tree_qsa_q_norm_rope_kernel(
     const float* __restrict__ q_full,
     const float* __restrict__ q_norm,
     __half* __restrict__ q_fp16,
-    int n_head, int hd, int n_rot, float freq_base, float eps) {
+    int n_head, int hd, int n_rot, RopeParams rope, float eps) {
     const int h    = blockIdx.x;
     const int node = blockIdx.y;
     const int lane = threadIdx.x;
@@ -286,7 +285,7 @@ __global__ void tree_qsa_q_norm_rope_kernel(
     const float* in_row = q_full + (static_cast<size_t>(node) * n_head + h) * (2 * hd);
     __half* out_row     = q_fp16 + (static_cast<size_t>(node) * n_head + h) * hd;
     rms_norm_rope_row(in_row, q_norm, out_row, hd, n_rot,
-                      t.position_ids[node], freq_base, eps, lane);
+                      t.position_ids[node], rope, eps, lane);
 }
 
 __global__ void tree_qsa_k_norm_rope_append_kernel(
@@ -296,7 +295,7 @@ __global__ void tree_qsa_k_norm_rope_append_kernel(
     const float* __restrict__ k_norm,
     __half* __restrict__ k_tent,  // [n_kv, N, hd]
     __half* __restrict__ v_tent,
-    int n_kv, int hd, int n_rot, float freq_base, float eps) {
+    int n_kv, int hd, int n_rot, RopeParams rope, float eps) {
     const int kvh  = blockIdx.x;
     const int node = blockIdx.y;
     const int lane = threadIdx.x;
@@ -304,7 +303,7 @@ __global__ void tree_qsa_k_norm_rope_append_kernel(
     const size_t src = (static_cast<size_t>(node) * n_kv + kvh) * hd;
     const size_t dst = (static_cast<size_t>(kvh) * t.n_nodes + node) * hd;
     rms_norm_rope_row(k_raw + src, k_norm, k_tent + dst, hd, n_rot,
-                      t.position_ids[node], freq_base, eps, lane);
+                      t.position_ids[node], rope, eps, lane);
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int c = i * 32 + lane;
@@ -323,7 +322,7 @@ __global__ void tree_qsa_k_norm_rope_append_q8_kernel(
     __half* __restrict__ k_sc,   // [n_kv, N, hd/32]
     int8_t* __restrict__ v_q8,
     __half* __restrict__ v_sc,
-    int n_kv, int hd, int n_rot, float freq_base, float eps) {
+    int n_kv, int hd, int n_rot, RopeParams rope, float eps) {
     const int kvh  = blockIdx.x;
     const int node = blockIdx.y;
     const int lane = threadIdx.x;
@@ -345,9 +344,8 @@ __global__ void tree_qsa_k_norm_rope_append_q8_kernel(
     for (int b = 0; b < 8; ++b) kv[b] *= inv_rms * k_norm[b * 32 + lane];
 
     if (n_rot == 64) {
-        const float theta = float(pos) * powf(freq_base, -2.0f * float(lane) / float(n_rot));
         float s, c;
-        sincosf(theta, &s, &c);
+        rope.sincos(pos, lane, n_rot, s, c);
         const float x0 = kv[0], x1 = kv[1];
         kv[0] = x0 * c - x1 * s;
         kv[1] = x1 * c + x0 * s;
@@ -744,9 +742,9 @@ void launch_tree_qsa_q_norm_rope(const TreeSpec& t,
                                  const float* q_full, const float* q_norm,
                                  __half* q_fp16,
                                  int n_head, int hd, int n_rot,
-                                 float freq_base, float eps, hipStream_t st) {
+                                 RopeParams rope, float eps, hipStream_t st) {
     tree_qsa_q_norm_rope_kernel<<<dim3(n_head, t.n_nodes), 32, 0, st>>>(
-        t, q_full, q_norm, q_fp16, n_head, hd, n_rot, freq_base, eps);
+        t, q_full, q_norm, q_fp16, n_head, hd, n_rot, rope, eps);
 }
 
 void launch_tree_qsa_k_norm_rope_append(const TreeSpec& t,
@@ -754,9 +752,9 @@ void launch_tree_qsa_k_norm_rope_append(const TreeSpec& t,
                                         const float* k_norm,
                                         __half* k_tent, __half* v_tent,
                                         int n_kv, int hd, int n_rot,
-                                        float freq_base, float eps, hipStream_t st) {
+                                        RopeParams rope, float eps, hipStream_t st) {
     tree_qsa_k_norm_rope_append_kernel<<<dim3(n_kv, t.n_nodes), 32, 0, st>>>(
-        t, k_raw, v_raw, k_norm, k_tent, v_tent, n_kv, hd, n_rot, freq_base, eps);
+        t, k_raw, v_raw, k_norm, k_tent, v_tent, n_kv, hd, n_rot, rope, eps);
 }
 
 void launch_tree_qsa_k_norm_rope_append_q8(const TreeSpec& t,
@@ -765,9 +763,9 @@ void launch_tree_qsa_k_norm_rope_append_q8(const TreeSpec& t,
                                            int8_t* k_q8, __half* k_sc,
                                            int8_t* v_q8, __half* v_sc,
                                            int n_kv, int hd, int n_rot,
-                                           float freq_base, float eps, hipStream_t st) {
+                                           RopeParams rope, float eps, hipStream_t st) {
     tree_qsa_k_norm_rope_append_q8_kernel<<<dim3(n_kv, t.n_nodes), 32, 0, st>>>(
-        t, k_raw, v_raw, k_norm, k_q8, k_sc, v_q8, v_sc, n_kv, hd, n_rot, freq_base, eps);
+        t, k_raw, v_raw, k_norm, k_q8, k_sc, v_q8, v_sc, n_kv, hd, n_rot, rope, eps);
 }
 
 void launch_tree_qsa_attn_gated(const TreeSpec& t,

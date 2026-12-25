@@ -950,7 +950,7 @@ static void dsa_dosa() {
   using namespace nano::dsa;
   std::mt19937 gen(1379);
   std::normal_distribution<float> normal;
-  for (int stride : {4096, 32768, 131072, 4103}) {
+  for (int stride : {4096, 32768, 131072, 4103, top + 16}) {
     // Exercise a partial key tile and 256 independent rows outside timing.
     int rows = stride == 4103 ? 256 : 16;
     int n = stride - rows + 1;
@@ -1028,7 +1028,8 @@ static void dsa_dosa() {
     require(selected == ref);
     printf("n=%d rows=%d exact=1 skipped=%d/%d repeat=1 recall=%.6f\n",
            stride, rows, skipped, total, double(hits) / (rows * top));
-    if (rows != 16)
+    // The last fixture starts at the first selective row (2049 keys).
+    if (rows != 16 || stride == top + 16)
       continue;
     for (auto *candidate : {&b, &c}) {
       measure("choose", a);

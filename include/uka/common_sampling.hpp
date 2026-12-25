@@ -9,6 +9,13 @@
 namespace uka {
 class ToolCallLogitGuard;
 
+// Borrowed by the sampler for one request. Probing a row never advances state.
+struct TokenMask {
+    virtual ~TokenMask() = default;
+    virtual void apply(std::span<float> logits) const = 0;
+    virtual bool accept(int32_t id) = 0;
+};
+
 struct SamplingParams {
     float temperature = 0;
     float top_p = 0.95f;
@@ -21,6 +28,8 @@ struct SamplingParams {
     uint64_t seed = 0; // zero requests entropy, as in the original engine
     const ToolCallLogitGuard* tool_guard = nullptr;
 
+    TokenMask* grammar = nullptr;
+
     float draft_temp() const { return draft_temperature >= 0 ? draft_temperature : temperature; }
     bool valid() const {
         return std::isfinite(temperature) && temperature >= 0 && top_p > 0 && top_p <= 1 &&
@@ -30,12 +39,12 @@ struct SamplingParams {
                std::isfinite(draft_temperature);
     }
     bool plain_argmax() const {
-        return temperature == 0 && presence_penalty == 0 && frequency_penalty == 0 &&
+        return !grammar && temperature == 0 && presence_penalty == 0 && frequency_penalty == 0 &&
                repetition_penalty == 1;
     }
     // Qwen also has an exact legacy penalized greedy verifier.
     bool legacy_greedy() const {
-        return temperature == 0 && presence_penalty == 0 && frequency_penalty == 0 &&
+        return !grammar && temperature == 0 && presence_penalty == 0 && frequency_penalty == 0 &&
                repetition_penalty >= 1;
     }
 };
@@ -93,6 +102,12 @@ inline std::vector<Candidate> distribution(std::span<const float> logits,
                                           std::span<const int32_t> history,
                                           const SamplingParams& p) {
     if (!p.valid() || logits.empty() || logits.size() > INT32_MAX) return {};
+    std::vector<float> masked;
+    if (p.grammar) {
+        masked.assign(logits.begin(), logits.end());
+        p.grammar->apply(masked);
+        logits = masked;
+    }
     std::vector<uint32_t> counts(logits.size());
     for (int32_t id : history.last(std::min(window, history.size())))
         if (uint32_t(id) < counts.size()) ++counts[id];
@@ -150,6 +165,7 @@ public:
     size_t position() const { return history_.size(); }
     int32_t next(std::span<const float> logits) {
         const int32_t id = sample(logits, history_, params_, rng_());
+        if (id >= 0 && params_.grammar && !params_.grammar->accept(id)) return -1;
         if (id >= 0) history_.push_back(id);
         return id;
     }

@@ -1,4 +1,5 @@
 #pragma once
+#include "uka/rope.hpp"
 #include "uka/tree_spec.hpp"
 
 #include <hip/hip_fp16.h>
@@ -98,7 +99,7 @@ void launch_tree_qsa_q_norm_rope(const TreeSpec& t,
                                  const float* q_norm,  // [hd]
                                  __half* q_fp16,       // [N, n_head, hd]
                                  int n_head, int hd, int n_rot,
-                                 float freq_base, float eps, hipStream_t st);
+                                 RopeParams rope, float eps, hipStream_t st);
 
 // Per-node K RMSNorm + RoPE + V store into the tentative buffers
 // k_tent/v_tent [n_kv, N, hd] (FP16 or per-32-block INT8 + FP16 scales
@@ -109,7 +110,7 @@ void launch_tree_qsa_k_norm_rope_append(const TreeSpec& t,
                                         const float* k_norm, // [hd]
                                         __half* k_tent, __half* v_tent,
                                         int n_kv, int hd, int n_rot,
-                                        float freq_base, float eps, hipStream_t st);
+                                        RopeParams rope, float eps, hipStream_t st);
 
 void launch_tree_qsa_k_norm_rope_append_q8(const TreeSpec& t,
                                            const float* k_raw, const float* v_raw,
@@ -117,7 +118,7 @@ void launch_tree_qsa_k_norm_rope_append_q8(const TreeSpec& t,
                                            int8_t* k_q8, __half* k_sc,
                                            int8_t* v_q8, __half* v_sc,
                                            int n_kv, int hd, int n_rot,
-                                           float freq_base, float eps, hipStream_t st);
+                                           RopeParams rope, float eps, hipStream_t st);
 
 // Ancestor-only tree attention: node i attends the committed prefix
 // [0, pos0) plus tentative nodes j with bit j of ancestor_mask[i] (which is

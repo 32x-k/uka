@@ -278,8 +278,12 @@ bool GgufModel::open_impl(const std::string& path, std::string& err,
     }
 
     if (head_only) return true;
+    cfg_ = {};
     extract_config();
-    if (!validate_and_derive_views(err)) {
+    const auto config_path = options.rope_config_path.empty()
+        ? (fs::path(files.front()).parent_path() / "config.json").string()
+        : options.rope_config_path;
+    if (!cfg_.load_rope(meta_, config_path, err) || !validate_and_derive_views(err)) {
         close();
         return false;
     }
@@ -342,8 +346,6 @@ void GgufModel::extract_config() {
     cfg_.head_count_kv          = get_u32("qwen4exp.attention.head_count_kv", 2);
     cfg_.key_length             = get_u32("qwen4exp.attention.key_length", 256);
     cfg_.value_length           = get_u32("qwen4exp.attention.value_length", 256);
-    cfg_.rope_dim               = get_u32("qwen4exp.rope.dimension_count", 64);
-    cfg_.rope_freq_base         = get_f32("qwen4exp.rope.freq_base", 10000000.0f);
     cfg_.rms_eps                = get_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
     cfg_.full_attention_interval= get_u32("qwen4exp.full_attention_interval", 4);
 

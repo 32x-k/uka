@@ -1,3 +1,4 @@
+#include "uka/structured_output.hpp"
 #include "uka/sampling_options.hpp"
 #include "uka/server.hpp"
 #include "uka/qwen_chat.hpp"
@@ -198,6 +199,9 @@ struct InferenceJob {
 
     int max_tokens = 0;
     SamplingParams sp{};
+    ToolPolicy policy;
+    std::unique_ptr<structured::Grammar> grammar;
+    bool grammar_failed = false;
     bool has_tools = false;
     bool stream = false;
     bool return_token_ids = false;
@@ -358,7 +362,7 @@ void maybe_send_stream_keepalive(const JobPtr& job) {
     job->last_stream_write = std::chrono::steady_clock::now();
 }
 
-bool parse_options(InferenceJob& job, const ServerConfig& cfg, std::string& err) {
+bool parse_options(InferenceJob& job, const ServerConfig& cfg, std::string_view body, std::string& err) {
     const JsonVal& root = job.root;
     job.max_tokens = cfg.default_max_tokens;
     if (const JsonVal* v = root.get("max_tokens"); v && v->type == JsonVal::Number && v->nval > 0) {
@@ -368,8 +372,12 @@ bool parse_options(InferenceJob& job, const ServerConfig& cfg, std::string& err)
     }
 
     job.sp = cfg.default_sampling;
-    const auto* tools = root.get("tools");
-    job.has_tools = job.chat && tools && tools->type == JsonVal::Array && !tools->arr.empty();
+    if (!structured::parse(root, job.grammar, err, body)) return false;
+    if (job.grammar) {
+        job.sp.grammar = job.grammar.get();
+        job.reasoning_settings.effort = "off";
+    }
+    job.has_tools = job.chat && job.policy.tools();
     if (!sampling::read_json(root, job.sp)) {
         err = "invalid sampling parameters";
         return false;
@@ -670,8 +678,8 @@ private:
             const auto& settings = job->reasoning_settings;
             const auto& model = engine_.config();
             const auto& caps = reasoning::qwen(model.block_count, model.expert_count);
-            if (!qwen_chat::render(caps, root, parts, settings, err)) return false;
-            if (caps.id == reasoning::qwen4.id && !job->translation_active) {
+            if (!qwen_chat::render(caps, root, parts, settings, err, &job->policy)) return false;
+            if (caps.id == reasoning::qwen4.id && !job->translation_active && !job->grammar) {
                 const auto& tok = engine_.tokenizer();
                 auto close = tok.encode("</think>", true);
                 auto open_call = tok.encode("<tool_call>", true);
@@ -762,6 +770,10 @@ private:
             tool_guard_->reset();
             if (job->chat && job->reasoning_settings.enabled()) tool_guard_->observe_piece("<think>");
             job->sp.tool_guard = tool_guard_.get();
+        }
+        if (job->grammar) {
+            const auto& tok = engine_.tokenizer();
+            job->grammar->bind(tok.vocab_size(), tok.eos_id(), [&](int32_t id) { return tok.decode(id); });
         }
         engine_.set_sampling(job->sp);
         const auto t_pf0 = std::chrono::steady_clock::now();
@@ -921,7 +933,10 @@ private:
     bool emit_output_event(const JobPtr& job, const ChatOutputEvent& event) {
         if (event.type == ChatOutputEvent::Content) return send_text_delta(job, event.text, false);
         if (event.type == ChatOutputEvent::Reasoning) return send_text_delta(job, event.text, true);
-        return send_tool_deltas(job, event.tool);
+        if (!job->policy.accepts(event.tool.name, job->streamed_tool_calls)) return true;
+        auto tool = event.tool;
+        tool.index = job->streamed_tool_calls;
+        return send_tool_deltas(job, tool);
     }
 
     bool emit_output_events(const JobPtr& job, const std::vector<ChatOutputEvent>& events) {
@@ -935,13 +950,13 @@ private:
         if (!job->stream || end <= job->streamed_bytes) return true;
         if (job->qwen4_output) {
             std::vector<ChatOutputEvent> events;
-            job->qwen4_output->drain(job->full_text, end, job->root.get("tools"), events);
+            job->qwen4_output->drain(job->full_text, end, job->policy.tools(), events);
             job->streamed_bytes = end;
             return emit_output_events(job, events);
         }
         const auto visible = job->full_text.substr(job->streamed_bytes, end - job->streamed_bytes);
         job->streamed_bytes = end;
-        if (!job->chat || job->output_translator) return send_text_delta(job, visible, false);
+        if (job->grammar || !job->chat || job->output_translator) return send_text_delta(job, visible, false);
         std::vector<ChatOutputEvent> events;
         job->output_parser.feed(visible, events);
         return emit_output_events(job, events);
@@ -1075,6 +1090,10 @@ private:
                 }
                 flush_text_delta(job, false);
                 flush_text_delta(job, true);
+                if (job->policy.required && !job->streamed_tool_calls) {
+                    fail_job(job, "model did not produce the required tool call");
+                    return;
+                }
                 if (job->streamed_tool_calls > 0) job->finish_reason = "tool_calls";
                 std::string done_chunk = make_stream_chunk(job, "", true) + "data: [DONE]\n\n";
                 send_sse_payload(job, done_chunk);
@@ -1109,9 +1128,18 @@ private:
                 std::string resp;
                 if (job->chat) {
                     ParsedChatOutput parsed;
-                    if (job->translation_active) parsed.content = response_text;
-                    else if (job->qwen4_output) parsed = job->qwen4_output->finish(response_text, job->root.get("tools"));
-                    else parsed = parse_chat_output(response_text, job->root.get("tools"), job->reasoning_settings.enabled());
+                    if (job->grammar || job->translation_active) parsed.content = response_text;
+                    else if (job->qwen4_output) parsed = job->qwen4_output->finish(response_text, job->policy.tools());
+                    else parsed = parse_chat_output(response_text, job->policy.tools(), job->reasoning_settings.enabled());
+                    std::erase_if(parsed.tool_calls, [&](const auto& call) {
+                        return !job->policy.accepts(call.name, 0);
+                    });
+                    if (!job->policy.parallel && parsed.tool_calls.size() > 1) parsed.tool_calls.resize(1);
+                    for (size_t i = 0; i < parsed.tool_calls.size(); ++i) parsed.tool_calls[i].index = i;
+                    if (job->policy.required && parsed.tool_calls.empty()) {
+                        fail_job(job, "model did not produce the required tool call");
+                        return;
+                    }
                     std::string finish_reason = job->finish_reason;
                     if (!parsed.tool_calls.empty()) finish_reason = "tool_calls";
                     std::string message = "{\"role\":\"assistant\",\"content\":";
@@ -1161,6 +1189,11 @@ private:
     }
 
     bool emit_current_token(const JobPtr& job) {
+        if (job->grammar && !job->grammar->accept(job->next_tok)) {
+            job->terminal = true;
+            job->grammar_failed = true;
+            return false;
+        }
         if (job->next_tok == engine_.tokenizer().eos_id()) {
             job->finish_reason = "stop";
             job->terminal = true;
@@ -1181,7 +1214,7 @@ private:
     void single_decode_step(const JobPtr& job) {
         std::string err;
         // Each accepted token can change the mask for the very next token.
-        if (engine_.has_speculator() && !job->has_tools) {
+        if (engine_.has_speculator() && !job->has_tools && !job->grammar) {
             if (!emit_current_token(job)) return;
             std::vector<int32_t> batch_out;
             int nd = 0, na = 0;
@@ -1213,6 +1246,7 @@ private:
         if (!emit_current_token(job)) return;
         const int32_t cur = job->next_tok;
         if (!engine_.forward_token(cur, job->next_tok, err)) {
+            job->grammar_failed = bool(job->grammar);
             job->terminal = true;
         }
     }
@@ -1302,7 +1336,8 @@ private:
 
     void finish_single_if_terminal() {
         if (single_ && single_->terminal) {
-            finish_job(single_);
+            if (single_->grammar_failed) fail_job(single_, "structured decoding failed");
+            else finish_job(single_);
             single_.reset();
         }
     }
@@ -1556,27 +1591,28 @@ void handle_connection(int cfd, EngineScheduler& scheduler, const ServerConfig& 
         return;
     }
 
-    JsonParser jp{req.body.data(), req.body.data() + req.body.size()};
     auto job = std::make_shared<InferenceJob>();
     job->fd = cfd;
     job->seq = ++req_seq;
     job->chat = chat;
-    if (!jp.parse_value(job->root) || job->root.type != JsonVal::Object) {
+    if (!parse_json_document(req.body, job->root) || job->root.type != JsonVal::Object) {
         send_http_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\"}}");
         return;
     }
-    job->output_parser.set_tools(job->root.get("tools"));
     std::string opt_err;
     // A streaming response cannot change status once SSE headers are sent.
-    if ((chat && !reasoning::prepare(reasoning::qwen(engine.config().block_count, engine.config().expert_count),
-                                     job->root, job->reasoning_settings, opt_err)) || !parse_options(*job, cfg, opt_err)) {
+    const auto& caps = reasoning::qwen(engine.config().block_count, engine.config().expert_count);
+    if ((chat && (!reasoning::prepare(caps, job->root, job->reasoning_settings, opt_err) ||
+                  !job->policy.parse(job->root, opt_err, caps.id == reasoning::qwen4.id))) ||
+        !parse_options(*job, cfg, req.body, opt_err)) {
         send_http_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"" + json_escape(opt_err) + "\"}}");
         return;
     }
     if (!send_sse_header(job)) {
         return;
     }
-    prepare_input_translation(*job, cfg);
+    job->output_parser.set_tools(job->policy.tools());
+    if (!job->grammar) prepare_input_translation(*job, cfg);
     scheduler.submit(job);
     const int keepalive_ms = sse_keepalive_interval_ms();
     const auto wait_slice = std::chrono::milliseconds(keepalive_ms > 0 ? std::min(keepalive_ms, 250) : 250);

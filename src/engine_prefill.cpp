@@ -330,6 +330,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
     if (!abc_begin_prefill(token_ids, cur_pos_, err)) return false;
 
     const auto& cfg = model_.config();
+    const auto rope = cfg.rope_params();
     const ModelGeometry geometry(cfg);
     const int H      = geometry.hidden();
     const int FFN    = geometry.expert_hidden();
@@ -591,10 +592,10 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                     kernels::launch_qsa_k_norm_rope_append_batch_q8(b_kraw, b_vraw, static_cast<const float*>(lw.attn_k_norm.ptr),
                                                                     k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
                                                                     mT, n_kv, hd, static_cast<int>(cfg.rope_dim),
-                                                                    m_pos0, max_seq_, cfg.rope_freq_base, eps, ps);
+                                                                    m_pos0, max_seq_, rope, eps, ps);
                     project_dense_rows(lw.attn_q, b_mixed, b_qfull, mT, n_head * 2 * hd, H, ps);
                     kernels::launch_qsa_q_norm_rope_batch(b_qfull, static_cast<const float*>(lw.attn_q_norm.ptr), b_qfp16,
-                                                          mT, n_head, hd, static_cast<int>(cfg.rope_dim), m_pos0, cfg.rope_freq_base, eps, ps);
+                                                          mT, n_head, hd, static_cast<int>(cfg.rope_dim), m_pos0, rope, eps, ps);
                     static const bool sparse_enabled = []() {
                         const char* e = std::getenv("UKA_QSA_SPARSE");
                         return !(e && e[0] == '0');
@@ -615,7 +616,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                         }
                         kernels::launch_qsa_idx_k_norm_rope_pool_batch(
                             S.idx_k_raw, static_cast<const float*>(lw.idx_k_norm.ptr), idx_k_cache_[l],
-                            mT, idx_hd, static_cast<int>(cfg.rope_dim), m_pos0, cfg.rope_freq_base, eps, ps);
+                            mT, idx_hd, static_cast<int>(cfg.rope_dim), m_pos0, rope, eps, ps);
                         if (twx_enabled_) {
                             const int qi = int((uint32_t(l) + 1) / cfg.full_attention_interval) - 1;
                             append_twx(l, qi, m_pos0 >> 2, (mT + 3) / 4, ps);
@@ -635,7 +636,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                         }
                         kernels::launch_qsa_idx_q_norm_rope_batch(
                             S.idx_q_raw, static_cast<const float*>(lw.idx_q_norm.ptr), S.idx_q_fp16,
-                            mT, idx_nh, idx_hd, static_cast<int>(cfg.rope_dim), m_pos0, cfg.rope_freq_base, eps, ps);
+                            mT, idx_nh, idx_hd, static_cast<int>(cfg.rope_dim), m_pos0, rope, eps, ps);
                         const int top_k_tiles = idx_budget / 32; // 2048 / 32 = 64 tiles
                         kernels::launch_qsa_idx_select_tiles(
                             S.idx_q_fp16, idx_k_cache_[l], S.idx_tile_ids, S.idx_tile_cnt,
@@ -661,10 +662,10 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                 } else {
                     kernels::launch_qsa_k_norm_rope_append_batch(b_kraw, b_vraw, static_cast<const float*>(lw.attn_k_norm.ptr),
                                                                  k_cache_[l], v_cache_[l], mT, n_kv, hd, static_cast<int>(cfg.rope_dim),
-                                                                 m_pos0, max_seq_, cfg.rope_freq_base, eps, ps);
+                                                                 m_pos0, max_seq_, rope, eps, ps);
                     project_dense_rows(lw.attn_q, b_mixed, b_qfull, mT, n_head * 2 * hd, H, ps);
                     kernels::launch_qsa_q_norm_rope_batch(b_qfull, static_cast<const float*>(lw.attn_q_norm.ptr), b_qfp16,
-                                                          mT, n_head, hd, static_cast<int>(cfg.rope_dim), m_pos0, cfg.rope_freq_base, eps, ps);
+                                                          mT, n_head, hd, static_cast<int>(cfg.rope_dim), m_pos0, rope, eps, ps);
                     if ((twx_enabled_ || kv_offload_ || kv_fp16_index_env_enabled()) && lw.has_indexer && idx_k_cache_[l]) {
                         const int idx_hd = static_cast<int>(cfg.indexer_key_length);
                         const int idx_nh = static_cast<int>(cfg.indexer_head_count);
@@ -676,7 +677,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                                          size_t(idx_hd) * 4, mT, hipMemcpyDeviceToDevice, ps);
                         kernels::launch_qsa_idx_k_norm_rope_pool_batch(
                             S.idx_k_raw, static_cast<const float*>(lw.idx_k_norm.ptr), idx_k_cache_[l],
-                            mT, idx_hd, static_cast<int>(cfg.rope_dim), m_pos0, cfg.rope_freq_base, eps, ps);
+                            mT, idx_hd, static_cast<int>(cfg.rope_dim), m_pos0, rope, eps, ps);
                         if (twx_enabled_) {
                             const int qi = int((uint32_t(l) + 1) / cfg.full_attention_interval) - 1;
                             append_twx(l, qi, m_pos0 >> 2, (mT + 3) / 4, ps);
@@ -1023,6 +1024,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
 bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32_t& next_token, std::string& err,
                                     int fixed_prefix_pos, int stable_end) {
     const auto& cfg = model_.config();
+    const auto rope = cfg.rope_params();
     const ModelGeometry geometry(cfg);
     const int H        = geometry.hidden();
     const int FFN      = geometry.expert_hidden();
@@ -1490,15 +1492,15 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     kernels::launch_qsa_k_norm_rope_append_batch_q8(b_kraw, b_vraw, static_cast<const float*>(lw.attn_k_norm.ptr),
                                                                     k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
                                                                     mT, n_kv, hd, static_cast<int>(cfg.rope_dim),
-                                                                    m_pos0, max_seq_, cfg.rope_freq_base, eps, ps);
+                                                                    m_pos0, max_seq_, rope, eps, ps);
                 } else {
                     kernels::launch_qsa_k_norm_rope_append_batch(b_kraw, b_vraw, static_cast<const float*>(lw.attn_k_norm.ptr),
                                                                  k_cache_[l], v_cache_[l], mT, n_kv, hd, static_cast<int>(cfg.rope_dim),
-                                                                 m_pos0, max_seq_, cfg.rope_freq_base, eps, ps);
+                                                                 m_pos0, max_seq_, rope, eps, ps);
                 }
                 if (!exl3_mm(lw.attn_q, e_x, b_qfull, mT)) return false;
                 kernels::launch_qsa_q_norm_rope_batch(b_qfull, static_cast<const float*>(lw.attn_q_norm.ptr), b_qfp16,
-                                                      mT, n_head, hd, static_cast<int>(cfg.rope_dim), m_pos0, cfg.rope_freq_base, eps, ps);
+                                                      mT, n_head, hd, static_cast<int>(cfg.rope_dim), m_pos0, rope, eps, ps);
                 static const bool sparse_enabled = []() {
                     const char* e = std::getenv("UKA_QSA_SPARSE");
                     return !(e && e[0] == '0');
@@ -1513,7 +1515,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                                      size_t(idx_nh + 1) * idx_hd * 4, size_t(idx_hd) * 4, mT, hipMemcpyDeviceToDevice, ps);
                     kernels::launch_qsa_idx_k_norm_rope_pool_batch(
                         S.idx_k_raw, static_cast<const float*>(lw.idx_k_norm.ptr), idx_k_cache_[l],
-                        mT, idx_hd, static_cast<int>(cfg.rope_dim), m_pos0, cfg.rope_freq_base, eps, ps);
+                        mT, idx_hd, static_cast<int>(cfg.rope_dim), m_pos0, rope, eps, ps);
                 }
                 const int idx_budget = static_cast<int>(cfg.indexer_top_k);
                 if (kv_int8_ && use_idx && m_pos0 + mT > idx_budget) {
@@ -1521,7 +1523,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                                      size_t(idx_nh + 1) * idx_hd * 4, size_t(idx_nh) * idx_hd * 4, mT, hipMemcpyDeviceToDevice, ps);
                     kernels::launch_qsa_idx_q_norm_rope_batch(
                         S.idx_q_raw, static_cast<const float*>(lw.idx_q_norm.ptr), S.idx_q_fp16,
-                        mT, idx_nh, idx_hd, static_cast<int>(cfg.rope_dim), m_pos0, cfg.rope_freq_base, eps, ps);
+                        mT, idx_nh, idx_hd, static_cast<int>(cfg.rope_dim), m_pos0, rope, eps, ps);
                     kernels::launch_qsa_idx_select_tiles(
                         S.idx_q_fp16, idx_k_cache_[l], S.idx_tile_ids, S.idx_tile_cnt,
                         mT, m_pos0, idx_budget / 32, 8, 32, kernels::kMaxSparseTiles, ps);

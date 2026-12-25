@@ -47,3 +47,57 @@ sample host logits. The CPU reference uses a partial sort and sequential
 sums. Floating-point reductions may differ at probability boundaries.
 The CPU test checks analytic distributions. The separate GPU sample test
 compares token IDs on fixed draws and requires a GPU.
+
+## Structured chat output
+
+Qwen, Nano and Glimmer accept the following Chat Completions request field.
+
+```json
+{
+  "response_format": {
+    "type": "json_schema",
+    "json_schema": {
+      "name": "answer",
+      "strict": true,
+      "schema": {
+        "type": "object",
+        "properties": {
+          "status": {"type": "string", "enum": ["ok", "unknown"]},
+          "values": {"type": "array", "items": {"type": "number"}}
+        },
+        "required": ["status", "values"],
+        "additionalProperties": false
+      }
+    }
+  }
+}
+```
+
+Omit the field or use `{"type":"text"}` for ordinary sampling. Use
+`{"type":"json_object"}` for an arbitrary JSON object. Describe the desired
+content in the prompt. The grammar controls syntax and schema membership
+independently of prompt rendering.
+
+The supported [Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs)
+subset requires an object root and an explicit type at each node. Arrays
+need an items schema. Scalar types are string, number, integer, boolean and
+null, with optional nonempty, type-matched enum lists. The name contains
+1–64 ASCII letters, digits, underscores or hyphens. Schema depth is limited
+to ten nodes, each enum to 1000 values, and numeric enums to finite doubles
+of magnitude below 2^53. Schema titles and descriptions are annotations.
+Closed objects and enums use canonical JSON spellings for keys and values.
+
+With strict enabled every object must declare its properties, require all
+of them and set additionalProperties to false. Keys follow declaration
+order. With strict omitted or false, the supplied constraints still apply,
+but optional keys, arbitrary key order and open objects are allowed.
+Unsupported keywords, invalid formats and combinations with nonempty
+tools or non-null stop return HTTP 400 before streaming begins.
+
+A request-local parser tests each candidate's decoded bytes before ranking,
+including transitions inside a token. EOS is eligible only after a complete
+object. The host sampler handles these requests one token at a time, without
+MTP, DFlash2 or greedy batching. Output bypasses reasoning and tool markup
+parsing and Qwen translation. JSON nesting is limited to 128 containers.
+A length-limited response may contain an incomplete prefix. Check the
+finish reason before consuming the result.

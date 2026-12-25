@@ -34,6 +34,32 @@ For Glimmer, use `--chat --prompt-text TEXT` to render the default chat
 template. Specifying an effort implies chat mode. Plain token prompts and
 raw text without chat options keep their existing behavior.
 
+## Tool controls and history
+
+Chat endpoints accept `tool_choice` values `auto`, `none`, `required` or
+`{"type":"function","function":{"name":"lookup"}}`. A named choice exposes
+only that function. Set `parallel_tool_calls` to false to return at most
+one accepted call. These controls apply to the new turn. The server rejects
+unknown selections, missing required declarations, explicit parallel calls
+with `none`, and malformed historical arguments with HTTP 400 before SSE.
+Argument validation checks JSON and object shape, not arbitrary JSON Schema
+constraints. Required calls use a prompt instruction and an output check.
+If the model produces no matching call, the server reports a generation
+error (HTTP 500 or an SSE error after streaming starts).
+
+Nano keeps IDs in the API history only. V15 encodes each call as
+`[TOOL_CALLS]name[ARGS]{...}` and each result as
+`[TOOL_RESULTS]text[/TOOL_RESULTS]`. Qwen4 reorders consecutive results
+when all IDs resolve to the preceding call list. Unresolved runs keep their
+input order. Each result is a separate tool turn.
+
+Glimmer returns `reasoning_content`, `commentary`, `content` and `tool_calls`.
+Retain the assistant message's ordered `events` array for replay. Each event
+has a `recipient`, an `end_turn` flag and either `content` or a zero-based
+`tool_call_index` into that message's calls. SSE deltas carry `event_index`
+and `recipient`. Concatenate text within each index and keep the original
+order. Only EOT or EOS closes the turn. EOM separates messages.
+
 ## CPU checks
 
 Run `ctest --test-dir build-cpu -L cpu-fast --output-on-failure -j4`.
@@ -47,7 +73,7 @@ tokenizer_config.json and tiktoken.model from
 [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/main).
 The native test requires PCRE2 and uses the Qwen4 GGUF vocabulary for both
 Qwen adapters. Flash reference IDs come from its own tokenizer.json.
-The generator reads tokenizer data only and writes 91 cases covering exact
+The generator reads tokenizer data only and writes 100 cases covering exact
 template bytes and IDs. Run from the repository root.
 
 ```sh

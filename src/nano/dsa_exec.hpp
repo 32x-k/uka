@@ -1,9 +1,10 @@
 #pragma once
+#include "dsa.hpp"
 #include "dsa_gvr.hpp"
 #include <cstdlib>
 #include <cstring>
 
-// Selectors and KV decoding are independent, explicit experiments.
+// Selectors and KV decoding are independent.
 namespace nano::dsa {
 enum class Selector { Standard, Dosa, Plus };
 inline constexpr int gvr_start = 49152;
@@ -38,8 +39,10 @@ inline Config execution_config(int limit = 0) {
   if (!stream && !override_gvr && limit >= gvr_start &&
       mode && !std::strcmp(mode, "auto"))
     return {true, false, env_flag("UKA_NANO_DSA_FP8"), gvr_start};
-  return {!stream && env_flag("UKA_NANO_DSA_GVR"), stream,
-          env_flag("UKA_NANO_DSA_FP8")};
+  bool gvr = !stream && env_flag("UKA_NANO_DSA_GVR");
+  bool tiled = (!mode || !*mode) && !stream && !gvr && limit > top;
+  return {gvr, stream, env_flag("UKA_NANO_DSA_FP8"), 0,
+          tiled ? Selector::Plus : Selector::Standard};
 }
 
 inline bool fusion_requested() { return execution_config().fp8_fusion; }

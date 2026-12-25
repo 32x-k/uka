@@ -404,6 +404,7 @@ bool UkaEngine::load_dfly2(const std::string& dir, std::string& err) {
     for (int i = 0; i < kDfly2Pairs; ++i) want.paired_layers[i] = kDfly2PairedLayers[i];
     want.topk_tiles     = int(cfg.indexer_top_k) / 32;
     if (!Dfly2Loader::load(dir, dfly2_ckpt_, err, want)) return false;
+    dfly2_ckpt_.cfg.target_rope = cfg.rope_params();
     // The pairing contract: every paired layer must be a QSA layer of this
     // target (the student's context KV + sparse index live in their caches).
     const int n_layers = int(layers_.size());

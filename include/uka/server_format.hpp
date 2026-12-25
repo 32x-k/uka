@@ -1,6 +1,6 @@
 #pragma once
 
-#include "uka/server_json.hpp"
+#include "uka/tool_policy.hpp"
 
 #include <cctype>
 #include <charconv>
@@ -98,21 +98,26 @@ inline std::string trim_newlines_copy(std::string text) {
     return text;
 }
 
-inline std::string json_template_number(double value) {
+// Match json.dumps for explicitly floating-point values, including 1.0.
+// Integer lexemes can be wider than double and must survive a round trip.
+inline std::string json_template_number(const JsonVal& value) {
+    if (!value.integer_text.empty()) return value.integer_text;
+    const double magnitude = std::abs(value.nval);
+    const auto format = magnitude >= 1e16 || (magnitude != 0 && magnitude < 1e-4)
+                            ? std::chars_format::scientific : std::chars_format::fixed;
     char buf[64];
-    const auto result = std::to_chars(buf, buf + sizeof(buf), value);
-    if (result.ec == std::errc()) return std::string(buf, result.ptr);
-    JsonVal scalar;
-    scalar.type = JsonVal::Number;
-    scalar.nval = value;
-    return json_canonical(scalar);
+    const auto result = std::to_chars(buf, buf + sizeof(buf), value.nval, format);
+    if (result.ec != std::errc()) return json_canonical(value);
+    std::string text(buf, result.ptr);
+    if (value.is_float && text.find_first_of(".e") == std::string::npos) text += ".0";
+    return text;
 }
 
 inline std::string json_template_python(const JsonVal& v) {
     switch (v.type) {
         case JsonVal::Null: return "null";
         case JsonVal::Bool: return v.bval ? "true" : "false";
-        case JsonVal::Number: return json_template_number(v.nval);
+        case JsonVal::Number: return json_template_number(v);
         case JsonVal::String: return "\"" + json_escape(v.sval) + "\"";
         case JsonVal::Array: {
             std::string out = "[";
@@ -199,13 +204,6 @@ inline std::string native_xml_tools_system_prompt(const JsonVal& tools, const st
     return out;
 }
 
-inline bool parse_json_document(const std::string& text, JsonVal& out) {
-    JsonParser parser{text.data(), text.data() + text.size()};
-    if (!parser.parse_value(out)) return false;
-    parser.skip_ws();
-    return parser.p == parser.end;
-}
-
 inline void append_historical_tool_calls(const JsonVal& message, std::vector<PromptRenderPart>& parts,
                                          bool has_content, ToolCallPromptFormat format) {
     const JsonVal* tool_calls = message.get("tool_calls");
@@ -277,33 +275,21 @@ inline bool render_qwen_chat_prompt(const JsonVal& root, std::vector<PromptRende
     }
 
     const bool first_system = chat_role(messages->arr.front()) == "system";
-    const JsonVal* tools = root.get("tools");
-    const JsonVal* tool_choice = root.get("tool_choice");
-    bool tools_none = false;
-    std::string forced_tool;
-    if (tool_choice) {
-        if (tool_choice->type == JsonVal::String) {
-            tools_none = tool_choice->sval == "none";
-        } else if (tool_choice->type == JsonVal::Object) {
-            const JsonVal* function = tool_choice->get("function");
-            const JsonVal* name = function && function->type == JsonVal::Object ? function->get("name") : tool_choice->get("name");
-            if (name && name->type == JsonVal::String) forced_tool = name->sval;
-        }
-    }
-    const bool use_tools = tools && tools->type == JsonVal::Array && !tools->arr.empty() && !tools_none;
-
-    if (use_tools) {
+    ToolPolicy policy;
+    if (!policy.parse(root, err)) return false;
+    if (const auto* tools = policy.tools()) {
         std::string system = "<|im_start|>system\n";
         if (tool_format == ToolCallPromptFormat::NativeXml) {
-            system += native_xml_tools_system_prompt(*tools, forced_tool);
+            system += native_xml_tools_system_prompt(*tools, {});
             if (first_system) {
                 const std::string content = trim_ascii_ws_copy(chat_content_text(messages->arr.front()));
                 if (!content.empty()) system += "\n\n" + content;
             }
         } else {
             if (first_system) system += chat_content_text(messages->arr.front()) + "\n\n";
-            system += canonical_tools_system_prompt(*tools, forced_tool);
+            system += canonical_tools_system_prompt(*tools, {});
         }
+        if (auto hint = policy.instruction(); !hint.empty()) system += "\n\n" + hint;
         system += "<|im_end|>\n";
         append_prompt_text(parts, system, false, true);
     } else if (first_system) {

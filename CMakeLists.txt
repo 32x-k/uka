@@ -137,6 +137,11 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+add_library(uka_rope STATIC src/rope.cpp)
+target_include_directories(uka_rope PUBLIC include)
+target_compile_options(uka_rope PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(uka_rope PRIVATE json-c)
+
 add_library(uka_gguf_index STATIC src/gguf_index.cpp)
 target_include_directories(uka_gguf_index PUBLIC include)
 target_compile_options(uka_gguf_index PRIVATE -Wall -Wextra -Werror)
@@ -149,7 +154,7 @@ target_compile_options(uka_ple_q8 PRIVATE -O3 -Wall -Wextra -Werror -fno-fast-ma
 # Standalone CPU exporter: the same host dequantization used for shared heads.
 add_executable(uka-dfly2-target-init tools/dfly2_target_init.cpp src/gguf.cpp src/dfly2_export.cpp)
 target_include_directories(uka-dfly2-target-init PRIVATE include)
-target_link_libraries(uka-dfly2-target-init PRIVATE json-c OpenSSL::Crypto uka_gguf_index)
+target_link_libraries(uka-dfly2-target-init PRIVATE json-c OpenSSL::Crypto uka_gguf_index uka_rope)
 
 add_library(uka_mix STATIC
     src/mix/mix_reader.cpp
@@ -276,7 +281,7 @@ if(UKA_DISABLE_MACHINE_SINK)
     set_property(SOURCE src/kernels/exl3_ops.hip src/kernels/prefill_ops.hip
         APPEND PROPERTY COMPILE_OPTIONS "-mllvm" "-disable-machine-sink")
 endif()
-target_link_libraries(uka_core PUBLIC pthread uka_mix uka_ple_q8 PRIVATE OpenSSL::Crypto uka_ple_ng8 uka_gguf_index)
+target_link_libraries(uka_core PUBLIC pthread uka_mix uka_ple_q8 PRIVATE OpenSSL::Crypto uka_ple_ng8 uka_gguf_index uka_rope)
 
 # Main inference CLI
 add_executable(uka src/main.cpp)
@@ -531,6 +536,10 @@ target_link_libraries(uka-exl3-roofline PRIVATE uka_core)
 
 # Draft Calibration (--draft-temp) stochastic spec-sampling Monte Carlo test
 # (header-only spec_sampling.hpp, CPU-only)
+add_executable(uka-structured-output-test src/structured_output_test.cpp)
+target_include_directories(uka-structured-output-test PRIVATE include)
+target_compile_options(uka-structured-output-test PRIVATE -O3 -Wall -Wextra -Werror -fno-fast-math)
+
 add_executable(uka-common-sampling-test src/common_sampling_test.cpp)
 target_include_directories(uka-common-sampling-test PRIVATE include)
 target_compile_options(uka-common-sampling-test PRIVATE -O3 -Wall -Wextra -Werror -fno-fast-math)
@@ -607,7 +616,7 @@ add_executable(uka-gguf-qwen4-test
 )
 target_include_directories(uka-gguf-qwen4-test PRIVATE include)
 target_compile_options(uka-gguf-qwen4-test PRIVATE -Wall -Wextra -Werror -fexceptions)
-target_link_libraries(uka-gguf-qwen4-test PRIVATE OpenSSL::Crypto uka_gguf_index)
+target_link_libraries(uka-gguf-qwen4-test PRIVATE OpenSSL::Crypto uka_gguf_index uka_rope)
 
 add_executable(uka-native-amd-abi-test tools/native_amd_abi_test.cpp)
 target_include_directories(uka-native-amd-abi-test PRIVATE src)
@@ -811,6 +820,7 @@ enable_testing()
 
 uka_add_test(uka-mix-e2e gpu-smoke uka-mix-e2e-test)
 set_tests_properties(uka-mix-e2e PROPERTIES TIMEOUT 180)
+uka_add_test(uka-structured-output cpu-fast uka-structured-output-test)
 uka_add_test(uka-common-sampling cpu-fast uka-common-sampling-test)
 uka_add_test(uka-dflash-abc-plan cpu-fast uka-dflash-abc-plan-test)
 uka_add_test(uka-dflash-online-retrieval cpu-fast uka-dflash-online-retrieval-test)
@@ -840,7 +850,12 @@ target_compile_options(uka-tree-verify-test PRIVATE ${UKA_COMMON_FLAGS})
 target_link_options(uka-tree-verify-test PRIVATE
     -Wl,--wrap=hipEventRecord,--wrap=hipEventQuery,--wrap=hipStreamWaitEvent,--wrap=hipEventSynchronize)
 
+add_executable(uka-rope-yarn-test src/rope_yarn_test.cpp src/checkpoint_disk.cpp)
+target_link_libraries(uka-rope-yarn-test PRIVATE uka_rope OpenSSL::Crypto)
+target_compile_options(uka-rope-yarn-test PRIVATE -Wall -Wextra -Werror)
+
 set(cpu_fast_tests
+    uka-rope-yarn-test
     uka-bandit-test
     uka-batch-decode-test
     uka-ckpt-disk-test
@@ -1259,7 +1274,11 @@ if(UKA_PCRE2_8)
     target_link_libraries(uka-reasoning-test PRIVATE ${UKA_PCRE2_8})
 endif()
 uka_add_test(uka-reasoning cpu-fast uka-reasoning-test)
+uka_add_test(uka-chat-tools cpu-fast uka-reasoning-test --tools)
 if(Python3_Interpreter_FOUND)
+    uka_add_test(uka-structured-output-http cpu-fast "${Python3_EXECUTABLE}"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_structured_output_http_cpu.py"
+                 $<TARGET_FILE:uka-reasoning-test> $<TARGET_FILE:uka-server-cpu-fixture>)
     uka_add_test(uka-reasoning-http cpu-fast "${Python3_EXECUTABLE}"
                  "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_reasoning_http_cpu.py"
                  $<TARGET_FILE:uka-reasoning-test> $<TARGET_FILE:uka-server-cpu-fixture>)

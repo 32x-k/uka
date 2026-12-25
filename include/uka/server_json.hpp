@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -60,6 +62,8 @@ struct JsonVal {
     enum Type { Null, Bool, Number, String, Array, Object } type = Null;
     bool bval = false;
     double nval = 0.0;
+    bool is_float = false;
+    std::string integer_text;
     std::string sval;
     std::vector<JsonVal> arr;
     std::vector<std::string> obj_keys;
@@ -87,6 +91,7 @@ inline std::string json_canonical(const JsonVal& v) {
         case JsonVal::Null: return "null";
         case JsonVal::Bool: return v.bval ? "true" : "false";
         case JsonVal::Number: {
+            if (!v.integer_text.empty()) return v.integer_text;
             char buf[64];
             std::snprintf(buf, sizeof(buf), "%.17g", v.nval);
             return buf;
@@ -176,12 +181,14 @@ struct JsonParser {
                                 cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
                             }
                         }
+                        if (cp >= 0xD800u && cp <= 0xDFFFu) return false;
                         append_utf8(out, cp);
                         break;
                     }
-                    default: out.push_back(e); break;
+                    default: return false;
                 }
             } else {
+                if (static_cast<unsigned char>(c) < 0x20) return false;
                 out.push_back(c);
             }
         }
@@ -248,16 +255,44 @@ struct JsonParser {
             p += 4; out.type = JsonVal::Null; return true;
         }
         if (c == '-' || (c >= '0' && c <= '9')) {
-            char* next = nullptr;
-            out.nval = std::strtod(p, &next);
-            if (next == p) return false;
-            p = next;
+            // strtod also accepts hexadecimal numbers, leading zeros and
+            // trailing decimal points. Validate JSON grammar before conversion.
+            auto begin = p;
+            auto digits = [&] {
+                auto start = p;
+                while (p < end && *p >= '0' && *p <= '9') ++p;
+                return p != start;
+            };
+            if (*p == '-') ++p;
+            if (p < end && *p == '0') ++p;
+            else if (!digits()) return false;
+            if (p < end && *p == '.') {
+                out.is_float = true;
+                ++p;
+                if (!digits()) return false;
+            }
+            if (p < end && (*p == 'e' || *p == 'E')) {
+                out.is_float = true;
+                ++p;
+                if (p < end && (*p == '+' || *p == '-')) ++p;
+                if (!digits()) return false;
+            }
+            auto parsed = std::from_chars(begin, p, out.nval);
+            if (parsed.ec != std::errc() || parsed.ptr != p || !std::isfinite(out.nval)) return false;
+            if (!out.is_float) out.integer_text = out.nval == 0 ? "0" : std::string(begin, p);
             out.type = JsonVal::Number;
             return true;
         }
         return false;
     }
 };
+
+inline bool parse_json_document(const std::string& text, JsonVal& out) {
+    JsonParser parser{text.data(), text.data() + text.size()};
+    if (!parser.parse_value(out)) return false;
+    parser.skip_ws();
+    return parser.p == parser.end;
+}
 
 // Return length of complete valid UTF-8 prefix of s (so incomplete trailing multi-byte char stays buffered).
 inline size_t utf8_complete_prefix_len(const std::string& s) {

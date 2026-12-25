@@ -1,4 +1,5 @@
 #pragma once
+#include "uka/rope.hpp"
 #include "uka/quant.hpp"
 #include "uka/common_sampling.hpp"
 #include "uka/tree_spec.hpp"
@@ -148,7 +149,7 @@ void launch_qsa_q_norm_rope(
     int head_dim,
     int n_rot,
     const int32_t* pos_ptr,
-    float freq_base,
+    RopeParams rope,
     float eps,
     hipStream_t stream);
 
@@ -163,7 +164,7 @@ void launch_qsa_k_norm_rope_append(
     int n_rot,
     const int32_t* pos_ptr,
     int max_seq,
-    float freq_base,
+    RopeParams rope,
     float eps,
     hipStream_t stream);
 
@@ -176,7 +177,7 @@ void launch_qsa_k_norm_rope_append_slot(
     __half* k_scratch, __half* v_scratch,
     int n_kv, int head_dim, int n_rot,
     const int32_t* rope_pos_ptr, const int32_t* scratch_pos_ptr,
-    int scratch_slots, float freq_base, float eps, hipStream_t stream);
+    int scratch_slots, RopeParams rope, float eps, hipStream_t stream);
 
 void launch_qsa_kv_commit_rows(
     const __half* k_scratch, const __half* v_scratch,
@@ -209,13 +210,13 @@ void launch_qsa_k_norm_rope_append_q8(
     const float* k_raw, const float* v_raw, const float* k_norm,
     int8_t* k_q8, __half* k_sc, int8_t* v_q8, __half* v_sc,
     int n_kv, int head_dim, int n_rot, const int32_t* pos_ptr,
-    int max_seq, float freq_base, float eps, hipStream_t stream);
+    int max_seq, RopeParams rope, float eps, hipStream_t stream);
 
 void launch_qsa_prefill_pool_keys(const float* raw, const float* norm, __half* cache,
                                   const int32_t* positions, int count, int stride, int n_rot,
-                                  float base, float eps, hipStream_t stream);
+                                  RopeParams rope, float eps, hipStream_t stream);
 void launch_qsa_decode_pool_key(const float* raw, const float* norm, __half* cache,
-                                const int32_t* pos, int n_rot, float base, float eps, hipStream_t stream);
+                                const int32_t* pos, int n_rot, RopeParams rope, float eps, hipStream_t stream);
 
 // The list contains min(n_tiles, 8 + top_k + 32) distinct physical tile IDs.
 void launch_qsa_decode_tile_scores_only(const __half* query, const __half* cache, float* scores,
@@ -282,19 +283,19 @@ void launch_gdn_tree_step_norm(
 void launch_qsa_q_norm_rope_tree(
     const float* q_full, const float* q_norm, __half* q_out_fp16,
     int n_head, int head_dim, int n_rot, const int32_t* pos_arr,
-    float freq_base, float eps, int N, hipStream_t stream);
+    RopeParams rope, float eps, int N, hipStream_t stream);
 
 void launch_qsa_k_norm_rope_append_tree(
     const float* k_raw, const float* v_raw, const float* k_norm,
     __half* anc_k, __half* anc_v,
     int n_kv, int head_dim, int n_rot, const int32_t* pos_arr,
-    float freq_base, float eps, int N, hipStream_t stream);
+    RopeParams rope, float eps, int N, hipStream_t stream);
 
 void launch_qsa_k_norm_rope_append_tree_q8(
     const float* k_raw, const float* v_raw, const float* k_norm,
     int8_t* anc_k, __half* anc_ks, int8_t* anc_v, __half* anc_vs,
     int n_kv, int head_dim, int n_rot, const int32_t* pos_arr,
-    float freq_base, float eps, int N, hipStream_t stream);
+    RopeParams rope, float eps, int N, hipStream_t stream);
 
 void launch_qsa_tree_attn(
     const __half* q_fp16, const float* q_full,
@@ -335,11 +336,11 @@ void launch_qsa_tree_attn_q8_sparse(
 // fp16 residual code row. rows are absolute pooled 4-token rows starting at row0.
 void launch_qsa_twx_append(const __half* exact_keys, float* mean_rows, __half* codes,
                            const float* mean, const float* proj_a,
-                           int row0, int rows, float freq_base, hipStream_t stream,
+                           int row0, int rows, RopeParams rope, hipStream_t stream,
                            const int32_t* pos_ptr = nullptr);
 void launch_qsa_twx_stage(const __half* exact_keys, float* mean_rows, __half* codes,
                            const float* mean, const float* proj_a,
-                           int row0, int rows, float freq_base, hipStream_t stream,
+                           int row0, int rows, RopeParams rope, hipStream_t stream,
                            const int32_t* pos_ptr);
 void launch_qsa_twx_helper_select(float* scores, int32_t* ids, int tiles, int count,
                                   bool prefill, hipStream_t stream);
@@ -377,7 +378,7 @@ void launch_qsa_decode_attn_gated_sparse(
 // and 4*128 for split q-only rows; writes [N][4,128].
 void launch_qsa_tree_idx_q_norm_rope(
     const float* qk_raw, const float* q_norm, __half* q_out_fp16,
-    int q_node_stride, int n_rot, const int32_t* pos_arr, float freq_base, float eps,
+    int q_node_stride, int n_rot, const int32_t* pos_arr, RopeParams rope, float eps,
     int N, hipStream_t stream);
 
 // MoE ops

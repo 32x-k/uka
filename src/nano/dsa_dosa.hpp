@@ -4,6 +4,7 @@
 
 namespace nano::dsa::dosa {
 constexpr int block = 2, pool = top + top / 2;
+constexpr bool use_tile(int rows, int keys) { return rows > 1 && keys > top; }
 struct Range {
   float lo, hi;
   UKA_HD void add(float x) {

@@ -196,7 +196,7 @@ bool dfly2_gpu_forward(Dfly2GpuState& st, const Dfly2Config& cfg,
     g.block_rows = cfg.block_size;
     g.vocab = cfg.vocab_size;
     g.rope_dim = cfg.rope_dim;
-    g.rope_theta = cfg.rope_theta;
+    g.rope = cfg.rope_params();
     g.rms_eps = cfg.rms_eps;
     g.mask_token_id = cfg.mask_token_id;
     g.causal_block = cfg.causal_block_mask ? 1 : 0;

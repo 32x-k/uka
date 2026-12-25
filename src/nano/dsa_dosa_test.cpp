@@ -177,7 +177,14 @@ int main() {
   CHECK(!valid({}, top));
   const char *mode = "UKA_NANO_DSA_MODE";
   unsetenv(mode);
-  CHECK(execution_config().selector == Selector::Standard);
+  unsetenv("UKA_NANO_DSA_GVR");
+  unsetenv("UKA_NANO_DSA_STREAM_TOPK");
+  CHECK(execution_config(top).for_pass(true) == Selector::Standard);
+  CHECK(execution_config(top + 1).for_pass(true) == Selector::Plus);
+  CHECK(execution_config(131072).for_pass(false) == Selector::Standard);
+  CHECK(!use_tile(16, top) && use_tile(16, top + 1) && !use_tile(1, 131072));
+  setenv(mode, "legacy", 1);
+  CHECK(execution_config(131072).for_pass(true) == Selector::Standard);
   setenv(mode, "dosa", 1);
   CHECK(execution_config().for_pass(false) == Selector::Dosa);
   setenv(mode, "dosa++", 1);
@@ -185,7 +192,7 @@ int main() {
   CHECK(!cfg.stream && !cfg.gvr && cfg.for_pass(true) == Selector::Plus &&
         cfg.for_pass(false) == Selector::Standard);
   setenv(mode, "dosa++x", 1);
-  CHECK(execution_config().selector == Selector::Standard);
+  CHECK(execution_config(131072).selector == Selector::Standard);
   std::mt19937 gen(18437);
   for (int n : {4096, 32768, 131072})
     for (auto f : {Uniform, Normal, Spike, Tie, Negative, Dense})

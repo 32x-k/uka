@@ -45,7 +45,9 @@
 //     candidate_selector.{predecessor,successor}_codebook [vocab, sel_rank]
 //   confidence_head.weight                       [1, H]
 
+#include "uka/rope.hpp"
 #include <cstdint>
+#include <optional>
 #include <initializer_list>
 #include <string>
 #include <unordered_map>
@@ -109,6 +111,9 @@ struct Dfly2Config {
     bool  gated_attention = true;   // q_proj emits [n_q, 2*hd]: Q ∥ sigmoid gate
     int   rope_dim       = 64;      // NeoX partial rotary width (per design §1.2)
     float rope_theta     = 10000000.0f;
+    // Set only when paired with a running target whose committed K is shared.
+    std::optional<RopeParams> target_rope{};
+    RopeParams rope_params() const { return target_rope.value_or(RopeParams{rope_theta}); }
     float rms_eps        = 1e-6f;
 
     // QSA12 pairing: student layer i reads the committed KV + indexer tile

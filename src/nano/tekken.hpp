@@ -64,6 +64,7 @@ class Tekken {
 
 public:
   static constexpr int bos = 1, eos = 2;
+  static constexpr int tools = 5, results = 7, call = 9, args = 32;
   explicit Tekken(const std::string &path) {
     std::ifstream in(path);
     auto j = document(std::string(std::istreambuf_iterator<char>(in), {}));
@@ -84,7 +85,10 @@ public:
     }
     require(tokens.size() == 1000 && tokens[bos] == "<s>" &&
             tokens[eos] == "</s>" && tokens[3] == "[INST]" &&
-            tokens[4] == "[/INST]");
+            tokens[4] == "[/INST]" &&
+            tokens[tools] == "[AVAILABLE_TOOLS]" && tokens[tools+1] == "[/AVAILABLE_TOOLS]" &&
+            tokens[results] == "[TOOL_RESULTS]" && tokens[results+1] == "[/TOOL_RESULTS]" &&
+            tokens[call] == "[TOOL_CALLS]" && tokens[args] == "[ARGS]");
     const auto &spec = field(field(j, "model_settings_builder"), "reasoning_effort");
     const auto &values = field(spec, "values", Json::Array).arr;
     const auto &caps = uka::reasoning::nano;

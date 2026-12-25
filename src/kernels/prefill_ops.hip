@@ -1636,7 +1636,7 @@ __global__ void gdn_chunk_out_norm_sigmoid_kernel(
 
 __device__ __forceinline__ void rms_norm_neox_rope_row_batch(
     const float* in_row, const float* gamma, __half* out_fp16,
-    int hd, int n_rot, int pos, float freq_base, float eps, int lane) {
+    int hd, int n_rot, int pos, RopeParams rope, float eps, int lane) {
     float vals[8];
     float sq = 0.0f;
     #pragma unroll
@@ -1653,9 +1653,8 @@ __device__ __forceinline__ void rms_norm_neox_rope_row_batch(
     }
     const int half = n_rot >> 1;
     if (lane < half) {
-        const float inv_freq = powf(freq_base, -2.0f * float(lane) / float(n_rot));
         float s, c;
-        sincosf(float(pos) * inv_freq, &s, &c);
+        rope.sincos(pos, lane, n_rot, s, c);
         const float x0 = vals[0], x1 = vals[1];
         vals[0] = x0 * c - x1 * s;
         vals[1] = x0 * s + x1 * c;
@@ -1670,7 +1669,7 @@ __device__ __forceinline__ void rms_norm_neox_rope_row_batch(
 __global__ void qsa_k_norm_rope_append_batch_kernel(
     const float* __restrict__ k_raw, const float* __restrict__ v_raw, const float* __restrict__ k_norm,
     __half* __restrict__ k_cache, __half* __restrict__ v_cache,
-    int T, int n_kv, int hd, int n_rot, int pos0, int max_seq, float freq_base, float eps) {
+    int T, int n_kv, int hd, int n_rot, int pos0, int max_seq, RopeParams rope, float eps) {
     const int kvh = blockIdx.x;
     const int t   = blockIdx.y;
     const int lane = threadIdx.x;
@@ -1680,7 +1679,7 @@ __global__ void qsa_k_norm_rope_append_batch_kernel(
     const float* v_in = v_raw + (static_cast<size_t>(t) * n_kv + kvh) * hd;
     __half* k_dst = k_cache + (static_cast<size_t>(kvh) * max_seq + pos) * hd;
     __half* v_dst = v_cache + (static_cast<size_t>(kvh) * max_seq + pos) * hd;
-    rms_norm_neox_rope_row_batch(k_in, k_norm, k_dst, hd, n_rot, pos, freq_base, eps, lane);
+    rms_norm_neox_rope_row_batch(k_in, k_norm, k_dst, hd, n_rot, pos, rope, eps, lane);
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int c = i * 32 + lane;
@@ -1690,14 +1689,14 @@ __global__ void qsa_k_norm_rope_append_batch_kernel(
 
 __global__ void qsa_q_norm_rope_batch_kernel(
     const float* __restrict__ q_full, const float* __restrict__ q_norm, __half* __restrict__ q_out_fp16,
-    int T, int n_head, int hd, int n_rot, int pos0, float freq_base, float eps) {
+    int T, int n_head, int hd, int n_rot, int pos0, RopeParams rope, float eps) {
     const int h = blockIdx.x;
     const int t = blockIdx.y;
     const int lane = threadIdx.x;
     if (t >= T) return;
     const float* in_row = q_full + (static_cast<size_t>(t) * n_head + h) * (2 * hd);
     __half* out_row = q_out_fp16 + (static_cast<size_t>(t) * n_head + h) * hd;
-    rms_norm_neox_rope_row_batch(in_row, q_norm, out_row, hd, n_rot, pos0 + t, freq_base, eps, lane);
+    rms_norm_neox_rope_row_batch(in_row, q_norm, out_row, hd, n_rot, pos0 + t, rope, eps, lane);
 }
 
 // Causal GQA-Fused FlashAttention for Prefill: Grid (n_kv, T), Block (gqa * 32 = 384)
@@ -4355,14 +4354,14 @@ void launch_gdn_verify_step_norm(
                        gate, beta, z, ssm_norm, y_out, done_ctr, T, h_v, eps);
 }
 
-void launch_qsa_k_norm_rope_append_batch(const float* k_raw, const float* v_raw, const float* k_norm, __half* k_cache, __half* v_cache, int T, int n_kv, int hd, int n_rot, int pos0, int max_seq, float freq_base, float eps, hipStream_t stream) {
+void launch_qsa_k_norm_rope_append_batch(const float* k_raw, const float* v_raw, const float* k_norm, __half* k_cache, __half* v_cache, int T, int n_kv, int hd, int n_rot, int pos0, int max_seq, RopeParams rope, float eps, hipStream_t stream) {
     hipLaunchKernelGGL(qsa_k_norm_rope_append_batch_kernel, dim3(n_kv, T), dim3(32), 0, stream,
-                       k_raw, v_raw, k_norm, k_cache, v_cache, T, n_kv, hd, n_rot, pos0, max_seq, freq_base, eps);
+                       k_raw, v_raw, k_norm, k_cache, v_cache, T, n_kv, hd, n_rot, pos0, max_seq, rope, eps);
 }
 
-void launch_qsa_q_norm_rope_batch(const float* q_full, const float* q_norm, __half* q_out_fp16, int T, int n_head, int hd, int n_rot, int pos0, float freq_base, float eps, hipStream_t stream) {
+void launch_qsa_q_norm_rope_batch(const float* q_full, const float* q_norm, __half* q_out_fp16, int T, int n_head, int hd, int n_rot, int pos0, RopeParams rope, float eps, hipStream_t stream) {
     hipLaunchKernelGGL(qsa_q_norm_rope_batch_kernel, dim3(n_head, T), dim3(32), 0, stream,
-                       q_full, q_norm, q_out_fp16, T, n_head, hd, n_rot, pos0, freq_base, eps);
+                       q_full, q_norm, q_out_fp16, T, n_head, hd, n_rot, pos0, rope, eps);
 }
 
 // Native RDNA 4 (gfx1201) & RDNA 3.5 (gfx1151) WMMA FlashAttention-2 for Prefill (BQ=64 or 4 Q-heads x 16 tokens, BKV=32, HD=256)!
@@ -4735,7 +4734,7 @@ namespace {
 __global__ void qsa_k_norm_rope_append_batch_devpos_kernel(
     const float* __restrict__ k_raw, const float* __restrict__ v_raw, const float* __restrict__ k_norm,
     __half* __restrict__ k_cache, __half* __restrict__ v_cache,
-    int T, int n_kv, int hd, int n_rot, const int32_t* __restrict__ pos0_ptr, int max_seq, float freq_base, float eps) {
+    int T, int n_kv, int hd, int n_rot, const int32_t* __restrict__ pos0_ptr, int max_seq, RopeParams rope, float eps) {
     const int kvh  = blockIdx.x;
     const int t    = blockIdx.y;
     const int lane = threadIdx.x;
@@ -4745,7 +4744,7 @@ __global__ void qsa_k_norm_rope_append_batch_devpos_kernel(
     const float* v_in = v_raw + (static_cast<size_t>(t) * n_kv + kvh) * hd;
     __half* k_dst = k_cache + (static_cast<size_t>(kvh) * max_seq + pos) * hd;
     __half* v_dst = v_cache + (static_cast<size_t>(kvh) * max_seq + pos) * hd;
-    rms_norm_neox_rope_row_batch(k_in, k_norm, k_dst, hd, n_rot, pos, freq_base, eps, lane);
+    rms_norm_neox_rope_row_batch(k_in, k_norm, k_dst, hd, n_rot, pos, rope, eps, lane);
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int c = i * 32 + lane;
@@ -4755,14 +4754,14 @@ __global__ void qsa_k_norm_rope_append_batch_devpos_kernel(
 
 __global__ void qsa_q_norm_rope_batch_devpos_kernel(
     const float* __restrict__ q_full, const float* __restrict__ q_norm, __half* __restrict__ q_out_fp16,
-    int T, int n_head, int hd, int n_rot, const int32_t* __restrict__ pos0_ptr, float freq_base, float eps) {
+    int T, int n_head, int hd, int n_rot, const int32_t* __restrict__ pos0_ptr, RopeParams rope, float eps) {
     const int h = blockIdx.x;
     const int t = blockIdx.y;
     const int lane = threadIdx.x;
     if (t >= T) return;
     const float* in_row = q_full + (static_cast<size_t>(t) * n_head + h) * (2 * hd);
     __half* out_row = q_out_fp16 + (static_cast<size_t>(t) * n_head + h) * hd;
-    rms_norm_neox_rope_row_batch(in_row, q_norm, out_row, hd, n_rot, (*pos0_ptr) + t, freq_base, eps, lane);
+    rms_norm_neox_rope_row_batch(in_row, q_norm, out_row, hd, n_rot, (*pos0_ptr) + t, rope, eps, lane);
 }
 
 // 16-Split 8-KV-Tiled FlashDecoding for Speculative Verify (T <= 8):
@@ -5078,14 +5077,14 @@ __global__ void qsa_prefill_decode_merge_kernel(
 
 } // namespace
 
-void launch_qsa_k_norm_rope_append_batch_devpos(const float* k_raw, const float* v_raw, const float* k_norm, __half* k_cache, __half* v_cache, int T, int n_kv, int hd, int n_rot, const int32_t* pos0_ptr, int max_seq, float freq_base, float eps, hipStream_t stream) {
+void launch_qsa_k_norm_rope_append_batch_devpos(const float* k_raw, const float* v_raw, const float* k_norm, __half* k_cache, __half* v_cache, int T, int n_kv, int hd, int n_rot, const int32_t* pos0_ptr, int max_seq, RopeParams rope, float eps, hipStream_t stream) {
     hipLaunchKernelGGL(qsa_k_norm_rope_append_batch_devpos_kernel, dim3(n_kv, T), dim3(32), 0, stream,
-                       k_raw, v_raw, k_norm, k_cache, v_cache, T, n_kv, hd, n_rot, pos0_ptr, max_seq, freq_base, eps);
+                       k_raw, v_raw, k_norm, k_cache, v_cache, T, n_kv, hd, n_rot, pos0_ptr, max_seq, rope, eps);
 }
 
-void launch_qsa_q_norm_rope_batch_devpos(const float* q_full, const float* q_norm, __half* q_out_fp16, int T, int n_head, int hd, int n_rot, const int32_t* pos0_ptr, float freq_base, float eps, hipStream_t stream) {
+void launch_qsa_q_norm_rope_batch_devpos(const float* q_full, const float* q_norm, __half* q_out_fp16, int T, int n_head, int hd, int n_rot, const int32_t* pos0_ptr, RopeParams rope, float eps, hipStream_t stream) {
     hipLaunchKernelGGL(qsa_q_norm_rope_batch_devpos_kernel, dim3(n_head, T), dim3(32), 0, stream,
-                       q_full, q_norm, q_out_fp16, T, n_head, hd, n_rot, pos0_ptr, freq_base, eps);
+                       q_full, q_norm, q_out_fp16, T, n_head, hd, n_rot, pos0_ptr, rope, eps);
 }
 
 void launch_qsa_verify_attn_gated_splitk_devpos(
@@ -5948,7 +5947,7 @@ __global__ void qsa_k_norm_rope_append_batch_q8_kernel(
     __half* __restrict__ k_sc,
     int8_t* __restrict__ v_q8,
     __half* __restrict__ v_sc,
-    int T, int n_kv, int hd, int n_rot, int pos0_val, const int32_t* __restrict__ pos0_ptr, int max_seq, float freq_base, float eps) {
+    int T, int n_kv, int hd, int n_rot, int pos0_val, const int32_t* __restrict__ pos0_ptr, int max_seq, RopeParams rope, float eps) {
     const int kvh  = blockIdx.x;
     const int t    = blockIdx.y;
     const int lane = threadIdx.x; // 0..31
@@ -5970,9 +5969,8 @@ __global__ void qsa_k_norm_rope_append_batch_q8_kernel(
     for (int b = 0; b < 8; ++b) kv[b] *= inv_rms * k_norm[b * 32 + lane];
 
     if (n_rot == 64) {
-        const float theta = float(pos) * powf(freq_base, -2.0f * float(lane) / float(n_rot));
         float s, c;
-        sincosf(theta, &s, &c);
+        rope.sincos(pos, lane, n_rot, s, c);
         const float x0 = kv[0], x1 = kv[1];
         kv[0] = x0 * c - x1 * s;
         kv[1] = x1 * c + x0 * s;
@@ -6530,18 +6528,18 @@ void launch_qsa_k_norm_rope_append_batch_q8(
     const float* k_raw, const float* v_raw, const float* k_norm,
     int8_t* k_q8, __half* k_sc, int8_t* v_q8, __half* v_sc,
     int T, int n_kv, int hd, int n_rot, int pos0, int max_seq,
-    float freq_base, float eps, hipStream_t stream) {
+    RopeParams rope, float eps, hipStream_t stream) {
     hipLaunchKernelGGL((qsa_k_norm_rope_append_batch_q8_kernel<false>), dim3(n_kv, T), dim3(32), 0, stream,
-                       k_raw, v_raw, k_norm, k_q8, k_sc, v_q8, v_sc, T, n_kv, hd, n_rot, pos0, nullptr, max_seq, freq_base, eps);
+                       k_raw, v_raw, k_norm, k_q8, k_sc, v_q8, v_sc, T, n_kv, hd, n_rot, pos0, nullptr, max_seq, rope, eps);
 }
 
 void launch_qsa_k_norm_rope_append_batch_devpos_q8(
     const float* k_raw, const float* v_raw, const float* k_norm,
     int8_t* k_q8, __half* k_sc, int8_t* v_q8, __half* v_sc,
     int T, int n_kv, int hd, int n_rot, const int32_t* pos0_ptr, int max_seq,
-    float freq_base, float eps, hipStream_t stream) {
+    RopeParams rope, float eps, hipStream_t stream) {
     hipLaunchKernelGGL((qsa_k_norm_rope_append_batch_q8_kernel<true>), dim3(n_kv, T), dim3(32), 0, stream,
-                       k_raw, v_raw, k_norm, k_q8, k_sc, v_q8, v_sc, T, n_kv, hd, n_rot, 0, pos0_ptr, max_seq, freq_base, eps);
+                       k_raw, v_raw, k_norm, k_q8, k_sc, v_q8, v_sc, T, n_kv, hd, n_rot, 0, pos0_ptr, max_seq, rope, eps);
 }
 
 void launch_qsa_prefill_attn_gated_q8(
@@ -6565,7 +6563,7 @@ namespace {
 // QSA Indexer K: RMSNorm + NeoX RoPE + 4-token average pooling into idx_k_cache[pos_blk, 128]
 __global__ void qsa_idx_k_norm_rope_pool_batch_kernel(
     const float* __restrict__ k_raw, const float* __restrict__ k_norm, __half* __restrict__ idx_k_cache,
-    int T, int hd, int n_rot, int pos0, float freq_base, float eps) {
+    int T, int hd, int n_rot, int pos0, RopeParams rope, float eps) {
     __shared__ __half s_tmp[128];
     const int b_loc = blockIdx.x;
     const int lane  = threadIdx.x; // 0..31
@@ -6577,7 +6575,7 @@ __global__ void qsa_idx_k_norm_rope_pool_batch_kernel(
     for (int sub = 0; sub < 4; ++sub) {
         const int t = t0 + sub;
         if (t >= T) break;
-        rms_norm_neox_rope_row_batch(k_raw + static_cast<size_t>(t) * hd, k_norm, s_tmp, hd, n_rot, pos0 + t, freq_base, eps, lane);
+        rms_norm_neox_rope_row_batch(k_raw + static_cast<size_t>(t) * hd, k_norm, s_tmp, hd, n_rot, pos0 + t, rope, eps, lane);
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int c = i * 32 + lane;
@@ -6597,7 +6595,7 @@ __global__ void qsa_idx_k_norm_rope_pool_batch_kernel(
 // QSA Indexer Q: RMSNorm + NeoX RoPE -> idx_q_fp16[T, 4, 128]
 __global__ void qsa_idx_q_norm_rope_batch_kernel(
     const float* __restrict__ q_raw, const float* __restrict__ q_norm, __half* __restrict__ idx_q_fp16,
-    int T, int n_idx_head, int hd, int n_rot, int pos0, float freq_base, float eps,
+    int T, int n_idx_head, int hd, int n_rot, int pos0, RopeParams rope, float eps,
     const int32_t* pos_ptr) {
     const int h    = blockIdx.x;
     const int t    = blockIdx.y;
@@ -6606,7 +6604,7 @@ __global__ void qsa_idx_q_norm_rope_batch_kernel(
     const float* in_row = q_raw + (static_cast<size_t>(t) * n_idx_head + h) * hd;
     __half* out_row     = idx_q_fp16 + (static_cast<size_t>(t) * n_idx_head + h) * hd;
     const int pos = pos_ptr ? *pos_ptr : pos0;
-    rms_norm_neox_rope_row_batch(in_row, q_norm, out_row, hd, n_rot, pos + t, freq_base, eps, lane);
+    rms_norm_neox_rope_row_batch(in_row, q_norm, out_row, hd, n_rot, pos + t, rope, eps, lane);
 }
 
 // Ascending bitonic sort of s[0..n) in LDS (n <= 128). The caller must have all
@@ -6822,17 +6820,17 @@ __global__ void qsa_idx_select_tiles_kernel(
 
 void launch_qsa_idx_k_norm_rope_pool_batch(
     const float* k_raw, const float* k_norm, __half* idx_k_cache,
-    int T, int hd, int n_rot, int pos0, float freq_base, float eps, hipStream_t stream) {
+    int T, int hd, int n_rot, int pos0, RopeParams rope, float eps, hipStream_t stream) {
     hipLaunchKernelGGL(qsa_idx_k_norm_rope_pool_batch_kernel, dim3((T + 3) / 4), dim3(32), 0, stream,
-                       k_raw, k_norm, idx_k_cache, T, hd, n_rot, pos0, freq_base, eps);
+                       k_raw, k_norm, idx_k_cache, T, hd, n_rot, pos0, rope, eps);
 }
 
 void launch_qsa_idx_q_norm_rope_batch(
     const float* q_raw, const float* q_norm, __half* idx_q_fp16,
-    int T, int n_idx_head, int hd, int n_rot, int pos0, float freq_base, float eps, hipStream_t stream,
+    int T, int n_idx_head, int hd, int n_rot, int pos0, RopeParams rope, float eps, hipStream_t stream,
     const int32_t* pos_ptr) {
     hipLaunchKernelGGL(qsa_idx_q_norm_rope_batch_kernel, dim3(n_idx_head, T), dim3(32), 0, stream,
-                       q_raw, q_norm, idx_q_fp16, T, n_idx_head, hd, n_rot, pos0, freq_base, eps, pos_ptr);
+                       q_raw, q_norm, idx_q_fp16, T, n_idx_head, hd, n_rot, pos0, rope, eps, pos_ptr);
 }
 
 void launch_qsa_idx_select_tiles(

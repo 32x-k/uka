@@ -539,6 +539,7 @@ void CheckpointDisk::prune(uintmax_t reserve, const std::string& replacing) {
 }
 
 bool CheckpointDisk::save(const SequenceCheckpoint& ck, bool allow_hint) {
+    if (!ck.cache_identity.empty() && ck.cache_identity != identity_) return false;
     if (lock_ < 0 || ck.had_vision || !ck.continuation_safe || ck.cur_pos <= 0 ||
         ck.tokens.size() != size_t(ck.cur_pos) || ck.tokens.size() > max_tokens_ ||
         ck.blobs.empty() || ck.blobs.size() > kMaxBlobs) return false;

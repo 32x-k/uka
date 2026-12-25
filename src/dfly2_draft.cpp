@@ -92,12 +92,11 @@ void rms_norm(const float* x, const float* gamma, float* y, int64_t n, float eps
 
 // In-place NeoX partial RoPE on the first n_rot dims, pairs (i, i + n_rot/2)
 // — identical to rms_norm_and_neox_rope_row / partial_neox_rope.
-void rope_partial(float* v, int n_rot, int pos, float theta) {
+void rope_partial(float* v, int n_rot, int pos, RopeParams rope) {
     const int half = n_rot >> 1;
     for (int i = 0; i < half; ++i) {
-        const float inv_freq = std::pow(theta, -2.0f * float(i) / float(n_rot));
-        const float ang = float(pos) * inv_freq;
-        const float s = std::sin(ang), c = std::cos(ang);
+        float s, c;
+        rope.sincos(pos, i, n_rot, s, c);
         const float x0 = v[i], x1 = v[i + half];
         v[i]        = x0 * c - x1 * s;
         v[i + half] = x0 * s + x1 * c;
@@ -217,13 +216,13 @@ bool dfly2_draft_forward(const Dfly2Checkpoint& ckpt,
                 float* q = q_gated.data() + (size_t(r) * n_q + hh) * 2 * hd;
                 rms_norm(q, g_attn_norm.data(), lm_row.data(), hd, c.rms_eps);
                 std::memcpy(q, lm_row.data(), size_t(hd) * sizeof(float));
-                rope_partial(q, c.rope_dim, pos, c.rope_theta);
+                rope_partial(q, c.rope_dim, pos, c.rope_params());
             }
             for (int hh = 0; hh < n_kv; ++hh) {
                 float* k = blk_k.data() + (size_t(r) * n_kv + hh) * hd;
                 rms_norm(k, g_mlp_norm.data(), lm_row.data(), hd, c.rms_eps);
                 std::memcpy(k, lm_row.data(), size_t(hd) * sizeof(float));
-                rope_partial(k, c.rope_dim, pos, c.rope_theta);
+                rope_partial(k, c.rope_dim, pos, c.rope_params());
             }
         }
 

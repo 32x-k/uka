@@ -11,25 +11,25 @@ struct Capabilities {
   std::string_view tokenizer_default{};
 };
 inline const Capabilities nano{
-    "mistral-5-nano",       "tekken-v15", "nano-v15.1", "low",
+    "mistral-5-nano",       "tekken-v15", "nano-v15.2", "low",
     {"low", "high", "max"}, false,        false,        "high"};
 inline const Capabilities flash{"qwen3.8-flash-next",
                                 "Qwen2Tokenizer",
-                                "flash-next.1",
+                                "flash-next.2",
                                 "xhigh",
                                 {"low", "medium", "xhigh"},
                                 true,
                                 true};
 inline const Capabilities qwen4{"qwen4-35b-a3b",
                                 "qwen4",
-                                "qwen4.1",
+                                "qwen4.2",
                                 "high",
                                 {"off", "low", "high", "xhigh"},
                                 true,
                                 true};
 inline const Capabilities glimmer{"muse-glimmer-1.5",
                                   "TokenizersBackend",
-                                  "glimmer-1.5.1",
+                                  "glimmer-1.5.2",
                                   "xhigh",
                                   {"low", "medium", "high", "xhigh"},
                                   false,

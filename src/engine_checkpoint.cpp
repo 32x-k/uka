@@ -109,6 +109,7 @@ bool UkaEngine::prepare_prefix_cache_identity(std::string& err) {
         "/native-head:" + std::to_string(!native_head_path_.empty()) +
         "/exl3-quant:" + std::to_string(quant_identity.size()) + ":" + quant_identity +
         ple_checkpoint_tag(ple_ng8_.get(), ple_table_type_ == TensorType::Q8_0);
+    config += this->config().rope_tag();
     config += "/template:" + std::string(reasoning::qwen(this->config().block_count, this->config().expert_count).version);
     config += prefill_wmma_.checkpoint_tag();
     if (prefill_wmma_.mix) config += "/mix-gdn-wy:1";

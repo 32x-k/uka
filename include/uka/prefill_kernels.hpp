@@ -1,4 +1,5 @@
 #pragma once
+#include "uka/rope.hpp"
 #include "uka/quant.hpp"
 
 #include <hip/hip_fp16.h>
@@ -204,7 +205,7 @@ void launch_qsa_k_norm_rope_append_batch(
     int n_rot,
     int pos0,
     int max_seq,
-    float freq_base,
+    RopeParams rope,
     float eps,
     hipStream_t stream);
 
@@ -217,7 +218,7 @@ void launch_qsa_q_norm_rope_batch(
     int hd,
     int n_rot,
     int pos0,
-    float freq_base,
+    RopeParams rope,
     float eps,
     hipStream_t stream);
 
@@ -253,12 +254,12 @@ void launch_qsa_k_norm_rope_append_batch_devpos(
     const float* k_raw, const float* v_raw, const float* k_norm,
     __half* k_cache, __half* v_cache,
     int T, int n_kv, int hd, int n_rot, const int32_t* pos0_ptr, int max_seq,
-    float freq_base, float eps, hipStream_t stream);
+    RopeParams rope, float eps, hipStream_t stream);
 
 void launch_qsa_q_norm_rope_batch_devpos(
     const float* q_full, const float* q_norm, __half* q_out_fp16,
     int T, int n_head, int hd, int n_rot, const int32_t* pos0_ptr,
-    float freq_base, float eps, hipStream_t stream);
+    RopeParams rope, float eps, hipStream_t stream);
 
 constexpr int kVerifyQsaSplits = 32;
 
@@ -281,13 +282,13 @@ void launch_qsa_k_norm_rope_append_batch_q8(
     const float* k_raw, const float* v_raw, const float* k_norm,
     int8_t* k_q8, __half* k_sc, int8_t* v_q8, __half* v_sc,
     int T, int n_kv, int hd, int n_rot, int pos0, int max_seq,
-    float freq_base, float eps, hipStream_t stream);
+    RopeParams rope, float eps, hipStream_t stream);
 
 void launch_qsa_k_norm_rope_append_batch_devpos_q8(
     const float* k_raw, const float* v_raw, const float* k_norm,
     int8_t* k_q8, __half* k_sc, int8_t* v_q8, __half* v_sc,
     int T, int n_kv, int hd, int n_rot, const int32_t* pos0_ptr, int max_seq,
-    float freq_base, float eps, hipStream_t stream);
+    RopeParams rope, float eps, hipStream_t stream);
 
 void launch_qsa_prefill_attn_gated_q8(
     const __half* q_fp16, const float* q_full,
@@ -301,11 +302,11 @@ constexpr int kMaxSparseTiles = 128;
 
 void launch_qsa_idx_k_norm_rope_pool_batch(
     const float* k_raw, const float* k_norm, __half* idx_k_cache,
-    int T, int hd, int n_rot, int pos0, float freq_base, float eps, hipStream_t stream);
+    int T, int hd, int n_rot, int pos0, RopeParams rope, float eps, hipStream_t stream);
 
 void launch_qsa_idx_q_norm_rope_batch(
     const float* q_raw, const float* q_norm, __half* idx_q_fp16,
-    int T, int n_idx_head, int hd, int n_rot, int pos0, float freq_base, float eps, hipStream_t stream,
+    int T, int n_idx_head, int hd, int n_rot, int pos0, RopeParams rope, float eps, hipStream_t stream,
     const int32_t* pos_ptr = nullptr);
 
 void launch_qsa_idx_select_tiles(

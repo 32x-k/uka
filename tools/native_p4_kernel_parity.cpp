@@ -1,3 +1,4 @@
+#include "uka/rope.hpp"
 #include "hsaco.hpp"
 #include "hsaco_audit.hpp"
 #include "native.hpp"
@@ -162,7 +163,7 @@ std::vector<Fixture> make_fixtures() {
                 return std::vector<Bytes>{
                     ptr_bytes(a[0]), ptr_bytes(a[1]), ptr_bytes(a[2]),
                     pod_bytes(int32_t(head_dim)), pod_bytes(int32_t(n_rot)),
-                    ptr_bytes(a[3]), pod_bytes(10000.0f), pod_bytes(1.0e-6f)};
+                    ptr_bytes(a[3]), pod_bytes(uka::RopeParams{10000.0f}), pod_bytes(1.0e-6f)};
               }};
     fixtures.push_back(std::move(f));
   }

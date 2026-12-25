@@ -115,7 +115,7 @@ inline void rank(Selector mode, const Query8 *q, const Row8 *cache,
                  float *scores, int stride, int n, int rows, void *work,
                  hipStream_t st = nullptr) {
   int len = n + rows - 1;
-  if (mode == Selector::Plus && rows > 1 && len > pool) {
+  if (mode == Selector::Plus && use_tile(rows, len)) {
     auto expanded = static_cast<Expanded *>(work);
     unpack_queries<<<rows, idim, 0, st>>>(q, expanded);
     rank_tile<<<dim3((len + 15) / 16, (rows + 15) / 16), 128, 0, st>>>(

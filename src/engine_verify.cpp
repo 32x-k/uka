@@ -376,6 +376,7 @@ bool UkaEngine::defer_mix_gr(int layer, bool prefill) const {
 void UkaEngine::record_mix_verify_layer(int l, int T, hipStream_t ps, const SessionSlot& slot,
                                         const int32_t* positions, int32_t* ids, float* weights, bool prefill, int offset) {
     const auto& cfg = model_.config();
+    const auto rope = cfg.rope_params();
     const ModelGeometry geometry(cfg);
     const auto& lw = layers_[l];
     const int H = geometry.hidden(), hc = geometry.hc_streams(), width = geometry.hc_width();
@@ -433,10 +434,10 @@ void UkaEngine::record_mix_verify_layer(int l, int T, hipStream_t ps, const Sess
         if (batch_rope) {
             kernels::launch_qsa_k_norm_rope_append_batch_devpos(vb_kraw_, vb_vraw_,
                 static_cast<const float*>(lw.attn_k_norm.ptr), k_cache_[l], v_cache_[l],
-                T, kv_heads, hd, cfg.rope_dim, positions, max_seq_, cfg.rope_freq_base, eps, ps);
+                T, kv_heads, hd, cfg.rope_dim, positions, max_seq_, rope, eps, ps);
             kernels::launch_qsa_q_norm_rope_batch_devpos(vb_qfull_,
                 static_cast<const float*>(lw.attn_q_norm.ptr), vb_qfp16_,
-                T, heads, hd, cfg.rope_dim, positions, cfg.rope_freq_base, eps, ps);
+                T, heads, hd, cfg.rope_dim, positions, rope, eps, ps);
         }
         if (batch_attention) {
             if (maintain_index) {
@@ -446,7 +447,7 @@ void UkaEngine::record_mix_verify_layer(int l, int T, hipStream_t ps, const Sess
                 // selection only reads completed tiles before this chunk.
                 kernels::launch_qsa_prefill_pool_keys(v_idx_qk_[l] + 4 * 128,
                     static_cast<const float*>(lw.idx_k_norm.ptr), idx_k_cache_[l],
-                    positions, T, idx_cols, cfg.rope_dim, cfg.rope_freq_base, eps, ps);
+                    positions, T, idx_cols, cfg.rope_dim, rope, eps, ps);
                 if (twx_enabled_) {
                     const int qi = int((uint32_t(l) + 1) / cfg.full_attention_interval) - 1;
                     const int first = position / 4;
@@ -478,7 +479,7 @@ void UkaEngine::record_mix_verify_layer(int l, int T, hipStream_t ps, const Sess
                     kernels::launch_qsa_idx_q_norm_rope_batch(
                         v_idx_qk_[l] + size_t(t) * cfg.indexer_qk_width(),
                         static_cast<const float*>(lw.idx_q_norm.ptr), d_idx_query_,
-                        1, 4, 128, cfg.rope_dim, position + t, cfg.rope_freq_base, eps, ps);
+                        1, 4, 128, cfg.rope_dim, position + t, rope, eps, ps);
                     kernels::launch_qsa_twx_query(d_idx_query_, d_twx_proj_bt_ + size_t(qi) * 64 * 128,
                                                   d_twx_query_, ps);
                     if (twx_helper_) {
@@ -792,6 +793,7 @@ void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps, int parity
         return;
     }
     const auto& cfg = model_.config();
+    const auto rope = cfg.rope_params();
     const ModelGeometry geometry(cfg);
     const auto& lw  = layers_[l];
     const int H      = geometry.hidden();
@@ -852,9 +854,9 @@ void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps, int parity
             kernels::launch_qsa_k_norm_rope_append_batch_devpos_q8(vb_kraw_, vb_vraw_, static_cast<const float*>(lw.attn_k_norm.ptr),
                                                                    k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
                                                                    T, n_kv, hd, static_cast<int>(cfg.rope_dim),
-                                                                   to_d0(vs_pos0_), max_seq_, cfg.rope_freq_base, eps, ps);
+                                                                   to_d0(vs_pos0_), max_seq_, rope, eps, ps);
             kernels::launch_qsa_q_norm_rope_batch_devpos(vb_qfull_, static_cast<const float*>(lw.attn_q_norm.ptr), vb_qfp16_,
-                                                         T, n_head, hd, static_cast<int>(cfg.rope_dim), to_d0(vs_pos0_), cfg.rope_freq_base, eps, ps);
+                                                         T, n_head, hd, static_cast<int>(cfg.rope_dim), to_d0(vs_pos0_), rope, eps, ps);
             kernels::launch_qsa_verify_attn_gated_splitk_devpos_q8(vb_qfp16_, vb_qfull_,
                                                                    k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
                                                                    vb_qsa_part_o_, vb_qsa_part_m_, vb_qsa_part_l_, vb_attn_,
@@ -862,9 +864,9 @@ void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps, int parity
         } else {
             kernels::launch_qsa_k_norm_rope_append_batch_devpos(vb_kraw_, vb_vraw_, static_cast<const float*>(lw.attn_k_norm.ptr),
                                                                 k_cache_[l], v_cache_[l], T, n_kv, hd, static_cast<int>(cfg.rope_dim),
-                                                                to_d0(vs_pos0_), max_seq_, cfg.rope_freq_base, eps, ps);
+                                                                to_d0(vs_pos0_), max_seq_, rope, eps, ps);
             kernels::launch_qsa_q_norm_rope_batch_devpos(vb_qfull_, static_cast<const float*>(lw.attn_q_norm.ptr), vb_qfp16_,
-                                                         T, n_head, hd, static_cast<int>(cfg.rope_dim), to_d0(vs_pos0_), cfg.rope_freq_base, eps, ps);
+                                                         T, n_head, hd, static_cast<int>(cfg.rope_dim), to_d0(vs_pos0_), rope, eps, ps);
             if (verify_prefill_batch_ && (twx_enabled_ || kv_offload_ || kv_fp16_index_env_enabled()) &&
                 lw.has_indexer && idx_k_cache_[l] && v_idx_qk_[l]) {
                 const int idx_hd = static_cast<int>(cfg.indexer_key_length);
@@ -877,7 +879,7 @@ void UkaEngine::record_verify_layer_pre(int l, int T, hipStream_t ps, int parity
                                  size_t(idx_hd) * 4, T, hipMemcpyDeviceToDevice, ps));
                 kernels::launch_qsa_idx_k_norm_rope_pool_batch(
                     v_idx_k_compact_, static_cast<const float*>(lw.idx_k_norm.ptr), idx_k_cache_[l],
-                    T, idx_hd, static_cast<int>(cfg.rope_dim), cur_pos_, cfg.rope_freq_base, eps, ps);
+                    T, idx_hd, static_cast<int>(cfg.rope_dim), cur_pos_, rope, eps, ps);
                 if (twx_enabled_) {
                     const int qi = int((uint32_t(l) + 1) / cfg.full_attention_interval) - 1;
                     append_twx(l, qi, cur_pos_ >> 2, (T + 3) / 4, ps);
@@ -1348,6 +1350,7 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
     if (hybridspec_)
         for (int t = 0; t < T && t < kMaxVerifyT; ++t) hs_row_sets_[t].clear();
     const auto& cfg = model_.config();
+    const auto rope = cfg.rope_params();
     const ModelGeometry geometry(cfg);
     const int H        = geometry.hidden();
     const int FFN      = geometry.expert_hidden();
@@ -1551,9 +1554,9 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
                     kernels::launch_qsa_k_norm_rope_append_q8(vb_kraw_ + o_kv, vb_vraw_ + o_kv, static_cast<const float*>(lw.attn_k_norm.ptr),
                                                               k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
                                                               n_kv, hd, static_cast<int>(cfg.rope_dim),
-                                                              dpos + t, max_seq_, cfg.rope_freq_base, eps, ps);
+                                                              dpos + t, max_seq_, rope, eps, ps);
                     kernels::launch_qsa_q_norm_rope(vb_qfull_ + o_q, static_cast<const float*>(lw.attn_q_norm.ptr), vb_qfp16_ + size_t(t) * n_head * hd,
-                                                    n_head, hd, static_cast<int>(cfg.rope_dim), dpos + t, cfg.rope_freq_base, eps, ps);
+                                                    n_head, hd, static_cast<int>(cfg.rope_dim), dpos + t, rope, eps, ps);
                     kernels::launch_qsa_decode_attn_gated_q8(vb_qfp16_ + size_t(t) * n_head * hd, vb_qfull_ + o_q,
                                                                k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
                                                                vb_qsa_part_o_ + o_p * n_head * hd, vb_qsa_part_m_ + o_p * n_head, vb_qsa_part_l_ + o_p * n_head,
@@ -1562,9 +1565,9 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
                 } else {
                     kernels::launch_qsa_k_norm_rope_append(vb_kraw_ + o_kv, vb_vraw_ + o_kv, static_cast<const float*>(lw.attn_k_norm.ptr),
                                                            k_cache_[l], v_cache_[l], n_kv, hd, static_cast<int>(cfg.rope_dim),
-                                                           dpos + t, max_seq_, cfg.rope_freq_base, eps, ps);
+                                                           dpos + t, max_seq_, rope, eps, ps);
                     kernels::launch_qsa_q_norm_rope(vb_qfull_ + o_q, static_cast<const float*>(lw.attn_q_norm.ptr), vb_qfp16_ + size_t(t) * n_head * hd,
-                                                    n_head, hd, static_cast<int>(cfg.rope_dim), dpos + t, cfg.rope_freq_base, eps, ps);
+                                                    n_head, hd, static_cast<int>(cfg.rope_dim), dpos + t, rope, eps, ps);
                     kernels::launch_qsa_decode_attn_gated(vb_qfp16_ + size_t(t) * n_head * hd, vb_qfull_ + o_q,
                                                           k_cache_[l], v_cache_[l],
                                                           vb_qsa_part_o_ + o_p * n_head * hd, vb_qsa_part_m_ + o_p * n_head, vb_qsa_part_l_ + o_p * n_head,

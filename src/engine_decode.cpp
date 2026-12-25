@@ -124,6 +124,7 @@ void UkaEngine::record_attention(int l, hipStream_t ps, bool sparse, bool fused_
                                  const SessionSlot* slot, const int32_t* position,
                                  const AttentionInputs* inputs, bool defer_projection) {
     const auto& cfg = model_.config();
+    const auto rope = cfg.rope_params();
     const ModelGeometry geometry(cfg);
     const auto& lw = layers_[l];
     const int H = geometry.hidden();
@@ -160,21 +161,21 @@ void UkaEngine::record_attention(int l, hipStream_t ps, bool sparse, bool fused_
             kernels::launch_qsa_k_norm_rope_append_q8(key, value, static_cast<const float*>(lw.attn_k_norm.ptr),
                                                       (slot ? state->key : k_cache_q8_[l]), (slot ? state->key_scale : k_scale_q8_[l]), (slot ? state->value : v_cache_q8_[l]), (slot ? state->value_scale : v_scale_q8_[l]),
                                                       n_kv, hd, static_cast<int>(cfg.rope_dim),
-                                                      position, max_seq_, cfg.rope_freq_base, eps, ps);
+                                                      position, max_seq_, rope, eps, ps);
             kernels::launch_qsa_q_norm_rope(query, static_cast<const float*>(lw.attn_q_norm.ptr), d_q_fp16_,
-                                            n_head, hd, static_cast<int>(cfg.rope_dim), position, cfg.rope_freq_base, eps, ps);
+                                            n_head, hd, static_cast<int>(cfg.rope_dim), position, rope, eps, ps);
             int active_tiles = 0;
             int dynamic_top_k = -1;
             if (decode_index_enabled_ && lw.has_indexer && index) {
                 if (exl3_) project(lw.idx_q_proj, mixed, exl3_index_, 640, H, ps);
                 else project(lw.idx_k_proj, mixed, d_idx_raw_, 128, H, ps);
                 kernels::launch_qsa_decode_pool_key(exl3_ ? exl3_index_ + 512 : d_idx_raw_, static_cast<const float*>(lw.idx_k_norm.ptr),
-                    index, position, cfg.rope_dim, cfg.rope_freq_base, eps, ps);
+                    index, position, cfg.rope_dim, rope, eps, ps);
                 if (sparse) {
                     if (!exl3_) project(lw.idx_q_proj, mixed, d_idx_raw_, 4 * 128, H, ps);
                     const auto* pos_ptr = fused_m1 ? position : nullptr;
                     kernels::launch_qsa_idx_q_norm_rope_batch(exl3_ ? exl3_index_ : d_idx_raw_, static_cast<const float*>(lw.idx_q_norm.ptr),
-                        d_idx_query_, 1, 4, 128, cfg.rope_dim, cur_pos_, cfg.rope_freq_base, eps, ps, pos_ptr);
+                        d_idx_query_, 1, 4, 128, cfg.rope_dim, cur_pos_, rope, eps, ps, pos_ptr);
                     const int tiles = (fused_m1 ? max_seq_ - 1 : cur_pos_) / 32 + 1;
                     const int top_k = std::min(64, int(cfg.indexer_top_k / 32));
                     kernels::launch_qsa_decode_select(d_idx_query_, index, d_idx_scores_, d_idx_tiles_,
@@ -194,10 +195,10 @@ void UkaEngine::record_attention(int l, hipStream_t ps, bool sparse, bool fused_
             if (!remote_qsa) {
                 kernels::launch_qsa_k_norm_rope_append(key, value, static_cast<const float*>(lw.attn_k_norm.ptr),
                                                        k_cache_[l], v_cache_[l], n_kv, hd, static_cast<int>(cfg.rope_dim),
-                                                       position, max_seq_, cfg.rope_freq_base, eps, ps);
+                                                       position, max_seq_, rope, eps, ps);
             }
             kernels::launch_qsa_q_norm_rope(query, static_cast<const float*>(lw.attn_q_norm.ptr), d_q_fp16_,
-                                            n_head, hd, static_cast<int>(cfg.rope_dim), position, cfg.rope_freq_base, eps, ps);
+                                            n_head, hd, static_cast<int>(cfg.rope_dim), position, rope, eps, ps);
             int active_tiles = 0;
             int dynamic_top_k = -1;
             if (decode_index_enabled_ && lw.has_indexer && idx_k_cache_[l] && mix_ && !twx_enabled_ &&
@@ -205,10 +206,10 @@ void UkaEngine::record_attention(int l, hipStream_t ps, bool sparse, bool fused_
                 project(lw.idx_q_proj, mixed, d_idx_fused_, static_cast<int>(cfg.indexer_qk_width()), H, ps);
                 auto* index = idx_k_cache_[l];
                 kernels::launch_qsa_decode_pool_key(d_idx_fused_ + 4 * 128, static_cast<const float*>(lw.idx_k_norm.ptr),
-                    index, position, cfg.rope_dim, cfg.rope_freq_base, eps, ps);
+                    index, position, cfg.rope_dim, rope, eps, ps);
                 if (sparse) {
                     kernels::launch_qsa_idx_q_norm_rope_batch(d_idx_fused_, static_cast<const float*>(lw.idx_q_norm.ptr),
-                        d_idx_query_, 1, 4, 128, cfg.rope_dim, cur_pos_, cfg.rope_freq_base, eps, ps,
+                        d_idx_query_, 1, 4, 128, cfg.rope_dim, cur_pos_, rope, eps, ps,
                         fused_m1 ? position : nullptr);
                     const int tiles = (fused_m1 ? max_seq_ - 1 : cur_pos_) / 32 + 1;
                     const int top_k = std::min(64, int(cfg.indexer_top_k / 32));
@@ -222,7 +223,7 @@ void UkaEngine::record_attention(int l, hipStream_t ps, bool sparse, bool fused_
                 project(lw.idx_q_proj, mixed, d_idx_fused_, static_cast<int>(cfg.indexer_qk_width()), H, ps);
                 auto* index = idx_k_cache_[l];
                 kernels::launch_qsa_decode_pool_key(d_idx_fused_ + 4 * 128, static_cast<const float*>(lw.idx_k_norm.ptr),
-                    index, position, cfg.rope_dim, cfg.rope_freq_base, eps, ps);
+                    index, position, cfg.rope_dim, rope, eps, ps);
                 const int qi = int((uint32_t(l) + 1) / cfg.full_attention_interval) - 1;
                 // Submit the staged row and query together with KV, so the
                 // final tile list never leaves the helper during plain decode.
@@ -231,7 +232,7 @@ void UkaEngine::record_attention(int l, hipStream_t ps, bool sparse, bool fused_
                 append_twx(l, qi, 0, 1, ps, position, defer);
                 if (sparse) {
                     kernels::launch_qsa_idx_q_norm_rope_batch(d_idx_fused_, static_cast<const float*>(lw.idx_q_norm.ptr),
-                        d_idx_query_, 1, 4, 128, cfg.rope_dim, cur_pos_, cfg.rope_freq_base, eps, ps,
+                        d_idx_query_, 1, 4, 128, cfg.rope_dim, cur_pos_, rope, eps, ps,
                         fused_m1 ? position : nullptr);
                     kernels::launch_qsa_twx_query(d_idx_query_, d_twx_proj_bt_ + size_t(qi) * 64 * 128,
                         d_twx_query_, ps);

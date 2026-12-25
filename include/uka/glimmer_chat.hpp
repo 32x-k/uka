@@ -2,6 +2,7 @@
 
 #include "uka/glimmer_json.hpp"
 #include "uka/reasoning.hpp"
+#include "uka/tool_policy.hpp"
 
 #include <cstdint>
 #include <string>
@@ -29,6 +30,15 @@ struct GlimmerToolDef {
     std::string parameters_json; // JSON object text; empty means no parameters
 };
 
+// A tool event refers to the corresponding entry in the OpenAI tool_calls
+// array. Text events keep their own boundaries even for repeated recipients.
+struct GlimmerEvent {
+    std::string recipient;
+    std::string content;
+    size_t call_index = std::string::npos;
+    bool end_turn = false;
+};
+
 struct GlimmerChatMessage {
     std::string role; // system | developer | user | assistant | tool
     std::string content;
@@ -36,6 +46,9 @@ struct GlimmerChatMessage {
     std::string tool_call_id;
     std::string reasoning_content;
     std::vector<GlimmerToolCall> tool_calls;
+    std::vector<GlimmerEvent> events;
+    std::string recipient;
+    std::string commentary;
 };
 
 struct GlimmerChatOptions {
@@ -43,13 +56,42 @@ struct GlimmerChatOptions {
     std::string cutoff_date = "2026-02-28";
     std::string current_date; // empty means today's local date
     bool add_generation_prompt = true;
+    std::string tool_instruction;
 };
 
 struct GlimmerAssistantOutput {
     std::string content;
     std::string reasoning;
     std::vector<GlimmerToolCall> tool_calls;
-    bool end_of_turn = true;
+    std::vector<GlimmerEvent> events;
+    std::string commentary;
+    bool end_of_turn = false;
+    bool stop_hit = false;
+};
+
+std::string glimmer_events_json(const std::vector<GlimmerEvent>& events);
+bool glimmer_read_events(const JsonValue& message, GlimmerChatMessage& out, std::string& error);
+
+class GlimmerStreamCursor {
+public:
+    std::vector<std::string> drain(const GlimmerAssistantOutput& output);
+private:
+    size_t index = 0, offset = 0;
+};
+
+class GlimmerParser {
+public:
+    explicit GlimmerParser(ToolPolicy policy = {}, std::vector<std::string> stops = {},
+                           std::string fallback = {});
+    void feed(std::string_view piece, bool final = false);
+    const GlimmerAssistantOutput& output() const { return result; }
+private:
+    ToolPolicy policy;
+    std::vector<std::string> stops;
+    std::string fallback, pending, recipient;
+    bool started = false;
+    GlimmerAssistantOutput result;
+    void segment(std::string_view text, bool complete, bool end_turn);
 };
 
 bool glimmer_prepare(const std::vector<GlimmerChatMessage>& messages,

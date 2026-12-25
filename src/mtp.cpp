@@ -509,6 +509,7 @@ void MtpDrafter::record_step_native(bool full, hipStream_t ps) {
     const int n_head = static_cast<int>(cfg_.head_count);
     const int n_kv   = static_cast<int>(cfg_.head_count_kv);
     const int hd     = static_cast<int>(cfg_.key_length);
+    const auto rope = cfg_.rope_params();
     const int n_rot  = static_cast<int>(cfg_.rope_dim);
     const int n_exp  = static_cast<int>(cfg_.expert_count);
     const int k_used = static_cast<int>(cfg_.expert_used_count);
@@ -542,7 +543,7 @@ void MtpDrafter::record_step_native(bool full, hipStream_t ps) {
     kernels::launch_gemv(nw_v_proj_.type, nw_v_proj_.ptr, d_mixed_, d_vraw_, n_kv * hd, H, ps);
     kernels::launch_qsa_k_norm_rope_append(d_kraw_, d_vraw_, static_cast<const float*>(nw_k_norm_.ptr),
                                            k_cache_, v_cache_, n_kv, hd, n_rot,
-                                           d_pinned_, max_seq_, cfg_.rope_freq_base, eps, ps);
+                                           d_pinned_, max_seq_, rope, eps, ps);
     if (!full) return;
 
     // 4. Dense full attention. The blk.40 indexer tensors are deliberately not
@@ -550,7 +551,7 @@ void MtpDrafter::record_step_native(bool full, hipStream_t ps) {
     // numerical superset used by the reference implementation.
     kernels::launch_gemv(nw_q_proj_.type, nw_q_proj_.ptr, d_mixed_, d_qfull_, n_head * 2 * hd, H, ps);
     kernels::launch_qsa_q_norm_rope(d_qfull_, static_cast<const float*>(nw_q_norm_.ptr), d_qfp16_,
-                                    n_head, hd, n_rot, d_pinned_, cfg_.rope_freq_base, eps, ps);
+                                    n_head, hd, n_rot, d_pinned_, rope, eps, ps);
     kernels::launch_qsa_decode_attn_gated(d_qfp16_, d_qfull_, k_cache_, v_cache_,
                                           d_part_o_, d_part_m_, d_part_l_, d_attn_,
                                           n_head, n_kv, hd, d_pinned_, max_seq_, 1.0f / std::sqrt(float(hd)), ps);
@@ -633,6 +634,7 @@ void MtpDrafter::record_step(bool full, hipStream_t ps) {
     const int n_head = static_cast<int>(cfg_.head_count);
     const int n_kv   = static_cast<int>(cfg_.head_count_kv);
     const int hd     = static_cast<int>(cfg_.key_length);
+    const auto rope = cfg_.rope_params();
     const int n_rot  = static_cast<int>(cfg_.rope_dim);
     const int n_exp  = static_cast<int>(cfg_.expert_count);
     const int k_used = static_cast<int>(cfg_.expert_used_count);
@@ -660,13 +662,13 @@ void MtpDrafter::record_step(bool full, hipStream_t ps) {
     kernels::launch_gemv_bf16_vec(static_cast<const uint16_t*>(w_v_proj_), d_mixed_, d_vraw_, n_kv * hd, H, ps);
     kernels::launch_qsa_k_norm_rope_append(d_kraw_, d_vraw_, static_cast<const float*>(w_k_norm_),
                                            k_cache_, v_cache_, n_kv, hd, n_rot,
-                                           d_pinned_, max_seq_, cfg_.rope_freq_base, eps, ps);
+                                           d_pinned_, max_seq_, rope, eps, ps);
     if (!full) return;
 
     // 4. QSA Attention + Output Proj + HC write
     kernels::launch_gemv_bf16_vec(static_cast<const uint16_t*>(w_q_proj_), d_mixed_, d_qfull_, n_head * 2 * hd, H, ps);
     kernels::launch_qsa_q_norm_rope(d_qfull_, static_cast<const float*>(w_q_norm_), d_qfp16_,
-                                    n_head, hd, n_rot, d_pinned_, cfg_.rope_freq_base, eps, ps);
+                                    n_head, hd, n_rot, d_pinned_, rope, eps, ps);
     kernels::launch_qsa_decode_attn_gated(d_qfp16_, d_qfull_, k_cache_, v_cache_,
                                           d_part_o_, d_part_m_, d_part_l_, d_attn_,
                                           n_head, n_kv, hd, d_pinned_, max_seq_, 1.0f / std::sqrt(float(hd)), ps);
@@ -871,6 +873,7 @@ bool MtpDrafter::prefill_kv_batch(
     const int hc_lr  = static_cast<int>(cfg_.hc_low_rank);
     const int n_kv   = static_cast<int>(cfg_.head_count_kv);
     const int hd     = static_cast<int>(cfg_.key_length);
+    const auto rope = cfg_.rope_params();
     const int n_rot  = static_cast<int>(cfg_.rope_dim);
     const float eps  = cfg_.rms_eps;
     const int kChunk = std::min(T_tot, embedded_nextn_ ? 4 : 128);
@@ -933,7 +936,7 @@ bool MtpDrafter::prefill_kv_batch(
             kernels::launch_gemv_batch(nw_v_proj_.type, nw_v_proj_.ptr, b_mixed, b_vraw, n_kv * hd, H, T, ps);
             kernels::launch_qsa_k_norm_rope_append_batch(b_kraw, b_vraw, static_cast<const float*>(nw_k_norm_.ptr),
                                                          k_cache_, v_cache_, T, n_kv, hd, n_rot,
-                                                         pos0 + off, max_seq_, cfg_.rope_freq_base, eps, ps);
+                                                         pos0 + off, max_seq_, rope, eps, ps);
             continue;
         }
 
@@ -958,7 +961,7 @@ bool MtpDrafter::prefill_kv_batch(
         kernels::launch_gemm_bf16_batch(static_cast<const uint16_t*>(w_v_proj_), b_mixed, b_vraw, T, n_kv * hd, H, ps);
         kernels::launch_qsa_k_norm_rope_append_batch(b_kraw, b_vraw, static_cast<const float*>(w_k_norm_),
                                                      k_cache_, v_cache_, T, n_kv, hd, n_rot,
-                                                     pos0 + off, max_seq_, cfg_.rope_freq_base, eps, ps);
+                                                     pos0 + off, max_seq_, rope, eps, ps);
     }
 
     const bool ok = check_async(hipStreamSynchronize(ps), ps, err);

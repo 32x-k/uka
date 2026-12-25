@@ -1,7 +1,9 @@
+#include "uka/structured_output.hpp"
 #include "uka/sampling_options.hpp"
 #include "uka/glimmer_server.hpp"
 
 #include "uka/glimmer_chat.hpp"
+#include "uka/server_format.hpp"
 #include "uka/glimmer_drafter_gpu.hpp"
 #include "uka/glimmer_gpu.hpp"
 #include "uka/glimmer_graph.hpp"
@@ -220,53 +222,14 @@ struct ChatRequest {
     std::vector<GlimmerToolDef> tools;
     std::vector<std::string> stop;
     GlimmerChatOptions chat;
+    ToolPolicy policy;
     int64_t max_new = 256;
     bool stream = false;
     bool include_usage = false;
 };
 
-bool parse_tool_defs(const JsonValue* tools, const JsonValue* tool_choice,
-                     std::vector<GlimmerToolDef>& out, std::string& error) {
-    out.clear();
-    if (tools == nullptr || tools->is_null()) return true;
-    if (!tools->is_array()) {
-        error = "tools must be an array";
-        return false;
-    }
-    std::string only;
-    bool none = false;
-    if (tool_choice != nullptr) {
-        if (tool_choice->is_string()) {
-            if (tool_choice->string == "none") none = true;
-            if (tool_choice->string == "required" || tool_choice->string == "auto") {
-                // no filter
-            }
-        } else if (tool_choice->is_object()) {
-            const JsonValue* function = tool_choice->find("function");
-            if (function != nullptr) string_member(function, "name", only);
-        }
-    }
-    if (none) return true;
-    for (const JsonValue& tool : tools->array) {
-        const JsonValue* function = tool.find("function");
-        const JsonValue* definition = function != nullptr ? function : &tool;
-        GlimmerToolDef def;
-        if (!string_member(definition, "name", def.name) || def.name.empty()) {
-            error = "each tool needs a function.name";
-            return false;
-        }
-        if (!only.empty() && def.name != only) continue;
-        string_member(definition, "description", def.description);
-        const JsonValue* parameters = member(definition, "parameters");
-        if (parameters != nullptr && !parameters->is_null()) {
-            def.parameters_json = glimmer_json_dump(*parameters);
-        }
-        out.push_back(std::move(def));
-    }
-    return true;
-}
-
-bool parse_chat_request(const JsonValue& root, ChatRequest& out, std::string& error) {
+bool parse_chat_request(const JsonValue& root, const JsonVal& controls,
+                        ChatRequest& out, std::string& error) {
     const JsonValue* messages = root.find("messages");
     if (messages == nullptr || !messages->is_array() || messages->array.empty()) {
         error = "messages must be a non-empty array";
@@ -291,7 +254,7 @@ bool parse_chat_request(const JsonValue& root, ChatRequest& out, std::string& er
                 GlimmerToolCall tool_call;
                 string_member(&call, "id", tool_call.id);
                 const JsonValue* function = call.find("function");
-                if (function == nullptr) continue;
+                if (function == nullptr) function = &call;
                 if (!string_member(function, "name", tool_call.name) ||
                     tool_call.name.empty()) {
                     error = "tool_calls[].function.name is required";
@@ -306,12 +269,20 @@ bool parse_chat_request(const JsonValue& root, ChatRequest& out, std::string& er
                 parsed.tool_calls.push_back(std::move(tool_call));
             }
         }
+        string_member(&message, "recipient", parsed.recipient);
+        string_member(&message, "commentary", parsed.commentary);
+        if (!glimmer_read_events(message, parsed, error)) return false;
         out.messages.push_back(std::move(parsed));
     }
 
-    if (!parse_tool_defs(root.find("tools"), root.find("tool_choice"), out.tools, error)) {
-        return false;
+    for (const auto& t : out.policy.selected.arr) {
+        const auto& fn = ToolPolicy::function(t);
+        auto& def = out.tools.emplace_back();
+        def.name = fn.get("name")->sval;
+        if (auto desc = fn.get("description")) def.description = desc->sval;
+        if (auto params = fn.get("parameters")) def.parameters_json = json_template_python(*params);
     }
+    out.chat.tool_instruction = out.policy.instruction();
 
     int64_t max_new = 256;
     if (!int_member(&root, "max_completion_tokens", max_new)) {
@@ -338,21 +309,6 @@ bool parse_chat_request(const JsonValue& root, ChatRequest& out, std::string& er
 
     if (auto kwargs = root.find("chat_template_kwargs"))
         string_member(kwargs, "current_date", out.chat.current_date);
-    // Keep the strict Glimmer JSON reader for the message payload. Only copy
-    // the three controls and template kwargs into the common request view.
-    JsonVal controls;
-    controls.type = JsonVal::Object;
-    for (const auto& [key, value] : root.object) {
-        if (key != "reasoning_effort" && key != "enable_thinking" &&
-            key != "preserve_thinking" && key != "chat_template_kwargs") continue;
-        auto text = glimmer_json_dump(value);
-        JsonParser parser{text.data(), text.data()+text.size()};
-        controls.obj_keys.push_back(key);
-        if (!parser.parse_value(controls.obj_vals.emplace_back())) {
-            error = "invalid reasoning controls";
-            return false;
-        }
-    }
     reasoning::Options request;
     return reasoning::parse(controls, request, error) &&
            glimmer_prepare(out.messages, request, out.chat, error);
@@ -366,51 +322,28 @@ std::string error_json(std::string_view message) {
 // ---------------------------------------------------------------------------
 // Streaming
 // ---------------------------------------------------------------------------
-size_t valid_utf8_prefix(const std::string& text) {
-    size_t i = 0;
-    while (i < text.size()) {
-        const unsigned char c = static_cast<unsigned char>(text[i]);
-        size_t len = 1;
-        if ((c & 0x80) == 0) len = 1;
-        else if ((c & 0xE0) == 0xC0) len = 2;
-        else if ((c & 0xF0) == 0xE0) len = 3;
-        else if ((c & 0xF8) == 0xF0) len = 4;
-        if (i + len > text.size()) break;
-        bool valid = true;
-        for (size_t k = 1; k < len; ++k) {
-            if ((static_cast<unsigned char>(text[i + k]) & 0xC0) != 0x80) {
-                valid = false;
-                break;
-            }
-        }
-        if (!valid) {
-            ++i;
-            continue;
-        }
-        i += len;
-    }
-    return i;
-}
-
 class SseWriter {
 public:
-    SseWriter(int fd, std::string id, std::string model, std::vector<std::string> stops)
-        : fd_(fd), id_(std::move(id)), model_(std::move(model)), stops_(std::move(stops)) {
-        for (const std::string& stop : stops_) {
-            max_stop_ = std::max(max_stop_, stop.size());
-        }
-    }
+    SseWriter(int fd, std::string id, std::string model, const ChatRequest& request)
+        : fd_(fd), id_(std::move(id)), model_(std::move(model)),
+          parser_(request.policy, request.stop), required_(request.policy.required) {}
 
     bool ok() const { return ok_; }
-    const std::string& raw() const { return raw_; }
-    bool stop_hit() const { return stop_hit_; }
 
     void push_role() { send_chunk("{\"role\":\"assistant\"}", nullptr); }
 
+    void push_json(std::string piece) {
+        json_pending_ += piece;
+        const size_t n = utf8_complete_prefix_len(json_pending_);
+        if (!n) return;
+        send_chunk("{\"content\":" + glimmer_json_escape(json_pending_.substr(0, n)) + "}", nullptr);
+        json_pending_.erase(0, n);
+    }
+
     void push(int32_t token, const GlimmerTokenizer& tokenizer) {
         if (!ok_ || finished_) return;
-        raw_ += tokenizer.decode_token(token, false);
-        process(false);
+        parser_.feed(tokenizer.decode_token(token, false));
+        drain();
     }
 
     void finish_with_error(const std::string& message) {
@@ -424,27 +357,15 @@ public:
     void finish(bool length_limited, std::string usage) {
         usage_ = std::move(usage);
         if (!ok_) return;
-        if (!finished_) process(true);
-        const GlimmerAssistantOutput parsed = glimmer_parse_assistant(raw_);
-        if (!parsed.tool_calls.empty()) {
-            std::string delta = "{\"tool_calls\":[";
-            for (size_t i = 0; i < parsed.tool_calls.size(); ++i) {
-                if (i != 0) delta += ",";
-                delta += "{\"index\":" + std::to_string(i) + ",\"id\":" +
-                         glimmer_json_escape(parsed.tool_calls[i].id) +
-                         ",\"type\":\"function\",\"function\":{\"name\":" +
-                         glimmer_json_escape(parsed.tool_calls[i].name) +
-                         ",\"arguments\":" +
-                         glimmer_json_escape(parsed.tool_calls[i].arguments) + "}}";
-            }
-            delta += "]}";
-            send_chunk(delta, nullptr);
-            send_chunk("{}", "tool_calls");
-        } else {
-            flush_visible(true);
-            const char* reason = stop_hit_ ? "stop" : (length_limited ? "length" : "stop");
-            send_chunk("{}", reason);
+        parser_.feed({}, true);
+        drain();
+        const auto& output = parser_.output();
+        if (required_ && output.tool_calls.empty()) {
+            finish_with_error("model did not produce the required tool call");
+            return;
         }
+        send_chunk("{}", !output.tool_calls.empty() ? "tool_calls" :
+                   (length_limited && !output.stop_hit ? "length" : "stop"));
         send_raw("data: [DONE]\n\n");
         finished_ = true;
     }
@@ -469,195 +390,18 @@ private:
         send_raw(chunk);
     }
 
-    void emit_text(const std::string& text, bool reasoning) {
-        if (text.empty() || !ok_) return;
-        std::string delta = "{\"";
-        delta += reasoning ? "reasoning_content" : "content";
-        delta += "\":";
-        delta += glimmer_json_escape(text);
-        delta += "}";
-        send_chunk(delta, nullptr);
+    void drain() {
+        for (const auto& delta : cursor_.drain(parser_.output())) send_chunk(delta, nullptr);
     }
-
-    void append_visible(const std::string& text) {
-        visible_ += text;
-        flush_visible(false);
-    }
-
-    void flush_visible(bool final) {
-        if (!ok_ || stop_hit_) return;
-        size_t limit = visible_.size();
-        if (mode_ == Mode::kReasoning) {
-            auto chunk = visible_.substr(emitted_);
-            chunk.resize(valid_utf8_prefix(chunk));
-            emit_text(chunk, true);
-            emitted_ += chunk.size();
-            return;
-        }
-        if (!final && max_stop_ > 1) {
-            // Hold back enough bytes that a stop sequence spanning two chunks
-            // is still detected before any of it is sent.
-            limit = visible_.size() >= max_stop_ - 1 ? visible_.size() - (max_stop_ - 1) : 0;
-        }
-        size_t stop_at = std::string::npos;
-        for (const std::string& stop : stops_) {
-            if (stop.empty()) continue;
-            const size_t at = visible_.find(stop);
-            if (at != std::string::npos && at < stop_at) stop_at = at;
-        }
-        if (stop_at != std::string::npos) {
-            limit = stop_at;
-            stop_hit_ = true;
-        }
-        if (limit <= emitted_) return;
-        std::string chunk = visible_.substr(emitted_, limit - emitted_);
-        if (!final) {
-            const size_t valid = valid_utf8_prefix(chunk);
-            chunk.resize(valid);
-            limit = emitted_ + valid;
-        }
-        if (chunk.empty()) return;
-        emitted_ = limit;
-        emit_text(chunk, mode_ == Mode::kReasoning);
-    }
-
-    void process(bool final) {
-        while (ok_ && !finished_) {
-            if (!header_done_) {
-                std::string_view rest(raw_.data() + cursor_, raw_.size() - cursor_);
-                if (rest.rfind("<|start|>", 0) == 0) {
-                    cursor_ += std::strlen("<|start|>");
-                    continue;
-                }
-                // The model sometimes omits <|start|> between segments, so
-                // accept a bare "assistant" at the start of a header too.
-                if (rest.rfind("assistant", 0) == 0) {
-                    cursor_ += std::strlen("assistant");
-                    continue;
-                }
-                if (rest.rfind("<|eot|>", 0) == 0 || rest.rfind("<|end_of_text|>", 0) == 0) {
-                    finished_ = true;
-                    return;
-                }
-                if (rest.rfind("<|eom|>", 0) == 0) {
-                    cursor_ += std::strlen("<|eom|>");
-                    continue;
-                }
-                size_t i = cursor_;
-                while (i < raw_.size() && raw_[i] == ' ') ++i;
-                const std::string_view after(raw_.data() + i, raw_.size() - i);
-                if (after.rfind("to=", 0) == 0) {
-                    const size_t marker = raw_.find("<|message|>", i);
-                    if (marker == std::string::npos) {
-                        if (final) {
-                            // No header terminator: treat the rest as content.
-                            mode_ = Mode::kContent;
-                            header_done_ = true;
-                            continue;
-                        }
-                        return;
-                    }
-                    recipient_ = raw_.substr(i + 3, marker - (i + 3));
-                    while (!recipient_.empty() && recipient_.back() == ' ') {
-                        recipient_.pop_back();
-                    }
-                    cursor_ = marker + std::strlen("<|message|>");
-                    header_done_ = true;
-                    if (recipient_ == "self") mode_ = Mode::kReasoning;
-                    else if (recipient_ == "user" || recipient_ == "commentary") mode_ = Mode::kContent;
-                    else mode_ = Mode::kTool;
-                    continue;
-                }
-                if (!final && is_header_prefix(after)) {
-                    return; // wait for more of the header
-                }
-                mode_ = Mode::kContent;
-                header_done_ = true;
-                continue;
-            }
-
-            if (mode_ == Mode::kTool) {
-                const size_t term = find_terminator(cursor_);
-                if (term == std::string::npos) {
-                    if (!final) return;
-                    cursor_ = raw_.size();
-                    return;
-                }
-                const size_t length = terminator_length(term);
-                cursor_ = term + length;
-                header_done_ = false;
-                mode_ = Mode::kContent;
-                continue;
-            }
-
-            const size_t term = find_terminator(cursor_);
-            if (term == std::string::npos) {
-                append_visible(raw_.substr(cursor_));
-                cursor_ = raw_.size();
-                if (final) {
-                    flush_visible(true);
-                    finished_ = true;
-                }
-                return;
-            }
-            append_visible(raw_.substr(cursor_, term - cursor_));
-            flush_visible(true);
-            visible_.clear();
-            emitted_ = 0;
-            const size_t length = terminator_length(term);
-            const std::string_view token(raw_.data() + term, length);
-            cursor_ = term + length;
-            header_done_ = false;
-            if (token == "<|eot|>" || token == "<|end_of_text|>") {
-                flush_visible(true);
-                finished_ = true;
-                return;
-            }
-            mode_ = Mode::kContent;
-        }
-    }
-
-    static bool is_header_prefix(std::string_view rest) {
-        if (rest.empty()) return true;
-        constexpr std::string_view target = "to=";
-        if (rest.size() > target.size()) return false;
-        return target.substr(0, rest.size()) == rest;
-    }
-
-    size_t find_terminator(size_t from) const {
-        size_t best = std::string::npos;
-        for (const char* token : {"<|eot|>", "<|eom|>", "<|end_of_text|>"}) {
-            const size_t at = raw_.find(token, from);
-            if (at != std::string::npos && at < best) best = at;
-        }
-        return best;
-    }
-
-    size_t terminator_length(size_t at) const {
-        for (const char* token : {"<|eot|>", "<|eom|>", "<|end_of_text|>"}) {
-            if (raw_.compare(at, std::strlen(token), token) == 0) {
-                return std::strlen(token);
-            }
-        }
-        return 0;
-    }
-
-    enum class Mode { kContent, kReasoning, kTool };
 
     int fd_;
     std::string id_;
     std::string model_;
-    std::vector<std::string> stops_;
-    size_t max_stop_ = 0;
-    std::string raw_;
+    GlimmerParser parser_;
+    GlimmerStreamCursor cursor_;
+    bool required_;
+    std::string json_pending_;
     std::string usage_;
-    size_t cursor_ = 0;
-    bool header_done_ = false;
-    Mode mode_ = Mode::kContent;
-    std::string recipient_;
-    std::string visible_;
-    size_t emitted_ = 0;
-    bool stop_hit_ = false;
     bool finished_ = false;
     bool ok_ = true;
     int64_t created_ = static_cast<int64_t>(std::time(nullptr));
@@ -817,22 +561,30 @@ bool run_request(Server& server, int fd, const HttpRequest& request) {
         return false;
     }
     SamplingParams params = server.options.sampling;
-    JsonVal fields;
-    fields.type = JsonVal::Object;
-    for (const auto& [key, value] : root.object) {
-        fields.obj_keys.push_back(key);
-        auto& field = fields.obj_vals.emplace_back();
-        if (value.is_number()) {
-            field.type = JsonVal::Number;
-            field.nval = value.number;
-        }
+    // Keep strict Glimmer JSON validation above. Reuse the common request
+    // view for sampling, tool policy and reasoning.
+    JsonVal controls;
+    if (!parse_json_document(request.body, controls)) {
+        send_json(fd, 400, "Bad Request", error_json("invalid request controls"));
+        return false;
     }
-    if (!sampling::read_json(fields, params)) {
+    if (!sampling::read_json(controls, params)) {
         send_json(fd, 400, "Bad Request", error_json("invalid sampling parameters"));
         return false;
     }
+    std::unique_ptr<structured::Grammar> grammar;
+    if (!structured::parse(controls, grammar, error, request.body)) {
+        send_json(fd, 400, "Bad Request", error_json(error));
+        return false;
+    }
+    if (grammar) {
+        grammar->bind(server.config.vocab, server.tokenizer.eos_id(), [&](int32_t id) {
+            return server.tokenizer.decode_token(id);
+        });
+        params.grammar = grammar.get();
+    }
     ChatRequest parsed;
-    if (!parse_chat_request(root, parsed, error)) {
+    if (!parsed.policy.parse(controls, error) || !parse_chat_request(root, controls, parsed, error)) {
         send_json(fd, 400, "Bad Request", error_json(error));
         return false;
     }
@@ -861,13 +613,14 @@ bool run_request(Server& server, int fd, const HttpRequest& request) {
     const int64_t created = static_cast<int64_t>(std::time(nullptr));
     std::vector<int32_t> generated;
     bool stopped = false;
-    SseWriter writer(fd, id, server.options.model_id, parsed.stop);
+    SseWriter writer(fd, id, server.options.model_id, parsed);
     std::function<void(int32_t)> on_token;
     if (parsed.stream) {
         if (!send_sse_headers(fd)) return false;
         // Send the role delta before the first token.
         writer.push_role();
-        on_token = [&](int32_t token) { writer.push(token, server.tokenizer); };
+        if (grammar) on_token = [&](int32_t token) { writer.push_json(server.tokenizer.decode_token(token)); };
+        else on_token = [&](int32_t token) { writer.push(token, server.tokenizer); };
     }
 
     bool ok = false;
@@ -895,13 +648,20 @@ bool run_request(Server& server, int fd, const HttpRequest& request) {
     }
 
     const std::string raw = server.tokenizer.decode(generated, false);
-    const GlimmerAssistantOutput output = glimmer_parse_assistant(raw);
-    std::string content = output.content;
-    const auto boundary = reasoning::stop_boundary(content, 0, parsed.stop);
-    const bool stop_hit = boundary.stopped;
-    if (stop_hit) content.resize(boundary.visible);
+    GlimmerParser parser(parsed.policy, parsed.stop);
+    GlimmerAssistantOutput output;
+    if (grammar) output.content = server.tokenizer.decode(generated);
+    else {
+        parser.feed(raw, true);
+        output = parser.output();
+    }
+    if (parsed.policy.required && output.tool_calls.empty()) {
+        send_json(fd, 500, "Internal Server Error", error_json("model did not produce the required tool call"));
+        return false;
+    }
+    const auto& content = output.content;
     const bool length_limited =
-        !stopped && static_cast<int64_t>(generated.size()) >= max_new && !stop_hit;
+        !stopped && static_cast<int64_t>(generated.size()) >= max_new && !output.stop_hit;
     const char* finish_reason = !output.tool_calls.empty()
                                     ? "tool_calls"
                                     : (length_limited ? "length" : "stop");
@@ -909,6 +669,8 @@ bool run_request(Server& server, int fd, const HttpRequest& request) {
     std::string message = "{\"role\":\"assistant\",\"content\":";
     if (content.empty() && !output.tool_calls.empty()) message += "null";
     else message += glimmer_json_escape(content);
+    if (!output.events.empty()) message += ",\"events\":" + glimmer_events_json(output.events);
+    if (!output.commentary.empty()) message += ",\"commentary\":" + glimmer_json_escape(output.commentary);
     if (!output.reasoning.empty()) {
         message += ",\"reasoning_content\":" + glimmer_json_escape(output.reasoning);
     }

@@ -873,7 +873,10 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     } else {
         if (!tok_.load_from_gguf(model_dir, err)) return false;
         lt.mark("tokenizer");
-        if (!model_.open(model_dir, err)) return false;
+        GgufOpenOptions options;
+        if (!exl3_dir.empty())
+            options.rope_config_path = (std::filesystem::path(exl3_dir) / "config.json").string();
+        if (!model_.open(model_dir, err, options)) return false;
     }
     if (!native_head_path.empty()) {
         std::error_code ec;

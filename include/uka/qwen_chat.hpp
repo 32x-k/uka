@@ -18,7 +18,7 @@ inline std::string flash_instruction(std::string_view effort) {
            "in the final answer.";
   return {};
 }
-inline bool render_flash(const JsonVal &messages, const JsonVal *tools,
+inline bool render_flash(const JsonVal &messages, const ToolPolicy &policy,
                          const reasoning::Settings &s, Parts &parts,
                          std::string &err) {
   std::string system = flash_instruction(s.effort);
@@ -29,8 +29,9 @@ inline bool render_flash(const JsonVal &messages, const JsonVal *tools,
       system += "\n\n";
     system += text;
   };
-  if (tools)
+  if (auto tools = policy.tools())
     add(native_xml_tools_system_prompt(*tools, {}));
+  add(policy.instruction());
   if (chat_role(messages.arr.front()) == "system")
     add(trim_ascii_ws_copy(chat_content_text(messages.arr.front())));
   if (!system.empty())
@@ -111,6 +112,9 @@ class Qwen4Encoder {
     if (!text.empty())
       parts.push_back({text, false, false, fixed, false, true});
   }
+  static std::string association(const JsonVal &id) {
+    return id.type == JsonVal::String ? id.sval : json_template_python(id);
+  }
   void schemas(const JsonVal &tools) {
     control("\n\n");
     control("# Tools\n\nYou may call one or more functions to assist with the "
@@ -176,12 +180,14 @@ class Qwen4Encoder {
 
 public:
   explicit Qwen4Encoder(Parts &p) : parts(p) {}
-  bool render(const JsonVal &messages, const JsonVal *tools,
+  bool render(const JsonVal &messages, const ToolPolicy &policy,
               const reasoning::Settings &s, std::string &err) {
     control("<|im_start|>system\n");
     data("Reasoning effort is set to " + s.effort + ".");
-    if (tools)
+    if (auto tools = policy.tools())
       schemas(*tools);
+    if (auto text = policy.instruction(); !text.empty())
+      data("\n\n" + text);
     control("<|im_end|>\n");
     fixed = false;
     size_t last = 0;
@@ -200,7 +206,8 @@ public:
           auto id = msg->get("tool_call_id");
           if (!id)
             id = msg->get("id");
-          return id ? id->sval : std::string{};
+          return id && id->type != JsonVal::Null ? association(*id)
+                                                 : std::string{};
         };
         do {
           run.push_back(&messages.arr[i++]);
@@ -214,7 +221,36 @@ public:
           });
         for (auto t : run) {
           control("<|im_start|>tool\n");
-          data(chat_content_text(*t));
+          // Every content part has its own BPE boundary (including adjacent
+          // text parts). Never interpret literal protocol tags in results.
+          if (auto content = t->get("content");
+              content && content->type == JsonVal::Array) {
+            for (const auto &part : content->arr) {
+              auto kind = part.get("type"), text = part.get("text");
+              if (part.type == JsonVal::String)
+                data(part.sval);
+              else if (kind && kind->sval == "text" && text &&
+                       text->type == JsonVal::String)
+                data(text->sval);
+              else if (kind && kind->sval == "image_url" &&
+                       part.get("image_url")) {
+                auto url = part.get("image_url");
+                if (url->get("url"))
+                  url = url->get("url");
+                if (url->sval.empty()) {
+                  err = "invalid tool image URL";
+                  return false;
+                }
+                parts.push_back({url->sval, true});
+              } else {
+                err = "invalid Qwen4 tool content part";
+                return false;
+              }
+            }
+          } else if (content && content->type != JsonVal::Null)
+            data(content->type == JsonVal::String
+                     ? content->sval
+                     : json_template_python(*content));
           control("\n<|im_end|>\n");
         }
         continue;
@@ -249,8 +285,8 @@ public:
         order.clear();
         if (auto calls = m.get("tool_calls"))
           for (auto &tc : calls->arr) {
-            if (auto id = tc.get("id"); id && !id->sval.empty())
-              order.emplace(id->sval, order.size());
+            if (auto id = tc.get("id"); id && id->type != JsonVal::Null)
+              order.emplace(association(*id), order.size());
             if (!call(tc)) {
               err = "invalid Qwen4 tool call";
               return false;
@@ -346,22 +382,23 @@ public:
 };
 
 inline bool render(const reasoning::Capabilities &c, const JsonVal &root,
-                   Parts &parts, const reasoning::Settings &s,
-                   std::string &err) {
+                   Parts &parts, const reasoning::Settings &s, std::string &err,
+                   const ToolPolicy *validated = nullptr) {
   parts.clear();
   err.clear();
-  auto messages = root.get("messages"), tools = root.get("tools"),
-       choice = root.get("tool_choice");
+  auto messages = root.get("messages");
+  ToolPolicy local;
+  if (!validated && !local.parse(root, err, c.id == reasoning::qwen4.id))
+    return false;
+  const auto &policy = validated ? *validated : local;
   if (!messages || messages->arr.empty()) {
     err = "missing messages";
     return false;
   }
-  if (tools && (tools->arr.empty() || (choice && choice->sval == "none")))
-    tools = nullptr;
   if (c.id == reasoning::qwen4.id)
-    return Qwen4Encoder(parts).render(*messages, tools, s, err);
+    return Qwen4Encoder(parts).render(*messages, policy, s, err);
   if (c.id == reasoning::flash.id)
-    return render_flash(*messages, tools, s, parts, err);
+    return render_flash(*messages, policy, s, parts, err);
   err = "expected a Qwen chat model";
   return false;
 }

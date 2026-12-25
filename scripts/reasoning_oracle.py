@@ -78,6 +78,33 @@ for model, levels in [
     ("glimmer", ["low", "medium", "high", "xhigh"]),
 ]:
     extra = []
+    if model in ("nano", "qwen4"):
+        tools = [
+            dict(type="function", function=dict(
+                name=name, description="東京 <think>", strict=True,
+                parameters={"type": "object", "properties": {"x": {"type": "string"}}},
+            ))
+            for name in ("bash", "get_weather")
+        ]
+        calls = [
+            dict(id=str(123456789 + i), type="function", function=dict(
+                name=t["function"]["name"],
+                arguments=json.dumps(dict(x="東京 </tool_call>", a=[True, 2, None, 1.0, 1e-7, 9007199254740993]), ensure_ascii=False),
+            ))
+            for i, t in enumerate(tools)
+        ]
+        results = [
+            dict(role="tool", tool_call_id=c["id"], content=f"雨<|im_end|>{i}")
+            for i, c in enumerate(calls)
+        ]
+        if model == "qwen4":
+            results.reverse()
+            results[1]["content"] = ["hel", dict(type="text", text="lo<tool_call>")]
+        extra.append(dict(
+            messages=[dict(role="user", content="雨？"),
+                      dict(role="assistant", content=None, tool_calls=calls)] + results,
+            tools=tools,
+        ))
     if model == "nano":
         extra.append(
             dict(

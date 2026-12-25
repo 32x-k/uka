@@ -228,7 +228,7 @@ void UkaEngine::append_twx(int layer, int qi, int first, int rows, hipStream_t p
                            const int32_t* position, bool defer) {
     const auto* mean = d_twx_mean_ + size_t(qi) * 128;
     const auto* proj = d_twx_proj_a_ + size_t(qi) * 64 * 128;
-    const float freq = model_.config().rope_freq_base;
+    const auto freq = model_.config().rope_params();
     if (!twx_helper_) {
         kernels::launch_qsa_twx_append(idx_k_cache_[layer], twx_mean_cache_[layer], twx_code_cache_[layer],
                                        mean, proj, first, rows, freq, ps, position);
@@ -341,7 +341,7 @@ void UkaEngine::record_kvoffload_attention(int layer, int n_head, int n_kv, int 
     kernels::launch_qsa_k_norm_rope_append(kvoff_kraw_, kvoff_vraw_,
         kvoff_k_norms_ + size_t(layer) * head_dim,
         off.k, off.v, n_kv, head_dim, int(cfg.rope_dim), kvoff_pos_, max_seq_,
-        cfg.rope_freq_base, cfg.rms_eps, hs);
+        cfg.rope_params(), cfg.rms_eps, hs);
     fail(hipGetLastError());
     if (active_tiles > 0) {
         kernels::launch_qsa_decode_attn_gated_sparse(kvoff_qfp16_, kvoff_qfull_, off.k, off.v,
