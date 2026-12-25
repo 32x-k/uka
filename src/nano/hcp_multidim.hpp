@@ -9,6 +9,12 @@ namespace nano::hcp::multidim {
 using specialize::PlanPhase;
 using specialize::QuantFormat;
 
+// The validated mailbox is the only path where both cards consume a
+// single dynamic placement. Other shapes keep the established schedule.
+constexpr bool can_balance(int rows, bool dual, bool mailbox, bool checked) {
+  return rows == max_rows && dual && mailbox && checked;
+}
+
 // Inclusive upper bounds. Short covers positive contexts through 1K.
 enum class Bucket : uint32_t {
   Short = 1024,

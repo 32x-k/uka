@@ -11,14 +11,16 @@ namespace gvr = nano::dsa::gvr;
 // packed Row8 and its per-128 scale directly. Every e4()*scale product is
 // exact in float and the accumulation order is the same as the float path, so
 // the output is bit-identical; `UKA_NANO_DSA_FP8=0` keeps the gather path.
-__device__ __forceinline__ float row8_kv(const Row8 &r, int c) {
+template <class KV>
+__device__ __forceinline__ float row8_kv(const KV &r, int c) {
   const Block8 &b = r.kv[c >> 7];
   return e4(b.codes[c & 127]) * b.scale;
 }
 
 // One wave owns a selected key. Keep its eight components per lane in
 // registers across all heads. Only logits cross the kernel boundary.
-__global__ void fp8_logits(const float *q, const Row8 *rows, const int *ids,
+template <class KV>
+__global__ void fp8_logits(const float *q, const KV *rows, const int *ids,
                            int count, float *weights) {
   int m = blockIdx.y, lane = threadIdx.x % 32,
       j = blockIdx.x * 8 + threadIdx.x / 32;
@@ -108,7 +110,8 @@ __global__ void fp8_normalize(float *weights, int count, float *peaks,
 
 // One thread owns a value channel across all heads. Broadcast each
 // decoded value from a register and stage a tile of weights in LDS.
-__global__ void fp8_values(const Row8 *rows, const int *ids, int count,
+template <class KV>
+__global__ void fp8_values(const KV *rows, const int *ids, int count,
                            const float *weights, float *out, int splits) {
   int m = blockIdx.y, s = blockIdx.z, t = threadIdx.x;
   int n = min(count + m, dsa::top), lo = n * s / splits,
@@ -136,7 +139,8 @@ __global__ void fp8_values(const Row8 *rows, const int *ids, int count,
     out[((m * dsa::heads + h) * splits + s) * 256 + t] = acc[h];
 }
 
-inline void short_mqa_fp8_launch(const float *q, const Row8 *rows,
+template <class KV>
+inline void short_mqa_fp8_launch(const float *q, const KV *rows,
                                  const int *ids, int count, float *out,
                                  int tokens, float *weights) {
   int keys = std::min(count + tokens - 1, dsa::top);
@@ -165,7 +169,8 @@ inline void short_mqa_fp8_launch(const float *q, const Row8 *rows,
 }
 
 // Materialize only selected rows in causal order for the scalar MQA reduction.
-__global__ void gather_kv(const Row8 *rows, const int *ids, float *dst, int n) {
+template <class KV>
+__global__ void gather_kv(const KV *rows, const int *ids, float *dst, int n) {
   int m = blockIdx.y, i = blockIdx.x, t = threadIdx.x;
   if (i >= n + m)
     return;
@@ -175,7 +180,7 @@ __global__ void gather_kv(const Row8 *rows, const int *ids, float *dst, int n) {
 }
 
 struct LongCache {
-  Row8 *rows;
+  Cache8 storage;
   Query8 *queries;
   float *scores, *selected;
   int *ids;
@@ -193,17 +198,20 @@ struct LongCache {
     // frees two MXFP4 matrices and scales in each of the 28 routed layers.
     constexpr size_t per_id = 28ull * F * L * 34 / 32;
     const auto config = dsa::execution_config(limit);
-    size_t bytes = 8ull * limit * sizeof(Row8) +
-                   Device::chunk * (sizeof(Query8) + limit * sizeof(float) +
-                                    dsa::top * sizeof(int)) +
+    // Arena rounds every allocation separately, including odd score strides.
+    size_t bytes = dsa::aligned_bytes(8ull * limit * sizeof(Row8)) +
+                   dsa::aligned_bytes(Device::chunk * sizeof(Query8)) +
+                   dsa::aligned_bytes(Device::chunk * limit * sizeof(float)) +
+                   dsa::aligned_bytes(Device::chunk * dsa::top * sizeof(int)) +
                    dsa::attention_bytes(Device::chunk, dsa::top, config) +
                    dsa::window_size(Device::chunk, config) +
-                   dsa::dosa::scratch(Device::chunk, config);
+                   dsa::aligned_bytes(dsa::dosa::scratch(Device::chunk, config));
     return 233 - int((bytes + per_id - 1) / per_id);
   }
   void init(Arena &g, int limit) {
     cfg = dsa::execution_config(limit);
-    rows = (Row8 *)g.alloc(8ull * limit * sizeof(Row8));
+    storage.bind(g.alloc(8ull * limit * sizeof(Row8)), 8ull * limit,
+                 dsa::env_flag("UKA_NANO_DSA_SOA"));
     queries = (Query8 *)g.alloc(Device::chunk * sizeof(Query8));
     scores = (float *)g.alloc(Device::chunk * limit * sizeof(float));
     selected =
@@ -257,8 +265,31 @@ struct LongCache {
         block[m].kv[j].pack(qkv.data() + 4096 * M + (j / 2 * M + m) * 256 +
                             j % 2 * 128);
     }
-    auto cache = rows + size_t(layer) * limit;
+    const size_t offset = size_t(layer) * limit;
+    if (storage.keys) {
+      Index8 index[M];
+      Payload8 payload[M];
+      for (int m = 0; m < M; ++m) {
+        index[m].key = block[m].key;
+        std::copy_n(block[m].kv, 4, payload[m].kv);
+      }
+      HIP(hipMemcpy(storage.keys + offset + pos, index, sizeof(index),
+                    hipMemcpyHostToDevice));
+      HIP(hipMemcpy(storage.values + offset + pos, payload, sizeof(payload),
+                    hipMemcpyHostToDevice));
+      return attend_cache<M>(dev, base, x, pos, limit, prefill, qkv,
+                             storage.keys + offset, storage.values + offset);
+    }
+    auto cache = storage.rows + offset;
     HIP(hipMemcpy(cache + pos, block, sizeof(block), hipMemcpyHostToDevice));
+    return attend_cache<M>(dev, base, x, pos, limit, prefill, qkv, cache, cache);
+  }
+
+  template <int M, class Key, class KV>
+  Vec attend_cache(Device &dev, const std::string &base, const Vec &x, int pos,
+                   int limit, bool prefill, const Vec &qkv, Key *cache,
+                   KV *values) {
+    auto b = base + "indexer.";
     const bool select = dsa::needs_selection(pos, M, dsa::top);
     if (select) {
       Vec z = x;
@@ -301,8 +332,8 @@ struct LongCache {
                       limit, pos + 1, gvr::cap_default, M);
       HIP(hipGetLastError());
     } else if (select && cfg.use_gvr(pos + 1)) {
-      dsa::launch_gvr(scores, limit, pos + 1, M, ids, cand_keys, threshold,
-                      count);
+      dsa::radix_launcher(cfg.radix)(
+          scores, limit, pos + 1, M, ids, cand_keys, threshold, count, nullptr);
       HIP(hipGetLastError());
     } else {
       dsa::choose<<<M, 256>>>(scores, pos + 1, ids, limit);
@@ -310,11 +341,11 @@ struct LongCache {
     }
     dev.put(Input(qkv).first(M * 4096));
     if (cfg.fp8_fusion) {
-      short_mqa_fp8_launch(dev.input, cache, ids, pos + 1, dev.output, M,
+      short_mqa_fp8_launch(dev.input, values, ids, pos + 1, dev.output, M,
                            selected);
     } else {
       gather_kv<<<dim3(std::min(pos + M, dsa::top), M), 512>>>(
-          cache, ids, selected, pos + 1);
+          values, ids, selected, pos + 1);
       HIP(hipGetLastError());
       short_mqa_launch(dev.input, selected, pos + 1, dev.output, dsa::top * 512,
                        M);

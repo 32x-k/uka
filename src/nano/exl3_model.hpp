@@ -584,6 +584,9 @@ struct Exl3Model {
   // of the R9700's, so the nominal 3:1 split (stride 4) over-subscribes it.
   // Cold jobs always go there.
   int dual_stride = 8;
+  bool balance_checked = false;
+  std::vector<hcp::VerifyCost> verify_costs;
+  uint64_t balanced_blocks = 0;
   EngramSidecar *engram = nullptr;
   EngramTokens engram_tokens{};
 
@@ -2261,9 +2264,10 @@ struct Exl3Model {
     // R9700; the rest of the experts stay in the 8060S UMA arena.
     hcp_stats = ck.stats();
     Exl3Stats stats = hcp_stats;
+    long_buf.cfg = dsa::execution_config(limit);
     Exl3Sizes sizes =
         exl3_sizes(stats, 3 * GiB / 2 +
-                              DsaLong::workspace_extra(limit, mtp, chunk));
+                              DsaLong::workspace_extra(limit, mtp, chunk, long_buf.cfg));
     Exl3Plan plan = plan_exl3(sizes, 31 * GiB);
     std::vector<std::string> groups;
     for (int i = 1; i < 72; i++)
@@ -2323,7 +2327,7 @@ struct Exl3Model {
     // float cache. Past 2048 the same block holds the FP8 Row8 cache, the
     // draft rows and the indexer scratch, so the allocator chunk is unchanged.
     if (long_ctx)
-      long_buf.init(gpu[0], limit, mtp, chunk);
+      long_buf.init(gpu[0], gpu[1], limit, mtp, chunk);
     else
       cache = (float *)gpu[0].alloc(9 * dsa::top * 512 * sizeof(float));
     wide = (float *)gpu[0].alloc(chunk * 3 * D * sizeof(float));
@@ -2430,6 +2434,15 @@ struct Exl3Model {
     upload_gdp_meta();
     upload_layer_meta();
     hcp_init();
+    if (long_buf.shards.cut && !hcp_active()) {
+      // HCP normally probes peer payload integrity in both directions.
+      use(0);
+      (void)hipDeviceEnablePeerAccess(gpu[1].id, 0);
+      use(1);
+      (void)hipDeviceEnablePeerAccess(gpu[0].id, 0);
+      require(hcp_peer_copy(0, 1) && hcp_peer_copy(1, 0));
+      use(0);
+    }
     // S7-S9: the verified catalog, the topology/generation the multidimensional
     // key needs, and the scratch ledger. Built before the plan so the plan's
     // kernel spellings and payload layouts are resolved against them.
@@ -2442,11 +2455,16 @@ struct Exl3Model {
     hcp_plan_build();
     if (hcp::wants_dispatch(hcp_mode) || hcp_mode == hcp::Mode::Probe)
       hcp_specialize();
+    if (dsa::env_flag("UKA_NANO_BALANCE_VERIFY") && mtp && hcp_active() &&
+        dual_moe && hcp_mbox_route && !kernel_bytes_enabled())
+      preflight_verify();
     load_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
             .count();
   }
   ~Exl3Model() {
+    if (balance_checked)
+      std::cout << "hcp balanced_verify_layers=" << balanced_blocks << std::endl;
     use(0);
     HIP(hipHostFree(upload));
     HIP(hipHostFree(download));
@@ -3570,6 +3588,25 @@ struct Exl3Model {
   void long_attention_dev(const std::string &base, const float *src, int layer,
                           int pos, int rows, float *qkv, float *mqa_out,
                           uint32_t key, bool prefill) {
+    auto &cache = long_buf.cache;
+    // The draft has separate storage. Never form a pointer past layer seven.
+    size_t offset = layer == 8 ? 0 : size_t(layer) * limit;
+    if (cache.keys)
+      long_attention_impl(
+          base, src, layer, pos, rows, qkv, mqa_out, key, prefill,
+          cache.keys + (long_buf.shards.cut && layer != 8
+                            ? size_t(layer) * long_buf.shards.cut
+                            : offset),
+          cache.values + offset);
+    else
+      long_attention_impl(base, src, layer, pos, rows, qkv, mqa_out, key,
+                          prefill, cache.rows + offset, cache.rows + offset);
+  }
+
+  template <class Key, class KV>
+  void long_attention_impl(const std::string &base, const float *src, int layer,
+                           int pos, int rows, float *qkv, float *mqa_out,
+                           uint32_t key, bool prefill, Key *cache, KV *values) {
     const bool draft = layer == 8;
     require(!draft || long_buf.draft_rows);
     const auto b = base + "indexer.";
@@ -3585,9 +3622,21 @@ struct Exl3Model {
     if (draft)
       pack_key_rows_t<DraftRow><<<rows, 128, 0, 0>>>(
           long_buf.draft_rows + pos, long_buf.key_norm);
-    else
-      pack_key_rows_t<Row8><<<rows, 128, 0, 0>>>(
-          long_buf.rows + size_t(layer) * limit + pos, long_buf.key_norm);
+    else {
+      auto &shards = long_buf.shards;
+      int here = shards.cut ? std::clamp(shards.cut - pos, 0, rows) : rows;
+      if (here)
+        pack_key_rows_t<Key><<<here, 128, 0, 0>>>(cache + pos, long_buf.key_norm);
+      if (here < rows) {
+        static_assert(chunk * sizeof(Index8) <=
+                      Device::chunk * dsa::top * 16 * sizeof(float));
+        auto packed = reinterpret_cast<Index8 *>(long_buf.selected);
+        pack_key_rows_t<<<rows - here, 128, 0, 0>>>(
+            packed, long_buf.key_norm + here * 128);
+        HIP(hipGetLastError());
+        shards.append(layer, pos + here - shards.cut, packed, rows - here);
+      }
+    }
     // Only rows whose causal prefix can exceed top-k need the indexer queries
     // and scores; the earlier rows still get ids 0..n-1 from choose.
     if (select) {
@@ -3604,17 +3653,23 @@ struct Exl3Model {
                                           rows * 4096, rows * 4352);
     else
       store_kv_rows<<<rows, 128, 0, 0>>>(
-          long_buf.rows + size_t(layer) * limit, qkv, rows, pos);
+          values, qkv, rows, pos);
     // The score and selected-row buffers are chunk-sized, so a prefill block is
     // reduced in the same 16-row groups the short path uses. The stream keeps
     // each group's choose/gather/MQA ordered.
     for (int g = 0; g < rows; g += Device::chunk) {
       const int r = std::min<int>(Device::chunk, rows - g);
       const int p = pos + g;
-      auto *cache = long_buf.rows + size_t(layer) * limit;
       // The draft layer is one Row8-equivalent block with float KV, so it keeps
       // the exact full-range radix. DoSA++ tiling is prefill-only.
-      if (select && !draft && long_buf.cfg.stream) {
+      bool distributed =
+          !draft && long_buf.shards.cut && p + r > long_buf.shards.cut;
+      if (distributed) {
+        long_buf.shards.select(
+            layer, long_buf.queries + g,
+            long_buf.cache.keys + size_t(layer) * long_buf.shards.cut, p + 1, r,
+            long_buf.scores, long_buf.ids, long_buf.selected);
+      } else if (select && !draft && long_buf.cfg.stream) {
         HIP(hipMemsetAsync(long_buf.count, 0, r * sizeof(unsigned)));
         const int ns = dsa::batch_samples(p, r);
         rank_keys_sample<<<dim3((ns + 3) / 4, r), 128, 0, 0>>>(
@@ -3636,47 +3691,38 @@ struct Exl3Model {
             long_buf.queries + g, long_buf.draft_rows, long_buf.scores, limit,
             p + 1);
       }
-      if (draft) {
-        dsa::choose<<<r, 256, 0, 0>>>(long_buf.scores, p + 1, long_buf.ids,
-                                      limit);
-        if (!long_buf.cfg.fp8_fusion)
-          gather_draft<<<dim3(std::min(p + r, dsa::top), r), 512, 0, 0>>>(
-              long_buf.draft_rows, long_buf.ids, long_buf.selected, p + 1);
-      } else if (long_buf.cfg.stream) {
-        // Fills 0..len-1 itself while the prefix still fits the top-k.
-        stream_finalize(
-            long_buf.queries + g, cache, long_buf.scores, long_buf.cand_keys,
-            long_buf.cand_ids, long_buf.count, long_buf.ids, limit, p + 1,
-            dsa::gvr::cap_default, r);
-        if (!long_buf.cfg.fp8_fusion)
-          gather_kv<<<dim3(std::min(p + r, dsa::top), r), 512, 0, 0>>>(
-              cache, long_buf.ids, long_buf.selected, p + 1);
-      } else if (long_buf.cfg.use_gvr(p + 1)) {
-        if (select) {
-          dsa::launch_gvr(long_buf.scores, limit, p + 1, r, long_buf.ids,
-                          long_buf.cand_keys, long_buf.threshold,
-                          long_buf.count);
+      if (!distributed) {
+        if (!draft && long_buf.cfg.stream) {
+          // Fills 0..len-1 itself while the prefix still fits the top-k.
+          stream_finalize(long_buf.queries + g, cache, long_buf.scores,
+                          long_buf.cand_keys, long_buf.cand_ids, long_buf.count,
+                          long_buf.ids, limit, p + 1, dsa::gvr::cap_default, r);
+        } else if (select && !draft && long_buf.cfg.use_gvr(p + 1)) {
+          dsa::radix_launcher(long_buf.cfg.radix)(
+              long_buf.scores, limit, p + 1, r, long_buf.ids,
+              long_buf.cand_keys, long_buf.threshold, long_buf.count, nullptr);
         } else {
           dsa::choose<<<r, 256, 0, 0>>>(long_buf.scores, p + 1, long_buf.ids,
                                         limit);
         }
-        if (!long_buf.cfg.fp8_fusion)
-          gather_kv<<<dim3(std::min(p + r, dsa::top), r), 512, 0, 0>>>(
-              cache, long_buf.ids, long_buf.selected, p + 1);
-      } else {
-        dsa::choose<<<r, 256, 0, 0>>>(long_buf.scores, p + 1, long_buf.ids,
-                                      limit);
-        if (!long_buf.cfg.fp8_fusion)
-          gather_kv<<<dim3(std::min(p + r, dsa::top), r), 512, 0, 0>>>(
-              cache, long_buf.ids, long_buf.selected, p + 1);
+      }
+      if (!long_buf.cfg.fp8_fusion) {
+        dim3 grid(std::min(p + r, dsa::top), r);
+        if (draft)
+          gather_draft<<<grid, 512, 0, 0>>>(long_buf.draft_rows, long_buf.ids,
+                                            long_buf.selected, p + 1);
+        else
+          gather_kv<<<grid, 512, 0, 0>>>(values, long_buf.ids,
+                                         long_buf.selected, p + 1);
       }
       if (draft && long_buf.cfg.fp8_fusion)
         short_mqa_draft_launch(qkv + size_t(g) * 4096, long_buf.draft_rows,
-                               long_buf.ids, p + 1,
-                               mqa_out + size_t(g) * 4096, r);
+                               long_buf.ids, p + 1, mqa_out + size_t(g) * 4096,
+                               r);
       else if (!draft && long_buf.cfg.fp8_fusion)
-        short_mqa_fp8_launch(qkv + size_t(g) * 4096, cache, long_buf.ids, p + 1,
-                             mqa_out + size_t(g) * 4096, r, long_buf.selected);
+        short_mqa_fp8_launch(qkv + size_t(g) * 4096, values, long_buf.ids,
+                             p + 1, mqa_out + size_t(g) * 4096, r,
+                             long_buf.selected);
       else
         short_mqa_launch(qkv + size_t(g) * 4096, long_buf.selected, p + 1,
                          mqa_out + size_t(g) * 4096, dsa::top * 512, r);
@@ -4148,12 +4194,22 @@ struct Exl3Model {
     rt.used[1] = hcp_cold[size_t(idx)] || rt.split;
     const int slot = int(epoch % unsigned(hcp_events));
     use(0);
+    const bool dynamic = hcp::multidim::can_balance(
+        int(M), rt.split, hcp_mbox_route, balance_checked && hcp_prompt_done);
+    auto *owned = hcp_owned_next(0);
     hcp_route<E, A><<<int(M), E, 0, 0>>>(
         hcp_group_dev[0][idx], proj, hcp_plan_of(0, idx, epoch, M), hcp_ids[0],
         hcp_w[0], hcp_mask[0], rt.split ? dual_stride : 0, int(M), A,
         hcp_ring_dev, hcp_ring.slots(), epoch, idx, hcp_rowfault[0],
-        hcp_mbox[0], unsigned(slot), hcp_owned_next(0));
+        hcp_mbox[0], unsigned(slot), dynamic ? nullptr : owned);
     HIP(hipGetLastError());
+    if (dynamic) {
+      hcp_balance_verify<<<1, 64>>>(
+          hcp_mbox[0] + slot, hcp_rowfault[0], hcp_hot_dev[0] + size_t(idx) * E,
+          hcp_mask[0], hcp_plan_of(0, idx, epoch, M), verify_costs[idx], owned);
+      HIP(hipGetLastError());
+      ++balanced_blocks;
+    }
     // Close the mailbox record only after every row's ids and mask are written,
     // so the copy the second card receives is never a half written plan.
     hcp_publish<<<1, 1, 0, 0>>>(hcp_mbox[0], unsigned(slot), epoch, idx, int(M),
@@ -4175,13 +4231,19 @@ struct Exl3Model {
         HIP(hipMemcpy(mask.data(), hcp_mask[0], mask.size(),
                       hipMemcpyDeviceToHost));
         auto &hot_of = hot_set.at(base);
+        int8_t expected[hcp_jobs_max]{};
+        if (dynamic) {
+          for (int id : ids)
+            require(id >= 0 && id < E);
+          hcp::balance_verify(ids.data(), hot_of.data(), expected, verify_costs[idx]);
+        }
         int bad = 0;
         for (int m = 0; m < int(M); m++) {
           auto want = route(Input(back).subspan(size_t(m) * E, E),
                             vectors.at(base + "router_biases"));
           for (int j = 0; j < A; j++) {
             const size_t at = size_t(m) * A + size_t(j);
-            const int want_dev =
+            const int want_dev = dynamic ? expected[at] :
                 hcp::expert_device(m, j, hot_of.at(size_t(want[size_t(j)].id)),
                                    rt.split ? dual_stride : 0, int(M), A);
             const bool same = ids[at] == want[size_t(j)].id &&
@@ -4297,6 +4359,69 @@ struct Exl3Model {
     if (!latent_only)
       p.up.z += size_t(M) * E;
     return p;
+  }
+
+  // Exercise every duplicated expert with identical nonzero latents before
+  // allowing a single dynamic dispatch. Reuse the production descriptor slots,
+  // batch kernels, activation, and ticket buffers. No steady-state readback.
+  void preflight_verify() {
+    constexpr int rows = hcp::max_rows, jobs = rows * A;
+    auto req = hcp_spec_request(rows);
+    verify_costs.resize(hcp_index.size());
+    Vec input(rows * L);
+    for (int i = 0; i < rows * L; ++i)
+      input[i] = float((i * 37) % 257 - 128) / 128.f;
+    Vec output[2] = {Vec(jobs * L), Vec(jobs * L)};
+    int tested = 0;
+    for (auto &[base, idx] : hcp_index) {
+      const auto &resident = hot_set.at(base);
+      std::vector<int> hot;
+      for (int i = 0; i < E; ++i)
+        if (resident[i])
+          hot.push_back(i);
+      auto rate = hcp_rate.at(idx);
+      verify_costs[idx] = hcp::specialize::verify_cost(
+          req, exl3_weight_bytes(F, L, rate[0]) + exl3_weight_bytes(L, F, rate[1]),
+          sizeof(HcpMailbox) + rows * (hcp_latent_only ? L : L + E) * sizeof(float),
+          jobs * L * sizeof(float));
+      for (size_t start = 0; start < hot.size(); start += jobs) {
+        int ids[jobs];
+        for (int i = 0; i < jobs; ++i)
+          ids[i] = hot[std::min(start + i, hot.size() - 1)];
+        for (int d = 0; d < 2; ++d) {
+          use(d);
+          auto stream = stream_of(d);
+          auto plan = hcp_plan_of(d, idx, 1, rows);
+          HIP(hipMemcpy((d ? hcp_proj1 : dproj) + rows * E, input.data(),
+                        input.size() * sizeof(float), hipMemcpyHostToDevice));
+          HIP(hipMemcpy(hcp_ids[d], ids, sizeof(ids), hipMemcpyHostToDevice));
+          HIP(hipMemset(eout[d], 0xff, jobs * L * sizeof(float)));
+          HIP(hipStreamSynchronize(nullptr));
+          hcp_check_jobs<<<1, 64, 0, stream>>>(plan, hcp_ids[d]);
+          HIP(hipGetLastError());
+          hcp_pass<rows>(d, idx, 0);
+          exl3_activate<<<(jobs * F + 255) / 256, 256, 0, stream>>>(pre[d], jobs * F);
+          hcp_pass<rows>(d, idx, 1);
+          HIP(hipStreamSynchronize(stream));
+          HIP(hipMemcpy(output[d].data(), eout[d], jobs * L * sizeof(float),
+                        hipMemcpyDeviceToHost));
+        }
+        use(0);
+        for (int i = 0; i < jobs; ++i) {
+          const float *a = output[0].data() + i * L;
+          const float *b = output[1].data() + i * L;
+          if (std::memcmp(a, b, L * sizeof(float)) ||
+              !std::all_of(a, a + L, [](float x) { return std::isfinite(x); })) {
+            std::cout << "hcp balance rejected layer=" << idx
+                      << " expert=" << ids[i] << std::endl;
+            return;
+          }
+        }
+        tested += int(std::min(size_t(jobs), hot.size() - start));
+      }
+    }
+    balance_checked = tested > 0;
+    std::cout << "hcp balance checked_experts=" << tested << std::endl;
   }
 
   // One expert pass on one card. The descriptors came from the router, so this

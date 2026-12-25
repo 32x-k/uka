@@ -310,6 +310,21 @@ struct Request {
   ExecutionPlan baseline{}; // returned unchanged when nothing survives
 };
 
+inline VerifyCost verify_cost(const Request &req, size_t weight_bytes,
+                              size_t send_bytes, size_t return_bytes) {
+  auto copy = [](const LinkProfile &link, size_t bytes) {
+    return link.latency_ns + bytes / link.bandwidth_gbps;
+  };
+  auto service = [&](int d) {
+    return unsigned(req.costs.expert_ns + weight_bytes / req.devices[d].bandwidth_gbps);
+  };
+  double transfer = copy(req.links[0][1], send_bytes) +
+                    copy(req.links[1][0], return_bytes);
+  return {service(0), service(1),
+          unsigned(req.costs.sync_ns + (1 - req.costs.async_overlap) * transfer),
+          unsigned(req.costs.expert_ns)};
+}
+
 struct Candidate {
   std::string_view name;
   std::string_view feature;

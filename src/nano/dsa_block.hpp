@@ -37,6 +37,30 @@ struct Block8 {
 struct Row8 {
   Block8 key, kv[4];
 };
+struct Index8 {
+  Block8 key;
+};
+struct Payload8 {
+  Block8 kv[4];
+};
+static_assert(sizeof(Index8) + sizeof(Payload8) == sizeof(Row8));
+static_assert(sizeof(Row8) == 660);
+
+// Partition a single arena reservation. Only the active representation is
+// populated. Both planes include all layers and use the original row indices.
+struct Cache8 {
+  Row8 *rows = nullptr;
+  Index8 *keys = nullptr;
+  Payload8 *values = nullptr;
+  void bind(byte *storage, size_t count, bool soa) {
+    if (soa) {
+      keys = reinterpret_cast<Index8 *>(storage);
+      values = reinterpret_cast<Payload8 *>(storage + count * sizeof(Index8));
+    } else {
+      rows = reinterpret_cast<Row8 *>(storage);
+    }
+  }
+};
 struct Query8 {
   Block8 heads[4];
   float mix[4];

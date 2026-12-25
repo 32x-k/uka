@@ -245,6 +245,28 @@ static void tuning() {
 }
 
 int main() {
+  {
+    constexpr int jobs = max_rows * max_top;
+    int ids[jobs];
+    bool hot[jobs];
+    int8_t mask[jobs];
+    for (int i = 0; i < jobs; ++i) {
+      ids[i] = i;
+      hot[i] = i > 1;
+    }
+    ids[17] = ids[3];
+    balance_verify(ids, hot, mask, {10, 20, 10, 1});
+    int moved = 0;
+    for (int i = 0; i < jobs; ++i) {
+      CHECK(mask[i] == 0 || mask[i] == 1);
+      moved += mask[i];
+    }
+    CHECK(mask[0] && mask[1] && mask[17] == mask[3]);
+    CHECK(moved > 2 && moved < jobs);
+    balance_verify(ids, hot, mask, {10, 20, 1000, 1});
+    for (int i = 0; i < jobs; ++i)
+      CHECK(mask[i] == (i < 2));
+  }
   plans();
   prefixes();
   faults();

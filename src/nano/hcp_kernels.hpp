@@ -8,6 +8,7 @@
 #include "exl3_kernels.hpp"
 #define HCP_DEVICE_CODE 1
 #include "hcp.hpp"
+#include "hcp_plan.hpp"
 
 namespace nano {
 
@@ -97,6 +98,51 @@ HCP_HOST_DEVICE inline void hcp_make_job(Exl3Job &j, const HcpPlan &p,
   j.nblocks = pass.rows / 128;
   j.splits = pass.splits;
   j.per = pass.per;
+}
+
+// Rebuild both descriptors before publication. No route weight or slot
+// changes. An invalid row leaves the original faulted plan intact.
+__global__ void hcp_balance_verify(HcpMailbox *mail, const unsigned *fault,
+                                   const unsigned char *hot, int8_t *mask,
+                                   HcpPlan plan, hcp::VerifyCost cost,
+                                   unsigned *owned_count) {
+  constexpr int jobs = hcp::max_rows * A;
+  int i = threadIdx.x;
+  __shared__ int ids[jobs];
+  __shared__ int8_t placement[jobs];
+  __shared__ int bad;
+  if (i == 0)
+    bad = 0;
+  __syncthreads();
+  if (i < jobs) {
+    ids[i] = mail->ids[i];
+    if (ids[i] < 0 || ids[i] >= E || fault[i / A])
+      atomicOr(&bad, 1);
+  }
+  __syncthreads();
+  if (bad)
+    return;
+  if (!i)
+    hcp::balance_verify(ids, hot, placement, cost);
+  __syncthreads();
+  if (i < jobs) {
+    mask[i] = mail->mask[i] = placement[i];
+    int owned = !placement[i];
+    if (owned_count && owned)
+      atomicAdd(owned_count, 1u);
+    hcp_make_job(plan.jobs[i], plan, plan.up, i, ids[i], owned, 0);
+    hcp_make_job(plan.jobs[jobs + i], plan, plan.down, i, ids[i], owned, 1);
+  }
+}
+
+// Preflight uses only ids with a verified copy in both tables.
+__global__ void hcp_check_jobs(HcpPlan plan, const int *ids) {
+  constexpr int jobs = hcp::max_rows * A;
+  int i = threadIdx.x;
+  if (i < jobs) {
+    hcp_make_job(plan.jobs[i], plan, plan.up, i, ids[i], 1, 0);
+    hcp_make_job(plan.jobs[jobs + i], plan, plan.down, i, ids[i], 1, 1);
+  }
 }
 
 // The plan it publishes is the layer's own decision: the top-A ids, their

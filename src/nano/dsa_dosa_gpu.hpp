@@ -28,7 +28,8 @@ __global__ void seed_floor(const float *scores, int stride, unsigned *cut) {
 
 // One workgroup builds the box once for all queries. Each wave evaluates
 // its own causal row. Including future keys in the box can only widen it.
-__global__ void prune(const Query8 *queries, const Row8 *cache, float *scores,
+template <class Key>
+__global__ void prune(const Query8 *queries, const Key *cache, float *scores,
                       int stride, int n, int rows, const unsigned *cut) {
   __shared__ Range box[idim], scales;
   int base = pool + blockIdx.x * block, t = threadIdx.x;
@@ -74,8 +75,9 @@ __global__ void unpack_queries(const Query8 *queries, Expanded *out) {
 
 // Eight physical lanes emulate a wave per key. Reuse the decoded key
 // across queries, but never share scores, head activations or cutoffs.
+template <class Key>
 __global__ void rank_tile(const Query8 *queries, const Expanded *expanded,
-                          const Row8 *cache, float *scores, int stride, int n,
+                          const Key *cache, float *scores, int stride, int n,
                           int rows) {
   int j = blockIdx.x * 16 + threadIdx.x / 8, lane = threadIdx.x % 8;
   int first = blockIdx.y * 16, end = min(first + 16, rows);
@@ -111,7 +113,8 @@ __global__ void rank_tile(const Query8 *queries, const Expanded *expanded,
   }
 }
 
-inline void rank(Selector mode, const Query8 *q, const Row8 *cache,
+template <class Key>
+inline void rank(Selector mode, const Query8 *q, const Key *cache,
                  float *scores, int stride, int n, int rows, void *work,
                  hipStream_t st = nullptr) {
   int len = n + rows - 1;

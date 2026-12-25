@@ -13,6 +13,8 @@ struct Config {
   int min_keys = 0;
   Selector selector = Selector::Standard;
 
+  int radix = 0;
+
   constexpr bool reuse_attention() const { return gvr && min_keys > 0; }
 
   // Use the shortest row so a causal batch never promotes a short prefix.
@@ -27,7 +29,7 @@ inline bool env_flag(const char *name) {
   return e && *e && std::strcmp(e, "0") != 0;
 }
 
-inline Config execution_config(int limit = 0) {
+inline Config base_config(int limit) {
   const char *mode = std::getenv("UKA_NANO_DSA_MODE");
   if (mode && !std::strcmp(mode, "legacy"))
     return {};
@@ -43,6 +45,19 @@ inline Config execution_config(int limit = 0) {
   bool tiled = (!mode || !*mode) && !stream && !gvr && limit > top;
   return {gvr, stream, env_flag("UKA_NANO_DSA_FP8"), 0,
           tiled ? Selector::Plus : Selector::Standard};
+}
+
+inline Config execution_config(int limit = 0) {
+  Config cfg = base_config(limit);
+  const char *bits = std::getenv("UKA_NANO_DSA_RADIX");
+  const char *mode = std::getenv("UKA_NANO_DSA_MODE");
+  if (bits && !cfg.stream && (!mode || std::strcmp(mode, "legacy")) &&
+      (!std::strcmp(bits, "10") || !std::strcmp(bits, "11"))) {
+    cfg.radix = bits[1] == '1' ? 11 : 10;
+    cfg.gvr = true;
+    cfg.min_keys = top + 1;
+  }
+  return cfg;
 }
 
 inline bool fusion_requested() { return execution_config().fp8_fusion; }

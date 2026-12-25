@@ -9,6 +9,39 @@
 
 namespace nano::hcp {
 
+// Predicted completion time for a four-row mailbox. All costs are in
+// nanoseconds. Cold work is pinned, repeated ids stay on the same device.
+struct VerifyCost {
+  unsigned primary, peer, transfer, reuse;
+};
+
+template <class Hot>
+HCP_HOST_DEVICE inline void balance_verify(const int *ids, const Hot *hot,
+                                            int8_t *mask, VerifyCost cost) {
+  constexpr int jobs = max_rows * max_top;
+  unsigned ready[2] = {0, cost.transfer};
+  for (int i = 0; i < jobs; ++i) {
+    mask[i] = hot[ids[i]] ? -1 : 1;
+    if (mask[i] == 1)
+      ready[1] += cost.peer;
+  }
+  for (int i = 0; i < jobs; ++i) {
+    if (mask[i] != -1)
+      continue;
+    unsigned repeats = 0;
+    for (int j = i + 1; j < jobs; ++j)
+      repeats += ids[i] == ids[j];
+    unsigned shared = repeats * cost.reuse;
+    unsigned a = ready[0] + cost.primary + shared;
+    unsigned b = ready[1] + cost.peer + shared;
+    int owner = b < a;
+    ready[owner] = owner ? b : a;
+    for (int j = i; j < jobs; ++j)
+      if (ids[i] == ids[j])
+        mask[j] = int8_t(owner);
+  }
+}
+
 enum class Model { MXFP4, Exl3Int8, Glimmer };
 enum class Layer { Qsa, Gdn, Hc, Ple, Gdp, Dsa, Shortcut, Moe, Dense, Head };
 enum class Device { R9700, Igpu, Host };

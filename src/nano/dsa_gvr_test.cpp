@@ -184,7 +184,16 @@ static void execution_tests() {
              *s = "UKA_NANO_DSA_STREAM_TOPK", *f = "UKA_NANO_DSA_FP8";
   for (auto v : {mode, g, s, f})
     unsetenv(v);
+  unsetenv("UKA_NANO_DSA_RADIX");
   check(!window_size(16, execution_config()), "default");
+  for (const char *bits : {"10", "11", "11x"}) {
+    setenv("UKA_NANO_DSA_RADIX", bits, 1);
+    auto plan = execution_config(131072);
+    check(plan.radix == (bits[2] ? 0 : std::atoi(bits)), "radix override");
+    check(!window_size(16, plan) && !plan.use_gvr(top), "radix short");
+    check(plan.use_gvr(top + 1) == !bits[2], "radix long");
+  }
+  unsetenv("UKA_NANO_DSA_RADIX");
   setenv(mode, "auto", 1);
   check(!window_size(16, execution_config(gvr_start - 1)), "short allocation");
   auto automatic = execution_config(131072);

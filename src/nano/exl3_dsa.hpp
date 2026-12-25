@@ -8,6 +8,7 @@
 // key and reduces to the same arithmetic.
 #include "dsa_exec.hpp"
 #include "long_mqa.hpp"
+#include "dsa_shards.hpp"
 
 namespace nano {
 
@@ -74,7 +75,8 @@ inline void short_mqa_draft_launch(const float *q, const DraftRow *rows,
 struct DsaLong {
   static constexpr int norm_stride = 2 * D + 2 * 128;
 
-  Row8 *rows = nullptr;
+  Cache8 cache;
+  dsa::Shards shards{};
   DraftRow *draft_rows = nullptr;
   Query8 *queries = nullptr;
   float *scores = nullptr, *selected = nullptr;
@@ -93,10 +95,11 @@ struct DsaLong {
     return dsa::window_size(Device::chunk, config);
   }
 
-  static size_t bytes(int limit, bool with_draft, int rows_cap, dsa::Config config) {
+  static size_t bytes(int limit, bool with_draft, int rows_cap, dsa::Config config, int cut = 0) {
     size_t n = 0;
     auto add = [&](size_t b) { n += dsa::aligned_bytes(b); };
-    add(8ull * size_t(limit) * sizeof(Row8));
+    add(8ull * (size_t(limit) * sizeof(Payload8) +
+                size_t(cut ? cut : limit) * sizeof(Index8)));
     if (with_draft)
       add(size_t(limit) * sizeof(DraftRow));
     add(size_t(rows_cap) * sizeof(Query8));
@@ -118,23 +121,34 @@ struct DsaLong {
   // Arena chunk for every limit up to about 8K, so only the bytes past that
   // chunk displace a hot expert from the R9700. The 16-row score/selected
   // scratch is 64 MiB of that total and does not grow with the limit.
-  static size_t workspace_extra(int limit, bool with_draft, int rows_cap) {
+  static size_t workspace_extra(int limit, bool with_draft, int rows_cap,
+                                dsa::Config plan) {
     if (limit <= dsa::top)
       return 0;
     constexpr size_t chunk = size_t(128) << 20;
     const size_t short_bytes =
         std::max(size_t(9) * size_t(dsa::top) * 512 * sizeof(float), chunk);
     // Hold the expert placement fixed across gather and fused A/B runs.
-    auto plan = dsa::execution_config(limit);
     plan.fp8_fusion = false;
     const size_t long_bytes =
         std::max(bytes(limit, with_draft, rows_cap, plan), chunk);
     return long_bytes > short_bytes ? long_bytes - short_bytes : 0;
   }
 
-  void init(Arena &g, int limit, bool with_draft, int rows_cap) {
-    cfg = dsa::execution_config(limit);
-    const size_t capacity = bytes(limit, with_draft, rows_cap, cfg);
+  void init(Arena &g, Arena &peer, int limit, bool with_draft, int rows_cap) {
+    // Keep the original expert placement budget for controlled comparisons.
+    int cut = 0;
+    if (const char *v = std::getenv("UKA_NANO_DSA_PREFIX")) {
+      char *end = nullptr;
+      long prefix = std::strtol(v, &end, 10);
+      require(end != v && !*end && prefix >= dsa::top + Device::chunk &&
+              prefix < limit && !cfg.stream);
+      cut = int(prefix);
+      shards.init(peer, g.id, cut, limit, Device::chunk, 8,
+                  dsa::env_flag("UKA_NANO_DSA_QUORUM"));
+    }
+    static_assert(dsa::gvr_sample_max == dsa::gvr::sample_default);
+    const size_t capacity = bytes(limit, with_draft, rows_cap, cfg, cut);
     byte *start = (byte *)g.alloc(capacity);
     byte *p = start;
     auto take = [&](size_t b) {
@@ -143,7 +157,14 @@ struct DsaLong {
       p += dsa::aligned_bytes(b);
       return r;
     };
-    rows = (Row8 *)take(8ull * size_t(limit) * sizeof(Row8));
+    const size_t count_rows = 8ull * limit;
+    if (cut) {
+      auto base = take(8ull * cut * sizeof(Index8) + count_rows * sizeof(Payload8));
+      cache.bind(base, 8ull * cut, true);
+    } else {
+      cache.bind(take(count_rows * sizeof(Row8)), count_rows,
+                 dsa::env_flag("UKA_NANO_DSA_SOA"));
+    }
     if (with_draft)
       draft_rows = (DraftRow *)take(size_t(limit) * sizeof(DraftRow));
     queries = (Query8 *)take(size_t(rows_cap) * sizeof(Query8));
@@ -199,15 +220,19 @@ __device__ __forceinline__ void pack_block_dev(Block8 &dst, const float *p) {
       peak[threadIdx.x] = fmaxf(peak[threadIdx.x], peak[threadIdx.x + step]);
     __syncthreads();
   }
-  const float z = peak[0] ? exp2f(ceilf(log2f(peak[0] / 448.f))) : 1.f;
+  const float maximum = peak[0];
+  // All waves must snapshot the reduction before the next KV group reuses it.
+  __syncthreads();
+  const float z = maximum ? exp2f(ceilf(log2f(maximum / 448.f))) : 1.f;
   for (int i = threadIdx.x; i < 128; i += blockDim.x)
     dst.codes[i] = encode8(p[i] / z);
   if (!threadIdx.x)
     dst.scale = z;
 }
 
+template <class KV>
 __global__ __launch_bounds__(128) void store_kv_rows(
-    Row8 *__restrict__ rows, const float *__restrict__ qkv, int M, int pos) {
+    KV *__restrict__ rows, const float *__restrict__ qkv, int M, int pos) {
   const int r = blockIdx.x;
   const float *k = qkv + size_t(M) * 4096 + size_t(r) * 256;
   const float *v = qkv + size_t(M) * 4352 + size_t(r) * 256;

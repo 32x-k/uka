@@ -14,7 +14,8 @@ namespace gvr = nano::dsa::gvr;
 // Original full-range scorer. Kept as the reference for the fused streaming
 // path: both use the same per-lane accumulation order, so their scores are
 // bit-identical.
-__global__ void rank_keys(const Query8 *queries, const Row8 *cache,
+template <class Key>
+__global__ void rank_keys(const Query8 *queries, const Key *cache,
                           float *scores, int stride, int n,
                           const unsigned *counts = nullptr, unsigned cap = 0) {
   int m = blockIdx.y, j = blockIdx.x * 4 + threadIdx.x / 32;
@@ -34,7 +35,8 @@ __global__ void rank_keys(const Query8 *queries, const Row8 *cache,
 }
 // Same score as rank_keys(), evaluated only for the sampled positions. The
 // sample is deterministic (stride n/s) so the cutoff is reproducible.
-__global__ void rank_keys_sample(const Query8 *queries, const Row8 *cache,
+template <class Key>
+__global__ void rank_keys_sample(const Query8 *queries, const Key *cache,
                                  float *sample, int sample_stride, int n,
                                  int sample_limit) {
   int m = blockIdx.y;
@@ -117,7 +119,8 @@ __global__ void gvr_estimate_sample(const float *sample, int sample_stride,
 // in the same lane order as rank_keys(), but only the key and position of a
 // survivor are written. count keeps counting past cap so the finalizer can
 // detect an overflow.
-__global__ void rank_keys_stream(const Query8 *queries, const Row8 *cache,
+template <class Key>
+__global__ void rank_keys_stream(const Query8 *queries, const Key *cache,
                                  unsigned *cand_keys, int *cand_ids,
                                  unsigned *count, const unsigned *threshold,
                                  int stride, int n, int cap) {
@@ -190,7 +193,8 @@ __global__ void stream_finish(const float *scores, const unsigned *cand_keys,
     out[i] = sel[i];
 }
 
-inline void stream_finalize(const Query8 *queries, const Row8 *cache,
+template <class Key>
+inline void stream_finalize(const Query8 *queries, const Key *cache,
                             float *scores, const unsigned *keys,
                             const int *positions, const unsigned *count,
                             int *ids, int stride, int n, int cap, int rows,

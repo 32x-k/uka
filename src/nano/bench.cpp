@@ -3,7 +3,7 @@
 #include "dsa_stream.hpp"
 #include "exl3_checkpoint.hpp"
 #include "exl3_kernels.hpp"
-#include "long_mqa.hpp"
+#include "exl3_dsa.hpp"
 struct Graph {
   hipStream_t stream;
   hipGraph_t graph;
@@ -763,7 +763,42 @@ void wmma_check() {
 // pair is run on the same synthetic scores and the selected sets are required
 // to be identical. This entry point is compiled for both HIP architectures; it
 // is not part of the GPU smoke lane.
-static void check_dsa_batch(Row8 *cache, Query8 query) {
+static void check_kv_pack() {
+  constexpr int n = 64;
+  Vec data(4608 * n);
+  std::vector<Row8> expected(n);
+  for (int r = 0; r < n; ++r)
+    for (int g = 0; g < 4; ++g) {
+      float *p = data.data() + 4096 * n + (g / 2 * n + r) * 256 + g % 2 * 128;
+      for (int i = 0; i < 128; ++i)
+        p[i] = g == r % 4 ? 0.f : ldexpf(float(i - 69), g * 5 - 8);
+      expected[r].kv[g].pack(p);
+    }
+  Buffer<float> input(data.size());
+  Buffer<Row8> output(n);
+  Buffer<Payload8> values(n);
+  Buffer<Index8> keys(n);
+  input.put(data.data());
+  for (int rep = 0; rep < 8; ++rep) {
+    HIP(hipMemset(output.p, 0xff, n * sizeof(Row8)));
+    nano::store_kv_rows<<<n, 128>>>(output.p, input.p, n, 0);
+    HIP(hipGetLastError());
+    store_kv_rows<<<n, 128>>>(values.p, input.p, n, 0);
+    pack_key_rows_t<<<n, 128>>>(keys.p, input.p + 4096 * n);
+    pack_key_rows_t<<<n, 128>>>(output.p, input.p + 4096 * n);
+    auto actual = output.get();
+    auto payload = values.get();
+    auto index = keys.get();
+    for (int i = 0; i < n; ++i) {
+      require(!memcmp(actual[i].kv, expected[i].kv, sizeof(actual[i].kv)));
+      require(!memcmp(actual[i].kv, payload[i].kv, sizeof(payload[i].kv)));
+      require(!memcmp(&actual[i].key, &index[i].key, sizeof(Block8)));
+    }
+  }
+}
+
+template <class Key>
+static void check_dsa_batch(Key *cache, Query8 query) {
   using namespace nano::dsa;
   constexpr int rows = 16, stride = 4096, cap = gvr::cap_default;
   Buffer<Query8> q(rows);
@@ -946,6 +981,253 @@ void dsa_gvr(bool benchmark) {
   }
 }
 
+static void check_shards(int hot, int cold, int length, int percent) {
+  using namespace nano::dsa;
+  constexpr int rows = 4;
+  int cut = length * percent / 100;
+  int n = length - rows + 1;
+  std::mt19937 gen(6317);
+  std::normal_distribution<float> normal;
+  std::vector<Index8> host(length);
+  for (auto &k : host)
+    k.key = benchmark_row(gen, normal).key;
+  std::vector<Query8> batch(rows);
+  for (auto &query : batch)
+    for (int h = 0; h < ih; ++h) {
+      query.heads[h] = benchmark_row(gen, normal).key;
+      query.mix[h] = normal(gen);
+    }
+  HIP(hipSetDevice(hot));
+  Buffer<Query8> q(rows);
+  Buffer<int> ids(rows * top);
+  Buffer<float> scores(rows * length), scratch(rows * top * 16);
+  Buffer<Index8> prefix(cut);
+  HIP(hipMemcpy(prefix.p, host.data(), cut * sizeof(Index8), hipMemcpyHostToDevice));
+  std::vector<float> reference;
+  std::vector<int> expected;
+  auto baseline = [&](int count) {
+    // Destroy the full reference cache before creating the peer shard.
+    Buffer<Index8> full(length);
+    full.put(host.data());
+    q.put(batch.data());
+    rank_keys<<<dim3((count + rows + 2) / 4, rows), 128>>>(
+        q.p, full.p, scores.p, length, count);
+    choose<<<rows, 256>>>(scores.p, count, ids.p, length);
+    HIP(hipGetLastError());
+    reference = scores.get();
+    expected = ids.get();
+  };
+  for (int kind : {0, 1, 2}) {
+    if (kind == 2)
+      std::fill(batch.begin(), batch.end(), Query8{});
+    int count = kind == 1 ? cut - 1 : n;
+    baseline(count);
+    for (bool quorum : {false, true}) {
+      Arena peer;
+      peer.id = cold;
+      Shards shards{};
+      shards.init(peer, hot, cut, length, rows, 1, quorum);
+      HIP(hipSetDevice(cold));
+      HIP(hipMemcpy(shards.remote, host.data() + cut,
+                    (length - cut) * sizeof(Index8), hipMemcpyHostToDevice));
+      HIP(hipSetDevice(hot));
+      HIP(hipMemset(ids.p, 0xff, ids.n * sizeof(int)));
+      HIP(hipMemset(scores.p, 0xff, scores.n * sizeof(float)));
+      auto run = [&] {
+        size_t bytes = shards.select(0, q.p, prefix.p, count, rows, scores.p,
+                                     ids.p, scratch.p);
+        HIP(hipStreamSynchronize(nullptr));
+        return bytes;
+      };
+      auto bytes = run();
+      auto actual = ids.get();
+      auto left = scores.get();
+      std::vector<float> right(rows * (length - cut));
+      HIP(hipSetDevice(cold));
+      std::vector<Query8> copied(rows);
+      HIP(hipMemcpy(copied.data(), shards.queries, rows * sizeof(Query8),
+                    hipMemcpyDeviceToHost));
+      if (memcmp(copied.data(), batch.data(), rows * sizeof(Query8)))
+        throw std::runtime_error("query peer transfer failed");
+      HIP(hipMemcpy(right.data(), shards.scores, right.size() * sizeof(float),
+                    hipMemcpyDeviceToHost));
+      HIP(hipSetDevice(hot));
+      int bad = 0;
+      for (int m = 0; m < rows; ++m) {
+        for (int j = 0; j < count + m; ++j) {
+          float want = reference[m * length + j];
+          float got = j < cut ? left[m * cut + j]
+                              : right[m * (length - cut) + j - cut];
+          if (memcmp(&want, &got, sizeof(float)) && !bad++)
+            printf("score m=%d j=%d got=%a expected=%a\n", m, j, got, want);
+        }
+      }
+      if (actual != expected || bad) {
+        auto mismatch = std::mismatch(actual.begin(), actual.end(), expected.begin());
+        printf("score mismatches=%d first mismatched id slot=%td\n", bad,
+               mismatch.first - actual.begin());
+        if (mismatch.first != actual.end())
+          printf("got=%d expected=%d\n", *mismatch.first, *mismatch.second);
+        throw std::runtime_error("distributed indexer mismatch");
+      }
+      printf("shards length=%d prefix=%d quorum=%d kind=%d bytes=%zu exact\n",
+             length, cut, quorum, kind, bytes);
+      if (!kind) {
+        Times times;
+        for (int i = 0; i < 21; ++i)
+          times.push_back(timed(run));
+        stats("including_peer", times);
+      }
+    }
+    HIP(hipSetDevice(hot));
+  }
+}
+
+static void check_radix(int stride) {
+  using namespace nano::dsa;
+  constexpr int rows = 4;
+  int n = stride - rows + 1;
+  std::mt19937 gen(27184);
+  std::vector<float> data(stride * rows);
+  Buffer<float> scores(data.size());
+  Buffer<int> ids(rows * top);
+  Buffer<unsigned> hist(rows * bins), threshold(rows), ties(rows);
+  for (int kind = 0; kind < 3; ++kind) {
+    for (auto &v : data)
+      v = kind == 0 ? float(int(gen() % 2047) - 1023)
+                    : kind == 1 ? (gen() & 1 ? -0.f : 0.f)
+                                : std::bit_cast<float>(0x3f800000u + unsigned(gen() % 8192));
+    scores.put(data.data());
+    // A short causal row writes fewer than top ids. Poison the unused
+    // slots identically for the reference and both candidate graphs.
+    HIP(hipMemset(ids.p, 0xff, ids.n * sizeof(int)));
+    HIP(hipDeviceSynchronize());
+    Graph a([&](hipStream_t st) {
+      choose<<<rows, 256, 0, st>>>(scores.p, n, ids.p, stride);
+    });
+    auto ref = ids.get();
+    for (int m = 0; m < rows; ++m) {
+      auto first = data.begin() + m * stride;
+      auto sorted = gvr::select_reference({first, first + n + m}, top);
+      require(std::equal(sorted.begin(), sorted.end(), ref.begin() + m * top));
+    }
+    auto reset = [&] {
+      HIP(hipMemset(ids.p, 0xff, ids.n * sizeof(int)));
+      HIP(hipDeviceSynchronize());
+    };
+    reset();
+    Graph b([&](hipStream_t st) {
+      launch_gvr<10>(scores.p, stride, n, rows, ids.p, hist.p, threshold.p,
+                     ties.p, st);
+    });
+    require(ids.get() == ref);
+    reset();
+    Graph c([&](hipStream_t st) {
+      launch_gvr<11>(scores.p, stride, n, rows, ids.p, hist.p, threshold.p,
+                     ties.p, st);
+    });
+    require(ids.get() == ref);
+    printf("stride=%d kind=%d radix exact\n", stride, kind);
+    if (!kind && n > top) {
+      measure("choose", a);
+      measure("12+10+10", b);
+      measure("10+11+11", c);
+      measure("10+11+11", c);
+      measure("12+10+10", b);
+      measure("choose", a);
+    }
+  }
+}
+
+static void check_soa(int stride) {
+  using namespace nano::dsa;
+  constexpr int rows = 16;
+  const int n = stride - rows + 1;
+  std::mt19937 gen(1379);
+  std::normal_distribution<float> normal;
+  std::vector<Row8> host(stride);
+  std::vector<Index8> index(stride);
+  std::vector<Payload8> payload(stride);
+  for (int i = 0; i < stride; ++i) {
+    host[i] = benchmark_row(gen, normal);
+    index[i].key = host[i].key;
+    std::copy_n(host[i].kv, 4, payload[i].kv);
+  }
+  std::vector<Query8> batch(rows);
+  for (auto &query : batch)
+    for (int h = 0; h < ih; ++h) {
+      query.heads[h] = benchmark_row(gen, normal).key;
+      query.mix[h] = normal(gen);
+    }
+  Buffer<Query8> q(rows);
+  q.put(batch.data());
+  Buffer<Row8> aos(stride);
+  aos.put(host.data());
+  Buffer<Index8> keys(stride);
+  Buffer<Payload8> values(stride);
+  keys.put(index.data());
+  values.put(payload.data());
+  if (stride == 32768) {
+    check_dsa_batch(aos.p, batch[0]);
+    check_dsa_batch(keys.p, batch[0]);
+  }
+  Buffer<float> scores(rows * stride);
+  Buffer<int> ids(rows * top);
+  Buffer<dosa::Expanded> work(rows);
+  Buffer<unsigned> hist(rows * bins), threshold(rows), ties(rows);
+  std::vector<int> ref;
+  for (auto mode : {Selector::Standard, Selector::Dosa, Selector::Plus}) {
+    auto run = [&](auto *cache, hipStream_t st) {
+      dosa::rank(mode, q.p, cache, scores.p, stride, n, rows, work.p, st);
+      choose<<<rows, 256, 0, st>>>(scores.p, n, ids.p, stride);
+    };
+    Graph a([&](hipStream_t st) { run(aos.p, st); });
+    auto baseline = scores.get();
+    if (ref.empty())
+      ref = ids.get();
+    require(ids.get() == ref);
+    HIP(hipMemset(scores.p, 0xff, scores.n * sizeof(float)));
+    HIP(hipMemset(ids.p, 0xff, ids.n * sizeof(int)));
+    HIP(hipDeviceSynchronize());
+    Graph b([&](hipStream_t st) { run(keys.p, st); });
+    auto actual = scores.get();
+    for (int m = 0; m < rows; ++m)
+      require(!memcmp(actual.data() + m * stride, baseline.data() + m * stride,
+                      (n + m) * sizeof(float)));
+    require(ids.get() == ref);
+    HIP(hipMemset(ids.p, 0xff, ids.n * sizeof(int)));
+    launch_gvr(scores.p, stride, n, rows, ids.p, hist.p, threshold.p, ties.p);
+    require(ids.get() == ref);
+    HIP(hipMemset(ids.p, 0xff, ids.n * sizeof(int)));
+    launch_gvr<11>(scores.p, stride, n, rows, ids.p, hist.p, threshold.p, ties.p);
+    require(ids.get() == ref);
+    printf("keys=%d mode=%d scores+ids exact\n", stride, int(mode));
+    // Logical key bytes per rank+choose (not a physical bandwidth counter).
+    double bytes = double(stride) * sizeof(Index8);
+    measure("aos", a, bytes);
+    measure("soa", b, bytes);
+    measure("soa", b, bytes);
+    measure("aos", a, bytes);
+  }
+  Buffer<float> input(rows * 4096), kv(rows * top * 512), out(rows * 4096);
+  Vec x(input.n);
+  for (auto &v : x)
+    v = normal(gen);
+  input.put(x.data());
+  auto attention = [&](auto *cache) {
+    gather_kv<<<dim3(top, rows), 512>>>(cache, ids.p, kv.p, n);
+    short_mqa_launch(input.p, kv.p, n, out.p, top * 512, rows);
+    auto result = out.get();
+    short_mqa_fp8_launch(input.p, cache, ids.p, n, out.p, rows, kv.p);
+    require(!memcmp(result.data(), out.get().data(), result.size() * sizeof(float)));
+    return result;
+  };
+  auto reference = attention(aos.p);
+  auto result = attention(values.p);
+  require(!memcmp(reference.data(), result.data(), result.size() * sizeof(float)));
+  printf("attention exact=%zu\n", result.size());
+}
+
 static void dsa_dosa() {
   using namespace nano::dsa;
   std::mt19937 gen(1379);
@@ -1074,6 +1356,40 @@ int main(int argc, char **argv) {
     }
     return 0;
   }
+  if (argc == 2 && std::string(argv[1]) == "--dsa-shards") {
+    require(hot >= 0 && cold >= 0);
+    for (int d : {hot, cold}) {
+      HIP(hipSetDevice(d));
+      auto access_result = hipDeviceEnablePeerAccess(d == hot ? cold : hot, 0);
+      if (access_result != hipErrorPeerAccessAlreadyEnabled)
+        HIP(access_result);
+    }
+    for (int length : {32768, 131072})
+      for (int share : {60, 70, 80})
+        check_shards(hot, cold, length, share);
+    return 0;
+  }
+  if (argc == 2 && std::string(argv[1]) == "--dsa-radix") {
+    require(hot >= 0 && cold >= 0);
+    for (int device : {hot, cold}) {
+      HIP(hipSetDevice(device));
+      printf("DSA device=%d\n", device);
+      for (int stride : {dsa::top + 2, 32768, 131072})
+        check_radix(stride);
+    }
+    return 0;
+  }
+  if (argc == 2 && std::string(argv[1]) == "--dsa-soa") {
+    require(hot >= 0 && cold >= 0);
+    for (int device : {hot, cold}) {
+      HIP(hipSetDevice(device));
+      printf("DSA device=%d\n", device);
+      check_kv_pack();
+      for (int stride : {32768, 131072})
+        check_soa(stride);
+    }
+    return 0;
+  }
   if (argc == 2 && std::string(argv[1]) == "--dsa-dosa") {
     require(hot >= 0 || cold >= 0);
     for (int device : {hot, cold})
@@ -1102,6 +1418,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (argc == 2 && std::string(argv[1]) == "--dsa-mqa") {
+    check_kv_pack();
     for (int tokens : {1, 4}) {
       short_mqa_compare<float>(true, tokens);
       short_mqa_compare<double>(true, tokens);

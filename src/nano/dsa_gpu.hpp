@@ -111,30 +111,34 @@ __global__ void choose(const float *scores, int n, int *ids, int stride = 0) {
   choose_row(scores, n, ids, stride);
 }
 
-// The coarse 12 bits include sign, exponent and three mantissa bits.
-// Merge per-WG counts in the first half of the existing window.
+// Multi-WG first pass. Keep the workspace stride independent of the digit
+// width. The two refinements consume all remaining bits, including ties.
 constexpr int bins = 4096;
 static_assert(bins * 2 <= gvr::cap_default);
+template <int Bits = 10>
 __global__ void gvr_histogram(const float *scores, int stride, int n,
                               unsigned *bins_out) {
   int m = blockIdx.y, t = threadIdx.x;
   if (n + m <= top)
     return;
-  __shared__ unsigned local[bins];
-  for (int i = t; i < bins; i += 256)
+  static_assert(Bits == 10 || Bits == 11);
+  constexpr int coarse_bins = 1 << (32 - 2 * Bits);
+  __shared__ unsigned local[coarse_bins];
+  for (int i = t; i < coarse_bins; i += 256)
     local[i] = 0;
   __syncthreads();
   scores += size_t(m) * stride;
   for (int j = blockIdx.x * 256 + t; j < n + m; j += gridDim.x * 256)
-    atomicAdd(local + (key(scores[j]) >> 20), 1u);
+    atomicAdd(local + (key(scores[j]) >> (2 * Bits)), 1u);
   __syncthreads();
-  for (int i = t; i < bins; i += 256)
+  for (int i = t; i < coarse_bins; i += 256)
     if (local[i])
       atomicAdd(bins_out + m * bins + i, local[i]);
 }
 
 // Only the bucket containing rank K requires refinement. Stage it in LDS
 // when it fits. Dense ties use the identical prefix filter on global scores.
+template <int Bits = 10>
 __global__ void gvr_refine(const float *scores, int stride, int n,
                            const unsigned *coarse, unsigned *threshold,
                            unsigned *ties) {
@@ -144,11 +148,13 @@ __global__ void gvr_refine(const float *scores, int stride, int n,
     return;
   scores += size_t(m) * stride;
   coarse += m * bins;
-  __shared__ unsigned prefix, need, size, used, local[bins], hist[1024],
+  constexpr int width = 1 << Bits;
+  constexpr int group_size = (1 << (32 - 2 * Bits)) / 256;
+  __shared__ unsigned prefix, need, size, used, local[bins], hist[width],
       sums[256];
   unsigned total = 0;
-  for (int i = 0; i < 16; i++)
-    total += coarse[t * 16 + i];
+  for (int i = 0; i < group_size; i++)
+    total += coarse[t * group_size + i];
   sums[t] = total;
   __syncthreads();
   if (!t) {
@@ -156,10 +162,10 @@ __global__ void gvr_refine(const float *scores, int stride, int n,
     int group = 255;
     while (group > 0 && k > sums[group])
       k -= sums[group--];
-    int b = group * 16 + 15;
-    while (b > group * 16 && k > coarse[b])
+    int b = group * group_size + group_size - 1;
+    while (b > group * group_size && k > coarse[b])
       k -= coarse[b--];
-    prefix = unsigned(b) << 20;
+    prefix = unsigned(b) << (2 * Bits);
     need = k;
     size = coarse[b];
     used = 0;
@@ -168,24 +174,24 @@ __global__ void gvr_refine(const float *scores, int stride, int n,
   if (size <= bins) {
     for (int i = t; i < n; i += 256) {
       unsigned u = key(scores[i]);
-      if ((u >> 20) == (prefix >> 20))
+      if ((u >> (2 * Bits)) == (prefix >> (2 * Bits)))
         local[atomicAdd(&used, 1u)] = u;
     }
     __syncthreads();
   }
-  for (int shift = 10; shift >= 0; shift -= 10) {
-    for (int i = t; i < 1024; i += 256)
+  for (int shift = Bits; shift >= 0; shift -= Bits) {
+    for (int i = t; i < width; i += 256)
       hist[i] = 0;
     __syncthreads();
     int length = size <= bins ? int(size) : n;
     for (int i = t; i < length; i += 256) {
       unsigned u = size <= bins ? local[i] : key(scores[i]);
-      if ((u >> (shift + 10)) == (prefix >> (shift + 10)))
-        atomicAdd(hist + ((u >> shift) & 1023), 1u);
+      if ((u >> (shift + Bits)) == (prefix >> (shift + Bits)))
+        atomicAdd(hist + ((u >> shift) & (width - 1)), 1u);
     }
     __syncthreads();
     if (!t) {
-      int b = 1023;
+      int b = width - 1;
       while (b > 0 && need > hist[b])
         need -= hist[b--];
       prefix |= unsigned(b) << shift;
@@ -210,14 +216,19 @@ __global__ void gvr_emit(const float *scores, int stride, int n, int *ids,
                   threshold[m], ties[m]);
 }
 
+template <int Bits = 10>
 inline void launch_gvr(const float *scores, int stride, int n, int rows,
                        int *ids, unsigned *hist, unsigned *threshold,
                        unsigned *ties, hipStream_t st = nullptr) {
   HIP(hipMemsetAsync(hist, 0, rows * bins * sizeof(unsigned), st));
   int blocks = std::min(64, (n + rows - 2 + 256) / 256);
-  gvr_histogram<<<dim3(blocks, rows), 256, 0, st>>>(scores, stride, n, hist);
-  gvr_refine<<<rows, 256, 0, st>>>(scores, stride, n, hist, threshold, ties);
+  gvr_histogram<Bits><<<dim3(blocks, rows), 256, 0, st>>>(scores, stride, n, hist);
+  gvr_refine<Bits><<<rows, 256, 0, st>>>(scores, stride, n, hist, threshold, ties);
   gvr_emit<<<rows, 256, 0, st>>>(scores, stride, n, ids, threshold, ties);
+}
+
+inline auto radix_launcher(int bits) {
+  return bits == 11 ? launch_gvr<11> : launch_gvr<10>;
 }
 
 // Streaming alone needs an unordered candidate finalizer.

@@ -991,7 +991,17 @@ add_executable(uka-nano-hcp-plan-test src/nano/hcp_plan_test.cpp)
 target_compile_options(uka-nano-hcp-plan-test PRIVATE -Wall -Wextra -Werror -fno-fast-math)
 uka_add_test(uka-nano-hcp-plan-test cpu-fast uka-nano-hcp-plan-test)
 
+add_executable(uka-kernel-contract-test src/nano/kernel_contract_test.cpp)
+target_include_directories(uka-kernel-contract-test PRIVATE include)
+target_compile_options(uka-kernel-contract-test PRIVATE -Wall -Wextra -Werror -fno-fast-math)
+uka_add_test(uka-kernel-contract cpu-fast uka-kernel-contract-test)
+if(Python3_Interpreter_FOUND)
+    uka_add_test(uka-kernel-contract-audit cpu-fast "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/kernel_contract_audit_test.py")
+endif()
+
 add_executable(uka-nano-hcp-foundation-test src/nano/hcp_foundation_test.cpp)
+target_include_directories(uka-nano-hcp-foundation-test PRIVATE include)
 target_compile_options(uka-nano-hcp-foundation-test PRIVATE -Wall -Wextra -Werror -fno-fast-math)
 uka_add_test(uka-nano-hcp-foundation-test cpu-fast uka-nano-hcp-foundation-test)
 
@@ -1012,10 +1022,12 @@ target_compile_options(uka-nano-hcp-exec-test PRIVATE -Wall -Wextra -Werror -fno
 uka_add_test(uka-nano-hcp-exec-test cpu-fast uka-nano-hcp-exec-test)
 
 add_executable(uka-native-direct-bind-test src/runtime/amd/native_direct_bind_test.cpp)
+target_include_directories(uka-native-direct-bind-test PRIVATE include)
 target_compile_options(uka-native-direct-bind-test PRIVATE -Wall -Wextra -Werror)
 uka_add_test(uka-native-direct-bind-test cpu-fast uka-native-direct-bind-test)
 
 add_executable(uka-native-direct-exec-test src/runtime/amd/native_direct_exec_test.cpp)
+target_include_directories(uka-native-direct-exec-test PRIVATE include)
 target_compile_options(uka-native-direct-exec-test PRIVATE -Wall -Wextra -Werror)
 uka_add_test(uka-native-direct-exec-test cpu-fast uka-native-direct-exec-test)
 
@@ -1207,6 +1219,7 @@ uka_add_test(uka-glimmer-hcp cpu-fast uka-glimmer-hcp-test)
 # The engine-side contracts are header-only and host-only, so this lane needs
 # no card: it pins S5/S7/S8/S10 for the EXL3 and MIX1 decode paths.
 add_executable(uka-engine-hcp-test src/engine_hcp_test.cpp)
+target_include_directories(uka-engine-hcp-test PRIVATE include)
 target_compile_options(uka-engine-hcp-test PRIVATE -O2 -Wall -Wextra -Werror
     -fno-fast-math -ffp-contract=off)
 uka_add_test(uka-engine-hcp cpu-fast uka-engine-hcp-test)
