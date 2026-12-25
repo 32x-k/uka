@@ -597,6 +597,108 @@ void exl3(bool benchmark) {
       }
   }
 }
+// The WMMA prefill pass against the scalar matvec on the same shapes the
+// model issues: a wider chunk must land within a small relative error of the
+// reference and repeat bit for bit, because the matrix-core spelling only
+// changes the order of the same FP32 accumulation.
+void wmma_check() {
+  struct Shape {
+    int rows, cols, rate;
+  };
+  const std::array<Shape, 9> shapes{{
+      {3072, 3072, 6}, {3072, 3072, 12}, {3072, 12288, 12},
+      {3072, 1536, 12}, {9216, 3072, 6}, {4608, 3072, 7},
+      {1536, 3072, 7}, {256, 3072, 12}, {4096, 768, 6}}};
+  for (const Shape &s : shapes) {
+    auto w = exl3_module(s.rows, s.cols, s.rate);
+    std::vector<uint32_t> words(w.trellis.size() / 2);
+    std::memcpy(words.data(), w.trellis.data(), w.trellis.size() * 2);
+    Buffer<uint32_t> trellis(words.size());
+    trellis.put(words.data());
+    Buffer<__half> suh(w.suh.size()), svh(w.svh.size());
+    suh.put(reinterpret_cast<const __half *>(w.suh.data()));
+    svh.put(reinterpret_cast<const __half *>(w.svh.data()));
+    const int splits = exl3_splits(s.rows);
+    const int per = (s.cols / 16 + splits - 1) / splits;
+    for (int m : {16, 32, 64}) {
+      std::vector<float> x(size_t(m) * s.cols);
+      for (auto &v : x)
+        v = (int(rng() % 201) - 100) * .01f;
+      Buffer<float> dx(x.size()), xh(size_t(m) * s.cols),
+          xh16(size_t(2) * m * s.cols);
+      Buffer<float> raw(size_t(splits) * m * s.rows), y(size_t(m) * s.rows);
+      dx.put(x.data());
+      Exl3Job j{};
+      j.trellis = trellis.p;
+      j.suh = suh.p;
+      j.svh = svh.p;
+      j.x = dx.p;
+      j.xh = xh.p;
+      j.xh16 = reinterpret_cast<const __half *>(xh16.p);
+      j.raw = raw.p;
+      j.y = y.p;
+      j.rows = s.rows;
+      j.cols = s.cols;
+      j.nblocks = s.rows / 128;
+      j.splits = splits;
+      j.per = per;
+      Buffer<Exl3Job> jd(1);
+      auto run = [&](bool wm) {
+        jd.put(&j);
+        if (wm) {
+          if (m == 16)
+            exl3_wmma_launch_rate<16>(jd.p, 1, (s.rows + 127) / 128, splits,
+                                      s.rows / 128, s.cols / 128, s.rate, 0);
+          else if (m == 32)
+            exl3_wmma_launch_rate<32>(jd.p, 1, (s.rows + 127) / 128, splits,
+                                      s.rows / 128, s.cols / 128, s.rate, 0);
+          else
+            exl3_wmma_launch_rate<64>(jd.p, 1, (s.rows + 127) / 128, splits,
+                                      s.rows / 128, s.cols / 128, s.rate, 0);
+        } else if (m == 16)
+          exl3_batch_launch_rate_plain<16>(jd.p, 1, s.rows / 128, splits,
+                                           s.cols / 128, s.rate, 0);
+        else if (m == 32)
+          exl3_batch_launch_rate_plain<32>(jd.p, 1, s.rows / 128, splits,
+                                           s.cols / 128, s.rate, 0);
+        else
+          exl3_batch_launch_rate_plain<64>(jd.p, 1, s.rows / 128, splits,
+                                           s.cols / 128, s.rate, 0);
+        HIP(hipGetLastError());
+        HIP(hipDeviceSynchronize());
+      };
+      run(false);
+      const auto ys = y.get();
+      run(true);
+      const auto yw = y.get();
+      run(true);
+      const auto yw2 = y.get();
+      double mag = 0, err2 = 0, ref2 = 0, rowmax = 0;
+      int exact = 0, repeat = 0;
+      for (int r = 0; r < m; r++) {
+        double re = 0, rr = 0;
+        for (int c = 0; c < s.rows; c++) {
+          const size_t i = size_t(r) * s.rows + c;
+          mag = std::max(mag, std::abs(double(ys[i])));
+          const double d = double(yw[i]) - double(ys[i]);
+          re += d * d;
+          rr += double(ys[i]) * ys[i];
+          exact += std::memcmp(&yw[i], &ys[i], 4) == 0;
+          repeat += std::memcmp(&yw[i], &yw2[i], 4) == 0;
+        }
+        err2 += re;
+        ref2 += rr;
+        rowmax = std::max(rowmax, std::sqrt(re / std::max(rr, 1e-30)));
+      }
+      printf("wmma %dx%d r=%d m=%d rel_l2=%.3e row_max=%.3e mag=%.3g "
+             "exact=%d/%zu repeat=%d/%zu\n",
+             s.rows, s.cols, s.rate, m, std::sqrt(err2 / std::max(ref2, 1e-30)),
+             rowmax, mag, exact, ys.size(), repeat, ys.size());
+      require(repeat == int(ys.size()));
+    }
+  }
+}
+
 int main(int argc, char **argv) {
   setbuf(stdout, nullptr);
   int devices, hot = -1, cold = -1;
@@ -610,6 +712,16 @@ int main(int argc, char **argv) {
       hot = i;
     if (arch.starts_with("gfx1151"))
       cold = i;
+  }
+  if (argc == 2 && std::string(argv[1]) == "--wmma") {
+    for (int i = 0; i < devices; i++) {
+      hipDeviceProp_t p{};
+      HIP(hipGetDeviceProperties(&p, i));
+      HIP(hipSetDevice(i));
+      puts(p.gcnArchName);
+      wmma_check();
+    }
+    return 0;
   }
   if (argc == 2 && std::string(argv[1]) == "--exl3") {
     for (int i = 0; i < devices; i++) {

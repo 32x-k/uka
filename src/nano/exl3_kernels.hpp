@@ -213,8 +213,11 @@ struct Exl3Job {
   const __half *suh, *svh;
   const float *x;   // [M][cols]
   float *xh;        // [M][cols]
-  float *raw;       // [splits][M][rows]
-  float *y;         // [M][rows]
+  // Half-precision copy of the same activation, written instead of `xh` when
+  // the WMMA prefill path owns the job. Both are aliases of one buffer.
+  const __half *xh16; // [M][cols]
+  float *raw;         // [splits][M][rows]
+  float *y;           // [M][rows]
   int rows, cols, nblocks, splits, per;
 };
 
@@ -435,6 +438,248 @@ inline void exl3_batch_launch_plain(const Exl3Job *jobs, int n, int maxb,
   exl3_input_batch<M><<<dim3(maxc, M, n), 32, 0, stream>>>(jobs);
   exl3_matvec_batch<M, RATE><<<dim3(maxb, maxs, n), 128, 0, stream>>>(jobs);
   exl3_output_batch<M><<<dim3(maxb, M, n), 32, 0, stream>>>(jobs);
+}
+
+// ---------------------------------------------------------------------------
+// WMMA prefill GEMM.
+//
+// The matvec path decodes a trellis tile per output row and spends its ALU on
+// the M x 16 dot product. A prefill chunk carries M = 16..64 rows, which is
+// exactly the shape a 16x16x16 matrix-core multiply covers: one wave owns a
+// 16-row output tile, decodes the tile once and multiplies it against every
+// 16-row block of the activation. The trellis is read once per output tile,
+// the same bytes the scalar pass reads, and the arithmetic is FP16 in, FP32
+// accumulate, so a row's raw sum is still the same Hadamard-space dot product
+// the output pass closes.
+//
+// The decode is the scalar one: the same 16-bit window per code, the same
+// codebook. A lane rebuilds its whole run of codes from one 64-bit window of
+// the ring instead of a funnel shift per code, which is why a lane decodes 8
+// codes at a time (one 16x8 column half of the tile).
+using h4 = _Float16 __attribute__((ext_vector_type(4)));
+using h8 = _Float16 __attribute__((ext_vector_type(8)));
+using h16 = _Float16 __attribute__((ext_vector_type(16)));
+using f8 = float __attribute__((ext_vector_type(8)));
+
+// The code windows of one 16-row tile: `d[c]` is the bit distance from the
+// first window of the run to the c-th, so one 64-bit window holds the run.
+template <int RATE>
+__device__ __forceinline__ void exl3_wmma_windows(int rowc, int c0,
+                                                 int (&d)[8], int &b0) {
+  constexpr int ring = RATE * 128;
+  const int base = ((exl3_pos_dev(rowc & 15, c0) + 1) * RATE) >> 1;
+#pragma unroll
+  for (int c = 0; c < 8; c++)
+    d[c] = (((exl3_pos_dev(rowc & 15, c0 + c) + 1) * RATE) >> 1) - base;
+  b0 = base - 16;
+  if (b0 < 0)
+    b0 += ring;
+}
+
+// The 8 codes that start at ring bit `b0`, as the FP16 codebook values.
+template <int RATE>
+__device__ __forceinline__ h8 exl3_wmma_codes(const uint32_t *__restrict__ t,
+                                             const int (&d)[8], int b0) {
+  constexpr int words = RATE * 4;
+  const int i0 = b0 >> 5, off = b0 & 31;
+  // Bits [b0, b0+64) of the ring, most significant first, the orientation the
+  // stream is stored in: `pair` starts at the word boundary and `off` slides
+  // it to b0, with the next word filling the low bits it drops.
+  uint64_t w = ((uint64_t(t[i0]) << 32) | uint64_t(t[i0 + 1 == words ? 0 : i0 + 1]))
+               << off;
+  if (off)
+    w |= uint64_t(t[i0 + 2 >= words ? i0 + 2 - words : i0 + 2]) >> (32 - off);
+  const __half2 ca = __halves2half2(__ushort_as_half(0x1eee),
+                                    __ushort_as_half(0x1eee));
+  const __half2 cb = __halves2half2(__ushort_as_half(0xc931),
+                                    __ushort_as_half(0xc931));
+  h8 out;
+#pragma unroll
+  for (int c = 0; c < 8; c += 2) {
+    const __half2 st = __halves2half2(
+        exl3_state_half(uint32_t(w >> (48 - d[c])) & 0xffff),
+        exl3_state_half(uint32_t(w >> (48 - d[c + 1])) & 0xffff));
+    const __half2_raw r = static_cast<__half2_raw>(__hfma2(st, ca, cb));
+    out[c] = r.data[0];
+    out[c + 1] = r.data[1];
+  }
+  return out;
+}
+
+// The activation the WMMA path reads: the same Hadamard and scale as
+// exl3_input, split into two FP16 halves so the matrix core sees the value
+// with 22 mantissa bits instead of 11. The job's buffer holds the high half
+// for its M rows and then the low half, and a lane adds both products into the
+// same FP32 accumulator.
+template <int M>
+__global__ void exl3_input_h_batch(const Exl3Job *__restrict__ jobs) {
+  const Exl3Job &j = jobs[blockIdx.z];
+  if (int(blockIdx.x) >= j.cols / 128)
+    return;
+  const int lane = threadIdx.x;
+  const int col = blockIdx.x * 128 + lane * 4;
+  const size_t base = size_t(blockIdx.y) * j.cols + col;
+  float4 v = *reinterpret_cast<const float4 *>(j.x + base);
+  for (int i = 0; i < 4; ++i)
+    v[i] *= float(j.suh[col + i]) * exl3_hscale;
+  v = exl3_rotate128(v, lane);
+  h4 hi, lo;
+  hi[0] = static_cast<_Float16>(v.x);
+  hi[1] = static_cast<_Float16>(v.y);
+  hi[2] = static_cast<_Float16>(v.z);
+  hi[3] = static_cast<_Float16>(v.w);
+  lo[0] = static_cast<_Float16>(v.x - float(hi[0]));
+  lo[1] = static_cast<_Float16>(v.y - float(hi[1]));
+  lo[2] = static_cast<_Float16>(v.z - float(hi[2]));
+  lo[3] = static_cast<_Float16>(v.w - float(hi[3]));
+  __half *dst = const_cast<__half *>(j.xh16) + base;
+  *reinterpret_cast<h4 *>(dst) = hi;
+  *reinterpret_cast<h4 *>(dst + size_t(M) * j.cols) = lo;
+}
+
+// Two 16-column output tiles per wave, one split of the k dimension per
+// block.y. A wave keeps M/16 accumulators per tile and decodes each tile once
+// per k step, so the weights are read once per tile; the 16x16 activation tile
+// is loaded once and feeds both tiles, which is the traffic a single-tile wave
+// spent twice, once for each of the four waves a block has.
+template <int M, int RATE>
+__global__ __launch_bounds__(128) void exl3_wmma_batch(
+    const Exl3Job *__restrict__ jobs) {
+  const Exl3Job &j = jobs[blockIdx.z];
+  // The grid is the widest job's shape, so a narrower job's extra splits have
+  // to leave before they touch its raw tile.
+  if (int(blockIdx.y) >= j.splits)
+    return;
+  const int tile = (int(blockIdx.x) * 4 + int(threadIdx.x >> 5)) * 2;
+  if (tile * 16 >= j.rows)
+    return;
+#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1151__) || \
+    defined(__gfx1100__)
+  const int lane = threadIdx.x & 31;
+  constexpr int words = RATE * 4;
+  constexpr int mt = M / 16;
+  const int n = lane & 15;
+  const int tiles_n = j.rows / 16;
+  const int ktiles = j.cols / 16;
+  const int kt0 = int(blockIdx.y) * j.per;
+  const int kt1 = min(ktiles, kt0 + j.per);
+  // The wave's second tile is the tile after it, or its own tile again when the
+  // job ends inside this block, so the inner loop has one shape.
+  const bool two = tile + 1 < tiles_n;
+  const uint32_t *t = j.trellis + size_t(kt0) * tiles_n * words +
+                      size_t(tile) * words;
+  const uint32_t *t2 = t + (two ? words : 0);
+  // The high half of the activation for the block's rows, then the low half.
+  const __half *x = j.xh16;
+  const __half *xl = x + size_t(M) * j.cols;
+  f8 acc[mt], ac2[mt];
+#pragma unroll
+  for (int i = 0; i < mt; i++) {
+    acc[i] = f8{0, 0, 0, 0, 0, 0, 0, 0};
+    ac2[i] = f8{0, 0, 0, 0, 0, 0, 0, 0};
+  }
+#if defined(__gfx1201__) || defined(__gfx1200__)
+  // A lane owns output row lane&15 and the 8-code column half lane>>4.
+  const int kh = (lane >> 4) << 3;
+  int d[8], b0;
+  exl3_wmma_windows<RATE>(n, kh, d, b0);
+  for (int kt = kt0; kt < kt1;
+       kt++, t += size_t(tiles_n) * words, t2 += size_t(tiles_n) * words) {
+    const h8 b = exl3_wmma_codes<RATE>(t, d, b0);
+    const h8 b2 = exl3_wmma_codes<RATE>(t2, d, b0);
+#pragma unroll
+    for (int i = 0; i < mt; i++) {
+      const size_t at = size_t(i * 16 + n) * j.cols + kt * 16 + kh;
+      const h8 a = *reinterpret_cast<const h8 *>(x + at);
+      acc[i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc[i]);
+      ac2[i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b2, ac2[i]);
+      const h8 al = *reinterpret_cast<const h8 *>(xl + at);
+      acc[i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(al, b, acc[i]);
+      ac2[i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(al, b2, ac2[i]);
+    }
+  }
+  const int rr = (lane >> 4) << 3;
+  float *dst = j.raw + size_t(blockIdx.y) * M * j.rows + tile * 16 + n;
+#pragma unroll
+  for (int i = 0; i < mt; i++)
+#pragma unroll
+    for (int c = 0; c < 8; c++) {
+      dst[size_t(i * 16 + rr + c) * j.rows] = acc[i][c];
+      if (two)
+        dst[size_t(i * 16 + rr + c) * j.rows + 16] = ac2[i][c];
+    }
+#else
+  // The wave32 layout of this family holds a whole 16x16 operand per lane:
+  // row lane&15, all 16 columns, which is both column halves of the tile.
+  int d0[8], d1[8], b00, b01;
+  exl3_wmma_windows<RATE>(n, 0, d0, b00);
+  exl3_wmma_windows<RATE>(n, 8, d1, b01);
+  for (int kt = kt0; kt < kt1;
+       kt++, t += size_t(tiles_n) * words, t2 += size_t(tiles_n) * words) {
+    const h8 l0 = exl3_wmma_codes<RATE>(t, d0, b00);
+    const h8 h0 = exl3_wmma_codes<RATE>(t, d1, b01);
+    const h8 l2 = exl3_wmma_codes<RATE>(t2, d0, b00);
+    const h8 h2 = exl3_wmma_codes<RATE>(t2, d1, b01);
+    h16 b, b2;
+#pragma unroll
+    for (int c = 0; c < 8; c++) {
+      b[c] = l0[c];
+      b[8 + c] = h0[c];
+      b2[c] = l2[c];
+      b2[8 + c] = h2[c];
+    }
+#pragma unroll
+    for (int i = 0; i < mt; i++) {
+      const size_t at = size_t(i * 16 + n) * j.cols + kt * 16;
+      const h16 a = *reinterpret_cast<const h16 *>(x + at);
+      acc[i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc[i]);
+      ac2[i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b2, ac2[i]);
+      const h16 al = *reinterpret_cast<const h16 *>(xl + at);
+      acc[i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(al, b, acc[i]);
+      ac2[i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(al, b2, ac2[i]);
+    }
+  }
+  float *dst = j.raw + size_t(blockIdx.y) * M * j.rows + tile * 16 + n;
+#pragma unroll
+  for (int i = 0; i < mt; i++)
+#pragma unroll
+    for (int c = 0; c < 8; c++) {
+      const size_t o = size_t(i * 16 + c * 2 + (lane >> 4)) * j.rows;
+      dst[o] = acc[i][c];
+      if (two)
+        dst[o + 16] = ac2[i][c];
+    }
+#endif
+#endif
+}
+
+template <int M, int RATE>
+inline void exl3_wmma_launch(const Exl3Job *jobs, int n, int maxw, int maxs,
+                             int maxb, int maxc, hipStream_t stream) {
+  exl3_input_h_batch<M><<<dim3(maxc, M, n), 32, 0, stream>>>(jobs);
+  exl3_wmma_batch<M, RATE><<<dim3(maxw, maxs, n), 128, 0, stream>>>(jobs);
+  exl3_output_batch<M><<<dim3(maxb, M, n), 32, 0, stream>>>(jobs);
+}
+
+template <int M>
+inline void exl3_wmma_launch_rate(const Exl3Job *jobs, int n, int maxw,
+                                  int maxs, int maxb, int maxc, int rate,
+                                  hipStream_t stream) {
+  switch (rate) {
+  case 6:
+    exl3_wmma_launch<M, 6>(jobs, n, maxw, maxs, maxb, maxc, stream);
+    break;
+  case 7:
+    exl3_wmma_launch<M, 7>(jobs, n, maxw, maxs, maxb, maxc, stream);
+    break;
+  case 8:
+    exl3_wmma_launch<M, 8>(jobs, n, maxw, maxs, maxb, maxc, stream);
+    break;
+  case 12:
+    exl3_wmma_launch<M, 12>(jobs, n, maxw, maxs, maxb, maxc, stream);
+    break;
+  default: throw std::invalid_argument("unsupported EXL3 rate");
+  }
 }
 
 template <int M>

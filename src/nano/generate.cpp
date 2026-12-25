@@ -856,8 +856,8 @@ static int exl3_generate(const std::string &dir, int count,
                          bool auto_mtp, bool fixed, bool serial, int limit,
                          const std::string &profile,
                          const std::string &record,
-                         EngramSidecar *engram, hcp::Mode hcp_mode,
-                         int mtp_depth) {
+                         const std::string &dump, EngramSidecar *engram,
+                         hcp::Mode hcp_mode, int mtp_depth) {
   auto start = Clock::now();
   Exl3Checkpoint ck(dir);
   ExpertHits hits;
@@ -901,6 +901,12 @@ static int exl3_generate(const std::string &dir, int count,
   require(model.gpu[0].peak <= 31 * GiB);
   if (record.size())
     model.record_hits = true;
+  // --dump-logits is a comparison aid: it writes the head's rows so two runs
+  // can be scored as distributions, and it is closed before the exit paths.
+  if (!dump.empty()) {
+    model.logit_dump = std::fopen(dump.c_str(), "wb");
+    require(model.logit_dump != nullptr);
+  }
   for (auto raw : prompts) {
     std::string prompt = raw;
     if (prompt == "-")
@@ -1062,6 +1068,8 @@ static int exl3_generate(const std::string &dir, int count,
     }
     std::cout << "expert_profile=" << record << std::endl;
   }
+  if (model.logit_dump)
+    std::fclose(model.logit_dump);
   return 0;
 }
 // Expert access frequency per routed layer, as produced by --record-experts
@@ -1098,6 +1106,7 @@ int main(int argc, char **argv) try {
                  "[--mtp|--no-mtp] [--repeat-check] [--serial-prefill] "
                  "[--fixed-count] [--max-seq N] [--mtp-auto] "
                  "[--expert-profile=PATH] [--record-experts=PATH] "
+                 "[--dump-logits=PATH] "
                  "[--engram PATH --engram-adapter PATH] "
                  "[--engram-tau F] [--engram-alpha F] [--engram-shuffled] "
                  "[--hcp=off|probe|dispatch|auto]  (default dispatch: the "
@@ -1221,7 +1230,7 @@ int main(int argc, char **argv) try {
   // The deepest depth a speculative round may draft, 0 to 3. --mtp-auto is what
   // turns the depth into a measured choice; this is the shape it starts from.
   int mtp_depth = 3;
-  std::string profile, record;
+  std::string profile, record, dump;
   auto engram_pair = [](const std::string &s) {
     return s == "--engram" || s == "--engram-adapter" ||
            s == "--engram-tau" || s == "--engram-alpha" ||
@@ -1293,6 +1302,8 @@ int main(int argc, char **argv) try {
       profile = option.substr(17);
     else if (option.rfind("--record-experts=", 0) == 0)
       record = option.substr(17);
+    else if (option.rfind("--dump-logits=", 0) == 0)
+      dump = option.substr(14);
     else if (option == "--mtp")
       mtp = true;
     else if (option == "--no-mtp")
@@ -1342,7 +1353,7 @@ int main(int argc, char **argv) try {
   if (detect_format(argv[1]) == Exl3Format::Exl3Int8) {
     return exl3_generate(argv[1], count, std::span<char *>(argv + 3, argc - 3),
                          repeat, mtp, auto_mtp, fixed, serial, limit, profile,
-                         record, engram.get(), hcp_mode, mtp_depth);
+                         record, dump, engram.get(), hcp_mode, mtp_depth);
   }
   // The depth is a property of the EXL3 draft layer this path runs; the other
   // checkpoint format has one fixed shape, so asking for another is a mistake
@@ -1350,6 +1361,9 @@ int main(int argc, char **argv) try {
   if (mtp_depth != 3)
     throw std::invalid_argument(
         "--mtp-depth is only available on the EXL3-INT8 path");
+  if (!dump.empty())
+    throw std::invalid_argument(
+        "--dump-logits is only available on the EXL3-INT8 path");
   Tekken t(std::string(argv[1]) + "/tekken.json");
   Checkpoint ck(argv[1], mtp);
   require(!mtp || !ck.cfg.draft_fp8);

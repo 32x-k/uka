@@ -2338,6 +2338,10 @@ struct Exl3Model {
     moe_devs = (int8_t *)gpu[0].alloc(chunk * A);
     moe_w = (float *)gpu[0].alloc(chunk * A * sizeof(float));
     gpu[1].select();
+    // The peer-combine event is recorded on the 8060S queue and waited on by the
+    // R9700, so it belongs to the 8060S's context: an event created on the other
+    // device cannot be recorded on this stream.
+    HIP(hipEventCreateWithFlags(&moe_ev, hipEventDisableTiming));
     stage[1] = (float *)gpu[1].alloc(chunk * L * sizeof(float));
     pre[1] = (float *)gpu[1].alloc(size_t(chunk) * A * F * sizeof(float));
     eout[1] = (float *)gpu[1].alloc(chunk * A * L * sizeof(float));
@@ -2366,7 +2370,6 @@ struct Exl3Model {
     }
     HIP(hipHostMalloc(&moe_devs_pin, chunk * A));
     HIP(hipHostMalloc(&moe_w_pin, chunk * A * sizeof(float)));
-    HIP(hipEventCreateWithFlags(&moe_ev, hipEventDisableTiming));
     for (int d = 0; d < 2; d++)
       for (int r = 0; r < ring; r++) {
         HIP(hipHostMalloc(&jobs_pin[d][r], jobs_cap * sizeof(Exl3Job)));
@@ -2784,6 +2787,7 @@ struct Exl3Model {
     size_t bytes = 0;
   };
   DevBuf jobs_dev[2], batch_xh[2], batch_raw[2], dense_dev[2];
+  DevBuf chk_xh, chk_raw, chk_y, chk_jobs;
   // One arrival counter per (job, tile) for the fused pass. The kernel resets
   // the counter it took, so the buffer only has to be zeroed once.
   DevBuf tickets[2];
@@ -3040,6 +3044,7 @@ struct Exl3Model {
   size_t pending_exl3_bytes = 0, pending_dense_bytes = 0;
 
   int batch_n = 0, batch_maxb = 0, batch_maxs = 1, batch_maxc = 0;
+  int batch_maxw = 0;
 
   // A routed prefill pass batches one job per (row, expert), so the batch of a
   // 32-row chunk is 320 jobs on one device. The 8060S is much slower per byte
@@ -3072,6 +3077,26 @@ struct Exl3Model {
     return mode;
   }
 
+  // A prefill chunk is the one shape whose rows fill a 16x16x16 matrix-core
+  // multiply, so it takes the WMMA spelling of the same trellis pass. Decode
+  // and the verify block stay on the scalar matvec, which is why the two can
+  // be measured against each other one env var at a time.
+  static bool wmma_check() {
+    static const bool on = std::getenv("UKA_NANO_PREFILL_WMMA_CHECK") != nullptr;
+    return on;
+  }
+  // Off unless asked for: the pass is accurate to the rounding of its own
+  // accumulation, but a prefill that is not bit-identical to the scalar one
+  // moves the model's output at long context, so it is opt-in until that is
+  // settled. See docs/internal/uka-nano-wmma-prefill-20261225.md.
+  static bool prefill_wmma() {
+    static const bool on = [] {
+      const char *e = std::getenv("UKA_NANO_PREFILL_WMMA");
+      return e && std::atoi(e) != 0;
+    }();
+    return on;
+  }
+
   // Only the one-row pass has a fused spelling; a wider batch keeps the three
   // launches, so it never instantiates one.
   template <int M>
@@ -3093,6 +3118,85 @@ struct Exl3Model {
   // Submit the queued matrices on `dev` and clear the queue. Does not sync.
   // `kind` says how the slot may be reused; the default is the fixed-shape
   // sublayer whose array is byte-identical across steps.
+  template <int M>
+  void dispatch_wmma(int dev, int rate, const Exl3Job *desc) {
+    const int cap = expert_slice(dev);
+    const int slice = cap > 0 ? cap : batch_n;
+    for (int off = 0; off < batch_n; off += slice) {
+      const int n = std::min(slice, batch_n - off);
+      exl3_wmma_launch_rate<M>(desc + off, n, batch_maxw, batch_maxs,
+                               batch_maxb, batch_maxc, rate, stream_of(dev));
+    }
+  }
+  // Run both passes over the same activations and report how far the
+  // matrix-core result is from the reference, which the bench's random input
+  // cannot say for the shapes the model actually hands the kernel.
+  template <int MM>
+  void check_wmma(int dev, int rate, std::vector<Exl3Job> &chk) {
+    size_t nx = 0, nr = 0, ny = 0;
+    for (auto &j : chk) {
+      nx += size_t(MM) * j.cols;
+      nr += size_t(j.splits) * MM * j.rows;
+      ny += size_t(MM) * j.rows;
+    }
+    ensure(chk_xh, nx * sizeof(float));
+    ensure(chk_raw, nr * sizeof(float));
+    ensure(chk_y, ny * sizeof(float));
+    ensure(chk_jobs, chk.size() * sizeof(Exl3Job));
+    size_t ax = 0, ar = 0, ay = 0;
+    for (auto &j : chk) {
+      j.xh = (float *)chk_xh.p + ax;
+      ax += size_t(MM) * j.cols;
+      j.raw = (float *)chk_raw.p + ar;
+      ar += size_t(j.splits) * MM * j.rows;
+      j.y = (float *)chk_y.p + ay;
+      ay += size_t(MM) * j.rows;
+    }
+    const Exl3Job *cd = (const Exl3Job *)chk_jobs.p;
+    HIP(hipMemcpyAsync(chk_jobs.p, chk.data(), chk.size() * sizeof(Exl3Job),
+                       hipMemcpyHostToDevice, stream_of(dev)));
+    dispatch_wmma<MM>(dev, rate, cd);
+    HIP(hipStreamSynchronize(stream_of(dev)));
+    std::vector<float> wa(ny);
+    size_t off = 0;
+    for (auto &j : chk) {
+      HIP(hipMemcpy(wa.data() + off, j.y, size_t(MM) * j.rows * sizeof(float),
+                    hipMemcpyDeviceToHost));
+      off += size_t(MM) * j.rows;
+    }
+    exl3_batch_launch_rate_plain<MM>(cd, int(chk.size()), batch_maxb, batch_maxs,
+                                     batch_maxc, rate, stream_of(dev));
+    HIP(hipStreamSynchronize(stream_of(dev)));
+    std::vector<float> wb(ny);
+    off = 0;
+    for (auto &j : chk) {
+      HIP(hipMemcpy(wb.data() + off, j.y, size_t(MM) * j.rows * sizeof(float),
+                    hipMemcpyDeviceToHost));
+      off += size_t(MM) * j.rows;
+    }
+    double worst = 0;
+    off = 0;
+    for (auto &j : chk) {
+      const size_t n = size_t(MM) * j.rows;
+      double d2 = 0, r2 = 0, mx = 0;
+      for (size_t k = 0; k < n; k++) {
+        const double d = double(wa[off + k]) - double(wb[off + k]);
+        d2 += d * d;
+        r2 += double(wb[off + k]) * wb[off + k];
+        mx = std::max(mx, std::abs(d));
+      }
+      const double rel = std::sqrt(d2 / r2);
+      worst = std::max(worst, rel);
+      std::fprintf(stderr,
+                   "[wmma-check] M=%d rate=%d rows=%d cols=%d splits=%d "
+                   "rel_l2=%.3e abs_max=%.3e y_rms=%.3e\n",
+                   MM, rate, j.rows, j.cols, j.splits, rel, mx,
+                   std::sqrt(r2 / double(n)));
+      off += n;
+    }
+    std::fprintf(stderr, "[wmma-check] M=%d worst rel_l2=%.3e\n", MM, worst);
+  }
+
   void submit_exl3(int dev, int M, int rate, uint32_t key,
                    descriptor::Class kind = descriptor::Class::Immutable) {
     require(!jobs.empty() && dev >= 0 && dev < 2 && M >= 1 && M <= chunk &&
@@ -3133,10 +3237,12 @@ struct Exl3Model {
     // The fused pass closes the output Hadamard of its own tile and, in mode
     // 2, stages the input Hadamard of its own split in LDS, so a folded batch
     // needs no activation buffer.
+    const bool wmma = M >= 16 && prefill_wmma();
     batch_n = int(jobs.size());
     batch_maxb = 0;
     batch_maxs = 1;
     batch_maxc = 0;
+    batch_maxw = 0;
     size_t raw = 0;
     for (auto &j : jobs) {
       j.splits = splits_of(j.rows);
@@ -3145,6 +3251,7 @@ struct Exl3Model {
       batch_maxb = std::max(batch_maxb, j.nblocks);
       batch_maxs = std::max(batch_maxs, j.splits);
       batch_maxc = std::max(batch_maxc, j.cols / 128);
+      batch_maxw = std::max(batch_maxw, (j.rows + 127) / 128);
     }
     // Only the one-row decode pass folds. A verify batch carries M rows, and
     // the block that closes a tile then finishes all M reductions in its tail:
@@ -3161,14 +3268,21 @@ struct Exl3Model {
         xh += size_t(M) * j.cols;
     if (fused)
       ensure_tickets(dev);
+    // The WMMA pass reads the activation as two FP16 halves, so its buffer is
+    // the same bytes as the float one.
     if (!fuse_in)
-      ensure(batch_xh[dev], xh * sizeof(float));
+      ensure(batch_xh[dev], xh * (wmma ? 2 * sizeof(__half) : sizeof(float)));
     ensure(batch_raw[dev], raw * sizeof(float));
     ensure(jobs_dev[dev], jobs.size() * sizeof(Exl3Job));
     size_t xo = 0, ro = 0;
     for (auto &j : jobs) {
       if (!fuse_in) {
-        j.xh = (float *)batch_xh[dev].p + xo;
+        if (wmma) {
+          j.xh16 = reinterpret_cast<const __half *>(batch_xh[dev].p) + xo;
+          xo += size_t(M) * j.cols;
+        } else {
+          j.xh = (float *)batch_xh[dev].p + xo;
+        }
         xo += size_t(M) * j.cols;
       }
       j.raw = (float *)batch_raw[dev].p + ro;
@@ -3176,7 +3290,23 @@ struct Exl3Model {
     }
     const Exl3Job *desc = desc_device<Exl3Job>(
         dev, desc_exl3[dev], jobs, jobs_dev[dev], jobs_pin[dev], key, kind);
-    if (M == 1)
+    if (wmma && wmma_check()) {
+      std::vector<Exl3Job> chk(jobs.begin(), jobs.end());
+      if (M == 16)
+        check_wmma<16>(dev, rate, chk);
+      else if (M == 32)
+        check_wmma<32>(dev, rate, chk);
+      else
+        check_wmma<64>(dev, rate, chk);
+    }
+    if (wmma) {
+      if (M == 16)
+        dispatch_wmma<16>(dev, rate, desc);
+      else if (M == 32)
+        dispatch_wmma<32>(dev, rate, desc);
+      else
+        dispatch_wmma<64>(dev, rate, desc);
+    } else if (M == 1)
       dispatch_batch<1>(dev, rate, path, desc);
     else if (M == 2)
       dispatch_batch<2>(dev, rate, path, desc);
@@ -4640,6 +4770,25 @@ struct Exl3Model {
 
   // Head for a batch: one argmax per row, on the device, so only four bytes
   // per row cross the bus.
+  // --dump-logits writes the head's rows so two runs can be compared as
+  // distributions rather than as token lists: a row is int32 position, int32
+  // vocab and then that many floats. Only the rows the head actually computed
+  // are written, so a prefill block contributes its last row.
+  void dump_head(const float *rows, int n, int first) {
+    if (!logit_dump)
+      return;
+    const int vocab = int8.at("output").rows;
+    std::vector<float> line(static_cast<size_t>(vocab));
+    for (int r = 0; r < n; r++) {
+      const int32_t head[2] = {first + r, vocab};
+      std::fwrite(head, sizeof head, 1, logit_dump);
+      HIP(hipMemcpy(line.data(), rows + size_t(r) * vocab,
+                    line.size() * sizeof(float), hipMemcpyDeviceToHost));
+      std::fwrite(line.data(), sizeof(float), line.size(), logit_dump);
+    }
+  }
+  std::FILE *logit_dump = nullptr;
+
   template <size_t M> std::array<int, M> head_dev(bool every_row) {
     auto &o = int8.at("output");
     require(o.rows == 262144 && o.cols == D);
@@ -4675,6 +4824,9 @@ struct Exl3Model {
     } else
       int8w32_gemv<1><<<o.rows, 32, 0, 0>>>(o.q, o.scales, src, out, o.rows,
                                             o.cols);
+    // A block's rows are consecutive positions and the pass has not advanced
+    // yet, so the row the head closes sits at the block's last index.
+    dump_head(out, rows, int(position) + int(M) - int(rows));
     argmax_part<<<dim3(64, rows), 256, 0, 0>>>(out, o.rows, 64 * 256, hval,
                                                hidx);
     argmax_final<<<dim3(1, rows), 64, 0, 0>>>(hval, hidx, 64, hbest);
