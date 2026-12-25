@@ -5,12 +5,7 @@
 #include <numeric>
 #include <vector>
 
-// Self-sampling GVR (Global Value-Range) selection and the streaming
-// candidate buffer used by the AttnEx path. This header is the host mirror of
-// the kernels in dsa_gpu.hpp / dsa_stream.hpp: the same key transform, the
-// same composite (score, position) order and the same radix cutoff. Keeping
-// the mirror free of HIP lets the CPU lane pin the exact set against the
-// reference before any device code is compiled.
+// Host mirrors of the coarse value-range selector and sampled stream.
 namespace nano::dsa::gvr {
 using u32 = std::uint32_t;
 using u64 = std::uint64_t;
@@ -28,9 +23,7 @@ inline u32 key(float x) {
 }
 
 // Descending composite order: score first, then the smaller position wins.
-inline u64 composite(u32 k, int i) {
-  return (u64(k) << 32) | u64(~u32(i));
-}
+inline u64 composite(u32 k, int i) { return (u64(k) << 32) | u64(~u32(i)); }
 inline int position(u64 c) { return int(~u32(c & 0xffffffffu)); }
 
 // k-th largest composite value (1-based). Values are unique because the
@@ -119,9 +112,10 @@ struct Estimate {
 };
 
 // Self-sampling threshold: take the sample order statistic that corresponds to
-// rank k of the full range, then lower it by a slice of the sampled value range.
-// The estimate is only a filter hint; the exact finalizer decides whether the
-// resulting window is usable and otherwise runs the full radix pass.
+// rank k of the full range, then lower it by a slice of the sampled value
+// range. The estimate is only a filter hint; the exact finalizer decides
+// whether the resulting window is usable and otherwise runs the full radix
+// pass.
 inline Estimate estimate(const std::vector<float> &scores, int k,
                          int sample_limit = sample_default) {
   Estimate e;
@@ -130,7 +124,9 @@ inline Estimate estimate(const std::vector<float> &scores, int k,
     return e;
   int s = std::min(n, std::max(1, sample_limit));
   e.samples = s;
-  e.rank = std::min(s, std::max(1, static_cast<int>((static_cast<long long>(k) * s + n - 1) / n)));
+  e.rank = std::min(
+      s, std::max(
+             1, static_cast<int>((static_cast<long long>(k) * s + n - 1) / n)));
   std::vector<u32> keys(static_cast<size_t>(s));
   u32 lo = ~u32(0);
   for (int j = 0; j < s; j++) {
@@ -153,12 +149,52 @@ struct Stats {
   bool fallback = false;
 };
 
-// Full GVR path over an already materialized score array: sample, filter into
-// a bounded candidate window, then exact-select. The fallback is the same
-// exact radix used by the reference, so the returned set never depends on how
-// good the sample was.
+// Match the GPU's 12 + 10 + 10 bit refinement, then resolve ties in
+// position order. The capacity only affects local staging on the device.
 inline std::vector<int> select_gvr(const std::vector<float> &scores, int k,
                                    int cap = cap_default, Stats *st = nullptr) {
+  int n = int(scores.size());
+  if (st)
+    *st = {};
+  if (k <= 0)
+    return {};
+  unsigned prefix = 0, mask = 0;
+  int need = std::min(n, k);
+  if (!need)
+    return {};
+  for (int shift : {20, 10, 0}) {
+    int hist[4096] = {};
+    int last = shift == 20 ? 4095 : 1023;
+    for (float v : scores) {
+      unsigned u = key(v);
+      if ((u & mask) == prefix)
+        ++hist[(u >> shift) & last];
+    }
+    int b = last;
+    while (b > 0 && need > hist[b])
+      need -= hist[b--];
+    prefix |= unsigned(b) << shift;
+    mask |= unsigned(last) << shift;
+    if (st && shift == 20) {
+      st->candidates = hist[b];
+      st->fallback = hist[b] > std::min(4096, cap);
+    }
+  }
+  std::vector<int> ids;
+  for (int i = 0; i < n; i++) {
+    auto u = key(scores[i]);
+    if (u > prefix || (u == prefix && need-- > 0))
+      ids.push_back(i);
+  }
+  return ids;
+}
+
+using StreamStats = Stats;
+inline std::vector<int> select_stream(const std::vector<float> &scores, int k,
+                                      int block = 2048, int cap = cap_default,
+                                      Stats *st = nullptr) {
+  if (st)
+    *st = {};
   int n = int(scores.size());
   k = std::min(k, n);
   if (k <= 0)
@@ -172,14 +208,16 @@ inline std::vector<int> select_gvr(const std::vector<float> &scores, int k,
   std::vector<u64> cands;
   cands.reserve(size_t(std::min(n, std::max(cap, k))));
   int count = 0;
-  for (int i = 0; i < n; i++) {
-    u32 u = key(scores[size_t(i)]);
-    if (u < e.threshold)
-      continue;
-    count++;
-    if (count <= cap)
-      cands.push_back(composite(u, i));
-  }
+  block = std::max(1, block);
+  for (int base = 0; base < n; base += block)
+    for (int i = base; i < std::min(n, base + block); i++) {
+      u32 u = key(scores[size_t(i)]);
+      if (u < e.threshold)
+        continue;
+      count++;
+      if (count <= cap)
+        cands.push_back(composite(u, i));
+    }
   if (st) {
     st->estimate = e;
     st->candidates = count;
@@ -190,80 +228,4 @@ inline std::vector<int> select_gvr(const std::vector<float> &scores, int k,
   return select_candidates(cands, k);
 }
 
-// Streaming candidate buffer: values arrive block by block and never land in a
-// full-range score array. The cutoff starts at zero (below every finite key)
-// and is raised only to the exact k-th composite when the buffer overflows.
-struct StreamTopK {
-  int k, cap;
-  u64 cutoff = 0;
-  std::vector<u64> buffer;
-  int compactions = 0;
-  bool overflowed = false;
-  StreamTopK(int take, int window)
-      : k(std::max(0, take)), cap(std::max(std::max(0, take), window)) {}
-  void compact() {
-    if (int(buffer.size()) <= k)
-      return;
-    cutoff = kth_composite(buffer, k);
-    std::erase_if(buffer, [&](u64 c) { return c < cutoff; });
-    compactions++;
-  }
-  void push(u64 c) {
-    if (c <= cutoff)
-      return;
-    buffer.push_back(c);
-    if (int(buffer.size()) > cap)
-      compact();
-  }
-  void push(float score, int position) {
-    push(composite(key(score), position));
-  }
-  // Positions of the retained window. Fewer than k means the caller must run
-  // the exact fallback (only possible when the whole range is shorter than k).
-  std::vector<int> ids() {
-    if (int(buffer.size()) > k)
-      compact();
-    std::vector<int> out;
-    out.reserve(buffer.size());
-    for (u64 c : buffer)
-      out.push_back(position(c));
-    std::sort(out.begin(), out.end());
-    return out;
-  }
-};
-
-struct StreamStats {
-  int compactions = 0;
-  int candidates = 0;
-  bool fallback = false;
-};
-
-// Block-at-a-time mirror of the fused indexer filter. `block` is the tile the
-// device kernel scores before appending, so the CPU lane exercises the same
-// window growth. The fallback covers ranges shorter than k; for the tested
-// long contexts it is never taken.
-inline std::vector<int> select_stream(const std::vector<float> &scores, int k,
-                                      int block = 2048,
-                                      int cap = cap_default,
-                                      StreamStats *st = nullptr) {
-  int n = int(scores.size());
-  int take = std::min(k, n);
-  if (take <= 0)
-    return {};
-  StreamTopK window(take, cap);
-  block = std::max(1, block);
-  for (int base = 0; base < n; base += block)
-    for (int i = base; i < std::min(n, base + block); i++)
-      window.push(scores[size_t(i)], i);
-  std::vector<int> ids = window.ids();
-  bool fallback = int(ids.size()) != take;
-  if (fallback)
-    ids = select_full(scores, take);
-  if (st) {
-    st->compactions = window.compactions;
-    st->candidates = int(window.buffer.size());
-    st->fallback = fallback;
-  }
-  return ids;
-}
 } // namespace nano::dsa::gvr

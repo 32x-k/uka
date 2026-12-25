@@ -41,3 +41,19 @@ struct Query8 {
   Block8 heads[4];
   float mix[4];
 };
+
+// Refresh both the index key and KV payload for every synthetic token.
+template <class Generator, class Distribution>
+inline Row8 benchmark_row(Generator &gen, Distribution &normal) {
+  float values[128];
+  Row8 row;
+  auto fill = [&](Block8 &b) {
+    for (float &v : values)
+      v = normal(gen);
+    b.pack(values);
+  };
+  fill(row.key);
+  for (auto &b : row.kv)
+    fill(b);
+  return row;
+}

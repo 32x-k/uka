@@ -3601,11 +3601,11 @@ struct Exl3Model {
       const int p = pos + g;
       auto *cache = long_buf.rows + size_t(layer) * limit;
       // The draft layer is one Row8-equivalent block with float KV, so it keeps
-      // the exact full-range radix. The trunk can take the opt-in sampled
-      // window; both finalizers emit the same set choose() does.
+      // the exact full-range radix. The trunk can use either exact selector
+      // and both emit the same ordered positions as choose().
       if (select && !draft && long_buf.cfg.stream) {
         HIP(hipMemsetAsync(long_buf.count, 0, r * sizeof(unsigned)));
-        const int ns = std::min(p + 1, dsa::gvr_sample_max);
+        const int ns = dsa::batch_samples(p, r);
         rank_keys_sample<<<dim3((ns + 3) / 4, r), 128, 0, 0>>>(
             long_buf.queries + g, cache, long_buf.sample, dsa::gvr_sample_max,
             p + 1, dsa::gvr::sample_default);
@@ -3632,28 +3632,18 @@ struct Exl3Model {
               long_buf.draft_rows, long_buf.ids, long_buf.selected, p + 1);
       } else if (long_buf.cfg.stream) {
         // Fills 0..len-1 itself while the prefix still fits the top-k.
-        stream_finalize<<<r, 256, 0, 0>>>(
+        stream_finalize(
             long_buf.queries + g, cache, long_buf.scores, long_buf.cand_keys,
             long_buf.cand_ids, long_buf.count, long_buf.ids, limit, p + 1,
-            dsa::gvr::cap_default, long_buf.cfg.approximate);
+            dsa::gvr::cap_default, r);
         if (!long_buf.cfg.fp8_fusion)
           gather_kv<<<dim3(std::min(p + r, dsa::top), r), 512, 0, 0>>>(
               cache, long_buf.ids, long_buf.selected, p + 1);
       } else if (long_buf.cfg.gvr) {
         if (select) {
-          HIP(hipMemsetAsync(long_buf.count, 0, r * sizeof(unsigned)));
-          dsa::gvr_estimate<<<r, 256, 0, 0>>>(
-              long_buf.scores, limit, p + 1, dsa::top, long_buf.threshold,
-              dsa::gvr::sample_default);
-          const int blocks = std::min(64, (p + 255) / 256);
-          dsa::gvr_gather<<<dim3(blocks, r), 256, 0, 0>>>(
-              long_buf.scores, limit, p + 1, long_buf.threshold,
-              long_buf.cand_keys, long_buf.cand_ids, long_buf.count,
-              dsa::gvr::cap_default);
-          dsa::gvr_finalize<<<r, 256, 0, 0>>>(
-              long_buf.scores, limit, p + 1, long_buf.cand_keys,
-              long_buf.cand_ids, long_buf.count, long_buf.ids,
-              dsa::gvr::cap_default);
+          dsa::launch_gvr(long_buf.scores, limit, p + 1, r, long_buf.ids,
+                          long_buf.cand_keys, long_buf.threshold,
+                          long_buf.count);
         } else {
           dsa::choose<<<r, 256, 0, 0>>>(long_buf.scores, p + 1, long_buf.ids,
                                         limit);
@@ -3673,8 +3663,8 @@ struct Exl3Model {
                                long_buf.ids, p + 1,
                                mqa_out + size_t(g) * 4096, r);
       else if (!draft && long_buf.cfg.fp8_fusion)
-        short_mqa_fp8_launch(qkv + size_t(g) * 4096, cache, long_buf.ids,
-                             p + 1, mqa_out + size_t(g) * 4096, r);
+        short_mqa_fp8_launch(qkv + size_t(g) * 4096, cache, long_buf.ids, p + 1,
+                             mqa_out + size_t(g) * 4096, r, long_buf.selected);
       else
         short_mqa_launch(qkv + size_t(g) * 4096, long_buf.selected, p + 1,
                          mqa_out + size_t(g) * 4096, dsa::top * 512, r);

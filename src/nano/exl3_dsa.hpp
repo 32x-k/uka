@@ -1,4 +1,5 @@
 #pragma once
+#include <cassert>
 // Long-context DSA support for the EXL3-INT8 trunk. The short path keeps the
 // existing float KV cache and short_mqa; once the causal prefix can exceed the
 // 2048-key top-k, the same indexer/top-k/gather kernels the MXFP4 path uses are
@@ -87,29 +88,19 @@ struct DsaLong {
   float *sample = nullptr;
   dsa::Config cfg;
 
-  // Allocation happens before init() can query the device, so the static
-  // budget path must predict whether a window will be requested. Only the
-  // explicit opt-ins (and the explicit dosa++ mode) ever ask for one.
-  // One window per chunk row. Only charged when an opt-in path asks for it.
-  static size_t window_bytes() {
-    if (!dsa::window_requested())
-      return 0;
-    return size_t(Device::chunk) *
-           (size_t(dsa::gvr::cap_default) * (sizeof(unsigned) + sizeof(int)) +
-            size_t(dsa::gvr_sample_max) * sizeof(float) +
-            2 * sizeof(unsigned));
+  static size_t window_bytes(dsa::Config config) {
+    return dsa::window_size(Device::chunk, config);
   }
 
-  static size_t bytes(int limit, bool with_draft, int rows_cap) {
+  static size_t bytes(int limit, bool with_draft, int rows_cap, dsa::Config config) {
     size_t n = 0;
-    auto add = [&](size_t b) { n += (b + 255) & ~size_t(255); };
+    auto add = [&](size_t b) { n += dsa::aligned_bytes(b); };
     add(8ull * size_t(limit) * sizeof(Row8));
     if (with_draft)
       add(size_t(limit) * sizeof(DraftRow));
     add(size_t(rows_cap) * sizeof(Query8));
     add(size_t(Device::chunk) * size_t(limit) * sizeof(float));
-    if (!dsa::fusion_requested())
-      add(size_t(Device::chunk) * size_t(dsa::top) * 512 * sizeof(float));
+    add(dsa::attention_bytes(Device::chunk, dsa::top, config));
     add(size_t(Device::chunk) * size_t(dsa::top) * sizeof(int));
     add(size_t(rows_cap) * size_t(D) * sizeof(float));
     add(size_t(rows_cap) * 512 * sizeof(float));
@@ -117,7 +108,7 @@ struct DsaLong {
     add(size_t(rows_cap) * 128 * sizeof(float));
     add(size_t(rows_cap) * 4 * sizeof(float));
     add(size_t(with_draft ? 9 : 8) * size_t(norm_stride) * sizeof(float));
-    add(window_bytes());
+    add(window_bytes(config));
     return n;
   }
 
@@ -131,33 +122,33 @@ struct DsaLong {
     constexpr size_t chunk = size_t(128) << 20;
     const size_t short_bytes =
         std::max(size_t(9) * size_t(dsa::top) * 512 * sizeof(float), chunk);
-    const size_t long_bytes = std::max(bytes(limit, with_draft, rows_cap), chunk);
+    // Hold the expert placement fixed across gather and fused A/B runs.
+    auto plan = dsa::execution_config();
+    plan.fp8_fusion = false;
+    const size_t long_bytes =
+        std::max(bytes(limit, with_draft, rows_cap, plan), chunk);
     return long_bytes > short_bytes ? long_bytes - short_bytes : 0;
   }
 
   void init(Arena &g, int limit, bool with_draft, int rows_cap) {
-    int device = 0;
-    hipDeviceProp_t props{};
-    if (hipGetDevice(&device) == hipSuccess &&
-        hipGetDeviceProperties(&props, device) == hipSuccess)
-      cfg = dsa::select(limit, dsa::arch_from_name(props.gcnArchName));
-    else
-      cfg = dsa::select(limit, 0);
-    byte *p = (byte *)g.alloc(bytes(limit, with_draft, rows_cap));
+    cfg = dsa::execution_config();
+    const size_t capacity = bytes(limit, with_draft, rows_cap, cfg);
+    byte *start = (byte *)g.alloc(capacity);
+    byte *p = start;
     auto take = [&](size_t b) {
       byte *r = p;
-      p += (b + 255) & ~size_t(255);
+      assert(dsa::aligned_bytes(b) <= capacity - size_t(p - start));
+      p += dsa::aligned_bytes(b);
       return r;
     };
     rows = (Row8 *)take(8ull * size_t(limit) * sizeof(Row8));
     if (with_draft)
       draft_rows = (DraftRow *)take(size_t(limit) * sizeof(DraftRow));
     queries = (Query8 *)take(size_t(rows_cap) * sizeof(Query8));
-    scores = (float *)take(size_t(Device::chunk) * size_t(limit) *
-                           sizeof(float));
-    if (!cfg.fp8_fusion)
-      selected = (float *)take(size_t(Device::chunk) * size_t(dsa::top) * 512 *
-                               sizeof(float));
+    scores =
+        (float *)take(size_t(Device::chunk) * size_t(limit) * sizeof(float));
+    selected =
+        (float *)take(dsa::attention_bytes(Device::chunk, dsa::top, cfg));
     ids = (int *)take(size_t(Device::chunk) * size_t(dsa::top) * sizeof(int));
     z = (float *)take(size_t(rows_cap) * size_t(D) * sizeof(float));
     q_raw = (float *)take(size_t(rows_cap) * 512 * sizeof(float));
@@ -167,9 +158,9 @@ struct DsaLong {
     norm = (float *)take(size_t(with_draft ? 9 : 8) * size_t(norm_stride) *
                          sizeof(float));
     if (cfg.gvr || cfg.stream) {
-      cand_keys = (unsigned *)take(size_t(Device::chunk) *
-                                   size_t(dsa::gvr::cap_default) *
-                                   sizeof(unsigned));
+      cand_keys =
+          (unsigned *)take(size_t(Device::chunk) *
+                           size_t(dsa::gvr::cap_default) * sizeof(unsigned));
       cand_ids = (int *)take(size_t(Device::chunk) *
                              size_t(dsa::gvr::cap_default) * sizeof(int));
       threshold = (unsigned *)take(size_t(Device::chunk) * sizeof(unsigned));
@@ -177,6 +168,7 @@ struct DsaLong {
       sample = (float *)take(size_t(Device::chunk) *
                              size_t(dsa::gvr_sample_max) * sizeof(float));
     }
+    assert(size_t(p - start) == capacity);
   }
 };
 
@@ -202,9 +194,8 @@ __device__ __forceinline__ void pack_block_dev(Block8 &dst, const float *p) {
     dst.scale = z;
 }
 
-__global__ __launch_bounds__(128) void store_kv_rows(Row8 *__restrict__ rows,
-                                                     const float *__restrict__ qkv,
-                                                     int M, int pos) {
+__global__ __launch_bounds__(128) void store_kv_rows(
+    Row8 *__restrict__ rows, const float *__restrict__ qkv, int M, int pos) {
   const int r = blockIdx.x;
   const float *k = qkv + size_t(M) * 4096 + size_t(r) * 256;
   const float *v = qkv + size_t(M) * 4352 + size_t(r) * 256;
@@ -212,10 +203,10 @@ __global__ __launch_bounds__(128) void store_kv_rows(Row8 *__restrict__ rows,
     pack_block_dev(rows[pos + r].kv[g], (g < 2 ? k : v) + (g % 2) * 128);
 }
 
-__global__ __launch_bounds__(256) void store_draft_kv(DraftRow *__restrict__ rows,
-                                                      int pos,
-                                                      const float *__restrict__ qkv,
-                                                      int kbase, int vbase) {
+__global__
+__launch_bounds__(256) void store_draft_kv(DraftRow *__restrict__ rows, int pos,
+                                           const float *__restrict__ qkv,
+                                           int kbase, int vbase) {
   const int r = blockIdx.x;
   const float *k = qkv + kbase + size_t(r) * 256;
   const float *v = qkv + vbase + size_t(r) * 256;
@@ -224,15 +215,17 @@ __global__ __launch_bounds__(256) void store_draft_kv(DraftRow *__restrict__ row
 }
 
 template <class T>
-__global__ __launch_bounds__(128) void pack_key_rows_t(T *__restrict__ rows,
-                                                       const float *__restrict__ keys) {
+__global__
+__launch_bounds__(128) void pack_key_rows_t(T *__restrict__ rows,
+                                            const float *__restrict__ keys) {
   const int r = blockIdx.x;
   pack_block_dev(rows[r].key, keys + size_t(r) * 128);
 }
 
-__global__ __launch_bounds__(128) void pack_queries(Query8 *__restrict__ q,
-                                                    const float *__restrict__ raw,
-                                                    const float *__restrict__ mix) {
+__global__
+__launch_bounds__(128) void pack_queries(Query8 *__restrict__ q,
+                                         const float *__restrict__ raw,
+                                         const float *__restrict__ mix) {
   const int r = blockIdx.y, h = blockIdx.x;
   pack_block_dev(q[r].heads[h], raw + size_t(r) * 512 + size_t(h) * 128);
   if (!h && threadIdx.x < 4)

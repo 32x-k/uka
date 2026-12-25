@@ -3,7 +3,7 @@
 #include "dsa_stream.hpp"
 #include "exl3_checkpoint.hpp"
 #include "exl3_kernels.hpp"
-#include "short_mqa.hpp"
+#include "long_mqa.hpp"
 struct Graph {
   hipStream_t stream;
   hipGraph_t graph;
@@ -755,11 +755,56 @@ void wmma_check() {
   }
 }
 
-// Self-sampling GVR vs the original choose(), and the fused AttnEx streaming
+// Histogram GVR vs the original choose(), and the fused streaming
 // path vs rank_keys()+choose(). The CPU mirror is pinned first, then each GPU
 // pair is run on the same synthetic scores and the selected sets are required
 // to be identical. This entry point is compiled for both HIP architectures; it
 // is not part of the GPU smoke lane.
+static void check_dsa_batch(Row8 *cache, Query8 query) {
+  using namespace nano::dsa;
+  constexpr int rows = 16, stride = 4096, cap = gvr::cap_default;
+  Buffer<Query8> q(rows);
+  std::vector<Query8> batch(rows, query);
+  q.put(batch.data());
+  Buffer<float> scores(rows * stride), samples(rows * gvr_sample_max);
+  Buffer<unsigned> keys(rows * cap), threshold(rows), count(rows);
+  Buffer<int> positions(rows * cap), ids(rows * top);
+  for (int pos : {2039, 4080}) {
+    int n = pos + 1;
+    dim3 grid((pos + rows + 3) / 4, rows);
+    rank_keys<<<grid, 128>>>(q.p, cache, scores.p, stride, n);
+    auto host = scores.get();
+    auto check_ids = [&] {
+      auto out = ids.get();
+      for (int m = 0; m < rows; m++) {
+        auto begin = host.begin() + m * stride;
+        auto ref = gvr::select_reference({begin, begin + n + m}, top);
+        require(std::equal(ref.begin(), ref.end(), out.begin() + m * top));
+      }
+    };
+    launch_gvr(scores.p, stride, n, rows, ids.p, keys.p, threshold.p, count.p);
+    check_ids();
+    HIP(hipMemset(samples.p, 0xff, samples.n * sizeof(float)));
+    HIP(hipMemset(ids.p, 0xff, ids.n * sizeof(int)));
+    HIP(hipMemset(count.p, 0, rows * sizeof(unsigned)));
+    rank_keys_sample<<<dim3((batch_samples(pos, rows) + 3) / 4, rows), 128>>>(
+        q.p, cache, samples.p, gvr_sample_max, n, gvr::sample_default);
+    auto sampled = samples.get();
+    for (int m = 0; m < rows; m++)
+      require(!std::memcmp(sampled.data() + m * gvr_sample_max,
+                           host.data() + m * stride, (n + m) * sizeof(float)));
+    gvr_estimate_sample<<<rows, 256>>>(samples.p, gvr_sample_max, n, top,
+                                       gvr::sample_default, threshold.p);
+    rank_keys_stream<<<grid, 128>>>(q.p, cache, keys.p, positions.p, count.p,
+                                    threshold.p, stride, n, cap);
+    stream_finalize(q.p, cache, scores.p, keys.p, positions.p, count.p, ids.p,
+                    stride, n, cap, rows);
+    check_ids();
+    HIP(hipGetLastError());
+  }
+  puts("causal batch samples and ids exact=32/32");
+}
+
 void dsa_gvr(bool benchmark) {
   using namespace nano::dsa;
   std::mt19937 gen(35031);
@@ -776,88 +821,33 @@ void dsa_gvr(bool benchmark) {
   }
 
   for (int n : {4096, 32768, 131072}) {
-    Cache c(n);
-    for (auto *codes : {&c.iq, &c.ik, &c.q, &c.k, &c.v})
-      for (auto &b : *codes)
-        b = (gen() % 57) | ((gen() & 1) << 7);
-    c.mix = {.5f, -.25f, 1.f, -.75f};
-    Buffer<byte> iq(c.iq.size()), ik(c.ik.size());
-    Buffer<float> mix(ih), scores(n);
+    Buffer<float> scores(n);
     Buffer<int> ids(n), ids_gvr(n), ids_stream(n);
     Buffer<unsigned> ck(gvr::cap_default), threshold(1), count(1);
     Buffer<int> ci(gvr::cap_default);
     Buffer<float> sample(gvr_sample_max);
-    iq.put(c.iq.data());
-    ik.put(c.ik.data());
-    mix.put(c.mix.data());
-
-    auto index = [&](hipStream_t st) {
-      indexer<<<(n + 3) / 4, 128, 0, st>>>(iq.p, ik.p, mix.p, scores.p, n);
-    };
-    auto choose_only = [&](hipStream_t st) {
-      choose<<<1, 256, 0, st>>>(scores.p, n, ids.p);
-    };
-    auto gvr_only = [&](hipStream_t st) {
-      HIP(hipMemsetAsync(count.p, 0, sizeof(unsigned), st));
-      gvr_estimate<<<1, 256, 0, st>>>(scores.p, n, n, top, threshold.p,
-                                      gvr::sample_default);
-      int blocks = std::min(64, (n + 255) / 256);
-      gvr_gather<<<blocks, 256, 0, st>>>(scores.p, n, n, threshold.p, ck.p,
-                                         ci.p, count.p, gvr::cap_default);
-      gvr_finalize<<<1, 256, 0, st>>>(scores.p, n, n, ck.p, ci.p, count.p,
-                                      ids_gvr.p, gvr::cap_default);
-    };
-    {
-      Graph a(index);
-      Graph b([&](hipStream_t st) {
-        index(st);
-        choose_only(st);
-      });
-      Graph d([&](hipStream_t st) {
-        index(st);
-        gvr_only(st);
-      });
-      a.sync();
-      b.sync();
-      d.sync();
-      // Only the first top positions are meaningful; choose() and the
-      // finalizer leave the rest of the n-entry buffer untouched.
-      {
-        auto x = ids.get(), y = ids_gvr.get();
-        require(std::equal(x.begin(), x.begin() + top, y.begin()));
-      }
-      printf("gvr-gpu n=%d exact=1\n", n);
-      if (benchmark) {
-        measure("gvr-choose", b);
-        measure("gvr-sampled", d);
-      }
-    }
-
-    // Streaming: same packed rows through rank_keys()+choose() and through the
-    // fused filter, with the candidate window sized like the long-context path.
     std::vector<Row8> rows(static_cast<size_t>(n));
     std::vector<Query8> query(1);
-    std::vector<float> row_values(512), head_values(128);
-    for (auto &v : row_values)
-      v = normal(gen);
-    for (int i = 0; i < n; i++) {
-      rows[static_cast<size_t>(i)].key.pack(row_values.data());
-      for (int j = 0; j < 4; j++)
-        rows[static_cast<size_t>(i)].kv[j].pack(row_values.data() + j * 128);
-    }
+    std::vector<float> head_values(128);
+    for (auto &row : rows)
+      row = benchmark_row(gen, normal);
+    constexpr float mix[] = {.5f, -.25f, 1.f, -.75f};
     for (int h = 0; h < 4; h++) {
       for (auto &v : head_values)
         v = normal(gen);
       query[0].heads[h].pack(head_values.data());
-      query[0].mix[h] = c.mix[h];
+      query[0].mix[h] = mix[h];
     }
     Buffer<Row8> cache(static_cast<size_t>(n));
     Buffer<Query8> qbuf(1);
     cache.put(rows.data());
     qbuf.put(query.data());
-    auto rank_full = [&](hipStream_t st) {
+    auto rank = [&](hipStream_t st) {
       rank_keys<<<dim3((n + 3) / 4, 1), 128, 0, st>>>(qbuf.p, cache.p, scores.p,
                                                       n, n);
+    };
+    auto rank_full = [&](hipStream_t st) {
+      rank(st);
       choose<<<1, 256, 0, st>>>(scores.p, n, ids.p);
     };
     auto rank_stream = [&](hipStream_t st) {
@@ -866,27 +856,88 @@ void dsa_gvr(bool benchmark) {
                          st>>>(qbuf.p, cache.p, sample.p, gvr_sample_max, n,
                                gvr::sample_default);
       gvr_estimate_sample<<<1, 256, 0, st>>>(sample.p, gvr_sample_max, n, top,
-                                             gvr::sample_default,
-                                             threshold.p);
+                                             gvr::sample_default, threshold.p);
       rank_keys_stream<<<dim3((n + 3) / 4, 1), 128, 0, st>>>(
           qbuf.p, cache.p, ck.p, ci.p, count.p, threshold.p, n, n,
           gvr::cap_default);
-      stream_finalize<<<1, 256, 0, st>>>(qbuf.p, cache.p, scores.p, ck.p, ci.p,
-                                         count.p, ids_stream.p, n, n,
-                                         gvr::cap_default);
+      stream_finalize(qbuf.p, cache.p, scores.p, ck.p, ci.p, count.p,
+                      ids_stream.p, n, n, gvr::cap_default, 1, st);
     };
     {
       Graph a(rank_full);
+      auto host = scores.get();
+      auto ref = gvr::select_reference(host, top);
+      auto exact = [&](Buffer<int> &result) {
+        auto values = result.get();
+        require(std::equal(ref.begin(), ref.end(), values.begin()));
+      };
+      exact(ids);
+      Graph g([&](hipStream_t st) {
+        rank(st);
+        launch_gvr(scores.p, n, n, 1, ids_gvr.p, ck.p, threshold.p, count.p,
+                   st);
+      });
+      exact(ids_gvr);
       Graph b(rank_stream);
-      a.sync();
-      b.sync();
-      auto chosen = ids.get();
-      auto full = ids_stream.get();
-      require(std::equal(chosen.begin(), chosen.begin() + top, full.begin()));
-      printf("gvr-stream n=%d exact=1\n", n);
+      exact(ids_stream);
+      gvr::StreamStats stats;
+      require(gvr::select_stream(host, top, 2048, gvr::cap_default, &stats) ==
+              ref);
+      require(count.get()[0] == unsigned(stats.candidates));
+      require(threshold.get()[0] == stats.estimate.threshold);
+      printf("dsa n=%d exact=1 candidates=%d fallback=%d\n", n,
+             stats.candidates, stats.fallback);
       if (benchmark) {
+        Graph histogram([&](hipStream_t st) {
+          HIP(hipMemsetAsync(ck.p, 0, bins * sizeof(unsigned), st));
+          gvr_histogram<<<std::min(64, (n + 255) / 256), 256, 0, st>>>(
+              scores.p, n, n, ck.p);
+        });
+        Graph refine([&](hipStream_t st) {
+          gvr_refine<<<1, 256, 0, st>>>(scores.p, n, n, ck.p, threshold.p,
+                                        count.p);
+        });
+        Graph emit([&](hipStream_t st) {
+          gvr_emit<<<1, 256, 0, st>>>(scores.p, n, n, ids_gvr.p, threshold.p,
+                                      count.p);
+        });
+        measure("gvr-histogram", histogram);
+        measure("gvr-refine", refine);
+        measure("gvr-emit", emit);
+        measure("choose", a);
+        measure("GVR", g);
         measure("stream-full", a);
         measure("stream-fused", b);
+      }
+      if (n == 4096) {
+        check_dsa_batch(cache.p,query[0]);
+        Buffer<float> q(4096), kv(top * 512), weights(heads * top),
+            strict(4096), fused(4096);
+        std::vector<float> input(4096);
+        for (auto &x : input)
+          x = normal(gen);
+        q.put(input.data());
+        gather_kv<<<top, 512>>>(cache.p, ids.p, kv.p, n);
+        short_mqa_launch(q.p, kv.p, n, strict.p, top * 512, 1);
+        short_mqa_fp8_launch(q.p, cache.p, ids.p, n, fused.p, 1, weights.p);
+        auto x = strict.get(), y = fused.get();
+        require(!std::memcmp(x.data(), y.data(), 4096 * sizeof(float)));
+        puts("fp8 bitwise=4096/4096");
+      }
+      if (n == 32768) {
+        // All-ties adversary, kept out of timings. Poison fallback scores.
+        query[0] = {};
+        qbuf.put(query.data());
+        ref.resize(top);
+        std::iota(ref.begin(), ref.end(), 0);
+        HIP(hipMemset(scores.p, 0xff, n * sizeof(float)));
+        b.launch();
+        b.sync();
+        require(count.get()[0] == unsigned(n));
+        exact(ids_stream);
+        g.launch();
+        g.sync();
+        exact(ids_gvr);
       }
     }
   }
@@ -927,7 +978,12 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (argc == 2 && std::string(argv[1]) == "--dsa-gvr") {
-    dsa_gvr(true);
+    require(hot>=0 && cold>=0);
+    for(int device:{hot,cold}){
+      HIP(hipSetDevice(device));
+      printf("DSA device=%d\n",device);
+      dsa_gvr(true);
+    }
     return 0;
   }
   require(hot >= 0);

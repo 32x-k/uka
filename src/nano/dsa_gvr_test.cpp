@@ -1,4 +1,5 @@
-#include "dsa_gvr.hpp"
+#include "dsa_block.hpp"
+#include "dsa_exec.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <random>
@@ -130,8 +131,8 @@ static void run(int n, Dist d) {
     check(ref[size_t(i - 1)] < ref[size_t(i)], "reference ascending");
 
   std::vector<int> full = select_full(scores, k);
-  check(full == ref, std::string("full radix ") + name(d) + " n=" +
-                         std::to_string(n));
+  check(full == ref,
+        std::string("full radix ") + name(d) + " n=" + std::to_string(n));
 
   for (int cap : {2048, 4096, 8192}) {
     Stats st;
@@ -140,9 +141,8 @@ static void run(int n, Dist d) {
                         name(d) + " n=" + std::to_string(n));
     Stats st2;
     std::vector<int> b = select_gvr(scores, k, cap, &st2);
-    check(a == b, std::string("gvr deterministic cap=") +
-                      std::to_string(cap) + " " + name(d) + " n=" +
-                      std::to_string(n));
+    check(a == b, std::string("gvr deterministic cap=") + std::to_string(cap) +
+                      " " + name(d) + " n=" + std::to_string(n));
     check(st.candidates == st2.candidates && st.fallback == st2.fallback,
           "gvr stable stats");
   }
@@ -158,7 +158,8 @@ static void run(int n, Dist d) {
       StreamStats st2;
       std::vector<int> b = select_stream(scores, k, block, cap, &st2);
       check(a == b, "stream deterministic");
-      check(st.compactions == st2.compactions, "stream stable stats");
+      check(st.candidates == st2.candidates && st.fallback == st2.fallback,
+            "stream stable stats");
     }
   printf("ok %-14s n=%6d k=%d\n", name(d), n, k);
 }
@@ -177,7 +178,63 @@ static void short_ranges() {
   printf("ok short ranges\n");
 }
 
+static void execution_tests() {
+  using namespace nano::dsa;
+  const char *mode = "UKA_NANO_DSA_MODE", *g = "UKA_NANO_DSA_GVR",
+             *s = "UKA_NANO_DSA_STREAM_TOPK", *f = "UKA_NANO_DSA_FP8";
+  for (auto v : {mode, g, s, f})
+    unsetenv(v);
+  check(!window_size(16, execution_config()), "default");
+  setenv(g, "1", 1);
+  auto cfg = execution_config();
+  check(cfg.gvr && !cfg.stream && !cfg.fp8_fusion, "gvr alone");
+  check(window_size(16, cfg) == 1311232, "two padded counters");
+  check(attention_bytes(16, 2048, cfg) == 64ul << 20, "single gather");
+  unsetenv(g);
+  setenv(s, "1", 1);
+  check(execution_config().stream, "stream alone");
+  setenv(g, "1", 1);
+  setenv(f, "1", 1);
+  cfg = execution_config();
+  check(!cfg.gvr && cfg.stream && cfg.fp8_fusion &&
+            attention_bytes(16, 2048, cfg) == 2ul << 20,
+        "stream + fp8");
+  setenv(mode, "legacy", 1);
+  check(!window_size(16, execution_config()) && !fusion_requested(),
+        "legacy override");
+  for (int rows = 1; rows <= 16; rows++)
+    for (int pos : {0, 2032, 2047, 2048, 2049, 4080, 4095, 4096}) {
+      int waves = ((batch_samples(pos, rows) + 3) / 4) * 4;
+      for (int m = 0; m < rows; m++)
+        check(waves >= std::min(pos + m + 1, 4096), "last sample covered");
+      check(needs_selection(pos, rows, 2048) == (pos > 2048 - rows),
+            "causal boundary");
+    }
+  std::mt19937 gen(35031);
+  std::normal_distribution<float> normal;
+  auto first = benchmark_row(gen, normal);
+  for (int i = 0; i < 256; i++) {
+    auto row = benchmark_row(gen, normal);
+    check(std::memcmp(first.key.codes, row.key.codes, 128) != 0,
+          "distinct packed keys");
+  }
+  StreamStats st;
+  auto ties = std::vector<float>(8193, 1.f);
+  auto ids = select_stream(ties, 2048, 257, 8192, &st);
+  check(st.fallback && st.candidates == 8193 &&
+            ids == select_reference(ties, 2048),
+        "overflow requires full selection");
+  auto biased = std::vector<float>(16384, 0.f);
+  for (int i = 0; i < 16384; i += 4)
+    biased[i] = float(i + 1);
+  ids = select_stream(biased, 2048, 257, 8192, &st);
+  check(st.fallback && st.candidates < 2048 &&
+            ids == select_reference(biased, 2048),
+        "underfill");
+}
+
 int main() {
+  execution_tests();
   for (int n : {2049, 4096, 8192, 32768, 131072})
     for (int d = 0; d < DistCount; d++)
       run(n, Dist(d));

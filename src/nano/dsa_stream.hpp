@@ -4,7 +4,7 @@
 
 namespace gvr = nano::dsa::gvr;
 
-// AttnEx streaming candidate selection. The indexer scores a tile, filters it
+// Exact streaming candidate selection. The indexer scores a tile, filters it
 // against a self-sampled cutoff, and appends only the survivors to a bounded
 // window; the full score array is never materialized on the fast path. If the
 // window is not usable the finalizer recomputes the scores and runs the exact
@@ -15,8 +15,12 @@ namespace gvr = nano::dsa::gvr;
 // path: both use the same per-lane accumulation order, so their scores are
 // bit-identical.
 __global__ void rank_keys(const Query8 *queries, const Row8 *cache,
-                          float *scores, int stride, int n) {
+                          float *scores, int stride, int n,
+                          const unsigned *counts = nullptr, unsigned cap = 0) {
   int m = blockIdx.y, j = blockIdx.x * 4 + threadIdx.x / 32;
+  if (counts && (n + m <= nano::dsa::top ||
+                 (counts[m] >= nano::dsa::top && counts[m] <= cap)))
+    return;
   if (j >= n + m)
     return;
   auto &q = queries[m];
@@ -53,7 +57,7 @@ __global__ void rank_keys_sample(const Query8 *queries, const Row8 *cache,
 }
 
 // Threshold from the sampled scores. Same rank mapping and margin as
-// gvr_estimate(), but the values already live in the sample buffer.
+// gvr::estimate() on the host, using the packed-query sample buffer.
 __global__ void gvr_estimate_sample(const float *sample, int sample_stride,
                                     int n, int k, int sample_limit,
                                     unsigned *threshold) {
@@ -141,15 +145,11 @@ __global__ void rank_keys_stream(const Query8 *queries, const Row8 *cache,
   (void)stride;
 }
 
-// Exact finalizer for the streaming path. A usable window selects from the
-// candidate buffer; otherwise the scores are recomputed in the same lane order
-// as rank_keys() and the full composite radix runs. Both paths write the
-// positions in ascending order, identical to choose().
-__global__ void stream_finalize(const Query8 *queries, const Row8 *cache,
-                                float *scores, const unsigned *cand_keys,
-                                const int *cand_ids, const unsigned *count,
-                                int *ids, int stride, int n, int cap,
-                                bool approximate = false) {
+// Re-score only failed windows with the parallel reference grid before
+// finalization. Atomic insertion order never decides overflow membership.
+__global__ void stream_finish(const float *scores, const unsigned *cand_keys,
+                              const int *cand_ids, const unsigned *count,
+                              int *ids, int stride, int n, int cap) {
   int m = blockIdx.x, t = threadIdx.x;
   int len = n + m;
   int *out = ids + size_t(m) * nano::dsa::top;
@@ -163,54 +163,23 @@ __global__ void stream_finalize(const Query8 *queries, const Row8 *cache,
   const unsigned *ck = cand_keys + size_t(m) * cap;
   const int *ci = cand_ids + size_t(m) * cap;
   unsigned c = count[m];
-  bool overflow = c > static_cast<unsigned>(cap);
-  // DoSA++ keeps the truncated window instead of recomputing the full range.
-  // The stored candidates are the first cap survivors in index order, so the
-  // set is approximate and this branch is only reachable by explicit request.
-  bool full = c < static_cast<unsigned>(nano::dsa::top) ||
-              (overflow && !approximate);
-  int cn = overflow ? cap : int(c);
-  float *s = scores + size_t(m) * stride;
-  if (full) {
-    int lane = t & 31, warp = t >> 5, warps = blockDim.x >> 5;
-    auto &q = queries[m];
-    for (int j = warp; j < len; j += warps) {
-      auto &k = cache[j].key;
-      float v = 0;
-      for (int h = 0; h < 4; h++)
-        v += q.mix[h] *
-             fmaxf(0.f, dsa::wave_dot<128>(q.heads[h].codes, k.codes) *
-                            q.heads[h].scale * k.scale);
-      if (!lane)
-        s[j] = v;
-    }
-    __syncthreads();
+  if (c < nano::dsa::top || c > unsigned(cap)) {
+    nano::dsa::choose_row(scores, n, ids, stride);
+    return;
   }
+  int cn = int(c);
   unsigned long long cutoff;
-  if (full)
-    cutoff = nano::dsa::gvr_radix_scores(s, len, nano::dsa::top, hist,
-                                          &prefix, &needed, t, blockDim.x);
-  else
-    cutoff = nano::dsa::gvr_radix_cand(ck, ci, cn, nano::dsa::top, hist,
-                                        &prefix, &needed, t, blockDim.x);
+  cutoff = nano::dsa::gvr_radix_cand(ck, ci, cn, nano::dsa::top, hist, &prefix,
+                                     &needed, t, blockDim.x);
   if (!t)
     sel_count = 0;
   __syncthreads();
-  if (full) {
-    for (int i = t; i < len; i += blockDim.x)
-      if (nano::dsa::gvr_composite(nano::dsa::key(s[i]), i) >= cutoff) {
-        int slot = atomicAdd(&sel_count, 1);
-        if (slot < nano::dsa::top)
-          sel[slot] = i;
-      }
-  } else {
-    for (int i = t; i < cn; i += blockDim.x)
-      if (nano::dsa::gvr_composite(ck[i], ci[i]) >= cutoff) {
-        int slot = atomicAdd(&sel_count, 1);
-        if (slot < nano::dsa::top)
-          sel[slot] = ci[i];
-      }
-  }
+  for (int i = t; i < cn; i += blockDim.x)
+    if (nano::dsa::gvr_composite(ck[i], ci[i]) >= cutoff) {
+      int slot = atomicAdd(&sel_count, 1);
+      if (slot < nano::dsa::top)
+        sel[slot] = ci[i];
+    }
   __syncthreads();
   if (!t)
     for (int i = sel_count; i < nano::dsa::top; i++)
@@ -219,4 +188,16 @@ __global__ void stream_finalize(const Query8 *queries, const Row8 *cache,
   nano::dsa::gvr_bitonic(sel, nano::dsa::top, t, blockDim.x);
   for (int i = t; i < nano::dsa::top; i += blockDim.x)
     out[i] = sel[i];
+}
+
+inline void stream_finalize(const Query8 *queries, const Row8 *cache,
+                            float *scores, const unsigned *keys,
+                            const int *positions, const unsigned *count,
+                            int *ids, int stride, int n, int cap, int rows,
+                            hipStream_t st = nullptr) {
+  if (n + rows - 1 > nano::dsa::top)
+    rank_keys<<<dim3((n + rows + 2) / 4, rows), 128, 0, st>>>(
+        queries, cache, scores, stride, n, count, cap);
+  stream_finish<<<rows, 256, 0, st>>>(scores, keys, positions, count, ids,
+                                      stride, n, cap);
 }
