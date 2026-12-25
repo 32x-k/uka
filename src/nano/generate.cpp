@@ -1190,10 +1190,10 @@ int main(int argc, char **argv) try {
     std::string dir = argv[2];
     Tekken t(dir + "/tekken.json");
     // The EXL3-INT8 checkpoint keeps its projections in the trellis format, so
-    // the server runs the trellis engine. Its short-context KV cache is
-    // dsa::top rows, so the served window is clamped to that.
+    // the server runs the trellis engine. Past dsa::top the model owns the FP8
+    // long-context cache and selects the top-k causal keys per row.
     if (detect_format(dir) == Exl3Format::Exl3Int8) {
-      int capacity = std::min(limit, dsa::top);
+      int capacity = limit;
       Exl3Checkpoint ck(dir);
       // The MTP draft layer is loaded only when the policy was asked for: a
       // served run that does not opt in keeps the Plain path and its memory.

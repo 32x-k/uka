@@ -1,17 +1,9 @@
 #pragma once
 #include "checkpoint.hpp"
+#include "dsa_block.hpp"
 #include "head_screen.hpp"
 #include "kernels.hpp"
 #include <iostream>
-
-// Round to E4M3 with saturation, including subnormals and ties to even.
-__host__ __device__ inline byte encode8(float x) {
-  float a = fminf(448.f, fabsf(x));
-  unsigned b = __builtin_bit_cast(unsigned, a);
-  unsigned code = a < 0.015625f ? unsigned(nearbyintf(a * 512.f))
-                                : ((b + 0x7ffff + ((b >> 20) & 1)) >> 20) - 960;
-  return byte(code | (x < 0 ? 128 : 0));
-}
 __global__ void pack8(const BF *w, const float *scales, byte *out) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   out[i] = encode8(expand(w[i]) / scales[i / 32]);

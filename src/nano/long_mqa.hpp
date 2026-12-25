@@ -1,28 +1,8 @@
 #pragma once
 #include "device.hpp"
+#include "dsa_block.hpp"
 #include "dsa_gpu.hpp"
 #include "short_mqa.hpp"
-
-// One power-of-two scale per 128 E4M3 elements, as in quantize(k,128).
-struct Block8 {
-  byte codes[128];
-  float scale;
-  void pack(const float *p) {
-    float peak = 0;
-    for (int i = 0; i < 128; i++)
-      peak = std::max(peak, std::abs(p[i]));
-    scale = peak ? std::exp2(std::ceil(std::log2(peak / 448.f))) : 1;
-    for (int i = 0; i < 128; i++)
-      codes[i] = encode8(p[i] / scale);
-  }
-};
-struct Row8 {
-  Block8 key, kv[4];
-};
-struct Query8 {
-  Block8 heads[4];
-  float mix[4];
-};
 
 __global__ void rank_keys(const Query8 *queries, const Row8 *cache,
                           float *scores, int stride, int n) {

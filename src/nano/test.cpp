@@ -1,5 +1,6 @@
 #include "commit.hpp"
 #include "dsa.hpp"
+#include "dsa_block.hpp"
 #include "exl3_checkpoint.hpp"
 #include "hcp.hpp"
 #include "hcp_plan.hpp"
@@ -105,6 +106,93 @@ static void sparse_test() {
   rejects([] { dsa::select(Vec{NAN}); });
   c.k.clear();
   rejects([&] { dsa::reference(c); });
+}
+// The long-context path keeps its cache in the packed Row8 form the device
+// kernels read. Build the same rows from a synthetic cache whose blocks all
+// carry scale 1, so the packed path and the scalar reference consume identical
+// E4M3 codes, and check the indexer scores, the top-k and the gathered MQA on a
+// sequence that is longer than top-k.
+static void dsa_long_test() {
+  constexpr int n = dsa::top + 17;
+  std::mt19937 gen(35030);
+  auto code = [&] { return byte((gen() % 57) | ((gen() & 1) << 7)); };
+  dsa::Cache c(n);
+  for (auto *v : {&c.iq, &c.ik, &c.q, &c.k, &c.v})
+    for (auto &b : *v)
+      b = code();
+  c.mix = {.5f, -.25f, 1.f, -.75f};
+  auto ref = dsa::reference(c);
+  std::vector<Row8> rows(n);
+  for (int j = 0; j < n; j++) {
+    std::copy(c.ik.begin() + j * dsa::idim,
+              c.ik.begin() + (j + 1) * dsa::idim, rows[j].key.codes);
+    rows[j].key.scale = 1;
+    for (int b = 0; b < 4; b++) {
+      const auto &src = b < 2 ? c.k : c.v;
+      const int off = (b & 1) * 128;
+      std::copy(src.begin() + j * dsa::dim + off,
+                src.begin() + j * dsa::dim + off + 128,
+                rows[j].kv[b].codes);
+      rows[j].kv[b].scale = 1;
+    }
+  }
+  Query8 q{};
+  for (int h = 0; h < dsa::ih; h++) {
+    std::copy(c.iq.begin() + h * dsa::idim,
+              c.iq.begin() + (h + 1) * dsa::idim, q.heads[h].codes);
+    q.heads[h].scale = 1;
+    q.mix[h] = c.mix[h];
+  }
+  Vec scores(n);
+  for (int j = 0; j < n; j++) {
+    float s = 0;
+    for (int h = 0; h < dsa::ih; h++)
+      s += q.mix[h] *
+           std::max(0.f, dsa::dot(q.heads[h].codes, rows[j].key.codes,
+                                  dsa::idim) *
+                             q.heads[h].scale * rows[j].key.scale);
+    scores[j] = s;
+    require(std::bit_cast<unsigned>(scores[j]) ==
+            std::bit_cast<unsigned>(ref.scores[j]));
+  }
+  auto ids = dsa::select(scores);
+  require(ids == ref.ids);
+  const int count = int(ids.size());
+  Vec out;
+  byte kk[dsa::dim];
+  for (int h = 0; h < dsa::heads; h++) {
+    Vec logits(count);
+    for (int i = 0; i < count; i++) {
+      const int j = ids[i];
+      std::copy(rows[j].kv[0].codes, rows[j].kv[0].codes + 128, kk);
+      std::copy(rows[j].kv[1].codes, rows[j].kv[1].codes + 128, kk + 128);
+      logits[i] = dsa::dot(c.q.data() + h * dsa::dim, kk, dsa::dim) / 16;
+    }
+    float peak = *std::max_element(logits.begin(), logits.end());
+    float mass[32] = {};
+    for (int i = 0; i < count; i++) {
+      logits[i] = float(std::exp(double(logits[i] - peak)));
+      mass[i % 32] += logits[i];
+    }
+    float inv = float(1. / dsa::sum(mass));
+    for (int d = 0; d < dsa::dim; d++) {
+      float lane[32] = {};
+      for (int i = 0; i < count; i++) {
+        const int j = ids[i];
+        const float v = d < 128 ? fp8(rows[j].kv[2].codes[d])
+                                : fp8(rows[j].kv[3].codes[d - 128]);
+        lane[i % 32] += logits[i] * v;
+      }
+      out.push_back(dsa::sum(lane) * inv);
+    }
+  }
+  require(out == ref.output);
+  // A full tie keeps token order, so the 17 dropped keys are the newest ones.
+  Vec ties(n, 1.f);
+  auto tied = dsa::select(ties);
+  require(tied.size() == size_t(dsa::top));
+  for (int i = 0; i < dsa::top; i++)
+    require(tied[i] == i);
 }
 // ---------------------------------------------------------------------------
 // EXL3-INT8
@@ -843,6 +931,7 @@ int main() {
   commit_test();
   plan_commit_test();
   sparse_test();
+  dsa_long_test();
   exl3_test();
   Vec x(32);
   for (int i = 0; i < 32; i++)

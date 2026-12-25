@@ -29,6 +29,7 @@
 #include "hcp_op_registry.hpp"
 #include "hcp_selective_gpu.hpp"
 #include "hcp_state_tx.hpp"
+#include "exl3_dsa.hpp"
 #include "kv_store.hpp"
 #if defined(UKA_NATIVE_PROCESS)
 // N5: only the native shim can bracket a model section; the HIP build has no
@@ -1967,6 +1968,8 @@ struct Exl3Model {
   float *conv_banks = nullptr, *gdp_meta = nullptr;
   int conv_live = 0;
   int position = 0, live_slot = 0, limit = dsa::top, eos = -1;
+  bool long_ctx = false;
+  DsaLong long_buf{};
   int hot = 0, hot_total = 0;
   float *eout1c = nullptr;
   // The (row, expert) visit order of a chunked layer, kept across calls so a
@@ -2210,7 +2213,7 @@ struct Exl3Model {
                 nullptr,
             hcp::Mode hcp = hcp::Mode::Off)
       : ck(checkpoint), cfg(checkpoint.cfg), pattern(checkpoint.cfg.pattern),
-        mtp(enable_mtp), limit(capacity) {
+        mtp(enable_mtp), limit(capacity), long_ctx(capacity > dsa::top) {
     hcp_mode = hcp;
     // The execution policy this binary was built and measured with, before any
     // descriptor or kernel is used. A bound subplan may replace the default at
@@ -2227,6 +2230,7 @@ struct Exl3Model {
     build_desc_plan();
     auto start = std::chrono::steady_clock::now();
     require(pattern.size() == 72);
+    require(limit > 0 && limit <= int(cfg.context) && limit <= 1048576);
     int count = 0;
     HIP(hipGetDeviceCount(&count));
     for (int i = 0; i < count; i++) {
@@ -2250,7 +2254,9 @@ struct Exl3Model {
     // R9700; the rest of the experts stay in the 8060S UMA arena.
     hcp_stats = ck.stats();
     Exl3Stats stats = hcp_stats;
-    Exl3Sizes sizes = exl3_sizes(stats);
+    Exl3Sizes sizes =
+        exl3_sizes(stats, 3 * GiB / 2 +
+                              DsaLong::workspace_extra(limit, mtp, chunk));
     Exl3Plan plan = plan_exl3(sizes, 31 * GiB);
     std::vector<std::string> groups;
     for (int i = 1; i < 72; i++)
@@ -2306,10 +2312,13 @@ struct Exl3Model {
                                       Conv4::width * sizeof(float));
     HIP(hipMemset(conv_banks, 0,
                   size_t(state_banks) * 32 * 3 * Conv4::width * sizeof(float)));
-    require(limit <= dsa::top);
-    // Eight DSA layers plus the MTP draft layer share the short-context KV
-    // cache.
-    cache = (float *)gpu[0].alloc(9 * dsa::top * 512 * sizeof(float));
+    // The short path keeps eight DSA layers plus the MTP draft layer in one
+    // float cache. Past 2048 the same block holds the FP8 Row8 cache, the
+    // draft rows and the indexer scratch, so the allocator chunk is unchanged.
+    if (long_ctx)
+      long_buf.init(gpu[0], limit, mtp, chunk);
+    else
+      cache = (float *)gpu[0].alloc(9 * dsa::top * 512 * sizeof(float));
     wide = (float *)gpu[0].alloc(chunk * 3 * D * sizeof(float));
     dx = (float *)gpu[0].alloc(chunk * D * sizeof(float));
     dshort = (float *)gpu[0].alloc(chunk * D * sizeof(float));
@@ -2376,6 +2385,38 @@ struct Exl3Model {
         HIP(hipHostMalloc(&dense_pin[d][r], jobs_cap * sizeof(DenseJob)));
       }
     load();
+    // The indexer norms are small BF16 vectors. Copy them into the long block
+    // once, before the expert weights fill the card, instead of letting the
+    // first forward pass ask the arena for a new chunk under pressure.
+    if (long_ctx) {
+      auto copy = [&](const std::string &name, float *dst, size_t n) {
+        auto &v = vectors.at(name);
+        require(v.size() == n);
+        HIP(hipMemcpy(dst, v.data(), n * sizeof(float),
+                      hipMemcpyHostToDevice));
+      };
+      int a = 0;
+      for (int i = 0; i < 72; i++) {
+        if (pattern[size_t(i)] != '*')
+          continue;
+        auto b = "layers." + std::to_string(i) + ".attention.indexer.";
+        float *p = long_buf.norm + size_t(a) * DsaLong::norm_stride;
+        copy(b + "q_input_norm.weight", p, D);
+        copy(b + "q_input_norm.bias", p + D, D);
+        copy(b + "k_norm.weight", p + 2 * D, 128);
+        copy(b + "k_norm.bias", p + 2 * D + 128, 128);
+        ++a;
+      }
+      require(a == 8);
+      if (mtp) {
+        auto b = std::string("mtp_layers.0.attention.indexer.");
+        float *p = long_buf.norm + size_t(8) * DsaLong::norm_stride;
+        copy(b + "q_input_norm.weight", p, D);
+        copy(b + "q_input_norm.bias", p + D, D);
+        copy(b + "k_norm.weight", p + 2 * D, 128);
+        copy(b + "k_norm.bias", p + 2 * D + 128, 128);
+      }
+    }
     upload_gdp_meta();
     upload_layer_meta();
     hcp_init();
@@ -3510,6 +3551,81 @@ struct Exl3Model {
     HIP(hipGetLastError());
   }
 
+  // Long-context attention: the query/key/value projections are already in
+  // `qkv`, so this adds the indexer pass, the exact top-k and the gathered MQA
+  // reduction. It keeps the short path's `qkv` layout and writes the same
+  // `mqa_out` rows the caller consumes.
+  void long_attention_dev(const std::string &base, const float *src, int layer,
+                          int pos, int rows, float *qkv, float *mqa_out,
+                          uint32_t key) {
+    const bool draft = layer == 8;
+    require(!draft || long_buf.draft_rows);
+    const auto b = base + "indexer.";
+    const bool select = pos + rows > dsa::top;
+    const float *nrm = long_buf.norm + size_t(layer) * DsaLong::norm_stride;
+    // The indexer key is a separate 128-wide projection of the same hidden
+    // row; normalise it before packing the cache key.
+    push_dense(b + "wk.weight", src, long_buf.key_raw);
+    submit_dense(0, rows, key);
+    layernorm_rows<<<rows, 256, 0, 0>>>(long_buf.key_norm, nrm + 2 * D,
+                                         nrm + 2 * D + 128, long_buf.key_raw,
+                                         128, 128);
+    if (draft)
+      pack_key_rows_t<DraftRow><<<rows, 128, 0, 0>>>(
+          long_buf.draft_rows + pos, long_buf.key_norm);
+    else
+      pack_key_rows_t<Row8><<<rows, 128, 0, 0>>>(
+          long_buf.rows + size_t(layer) * limit + pos, long_buf.key_norm);
+    // Only rows whose causal prefix can exceed top-k need the indexer queries
+    // and scores; the earlier rows still get ids 0..n-1 from choose.
+    if (select) {
+      layernorm_rows<<<rows, 256, 0, 0>>>(long_buf.z, nrm, nrm + D, src,
+                                           D, D);
+      push_dense(b + "wq_b.weight", long_buf.z, long_buf.q_raw);
+      push_dense(b + "weights_proj.weight", src, long_buf.mix_raw);
+      submit_dense(0, rows, key + 1);
+      pack_queries<<<dim3(4, rows), 128, 0, 0>>>(
+          long_buf.queries, long_buf.q_raw, long_buf.mix_raw);
+    }
+    if (draft)
+      store_draft_kv<<<rows, 256, 0, 0>>>(long_buf.draft_rows, pos, qkv,
+                                          rows * 4096, rows * 4352);
+    else
+      store_kv_rows<<<rows, 128, 0, 0>>>(
+          long_buf.rows + size_t(layer) * limit, qkv, rows, pos);
+    // The score and selected-row buffers are chunk-sized, so a prefill block is
+    // reduced in the same 16-row groups the short path uses. The stream keeps
+    // each group's choose/gather/MQA ordered.
+    for (int g = 0; g < rows; g += Device::chunk) {
+      const int r = std::min<int>(Device::chunk, rows - g);
+      const int p = pos + g;
+      if (select) {
+        if (draft)
+          rank_keys_draft<<<dim3((p + r + 3) / 4, r), 128, 0, 0>>>(
+              long_buf.queries + g, long_buf.draft_rows, long_buf.scores,
+              limit, p + 1);
+        else
+          rank_keys<<<dim3((p + r + 3) / 4, r), 128, 0, 0>>>(
+              long_buf.queries + g,
+              long_buf.rows + size_t(layer) * limit, long_buf.scores, limit,
+              p + 1);
+      }
+      dsa::choose<<<r, 256, 0, 0>>>(long_buf.scores, p + 1, long_buf.ids,
+                                    limit);
+      if (draft)
+        gather_draft<<<dim3(std::min(p + r, dsa::top), r), 512, 0, 0>>>(
+            long_buf.draft_rows, long_buf.ids, long_buf.selected, p + 1);
+      else
+        gather_kv<<<dim3(std::min(p + r, dsa::top), r), 512, 0, 0>>>(
+            long_buf.rows + size_t(layer) * limit, long_buf.ids,
+            long_buf.selected, p + 1);
+      short_mqa<<<dim3(16, r), 256, 0, 0>>>(
+          qkv + size_t(g) * 4096, long_buf.selected, p + 1,
+          mqa_out + size_t(g) * 4096, dsa::top * 512);
+    }
+    HIP(hipGetLastError());
+  }
+
   template <size_t M>
   void attention_dev(const std::string &base, const float *src, int layer,
                      int pos, uint32_t key, bool fp8 = true) {
@@ -3529,12 +3645,16 @@ struct Exl3Model {
     // The three projections are one block-major buffer, so the query rows are
     // already contiguous and K/V follow after them: the KV row is quantised and
     // written in place and the queries feed short_mqa straight out of `out`.
-    auto kv = cache + size_t(layer) * dsa::top * 512;
-    kv_store<<<int(M), 128, 0, 0>>>(out, kv, int(M), pos, 4096, fp8);
-    if (M == 1)
-      short_mqa<<<16, 256, 0, 0>>>(out, kv, pos + 1, mqa);
-    else
-      short_mqa<<<dim3(16, M), 256, 0, 0>>>(out, kv, pos + 1, mqa);
+    if (long_ctx) {
+      long_attention_dev(base, src, layer, pos, int(M), out, mqa, key);
+    } else {
+      auto kv = cache + size_t(layer) * dsa::top * 512;
+      kv_store<<<int(M), 128, 0, 0>>>(out, kv, int(M), pos, 4096, fp8);
+      if (M == 1)
+        short_mqa<<<16, 256, 0, 0>>>(out, kv, pos + 1, mqa);
+      else
+        short_mqa<<<dim3(16, M), 256, 0, 0>>>(out, kv, pos + 1, mqa);
+    }
     push_exl3(wo, mqa, out);
     submit_exl3(0, int(M), wo.rate, key + 1);
     HIP(hipGetLastError());
@@ -4913,9 +5033,26 @@ struct Exl3Model {
       push_exl3(wk, dx, out);
       push_exl3(wv, dx, out + 256);
       submit_exl3(0, 1, wk.rate, key + 2);
-      HIP(hipMemcpyAsync(cache + size_t(8) * dsa::top * 512 +
-                             size_t(pos) * 512,
-                         out, 512 * sizeof(float), hipMemcpyDeviceToDevice, 0));
+      if (long_ctx) {
+        require(long_buf.draft_rows);
+        const auto in = b + "attention.indexer.";
+        push_dense(in + "wk.weight", dx, long_buf.key_raw);
+        submit_dense(0, 1, key + 2);
+        const float *nrm =
+            long_buf.norm + size_t(8) * DsaLong::norm_stride;
+        layernorm_rows<<<1, 256, 0, 0>>>(
+            long_buf.key_norm, nrm + 2 * D, nrm + 2 * D + 128,
+            long_buf.key_raw, 128, 128);
+        pack_key_rows_t<DraftRow><<<1, 128, 0, 0>>>(
+            long_buf.draft_rows + pos, long_buf.key_norm);
+        store_draft_kv<<<1, 256, 0, 0>>>(long_buf.draft_rows, pos, out, 0,
+                                          256);
+      } else {
+        HIP(hipMemcpyAsync(cache + size_t(8) * dsa::top * 512 +
+                               size_t(pos) * 512,
+                           out, 512 * sizeof(float),
+                           hipMemcpyDeviceToDevice, 0));
+      }
       HIP(hipGetLastError());
       return;
     }
