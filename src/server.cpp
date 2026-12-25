@@ -1,4 +1,6 @@
+#include "uka/sampling_options.hpp"
 #include "uka/server.hpp"
+#include "uka/qwen_chat.hpp"
 #include "uka/server_format.hpp"
 #include "uka/server_json.hpp"
 
@@ -222,6 +224,7 @@ struct InferenceJob {
     int spec_accepted = 0;
     std::vector<int32_t> generated_ids;
     std::string full_text;
+    size_t streamed_bytes = 0;
     std::string finish_reason = "length";
     std::atomic<bool> client_alive{true};
     std::atomic<bool> stream_header_sent{false};
@@ -233,6 +236,8 @@ struct InferenceJob {
     bool translation_active = false;
     std::unique_ptr<StreamingTranslator> output_translator;
     ChatMarkupParser output_parser;
+    reasoning::Settings reasoning_settings;
+    std::optional<qwen_chat::Qwen4Output> qwen4_output;
     std::string pending_content_utf8;
     std::string pending_reasoning_utf8;
     size_t streamed_tool_calls = 0;
@@ -365,23 +370,9 @@ bool parse_options(InferenceJob& job, const ServerConfig& cfg, std::string& err)
     job.sp = cfg.default_sampling;
     const auto* tools = root.get("tools");
     job.has_tools = job.chat && tools && tools->type == JsonVal::Array && !tools->arr.empty();
-    if (const JsonVal* v = root.get("temperature"); v && v->type == JsonVal::Number) {
-        job.sp.temperature = static_cast<float>(v->nval);
-    }
-    if (const JsonVal* v = root.get("top_p"); v && v->type == JsonVal::Number) {
-        job.sp.top_p = static_cast<float>(v->nval);
-    }
-    if (const JsonVal* v = root.get("top_k"); v && v->type == JsonVal::Number) {
-        job.sp.top_k = static_cast<int>(v->nval);
-    }
-    if (const JsonVal* v = root.get("repeat_penalty"); v && v->type == JsonVal::Number) {
-        job.sp.repeat_penalty = static_cast<float>(v->nval);
-    }
-    if (const JsonVal* v = root.get("draft_temperature"); v && v->type == JsonVal::Number) {
-        job.sp.draft_temperature = static_cast<float>(v->nval);
-    }
-    if (const JsonVal* v = root.get("seed"); v && v->type == JsonVal::Number) {
-        job.sp.seed = static_cast<uint64_t>(v->nval);
+    if (!sampling::read_json(root, job.sp)) {
+        err = "invalid sampling parameters";
+        return false;
     }
 
     if (const JsonVal* v = root.get("stream"); v && v->type == JsonVal::Bool) {
@@ -526,7 +517,7 @@ private:
     }
 
     static bool greedy_compatible(const InferenceJob& job) {
-        return job.sp.temperature == 0.0f && job.sp.repeat_penalty == 1.0f;
+        return job.sp.plain_argmax();
     }
 
     bool batch_compatible(const InferenceJob& job) const {
@@ -676,12 +667,26 @@ private:
         job->branch_points.clear();
         if (job->chat) {
             std::vector<PromptRenderPart> parts;
-            if (!render_qwen_chat_prompt(root, parts, err, cfg_.tool_call_format)) return false;
+            const auto& settings = job->reasoning_settings;
+            const auto& model = engine_.config();
+            const auto& caps = reasoning::qwen(model.block_count, model.expert_count);
+            if (!qwen_chat::render(caps, root, parts, settings, err)) return false;
+            if (caps.id == reasoning::qwen4.id && !job->translation_active) {
+                const auto& tok = engine_.tokenizer();
+                auto close = tok.encode("</think>", true);
+                auto open_call = tok.encode("<tool_call>", true);
+                auto close_call = tok.encode("</tool_call>", true);
+                if (close.size() != 1 || open_call.size() != 1 || close_call.size() != 1) {
+                    err = "missing Qwen4 control tokens";
+                    return false;
+                }
+                job->qwen4_output.emplace(settings.enabled(), close[0], open_call[0], close_call[0]);
+            } else if (job->reasoning_settings.enabled()) job->output_parser.begin_reasoning();
 
             std::string vis_err;
-            auto append_text = [&](const std::string& s, bool recognize_thinking_tags = false) {
+            auto append_text = [&](const std::string& s, bool recognize_thinking_tags = false, bool ordinary = false) {
                 if (s.empty()) return size_t(0);
-                auto ids = engine_.tokenizer().encode(s, recognize_thinking_tags);
+                auto ids = engine_.tokenizer().encode(s, recognize_thinking_tags, !ordinary);
                 job->prompt_ids.insert(job->prompt_ids.end(), ids.begin(), ids.end());
                 return ids.size();
             };
@@ -689,7 +694,7 @@ private:
             for (const PromptRenderPart& part : parts) {
                 if (!part.fixed_prefix) fixed_prefix_open = false;
                 if (!part.image_url) {
-                    const size_t added = append_text(part.text, part.recognize_thinking_tags);
+                    const size_t added = append_text(part.text, part.recognize_thinking_tags, part.ordinary);
                     if (fixed_prefix_open) job->fixed_prefix_tokens += static_cast<int>(added);
                     if (part.branch_point && added > 0)
                         job->branch_points.push_back(static_cast<int>(job->prompt_ids.size()));
@@ -755,6 +760,7 @@ private:
                 tool_guard_->init_from_pieces(pieces);
             }
             tool_guard_->reset();
+            if (job->chat && job->reasoning_settings.enabled()) tool_guard_->observe_piece("<think>");
             job->sp.tool_guard = tool_guard_.get();
         }
         engine_.set_sampling(job->sp);
@@ -835,10 +841,9 @@ private:
                 }
             } else {
                 std::string ck_err;
-                // A thinking-on generation prompt ends exactly at its assistant
-                // header, so the post-prefill state is the branch point the next
-                // turn shares. Only engines whose prefill chunks honor branch
-                // points can reuse it unaligned without breaking cold parity.
+                // Only a checkpoint at an actual branch boundary can be
+                // reused unaligned. A prefilled think suffix may diverge from
+                // the next turn when the client omits reasoning history.
                 const bool branch_end = engine_.prefill_branch_points_supported() &&
                     !job->branch_points.empty() && job->branch_points.back() == job->prompt_tokens;
                 if (!engine_.save_checkpoint(job->ckpt_key, ck_err, job->next_tok, !job->vis_injs.empty(),
@@ -926,33 +931,35 @@ private:
         return true;
     }
 
+    bool stream_until(const JobPtr& job, size_t end) {
+        if (!job->stream || end <= job->streamed_bytes) return true;
+        if (job->qwen4_output) {
+            std::vector<ChatOutputEvent> events;
+            job->qwen4_output->drain(job->full_text, end, job->root.get("tools"), events);
+            job->streamed_bytes = end;
+            return emit_output_events(job, events);
+        }
+        const auto visible = job->full_text.substr(job->streamed_bytes, end - job->streamed_bytes);
+        job->streamed_bytes = end;
+        if (!job->chat || job->output_translator) return send_text_delta(job, visible, false);
+        std::vector<ChatOutputEvent> events;
+        job->output_parser.feed(visible, events);
+        return emit_output_events(job, events);
+    }
+
     bool emit_piece(const JobPtr& job, const std::string& piece) {
-        const size_t previous_size = job->full_text.size();
-        job->full_text += piece;
-        size_t accepted = piece.size();
-        bool stopped = false;
-        for (const auto& st : job->stops) {
-            if (job->full_text.size() >= st.size() &&
-                job->full_text.compare(job->full_text.size() - st.size(), st.size(), st) == 0) {
-                const size_t keep = job->full_text.size() - st.size();
-                accepted = keep > previous_size ? keep - previous_size : 0;
-                job->full_text.resize(keep);
-                job->finish_reason = "stop";
-                stopped = true;
-                break;
-            }
+        auto& text = job->full_text;
+        const auto previous = text.size();
+        text += piece;
+        if (job->qwen4_output)
+            job->qwen4_output->observe(job->generated_ids.back(), previous, text.size());
+        const auto boundary = reasoning::stop_boundary(text, previous, job->stops);
+        if (boundary.stopped) {
+            text.resize(boundary.visible);
+            job->finish_reason = "stop";
+            return false;
         }
-        if (job->stream && accepted > 0) {
-            const std::string visible = piece.substr(0, accepted);
-            if (job->chat && !job->output_translator) {
-                std::vector<ChatOutputEvent> events;
-                job->output_parser.feed(visible, events);
-                if (!emit_output_events(job, events)) return false;
-            } else if (!send_text_delta(job, visible, false)) {
-                return false;
-            }
-        }
-        return !stopped;
+        return stream_until(job, boundary.visible);
     }
 
     std::string timings_json(const JobPtr& job, double dec_ms) const {
@@ -1057,6 +1064,7 @@ private:
     void finish_job(const JobPtr& job) {
         if (!job->canceled && job->client_alive && send_stream_header(job)) {
             if (job->stream) {
+                stream_until(job, job->full_text.size());
                 if (job->chat && !job->output_translator) {
                     std::vector<ChatOutputEvent> events;
                     job->output_parser.finish(events);
@@ -1102,7 +1110,8 @@ private:
                 if (job->chat) {
                     ParsedChatOutput parsed;
                     if (job->translation_active) parsed.content = response_text;
-                    else parsed = parse_chat_output(response_text, job->root.get("tools"));
+                    else if (job->qwen4_output) parsed = job->qwen4_output->finish(response_text, job->root.get("tools"));
+                    else parsed = parse_chat_output(response_text, job->root.get("tools"), job->reasoning_settings.enabled());
                     std::string finish_reason = job->finish_reason;
                     if (!parsed.tool_calls.empty()) finish_reason = "tool_calls";
                     std::string message = "{\"role\":\"assistant\",\"content\":";
@@ -1230,7 +1239,6 @@ private:
         batch_mode_ = true;
         SamplingParams greedy{};
         greedy.temperature = 0.0f;
-        greedy.repeat_penalty = 1.0f;
         engine_.set_sampling(greedy);
         admit_batch_jobs();
         return true;
@@ -1512,7 +1520,8 @@ void handle_connection(int cfd, EngineScheduler& scheduler, const ServerConfig& 
         std::string body = "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_escape(cfg.model_id) +
                            "\",\"object\":\"model\",\"owned_by\":\"uka\",\"context_length\":" +
                            std::to_string(engine.max_seq()) + ",\"backend\":\"" + engine.backend_name() +
-                           "\",\"bpw\":" + bpw_json + "}]}";
+                           "\",\"bpw\":" + bpw_json + "," +
+                           reasoning::metadata(reasoning::qwen(engine.config().block_count, engine.config().expert_count)) + "}]}";
         send_http_json(cfd, 200, "OK", body);
         return;
     }
@@ -1558,7 +1567,9 @@ void handle_connection(int cfd, EngineScheduler& scheduler, const ServerConfig& 
     }
     job->output_parser.set_tools(job->root.get("tools"));
     std::string opt_err;
-    if (!parse_options(*job, cfg, opt_err)) {
+    // A streaming response cannot change status once SSE headers are sent.
+    if ((chat && !reasoning::prepare(reasoning::qwen(engine.config().block_count, engine.config().expert_count),
+                                     job->root, job->reasoning_settings, opt_err)) || !parse_options(*job, cfg, opt_err)) {
         send_http_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"" + json_escape(opt_err) + "\"}}");
         return;
     }

@@ -14,9 +14,13 @@ int main(int argc, char **argv) try {
   check("ABCdef 1234567🌧️",
         {54896, 2884, 1032, 1049, 16557, 28299, 126957, 1167, 24062});
   auto ids = t.chat("雨");
+  uka::reasoning::Options low;
+  low.effort = "low";
+  require(t.cli_chat("雨", low) == ids);
+  require(t.decode(t.cli_chat("雨", {}), true) == "<s>[INST]雨[/INST]");
   ids.push_back(Tekken::eos);
-  require(t.decode(ids, true) == "<s>[INST]雨[/INST]</s>" &&
-          t.decode(ids) == "雨");
+  require(t.decode(ids, true) == R"(<s>[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]雨[/INST]</s>)" &&
+          t.decode(ids) == R"({"reasoning_effort": "low"}雨)");
   bool rejected = false;
   try {
     t.encode("\xff");
@@ -33,7 +37,7 @@ int main(int argc, char **argv) try {
   require(rejected);
   std::string body =
       R"({"messages":[{"role":"user","content":"雨"}],"max_tokens":1,"stream":true})";
-  http::Request req(t, body, 4);
+  http::Request req(t, body, int(ids.size()-1));
   require(req.ids == t.chat("雨") && req.count == 1 && req.stream);
   for (auto &bad : std::vector<std::string>{
            body, R"({"messages":[]})",

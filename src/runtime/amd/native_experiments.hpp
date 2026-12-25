@@ -16,6 +16,7 @@
 //                                         builds, does not move the wall clock
 //   UKA_NATIVE_IB_REPLAY_MAX   4000000    replay cap, then encode again
 //   UKA_NATIVE_LAUNCH_SAFE     unset      forces every launch experiment off
+//   UKA_NATIVE_DEPENDENCIES    off        experimental intra-batch barriers
 //   UKA_NATIVE_CACHE_MODE      full       diagnostic: narrow/minimal trim the
 //                                         per-dispatch GL2 invalidation and
 //                                         writeback bits; never measured on
@@ -36,6 +37,7 @@ namespace uka::amd::detail {
 struct NativeExperiments {
   bool batching = true;
   std::size_t batch_kernels = 8;
+  bool dependencies = false;
   bool launch_safe = false;
   bool ib_replay = false;
   std::uint64_t ib_replay_cap = 4000000;
@@ -66,6 +68,12 @@ struct NativeExperiments {
         experiments.cache_mode = 1;
       else if (!std::strcmp(env, "minimal"))
         experiments.cache_mode = 2;
+    }
+    if (const char *env = std::getenv("UKA_NATIVE_DEPENDENCIES"))
+      experiments.dependencies = !experiments.launch_safe && !std::strcmp(env, "1");
+    if (experiments.dependencies || experiments.launch_safe) {
+      experiments.cache_mode = 0;
+      experiments.ib_replay = false;
     }
     if (experiments.batching) {
       if (const char *env = std::getenv("UKA_NATIVE_BATCH_KERNELS")) {

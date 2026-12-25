@@ -3,11 +3,22 @@
 #include <cstdlib>
 #include <cstring>
 
-// Exact DSA only. Neither the paper's DoSA nor DoSA++ is implemented.
 // Selectors and KV decoding are independent, explicit experiments.
 namespace nano::dsa {
+enum class Selector { Standard, Dosa, Plus };
+inline constexpr int gvr_start = 49152;
 struct Config {
   bool gvr = false, stream = false, fp8_fusion = false;
+  int min_keys = 0;
+  Selector selector = Selector::Standard;
+
+  constexpr bool reuse_attention() const { return gvr && min_keys > 0; }
+
+  // Use the shortest row so a causal batch never promotes a short prefix.
+  constexpr bool use_gvr(int keys) const { return gvr && keys >= min_keys; }
+  constexpr Selector for_pass(bool prefill) const {
+    return !prefill && selector == Selector::Plus ? Selector::Standard : selector;
+  }
 };
 
 inline bool env_flag(const char *name) {
@@ -15,11 +26,18 @@ inline bool env_flag(const char *name) {
   return e && *e && std::strcmp(e, "0") != 0;
 }
 
-inline Config execution_config() {
+inline Config execution_config(int limit = 0) {
   const char *mode = std::getenv("UKA_NANO_DSA_MODE");
   if (mode && !std::strcmp(mode, "legacy"))
     return {};
+  if (mode && (!std::strcmp(mode, "dosa") || !std::strcmp(mode, "dosa++")))
+    return {false, false, env_flag("UKA_NANO_DSA_FP8"), 0,
+            !std::strcmp(mode, "dosa") ? Selector::Dosa : Selector::Plus};
   bool stream = env_flag("UKA_NANO_DSA_STREAM_TOPK");
+  const char *override_gvr = std::getenv("UKA_NANO_DSA_GVR");
+  if (!stream && !override_gvr && limit >= gvr_start &&
+      mode && !std::strcmp(mode, "auto"))
+    return {true, false, env_flag("UKA_NANO_DSA_FP8"), gvr_start};
   return {!stream && env_flag("UKA_NANO_DSA_GVR"), stream,
           env_flag("UKA_NANO_DSA_FP8")};
 }
@@ -29,7 +47,7 @@ inline bool fusion_requested() { return execution_config().fp8_fusion; }
 constexpr size_t aligned_bytes(size_t n) { return (n + 255) & ~size_t(255); }
 
 constexpr size_t window_size(size_t rows, Config cfg) {
-  if (!cfg.stream && !cfg.gvr)
+  if (cfg.reuse_attention() || (!cfg.stream && !cfg.gvr))
     return 0;
   return aligned_bytes(rows * gvr::cap_default * sizeof(unsigned)) +
          aligned_bytes(rows * gvr::cap_default * sizeof(int)) +

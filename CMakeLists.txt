@@ -531,6 +531,10 @@ target_link_libraries(uka-exl3-roofline PRIVATE uka_core)
 
 # Draft Calibration (--draft-temp) stochastic spec-sampling Monte Carlo test
 # (header-only spec_sampling.hpp, CPU-only)
+add_executable(uka-common-sampling-test src/common_sampling_test.cpp)
+target_include_directories(uka-common-sampling-test PRIVATE include)
+target_compile_options(uka-common-sampling-test PRIVATE -O3 -Wall -Wextra -Werror -fno-fast-math)
+
 add_executable(uka-draft-calib-test src/draft_calib_test.cpp)
 target_include_directories(uka-draft-calib-test PRIVATE include)
 target_compile_options(uka-draft-calib-test PRIVATE -O3 -Wall -Wextra -Werror)
@@ -807,6 +811,7 @@ enable_testing()
 
 uka_add_test(uka-mix-e2e gpu-smoke uka-mix-e2e-test)
 set_tests_properties(uka-mix-e2e PROPERTIES TIMEOUT 180)
+uka_add_test(uka-common-sampling cpu-fast uka-common-sampling-test)
 uka_add_test(uka-dflash-abc-plan cpu-fast uka-dflash-abc-plan-test)
 uka_add_test(uka-dflash-online-retrieval cpu-fast uka-dflash-online-retrieval-test)
 uka_add_test(uka-native-offload-wait cpu-fast uka-mix-e2e-native-test --offload-wait)
@@ -1051,6 +1056,11 @@ target_compile_features(uka-nano-dsa-gvr-test PRIVATE cxx_std_20)
 target_compile_options(uka-nano-dsa-gvr-test PRIVATE -O2 -Wall -Wextra -Werror -ffp-contract=off)
 uka_add_test(uka-nano-dsa-gvr-test cpu-fast uka-nano-dsa-gvr-test)
 
+add_executable(uka-nano-dsa-dosa-test src/nano/dsa_dosa_test.cpp)
+target_compile_features(uka-nano-dsa-dosa-test PRIVATE cxx_std_20)
+target_compile_options(uka-nano-dsa-dosa-test PRIVATE -O2 -Wall -Wextra -Werror -ffp-contract=off)
+uka_add_test(uka-nano-dsa-dosa-test cpu-fast uka-nano-dsa-dosa-test)
+
 add_executable(uka-nano-bench EXCLUDE_FROM_ALL src/nano/bench.cpp)
 target_include_directories(uka-nano-bench PRIVATE include)
 target_compile_features(uka-nano-bench PRIVATE cxx_std_20)
@@ -1094,7 +1104,7 @@ if(UKA_PCRE2_8)
         src/runtime/amd/hip_shim.cpp)
     target_compile_features(uka-nano-generate-native PRIVATE cxx_std_23)
     target_include_directories(uka-nano-generate-native PRIVATE include src/runtime/amd)
-    target_compile_definitions(uka-nano-generate-native PRIVATE UKA_NATIVE_PROCESS=1)
+    target_compile_definitions(uka-nano-generate-native PRIVATE UKA_NATIVE_PROCESS=1 UKA_NANO_ACCESS=1)
     target_compile_options(uka-nano-generate-native PRIVATE -O3 -Wall -Wextra -Werror
         -Wno-unused-parameter -Wno-unused-result -Wno-unused-value
         -ffp-contract=off -Rpass-analysis=kernel-resource-usage ${HIP_ARCH_FLAGS})
@@ -1229,4 +1239,28 @@ set(UKA_GLIMMER_HANDOFF_DIR "" CACHE PATH "Muse Glimmer INT4 handoff root (metad
 if(UKA_GLIMMER_HANDOFF_DIR)
     uka_add_test(uka-glimmer-handoff-headers cpu-integration uka-glimmer-safetensors-test
                  --handoff "${UKA_GLIMMER_HANDOFF_DIR}")
+endif()
+
+add_executable(uka-native-readback-test tools/native_readback_test.cpp)
+target_include_directories(uka-native-readback-test PRIVATE src)
+target_compile_options(uka-native-readback-test PRIVATE -Wall -Wextra -Werror)
+uka_add_test(uka-native-readback cpu-fast uka-native-readback-test)
+
+add_executable(uka-native-dependencies-test tools/native_dependencies_test.cpp)
+target_include_directories(uka-native-dependencies-test PRIVATE src/runtime/amd)
+target_compile_options(uka-native-dependencies-test PRIVATE -Wall -Wextra -Werror)
+uka_add_test(uka-native-dependencies cpu-fast uka-native-dependencies-test)
+
+add_executable(uka-reasoning-test src/reasoning_test.cpp src/tokenizer.cpp)
+target_compile_options(uka-reasoning-test PRIVATE -O2 -Wall -Wextra -Werror)
+target_link_libraries(uka-reasoning-test PRIVATE uka_glimmer_graph)
+if(UKA_PCRE2_8)
+    target_compile_definitions(uka-reasoning-test PRIVATE UKA_TEST_TEKKEN)
+    target_link_libraries(uka-reasoning-test PRIVATE ${UKA_PCRE2_8})
+endif()
+uka_add_test(uka-reasoning cpu-fast uka-reasoning-test)
+if(Python3_Interpreter_FOUND)
+    uka_add_test(uka-reasoning-http cpu-fast "${Python3_EXECUTABLE}"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_reasoning_http_cpu.py"
+                 $<TARGET_FILE:uka-reasoning-test> $<TARGET_FILE:uka-server-cpu-fixture>)
 endif()

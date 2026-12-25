@@ -147,6 +147,14 @@ void run_case(int count, int pattern, float scale, double tol) {
     for (float v : got)
       check(std::isfinite(v), "output finite");
 
+    std::vector<double> mass64(splits), partial64(size_t(splits) * dim);
+    parallel_attention(q.data(), kv.data(), n, splits, again.data(),
+                       scratch.data(), peaks.data(), mass64.data(),
+                       partial64.data());
+    for (float v : again)
+      check(std::isfinite(v), "FP64 output finite");
+    check(compare(strict, again).max_rel <= tol, "FP64 vs strict");
+
     auto ds = compare(strict, got);
     auto dq = compare(serial, got);
     worst_strict.max_rel = std::max(worst_strict.max_rel, ds.max_rel);
@@ -202,6 +210,20 @@ void check_single_key() {
 }
 
 // A prefix beyond the DSA top-k keeps the strict kernel's clamp.
+void check_wide_accumulation() {
+  // A float partial loses the unit between the two large values.
+  float q[dim] = {}, kv[6 * 512] = {}, out[dim], scratch[top], peaks[2];
+  double masses[2], partial[2 * dim];
+  kv[256] = 0x1p30f;
+  kv[512 + 256] = 1;
+  kv[1024 + 256] = -0x1p30f;
+  parallel_attention(q, kv, 6, 2, out, scratch, peaks, masses, partial);
+  check(partial[0] == 1 && out[0] == 1.f / 6, "FP64 cancellation");
+  float logits[2] = {0, -20}, peak;
+  double mass = exp_parallel<double>(logits, 2, scratch, peak);
+  check(mass == 1.0 + double(scratch[1]) && mass > 1, "FP64 mass");
+}
+
 void check_top_clamp() {
   std::vector<float> q(dim), kv(size_t(top + 3) * 512), out(dim), scratch(top),
       peaks(8), masses(8), partial(size_t(8) * dim);
@@ -231,6 +253,7 @@ int main() {
   }
   // Wide logits: the products stay finite, the exponentials underflow.
   run_case(512, 0, 1e17f, 1e-5);
+  check_wide_accumulation();
   check_top_clamp();
   if (failures) {
     printf("%d check(s) failed\n", failures);

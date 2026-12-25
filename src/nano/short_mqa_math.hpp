@@ -37,8 +37,9 @@ inline float wave_dot(const float *q, const float *row) {
   return lane[0];
 }
 
-inline float wave_sum(const float (&value)[lanes]) {
-  float lane[lanes];
+template <class Acc>
+inline Acc wave_sum(const Acc (&value)[lanes]) {
+  Acc lane[lanes];
   std::copy(value, value + lanes, lane);
   for (int step = lanes / 2; step; step /= 2)
     for (int i = 0; i < step; i++)
@@ -90,7 +91,8 @@ inline float exp_serial(const float *in, int len, float *p, float &peak) {
 // t, t + 256, ..., the 32 lanes reduce in the sum32 tree and the eight wave
 // sums are added in order. No atomics, so the result is deterministic. The
 // maximum is order independent, so it is the same value `exp_serial` finds.
-inline float exp_parallel(const float *in, int len, float *p, float &peak) {
+template <class Acc = float>
+inline Acc exp_parallel(const float *in, int len, float *p, float &peak) {
   float wmax[waves];
   for (int w = 0; w < waves; w++) {
     float value[lanes];
@@ -105,11 +107,11 @@ inline float exp_parallel(const float *in, int len, float *p, float &peak) {
   peak = wmax[0];
   for (int w = 1; w < waves; w++)
     peak = std::max(peak, wmax[w]);
-  float wsum[waves];
+  Acc wsum[waves];
   for (int w = 0; w < waves; w++) {
-    float value[lanes];
+    Acc value[lanes];
     for (int lane = 0; lane < lanes; lane++) {
-      float s = 0;
+      Acc s = 0;
       for (int i = w * lanes + lane; i < len; i += block) {
         float e = std::exp(in[i] - peak);
         p[i] = e;
@@ -119,7 +121,7 @@ inline float exp_parallel(const float *in, int len, float *p, float &peak) {
     }
     wsum[w] = wave_sum(value);
   }
-  float mass = 0;
+  Acc mass = 0;
   for (int w = 0; w < waves; w++)
     mass += wsum[w];
   return mass;
@@ -128,12 +130,13 @@ inline float exp_parallel(const float *in, int len, float *p, float &peak) {
 // One thread per output channel, keys in ascending order. The strict kernel
 // normalises first and multiplies by 1/mass here; the split path accumulates
 // the unnormalised products and divides once in the merge.
+template <class Acc>
 inline void weighted_sum(const float *kv, int lo, int len, const float *p,
-                         float *out) {
+                         Acc *out) {
   for (int d = 0; d < dim; d++) {
-    float a = 0;
+    Acc a = 0;
     for (int j = 0; j < len; j++)
-      a += p[j] * kv[size_t(lo + j) * 512 + 256 + d];
+      a += Acc(p[j]) * kv[size_t(lo + j) * 512 + 256 + d];
     out[d] = a;
   }
 }
@@ -169,23 +172,25 @@ inline void serial_attention(const float *q, const float *kv, int count,
 // One split of the split-K path: keys [lo, hi) with their own max, mass and
 // partial output. An empty slice reports peak = -inf and mass = 0, which the
 // merge turns into a zero weight.
+template <class Acc>
 inline void split_attention(const float *q, const float *kv, int lo, int hi,
-                            float *scratch, float *partial, float &peak,
-                            float &mass) {
+                            float *scratch, Acc *partial, float &peak,
+                            Acc &mass) {
   int len = hi - lo;
   key_scores(q, kv, lo, len, scratch);
-  mass = exp_parallel(scratch, len, scratch, peak);
+  mass = exp_parallel<Acc>(scratch, len, scratch, peak);
   weighted_sum(kv, lo, len, scratch, partial);
 }
 
 // Merge the splits: renormalise each split's max against the global max, add
 // the masses and the partial outputs in split order, normalise once.
-inline void merge_splits(const float *peaks, const float *masses,
-                         const float *partial, int splits, float *out) {
+template <class Acc>
+inline void merge_splits(const float *peaks, const Acc *masses,
+                         const Acc *partial, int splits, float *out) {
   float peak = peaks[0];
   for (int s = 1; s < splits; s++)
     peak = std::max(peak, peaks[s]);
-  float mass = 0, acc[dim] = {};
+  Acc mass = 0, acc[dim] = {};
   for (int s = 0; s < splits; s++) {
     float weight = peaks[s] == -INFINITY ? 0.f : std::exp(peaks[s] - peak);
     mass += masses[s] * weight;
@@ -197,10 +202,11 @@ inline void merge_splits(const float *peaks, const float *masses,
 }
 
 // The whole split-K path for one (head, token). `peaks` and `masses` hold
-// `splits` floats each, `partial` holds `splits * dim` and `scratch` `top`.
+// `splits` entries each, `partial` holds `splits * dim` and `scratch` `top`.
+template <class Acc>
 inline void parallel_attention(const float *q, const float *kv, int count,
                                int splits, float *out, float *scratch,
-                               float *peaks, float *masses, float *partial) {
+                               float *peaks, Acc *masses, Acc *partial) {
   int n = std::min(count, top);
   require(n > 0 && splits > 0);
   for (int s = 0; s < splits; s++) {

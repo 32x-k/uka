@@ -51,18 +51,17 @@ __global__ void short_mqa(const float *q, const float *kv, int count,
 // Split-K MQA: the same per-key dot, a block-wide softmax and one partial
 // output per key slice, then a merge pass. It trades the strict kernel's
 // rounding order for occupancy (16 heads x slices blocks instead of 16), so it
-// is opt-in (`UKA_NANO_SHORT_MQA_PARALLEL=1`). The maximum and every exp are
-// the same values the strict kernel produces; only the mass sum order and
-// where the normalisation divides differ. short_mqa_math.hpp carries the host
-// mirror of exactly this arithmetic.
+// is opt-in. "1" uses float, "f64" keeps mass and weighted sums in double
+// through the merge. Dots and slice-local exponentials remain float.
 __device__ inline float short_mqa_max32(float a) {
   for (int i = 16; i; i /= 2)
     a = fmaxf(a, __shfl_down(a, i, 32));
   return a;
 }
 
+template <class Acc>
 __global__ void short_mqa_split(const float *q, const float *kv, int count,
-                                float *peaks, float *masses, float *partial,
+                                float *peaks, Acc *masses, Acc *partial,
                                 int stride, int splits) {
   int h = blockIdx.x, m = blockIdx.y, s = blockIdx.z;
   int t = threadIdx.x, w = t / 32, lane = t % 32;
@@ -103,44 +102,47 @@ __global__ void short_mqa_split(const float *q, const float *kv, int count,
   __syncthreads();
   // Parallel exp and mass. Each element is touched once and the partial sums
   // are combined in a fixed order, so two runs agree bit for bit.
-  float mass = 0;
+  Acc mass = 0;
   for (int i = t; i < len; i += 256) {
     float e = expf(scores[i] - peak);
     scores[i] = e;
     mass += e;
   }
-  mass = sum32(mass);
+  for (int step = 16; step; step /= 2)
+    mass += __shfl_down(mass, step, 32);
+  __shared__ Acc wave_mass[8];
   __syncthreads();
   if (!lane)
-    reduced[w] = mass;
+    wave_mass[w] = mass;
   __syncthreads();
   int base = (m * 16 + h) * splits + s;
   if (!t) {
-    float total = 0;
+    Acc total = 0;
     for (int i = 0; i < 8; i++)
-      total += reduced[i];
+      total += wave_mass[i];
     peaks[base] = peak;
     masses[base] = total;
   }
   // Unnormalised weighted sum over the slice, one thread per output channel,
   // keys in ascending order.
-  float acc = 0;
+  Acc acc = 0;
   for (int i = 0; i < len; i++)
-    acc += scores[i] * kv[(lo + i) * 512 + 256 + t];
+    acc += Acc(scores[i]) * kv[(lo + i) * 512 + 256 + t];
   partial[size_t(base) * 256 + t] = acc;
 }
 
 // Merge the splits: renormalise each split's max against the global max, add
 // the masses and the partial outputs in split order, divide once. The order is
 // fixed, so this is deterministic like the strict kernel (no atomicAdd).
-__global__ void short_mqa_merge(const float *peaks, const float *masses,
-                                const float *partial, int splits, float *out) {
+template <class Acc>
+__global__ void short_mqa_merge(const float *peaks, const Acc *masses,
+                                const Acc *partial, int splits, float *out) {
   int h = blockIdx.x, m = blockIdx.y, d = threadIdx.x;
   int base = (m * 16 + h) * splits;
   float peak = peaks[base];
   for (int s = 1; s < splits; s++)
     peak = fmaxf(peak, peaks[base + s]);
-  float mass = 0, acc = 0;
+  Acc mass = 0, acc = 0;
   for (int s = 0; s < splits; s++) {
     float p = peaks[base + s];
     float weight = p == -INFINITY ? 0.f : expf(p - peak);
@@ -154,8 +156,9 @@ __global__ void short_mqa_merge(const float *peaks, const float *masses,
 // hipMalloc; `short_mqa_launch` caches one per device for the model paths. It
 // lives for the process on purpose (no destructor): freeing device memory from
 // a static destructor can run after the HIP runtime has torn down.
-struct ShortMqaWorkspace {
-  float *peaks = nullptr, *masses = nullptr, *partial = nullptr;
+template <class Acc = float> struct ShortMqaWorkspace {
+  float *peaks = nullptr;
+  Acc *masses = nullptr, *partial = nullptr;
   int tokens = 0, splits = 0;
   void reserve(int t, int s) {
     require(t > 0 && s > 0);
@@ -166,8 +169,8 @@ struct ShortMqaWorkspace {
     splits = s;
     size_t slots = size_t(t) * dsa::heads * s;
     HIP(hipMalloc(&peaks, slots * sizeof(float)));
-    HIP(hipMalloc(&masses, slots * sizeof(float)));
-    HIP(hipMalloc(&partial, slots * dsa::dim * sizeof(float)));
+    HIP(hipMalloc(&masses, slots * sizeof(Acc)));
+    HIP(hipMalloc(&partial, slots * dsa::dim * sizeof(Acc)));
   }
   void release() {
     if (peaks)
@@ -176,32 +179,42 @@ struct ShortMqaWorkspace {
       HIP(hipFree(masses));
     if (partial)
       HIP(hipFree(partial));
-    peaks = masses = partial = nullptr;
+    peaks = nullptr;
+    masses = partial = nullptr;
     tokens = splits = 0;
   }
 };
 
 // One key slice per block. `count` is the causal length of the first token;
 // token m sees count + m keys, as in the strict kernel.
+template <class Acc>
 inline void short_mqa_launch_split(const float *q, const float *kv, int count,
                                    float *out, int stride, int tokens,
-                                   int splits, ShortMqaWorkspace &workspace,
+                                   int splits, ShortMqaWorkspace<Acc> &workspace,
                                    hipStream_t stream = 0) {
   require(tokens > 0 && splits > 0 && count > 0);
   workspace.reserve(tokens, splits);
-  short_mqa_split<<<dim3(dsa::heads, tokens, splits), 256, 0, stream>>>(
+  short_mqa_split<Acc><<<dim3(dsa::heads, tokens, splits), 256, 0, stream>>>(
       q, kv, count, workspace.peaks, workspace.masses, workspace.partial,
       stride, splits);
   HIP(hipGetLastError());
-  short_mqa_merge<<<dim3(dsa::heads, tokens), 256, 0, stream>>>(
+  short_mqa_merge<Acc><<<dim3(dsa::heads, tokens), 256, 0, stream>>>(
       workspace.peaks, workspace.masses, workspace.partial, splits, out);
   HIP(hipGetLastError());
+}
+
+inline bool short_mqa_f64() {
+  static const bool enabled = [] {
+    const char *e = std::getenv("UKA_NANO_SHORT_MQA_PARALLEL");
+    return e && !std::strcmp(e, "f64");
+  }();
+  return enabled;
 }
 
 inline bool short_mqa_parallel_enabled() {
   static const bool on = [] {
     const char *e = std::getenv("UKA_NANO_SHORT_MQA_PARALLEL");
-    return e && *e && std::strcmp(e, "0") != 0;
+    return !short_mqa_f64() && e && *e && std::strcmp(e, "0") != 0;
   }();
   return on;
 }
@@ -210,7 +223,7 @@ inline int short_mqa_splits(int count) {
   return short_mqa_math::splits_for(std::min(count, dsa::top));
 }
 
-// Entry point for the model paths. Without `UKA_NANO_SHORT_MQA_PARALLEL=1`
+// Entry point for the model paths. Without `UKA_NANO_SHORT_MQA_PARALLEL`
 // this is the strict kernel, bit for bit. With it, a prefix long enough to be
 // worth more than one key slice takes the split-K pair; a shorter one keeps the
 // strict kernel, because a single split only re-orders the same work and adds a
@@ -218,12 +231,17 @@ inline int short_mqa_splits(int count) {
 inline void short_mqa_launch(const float *q, const float *kv, int count,
                              float *out, int stride = 0, int tokens = 1) {
   int splits = short_mqa_splits(std::min(count + tokens - 1, dsa::top));
-  if (short_mqa_parallel_enabled() && splits > 1) {
-    static ShortMqaWorkspace cached[8];
+  if (splits > 1 && (short_mqa_parallel_enabled() || short_mqa_f64())) {
+    static ShortMqaWorkspace<float> cached[8];
+    static ShortMqaWorkspace<double> wide[8];
     int device = 0;
     HIP(hipGetDevice(&device));
-    short_mqa_launch_split(q, kv, count, out, stride, tokens, splits,
-                           cached[device & 7]);
+    if (short_mqa_f64())
+      short_mqa_launch_split(q, kv, count, out, stride, tokens, splits,
+                             wide[device & 7]);
+    else
+      short_mqa_launch_split(q, kv, count, out, stride, tokens, splits,
+                             cached[device & 7]);
     return;
   }
   short_mqa<<<dim3(dsa::heads, tokens), 256>>>(q, kv, count, out, stride);

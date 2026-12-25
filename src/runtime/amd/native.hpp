@@ -1,6 +1,7 @@
 #pragma once
 #include "diagnostics.hpp"
 #include "hsaco.hpp"
+#include "native_dependencies.hpp"
 #include <array>
 #include <chrono>
 #include <filesystem>
@@ -143,6 +144,7 @@ struct QueueStats {
   // the window has publications whose stamps were never collected, so the
   // window is incomplete and must not be quoted as an idle figure.
   uint64_t gpu_stamp_written = 0, gpu_stamp_read = 0, gpu_stamp_skipped = 0;
+  detail::DependencyStats dependencies{};
 };
 // One interval of real execution, on the GPU clock of one device, converted to
 // nanoseconds with the calibrating queue's measured rate. Intervals from
@@ -232,7 +234,9 @@ public:
                         std::array<uint32_t, 3> threads,
                         std::chrono::milliseconds timeout =
                             std::chrono::milliseconds(5000),
-                        uint32_t dynamic_lds = 0);
+                        uint32_t dynamic_lds = 0,
+                        std::span<const detail::Region> regions = {});
+  bool tracks_dependencies() const;
   NativeFence published_fence(uint64_t fence);
   void flush(std::chrono::milliseconds timeout =
                  std::chrono::milliseconds(5000));

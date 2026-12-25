@@ -1,7 +1,7 @@
 #pragma once
 #include "device.hpp"
 #include "dsa_exec.hpp"
-#include "dsa_stream.hpp"
+#include "dsa_dosa_gpu.hpp"
 #include "short_mqa.hpp"
 
 namespace gvr = nano::dsa::gvr;
@@ -143,7 +143,7 @@ inline void short_mqa_fp8_launch(const float *q, const Row8 *rows,
   int splits = short_mqa_parallel_enabled() ? short_mqa_splits(keys) : 1;
   float *peaks = nullptr, *masses = nullptr, *partial = out;
   if (splits > 1) {
-    static ShortMqaWorkspace cached[8];
+    static ShortMqaWorkspace<float> cached[8];
     int device = 0;
     HIP(hipGetDevice(&device));
     auto &workspace = cached[device & 7];
@@ -159,7 +159,7 @@ inline void short_mqa_fp8_launch(const float *q, const Row8 *rows,
   fp8_values<<<dim3(1, tokens, splits), 256>>>(rows, ids, count, weights,
                                                partial, splits);
   if (splits > 1)
-    short_mqa_merge<<<dim3(dsa::heads, tokens), 256>>>(peaks, masses, partial,
+    short_mqa_merge<float><<<dim3(dsa::heads, tokens), 256>>>(peaks, masses, partial,
                                                        splits, out);
   HIP(hipGetLastError());
 }
@@ -184,6 +184,7 @@ struct LongCache {
   unsigned *cand_keys, *threshold, *count;
   int *cand_ids;
   float *sample;
+  void *dosa_work = nullptr;
   dsa::Config cfg;
   static int slots(int limit) {
     if (limit <= dsa::top)
@@ -191,23 +192,34 @@ struct LongCache {
     // Reserve the full cache and batch workspace. Each displaced expert ID
     // frees two MXFP4 matrices and scales in each of the 28 routed layers.
     constexpr size_t per_id = 28ull * F * L * 34 / 32;
-    const auto config = dsa::execution_config();
+    const auto config = dsa::execution_config(limit);
     size_t bytes = 8ull * limit * sizeof(Row8) +
                    Device::chunk * (sizeof(Query8) + limit * sizeof(float) +
                                     dsa::top * sizeof(int)) +
                    dsa::attention_bytes(Device::chunk, dsa::top, config) +
-                   dsa::window_size(Device::chunk, config);
+                   dsa::window_size(Device::chunk, config) +
+                   dsa::dosa::scratch(Device::chunk, config);
     return 233 - int((bytes + per_id - 1) / per_id);
   }
   void init(Arena &g, int limit) {
-    cfg = dsa::execution_config();
+    cfg = dsa::execution_config(limit);
     rows = (Row8 *)g.alloc(8ull * limit * sizeof(Row8));
     queries = (Query8 *)g.alloc(Device::chunk * sizeof(Query8));
     scores = (float *)g.alloc(Device::chunk * limit * sizeof(float));
     selected =
         (float *)g.alloc(dsa::attention_bytes(Device::chunk, dsa::top, cfg));
     ids = (int *)g.alloc(Device::chunk * dsa::top * sizeof(int));
-    if (cfg.gvr || cfg.stream) {
+    if (auto size = dsa::dosa::scratch(Device::chunk, cfg))
+      dosa_work = g.alloc(size);
+    if (cfg.reuse_attention()) {
+      // GVR finishes before gather or FP8 normalization writes selected.
+      constexpr size_t hist = Device::chunk * dsa::bins;
+      static_assert((hist + 2 * Device::chunk) * sizeof(unsigned) <=
+                    Device::chunk * dsa::top * 16 * sizeof(float));
+      cand_keys = reinterpret_cast<unsigned *>(selected);
+      threshold = cand_keys + hist;
+      count = threshold + Device::chunk;
+    } else if (cfg.gvr || cfg.stream) {
       cand_keys = (unsigned *)g.alloc(Device::chunk * size_t(gvr::cap_default) *
                                       sizeof(unsigned));
       cand_ids = (int *)g.alloc(Device::chunk * size_t(gvr::cap_default) *
@@ -232,7 +244,7 @@ struct LongCache {
   }
   template <int M>
   Vec attend(Device &dev, const std::string &base, const Vec &x, int layer,
-             int pos, int limit) {
+             int pos, int limit, bool prefill = false) {
     auto b = base + "indexer.";
     auto keys = dev.project<M>(b, {"wk"}, x);
     norm(keys, 128, dev.vectors.at(b + "k_norm.weight"),
@@ -277,8 +289,8 @@ struct LongCache {
             pos + 1, gvr::cap_default);
         HIP(hipGetLastError());
       } else {
-        rank_keys<<<dim3((pos + M + 3) / 4, M), 128>>>(queries, cache, scores,
-                                                       limit, pos + 1);
+        dsa::dosa::rank(cfg.for_pass(prefill), queries, cache, scores, limit,
+                        pos + 1, M, dosa_work);
         HIP(hipGetLastError());
       }
     }
@@ -288,7 +300,7 @@ struct LongCache {
       stream_finalize(queries, cache, scores, cand_keys, cand_ids, count, ids,
                       limit, pos + 1, gvr::cap_default, M);
       HIP(hipGetLastError());
-    } else if (select && cfg.gvr) {
+    } else if (select && cfg.use_gvr(pos + 1)) {
       dsa::launch_gvr(scores, limit, pos + 1, M, ids, cand_keys, threshold,
                       count);
       HIP(hipGetLastError());

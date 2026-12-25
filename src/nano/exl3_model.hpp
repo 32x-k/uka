@@ -9,7 +9,9 @@
 // exl3_kernels.hpp execute the trellis and Int8W32 forms; this file only
 // decides placement and drives the same reference arithmetic the MXFP4 path
 // uses for the residual, routing, GDP recurrence and head selection.
+#include "uka/common_sampling.hpp"
 #include "commit.hpp"
+#include "draft_readback.hpp"
 #include "descriptor_slots.hpp"
 #include "device.hpp"
 #include "engram_sidecar.hpp"
@@ -35,6 +37,7 @@
 // N5: only the native shim can bracket a model section; the HIP build has no
 // direct path and takes the launches below unchanged.
 #include "native_direct_section.hpp"
+extern "C" hipError_t uka_native_draft_readback(void *, const void *, size_t);
 #endif
 #include "mtp_depth.hpp"
 #include "short_mqa.hpp"
@@ -1960,7 +1963,11 @@ struct Exl3Model {
   // Device copy of the small BF16 vectors, materialised on first use.
   std::map<std::string, const float *> vdev_cache;
   // Token IDs of the last Verify batch, read back with its head argmax.
-  std::array<int, 4> draft_ids{};
+  const bool pinned_draft = [] {
+    const char *flag = std::getenv("UKA_NATIVE_PINNED_DRAFT");
+    return flag && !std::strcmp(flag, "1");
+  }();
+  DraftReadback draft_readback;
 
   // Convolution history banks, one 3*width window per GDP layer. Bank k holds
   // the history after k rows of the current speculation round; the live bank
@@ -2361,6 +2368,9 @@ struct Exl3Model {
     gpu[0].select();
     HIP(hipHostMalloc(&upload, cap_in * sizeof(float)));
     HIP(hipHostMalloc(&download, cap_out * sizeof(float)));
+    if (pinned_draft)
+      HIP(hipHostMalloc(&draft_readback.pinned,
+                        draft_readback.ids.size() * sizeof(int32_t)));
     HIP(hipHostMalloc(&idpin, chunk * sizeof(int32_t)));
     HIP(hipHostMalloc(&id_stage, id_ring * sizeof(int32_t)));
     HIP(hipHostMalloc(&upin[0], cap_in * sizeof(float)));
@@ -2440,6 +2450,8 @@ struct Exl3Model {
     use(0);
     HIP(hipHostFree(upload));
     HIP(hipHostFree(download));
+    if (draft_readback.pinned)
+      HIP(hipHostFree(draft_readback.pinned));
     HIP(hipHostFree(idpin));
     HIP(hipHostFree(id_stage));
     HIP(hipHostFree(upin[0]));
@@ -3557,7 +3569,7 @@ struct Exl3Model {
   // `mqa_out` rows the caller consumes.
   void long_attention_dev(const std::string &base, const float *src, int layer,
                           int pos, int rows, float *qkv, float *mqa_out,
-                          uint32_t key) {
+                          uint32_t key, bool prefill) {
     const bool draft = layer == 8;
     require(!draft || long_buf.draft_rows);
     const auto b = base + "indexer.";
@@ -3601,8 +3613,7 @@ struct Exl3Model {
       const int p = pos + g;
       auto *cache = long_buf.rows + size_t(layer) * limit;
       // The draft layer is one Row8-equivalent block with float KV, so it keeps
-      // the exact full-range radix. The trunk can use either exact selector
-      // and both emit the same ordered positions as choose().
+      // the exact full-range radix. DoSA++ tiling is prefill-only.
       if (select && !draft && long_buf.cfg.stream) {
         HIP(hipMemsetAsync(long_buf.count, 0, r * sizeof(unsigned)));
         const int ns = dsa::batch_samples(p, r);
@@ -3617,8 +3628,9 @@ struct Exl3Model {
             long_buf.count, long_buf.threshold, limit, p + 1,
             dsa::gvr::cap_default);
       } else if (select && !draft) {
-        rank_keys<<<dim3((p + r + 3) / 4, r), 128, 0, 0>>>(
-            long_buf.queries + g, cache, long_buf.scores, limit, p + 1);
+        dsa::dosa::rank(long_buf.cfg.for_pass(prefill), long_buf.queries + g,
+                        cache, long_buf.scores, limit, p + 1, r,
+                        long_buf.dosa_work);
       } else if (select) {
         rank_keys_draft<<<dim3((p + r + 3) / 4, r), 128, 0, 0>>>(
             long_buf.queries + g, long_buf.draft_rows, long_buf.scores, limit,
@@ -3639,7 +3651,7 @@ struct Exl3Model {
         if (!long_buf.cfg.fp8_fusion)
           gather_kv<<<dim3(std::min(p + r, dsa::top), r), 512, 0, 0>>>(
               cache, long_buf.ids, long_buf.selected, p + 1);
-      } else if (long_buf.cfg.gvr) {
+      } else if (long_buf.cfg.use_gvr(p + 1)) {
         if (select) {
           dsa::launch_gvr(long_buf.scores, limit, p + 1, r, long_buf.ids,
                           long_buf.cand_keys, long_buf.threshold,
@@ -3674,7 +3686,8 @@ struct Exl3Model {
 
   template <size_t M>
   void attention_dev(const std::string &base, const float *src, int layer,
-                     int pos, uint32_t key, bool fp8 = true) {
+                     int pos, uint32_t key, bool fp8 = true,
+                     bool prefill = false) {
     auto &wq = mats.at(base + "wq");
     auto &wk = mats.at(base + "wk");
     auto &wv = mats.at(base + "wv");
@@ -3692,7 +3705,7 @@ struct Exl3Model {
     // already contiguous and K/V follow after them: the KV row is quantised and
     // written in place and the queries feed short_mqa straight out of `out`.
     if (long_ctx) {
-      long_attention_dev(base, src, layer, pos, int(M), out, mqa, key);
+      long_attention_dev(base, src, layer, pos, int(M), out, mqa, key, prefill);
     } else {
       auto kv = cache + size_t(layer) * dsa::top * 512;
       kv_store<<<int(M), 128, 0, 0>>>(out, kv, int(M), pos, 4096, fp8);
@@ -4941,18 +4954,20 @@ struct Exl3Model {
     if (!logit_dump)
       return;
     const int vocab = int8.at("output").rows;
-    std::vector<float> line(static_cast<size_t>(vocab));
+    require(size_t(vocab) <= size_t(cap_out));
     for (int r = 0; r < n; r++) {
       const int32_t head[2] = {first + r, vocab};
       std::fwrite(head, sizeof head, 1, logit_dump);
-      HIP(hipMemcpy(line.data(), rows + size_t(r) * vocab,
-                    line.size() * sizeof(float), hipMemcpyDeviceToHost));
-      std::fwrite(line.data(), sizeof(float), line.size(), logit_dump);
+      HIP(hipMemcpyAsync(download, rows + size_t(r) * vocab,
+                         size_t(vocab) * sizeof(float), hipMemcpyDeviceToHost, 0));
+      sync(0);
+      std::fwrite(download, sizeof(float), size_t(vocab), logit_dump);
     }
   }
   std::FILE *logit_dump = nullptr;
+  uka::sampling::Sampler sampler;
 
-  template <size_t M> std::array<int, M> head_dev(bool every_row) {
+  template <size_t M> std::array<int, M> head_dev(bool every_row, bool ids_ready) {
     auto &o = int8.at("output");
     require(o.rows == 262144 && o.cols == D);
     const int rows = every_row ? int(M) : 1;
@@ -4990,13 +5005,37 @@ struct Exl3Model {
     // A block's rows are consecutive positions and the pass has not advanced
     // yet, so the row the head closes sits at the block's last index.
     dump_head(out, rows, int(position) + int(M) - int(rows));
+    // Single rows advance position inside forward, batches in prefill_block.
+    // Ignore intermediate chunk predictions without advancing the request RNG.
+    if (sampler.active() && size_t(position) + (M == 1 ? 0 : M) == sampler.position()) {
+      require(rows == 1);
+      std::vector<float> logits(size_t(o.rows), 0.f);
+      HIP(hipMemcpy(logits.data(), out, logits.size() * sizeof(float), hipMemcpyDeviceToHost));
+      std::array<int, M> sampled{};
+      sampled.back() = sampler.next(logits);
+      require(sampled.back() >= 0);
+      return sampled;
+    }
     argmax_part<<<dim3(64, rows), 256, 0, 0>>>(out, o.rows, 64 * 256, hval,
                                                hidx);
     argmax_final<<<dim3(1, rows), 64, 0, 0>>>(hval, hidx, 64, hbest);
-    HIP(hipMemcpyAsync(idpin, hbest, rows * sizeof(int), hipMemcpyDeviceToHost,
-                       0));
-    HIP(hipGetLastError());
-    sync(0);
+    // Queue both D2H transfers after the last compute dispatch. No intervening
+    // kernel needs to wait for the draft transfer on the SDMA timeline.
+    draft_readback.finish(
+        ids_ready && pinned_draft ? M : 0,
+        [&](int32_t *dst, size_t bytes) {
+#ifdef UKA_NATIVE_PROCESS
+          HIP(uka_native_draft_readback(dst, ids_dev, bytes));
+#else
+          HIP(hipMemcpyAsync(dst, ids_dev, bytes, hipMemcpyDeviceToHost, 0));
+#endif
+        },
+        [&] {
+          HIP(hipMemcpyAsync(idpin, hbest, rows * sizeof(int),
+                             hipMemcpyDeviceToHost, 0));
+          HIP(hipGetLastError());
+          sync(0);
+        });
     std::array<int, M> best{};
     for (int m = 0; m < rows; m++)
       best[size_t(every_row ? m : int(M) - 1)] = idpin[m];
@@ -5166,7 +5205,7 @@ struct Exl3Model {
     speculative = true;
     auto target = forward<M>(std::array<int, M>{}, true, true);
     speculative = false;
-    auto ids = draft_ids;
+    auto ids = draft_readback.ids;
     // A draft whose own argmax found no finite logit is reported as -1 and can
     // never match a target row, so it ends the chain here instead of feeding a
     // token id into the next draft. The plan trace only accepts non-negative
@@ -5260,7 +5299,7 @@ struct Exl3Model {
     hcp_exec_bind(M);
     hcp_tune_start(M);
     require(position + int(M) <= limit);
-    require(!ids_ready || !engram);
+    require(!ids_ready || (!engram && M <= draft_readback.ids.size()));
     if (ids_ready)
       embed_ready<M>();
     else
@@ -5286,7 +5325,8 @@ struct Exl3Model {
       if (kind == 'M')
         gdp_dev<M>(base + "attention.", dx, g++, key);
       else if (kind == '*')
-        attention_dev<M>(base + "attention.", dx, a++, position, key);
+        attention_dev<M>(base + "attention.", dx, a++, position, key, true,
+                         !every_row);
       else {
         auto mlp = base + (routed ? "shared_experts." : "ffn.ffn.");
         Route rt;
@@ -5313,8 +5353,8 @@ struct Exl3Model {
     if constexpr (M == 1)
       ++position;
     wide_read<<<int(M), 256, 0, 0>>>(wide, dread, dnorm, dhid, D);
-    if (ids_ready)
-      HIP(hipMemcpyAsync(draft_ids.data(), ids_dev, M * sizeof(int32_t),
+    if (ids_ready && !pinned_draft)
+      HIP(hipMemcpyAsync(draft_readback.ids.data(), ids_dev, M * sizeof(int32_t),
                          hipMemcpyDeviceToHost, 0));
     if (mtp) {
       require(size_t(M) * D <= size_t(cap_in));
@@ -5333,7 +5373,7 @@ struct Exl3Model {
                            hipMemcpyDeviceToDevice, 0));
     }
     hcp_poll();
-    auto result = head_dev<M>(every_row);
+    auto result = head_dev<M>(every_row, ids_ready);
     hcp_pool_close();
     hcp_validate();
     hcp_tune_note(M, std::chrono::duration<double>(
@@ -5359,7 +5399,7 @@ struct Exl3Model {
   // number of rows the pass just computed and `base` the position of its first
   // row.
   void fill_draft_cache(std::span<const int> ids, int base, int block) {
-    if (!mtp)
+    if (!mtp || sampler.active())
       return;
     // The last prompt row drafts nothing: the first decode round starts from it.
     const int rows = std::min(block, int(ids.size()) - 1 - base);
@@ -5425,7 +5465,7 @@ struct Exl3Model {
         next = forward<1>({rest.front()}, true)[0];
         // Every prefill row publishes the row the first round's chain starts
         // from, including the last one, which drafts nothing.
-        if (mtp && rest.size() > 1) {
+        if (mtp && !sampler.active() && rest.size() > 1) {
           put_ids(ids_dev, &rest[1], 1);
           draft_dev(0, position - 1, drows, true);
         }

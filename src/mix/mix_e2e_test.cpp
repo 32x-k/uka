@@ -119,10 +119,10 @@ struct MixE2eAccess {
               !std::memcmp(reference.data(), replay.data(), sizeof(reference)), "stale GDN parity");
         auto sp = engine.sampling_;
         fail_next_capture();
-        sp.repeat_penalty = 1.1f;
+        sp.repetition_penalty = 1.1f;
         engine.set_sampling(sp);
         check(!engine.mix_single_ib_ && !engine.mix_token_graph_, "penalty retained stale IB");
-        sp.repeat_penalty = 1.0f;
+        sp.repetition_penalty = 1.0f;
         engine.set_sampling(sp);
         check(engine.mix_single_ib_, "penalty reset did not rebuild IB");
     }

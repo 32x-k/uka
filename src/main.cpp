@@ -1,7 +1,9 @@
+#include "uka/sampling_options.hpp"
 #include "uka/engine.hpp"
 #include "uka/native_mtp.hpp"
 #include "uka/hot_profile.hpp"
 #include "uka/server.hpp"
+#include "uka/qwen_chat.hpp"
 #include "uka/tree_evict_lut.hpp"
 
 #include <array>
@@ -111,6 +113,7 @@ int main(int argc, char** argv) {
     bool hot_explicit = false;
     std::string prompt = "日本の神話における稲荷神について簡潔に説明してください。";
     std::string prompt_file;
+    std::string controls;
     int max_tokens = 64;
     int max_seq = 4096;
     int hot_experts = 165;
@@ -179,6 +182,15 @@ int main(int argc, char** argv) {
             exl3_dir = argv[i];
         }
         else if ((a == "-p" || a == "--prompt") && i + 1 < argc) prompt = argv[++i];
+        else if ((a == "--reasoning-effort" || a == "--enable-thinking" || a == "--preserve-thinking") && i + 1 < argc) {
+            std::string key = a.substr(2), value = argv[++i];
+            std::replace(key.begin(), key.end(), '-', '_');
+            if (key != "reasoning_effort" && value != "true" && value != "false") {
+                std::fprintf(stderr, "%s expects true or false\n", a.c_str());
+                return 2;
+            }
+            controls+=",\""+key+"\":"+(key=="reasoning_effort" ? "\""+uka::json_escape(value)+"\"" : value);
+        }
         else if (a == "--prompt-file" && i + 1 < argc) prompt_file = argv[++i];
         else if ((a == "-n" || a == "--max-tokens") && i + 1 < argc) max_tokens = std::atoi(argv[++i]);
         else if (a == "--max-seq" && i + 1 < argc) { max_seq = std::atoi(argv[++i]); max_seq_explicit = true; }
@@ -222,12 +234,13 @@ int main(int argc, char** argv) {
         else if (a == "--ban-zh") ban_zh = true;
         else if (a == "--ban-zh-hard") { ban_zh = true; ban_zh_hard = true; }
         else if (a == "--ban-zh-jis2013") { ban_zh = true; ban_zh_jis2013 = true; }
-        else if (a == "--temp" && i + 1 < argc) sampling.temperature = static_cast<float>(std::atof(argv[++i]));
+        else if (uka::sampling::option(a)) {
+            if (i + 1 >= argc || !uka::sampling::set_option(sampling, a, argv[++i])) {
+                std::fprintf(stderr, "invalid sampling option\n");
+                return 2;
+            }
+        }
         else if (a == "--draft-temp" && i + 1 < argc) sampling.draft_temperature = static_cast<float>(std::atof(argv[++i]));
-        else if (a == "--top-p" && i + 1 < argc) sampling.top_p = static_cast<float>(std::atof(argv[++i]));
-        else if (a == "--top-k" && i + 1 < argc) sampling.top_k = std::atoi(argv[++i]);
-        else if (a == "--repeat-penalty" && i + 1 < argc) sampling.repeat_penalty = static_cast<float>(std::atof(argv[++i]));
-        else if (a == "--seed" && i + 1 < argc) sampling.seed = static_cast<uint64_t>(std::strtoull(argv[++i], nullptr, 10));
         else if (a == "--serve" && i + 1 < argc) serve_addr = argv[++i];
         else if (a == "--max-batch-size" && i + 1 < argc) max_batch_size = std::atoi(argv[++i]);
         else if (a == "--translate-url" && i + 1 < argc) translate_cfg.url = argv[++i];
@@ -255,6 +268,10 @@ int main(int argc, char** argv) {
         return 1;
     }
 #endif
+    if (!controls.empty() && !serve_addr.empty()) {
+        std::fprintf(stderr, "Set reasoning controls on individual chat requests when using --serve.\n");
+        return 2;
+    }
     if (!prompt_file.empty()) {
         std::ifstream in(prompt_file, std::ios::binary);
         if (!in) {
@@ -267,6 +284,20 @@ int main(int argc, char** argv) {
     if (max_batch_size < 1 || max_batch_size > 4) {
         std::fprintf(stderr, "--max-batch-size / UKA_HTTP_MAX_BATCH must be in the range 1..4\n");
         return 1;
+    }
+    if (!sampling.valid()) {
+        std::fprintf(stderr, "invalid sampling parameters\n");
+        return 2;
+    }
+    // A server may still receive greedy requests. A sampled CLI run has
+    // no need to reserve memory for a draft model or initialize its graphs.
+    if (serve_addr.empty() && !sampling.legacy_greedy()) {
+        mtp_path.clear();
+        mtp_embedded_auto = false;
+        dflash2_dir.clear();
+        dfly2_load_dir.clear();
+        suffix_draft = false;
+        tree_nodes = 0;
     }
     if (calibrate_tree_evict) {
         if (bench_prefill == 0) bench_prefill = 8192;
@@ -441,7 +472,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[loadt] engine_load     %9.3f s\n", load_s);
         std::fflush(stderr);
     }
-    engine.set_sampling(sampling);
+    if (!engine.set_sampling(sampling)) return 2;
 
     if (!serve_addr.empty()) {
         engine.init_prefix_disk();
@@ -457,6 +488,7 @@ int main(int argc, char** argv) {
         scfg.default_max_tokens = std::max(max_tokens, 512);
         scfg.max_batch_size = max_batch_size;
         scfg.tool_call_format = resolve_tool_call_prompt_format(model_dir, exl3_dir, engine.model_chat_template());
+        scfg.model_id = uka::reasoning::qwen(engine.config().block_count, engine.config().expert_count).id;
         scfg.translate = translate_cfg;
         return uka::run_http_server(engine, scfg);
     }
@@ -464,26 +496,8 @@ int main(int argc, char** argv) {
     // Format with Qwen chat template (with optional --image multimodal injection!)
     std::vector<int32_t> prompt_ids;
     std::vector<uka::VisionInjection> vis_injs;
-    if (!image_path.empty()) {
-        if (!engine.has_vision()) {
-            std::fprintf(stderr, "[uka] --image requires --mmproj <path>\n");
-            return 1;
-        }
-        uka::VisionInjection inj{};
-        if (!engine.vision().encode_image_file(image_path, inj.embeds, inj.n_tokens, engine.runtime().primary_stream(), err)) {
-            std::fprintf(stderr, "[uka] Image encode failed: %s\n", err.c_str());
-            return 1;
-        }
-        auto head = engine.tokenizer().encode("<|im_start|>user\n");
-        auto tail = engine.tokenizer().encode(prompt + "<|im_end|>\n<|im_start|>assistant\n");
-        prompt_ids.insert(prompt_ids.end(), head.begin(), head.end());
-        prompt_ids.push_back(uka::VisionEncoder::kVisionStartId);
-        inj.start_pos = static_cast<int>(prompt_ids.size());
-        prompt_ids.insert(prompt_ids.end(), inj.n_tokens, uka::VisionEncoder::kImagePadId);
-        prompt_ids.push_back(uka::VisionEncoder::kVisionEndId);
-        prompt_ids.insert(prompt_ids.end(), tail.begin(), tail.end());
-        vis_injs.push_back(std::move(inj));
-    } else if (bench_prefill > 0) {
+    if (bench_prefill > 0 && image_path.empty()) {
+        if (!controls.empty()) { std::fprintf(stderr,"reasoning options require chat mode\n"); return 2; }
         auto head = engine.tokenizer().encode("<|im_start|>user\n");
         auto body = engine.tokenizer().encode(prompt + " ");
         auto tail = engine.tokenizer().encode("<|im_end|>\n<|im_start|>assistant\n");
@@ -499,9 +513,38 @@ int main(int argc, char** argv) {
         }
         prompt_ids.insert(prompt_ids.end(), tail.begin(), tail.end());
     } else {
-        std::string formatted =
-            "<|im_start|>user\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n";
-        prompt_ids = engine.tokenizer().encode(formatted);
+        uka::JsonVal root;
+        const std::string content = image_path.empty() ? "\""+uka::json_escape(prompt)+"\"" :
+            "[{\"type\":\"image_url\",\"image_url\":\"local\"},{\"type\":\"text\",\"text\":\""+uka::json_escape(prompt)+"\"}]";
+        const auto& caps = uka::reasoning::qwen(engine.config().block_count, engine.config().expert_count);
+        uka::qwen_chat::Parts parts;
+        uka::reasoning::Settings settings;
+        if (!uka::parse_json_document("{\"messages\":[{\"role\":\"user\",\"content\":"+content+"}]"+controls+"}",root) ||
+            !uka::qwen_chat::prepare(caps,root,parts,settings,err)) {
+            std::fprintf(stderr,"Invalid chat request: %s\n",err.c_str());
+            return 2;
+        }
+        for (const auto& part : parts) {
+            if (!part.image_url) {
+                auto ids = engine.tokenizer().encode(part.text,part.recognize_thinking_tags,!part.ordinary);
+                prompt_ids.insert(prompt_ids.end(),ids.begin(),ids.end());
+                continue;
+            }
+            if (!engine.has_vision()) {
+                std::fprintf(stderr, "[uka] --image requires --mmproj <path>\n");
+                return 1;
+            }
+            uka::VisionInjection inj{};
+            if (!engine.vision().encode_image_file(image_path, inj.embeds, inj.n_tokens, engine.runtime().primary_stream(), err)) {
+                std::fprintf(stderr, "[uka] Image encode failed: %s\n", err.c_str());
+                return 1;
+            }
+            prompt_ids.push_back(uka::VisionEncoder::kVisionStartId);
+            inj.start_pos = static_cast<int>(prompt_ids.size());
+            prompt_ids.insert(prompt_ids.end(), inj.n_tokens, uka::VisionEncoder::kImagePadId);
+            prompt_ids.push_back(uka::VisionEncoder::kVisionEndId);
+            vis_injs.push_back(std::move(inj));
+        }
     }
     std::fprintf(stderr, "[uka] Prompt tokens: %zu\n", prompt_ids.size());
 

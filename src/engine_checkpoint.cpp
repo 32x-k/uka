@@ -1,4 +1,5 @@
 #include "engine_internal.hpp"
+#include "uka/reasoning.hpp"
 #include "uka/env_flags.hpp"
 #include "uka/dfly2_export.hpp"
 #include "uka/kernels.hpp"
@@ -108,6 +109,7 @@ bool UkaEngine::prepare_prefix_cache_identity(std::string& err) {
         "/native-head:" + std::to_string(!native_head_path_.empty()) +
         "/exl3-quant:" + std::to_string(quant_identity.size()) + ":" + quant_identity +
         ple_checkpoint_tag(ple_ng8_.get(), ple_table_type_ == TensorType::Q8_0);
+    config += "/template:" + std::string(reasoning::qwen(this->config().block_count, this->config().expert_count).version);
     config += prefill_wmma_.checkpoint_tag();
     if (prefill_wmma_.mix) config += "/mix-gdn-wy:1";
     append_mix_identity(files, config, mix_path_, ple_path_);
@@ -209,7 +211,7 @@ void UkaEngine::init_prefix_disk() {
 }
 
 bool UkaEngine::disk_sampling_compatible() const {
-    return sampling_.temperature == 0.0f && sampling_.repeat_penalty == 1.0f;
+    return sampling_.plain_argmax();
 }
 
 int UkaEngine::prefill_checkpoint_alignment() const {
@@ -313,7 +315,7 @@ bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int
     ck.had_vision = had_vision || (ckpt_disk_enabled_ && ckpt_live_had_vision_);
     ck.kv_int8 = kv_int8_;
     // A sampled hint cannot represent the request-local tool mask.
-    ck.next_token_hint = sampling_.tool_guard ? -1 : next_token_hint;
+    ck.next_token_hint = (sampling_.tool_guard || !sampling_.legacy_greedy()) ? -1 : next_token_hint;
     ck.continuation_safe = continuation_safe;
     ck.fixed_prefix_boundary = fixed_prefix_boundary;
     ck.decode_produced = decode_produced;
@@ -760,10 +762,10 @@ bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& full_prompt_id
         const bool disk_compatible = ckpt_disk_enabled_ && disk_sampling_compatible();
         const SequenceCheckpoint* ck = ckpt_store_.best_prefix_match_aligned(
             full_prompt_ids, ck_hit, prefill_checkpoint_alignment(), disk_compatible, ckpt_identity_, false,
-            !sampling_.tool_guard);
+            !sampling_.tool_guard && sampling_.legacy_greedy());
         if (disk_compatible) {
             auto disk = ckpt_disk_.best_prefix(full_prompt_ids, std::max(live_hit, ck_hit),
-                                               prefill_checkpoint_alignment(), !sampling_.tool_guard);
+                                               prefill_checkpoint_alignment(), !sampling_.tool_guard && sampling_.legacy_greedy());
             if (disk) {
                 const size_t hit = disk->tokens.size();
                 const int32_t hint = disk->next_token_hint;

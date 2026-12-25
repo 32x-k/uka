@@ -1,3 +1,4 @@
+#include "uka/sampling_options.hpp"
 #include "uka/glimmer_server.hpp"
 
 #include "uka/glimmer_chat.hpp"
@@ -221,15 +222,8 @@ struct ChatRequest {
     GlimmerChatOptions chat;
     int64_t max_new = 256;
     bool stream = false;
+    bool include_usage = false;
 };
-
-int reasoning_strength(std::string_view effort) {
-    if (effort == "low") return 8;
-    if (effort == "medium") return 32;
-    if (effort == "high") return 256;
-    if (effort == "xhigh" || effort.empty()) return 512;
-    return -1;
-}
 
 bool parse_tool_defs(const JsonValue* tools, const JsonValue* tool_choice,
                      std::vector<GlimmerToolDef>& out, std::string& error) {
@@ -329,6 +323,7 @@ bool parse_chat_request(const JsonValue& root, ChatRequest& out, std::string& er
     }
     out.max_new = max_new;
     bool_member(&root, "stream", out.stream);
+    if (auto opts = root.find("stream_options")) bool_member(opts, "include_usage", out.include_usage);
 
     const JsonValue* stop = root.find("stop");
     if (stop != nullptr) {
@@ -341,21 +336,26 @@ bool parse_chat_request(const JsonValue& root, ChatRequest& out, std::string& er
         }
     }
 
-    std::string effort = "xhigh";
-    string_member(&root, "reasoning_effort", effort);
-    const JsonValue* kwargs = root.find("chat_template_kwargs");
-    if (kwargs != nullptr) {
-        std::string nested;
-        if (string_member(kwargs, "reasoning_effort", nested)) effort = nested;
+    if (auto kwargs = root.find("chat_template_kwargs"))
         string_member(kwargs, "current_date", out.chat.current_date);
+    // Keep the strict Glimmer JSON reader for the message payload. Only copy
+    // the three controls and template kwargs into the common request view.
+    JsonVal controls;
+    controls.type = JsonVal::Object;
+    for (const auto& [key, value] : root.object) {
+        if (key != "reasoning_effort" && key != "enable_thinking" &&
+            key != "preserve_thinking" && key != "chat_template_kwargs") continue;
+        auto text = glimmer_json_dump(value);
+        JsonParser parser{text.data(), text.data()+text.size()};
+        controls.obj_keys.push_back(key);
+        if (!parser.parse_value(controls.obj_vals.emplace_back())) {
+            error = "invalid reasoning controls";
+            return false;
+        }
     }
-    const int strength = reasoning_strength(effort);
-    if (strength < 0) {
-        error = "reasoning_effort must be low, medium, high or xhigh";
-        return false;
-    }
-    out.chat.reasoning_strength = strength;
-    return true;
+    reasoning::Options request;
+    return reasoning::parse(controls, request, error) &&
+           glimmer_prepare(out.messages, request, out.chat, error);
 }
 
 std::string error_json(std::string_view message) {
@@ -421,7 +421,8 @@ public:
     }
 
     // `length_limited` means max_new was reached without a stop token.
-    void finish(bool length_limited) {
+    void finish(bool length_limited, std::string usage) {
+        usage_ = std::move(usage);
         if (!ok_) return;
         if (!finished_) process(true);
         const GlimmerAssistantOutput parsed = glimmer_parse_assistant(raw_);
@@ -462,7 +463,9 @@ private:
                             delta + ",\"finish_reason\":";
         if (finish_reason == nullptr) chunk += "null";
         else chunk += glimmer_json_escape(finish_reason);
-        chunk += "}]}\n\n";
+        chunk += "}]";
+        if (finish_reason && !usage_.empty()) chunk += ",\"usage\":" + usage_;
+        chunk += "}\n\n";
         send_raw(chunk);
     }
 
@@ -484,6 +487,13 @@ private:
     void flush_visible(bool final) {
         if (!ok_ || stop_hit_) return;
         size_t limit = visible_.size();
+        if (mode_ == Mode::kReasoning) {
+            auto chunk = visible_.substr(emitted_);
+            chunk.resize(valid_utf8_prefix(chunk));
+            emit_text(chunk, true);
+            emitted_ += chunk.size();
+            return;
+        }
         if (!final && max_stop_ > 1) {
             // Hold back enough bytes that a stop sequence spanning two chunks
             // is still detected before any of it is sent.
@@ -573,7 +583,7 @@ private:
                     cursor_ = raw_.size();
                     return;
                 }
-                const size_t length = terminator_length(cursor_);
+                const size_t length = terminator_length(term);
                 cursor_ = term + length;
                 header_done_ = false;
                 mode_ = Mode::kContent;
@@ -591,7 +601,10 @@ private:
                 return;
             }
             append_visible(raw_.substr(cursor_, term - cursor_));
-            const size_t length = terminator_length(cursor_);
+            flush_visible(true);
+            visible_.clear();
+            emitted_ = 0;
+            const size_t length = terminator_length(term);
             const std::string_view token(raw_.data() + term, length);
             cursor_ = term + length;
             header_done_ = false;
@@ -637,6 +650,7 @@ private:
     std::vector<std::string> stops_;
     size_t max_stop_ = 0;
     std::string raw_;
+    std::string usage_;
     size_t cursor_ = 0;
     bool header_done_ = false;
     Mode mode_ = Mode::kContent;
@@ -701,14 +715,20 @@ bool prefill_plain(Server& server, std::span<const int32_t> prompt, std::vector<
     return true;
 }
 
-bool generate_plain(Server& server, std::span<const int32_t> prompt, int64_t max_new,
+bool generate_plain(Server& server, const SamplingParams& params, std::span<const int32_t> prompt, int64_t max_new,
                     const std::function<void(int32_t)>& on_token,
                     std::vector<int32_t>& generated, bool& stopped, std::string& error) {
     std::vector<float> logits(static_cast<size_t>(server.config.vocab), 0.0f);
     if (!prefill_plain(server, prompt, logits, error)) return false;
-    int32_t next = argmax(logits.data(), server.config.vocab);
+    sampling::Sampler sampler;
+    sampler.reset(params, prompt);
+    auto pick = [&] {
+        return sampler.active() ? sampler.next(logits) : argmax(logits.data(), server.config.vocab);
+    };
+    int32_t next = pick();
     int64_t position = static_cast<int64_t>(prompt.size());
     for (int64_t step = 0; step < max_new; ++step) {
+        if (next < 0) { error = "no eligible token"; return false; }
         generated.push_back(next);
         if (on_token) on_token(next);
         if (is_eos(next)) {
@@ -721,7 +741,7 @@ bool generate_plain(Server& server, std::span<const int32_t> prompt, int64_t max
         server.hcp_adapter.observe({hcp::specialize::PlanPhase::Decode, 1,
                                     static_cast<uint32_t>(position + 1)});
         ++position;
-        next = argmax(logits.data(), server.config.vocab);
+        next = pick();
     }
     return true;
 }
@@ -796,6 +816,21 @@ bool run_request(Server& server, int fd, const HttpRequest& request) {
         send_json(fd, 400, "Bad Request", error_json("request body must be an object"));
         return false;
     }
+    SamplingParams params = server.options.sampling;
+    JsonVal fields;
+    fields.type = JsonVal::Object;
+    for (const auto& [key, value] : root.object) {
+        fields.obj_keys.push_back(key);
+        auto& field = fields.obj_vals.emplace_back();
+        if (value.is_number()) {
+            field.type = JsonVal::Number;
+            field.nval = value.number;
+        }
+    }
+    if (!sampling::read_json(fields, params)) {
+        send_json(fd, 400, "Bad Request", error_json("invalid sampling parameters"));
+        return false;
+    }
     ChatRequest parsed;
     if (!parse_chat_request(root, parsed, error)) {
         send_json(fd, 400, "Bad Request", error_json(error));
@@ -836,10 +871,10 @@ bool run_request(Server& server, int fd, const HttpRequest& request) {
     }
 
     bool ok = false;
-    if (server.have_drafter && (server.options.adaptive_draft || server.options.draft_width > 0)) {
+    if (params.plain_argmax() && server.have_drafter && (server.options.adaptive_draft || server.options.draft_width > 0)) {
         ok = generate_speculative(server, prompt, max_new, on_token, generated, stopped, error);
     } else {
-        ok = generate_plain(server, prompt, max_new, on_token, generated, stopped, error);
+        ok = generate_plain(server, params, prompt, max_new, on_token, generated, stopped, error);
     }
     if (!ok) {
         if (parsed.stream) {
@@ -850,23 +885,21 @@ bool run_request(Server& server, int fd, const HttpRequest& request) {
         return false;
     }
 
+    // Exclude the terminal control ID consistently with Nano and Qwen.
+    const size_t completion_tokens = generated.size() -
+        size_t(!generated.empty() && is_eos(generated.back()));
     if (parsed.stream) {
-        writer.finish(!stopped && static_cast<int64_t>(generated.size()) >= max_new);
+        writer.finish(!stopped && static_cast<int64_t>(generated.size()) >= max_new,
+                      parsed.include_usage ? reasoning::usage(prompt.size(), completion_tokens) : "");
         return writer.ok();
     }
 
     const std::string raw = server.tokenizer.decode(generated, false);
     const GlimmerAssistantOutput output = glimmer_parse_assistant(raw);
     std::string content = output.content;
-    bool stop_hit = false;
-    for (const std::string& stop : parsed.stop) {
-        if (stop.empty()) continue;
-        const size_t at = content.find(stop);
-        if (at != std::string::npos) {
-            content.resize(at);
-            stop_hit = true;
-        }
-    }
+    const auto boundary = reasoning::stop_boundary(content, 0, parsed.stop);
+    const bool stop_hit = boundary.stopped;
+    if (stop_hit) content.resize(boundary.visible);
     const bool length_limited =
         !stopped && static_cast<int64_t>(generated.size()) >= max_new && !stop_hit;
     const char* finish_reason = !output.tool_calls.empty()
@@ -888,10 +921,7 @@ bool run_request(Server& server, int fd, const HttpRequest& request) {
                        ",\"model\":" + glimmer_json_escape(server.options.model_id) +
                        ",\"choices\":[{\"index\":0,\"message\":" + message +
                        ",\"finish_reason\":" + glimmer_json_escape(finish_reason) +
-                       "}],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt.size()) +
-                       ",\"completion_tokens\":" + std::to_string(generated.size()) +
-                       ",\"total_tokens\":" +
-                       std::to_string(prompt.size() + generated.size()) + "}}";
+                       "}],\"usage\":" + reasoning::usage(prompt.size(), completion_tokens) + "}";
     return send_json(fd, 200, "OK", body);
 }
 
@@ -906,7 +936,7 @@ bool handle_client(Server& server, int fd) {
         std::string body = "{\"object\":\"list\",\"data\":[{\"id\":" +
                            glimmer_json_escape(server.options.model_id) +
                            ",\"object\":\"model\",\"created\":" + std::to_string(created) +
-                           ",\"owned_by\":\"local\"}]}";
+                           ",\"owned_by\":\"local\"," + reasoning::metadata(reasoning::glimmer) + "}]}";
         return send_json(fd, 200, "OK", body);
     }
     if (request.method == "GET" && (request.path == "/health" || request.path == "/v1/health")) {

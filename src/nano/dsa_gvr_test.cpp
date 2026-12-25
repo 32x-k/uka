@@ -185,7 +185,16 @@ static void execution_tests() {
   for (auto v : {mode, g, s, f})
     unsetenv(v);
   check(!window_size(16, execution_config()), "default");
+  setenv(mode, "auto", 1);
+  check(!window_size(16, execution_config(gvr_start - 1)), "short allocation");
+  auto automatic = execution_config(131072);
+  check(!window_size(16, automatic) && automatic.reuse_attention() &&
+            !automatic.use_gvr(gvr_start - 1) &&
+            automatic.use_gvr(gvr_start), "GVR crossover");
+  setenv(g, "0", 1);
+  check(!execution_config(131072).use_gvr(131072), "force choose");
   setenv(g, "1", 1);
+  check(execution_config(131072).use_gvr(4096), "force GVR");
   auto cfg = execution_config();
   check(cfg.gvr && !cfg.stream && !cfg.fp8_fusion, "gvr alone");
   check(window_size(16, cfg) == 1311232, "two padded counters");

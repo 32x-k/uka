@@ -1,4 +1,5 @@
 #pragma once
+#include "uka/sampling_options.hpp"
 #include "tekken.hpp"
 #include "uka/server_format.hpp"
 #include <arpa/inet.h>
@@ -113,13 +114,30 @@ inline string quote(const string &s) {
 }
 struct Request {
   Json root;
+  uka::SamplingParams sampling;
   std::vector<int> ids{Tekken::bos};
   int count;
   bool stream;
+  bool include_usage = false;
+  std::vector<string> stops;
   string model;
-  Request(const Tekken &t, const string &body, int limit)
-      : root(document(body)) {
+  Request(const Tekken &t, const string &body, int limit,
+          uka::SamplingParams defaults = {})
+      : root(document(body)), sampling(defaults) {
+    require(uka::sampling::read_json(root, sampling));
     stream = root.get("stream") && flag(root, "stream");
+    if (auto opts = root.get("stream_options"); opts && opts->get("include_usage"))
+      include_usage = flag(*opts, "include_usage");
+    if (auto stop = root.get("stop"); stop && stop->type != Json::Null) {
+      if (stop->type == Json::String) stops.push_back(stop->sval);
+      else {
+        require(stop->type == Json::Array);
+        for (const auto &item : stop->arr) {
+          require(item.type == Json::String);
+          stops.push_back(item.sval);
+        }
+      }
+    }
     model = root.get("model") ? str(root, "model") : "mistral-5-nano";
     auto text = [&](const string &s) {
       auto part = t.encode(s);
@@ -132,22 +150,35 @@ struct Request {
     };
     auto &messages = field(root, "messages", Json::Array).arr;
     require(!messages.empty());
-    bool tools = false;
+    uka::reasoning::Options options;
+    string error;
+    require(uka::reasoning::parse(root, options, error));
+    bool first_user = true;
     for (auto &m : messages) {
       auto role = str(m, "role");
       if (role == "system")
         section(17, str(m, "content"));
       else if (role == "user") {
-        if (!tools && root.get("tools")) {
+        if (first_user && root.get("tools")) {
           auto &list = field(root, "tools", Json::Array);
-          for (auto &tool : list.arr)
-            require(str(tool, "type") == "function" &&
-                    !str(field(tool, "function"), "name").empty());
-          section(5, uka::json_canonical(list));
-          tools = true;
+          string schemas;
+          for (auto &tool : list.arr) {
+            auto &fn = field(tool, "function");
+            require(str(tool, "type") == "function" && !str(fn, "name").empty());
+            if (!schemas.empty()) schemas += ", ";
+            schemas += "{\"type\": \"function\", \"function\": {\"name\": " +
+                       quote(str(fn, "name")) + ", \"description\": " +
+                       quote(fn.get("description") ? str(fn, "description") : "") +
+                       ", \"parameters\": " + uka::json_template_python(field(fn, "parameters")) + "}}";
+          }
+          if (!schemas.empty()) section(5, "[" + schemas + "]");
         }
+        if (first_user) t.settings(ids, options);
+        first_user = false;
         section(3, str(m, "content"));
       } else if (role == "assistant") {
+        auto thought = uka::reasoning::history(m);
+        if (!thought.empty()) section(34, thought);
         if (auto c = m.get("content"); c && c->type == Json::String)
           text(c->sval);
         if (m.get("tool_calls")) {
@@ -156,21 +187,19 @@ struct Request {
             ids.push_back(9);
             text(str(fn, "name"));
             ids.push_back(32);
-            text(uka::json_canonical(document(str(fn, "arguments"))));
+            auto args = fn.get("arguments");
+            require(args && (args->type == Json::Object || args->type == Json::String));
+            text(uka::json_template_python(args->type == Json::String ? document(args->sval) : *args));
           }
         }
         ids.push_back(Tekken::eos);
       } else if (role == "tool") {
-        ids.push_back(7);
-        ids.push_back(33);
-        text(str(m, "tool_call_id"));
-        ids.push_back(19);
-        text(str(m, "content"));
-        ids.push_back(8);
+        require(!str(m, "tool_call_id").empty());
+        section(7, str(m, "content"));
       } else
         require(false);
     }
-    require(ids.size() <= size_t(limit));
+    require(!first_user && ids.size() <= size_t(limit));
     auto available = limit - ids.size() + 1;
     auto n = root.get("max_completion_tokens")
                  ? number(root, "max_completion_tokens")
@@ -203,7 +232,7 @@ inline string tool_markup(const string &raw) {
 template <class Engine>
 void plain_token(Engine &engine, std::vector<int> &out, int remaining) {
   if constexpr (requires(Engine &e) { e.plain_step(out, remaining, false); }) {
-    if (engine.auto_depth) {
+    if (engine.auto_depth && !engine.sampler.active()) {
       engine.plain_step(out, remaining, false);
       return;
     }
@@ -221,7 +250,7 @@ void step_tokens(Engine &engine, std::vector<int> &out, int remaining) {
   // opted in: a fixed depth on a model without MTP would verify rows against
   // weights that were never loaded, so the served default stays Plain.
   if constexpr (requires(Engine &e) { e.next_depth(0); e.mtp; e.auto_depth; }) {
-    if (engine.mtp && engine.auto_depth) {
+    if (engine.mtp && engine.auto_depth && !engine.sampler.active()) {
       const int d = engine.next_depth(remaining);
       if (d > 0) {
         engine.verify(out, false, remaining);
@@ -239,11 +268,15 @@ void complete(int fd, const Request &r, const Tekken &t, Engine &engine) {
                   "\",\"created\":" + std::to_string(std::time(nullptr)) +
                   ",\"model\":" + quote(r.model) +
                   ",\"object\":\"chat.completion";
+  int used = 0;
   auto delta = [&](string fields, string reason = "null") {
+    string usage;
+    if (r.include_usage && reason != "null")
+      usage = ",\"usage\":" + uka::reasoning::usage(r.ids.size(), used);
     return send_str(fd, "data: " + prefix +
                             ".chunk\",\"choices\":[{\"index\":0,\"delta\":{" +
                             fields + "},\"finish_reason\":" + reason +
-                            "}]}\n\n");
+                            "}]" + usage + "}\n\n");
   };
   if (r.stream &&
       (!send_str(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; "
@@ -252,12 +285,13 @@ void complete(int fd, const Request &r, const Tekken &t, Engine &engine) {
        !delta("\"role\":\"assistant\"")))
     return;
   engine.reset();
+  engine.sampler.reset(r.sampling, r.ids);
   // The depth policy is armed per request, so a decision taken for an earlier
   // request cannot leak into this one: a new prompt is a new measurement
   // context, and the tokens an answer commits at a given depth depend on that
   // answer's acceptance, not on the previous one's.
   if constexpr (requires(Engine &e) { e.arm_depth(0); })
-    if (engine.auto_depth)
+    if (engine.auto_depth && !engine.sampler.active())
       engine.arm_depth(r.count - 1);
   // The request's tokens live here, in commit order: a Plain step appends one,
   // an MTP round appends the prefix it committed. The loop below turns them
@@ -267,8 +301,13 @@ void complete(int fd, const Request &r, const Tekken &t, Engine &engine) {
   size_t next = 0;
   uka::ChatMarkupParser parser(r.root.get("tools"));
   string content, reasoning, calls, pending, raw;
-  bool tool = false;
-  int used = 0;
+  bool tool = false, stop_hit = false;
+  auto flush = [&](size_t limit, std::vector<uka::ChatOutputEvent> &events) {
+    auto chunk = pending.substr(0, limit);
+    chunk.resize(uka::utf8_complete_prefix_len(chunk));
+    parser.feed(chunk, events);
+    pending.erase(0, chunk.size());
+  };
   for (; !stopping;) {
     // Run another step only once every committed token has been emitted. The
     // step is given the budget that is left, so a round cannot run past the
@@ -285,6 +324,7 @@ void complete(int fd, const Request &r, const Tekken &t, Engine &engine) {
     const bool done = !have || id == Tekken::eos;
     std::vector<uka::ChatOutputEvent> events;
     if (done) {
+      if (!pending.empty()) flush(pending.size(), events);
       if (tool)
         parser.feed(tool_markup(raw), events);
       raw.clear();
@@ -296,6 +336,7 @@ void complete(int fd, const Request &r, const Tekken &t, Engine &engine) {
       ++next;
       ++used;
       if (id == 9) {
+        if (!pending.empty()) flush(pending.size(), events);
         if (tool)
           parser.feed(tool_markup(raw), events);
         raw.clear();
@@ -307,10 +348,14 @@ void complete(int fd, const Request &r, const Tekken &t, Engine &engine) {
         if (tool)
           raw += piece;
         else {
+          const auto previous = pending.size();
           pending += piece;
-          auto n = uka::utf8_complete_prefix_len(pending);
-          parser.feed(pending.substr(0, n), events);
-          pending.erase(0, n);
+          const auto boundary = uka::reasoning::stop_boundary(pending, previous, r.stops);
+          flush(boundary.visible, events);
+          if (boundary.stopped) {
+            stop_hit = true;
+            parser.finish(events);
+          }
         }
       }
     }
@@ -335,7 +380,7 @@ void complete(int fd, const Request &r, const Tekken &t, Engine &engine) {
       if (r.stream && !delta(field))
         return;
     }
-    if (done)
+    if (done || stop_hit)
       break;
   }
   if (stopping)
@@ -345,7 +390,7 @@ void complete(int fd, const Request &r, const Tekken &t, Engine &engine) {
   // and the decision it took for them. A request that ran Plain all the way
   // reports zero rounds, which is the honest answer for a short answer.
   if constexpr (requires(Engine &e) { e.rounds; e.plain; e.chosen_depth(); }) {
-    if (engine.mtp && engine.auto_depth)
+    if (engine.mtp && engine.auto_depth && !engine.sampler.active())
       std::cerr << "mtp tokens=" << used << " rounds=" << engine.rounds
                 << " plain_steps=" << engine.plain << " accepted="
                 << engine.accepted << "/" << engine.proposed
@@ -353,7 +398,7 @@ void complete(int fd, const Request &r, const Tekken &t, Engine &engine) {
                 << engine.depth_status() << std::endl;
   }
   auto finish = quote(!calls.empty()    ? "tool_calls"
-                      : used == r.count ? "length"
+                      : !stop_hit && used == r.count ? "length"
                                         : "stop");
   if (r.stream) {
     if (delta("", finish))
@@ -368,9 +413,7 @@ void complete(int fd, const Request &r, const Tekken &t, Engine &engine) {
         fd, 200, "OK",
         prefix + "\",\"choices\":[{\"index\":0,\"message\":{" + msg +
             "},\"finish_reason\":" + finish +
-            "}],\"usage\":{\"prompt_tokens\":" + std::to_string(r.ids.size()) +
-            ",\"completion_tokens\":" + std::to_string(used) +
-            ",\"total_tokens\":" + std::to_string(r.ids.size() + used) + "}}");
+            "}],\"usage\":" + uka::reasoning::usage(r.ids.size(), used) + "}");
   }
 }
 
@@ -381,7 +424,8 @@ struct Socket {
       close(fd);
   }
 };
-template <class Engine> int serve(Engine &engine, const Tekken &t, int port) {
+template <class Engine> int serve(Engine &engine, const Tekken &t, int port,
+                                 uka::SamplingParams defaults = {}) {
   struct sigaction sa{};
   sa.sa_handler = interrupt;
   sigemptyset(&sa.sa_mask);
@@ -417,7 +461,8 @@ template <class Engine> int serve(Engine &engine, const Tekken &t, int port) {
     if (req.method == "GET" && req.path == "/v1/models") {
       send_http_json(client.fd, 200, "OK",
                      R"({"object":"list","data":[{"id":"mistral-5-nano",)"
-                     R"("object":"model","owned_by":"local"}]})");
+                     R"("object":"model","owned_by":"local",)" +
+                     uka::reasoning::metadata(uka::reasoning::nano) + "}]}");
       continue;
     }
     if (req.method != "POST" || req.path != "/v1/chat/completions") {
@@ -427,7 +472,7 @@ template <class Engine> int serve(Engine &engine, const Tekken &t, int port) {
     }
     std::unique_ptr<Request> request;
     try {
-      request = std::make_unique<Request>(t, req.body, engine.limit);
+      request = std::make_unique<Request>(t, req.body, engine.limit, defaults);
     } catch (const std::invalid_argument &) {
       send_http_json(
           client.fd, 400, "Bad Request",

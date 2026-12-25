@@ -1474,6 +1474,7 @@ bool UkaEngine::forward_token_impl(int32_t token_id, int32_t& next_token, std::s
     }
     if (!lm_head_record_fused_ && use_host_sampling()) {
         next_token = sample_from_logits(d_logits_, static_cast<int>(tok_.vocab_size()), ps);
+        if (next_token < 0) { err = "sampling failed or no eligible token"; return false; }
     } else {
         next_token = *s_next_tok_;
     }

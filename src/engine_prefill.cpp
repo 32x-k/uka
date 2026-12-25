@@ -1006,6 +1006,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
             }
             if (!lm_head_record_fused_ && use_host_sampling()) {
                 next_token = sample_from_logits(d_logits_, static_cast<int>(tok_.vocab_size()), ps);
+                if (next_token < 0) { err = "sampling failed or no eligible token"; return false; }
             } else {
                 next_token = *s_next_tok_;
             }
@@ -2426,6 +2427,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             }
             if (!lm_head_record_fused_ && use_host_sampling()) {
                 next_token = sample_from_logits(d_logits_, static_cast<int>(tok_.vocab_size()), ps);
+                if (next_token < 0) { err = "sampling failed or no eligible token"; return false; }
             } else {
                 next_token = *s_next_tok_;
             }

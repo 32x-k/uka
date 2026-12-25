@@ -996,6 +996,7 @@ bool UkaEngine::prefill_mix(const std::vector<int32_t>& tokens, int32_t& next, s
     }
     next = use_host_sampling() ? sample_from_logits(d_logits_, int(tok_.vocab_size()), rt_.primary_stream())
                                : *s_next_tok_;
+    if (next < 0) { err = "sampling failed or no eligible token"; return false; }
     return true;
 }
 

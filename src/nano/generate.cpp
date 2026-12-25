@@ -15,6 +15,30 @@
 #include <sys/stat.h>
 #include <vector>
 
+#ifdef UKA_NANO_ACCESS
+// Closed list of flat kernels. Each character describes one explicit argument:
+// r = read, w = write, m = read/modify/write, - = scalar. Never infer absence
+// of indirect accesses from the HSACO pointer annotations alone.
+std::string_view nano_kernel_access(const void *function) {
+  if (function == reinterpret_cast<const void *>(&nano::wide_read))
+    return "rrrm-";
+  if (function == reinterpret_cast<const void *>(&nano::wide_write))
+    return "mrrr-";
+  if (function == reinterpret_cast<const void *>(&nano::wide_init))
+    return "wr-";
+  if (function == reinterpret_cast<const void *>(&nano::rms_norm) ||
+      function == reinterpret_cast<const void *>(&nano::add_inplace))
+    return "mr-";
+  if (function == reinterpret_cast<const void *>(&nano::add2_inplace))
+    return "mrr-";
+  if (function == reinterpret_cast<const void *>(&nano::argmax_part))
+    return "r--ww";
+  if (function == reinterpret_cast<const void *>(&nano::argmax_final))
+    return "rr-w";
+  return {};
+}
+#endif
+
 #ifdef UKA_NATIVE_PROCESS
 // The native backend's perf dump covers the whole process unless the runner
 // marks where the decode starts, and a whole-process dump cannot separate a
@@ -24,6 +48,7 @@ extern "C" void uka_native_perf_dump(int generated_tokens);
 #endif
 
 struct Model : PrefillDevice {
+  uka::sampling::Sampler sampler;
   std::string pattern;
   std::array<Conv4, 32> history;
   std::array<Vec, 32> filters;
@@ -386,10 +411,11 @@ struct Model : PrefillDevice {
     return gemv(base + "wo", std::move(y));
   }
   template <int M>
-  Vec attention_chunk(const std::string &base, const Vec &x, int layer) {
+  Vec attention_chunk(const std::string &base, const Vec &x, int layer,
+                      bool prefill) {
     if (limit > dsa::top) {
       if constexpr (M <= chunk)
-        return sparse.attend<M>(*this, base, x, layer, position, limit);
+        return sparse.attend<M>(*this, base, x, layer, position, limit, prefill);
       else {
         // Bound the selected KV workspace independently of the GEMM batch.
         Vec result;
@@ -397,7 +423,7 @@ struct Model : PrefillDevice {
         for (int m = 0; m < M; m += chunk) {
           Vec part(x.begin() + m * D, x.begin() + (m + chunk) * D);
           auto y = sparse.attend<chunk>(*this, base, part, layer, position + m,
-                                        limit);
+                                        limit, prefill);
           result.insert(result.end(), y.begin(), y.end());
         }
         return result;
@@ -557,7 +583,7 @@ struct Model : PrefillDevice {
           y = gdp<M, batch>(part + ".", x, g++);
       } else if (kind == '*') {
         if constexpr (batch || M == 4)
-          y = attention_chunk<M>(part + ".", x, a);
+          y = attention_chunk<M>(part + ".", x, a, batch);
         else
           for (int m = 0; m < M; m++) {
             auto v = attention(part + ".", slice(x, m), a, position + m);
@@ -630,8 +656,10 @@ struct Model : PrefillDevice {
             normalized(wide.back(), triple("wide_residual_readout.read_logit"),
                        vectors.at("norm.weight"));
         auto scores = gemv("output", std::move(h));
-        result.back() =
-            std::max_element(scores.begin(), scores.end()) - scores.begin();
+        result.back() = sampler.active()
+                            ? sampler.next(scores)
+                            : int(std::max_element(scores.begin(), scores.end()) - scores.begin());
+        require(result.back() >= 0);
       }
       return result;
     }
@@ -648,6 +676,13 @@ struct Model : PrefillDevice {
         all.insert(all.end(), h.begin(), h.end());
     }
     if (logits) {
+      if (sampler.active()) {
+        require(M == 1);
+        auto scores = gemv("output", std::move(all));
+        result.back() = sampler.next(scores);
+        require(result.back() >= 0);
+        return result;
+      }
       auto best = head_argmax<M>(all);
       std::copy_n(best.begin(), M, result.begin());
     }
@@ -857,7 +892,9 @@ static int exl3_generate(const std::string &dir, int count,
                          const std::string &profile,
                          const std::string &record,
                          const std::string &dump, EngramSidecar *engram,
-                         hcp::Mode hcp_mode, int mtp_depth) {
+                         hcp::Mode hcp_mode, int mtp_depth,
+                         const uka::reasoning::Options &options,
+                         const uka::SamplingParams &sampling) {
   auto start = Clock::now();
   Exl3Checkpoint ck(dir);
   ExpertHits hits;
@@ -911,7 +948,7 @@ static int exl3_generate(const std::string &dir, int count,
     std::string prompt = raw;
     if (prompt == "-")
       prompt.assign(std::istreambuf_iterator<char>(std::cin), {});
-    auto ids = t.chat(prompt);
+    auto ids = t.cli_chat(prompt, options);
     require(ids.size() + count - 1 <= size_t(limit));
     std::cout << "prompt_tokens=" << ids.size() << std::endl;
     std::cout << "prompt=" << raw << " ids=";
@@ -939,6 +976,7 @@ static int exl3_generate(const std::string &dir, int count,
     }
     for (int run = 0; run <= repeat; run++) {
       model.reset();
+      model.sampler.reset(sampling, ids);
       auto begin = Clock::now();
 #ifdef UKA_NATIVE_PROCESS
       const bool prefill_profile =
@@ -1139,10 +1177,20 @@ int main(int argc, char **argv) try {
   // keeps the host path unless dispatch wins by a sign-test margin.
   hcp::Mode hcp_mode = hcp::nano_default;
   bool hcp_cli = false;
+  uka::reasoning::Options options;
+  uka::SamplingParams sampling;
   int dest = serving ? 3 : 2;
   for (int i = dest; i < argc; i++) {
     std::string option = argv[i];
-    if (option == "--max-seq") {
+    const auto name = option.substr(0, option.find('='));
+    if (uka::sampling::option(name)) {
+      const bool pair = name == option;
+      require(!pair || ++i < argc);
+      require(uka::sampling::set_option(sampling, name, pair ? argv[i] : option.substr(name.size() + 1)));
+    } else if (option == "--reasoning-effort") {
+      require(!serving && ++i < argc && !options.effort);
+      options.effort = argv[i];
+    } else if (option == "--max-seq") {
       require(++i < argc);
       size_t used;
       limit = std::stoi(argv[i], &used);
@@ -1207,7 +1255,7 @@ int main(int argc, char **argv) try {
                 << " hcp=" << model.hcp_status()
                 << " peak_GiB=" << double(model.gpu[0].peak) / GiB << std::endl;
       require(model.gpu[0].peak <= 31 * GiB);
-      return http::serve(model, t, port);
+      return http::serve(model, t, port, sampling);
     }
     // The MXFP4 engine has no draft layer, so the policy cannot be served
     // there. Say so by name instead of silently ignoring the flag.
@@ -1221,7 +1269,7 @@ int main(int argc, char **argv) try {
     std::cout << "max_seq=" << limit << " hot=" << model.hot
               << " peak_GiB=" << double(model.gpu[0].peak) / GiB << std::endl;
     require(model.gpu[0].peak <= 31 * GiB);
-    return http::serve(model, t, port);
+    return http::serve(model, t, port, sampling);
   }
   require(argc >= 4);
   int count = std::stoi(argv[2]);
@@ -1315,6 +1363,10 @@ int main(int argc, char **argv) try {
     --argc;
   }
   require(count > 0 && count <= limit && argc > 3);
+  if (!sampling.plain_argmax()) {
+    mtp = auto_mtp = false;
+    mtp_depth = 3;
+  }
   require(engram_path.empty() || !mtp);
   if (!hcp_cli)
     if (const char *e = std::getenv("UKA_HCP")) {
@@ -1353,7 +1405,7 @@ int main(int argc, char **argv) try {
   if (detect_format(argv[1]) == Exl3Format::Exl3Int8) {
     return exl3_generate(argv[1], count, std::span<char *>(argv + 3, argc - 3),
                          repeat, mtp, auto_mtp, fixed, serial, limit, profile,
-                         record, dump, engram.get(), hcp_mode, mtp_depth);
+                         record, dump, engram.get(), hcp_mode, mtp_depth, options, sampling);
   }
   // The depth is a property of the EXL3 draft layer this path runs; the other
   // checkpoint format has one fixed shape, so asking for another is a mistake
@@ -1386,7 +1438,7 @@ int main(int argc, char **argv) try {
     std::string prompt = argv[i];
     if (prompt == "-")
       prompt.assign(std::istreambuf_iterator<char>(std::cin), {});
-    auto ids = t.chat(prompt);
+    auto ids = t.cli_chat(prompt, options);
     require(ids.size() + count - 1 <= size_t(limit));
     std::cout << "prompt_tokens=" << ids.size() << std::endl;
     std::cout << "prompt=" << argv[i] << " ids=";
@@ -1396,6 +1448,7 @@ int main(int argc, char **argv) try {
     std::vector<int> first;
     for (int run = 0; run <= repeat; run++) {
       model.reset();
+      model.sampler.reset(sampling, ids);
       auto begin = Clock::now();
       int next = model.prefill_prompt(ids, serial);
       auto prefill = elapsed(begin);

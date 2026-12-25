@@ -602,10 +602,13 @@ NativeAllocation NativeDevice::allocate_shared_gtt(size_t bytes,
 }
 
 struct detail::FenceState {
+  const uint32_t owner;
+  const Producer engine;
   Memory control;
   explicit FenceState(const std::shared_ptr<DeviceImpl> &device,
-                      const std::shared_ptr<DeviceImpl> &peer = {})
-      : control(device, 4096, host_domain(*device), true, 0, peer) {
+                      const std::shared_ptr<DeviceImpl> &peer,
+                      Producer source = Producer::compute)
+      : owner(device->info.gpu), engine(source), control(device, 4096, host_domain(*device), true, 0, peer) {
     std::ranges::fill(control.cpu(), std::byte{0});
   }
 
@@ -902,6 +905,8 @@ struct NativeQueue::Impl {
     std::memset(probe_ib->cpu().data(), 0, probe_ib->size());
   }
   size_t acquire_cursor = 0, retire_cursor = 0, in_use_slots = 0;
+  detail::Dependencies dependencies;
+  detail::DependencyStats dependency_stats;
   bool batch_open = false;
   size_t batch_slot = 0, batch_count = 0, batch_kernarg_used = 0;
   uint64_t batch_stamp_index = SIZE_MAX;
@@ -1547,6 +1552,7 @@ struct NativeQueue::Impl {
   void append_batch(const KernelImage &kernel, std::span<const std::byte> arguments,
                     uint64_t entry_point, abi::Dimensions groups,
                     abi::Dimensions threads, uint32_t lds_bytes, uint64_t fence,
+                    std::span<const detail::Region> regions,
                     std::chrono::steady_clock::time_point deadline) {
     const auto pm4_traits =
         submission_pm4(device->info.arch, experiments.cache_mode);
@@ -1576,6 +1582,7 @@ struct NativeQueue::Impl {
       }
       if (!batch_open) {
         const size_t slot = acquire_slot(fence, deadline);
+        dependencies.reset();
         batch_open = true;
         batch_slot = slot;
         batch_end = reinterpret_cast<uint32_t *>(slots[slot].ib->va);
@@ -1609,7 +1616,13 @@ struct NativeQueue::Impl {
           kernel_stamp_address(kernel_index, kernel_field_start));
       batch_end = std::copy(stamp.begin(), stamp.end(), batch_end);
     }
-    if (ib_replay_enabled && ib_replays < ib_replay_cap) [[unlikely]] {
+    if (experiments.dependencies) {
+      const auto boundary = kernel_ts ? detail::Boundary{} :
+          dependencies.next(device->info.gpu, queue->id, regions);
+      batch_end = abi::append_dispatch(batch_end, pm4_traits, dispatch_spec,
+                                       boundary.acquire, boundary.flush);
+      dependency_stats.record(boundary);
+    } else if (ib_replay_enabled && ib_replays < ib_replay_cap) [[unlikely]] {
       const uint64_t key = ib_key(entry_point, kernarg_va, kernel.rsrc1,
                                   kernel.rsrc2, kernel.rsrc3, lds_bytes, groups,
                                   threads);
@@ -1658,7 +1671,8 @@ struct NativeQueue::Impl {
                          std::chrono::milliseconds timeout,
                          bool packed_buffer_args_only,
                          const std::shared_ptr<detail::FenceState> &dependency = {},
-                         uint32_t wait_value = 0, uint32_t dynamic_lds = 0) {
+                         uint32_t wait_value = 0, uint32_t dynamic_lds = 0,
+                         std::span<const detail::Region> regions = {}) {
     if (kernel.lds_bytes > 65536 || dynamic_lds > 65536 - kernel.lds_bytes)
       throw std::invalid_argument("unsupported native LDS size");
     const uint32_t lds_bytes = kernel.lds_bytes + dynamic_lds;
@@ -1694,7 +1708,7 @@ struct NativeQueue::Impl {
     const auto pm4_traits =
         submission_pm4(device->info.arch, experiments.cache_mode);
     if (batching_enabled && !dependency && !uses_dispatch_ptr) {
-      append_batch(kernel, arguments, entry_point, groups, threads, lds_bytes, fence, deadline);
+      append_batch(kernel, arguments, entry_point, groups, threads, lds_bytes, fence, regions, deadline);
       if (batch_count == 1 && in_use_slots == 1)
         flush_batch(deadline);
       next_fence = fence;
@@ -1791,6 +1805,10 @@ struct NativeQueue::Impl {
               dependency != nullptr);
       published = true;
       kernel_stamp_commit(kernel_index, fence, kernel.name);
+      if (experiments.dependencies)
+        dependency_stats.record(dependency
+            ? detail::fence_boundary(dependency->owner, device->info.gpu, dependency->engine)
+            : detail::Boundary{});
       next_fence = fence;
       return fence;
     } catch (...) {
@@ -1972,7 +1990,8 @@ struct NativeQueue::Impl {
             .gpu_stamp_entries = stamp_entries,
             .gpu_stamp_written = stamp_write,
             .gpu_stamp_read = stamp_read,
-            .gpu_stamp_skipped = gpu_stamp_skipped};
+            .gpu_stamp_skipped = gpu_stamp_skipped,
+            .dependencies = dependency_stats};
   }
 };
 
@@ -2004,14 +2023,18 @@ uint64_t NativeQueue::submit(const KernelImage &kernel,
   return impl->submit_kernel(kernel, std::as_bytes(arguments), groups, threads,
                              timeout, true);
 }
+bool NativeQueue::tracks_dependencies() const {
+  return impl->experiments.dependencies;
+}
 uint64_t NativeQueue::submit_bytes(const KernelImage &kernel,
                                    std::span<const std::byte> arguments,
                                    std::array<uint32_t, 3> groups,
                                    std::array<uint32_t, 3> threads,
                                    std::chrono::milliseconds timeout,
-                                   uint32_t dynamic_lds) {
+                                   uint32_t dynamic_lds,
+                                   std::span<const detail::Region> regions) {
   return impl->submit_kernel(kernel, arguments, groups, threads, timeout, false,
-                             {}, 0, dynamic_lds);
+                             {}, 0, dynamic_lds, regions);
 }
 NativeFence NativeQueue::published_fence(uint64_t fence) {
   impl->flush_batch(std::chrono::steady_clock::now() + std::chrono::milliseconds(5000));
@@ -2322,7 +2345,7 @@ struct NativeSdmaQueue::Impl {
       throw std::invalid_argument("unsupported SDMA ring geometry");
     ring = std::make_unique<Memory>(device, capacity * 4u,
                                     host_domain(*device), true, 0);
-    timeline = std::make_shared<detail::FenceState>(device, peer);
+    timeline = std::make_shared<detail::FenceState>(device, peer, detail::Producer::sdma);
     kfd_ioctl_create_queue_args args{};
     args.gpu_id = device->info.gpu;
     args.ring_base_address = ring->va;

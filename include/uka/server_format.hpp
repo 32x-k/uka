@@ -41,6 +41,7 @@ struct PromptRenderPart {
     // of an `<|im_start|>assistant\n` header. The next turn re-renders it
     // unchanged and only diverges in the historical assistant content.
     bool branch_point = false;
+    bool ordinary = false;
 };
 
 inline std::string chat_role(const JsonVal& message) {
@@ -669,6 +670,8 @@ class ChatMarkupParser {
 public:
     explicit ChatMarkupParser(const JsonVal* tools = nullptr) : tools_(tools) {}
 
+    void begin_reasoning() { mode_ = Mode::Think; }
+
     void set_tools(const JsonVal* tools) {
         tools_ = tools;
     }
@@ -1030,8 +1033,9 @@ struct ParsedChatOutput {
     std::vector<ParsedToolCall> tool_calls;
 };
 
-inline ParsedChatOutput parse_chat_output(const std::string& text, const JsonVal* tools = nullptr) {
+inline ParsedChatOutput parse_chat_output(const std::string& text, const JsonVal* tools = nullptr, bool prefilled = false) {
     ChatMarkupParser parser(tools);
+    if (prefilled) parser.begin_reasoning();
     std::vector<ChatOutputEvent> events;
     parser.feed(text, events);
     parser.finish(events);
@@ -1118,13 +1122,13 @@ public:
     bool in_think() const { return in_think_; }
     bool awaiting_fn_header() const { return awaiting_fn_header_; }
 
-    void apply_logit_mask(float* logits, int vocab_size) const {
+    void apply_logit_mask(float* logits, int vocab_size, float masked = -1e30f) const {
         if (!logits || vocab_size <= 0) return;
         if (!in_think_ && !awaiting_fn_header_) return;
         for (const auto& [prefix, ids] : in_think_ ? think_bans_ : header_bans_) {
             if (!tail_.ends_with(prefix)) continue;
             for (int32_t id : ids) {
-                if (id >= 0 && id < vocab_size) logits[id] = -1e30f;
+                if (id >= 0 && id < vocab_size) logits[id] = masked;
             }
         }
     }

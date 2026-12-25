@@ -168,6 +168,21 @@ constexpr auto dispatch_execution_packet(Pm4 arch, const ComputeDispatch &d) {
   std::copy(barrier.begin(), barrier.end(), end);
   return result;
 }
+// Only called inside an unpublished, unstamped batch. The preceding
+// execution packet always ends in a partial flush. Keep a new trailing
+// flush until the following boundary is proved independent.
+inline uint32_t *append_dispatch(uint32_t *end, Pm4 arch,
+                                 const ComputeDispatch &d, bool acquire,
+                                 bool flush_previous) {
+  const auto execution = dispatch_execution_packet(arch, d);
+  constexpr size_t acquire_words = 8;
+  static_assert(dispatch_program_packet(pm4(120001), {})[acquire_words] ==
+                set_sh_reg(2));
+  if (!flush_previous && !acquire)
+    end -= execution_barrier_packet().size();
+  return std::copy(execution.begin() + (acquire ? 0 : acquire_words),
+                   execution.end(), end);
+}
 constexpr auto completion_signal_packet(Pm4 arch, uint64_t fence,
                                         uint32_t value) {
   auto signal = signal_packet(arch, fence, value);

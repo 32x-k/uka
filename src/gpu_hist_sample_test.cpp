@@ -286,6 +286,43 @@ bool run_case(int vocab, int n_hist, float rp, bool use_ban, std::mt19937_64& rn
     for (size_t i = 0; i < keep; ++i) in_set |= (top[i].second == smp);
     CHECK(smp >= 0 && smp < vocab && in_set);
 
+    // Same raw draws and history as the independent host sort. Include a
+    // non-power-of-two vocabulary and both full and truncated support.
+    uka::sampling::Candidate* scratch = nullptr;
+    if (hipMalloc(&scratch, size_t(vocab) * 2 * sizeof(*scratch)) != hipSuccess) {
+        hipStreamDestroy(ps);
+        gpu_free(g);
+        return false;
+    }
+    auto compare = [&](const uka::SamplingParams& params, uint64_t bits) {
+        int32_t expected = uka::sampling::sample(h_logits, cached, params, bits);
+        int32_t actual = -2;
+        CHECK(uka::kernels::launch_gpu_sample(g.logits, g.out, vocab, params, bits, g.hist, scratch, ps));
+        CHECK(hipMemcpyAsync(&actual, g.out, sizeof(actual), hipMemcpyDeviceToHost, ps) == hipSuccess);
+        CHECK(hipStreamSynchronize(ps) == hipSuccess);
+        CHECK(actual == expected);
+    };
+    uka::SamplingParams params{.temperature = .8f, .top_p = .9f, .top_k = 0,
+        .min_p = .001f, .presence_penalty = -.5f, .frequency_penalty = .25f,
+        .repetition_penalty = rp, .seed = 42};
+    std::mt19937_64 draws(params.seed);
+    compare(params, draws());
+    params.top_k = 37;
+    compare(params, draws());
+    params = {.temperature = 1, .top_p = 1, .top_k = 0};
+    std::fill(h_logits.begin(), h_logits.end(), 0);
+    CHECK(hipMemsetAsync(g.logits, 0, size_t(vocab) * sizeof(float), ps) == hipSuccess);
+    compare(params, UINT64_MAX);
+    std::fill(h_logits.begin(), h_logits.end(), -INFINITY);
+    h_logits[1] = NAN;
+    CHECK(hipMemcpyAsync(g.logits, h_logits.data(), size_t(vocab) * sizeof(float),
+                         hipMemcpyHostToDevice, ps) == hipSuccess);
+    compare(params, draws());
+    h_logits[0] = h_logits.back() = INFINITY;
+    CHECK(hipMemcpyAsync(g.logits, h_logits.data(), size_t(vocab) * sizeof(float),
+                         hipMemcpyHostToDevice, ps) == hipSuccess);
+    compare(params, draws());
+    hipFree(scratch);
     hipStreamDestroy(ps);
     gpu_free(g);
     return g_fail == 0;

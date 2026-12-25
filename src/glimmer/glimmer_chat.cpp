@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -481,6 +482,41 @@ std::string glimmer_json_dump(const JsonValue& value) {
     return "null";
 }
 
+bool glimmer_prepare(const std::vector<GlimmerChatMessage>& messages,
+                     const reasoning::Options& request, GlimmerChatOptions& options,
+                     std::string& error) {
+    reasoning::Settings settings;
+    if (!reasoning::resolve(reasoning::glimmer, request, settings, error)) return false;
+    constexpr int strengths[] = {8, 32, 256, 512};
+    const auto& levels = reasoning::glimmer.levels;
+    options.reasoning_strength = strengths[std::find(levels.begin(), levels.end(), settings.effort) - levels.begin()];
+    if (messages.empty() || (messages.front().role != "system" && messages.front().role != "developer"))
+        return true;
+    std::string text = messages.front().content;
+    for (char& ch : text) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    replace_all(text, "reasoning effort:", "reasoning strength:");
+    // An existing directive wins only when no conflicting effort was requested.
+    bool specified = request.effort.has_value();
+    constexpr std::string_view marker = "reasoning strength:";
+    for (size_t pos = 0; (pos = text.find(marker, pos)) != std::string::npos;) {
+        pos += marker.size();
+        while (pos < text.size() && std::isspace(static_cast<unsigned char>(text[pos]))) ++pos;
+        int value = 0;
+        const auto end = text.data() + text.size();
+        const auto [ptr, ec] = std::from_chars(text.data() + pos, end, value);
+        if (ec != std::errc{} || std::find(std::begin(strengths), std::end(strengths), value) == std::end(strengths) ||
+            (ptr != end && !std::isspace(static_cast<unsigned char>(*ptr)) &&
+             !(*ptr == '.' && (ptr+1 == end || std::isspace(static_cast<unsigned char>(ptr[1]))))) ||
+            (specified && value != options.reasoning_strength)) {
+            error = "invalid or conflicting system reasoning strength";
+            return false;
+        }
+        options.reasoning_strength = value;
+        specified = true;
+    }
+    return true;
+}
+
 std::string glimmer_render_chat(const std::vector<GlimmerChatMessage>& messages,
                                 const std::vector<GlimmerToolDef>& tools,
                                 const GlimmerChatOptions& options) {
@@ -631,7 +667,7 @@ GlimmerAssistantOutput glimmer_parse_assistant(std::string_view raw,
         const std::string_view segment =
             end == std::string_view::npos ? raw.substr(pos) : raw.substr(pos, end - pos);
         parse_segment(segment, is_eot, fallback_tool_name, out);
-        if (end == std::string_view::npos) break;
+        if (is_eot || end == std::string_view::npos) break;
         pos = end + kEom.size();
     }
     if (out.content.empty() && out.reasoning.empty() && out.tool_calls.empty()) {

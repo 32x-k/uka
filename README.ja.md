@@ -38,7 +38,7 @@ uka は **AMD Strix Halo（`gfx1151` UMA）** および **RDNA 4（`gfx1201`）*
 - **Native HIP Vision エンコーダ（`--mmproj` / `--image`）**：27 層 Qwen3-VL ViT + 2D Vision RoPE + 2×2 Spatial Patch Merger（`450.5 MiB UKA_Q8`）、PPM ネイティブ・PNG/JPEG/WebP（`ffmpeg`）・OpenAI `image_url`（base64 データ URI のみ）対応。
 - **OpenAI 互換 HTTP/SSE サーバー（`--serve`）**：Raw POSIX ソケット（既定 `127.0.0.1`、`GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`、SSE、`SIGINT`/`SIGTERM` 安全終了）、Tool Calling（`tools` / `tool_calls`）、`reasoning_content` 分離、`B=1..4` 同時バッチ、thinking-off、最終 SSE チャンク `timings` + `usage`（`include_usage=true`）。
 - **中国語フィルタ** は `--ban-zh`（ペナルティ −8.0）、`--ban-zh-hard`（禁止）、`--ban-zh-jis2013`（JIS X 0213:2004）に対応します。
-- **サンプリングと会話履歴** は `--temp`、`--top-p`、`--top-k`、`--repeat-penalty`、`--seed` と、完全一致 Radix Prefix Cache（`UKA_PREFIX_CHECKPOINT=1`）に対応します。
+- **[サンプリング](docs/COMMON_SAMPLING.md)と会話履歴** は `--temp`、`--top-p`、`--top-k`、`--repeat-penalty`、`--seed` と、完全一致 Radix Prefix Cache（`UKA_PREFIX_CHECKPOINT=1`）に対応します。
 - **オフライン Expert 配置評価**：無効時オーバーヘッドゼロの `--expert-trace <csv>` と `tools/expert_oracle.py`。
 
 ## 導入方法

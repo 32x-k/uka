@@ -86,6 +86,7 @@ struct DsaLong {
   unsigned *cand_keys = nullptr, *threshold = nullptr, *count = nullptr;
   int *cand_ids = nullptr;
   float *sample = nullptr;
+  void *dosa_work = nullptr;
   dsa::Config cfg;
 
   static size_t window_bytes(dsa::Config config) {
@@ -109,6 +110,7 @@ struct DsaLong {
     add(size_t(rows_cap) * 4 * sizeof(float));
     add(size_t(with_draft ? 9 : 8) * size_t(norm_stride) * sizeof(float));
     add(window_bytes(config));
+    add(dsa::dosa::scratch(Device::chunk, config));
     return n;
   }
 
@@ -123,7 +125,7 @@ struct DsaLong {
     const size_t short_bytes =
         std::max(size_t(9) * size_t(dsa::top) * 512 * sizeof(float), chunk);
     // Hold the expert placement fixed across gather and fused A/B runs.
-    auto plan = dsa::execution_config();
+    auto plan = dsa::execution_config(limit);
     plan.fp8_fusion = false;
     const size_t long_bytes =
         std::max(bytes(limit, with_draft, rows_cap, plan), chunk);
@@ -131,7 +133,7 @@ struct DsaLong {
   }
 
   void init(Arena &g, int limit, bool with_draft, int rows_cap) {
-    cfg = dsa::execution_config();
+    cfg = dsa::execution_config(limit);
     const size_t capacity = bytes(limit, with_draft, rows_cap, cfg);
     byte *start = (byte *)g.alloc(capacity);
     byte *p = start;
@@ -157,7 +159,17 @@ struct DsaLong {
     mix_raw = (float *)take(size_t(rows_cap) * 4 * sizeof(float));
     norm = (float *)take(size_t(with_draft ? 9 : 8) * size_t(norm_stride) *
                          sizeof(float));
-    if (cfg.gvr || cfg.stream) {
+    if (auto size = dsa::dosa::scratch(Device::chunk, cfg))
+      dosa_work = take(size);
+    if (cfg.reuse_attention()) {
+      // GVR finishes before gather or FP8 normalization writes selected.
+      constexpr size_t hist = Device::chunk * dsa::bins;
+      static_assert((hist + 2 * Device::chunk) * sizeof(unsigned) <=
+                    Device::chunk * dsa::top * 16 * sizeof(float));
+      cand_keys = reinterpret_cast<unsigned *>(selected);
+      threshold = cand_keys + hist;
+      count = threshold + Device::chunk;
+    } else if (cfg.gvr || cfg.stream) {
       cand_keys =
           (unsigned *)take(size_t(Device::chunk) *
                            size_t(dsa::gvr::cap_default) * sizeof(unsigned));

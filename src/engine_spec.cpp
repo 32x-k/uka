@@ -332,7 +332,7 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
         return true;
     };
     const int avail = max_seq_ - cur_pos_;
-    if (!has_speculator() || !verify_ready_ || avail <= 1) return decode_one();
+    if (!sampling_.legacy_greedy() || !has_speculator() || !verify_ready_ || avail <= 1) return decode_one();
 
     // DForkTree speculative path (DFlash2, greedy fused-argmax only). EXL3 uses
     // Trellis expert/LM kernels; GGUF uses the quantized dense/grouped-MoE path.
@@ -512,7 +512,7 @@ bool UkaEngine::speculative_step(int32_t cur_tok, std::vector<int32_t>& out_toke
         double t2 = (prof || abc_prof) ? now_ms() : 0.0;
 
         int n_acc = 0;
-        const bool update_sampling_history = suffix_drafter_ && use_host_sampling() && sampling_.repeat_penalty > 1.0f;
+        const bool update_sampling_history = suffix_drafter_ && use_host_sampling() && sampling_.repetition_penalty > 1.0f;
         if (update_sampling_history) {
             cached_tokens_.push_back(cur_tok);
             hist_note_appended(cached_tokens_.size() - 1, 1);

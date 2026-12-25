@@ -2,6 +2,7 @@
 // This translation unit is linked only into uka-native; the production HIP
 // binary continues to use libamdhip64 unchanged.
 
+#include "readback_stats.hpp"
 #include "native.hpp"
 #include "hcq_template.hpp"
 
@@ -38,6 +39,9 @@
 
 extern "C" void uka_native_memcpy_kernel(std::byte*, const std::byte*, uint64_t);
 extern "C" void uka_native_perf_dump(int generated_tokens);
+#ifdef UKA_NANO_ACCESS
+std::string_view nano_kernel_access(const void* function);
+#endif
 
 namespace {
 
@@ -314,6 +318,8 @@ struct NativePerf {
     // full device drain they paid for. Indexed by kind so a drain is
     // attributable to the transfers that caused it instead of only being
     // visible in the total.
+    uka::amd::detail::DependencyStats dependencies0;
+    uka::amd::ReadbackStats readback;
     uint64_t fallback_copies[5] = {};
     double fallback_wait_ms[5] = {};
     double fallback_cpu_ms[5] = {};
@@ -795,25 +801,6 @@ bool reject_captured_event_locked(State& s, hipEvent_t event) {
     return false;
 }
 
-uint64_t submit_kernel_with_dependency(State& s, DeviceContext& ctx, StreamState& ss,
-                                       const KernelImage& image,
-                                       std::span<const std::byte> packed,
-                                       std::array<uint32_t, 3> groups,
-                                       std::array<uint32_t, 3> threads) {
-    (void)ctx;
-    auto& queue = stream_queue_locked(s, ss);
-    if (ss.copy_dependency.value()) {
-        const auto fence = queue.submit_after_bytes(
-            ss.copy_dependency, image, packed, groups, threads, kWaitTimeout);
-        // The compute queue itself now carries the dependency forward. Keeping
-        // the token would make every later kernel redundantly wait on the same
-        // already-ordered SDMA epoch.
-        ss.copy_dependency = uka::amd::NativeFence{};
-        return fence;
-    }
-    return queue.submit_bytes(image, packed, groups, threads, kWaitTimeout);
-}
-
 AllocationRecord* allocation_containing_locked(State& s, const void* ptr) {
     if (!ptr) return nullptr;
     const uintptr_t address = reinterpret_cast<uintptr_t>(ptr);
@@ -834,6 +821,72 @@ bool valid_range(const AllocationRecord* record, const void* ptr, size_t bytes) 
     if (address < begin) return false;
     const size_t offset = address - begin;
     return offset <= record->requested_bytes && bytes <= record->requested_bytes - offset;
+}
+
+// Use the entire owning allocation for each direct pointer. This overstates
+// aliasing for suballocations but cannot miss an overlap. An empty span is an
+// opaque dispatch, including every unrecognized or indirect argument layout.
+std::span<const uka::amd::detail::Region> kernel_regions(
+    State& s, int device, uint32_t arch, const void* function, const KernelImage& image,
+    std::span<const std::byte> packed, std::span<uka::amd::detail::Region> storage) {
+    using namespace uka::amd::detail;
+    std::string_view layout;
+    if (function == reinterpret_cast<const void*>(&uka_native_memcpy_kernel))
+        layout = "wr-";
+#ifdef UKA_NANO_ACCESS
+    else
+        layout = nano_kernel_access(function);
+#endif
+    if (layout.empty()) return {};
+    size_t count = 0;
+    for (const auto& arg : image.arguments) {
+        if (arg.hidden) continue;
+        if (layout.empty()) return {};
+        const char mode = layout.front();
+        layout.remove_prefix(1);
+        if (mode == '-' && arg.kind == "by_value") continue;
+        if ((mode != 'r' && mode != 'w' && mode != 'm') ||
+            arg.kind != "global_buffer" || arg.size != sizeof(uintptr_t) ||
+            arg.offset > packed.size() || arg.size > packed.size() - arg.offset ||
+            count == storage.size()) return {};
+        uintptr_t address;
+        std::memcpy(&address, packed.data() + arg.offset, sizeof(address));
+        const auto* ptr = reinterpret_cast<const void*>(address);
+        const auto* record = allocation_containing_locked(s, ptr);
+        if (!record || !valid_range(record, ptr, 1)) return {};
+        const bool peer = record->shared || record->device != device;
+        const bool host = record->host || record->registration || arch != 120001;
+        storage[count++] = {
+            record->allocation->va(), record->requested_bytes,
+            mode == 'r' ? Access::read : mode == 'w' ? Access::write : Access::modify,
+            peer ? Placement::shared : host ? Placement::host : Placement::local_vram,
+            peer ? Producer::peer : host ? Producer::cpu : Producer::acquired};
+    }
+    if (!layout.empty()) return {};
+    return storage.first(count);
+}
+
+uint64_t submit_kernel_with_dependency(State& s, DeviceContext& ctx, StreamState& ss,
+                                       const KernelImage& image,
+                                       std::span<const std::byte> packed,
+                                       std::array<uint32_t, 3> groups,
+                                       std::array<uint32_t, 3> threads,
+                                       const void* function = nullptr) {
+    auto& queue = stream_queue_locked(s, ss);
+    if (ss.copy_dependency.value()) {
+        const auto fence = queue.submit_after_bytes(
+            ss.copy_dependency, image, packed, groups, threads, kWaitTimeout);
+        // The compute queue itself now carries the dependency forward. Keeping
+        // the token would make every later kernel redundantly wait on the same
+        // already-ordered SDMA epoch.
+        ss.copy_dependency = uka::amd::NativeFence{};
+        return fence;
+    }
+    std::array<uka::amd::detail::Region, 4> storage;
+    const auto regions = queue.tracks_dependencies()
+        ? kernel_regions(s, ss.device, ctx.arch_version, function, image, packed, storage)
+        : std::span<const uka::amd::detail::Region>{};
+    return queue.submit_bytes(image, packed, groups, threads, kWaitTimeout, 0, regions);
 }
 
 std::byte* cpu_pointer_locked(State& s, const void* ptr) {
@@ -1497,7 +1550,8 @@ hipError_t capture_copy_locked(State& s, hipStream_t stream, int device, bool sy
 }
 
 hipError_t copy_memory_impl(State& s, void* dst, const void* src, size_t bytes,
-                            hipMemcpyKind kind, hipStream_t stream, bool synchronous) {
+                            hipMemcpyKind kind, hipStream_t stream, bool synchronous,
+                            bool draft = false) {
     if (!bytes) return hipSuccess;
     std::lock_guard lock(s.mutex);
     try {
@@ -1575,6 +1629,8 @@ hipError_t copy_memory_impl(State& s, void* dst, const void* src, size_t bytes,
                              size_t(reinterpret_cast<uintptr_t>(dst) & 63));
             issue_sdma_copy_locked(s, ss, dst_record, dst_offset, src_record, src_offset,
                                    bytes, kind, synchronous);
+            if (perf_enabled() && kind == hipMemcpyDeviceToHost)
+                perf().readback.submitted(dst_record->host, synchronous, draft);
             return hipSuccess;
         }
 
@@ -1674,6 +1730,8 @@ hipError_t copy_memory_impl(State& s, void* dst, const void* src, size_t bytes,
                 s, function, dim3(unsigned(std::max<uint64_t>(1, std::min<uint64_t>(blocks, 4096))), 1, 1),
                 dim3(256, 1, 1), params, 0, stream);
             if (launched != hipSuccess) return launched;
+            if (perf_enabled() && kind == hipMemcpyDeviceToHost)
+                perf().readback.submitted(dst_record->host, synchronous, draft);
             if (synchronous) wait_idle_device_locked(ctx);
             return hipSuccess;
         }
@@ -1817,7 +1875,7 @@ hipError_t launch_locked(State& s, const void* function, dim3 grid, dim3 block,
             dynamic_image.lds_bytes += uint32_t(shared);
             submit_kernel_with_dependency(s, ctx, ss, dynamic_image, packed, groups, threads);
         } else {
-            submit_kernel_with_dependency(s, ctx, ss, image, packed, groups, threads);
+            submit_kernel_with_dependency(s, ctx, ss, image, packed, groups, threads, function);
         }
         if (perf_enabled()) {
             perf().direct_submit_ms += perf_now_ms() - submit0;
@@ -2336,6 +2394,7 @@ void uka_native_perf_reset() {
     perf().reset_at_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
     uint64_t submitted = 0, ring = 0, slots = 0, waits = 0, wait_ns = 0;
+    uka::amd::detail::DependencyStats deps;
     uint64_t empty_submits = 0;
     uint64_t gpu_idle_ns = 0, gpu_busy_ns = 0, gpu_wait_ns = 0;
     uint64_t gpu_gaps = 0, gpu_stamp_errors = 0, gpu_stamp_dropped = 0;
@@ -2344,6 +2403,7 @@ void uka_native_perf_reset() {
         submitted += q.submitted; ring += q.ring_waits; slots += q.slot_waits;
         waits += q.host_waits; wait_ns += q.host_wait_ns;
         empty_submits += q.empty_submits;
+        deps.add(q.dependencies);
         gpu_idle_ns += q.gpu_idle_ns; gpu_busy_ns += q.gpu_busy_ns;
         gpu_wait_ns += q.gpu_wait_ns;
         gpu_gaps += q.gpu_gaps; gpu_stamp_errors += q.gpu_stamp_errors;
@@ -2367,6 +2427,7 @@ void uka_native_perf_reset() {
     perf().slot_waits0 = slots;
     perf().host_waits0 = waits;
     perf().host_wait_ns0 = wait_ns;
+    perf().dependencies0 = deps;
     perf().empty_submits0 = empty_submits;
     perf().gpu_idle_ns0 = gpu_idle_ns;
     perf().gpu_busy_ns0 = gpu_busy_ns;
@@ -2388,6 +2449,7 @@ void uka_native_perf_dump(int generated_tokens) {
     perf().dumped = true;
     uint64_t submits = 0, ring_waits = 0, slot_waits = 0, host_waits = 0, host_wait_ns = 0;
     uint64_t submitted = 0, ring = 0, slots = 0, waits = 0, wait_ns = 0;
+    uka::amd::detail::DependencyStats deps;
     uint64_t empty_submits = 0;
     uint64_t gpu_idle_ns = 0, gpu_busy_ns = 0, gpu_wait_ns = 0;
     uint64_t gpu_gaps = 0, gpu_stamp_errors = 0, gpu_stamp_dropped = 0;
@@ -2396,6 +2458,7 @@ void uka_native_perf_dump(int generated_tokens) {
         submitted += q.submitted; ring += q.ring_waits; slots += q.slot_waits;
         waits += q.host_waits; wait_ns += q.host_wait_ns;
         empty_submits += q.empty_submits;
+        deps.add(q.dependencies);
         gpu_idle_ns += q.gpu_idle_ns; gpu_busy_ns += q.gpu_busy_ns;
         gpu_wait_ns += q.gpu_wait_ns;
         gpu_gaps += q.gpu_gaps; gpu_stamp_errors += q.gpu_stamp_errors;
@@ -2419,10 +2482,23 @@ void uka_native_perf_dump(int generated_tokens) {
     gpu_gaps -= perf().gpu_gaps0;
     gpu_stamp_errors -= perf().gpu_stamp_errors0;
     gpu_stamp_dropped -= perf().gpu_stamp_dropped0;
-    const uint64_t acquire_mem = perf().direct_kernels + perf().graph_pm4_nodes + perf().hcq_steps;
+    const auto& base = perf().dependencies0;
+    const auto skipped_acquires = deps.skipped_acquires - base.skipped_acquires;
+    const auto skipped_flushes = deps.skipped_flushes - base.skipped_flushes;
+    std::fprintf(stderr, "[native-perf] dependency_optimized=%llu dependency_fallback=%llu "
+                 "skipped_acquires=%llu skipped_partial_flushes=%llu "
+                 "sdma_fences=%llu peer_or_shared=%llu host_or_uma=%llu\n",
+                 (unsigned long long)(deps.optimized - base.optimized),
+                 (unsigned long long)(deps.fallback - base.fallback),
+                 (unsigned long long)skipped_acquires, (unsigned long long)skipped_flushes,
+                 (unsigned long long)(deps.sdma - base.sdma),
+                 (unsigned long long)(deps.peer - base.peer),
+                 (unsigned long long)(deps.cpu - base.cpu));
+    const uint64_t acquire_mem = perf().direct_kernels + perf().graph_pm4_nodes +
+        perf().hcq_steps - skipped_acquires;
     const uint64_t release_mem = perf().direct_kernels + perf().graph_pm4_nodes + perf().hcq_batches;
     const uint64_t partial_flush = perf().direct_kernels + perf().graph_pm4_nodes +
-        (perf().hcq_steps >= perf().hcq_batches ? perf().hcq_steps - perf().hcq_batches : 0);
+        (perf().hcq_steps >= perf().hcq_batches ? perf().hcq_steps - perf().hcq_batches : 0) - skipped_flushes;
     std::fprintf(stderr,
         "[native-perf] tokens=%d doorbells=%llu host_waits=%llu host_wait_ms=%.3f "
         "ring_waits=%llu slot_waits=%llu\n",
@@ -2559,6 +2635,9 @@ void uka_native_perf_dump(int generated_tokens) {
         "peer_bounce_slot_wait_ms=%.3f\n",
         (unsigned long long)perf().bounce_copies,
         (unsigned long long)perf().bounce_bytes, perf().copy_slot_wait_ms);
+    std::fprintf(stderr, "[native-perf] pinned_async_d2h=%llu draft_pinned_async_d2h=%llu\n",
+                 (unsigned long long)perf().readback.pinned,
+                 (unsigned long long)perf().readback.drafts);
     std::fprintf(stderr,
         "[native-perf] copy_fallback h2h=%llu/%.3f/%.3f h2d=%llu/%.3f/%.3f "
         "d2h=%llu/%.3f/%.3f d2d=%llu/%.3f/%.3f other=%llu/%.3f/%.3f\n",
@@ -2878,6 +2957,10 @@ hipError_t hipHostUnregister(void* ptr) {
 
 hipError_t hipMemcpy(void* dst, const void* src, size_t bytes, hipMemcpyKind kind) {
     return copy_memory_impl(state(), dst, src, bytes, kind, nullptr, true);
+}
+
+hipError_t uka_native_draft_readback(void* dst, const void* src, size_t bytes) {
+    return copy_memory_impl(state(), dst, src, bytes, hipMemcpyDeviceToHost, nullptr, false, true);
 }
 
 hipError_t hipMemcpyAsync(void* dst, const void* src, size_t bytes, hipMemcpyKind kind,

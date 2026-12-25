@@ -1,4 +1,5 @@
 #pragma once
+#include "uka/common_sampling.hpp"
 
 #include "uka/ple_ng8.hpp"
 #include "uka/dflash_online_retrieval.hpp"
@@ -56,24 +57,6 @@ namespace kernels { struct RoutedMoeGroups; }
 
 enum class TreeEvictSet;
 namespace mix { class Runtime; struct Expert; }
-
-class ToolCallLogitGuard;
-
-struct SamplingParams {
-    float    temperature    = 0.0f;  // 0.0 = greedy (fast GPU argmax)
-    float    top_p          = 0.95f;
-    int      top_k          = 40;
-    float    repeat_penalty = 1.0f;  // > 1.0 penalizes recent tokens
-    float    draft_temperature = -1.0f; // <0 = same as `temperature` (exact stochastic draft);
-                                        //  0 = deterministic argmax drafts (q = point mass)
-    uint64_t seed           = 0;     // 0 = std::random_device
-
-    const ToolCallLogitGuard* tool_guard = nullptr; // owned by the serial server scheduler
-
-    // Resolved draft-sampling temperature. Only consulted when temperature > 0;
-    // the greedy path never reaches draft sampling.
-    float draft_temp() const { return (draft_temperature >= 0.0f) ? draft_temperature : temperature; }
-};
 
 struct PrefixCacheObservation {
     // First prompt position at which the longest prior live/checkpoint prefix
@@ -265,8 +248,8 @@ public:
     bool has_vision() const { return vision_.is_loaded(); }
     VisionEncoder& vision() { return vision_; }
 
-    // Configure sampling (temperature=0.0 uses fast GPU argmax; >0 uses top-k/top-p + lossless rejection sampling)
-    void set_sampling(const SamplingParams& sp);
+    // Configure sampling (temperature=0.0 uses fast GPU argmax; >0 uses ordinary sampled decoding)
+    bool set_sampling(const SamplingParams& sp);
     const SamplingParams& sampling() const { return sampling_; }
     int cur_pos() const { return cur_pos_; }
     int max_seq() const { return max_seq_; }
@@ -454,7 +437,7 @@ private:
                                     int active_tiles, int dynamic_top_k, hipStream_t ps,
                                     int twx_count, int twx_top_k);
     void compute_ple_ctx(const int32_t ctx[3], float* out_hidden);
-    bool use_host_sampling() const { return sampling_.temperature > 0.0f || sampling_.repeat_penalty > 1.0f || sampling_.tool_guard; }
+    bool use_host_sampling() const { return !sampling_.plain_argmax() || sampling_.tool_guard; }
     int32_t sample_from_logits(const float* d_logits, int vocab_size, hipStream_t ps);
     // (q_toks, q_probs, q_n): the proposal distribution the drafter sampled
     // draft_tok from (DFlash2 tempered candidate lattice). q_n == 0 means a
@@ -464,7 +447,7 @@ private:
                             bool& out_accepted, int32_t& out_tok, hipStream_t ps);
     // GPU-resident repeat-penalty window tracking (mirrors the CPU sampler's last-128
     // token window over cached_tokens_ exactly, incl. per-occurrence penalty counts).
-    static constexpr size_t kRepeatHistWindow = 128;
+    static constexpr size_t kRepeatHistWindow = sampling::window;
     static constexpr int    kHistOpCap = 8192; // staged (token, delta) pairs per flush
     void hist_note_appended(size_t first_idx, size_t count);
     void note_ngram_tokens(const int32_t* tokens, size_t count);
@@ -504,6 +487,7 @@ private:
     float* h_sample_logits_ = nullptr; // pinned [vocab_size] staging for host sampling (allocated lazily)
     std::vector<int32_t> cached_tokens_; // exact token prefix currently resident in KV/GDN/PLE/DFlash2 (size == cur_pos_)
     uint32_t* d_tok_hist_ = nullptr;  // [vocab] sliding-window token counts on R9700 (~970 KiB)
+    sampling::Candidate* d_sample_rows_ = nullptr;
     float*    d_pen_logits_ = nullptr;// [vocab] penalized-logits scratch for GPU sampling
     int32_t*  d_hist_ops_ = nullptr;  // [2 * kHistOpCap] staged (token, delta) ops on R9700
     std::vector<int32_t> hist_ops_;   // pending host-side histogram delta ops

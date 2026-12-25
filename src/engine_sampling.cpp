@@ -21,12 +21,14 @@ namespace uka {
 
 using namespace engine_detail;
 
-void UkaEngine::set_sampling(const SamplingParams& sp) {
-    // temperature / repeat_penalty decide the fused-vs-unfused LM-head argmax
+bool UkaEngine::set_sampling(const SamplingParams& sp) {
+    if (!sp.valid()) return false;
+    // temperature / repetition_penalty decide the fused-vs-unfused LM-head argmax
     // and are baked into captured HIP graphs — recapture them on change.
     const bool lm_rebuild =
+        sp.legacy_greedy() != sampling_.legacy_greedy() ||
         sp.temperature != sampling_.temperature ||
-        sp.repeat_penalty != sampling_.repeat_penalty ||
+        sp.repetition_penalty != sampling_.repetition_penalty ||
         bool(sp.tool_guard) != bool(sampling_.tool_guard);
     sampling_ = sp;
     if (sp.seed != 0) {
@@ -37,11 +39,12 @@ void UkaEngine::set_sampling(const SamplingParams& sp) {
         rng_.seed(s ? s : 0x554B4132303236ULL);
     }
     if (lm_rebuild) rebuild_lm_graphs();
+    return true;
 }
 
 // Greedy fused LM-head predicates. Every input is either static (env, weight
 // type, reserved workspace) or triggers rebuild_lm_graphs() when it changes
-// (temperature / repeat_penalty via set_sampling, ban args via the ban-mask
+// (temperature / repetition_penalty via set_sampling, ban args via the ban-mask
 // rebuild, suffix_drafter_ via enable_suffix_draft) — so a captured graph
 // always agrees with the predicate at replay time.
 bool UkaEngine::lmhead_decode_fused() const {
@@ -50,8 +53,8 @@ bool UkaEngine::lmhead_decode_fused() const {
     // Teacher export needs the full d_logits_ row per token, which the fused
     // argmax epilogue deliberately never materializes.
     if (dfly2_exporter_ || sampling_.tool_guard) return false;
-    if (sampling_.temperature > 0.0f) return false;
-    if (sampling_.repeat_penalty > 1.0f && !d_tok_hist_) return false;
+    if (!sampling_.legacy_greedy()) return false;
+    if (sampling_.repetition_penalty > 1.0f && !d_tok_hist_) return false;
     if (exl3_) {
         const Exl3Matrix& w = w_output_.matrix;
         return w.valid() && w.rows % 128 == 0 && w.cols % 128 == 0 &&
@@ -65,7 +68,7 @@ bool UkaEngine::lmhead_verify_fused() const {
     // With a suffix drafter + repeat penalty, accepted tokens mutate the GPU
     // histogram between verify positions — keep the sequential per-row
     // sampling loop for that case.
-    if (sampling_.repeat_penalty > 1.0f && suffix_drafter_) return false;
+    if (sampling_.repetition_penalty > 1.0f && suffix_drafter_) return false;
     return true;
 }
 
@@ -136,62 +139,60 @@ void UkaEngine::hist_flush(hipStream_t ps) {
 }
 
 int32_t UkaEngine::sample_from_logits(const float* d_logits, int vocab_size, hipStream_t ps) {
-    // GPU-resident path: sorting-free Top-K/Top-P sampling (or argmax for temp<=0) with
-    // repeat penalty + ban mask applied on-device from the 128-token window histogram.
-    // No 248K-logit D2H copy; the CPU sampler below is only a degenerate fallback.
-    const float rp = sampling_.repeat_penalty;
-    const bool penalize = (rp > 1.0f) || (ban_penalty_ != 0.0f);
-    // Only active masks need a host row. Otherwise keep the GPU sampler.
     const auto* guard = sampling_.tool_guard;
     const bool mask = guard && (guard->in_think() || guard->awaiting_fn_header());
-    if (!mask && s_next_tok_ && (!penalize || d_tok_hist_)) {
-        if (sampling_.temperature <= 0.0f) {
+    const float rp = sampling_.repetition_penalty;
+    const bool penalize = rp != 1 || sampling_.presence_penalty || sampling_.frequency_penalty;
+    const bool legacy = sampling_.legacy_greedy();
+    // Allocate only for sampled requests. An allocation failure uses the
+    // same distribution on the host, never an unconditional greedy pick.
+    if (!legacy && !mask && s_next_tok_ && !ban_penalty_ && (!penalize || d_tok_hist_)) {
+        if (!d_sample_rows_ &&
+            hipMalloc(&d_sample_rows_, size_t(vocab_size) * 2 * sizeof(sampling::Candidate)) == hipSuccess)
+            vram_allocs_.push_back(d_sample_rows_);
+        if (d_sample_rows_) {
             hist_flush(ps);
-            const float* logits_in = d_logits;
-            if (penalize) {
-                kernels::launch_apply_logit_bias(d_logits, d_pen_logits_, vocab_size,
-                                                 d_ban_mask_, ban_penalty_,
-                                                 (rp > 1.0f) ? d_tok_hist_ : nullptr, rp, ps);
-                logits_in = d_pen_logits_;
-            }
-            kernels::launch_gpu_argmax_fast(logits_in, dev0_ptr(s_next_tok_), vocab_size, ps);
-            hipStreamSynchronize(ps);
+            if (!kernels::launch_gpu_sample(d_logits, dev0_ptr(s_next_tok_), vocab_size,
+                    sampling_, rng_(), penalize ? d_tok_hist_ : nullptr, d_sample_rows_, ps) ||
+                hipStreamSynchronize(ps) != hipSuccess) return -1;
             return *s_next_tok_;
         }
+    }
+    if (legacy && !mask && s_next_tok_ && (!(penalize || ban_penalty_) || d_tok_hist_)) {
+        hist_flush(ps);
         const float* logits_in = d_logits;
-        if (penalize) {
-            hist_flush(ps);
+        if (penalize || ban_penalty_) {
             kernels::launch_apply_logit_bias(d_logits, d_pen_logits_, vocab_size,
                                              d_ban_mask_, ban_penalty_,
                                              (rp > 1.0f) ? d_tok_hist_ : nullptr, rp, ps);
             logits_in = d_pen_logits_;
         }
-        const int K = std::clamp(sampling_.top_k > 0 ? sampling_.top_k : 256, 1, vocab_size);
-        kernels::launch_gpu_sample_top_kp(logits_in, dev0_ptr(s_next_tok_), vocab_size,
-                                          sampling_.temperature, K, sampling_.top_p, rng_(), ps);
-        hipStreamSynchronize(ps);
+        kernels::launch_gpu_argmax_fast(logits_in, dev0_ptr(s_next_tok_), vocab_size, ps);
+        if (hipStreamSynchronize(ps) != hipSuccess) return -1;
         return *s_next_tok_;
     }
-    if (!h_sample_logits_) {
-        hipHostMalloc(&h_sample_logits_, size_t(vocab_size) * sizeof(float), hipHostMallocDefault);
-    }
-    hipMemcpyAsync(h_sample_logits_, d_logits, size_t(vocab_size) * sizeof(float), hipMemcpyDeviceToHost, ps);
-    hipStreamSynchronize(ps);
+    if (!h_sample_logits_ &&
+        hipHostMalloc(&h_sample_logits_, size_t(vocab_size) * sizeof(float), hipHostMallocDefault) != hipSuccess)
+        return -1;
+    if (hipMemcpyAsync(h_sample_logits_, d_logits, size_t(vocab_size) * sizeof(float),
+                       hipMemcpyDeviceToHost, ps) != hipSuccess ||
+        hipStreamSynchronize(ps) != hipSuccess) return -1;
 
     float* logits = h_sample_logits_;
-    if (mask) guard->apply_logit_mask(logits, vocab_size);
+    if (mask) guard->apply_logit_mask(logits, vocab_size, legacy ? -1e30f : -INFINITY);
     // Apply Chinese token filter mask on host if active
     if (!h_ban_mask_.empty() && static_cast<int>(h_ban_mask_.size()) == vocab_size && ban_penalty_ != 0.0f) {
         const bool hard = std::isinf(ban_penalty_);
         for (int i = 0; i < vocab_size; ++i) {
-            if (h_ban_mask_[i]) logits[i] = hard ? -1e30f : (logits[i] + ban_penalty_);
+            if (h_ban_mask_[i]) logits[i] = hard ? (legacy ? -1e30f : -INFINITY) : (logits[i] + ban_penalty_);
         }
     }
+    if (!legacy) return sampling::sample({logits, size_t(vocab_size)}, cached_tokens_, sampling_, rng_());
     // Apply repeat penalty over last 128 tokens if enabled
-    if (sampling_.repeat_penalty > 1.0f && !cached_tokens_.empty()) {
+    if (sampling_.repetition_penalty > 1.0f && !cached_tokens_.empty()) {
         const size_t n = cached_tokens_.size();
         const size_t beg = (n > 128) ? (n - 128) : 0;
-        const float rp = sampling_.repeat_penalty;
+        const float rp = sampling_.repetition_penalty;
         for (size_t i = beg; i < n; ++i) {
             const int32_t tid = cached_tokens_[i];
             if (tid >= 0 && tid < vocab_size) {
@@ -200,60 +201,7 @@ int32_t UkaEngine::sample_from_logits(const float* d_logits, int vocab_size, hip
         }
     }
 
-    if (sampling_.temperature <= 0.0f) {
-        int32_t best = 0;
-        float best_v = logits[0];
-        for (int i = 1; i < vocab_size; ++i) {
-            if (logits[i] > best_v) { best_v = logits[i]; best = i; }
-        }
-        return best;
-    }
-
-    const int K = std::clamp(sampling_.top_k > 0 ? sampling_.top_k : 256, 1, vocab_size);
-    std::vector<std::pair<float, int32_t>> top;
-    top.reserve(K + 1);
-    float kth_min = -1e30f;
-    for (int i = 0; i < vocab_size; ++i) {
-        const float v = logits[i];
-        if (static_cast<int>(top.size()) < K) {
-            top.push_back({v, i});
-            if (static_cast<int>(top.size()) == K) {
-                std::make_heap(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-                kth_min = top.front().first;
-            }
-        } else if (v > kth_min) {
-            std::pop_heap(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-            top.back() = {v, i};
-            std::push_heap(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-            kth_min = top.front().first;
-        }
-    }
-    std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-
-    const float inv_t = 1.0f / std::max(1e-4f, sampling_.temperature);
-    const float max_l = top[0].first;
-    double sum = 0.0;
-    std::vector<double> probs(top.size());
-    for (size_t i = 0; i < top.size(); ++i) {
-        probs[i] = std::exp(double(top[i].first - max_l) * double(inv_t));
-        sum += probs[i];
-    }
-    const double inv_sum = (sum > 0.0) ? (1.0 / sum) : 1.0;
-    double cum = 0.0;
-    size_t keep = top.size();
-    const double top_p = std::clamp(double(sampling_.top_p), 0.01, 1.0);
-    for (size_t i = 0; i < top.size(); ++i) {
-        probs[i] *= inv_sum;
-        cum += probs[i];
-        if (cum >= top_p) { keep = i + 1; break; }
-    }
-    double r = std::uniform_real_distribution<double>(0.0, cum)(rng_);
-    double acc = 0.0;
-    for (size_t i = 0; i < keep; ++i) {
-        acc += probs[i];
-        if (r <= acc) return top[i].second;
-    }
-    return top[keep - 1].second;
+    return int32_t(std::max_element(logits, logits + vocab_size) - logits);
 }
 
 // Exact lossless speculative rejection sampling:
@@ -264,7 +212,7 @@ void UkaEngine::sample_verify_step(const float* d_logits, int vocab_size, int32_
                                    const int32_t* q_toks, const double* q_probs, int q_n,
                                    bool& out_accepted, int32_t& out_tok, hipStream_t ps) {
     // Greedy verify: penalized GPU argmax (ban mask + repeat-penalty histogram) — no D2H.
-    const float rp = sampling_.repeat_penalty;
+    const float rp = sampling_.repetition_penalty;
     const bool penalize = (rp > 1.0f) || (ban_penalty_ != 0.0f);
     if (s_next_tok_ && sampling_.temperature <= 0.0f && (!penalize || d_tok_hist_)) {
         hist_flush(ps);
@@ -294,10 +242,10 @@ void UkaEngine::sample_verify_step(const float* d_logits, int vocab_size, int32_
             if (h_ban_mask_[i]) logits[i] = hard ? -1e30f : (logits[i] + ban_penalty_);
         }
     }
-    if (sampling_.repeat_penalty > 1.0f && !cached_tokens_.empty()) {
+    if (sampling_.repetition_penalty > 1.0f && !cached_tokens_.empty()) {
         const size_t n = cached_tokens_.size();
         const size_t beg = (n > 128) ? (n - 128) : 0;
-        const float rp = sampling_.repeat_penalty;
+        const float rp = sampling_.repetition_penalty;
         for (size_t i = beg; i < n; ++i) {
             const int32_t tid = cached_tokens_[i];
             if (tid >= 0 && tid < vocab_size) {

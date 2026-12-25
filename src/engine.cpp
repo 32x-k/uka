@@ -313,6 +313,7 @@ void UkaEngine::unload() {
     hist_ops_.clear();
     d_tok_hist_ = nullptr;
     d_pen_logits_ = nullptr;
+    d_sample_rows_ = nullptr;
     d_hist_ops_ = nullptr;
     free(ple_table_ram_);
     ple_table_ram_ = nullptr;

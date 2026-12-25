@@ -399,18 +399,18 @@ void UkaEngine::record_lm_head(hipStream_t ps) {
     record_final_hc(ps);
     const int H = ModelGeometry(model_.config()).hidden();
     if (lmhead_decode_fused()) {
-        const uint32_t* hist = (sampling_.repeat_penalty > 1.0f) ? d_tok_hist_ : nullptr;
+        const uint32_t* hist = (sampling_.repetition_penalty > 1.0f) ? d_tok_hist_ : nullptr;
         if (exl3_) {
             kernels::launch_f32_to_fp16(d_mixed_, exl3_input_, H, ps);
             const hipError_t st = launch_exl3_lmhead_argmax(
                 w_output_.matrix, reinterpret_cast<const _Float16*>(exl3_input_), 1,
-                d_ban_mask_, ban_penalty_, hist, sampling_.repeat_penalty,
+                d_ban_mask_, ban_penalty_, hist, sampling_.repetition_penalty,
                 dev0_ptr(s_next_tok_), ps);
             if (st == hipSuccess) { lm_head_record_fused_ = true; return; }
         } else if (kernels::launch_lmhead_argmax(
                        w_output_.type, w_output_.ptr, d_mixed_, 1,
                        static_cast<int>(tok_.vocab_size()), H,
-                       d_ban_mask_, ban_penalty_, hist, sampling_.repeat_penalty,
+                       d_ban_mask_, ban_penalty_, hist, sampling_.repetition_penalty,
                        dev0_ptr(s_next_tok_), ps)) {
             lm_head_record_fused_ = true;
             return;
@@ -610,8 +610,8 @@ void UkaEngine::record_verify_lm(int T, hipStream_t ps) {
         kernels::launch_lmhead_argmax(w_output_.type, w_output_.ptr, vb_mixed_, T,
                                       static_cast<int>(tok_.vocab_size()), H,
                                       d_ban_mask_, ban_penalty_,
-                                      (sampling_.repeat_penalty > 1.0f) ? d_tok_hist_ : nullptr,
-                                      sampling_.repeat_penalty,
+                                      (sampling_.repetition_penalty > 1.0f) ? d_tok_hist_ : nullptr,
+                                      sampling_.repetition_penalty,
                                       to_d0(vs_preds_), ps)) {
         verify_lm_record_fused_ = true;
         return;
@@ -634,8 +634,8 @@ bool UkaEngine::record_verify_head(const __half* input, __half* scratch, int tok
                 const hipError_t status = launch_exl3_lmhead_argmax(
                     w_output_.matrix, reinterpret_cast<const _Float16*>(input + size_t(off) * hidden), count,
                     d_ban_mask_, ban_penalty_,
-                    (sampling_.repeat_penalty > 1.0f) ? d_tok_hist_ : nullptr,
-                    sampling_.repeat_penalty, predictions + off, ps);
+                    (sampling_.repetition_penalty > 1.0f) ? d_tok_hist_ : nullptr,
+                    sampling_.repetition_penalty, predictions + off, ps);
                 if (status == hipErrorNotSupported) {
                     fused_ok = false;
                     break;
@@ -660,8 +660,8 @@ bool UkaEngine::record_verify_head(const __half* input, __half* scratch, int tok
             fused_ok = kernels::launch_lmhead_argmax(
                 w_output_.type, w_output_.ptr, vb_mixed_, tokens, vocab, hidden,
                 d_ban_mask_, ban_penalty_,
-                (sampling_.repeat_penalty > 1.0f) ? d_tok_hist_ : nullptr,
-                sampling_.repeat_penalty, predictions, ps);
+                (sampling_.repetition_penalty > 1.0f) ? d_tok_hist_ : nullptr,
+                sampling_.repetition_penalty, predictions, ps);
         }
         if (!fused_ok) {
             const auto kernel = tree && use_gguf_decode_order() && !std::getenv("UKA_NO_TREE_BATCH_HEAD")

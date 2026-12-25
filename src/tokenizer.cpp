@@ -382,7 +382,7 @@ std::string BpeTokenizer::gpt2_unicode_to_bytes(const std::string& piece) const 
     return out;
 }
 
-std::vector<int32_t> BpeTokenizer::encode(const std::string& text, bool recognize_thinking_tags) const {
+std::vector<int32_t> BpeTokenizer::encode(const std::string& text, bool recognize_thinking_tags, bool allow_special) const {
     std::vector<int32_t> ids;
     size_t pos = 0;
 
@@ -500,7 +500,7 @@ std::vector<int32_t> BpeTokenizer::encode(const std::string& text, bool recogniz
     std::string buf;
     while (pos < text.size()) {
         bool matched = false;
-        if (text[pos] == '<' && pos + 1 < text.size() && text[pos + 1] == '|') {
+        if (allow_special && text[pos] == '<' && pos + 1 < text.size() && text[pos + 1] == '|') {
             for (const auto& sp : special_tokens_) {
                 if (text.compare(pos, sp.size(), sp) == 0) {
                     encode_plain(buf);
@@ -513,8 +513,8 @@ std::vector<int32_t> BpeTokenizer::encode(const std::string& text, bool recogniz
                 }
             }
         }
-        if (!matched && recognize_thinking_tags && text[pos] == '<') {
-            static const std::string tags[] = {"<think>", "</think>"};
+        if (allow_special && !matched && recognize_thinking_tags && text[pos] == '<') {
+            static const std::string tags[] = {"<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"};
             for (const auto& tag : tags) {
                 if (text.compare(pos, tag.size(), tag) != 0) continue;
                 const auto it = piece_to_id_.find(tag);

@@ -1,3 +1,4 @@
+#include "uka/sampling_options.hpp"
 // Standalone runner for the Muse Glimmer 1.5 30B text model (P2) and its
 // official DFlash-2 block drafter (P4).
 //
@@ -16,6 +17,7 @@
 #include "uka/glimmer_graph.hpp"
 #include "uka/glimmer_loader.hpp"
 #include "uka/glimmer_server.hpp"
+#include "uka/glimmer_chat.hpp"
 #include "uka/glimmer_speculative_gpu.hpp"
 #include "uka/glimmer_tokenizer.hpp"
 
@@ -353,6 +355,8 @@ int main(int argc, char** argv) {
     std::string serve_addr;
     std::string hcp_text;
     std::string tokenizer_path;
+    uka::reasoning::Options reasoning_options;
+    bool chat = false;
     std::string prompt_text;
     std::string prompt_text_file;
     std::string tokenize_text;
@@ -367,6 +371,7 @@ int main(int argc, char** argv) {
     int64_t max_new = 16;
     int64_t max_seq = 0;
     int64_t chunk = 1024;
+    uka::SamplingParams sampling;
     int64_t draft_width = -1;
     bool adaptive = false;
     bool fixed_width_set = false;
@@ -383,7 +388,13 @@ int main(int argc, char** argv) {
             }
             return argv[++i];
         };
-        if (arg == "--model") model_dir = value("--model");
+        if (uka::sampling::option(arg)) {
+            if (!uka::sampling::set_option(sampling, arg, value(arg.c_str()))) {
+                std::printf("error: invalid %s\n", arg.c_str());
+                return 2;
+            }
+        }
+        else if (arg == "--model") model_dir = value("--model");
         else if (arg == "--drafter") drafter_dir = value("--drafter");
         else if (arg == "--dump-features") dump_features_dir = value("--dump-features");
         else if (arg == "--prompt-batch") prompt_batch_file = value("--prompt-batch");
@@ -406,6 +417,12 @@ int main(int argc, char** argv) {
         else if (arg == "--max-new") max_new = std::atoll(value("--max-new"));
         else if (arg == "--max-seq") max_seq = std::atoll(value("--max-seq"));
         else if (arg == "--tokenizer") tokenizer_path = value("--tokenizer");
+        else if (arg == "--chat") chat = true;
+        else if (arg == "--reasoning-effort") {
+            if (reasoning_options.effort) return 2;
+            reasoning_options.effort = value("--reasoning-effort");
+            chat = true;
+        }
         else if (arg == "--prompt-text") {
             prompt_text = value("--prompt-text");
             prompt_text_set = true;
@@ -484,6 +501,11 @@ int main(int argc, char** argv) {
         std::printf("error: --max-new must be >= 0 and --chunk > 0\n");
         return 2;
     }
+    if (!sampling.plain_argmax() && serve_addr.empty()) {
+        drafter_dir.clear();
+        adaptive = false;
+        draft_width = 0;
+    }
     if (adaptive && drafter_dir.empty()) {
         std::printf("error: --adaptive-draft/--draft-width auto needs --drafter\n");
         return 2;
@@ -527,6 +549,7 @@ int main(int argc, char** argv) {
         std::printf("error: --max-seq must be >= 0\n");
         return 2;
     }
+    if (chat && !prompt_text_set) { std::fprintf(stderr, "--chat requires --prompt-text or --prompt-text-file\n"); return 2; }
     if (prompt_ids_set && prompt_text_set) {
         std::printf("error: --prompt/--prompt-file cannot be combined with --prompt-text\n");
         return 2;
@@ -602,6 +625,7 @@ int main(int argc, char** argv) {
         options.device = device;
         options.max_seq = max_seq > 0 ? max_seq : 32768;
         options.chunk = chunk;
+        options.sampling = sampling;
         options.draft_width = draft_width;
         options.adaptive_draft = adaptive;
         options.hcp = hcp_text;
@@ -660,6 +684,17 @@ int main(int argc, char** argv) {
             prompt_text = buffer.str();
         }
         if (prompt_text_set) {
+            if (chat) {
+                GlimmerChatOptions options;
+                std::vector<GlimmerChatMessage> messages(1);
+                messages.front().role = "user";
+                messages.front().content = prompt_text;
+                if (!glimmer_prepare(messages, reasoning_options, options, error)) {
+                    std::fprintf(stderr, "%s\n", error.c_str());
+                    return 2;
+                }
+                prompt_text = glimmer_render_chat(messages, {}, options);
+            }
             prompt = tokenizer.encode(prompt_text);
             if (prompt.empty()) {
                 std::printf("error: --prompt-text encoded to zero tokens\n");
@@ -732,6 +767,11 @@ int main(int argc, char** argv) {
     const int64_t vocab = config.vocab;
 
     std::vector<float> logits(static_cast<size_t>(vocab), 0.0f);
+    uka::sampling::Sampler sampler;
+    sampler.reset(sampling, prompt);
+    auto pick = [&](const std::vector<float>& row) {
+        return sampler.active() ? sampler.next(row) : argmax(row.data(), vocab);
+    };
     std::vector<int32_t> generated;
     hcp::Adapter hcp_adapter;
     // Canonical stop tokens of the Muse Glimmer chat format: <|end_of_text|> and
@@ -764,8 +804,9 @@ int main(int argc, char** argv) {
                         static_cast<size_t>(vocab) * sizeof(float));
         }
         const double prefill = now_seconds() - start;
-        int32_t next = argmax(logits.data(), vocab);
+        int32_t next = pick(logits);
         for (int64_t step = 0; step < max_new; ++step) {
+            if (next < 0) { std::printf("error: no eligible token\n"); return 1; }
             generated.push_back(next);
             if (is_eos(next)) break;
             const std::span<const int32_t> one(&next, 1);
@@ -774,7 +815,7 @@ int main(int argc, char** argv) {
                 return 1;
             }
             ++position;
-            next = argmax(logits.data(), vocab);
+            next = pick(logits);
         }
         const double total = now_seconds() - start;
         std::printf("cpu prefill %.3f s, decode %.2f tok/s\n", prefill,
@@ -832,6 +873,7 @@ int main(int argc, char** argv) {
                 const std::vector<int32_t>& prompt = prompts[sample];
                 std::vector<int32_t> tokens = prompt;
                 if (!features_only) {
+                    sampler.reset(sampling, prompt);
                     gpu::Cache* gen_cache =
                         gpu::create_cache(config, static_cast<int64_t>(prompt.size()) + max_new + 1,
                                           error);
@@ -857,8 +899,9 @@ int main(int argc, char** argv) {
                         }
                         position += static_cast<int64_t>(rows);
                     }
-                    int32_t next = ok ? argmax(logits.data(), vocab) : 0;
+                    int32_t next = ok ? pick(logits) : 0;
                     for (int64_t step = 0; ok && step < max_new; ++step) {
+                        if (next < 0) { error = "no eligible token"; ok = false; break; }
                         tokens.push_back(next);
                         if (std::find(stop.begin(), stop.end(), next) != stop.end()) break;
                         if (!gpu::forward_decode(*model, *gen_cache, next, position, logits,
@@ -867,7 +910,7 @@ int main(int argc, char** argv) {
                             break;
                         }
                         ++position;
-                        next = argmax(logits.data(), vocab);
+                        next = pick(logits);
                     }
                     gpu::destroy_cache(gen_cache);
                     if (!ok) {
@@ -1029,9 +1072,10 @@ int main(int argc, char** argv) {
         }
         const double prefill = now_seconds() - start;
         print_vram("after prefill");
-        int32_t next = have_drafter ? 0 : argmax(logits.data(), vocab);
+        int32_t next = have_drafter ? 0 : pick(logits);
         const double decode_start = now_seconds();
         for (int64_t step = 0; !have_drafter && step < max_new; ++step) {
+            if (next < 0) { std::printf("error: no eligible token\n"); return 1; }
             generated.push_back(next);
             if (is_eos(next)) break;
             if (!gpu::forward_decode(*model, *cache, next, position, logits, error)) {
@@ -1041,7 +1085,7 @@ int main(int argc, char** argv) {
             hcp_adapter.observe({hcp::specialize::PlanPhase::Decode, 1,
                                  static_cast<uint32_t>(position + 1)});
             ++position;
-            next = argmax(logits.data(), vocab);
+            next = pick(logits);
         }
         const double decode = now_seconds() - decode_start;
         print_vram("after decode");

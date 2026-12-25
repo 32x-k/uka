@@ -1,5 +1,6 @@
 #pragma once
 #include "native.hpp"
+#include "uka/reasoning.hpp"
 #include <fstream>
 #include <memory>
 #include <unordered_map>
@@ -84,6 +85,16 @@ public:
     require(tokens.size() == 1000 && tokens[bos] == "<s>" &&
             tokens[eos] == "</s>" && tokens[3] == "[INST]" &&
             tokens[4] == "[/INST]");
+    const auto &spec = field(field(j, "model_settings_builder"), "reasoning_effort");
+    const auto &values = field(spec, "values", Json::Array).arr;
+    const auto &caps = uka::reasoning::nano;
+    require(tokens[36] == "[MODEL_SETTINGS]" && tokens[37] == "[/MODEL_SETTINGS]" &&
+            str(spec, "type") == "enum" && str(spec, "default") == caps.tokenizer_default &&
+            flag(spec, "accepts_none") && values.size() == caps.levels.size());
+    for (auto level : caps.levels)
+      require(std::count_if(values.begin(), values.end(), [&](const auto &v) {
+        return v.type == Json::String && v.sval == level;
+      }) == 1);
     for (auto &v : field(j, "vocab", Json::Array).arr) {
       require(number(v, "rank") + 1000 == tokens.size());
       auto bytes = unbase64(str(v, "token_bytes"));
@@ -112,9 +123,29 @@ public:
     }
     return ids;
   }
-  std::vector<int> chat(const std::string &s) const {
-    auto ids = encode(s);
-    ids.insert(ids.begin(), {bos, 3});
+  void settings(std::vector<int> &ids, const uka::reasoning::Options &opt) const {
+    uka::reasoning::Settings resolved;
+    std::string error;
+    require(uka::reasoning::resolve(uka::reasoning::nano, opt, resolved, error));
+    auto json = encode("{\"reasoning_effort\": \"" + resolved.effort + "\"}");
+    ids.push_back(36);
+    ids.insert(ids.end(), json.begin(), json.end());
+    ids.push_back(37);
+  }
+  std::vector<int> chat(const std::string &s, const uka::reasoning::Options &opt = {}) const {
+    return instruction(s, &opt);
+  }
+  // Keep the original one-shot prompt when no CLI control was supplied.
+  std::vector<int> cli_chat(const std::string &s, const uka::reasoning::Options &opt) const {
+    return instruction(s, opt.effort || opt.enable || opt.preserve ? &opt : nullptr);
+  }
+  std::vector<int> instruction(const std::string &s, const uka::reasoning::Options *opt) const {
+    std::vector<int> ids{bos};
+    if (opt)
+      settings(ids, *opt);
+    ids.push_back(3);
+    auto body = encode(s);
+    ids.insert(ids.end(), body.begin(), body.end());
     ids.push_back(4);
     return ids;
   }

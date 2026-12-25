@@ -17,6 +17,7 @@
 // q = point-mass at draft_tok (the engine's original behavior).
 
 #include <algorithm>
+#include "uka/common_sampling.hpp"
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -125,51 +126,10 @@ inline void target_dist(const float* logits, int n, float temperature,
         return;
     }
 
-    const int K = std::clamp(top_k > 0 ? top_k : 256, 1, n);
-    std::vector<std::pair<float, int32_t>> top;
-    top.reserve(K + 1);
-    float kth_min = -1e30f;
-    for (int i = 0; i < n; ++i) {
-        const float v = logits[i];
-        if (static_cast<int>(top.size()) < K) {
-            top.push_back({v, i});
-            if (static_cast<int>(top.size()) == K) {
-                std::make_heap(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-                kth_min = top.front().first;
-            }
-        } else if (v > kth_min) {
-            std::pop_heap(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-            top.back() = {v, i};
-            std::push_heap(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-            kth_min = top.front().first;
-        }
-    }
-    std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-
-    const double inv_t = 1.0 / std::max(1e-4, double(temperature));
-    const double max_l = top[0].first;
-    double sum = 0.0;
-    std::vector<double> probs(top.size());
-    for (size_t i = 0; i < top.size(); ++i) {
-        probs[i] = std::exp((double(top[i].first) - max_l) * inv_t);
-        sum += probs[i];
-    }
-    const double inv_sum = (sum > 0.0) ? (1.0 / sum) : 1.0;
-    double cum = 0.0;
-    size_t keep = top.size();
-    const double tp = std::clamp(double(top_p), 0.01, 1.0);
-    for (size_t i = 0; i < top.size(); ++i) {
-        probs[i] *= inv_sum;
-        cum += probs[i];
-        if (cum >= tp) { keep = i + 1; break; }
-    }
-    const double norm = (cum > 0.0) ? (1.0 / cum) : 1.0;
-    out.toks.reserve(keep);
-    out.probs.reserve(keep);
-    for (size_t i = 0; i < keep; ++i) {
-        if (probs[i] * norm <= 0.0) continue; // underflow: zero-mass entries never select
-        out.toks.push_back(top[i].second);
-        out.probs.push_back(probs[i] * norm);
+    SamplingParams p{.temperature = temperature, .top_p = top_p, .top_k = top_k};
+    for (auto row : sampling::distribution({logits, size_t(n)}, {}, p)) {
+        out.toks.push_back(row.id);
+        out.probs.push_back(row.value);
     }
 }
 

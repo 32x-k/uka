@@ -1,5 +1,6 @@
 #pragma once
 #include "uka/quant.hpp"
+#include "uka/common_sampling.hpp"
 #include "uka/tree_spec.hpp"
 
 #include <hip/hip_fp16.h>
@@ -552,9 +553,10 @@ void launch_hist_apply_ops(uint32_t* hist, const int32_t* ops, int n_ops, hipStr
 // launch_apply_logit_bias first when penalties are needed.
 void launch_gpu_argmax_fast(const float* logits, int32_t* out_token, int vocab, hipStream_t stream);
 
-// Sorting-free GPU Top-K/Top-P sampler for huge vocab (e.g. 248,320):
-// 2-level (count, mass) histogram dual-pivot search + masked Gumbel-Max pick.
-// Writes exactly ONE int32 token id; no host copy, no full-vocab sort.
+// scratch contains 2*vocab candidates. bits is one raw mt19937_64 draw.
+bool launch_gpu_sample(const float* logits, int32_t* out, int vocab, SamplingParams params,
+                       uint64_t bits, const uint32_t* counts, sampling::Candidate* scratch,
+                       hipStream_t stream);
 void launch_gpu_sample_top_kp(const float* logits, int32_t* out_token, int vocab,
                               float temperature, int top_k, float top_p,
                               uint64_t seed, hipStream_t stream);

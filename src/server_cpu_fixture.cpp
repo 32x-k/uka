@@ -84,7 +84,7 @@ void store_fixed_prefix_checkpoint(CheckpointStore& store, const std::vector<int
 }
 } // namespace
 
-void UkaEngine::set_sampling(const SamplingParams&) {}
+bool UkaEngine::set_sampling(const SamplingParams& p) { return p.valid(); }
 double UkaEngine::model_bpw() const { return 0.0; }
 bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& ids, int32_t& next,
                                      int& cache_hit, std::string&, const std::vector<VisionInjection>*,

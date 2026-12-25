@@ -59,21 +59,19 @@ __device__ inline void compact_ordered(const float *scores, int n, int *ids,
 }
 // Four radix passes find the exact cutoff. Compact in token order,
 // breaking cutoff ties by the original position, including across tiles.
-__device__ inline void choose_row(const float *scores, int n, int *ids,
-                                  int stride = 0) {
-  scores += blockIdx.x * stride;
-  ids += blockIdx.x * top;
-  n += blockIdx.x;
+template <int K>
+__device__ inline void radix_row(const float *scores, int n, int *ids,
+                                 unsigned *floor = nullptr) {
   __shared__ int hist[256], needed;
   __shared__ unsigned prefix;
   int t = threadIdx.x;
-  if (n <= top) {
+  if (n <= K) {
     for (int i = t; i < n; i += 256)
       ids[i] = i;
     return;
   }
   if (!t) {
-    needed = top;
+    needed = K;
     prefix = 0;
   }
   unsigned mask = 0;
@@ -95,7 +93,18 @@ __device__ inline void choose_row(const float *scores, int n, int *ids,
     mask |= 255u << shift;
     __syncthreads();
   }
-  compact_ordered(scores, n, ids, prefix, needed);
+  if (floor) {
+    if (!t)
+      *floor = prefix;
+  } else {
+    compact_ordered(scores, n, ids, prefix, needed);
+  }
+}
+
+__device__ inline void choose_row(const float *scores, int n, int *ids,
+                                  int stride = 0) {
+  radix_row<top>(scores + blockIdx.x * stride, n + blockIdx.x,
+                 ids + blockIdx.x * top);
 }
 
 __global__ void choose(const float *scores, int n, int *ids, int stride = 0) {

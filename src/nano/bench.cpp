@@ -301,14 +301,14 @@ void sparse(int n, bool ties, bool benchmark) {
 // where the normalisation divides). No atomics anywhere, so a second split-K
 // run has to land on the same bits; the CPU mirror of this arithmetic is
 // pinned separately by uka-nano-short-mqa-test.
-void short_mqa_compare(bool benchmark) {
-  constexpr int tokens = 4;
-  int count = dsa::top, keys = count + tokens - 1;
+template <class Acc> void short_mqa_compare(bool benchmark, int tokens) {
+  int count = dsa::top, keys = count;
   int splits = short_mqa_splits(keys), stride = dsa::top * 512;
   // Token m reads keys [0, count + m), at kv + m * stride.
   Buffer<float> q(tokens * 4096), kv(size_t(tokens) * stride);
   Buffer<float> strict(tokens * 4096), split(tokens * 4096),
       repeat(tokens * 4096);
+  std::mt19937 rng(35031);
   std::vector<float> hq(q.n), hkv(kv.n);
   for (auto &x : hq)
     x = (int(rng() % 201) - 100) * .01f;
@@ -316,7 +316,7 @@ void short_mqa_compare(bool benchmark) {
     x = (int(rng() % 201) - 100) * .01f;
   q.put(hq.data());
   kv.put(hkv.data());
-  ShortMqaWorkspace workspace;
+  ShortMqaWorkspace<Acc> workspace;
   workspace.reserve(tokens, splits);
   Graph strict_graph([&](hipStream_t st) {
     short_mqa<<<dim3(dsa::heads, tokens), 256, 0, st>>>(q.p, kv.p, count,
@@ -332,22 +332,25 @@ void short_mqa_compare(bool benchmark) {
   });
   auto want = strict.get(), got = split.get(), again = repeat.get();
   double err = 0, scale = 0;
-  unsigned differs = 0;
+  unsigned differs = 0, strict_diff = 0;
   for (size_t i = 0; i < want.size(); i++) {
-    require(std::isfinite(got[i]));
+    require(std::isfinite(got[i]) && std::isfinite(want[i]));
+    strict_diff += std::bit_cast<unsigned>(got[i]) != std::bit_cast<unsigned>(want[i]);
     err = std::max(err, std::abs(double(got[i]) - want[i]));
     scale = std::max(scale, std::abs(double(want[i])));
     differs += std::bit_cast<unsigned>(got[i]) != std::bit_cast<unsigned>(again[i]);
   }
   printf("short_mqa tokens=%d keys=%d splits=%d max_abs=%.6g rel=%.3g "
-         "repeat_diff=%u\n",
-         tokens, keys, splits, err, err / std::max(scale, 1e-30), differs);
+         "repeat_diff=%u strict_diff=%u acc_bits=%zu\n",
+         tokens, keys, splits, err, err / std::max(scale, 1e-30), differs,
+         strict_diff, sizeof(Acc) * 8);
   require(differs == 0);
   require(err <= 1e-4 * std::max(scale, 1.0));
   if (benchmark) {
     measure("short_mqa strict", strict_graph);
-    measure("short_mqa split", split_graph);
+    measure(sizeof(Acc) == 8 ? "short_mqa f64" : "short_mqa split", split_graph);
   }
+  workspace.release();
 }
 // EXL3-INT8: the trellis decode, the two Hadamards and the Int8W32 paths,
 // checked against the CPU reference on the same synthetic buffers. The two
@@ -820,7 +823,7 @@ void dsa_gvr(bool benchmark) {
     require(g == ref && st == ref);
   }
 
-  for (int n : {4096, 32768, 131072}) {
+  for (int n : {4096, 32768, 49152, 65536, 98304, 131072}) {
     Buffer<float> scores(n);
     Buffer<int> ids(n), ids_gvr(n), ids_stream(n);
     Buffer<unsigned> ck(gvr::cap_default), threshold(1), count(1);
@@ -943,6 +946,99 @@ void dsa_gvr(bool benchmark) {
   }
 }
 
+static void dsa_dosa() {
+  using namespace nano::dsa;
+  std::mt19937 gen(1379);
+  std::normal_distribution<float> normal;
+  for (int stride : {4096, 32768, 131072, 4103}) {
+    // Exercise a partial key tile and 256 independent rows outside timing.
+    int rows = stride == 4103 ? 256 : 16;
+    int n = stride - rows + 1;
+    std::vector<Row8> host(stride);
+    std::vector<Query8> batch(rows);
+    for (auto &row : host)
+      row = benchmark_row(gen, normal);
+    for (auto &q : batch)
+      for (int h = 0; h < ih; ++h) {
+        float x[idim];
+        for (auto &v : x)
+          v = normal(gen);
+        q.heads[h].pack(x);
+        q.mix[h] = normal(gen);
+      }
+    Buffer<Row8> cache(stride);
+    Buffer<Query8> queries(rows);
+    Buffer<float> scores(rows * stride);
+    Buffer<int> ids(rows * top);
+    Buffer<unsigned> cut(rows);
+    Buffer<dosa::Expanded> expanded(rows);
+    cache.put(host.data());
+    queries.put(batch.data());
+    auto run = [&](Selector mode, void *work, hipStream_t st) {
+      dosa::rank(mode, queries.p, cache.p, scores.p, stride, n, rows, work, st);
+      choose<<<rows, 256, 0, st>>>(scores.p, n, ids.p, stride);
+    };
+    Graph a([&](hipStream_t st) { run(Selector::Standard, nullptr, st); });
+    auto ref = ids.get();
+    auto full = scores.get();
+    Graph b([&](hipStream_t st) { run(Selector::Dosa, cut.p, st); });
+    require(ids.get() == ref);
+    auto pruned = scores.get();
+    int skipped = 0, total = 0;
+    for (int m = 0; m < rows; ++m)
+      for (int j = 0; j < n + m; ++j) {
+        int i = m * stride + j;
+        if (j % dosa::block == 0) {
+          ++total;
+          skipped += pruned[i] == -INFINITY;
+        }
+        require(pruned[i] == -INFINITY ||
+                !std::memcmp(&full[i], &pruned[i], sizeof(float)));
+      }
+    // A missing store must not inherit a correct score or ID from the
+    // preceding graph. Keep these fills outside the measured graph.
+    auto invalidate = [&] {
+      HIP(hipMemset(scores.p, 0xff, scores.n * sizeof(float)));
+      HIP(hipMemset(ids.p, 0xff, ids.n * sizeof(int)));
+      HIP(hipDeviceSynchronize());
+    };
+    invalidate();
+    Graph c([&](hipStream_t st) { run(Selector::Plus, expanded.p, st); });
+    auto selected = ids.get();
+    auto tiled = scores.get();
+    invalidate();
+    c.launch();
+    c.sync();
+    require(selected == ids.get());
+    auto replay = scores.get();
+    int hits = 0;
+    for (int m = 0; m < rows; ++m) {
+      require(!std::memcmp(full.data() + m * stride, tiled.data() + m * stride,
+                           (n + m) * sizeof(float)));
+      require(!std::memcmp(tiled.data() + m * stride, replay.data() + m * stride,
+                           (n + m) * sizeof(float)));
+      auto first = ref.begin() + m * top;
+      for (int j = 0; j < top; ++j) {
+        int i = m * top + j;
+        require(selected[i] >= 0 && selected[i] < n + m &&
+                (!j || selected[i - 1] < selected[i]));
+        hits += std::binary_search(first, first + top, selected[i]);
+      }
+    }
+    require(selected == ref);
+    printf("n=%d rows=%d exact=1 skipped=%d/%d repeat=1 recall=%.6f\n",
+           stride, rows, skipped, total, double(hits) / (rows * top));
+    if (rows != 16)
+      continue;
+    for (auto *candidate : {&b, &c}) {
+      measure("choose", a);
+      measure(candidate == &b ? "dosa" : "dosa++", *candidate);
+      measure(candidate == &b ? "dosa" : "dosa++", *candidate);
+      measure("choose", a);
+    }
+  }
+}
+
 int main(int argc, char **argv) {
   setbuf(stdout, nullptr);
   int devices, hot = -1, cold = -1;
@@ -977,6 +1073,16 @@ int main(int argc, char **argv) {
     }
     return 0;
   }
+  if (argc == 2 && std::string(argv[1]) == "--dsa-dosa") {
+    require(hot >= 0 || cold >= 0);
+    for (int device : {hot, cold})
+      if (device >= 0) {
+        HIP(hipSetDevice(device));
+        printf("DSA device=%d\n", device);
+        dsa_dosa();
+      }
+    return 0;
+  }
   if (argc == 2 && std::string(argv[1]) == "--dsa-gvr") {
     require(hot>=0 && cold>=0);
     for(int device:{hot,cold}){
@@ -995,7 +1101,10 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (argc == 2 && std::string(argv[1]) == "--dsa-mqa") {
-    short_mqa_compare(true);
+    for (int tokens : {1, 4}) {
+      short_mqa_compare<float>(true, tokens);
+      short_mqa_compare<double>(true, tokens);
+    }
     return 0;
   }
   require(argc == 1 && cold >= 0);

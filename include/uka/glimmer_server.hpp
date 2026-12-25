@@ -1,4 +1,5 @@
 #pragma once
+#include "uka/common_sampling.hpp"
 
 #include <cstdint>
 #include <string>
@@ -7,6 +8,7 @@
 namespace uka::glimmer {
 
 struct GlimmerServerOptions {
+    SamplingParams sampling;
     std::string host = "127.0.0.1";
     int port = 18080;
     std::string model_id = "muse-glimmer-1.5-30b-int4";

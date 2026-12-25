@@ -1,6 +1,7 @@
 #pragma once
 
 #include "uka/glimmer_json.hpp"
+#include "uka/reasoning.hpp"
 
 #include <cstdint>
 #include <string>
@@ -50,6 +51,10 @@ struct GlimmerAssistantOutput {
     std::vector<GlimmerToolCall> tool_calls;
     bool end_of_turn = true;
 };
+
+bool glimmer_prepare(const std::vector<GlimmerChatMessage>& messages,
+                     const reasoning::Options& request, GlimmerChatOptions& options,
+                     std::string& error);
 
 // Renders the full prompt, including the leading <|begin_of_text|>.
 std::string glimmer_render_chat(const std::vector<GlimmerChatMessage>& messages,
