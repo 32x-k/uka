@@ -997,6 +997,14 @@ if(Python3_Interpreter_FOUND)
 endif()
 
 # Isolated Nano synthetic fixtures. No runtime/model dependencies.
+set(UKA_NANO_CHUNK 256 CACHE STRING "Maximum Nano EXL3 prefill block (512 opt-in)")
+add_executable(uka-nano-prefill-layout-test src/nano/prefill_layout_test.cpp
+    src/nano/prefill_capacity_test.cpp)
+target_include_directories(uka-nano-prefill-layout-test PRIVATE include)
+target_compile_features(uka-nano-prefill-layout-test PRIVATE cxx_std_20)
+target_compile_options(uka-nano-prefill-layout-test PRIVATE -Wall -Wextra -Werror)
+uka_add_test(uka-nano-prefill-layout-test cpu-fast uka-nano-prefill-layout-test)
+
 add_executable(uka-nano-test src/nano/test.cpp)
 target_include_directories(uka-nano-test PRIVATE include)
 target_compile_features(uka-nano-test PRIVATE cxx_std_20)
@@ -1128,6 +1136,7 @@ if(UKA_PCRE2_8)
         target_compile_options(${target} PRIVATE -O3 -Wall -Wextra -Werror -ffp-contract=off)
         target_link_libraries(${target} PRIVATE ${UKA_PCRE2_8})
     endforeach()
+    target_compile_definitions(uka-nano-generate PRIVATE UKA_NANO_CHUNK=${UKA_NANO_CHUNK})
     target_compile_options(uka-nano-generate PRIVATE -Rpass-analysis=kernel-resource-usage ${HIP_ARCH_FLAGS})
     target_link_libraries(uka-nano-generate PRIVATE amdhip64)
     add_custom_target(uka-nano
@@ -1148,6 +1157,7 @@ if(UKA_PCRE2_8)
     target_compile_features(uka-nano-generate-native PRIVATE cxx_std_23)
     target_include_directories(uka-nano-generate-native PRIVATE include src/runtime/amd)
     target_compile_definitions(uka-nano-generate-native PRIVATE UKA_NATIVE_PROCESS=1 UKA_NANO_ACCESS=1)
+    target_compile_definitions(uka-nano-generate-native PRIVATE UKA_NANO_CHUNK=${UKA_NANO_CHUNK})
     target_compile_options(uka-nano-generate-native PRIVATE -O3 -Wall -Wextra -Werror
         -Wno-unused-parameter -Wno-unused-result -Wno-unused-value
         -ffp-contract=off -Rpass-analysis=kernel-resource-usage ${HIP_ARCH_FLAGS})

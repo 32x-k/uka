@@ -13,6 +13,7 @@
 #include "commit.hpp"
 #include "draft_readback.hpp"
 #include "descriptor_slots.hpp"
+#include "prefill_layout.hpp"
 #include "device.hpp"
 #include "engram_sidecar.hpp"
 #include "exl3_kernels.hpp"
@@ -517,17 +518,19 @@ struct Exl3Model {
   // tail. UKA_NANO_PREFILL_CHUNK caps it so the old shape stays reachable for
   // an A/B.
   static constexpr int chunk = UKA_NANO_CHUNK;
+  static_assert(chunk >= 64 && chunk <= 512 && (chunk & (chunk - 1)) == 0);
   // GDP recurrent banks. Plain decode updates the live bank in place; Verify
   // advances through the others and accepts by moving the live index.
   static constexpr int banks = 5;
   static constexpr int stride = H * V * K;
   static constexpr size_t state_size = size_t(32) * stride;
   static constexpr int cap_in = chunk * 4 * D;
+  static constexpr size_t hidden_rows = prefill_layout::hidden_floats(chunk);
   // The widest burst one row writes into the residual buffer is the GDP
   // layer's six projections, which land side by side: D + R*D + R*H*V + H*R +
   // H + H*V floats. A chunk-width pass writes that burst once per row, so the
   // buffer is sized by the row count and not by the widest single row.
-  static constexpr int out_row = D + R * D + R * H * V + H * R + H + H * V;
+  static constexpr int out_row = prefill_layout::out_row;
   static constexpr int cap_out = chunk * out_row;
   static constexpr int tap_count = 4 * Conv4::width;
   // Four convolution taps, A_log, dt_bias and the output norm of one GDP
@@ -1121,9 +1124,9 @@ struct Exl3Model {
     return true;
   }
 
-  // S9: register the scratch regions this model allocates. Each one is a
-  // distinct hipMalloc, so a region of the ledger is a buffer, and a pass that
-  // leases a size class gets the buffers of that class in registration order.
+  // S9 tracks distinct physical arena regions. When draft uses wide, its
+  // former slot tracks the shared mixer/grouped block instead. One lease
+  // covers all serial uses until the existing head wait retires the pass.
   void hcp_pool_init() {
     hcp_pool_bytes = {uint64_t(chunk) * D * sizeof(float),
                       uint64_t(chunk) * D * sizeof(float),
@@ -1131,7 +1134,8 @@ struct Exl3Model {
                       uint64_t(chunk) * D * sizeof(float),
                       uint64_t(chunk) * (E + L) * sizeof(float),
                       uint64_t(chunk) * L * sizeof(float),
-                      uint64_t(chunk) * 2 * D * sizeof(float),
+                      uint64_t(chunk) * (dtmp == wide ? A * L : 2 * D) *
+                          sizeof(float),
                       uint64_t(chunk) * 3 * D * sizeof(float),
                       uint64_t(chunk) * A * F * sizeof(float),
                       uint64_t(chunk) * A * L * sizeof(float),
@@ -1941,7 +1945,7 @@ struct Exl3Model {
   // and it is invisible until the timing shifts. A slot run is one pass wide,
   // so the ring holds two chunks: a block of `chunk` rows always fits, and the
   // drain on wrap keeps a run from being reused while its copy is in flight.
-  static constexpr int id_ring = 2 * chunk;
+  static constexpr int id_ring = prefill_layout::id_slots(chunk);
   int32_t *id_stage = nullptr;
   int id_at = 0;
   void put_ids(int32_t *dst, const int *ids, int n) {
@@ -2015,6 +2019,7 @@ struct Exl3Model {
     };
     for (int b : {32, 16, 8, 4, 2, 1}) {
       w = b;
+      const int cap = int(prefill_layout::submit_limit(chunk, per_row ? 1 : w));
       for (auto &job : gjobs) {
         if (job[2] != b)
           continue;
@@ -2022,7 +2027,7 @@ struct Exl3Model {
         for (int r = 0; r < (per_row ? job[2] : 1); r++) {
           push_exl3(e, xs + size_t(job[1] + r) * sx,
                     ys + size_t(job[1] + r) * sy);
-          if (++n == int(jobs_cap))
+          if (++n == cap)
             flush();
         }
       }
@@ -2265,20 +2270,19 @@ struct Exl3Model {
     hcp_stats = ck.stats();
     Exl3Stats stats = hcp_stats;
     long_buf.cfg = dsa::execution_config(limit);
-    Exl3Sizes sizes =
-        exl3_sizes(stats, 3 * GiB / 2 +
-                              DsaLong::workspace_extra(limit, mtp, chunk, long_buf.cfg));
-    using hcp::foundation::SerialScratch;
-    constexpr SerialScratch mixer{chunk * 4096 * sizeof(float),
-                                  chunk * H * V * sizeof(float)};
-    constexpr SerialScratch residual{chunk * 3 * D * sizeof(float),
-                                     chunk * 2 * D * sizeof(float)};
-    const bool share = dsa::env_flag("UKA_NANO_SHARE_SCRATCH");
-    const size_t saved = share ? mixer.saved() + residual.saved() : 0;
-    if (saved && dsa::env_flag("UKA_NANO_REINVEST"))
-      sizes.workspace -= saved;
-    if (share)
-      std::cout << "scratch_saved_bytes=" << saved << std::endl;
+    // Freeze placement at the previous capacity, including the legacy
+    // reinvest option. Additional savings belong exclusively to prefill.
+    constexpr int placement_rows = std::min(chunk, 256);
+    Exl3Sizes sizes = exl3_sizes(stats, 3 * GiB / 2 + DsaLong::workspace_extra(
+        limit, mtp, placement_rows, long_buf.cfg));
+    namespace pl = prefill_layout;
+    const pl::Layout layout{chunk, dsa::env_flag("UKA_NANO_SHARE_SCRATCH")};
+    if (layout.share && dsa::env_flag("UKA_NANO_REINVEST"))
+      sizes.workspace -= size_t(placement_rows) * (H * V + 2 * D) * sizeof(float);
+    if (layout.share)
+      std::cout << "scratch_saved_bytes=" << layout.saved()
+                << " scratch_saved_MiB=" << double(layout.saved()) / (1 << 20)
+                << std::endl;
     // The workspace estimate excludes HIP runtime allocations and arena
     // fragmentation. Leave four 128 MiB chunks outside expert placement.
     constexpr size_t placement_guard = GiB / 2;
@@ -2324,11 +2328,12 @@ struct Exl3Model {
     require(hot_total == plan.hot_experts());
     // Activations, recurrent state and the KV cache.
     gpu[0].select();
-    out = (float *)gpu[0].alloc(cap_out * sizeof(float));
+    out = layout.allocate(gpu[0], pl::Out);
     act = (float *)gpu[0].alloc(cap_in * sizeof(float));
     // GDP and attention run in distinct layers. Draft starts only after
     // forward has exported the residual into drows/dcarry.
-    mixer.allocate(gpu[0], mqa, gdp_out, share);
+    mqa = layout.allocate(gpu[0], pl::Mqa);
+    gdp_out = layout.allocate(gpu[0], pl::Gdp);
     tokens = (Token *)gpu[0].alloc(chunk * sizeof(Token));
     ids_dev = (int32_t *)gpu[0].alloc(chunk * sizeof(int32_t));
     state = (float *)gpu[0].alloc(size_t(mtp ? banks : 1) * state_size *
@@ -2345,7 +2350,7 @@ struct Exl3Model {
       long_buf.init(gpu[0], gpu[1], limit, mtp, chunk);
     else
       cache = (float *)gpu[0].alloc(9 * dsa::top * 512 * sizeof(float));
-    wide = (float *)gpu[0].alloc(residual.first);
+    wide = layout.allocate(gpu[0], pl::Wide);
     dx = (float *)gpu[0].alloc(chunk * D * sizeof(float));
     dshort = (float *)gpu[0].alloc(chunk * D * sizeof(float));
     dproj = (float *)gpu[0].alloc(chunk * (E + L) * sizeof(float));
@@ -2354,22 +2359,24 @@ struct Exl3Model {
     dhid = (float *)gpu[0].alloc(chunk * D * sizeof(float));
     // One row per chunk row: a chunked prefill copies the whole block's hidden
     // state here, and the widest block is the chunk. A round uses the first four.
-    drows = (float *)gpu[0].alloc(size_t(chunk) * D * sizeof(float));
+    drows = (float *)gpu[0].alloc(hidden_rows * sizeof(float));
     dcarry = (float *)gpu[0].alloc(D * sizeof(float));
-    dtmp = share ? wide : (float *)gpu[0].alloc(residual.second);
+    dtmp = layout.allocate(gpu[0], pl::Draft);
     hval = (float *)gpu[0].alloc(size_t(chunk) * 64 * sizeof(float));
     hidx = (int *)gpu[0].alloc(size_t(chunk) * 64 * sizeof(int));
     hbest = (int *)gpu[0].alloc(size_t(chunk) * sizeof(int));
     stage[0] = (float *)gpu[0].alloc(cap_in * sizeof(float));
-    pre[0] = (float *)gpu[0].alloc(size_t(chunk) * A * F * sizeof(float));
-    eout[0] = (float *)gpu[0].alloc(chunk * A * L * sizeof(float));
-    gmoe_x[0] = (float *)gpu[0].alloc(chunk * A * L * sizeof(float));
-    gmoe_e[0] = (float *)gpu[0].alloc(chunk * A * L * sizeof(float));
+    pre[0] = layout.allocate(gpu[0], pl::Pre);
+    eout[0] = layout.allocate(gpu[0], pl::Eout);
+    gmoe_x[0] = layout.allocate(gpu[0], pl::Gather);
+    gmoe_e[0] = layout.allocate(gpu[0], pl::Down);
     gmoe_idx[0] = (int *)gpu[0].alloc(chunk * A * sizeof(int));
     gmoe_pos[0] = (int *)gpu[0].alloc(chunk * A * sizeof(int));
     // The cold half of a chunk's expert output, peer-copied here so the
     // weighted sum runs on the R9700 instead of the host.
-    eout1c = (float *)gpu[0].alloc(chunk * A * L * sizeof(float));
+    eout1c = layout.allocate(gpu[0], pl::Peer);
+    layout.bind({&mqa, &gdp_out, &gmoe_x[0], &gmoe_e[0], &wide, &dtmp,
+                 &pre[0], &eout[0], &eout1c, &out});
     moe_devs = (int8_t *)gpu[0].alloc(chunk * A);
     moe_w = (float *)gpu[0].alloc(chunk * A * sizeof(float));
     gpu[1].select();
@@ -2878,8 +2885,11 @@ struct Exl3Model {
   // One arrival counter per (job, tile) for the fused pass. The kernel resets
   // the counter it took, so the buffer only has to be zeroed once.
   DevBuf tickets[2];
+  // CPU capacity replay uses these descriptor sizes for both backends.
+  static_assert(sizeof(Exl3Job) == 88 && sizeof(DenseJob) == 32);
+  static_assert(sizeof(HcpExpert) == 32 && sizeof(HcpGroup) == 24);
   static constexpr int ticket_tiles = 256;
-  static constexpr int ticket_jobs = 640; // chunk * A for the widest chunk
+  static constexpr int ticket_jobs = prefill_layout::jobs_cap; // per submit
   // The descriptor copy is asynchronous, so the host staging buffer has to
   // outlive the enqueue. A device-resident layer enqueues a dozen batches
   // between two waits, so the ring is sized past that and `ring_slot` drains
@@ -2891,13 +2901,11 @@ struct Exl3Model {
   int ring_pending[2] = {0, 0};
   std::vector<Exl3Job> jobs;
   std::vector<DenseJob> dense_jobs;
-  // One submit never carries more than 64 rows of the widest routed batch, so
-  // the descriptor stride is that and not a whole chunk: a slot is 64 * A jobs,
-  // and a chunk four times wider must not quadruple every slot. A grouped pass
-  // packs one job per expert run, so its widest width bucket is at most one run
-  // per expert, which is under this cap as well; the submit sites split on it
-  // so the invariant is enforced where the jobs are queued.
-  static constexpr size_t jobs_cap = size_t(64) * A;
+  // A slot holds 64 * A job descriptors,
+  // independent of the number of submits. Grouped runs can repeat an expert
+  // within a width bucket. Limit both the descriptor count and, for 512,
+  // the live raw split workspace (640 rows x 32768 floats = 80 MiB).
+  static constexpr size_t jobs_cap = prefill_layout::jobs_cap;
 
   // ---- device-resident job descriptors -------------------------------------
   // A fixed-shape sublayer resubmits a byte-identical descriptor array on every
@@ -5187,6 +5195,8 @@ struct Exl3Model {
     auto &o = int8.at("output");
     require(o.rows == 262144 && o.cols == D);
     const int rows = every_row ? int(M) : 1;
+    // Only plain and verify request every row. Prefill emits one prediction.
+    static_assert(cap_out >= 4 * 262144);
     const float *src = every_row ? dhid : dhid + size_t(M - 1) * D;
     use(0);
     if (every_row) {
@@ -5575,7 +5585,7 @@ struct Exl3Model {
       HIP(hipMemcpyAsync(draft_readback.ids.data(), ids_dev, M * sizeof(int32_t),
                          hipMemcpyDeviceToHost, 0));
     if (mtp) {
-      require(size_t(M) * D <= size_t(cap_in));
+      require(size_t(M) * D <= hidden_rows);
       // The block's own hidden state stays on the device: the round's replay and
       // the next round's draft chain read it there, so there is nothing to gain
       // from a host copy that the host then copies back row by row.
@@ -5619,18 +5629,15 @@ struct Exl3Model {
   void fill_draft_cache(std::span<const int> ids, int base, int block) {
     if (!mtp || sampler.active())
       return;
-    // The last prompt row drafts nothing: the first decode round starts from it.
-    const int rows = std::min(block, int(ids.size()) - 1 - base);
+    const auto inputs = prefill_layout::draft_inputs(ids, block);
+    const int rows = int(inputs.size());
     if (rows > 0) {
-      // The tokens this chunk's rows embed are the ones after them, and the KV
-      // row is the absolute position, so the two indices differ once a chunk
-      // starts past row 0.
-      put_ids(ids_dev, &ids[size_t(base) + 1], rows);
+      put_ids(ids_dev, inputs.data(), rows);
       for (int m = 0; m < rows; ++m)
         draft_dev(base + m, base + m, drows + size_t(m) * D, true, m);
     }
     // A wider pass does not publish the carry row the way a single row does.
-    if (base + block >= int(ids.size()))
+    if (rows < block)
       HIP(hipMemcpyAsync(dcarry, drows + size_t(block - 1) * D,
                          D * sizeof(float), hipMemcpyDeviceToDevice, 0));
   }
@@ -5665,6 +5672,12 @@ struct Exl3Model {
     while (position < int(ids.size())) {
       auto rest = ids.subspan(size_t(position));
       int n = int(rest.size());
+      if constexpr (chunk >= 512) {
+        if (n >= 512 && cap >= 512 && !serial) {
+          prefill_block<512>(rest, next);
+          continue;
+        }
+      }
       if (n >= 256 && cap >= 256 && !serial) {
         prefill_block<256>(rest, next);
       } else if (n >= 128 && cap >= 128 && !serial) {

@@ -124,3 +124,61 @@ run the following command under the same lease in place of the server.
 ```sh
 gpu-run all -- env UKA_PROF=0 python3 -u src/nano/serve_smoke.py ./build/uka-nano "$UKA_NANO_MODEL_DIR"
 ```
+
+## EXL3-INT8 prefill capacity
+
+The HIP and native generators default to 256 rows. Configure a separate build
+with `-DUKA_NANO_CHUNK=512` to enable 512. In that build,
+`UKA_NANO_PREFILL_CHUNK=256` caps execution at 256 while keeping the larger
+allocations. A 256 build cannot increase its capacity at runtime.
+
+`UKA_NANO_SHARE_SCRATCH=1` shares two R9700 arena regions. GDP and MQA use
+different layers. On the same ordered stream the grouped up pass finishes
+reading the gather result before the down pass writes its compact result.
+Scatter consumes it before the next layer. Cached descriptors retain stable
+addresses and cannot launch by themselves. No HCP pass or peer copy uses
+these four views. The residual and draft temporary retain their separate
+serial reuse after the target hidden rows have been exported. HCP expert
+buffers, the peer DMA destination and the shared FFN output stay independent.
+
+| Skipped float storage per row | 256 rows | 512 rows |
+| --- | ---: | ---: |
+| Mixer and grouped views (4096 + 1536 + 7680) | 13 MiB | 26 MiB |
+| Draft temporary (6144) | 6 MiB | 12 MiB |
+| Total relative to sharing off | 19 MiB | 38 MiB |
+
+These are request bytes. Arena reservations have a 128 MiB minimum per block.
+The old sharing option saved 7.5 MiB at 256. Placement uses the original
+256-row DSA allowance and only the original credit if explicitly reinvesting.
+The 512 build bounds grouped submits at 640 expert rows even on tails.
+EXL3 projections split at 64 rows, dense projections at 32 and long attention
+selection at 16. HCP route mailboxes still handle only 1, 2 or 4 rows.
+A 512 prefill uses the host router and one head prediction.
+
+Run the CPU layout test with an optional checkpoint directory to replay
+primary allocation order from the headers.
+
+```sh
+cmake --build build-cpu-512 -j4 --target uka-nano-prefill-layout-test
+./build-cpu-512/uka-nano-prefill-layout-test "$UKA_NANO_MODEL_DIR"
+```
+
+For the 3.25 bpw EXL3-INT8 checkpoint (4,580,397,530 resident tensor bytes,
+2,575,368 bytes per expert), MTP enabled, sharing on, default DSA and ID
+placement, the replay includes full HCP dispatch buffers, default descriptor
+policy, and simultaneous high-water allocations for split results and inputs.
+It excludes runtime overhead, other processes, profiling and optional sidecars.
+
+| Context capacity | Hot experts | 512 upper bound in bytes | Margin to 31 GiB |
+| ---: | ---: | ---: | ---: |
+| 2048 | 10312 | 32210761896 | 1025.42 MiB |
+| 8192 | 10312 | 32482270376 | 766.49 MiB |
+| 32768 | 10240 | 32532962472 | 718.15 MiB |
+| 131072 | 9953 | 32467295400 | 780.77 MiB |
+
+At 2048 the arena reserves 30592 MiB including weights, activations and
+padding. Direct requests add 38,353,064 bytes plus 80 MiB of split results
+and 10 MiB of inputs. Sharing reduces the activation request from 551,175,168
+to 511,329,280 bytes without changing that rounded arena total. The runtime
+memory guards remain authoritative. GPU parity and performance require
+separate validation.
