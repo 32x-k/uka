@@ -1,4 +1,5 @@
 #include "engine_backend.hpp"
+#include "spec_rollback.hpp"
 #include "engine_internal.hpp"
 #include "uka/env_flags.hpp"
 #include "uka/jp_suffix.hpp"
@@ -576,6 +577,12 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
     }
     const int32_t* d_posids = v_to_d0(vs_posids_);
     const int32_t* d_parent = v_to_d0(vs_parent_);
+    static const bool skip_leaves = env_flag_default_off(std::getenv("UKA_TREE_SKIP_LEAF_STATE"));
+    const int32_t* leaf_mask = nullptr;
+    if (skip_leaves) {
+        vs_parent_[kMaxVerifyT] = int32_t(engine_detail::replay_leaf_mask({vs_parent_, size_t(N)}));
+        leaf_mask = d_parent + kMaxVerifyT;
+    }
     const int32_t* d_ancmap = v_to_d0(vs_anc_path_);
     if (mix_) {
         embed_mix(to_d0(sh_toks), 0, vb_R_, N, ps);
@@ -601,7 +608,9 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         .helper = rt_.has_helper(),
     };
     const bool exl3_graph = exl3_ && native_backend && env_flag_default_on(std::getenv("UKA_EXL3_TREE_GRAPH"));
-    const bool graph_eligible = (std::getenv("UKA_TREE_GRAPH") || exl3_graph) && !std::getenv("UKA_NO_GRAPH") && (!exl3_ || exl3_graph) &&
+    // Captured graphs cannot bake in a request-dependent prefix length.
+    const bool stage_prefix = kv_copy_ && !kv_int8_ && kv_prefix_fits(spec.base_pos, max_seq_);
+    const bool graph_eligible = !kv_copy_ && (std::getenv("UKA_TREE_GRAPH") || exl3_graph) && !std::getenv("UKA_NO_GRAPH") && (!exl3_ || exl3_graph) &&
         !qwen35b_gguf && !treewy_enabled() && !expert_aware_ && (!save_profile_ || mix_) &&
         !std::getenv("UKA_TREE_DEBUG") && (mix_ || vb_routed_groups_ || exl3_graph) && N > 1 &&
         N <= kernels::RoutedMoeGroups::max_rows &&
@@ -684,6 +693,13 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
     auto* d_ghot_sdn = local_hot ? d_ghot_sgu + tree_pair_cap : to_d0(sh_ghot_sdn);
     auto* d_ghot_tpair = local_hot ? d_ghot_sdn + tree_pair_cap : to_d0(sh_ghot_tpair);
 
+    auto stage_next = [&](int first) {
+        for (int i = first; i < n_layers; ++i)
+            if (layers_[i].is_qsa)
+                return gpu_status(prefetch_kv(i, spec.base_pos, spec.base_pos, ps), err);
+        return true;
+    };
+    if (stage_prefix && !stage_next(0)) return false;
     for (int l = 0; l < n_layers; ++l) {
         const auto& lw = layers_[l];
         const bool device_groups = exl3_ && routing.on_device(lw);
@@ -814,13 +830,17 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                                                        1.0f / std::sqrt(float(hd)), N, ps);
                 }
             } else {
+                if (stage_prefix && !gpu_status(hipStreamWaitEvent(ps, kv_ready_, 0), err)) return false;
                 kernels::launch_qsa_tree_attn(vb_qfp16_, vb_qfull_,
-                                                k_cache_[l], v_cache_[l],
+                                                stage_prefix ? vb_mix_k_stage_ : k_cache_[l],
+                                                stage_prefix ? vb_mix_v_stage_ : v_cache_[l],
                                                 v_qsa_anc_k_, v_qsa_anc_v_,
                                                 d_ancmap, kMaxTreeNodes, -1,
                                                 vb_qsa_part_o_, vb_qsa_part_m_, vb_qsa_part_l_,
-                                                vb_attn_, n_head, n_kv, hd, d_posids, max_seq_,
+                                                vb_attn_, n_head, n_kv, hd, d_posids,
+                                                stage_prefix ? spec.base_pos : max_seq_,
                                                 1.0f / std::sqrt(float(hd)), N, ps);
+                if (stage_prefix && !stage_next(l + 1)) return false;
             }
             if (exl3_) kernels::launch_f32_to_fp16_batch(vb_attn_, e_x, N * n_head * hd, ps);
             if (!proj_mm(lw.attn_output, vb_attn_, e_x, vb_bout_, H, n_head * hd)) return false;
@@ -931,7 +951,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                     size_t(Cexp), size_t(Cexp), size_t(Cexp), h_v,
                     v_gdn_gate_[l], v_gdn_beta_[l], vb_z_,
                     static_cast<const float*>(lw.ssm_norm.ptr), vb_y_, vb_gdn_ctr_,
-                    d_parent, h_v, h_v, Sd_l, eps, N, ps, fuse_output ? e_x : nullptr);
+                    d_parent, h_v, h_v, Sd_l, eps, N, ps, fuse_output ? e_x : nullptr, leaf_mask);
             } else if (!use_treewy) {
                 kernels::launch_gdn_step_out_norm_tree(
                     parity_pool_ ? gdn_state_base(l) : gdn_state_[l],
@@ -943,7 +963,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                     size_t((exl3_ || mix_) ? Cexp : gdn_width_), size_t(gdn_width_),
                     vb_ggate_, vb_beta_, vb_z_,
                     static_cast<const float*>(lw.ssm_norm.ptr),
-                    vb_y_, d_parent, (exl3_ || mix_) ? h_v : h_k, h_v, Sd_l, eps, N, ps);
+                    vb_y_, d_parent, (exl3_ || mix_) ? h_v : h_k, h_v, Sd_l, eps, N, ps, leaf_mask);
             }
                         if (exl3_ && !fuse_output) kernels::launch_f32_to_fp16_batch(vb_y_, e_x, N * V, ps);
             if (!proj_mm(lw.ssm_out, vb_y_, e_x, vb_bout_, H, V)) return false;

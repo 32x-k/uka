@@ -634,6 +634,10 @@ private:
     float* kvoff_part_l_ = nullptr;
     hipEvent_t kvoff_ev_in_ = nullptr;
     hipEvent_t kvoff_ev_out_ = nullptr;
+    hipStream_t kv_copy_ = nullptr;
+    hipEvent_t kv_free_ = nullptr, kv_ready_ = nullptr;
+    uint64_t kv_prefetch_count_ = 0;
+    hipError_t prefetch_kv(int layer, int rows, int stride, hipStream_t ps);
     hipError_t kvoff_error_ = hipSuccess;
     float* ple_hist_dev_ = nullptr;      // [10240, 9]
 

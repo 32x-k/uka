@@ -161,6 +161,22 @@ void layouts() {
 }
 
 void lifetimes() {
+  struct ScratchArena {
+    float storage[12];
+    size_t used = 0;
+    float *alloc(size_t bytes) {
+      auto *ptr = storage + used;
+      used += bytes / sizeof(float);
+      return ptr;
+    }
+  } scratch;
+  SerialScratch pair{16, 32};
+  float *a, *b;
+  pair.allocate(scratch, a, b, true);
+  CHECK(a == b && scratch.used == 8 && pair.saved() == 16);
+  scratch.used = 0;
+  pair.allocate(scratch, a, b, false);
+  CHECK(a + 4 == b && scratch.used == 12);
   ReusePool pool;
   CHECK(pool.insert(arena));
   auto duplicate = arena;

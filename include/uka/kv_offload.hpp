@@ -39,6 +39,20 @@ inline KvOffloadLayout make_kvoff_layout(uint32_t n_kv, uint32_t max_seq,
     return out;
 }
 
+// A short staging allocation must never truncate a verify prefix.
+inline constexpr int kKvPrefetchRows = 131072;
+inline bool kv_prefetch_enabled() {
+    const char* value = std::getenv("UKA_KV_PREFETCH");
+    return value && value[0] == '1' && value[1] == 0;
+}
+inline constexpr size_t kv_extra_stage_bytes(int seq, size_t heads, size_t dim, int existing) {
+    const int rows = seq < kKvPrefetchRows ? seq : kKvPrefetchRows;
+    return rows > existing ? size_t(rows - existing) * heads * dim * 2 * sizeof(uint16_t) : 0;
+}
+inline constexpr bool kv_prefix_fits(int rows, int capacity) {
+    return rows > 0 && rows <= capacity && rows <= kKvPrefetchRows;
+}
+
 inline const char* kv_offload_override() {
     if (const char* value = std::getenv("UKA_KV_OFFLOAD_8060S")) return value;
     return std::getenv("UKA_KV_OFFLOAD_HELPER");

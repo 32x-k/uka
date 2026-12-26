@@ -142,6 +142,15 @@ struct Epoch {
 
 enum class Quant : uint8_t { Mxfp4, Exl3Int8, GlimmerInt4 };
 
+enum class Bank : size_t { Plain, Draft, Verify2, Verify4, Prefill, Count };
+
+constexpr Bank bank(size_t rows, bool prefill) {
+  if (prefill) return Bank::Prefill;
+  if (rows == 2) return Bank::Verify2;
+  if (rows == 4) return Bank::Verify4;
+  return Bank::Plain;
+}
+
 enum class Phase : uint8_t { Plain, Verify, Prefill };
 
 // The model shape and the pass being planned. `gdp_layers` is the 'M' count,

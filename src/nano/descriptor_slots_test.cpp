@@ -231,6 +231,11 @@ void invalidation_forces_reupload() {
 } // namespace
 
 int main() {
+  static_assert(bank(1, false) == Bank::Plain);
+  static_assert(bank(2, false) == Bank::Verify2);
+  static_assert(bank(4, false) == Bank::Verify4);
+  static_assert(bank(2, true) == Bank::Prefill);
+  static_assert(bank(4, true) != Bank::Draft);
   dynamic_slot_counts();
   no_mtp_needs_no_draft_region();
   prefill_reserves_one_draft_call();

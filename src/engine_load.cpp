@@ -812,6 +812,11 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         const bool helper = rt_.has_helper() && rt_.helper().arch.starts_with("gfx1151");
         if (request && helper && !twx_model_)
             v = estimate_mix_vram(model_.config(), max_seq, weights, false, true, mtp_weight_bytes);
+        if (request && helper && kv_prefetch_enabled()) {
+            const auto& shape = model_.config();
+            v.scratch += kv_extra_stage_bytes(max_seq, shape.head_count_kv, shape.key_length,
+                                              kMixPrefillStagedContext);
+        }
         const auto plan = place_mix(v, budget, helper, kv, twx);
         kv_offload_ = plan.kv;
         twx_helper_ = plan.twx;

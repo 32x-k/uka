@@ -9,6 +9,7 @@
 //   Compared outputs: conv_state, h (packed / expanded), gate, beta, qkv_save,
 //   y_out, recurrent state — all must be bitwise identical.
 #include "engine_mix.hpp"
+#include "spec_rollback.hpp"
 #include "uka/exl3.hpp"
 #include "uka/prefill_kernels.hpp"
 #include "uka/qwen4_kernels.hpp"
@@ -280,7 +281,12 @@ bool test_decode(const Inputs& in, bool exl3, hipStream_t st) {
 bool test_tree_fp16(const Inputs& in, hipStream_t st) {
     constexpr int N = 3;
     constexpr size_t state_size = size_t(HV) * S * S;
-    const int32_t parents[N] = {-1, 0, 0};
+    constexpr int32_t parents[N] = {-1, 0, 0};
+    constexpr int32_t invalid[N] = {-1, 2, 0};
+    static_assert(engine_detail::replay_leaf_mask(invalid) == 0);
+    constexpr int32_t mask = engine_detail::replay_leaf_mask(parents);
+    static_assert(mask == 6);
+    Dev<int32_t> leaves(&mask, 1);
     Dev<int32_t> parent(parents, N);
     Dev<float> conv(in.conv0), conv_stag(size_t(N) * C * 3), state(in.state0);
     Dev<float> staged_ref(N * state_size), staged_fused(N * state_size);
@@ -288,7 +294,7 @@ bool test_tree_fp16(const Inputs& in, hipStream_t st) {
     Dev<unsigned> ctr(HV);
     Dev<__half> ref(N * V), fused(N * V);
 
-    auto run = [&](float* staged, float* y, __half* y_fp16) {
+    auto run = [&](float* staged, float* y, __half* y_fp16, const int32_t* skip = nullptr) {
         kernels::launch_gdn_tree_verify_prep(conv.p, conv_stag.p, in.d_qkv->p,
             in.d_cw->p, expanded.p, parent.p, in.d_wa->p, in.d_wb->p,
             in.d_xab->p, H, in.d_dt->p, in.d_sa->p, gate.p, beta.p, ctr.p,
@@ -296,7 +302,7 @@ bool test_tree_fp16(const Inputs& in, hipStream_t st) {
         kernels::launch_gdn_tree_step_norm(state.p, staged, expanded.p,
             expanded.p + V, expanded.p + 2 * V, CEXP, CEXP, CEXP, HV,
             gate.p, beta.p, in.d_z->p, in.d_norm->p, y, ctr.p, parent.p,
-            HK, HV, S, kEps, N, st, y_fp16);
+            HK, HV, S, kEps, N, st, y_fp16, skip);
     };
     run(staged_ref.p, y_ref.p, nullptr);
     kernels::launch_f32_to_fp16_batch(y_ref.p, ref.p, N * V, st);
@@ -306,7 +312,30 @@ bool test_tree_fp16(const Inputs& in, hipStream_t st) {
     HIP_CHECK(hipMemcpy(ref_bits.data(), ref.p, N * V * sizeof(__half), hipMemcpyDeviceToHost));
     HIP_CHECK(hipMemcpy(fused_bits.data(), fused.p, N * V * sizeof(__half), hipMemcpyDeviceToHost));
     const bool state_ok = cmp_dev("tree state", staged_ref, staged_fused, N * state_size);
-    return state_ok && ref_bits == fused_bits;
+    if (!state_ok || ref_bits != fused_bits) return false;
+
+    // Poison both leaves. Compare all output bits and the root, and make
+    // sure the optimization actually suppressed every leaf store.
+    auto check = [&] {
+        HIP_CHECK(hipStreamSynchronize(st));
+        std::vector<unsigned char> bytes((N - 1) * state_size * sizeof(float));
+        HIP_CHECK(hipMemcpy(bytes.data(), staged_fused.p + state_size, bytes.size(), hipMemcpyDeviceToHost));
+        return cmp_dev("tree root", staged_ref, staged_fused, state_size) &&
+               cmp_dev("tree leaf outputs", y_ref, scratch, N * V) &&
+               std::all_of(bytes.begin(), bytes.end(), [](auto b) { return b == 0xa5; });
+    };
+    HIP_CHECK(hipMemsetAsync(staged_fused.p, 0xa5, N * state_size * sizeof(float), st));
+    run(staged_fused.p, scratch.p, nullptr, leaves.p);
+    if (!check()) return false;
+    auto scan = [&](float* staged, float* y, const int32_t* skip) {
+        kernels::launch_gdn_step_out_norm_tree(state.p, staged, expanded.p, expanded.p + V,
+            expanded.p + 2 * V, CEXP, CEXP, CEXP, gate.p, beta.p, in.d_z->p,
+            in.d_norm->p, y, parent.p, HV, HV, S, kEps, N, st, skip);
+    };
+    scan(staged_ref.p, y_ref.p, nullptr);
+    HIP_CHECK(hipMemsetAsync(staged_fused.p, 0xa5, N * state_size * sizeof(float), st));
+    scan(staged_fused.p, scratch.p, leaves.p);
+    return check();
 }
 
 // Benchmark the same replay submissions used in the parity check. The separate

@@ -72,6 +72,7 @@ void UkaEngine::free_verify_scratch() {
     }
     if (rt_.primary().id >= 0) {
         hipSetDevice(rt_.primary().id);
+        if (kv_copy_) hipStreamSynchronize(kv_copy_);
         for (void* p : verify_vram_allocs_) hipFree(p);
     }
     verify_vram_allocs_.clear();
@@ -137,7 +138,7 @@ bool UkaEngine::init_verify_scratch(int graph_T, std::string& err) {
     const size_t qsa_parts = mix_
         ? size_t(kMixQsaRows) * kernels::kQsaDecodeSplits
         : size_t(max_T) * kernels::kVerifyQsaSplits;
-    const size_t kv_stage_elems = size_t(std::min(max_seq_, kMixPrefillStagedContext)) *
+    const size_t kv_stage_elems = size_t(std::min(max_seq_, kv_copy_ ? kKvPrefetchRows : kMixPrefillStagedContext)) *
         cfg.head_count_kv * cfg.key_length;
     const size_t max_pairs = size_t(input_rows) * k_used;
 
@@ -279,7 +280,7 @@ bool UkaEngine::init_verify_scratch(int graph_T, std::string& err) {
     // for the large PLE host batch and the per-layer MIX route table.
     const size_t extra = mix_ ? size_t(input_rows) * H * sizeof(float) +
         max_pairs * (n_layers + 2) * (sizeof(int32_t) + sizeof(float)) : 0;
-    if (!v_shared_.alloc(4 * 1024 * 1024 + extra, err)) { free_verify_scratch(); return false; }
+    if (!v_shared_.alloc(4 * 1024 * 1024 + 64 + extra, err)) { free_verify_scratch(); return false; }
     if (!gpu_status(hipSetDevice(rt_.primary().id), err) ||
         !gpu_status(hipHostGetDevicePointer(&vs_d0_, v_shared_.host_ptr, 0), err)) {
         free_verify_scratch();
@@ -336,7 +337,8 @@ bool UkaEngine::init_verify_scratch(int graph_T, std::string& err) {
     vs_hs_out_    = static_cast<int32_t*>(ptake(64));
     vs_posids_    = static_cast<int32_t*>(ptake(size_t(input_rows) * sizeof(int32_t)));
     vs_commit_pos_ = static_cast<int32_t*>(ptake(size_t(kMaxVerifyT) * sizeof(int32_t)));
-    vs_parent_    = static_cast<int32_t*>(ptake(size_t(kMaxVerifyT) * sizeof(int32_t)));
+    // The trailing mask changes with topology even for same-width graph replays.
+    vs_parent_    = static_cast<int32_t*>(ptake(size_t(kMaxVerifyT + 1) * sizeof(int32_t)));
     vs_anc_path_  = static_cast<int32_t*>(ptake(size_t(kMaxVerifyT) * kMaxTreeNodes * sizeof(int32_t)));
 
     verify_ready_ = true;
@@ -419,6 +421,15 @@ void UkaEngine::record_mix_verify_layer(int l, int T, hipStream_t ps, const Sess
     record_mix_verify_hc(lw.hc_attn_norm, lw.hc_attn_down, lw.hc_attn_up, &lw.hc_attn_inject,
                          T, ps, prefill, offset, defer_mix_gr(l - 1, prefill) ? shared : nullptr, packed_hc ? 0 : -1);
     if (lw.is_qsa) {
+        // The append below writes only [position, position+T). Overlap
+        // committed rows with projections and copy the new tail on ps.
+        const bool overlap = kv_copy_ && prefill && !twx_sparse_prefill_ && !kv_int8_ &&
+            geometry.attention_head_dim() == 256 && position > 0 &&
+            position + T <= kMixPrefillStagedContext;
+        if (overlap) {
+            kvoff_error_ = prefetch_kv(l, position, position + T, ps);
+            if (kvoff_error_ != hipSuccess) return;
+        }
         const int heads = cfg.head_count, kv_heads = cfg.head_count_kv, hd = geometry.attention_head_dim();
         const int q_cols = 2 * heads * hd, kv_cols = kv_heads * hd, out_cols = heads * hd;
         if (!project_triple(lw.attn_k, lw.attn_v, lw.attn_q, mixed, vb_kraw_, vb_vraw_, vb_qfull_,
@@ -503,11 +514,15 @@ void UkaEngine::record_mix_verify_layer(int l, int T, hipStream_t ps, const Sess
                 if (kv_offload_ && vb_mix_k_stage_ && length <= kMixPrefillStagedContext) {
                     const size_t bytes = size_t(length) * hd * sizeof(__half);
                     const size_t pitch = size_t(max_seq_) * hd * sizeof(__half);
-                    auto status = hipMemcpy2DAsync(vb_mix_k_stage_, bytes, keys, pitch, bytes, kv_heads,
-                                                   hipMemcpyDeviceToDevice, ps);
+                    const size_t skip = overlap ? size_t(position) * hd : 0;
+                    const size_t tail = bytes - skip * sizeof(__half);
+                    auto status = overlap ? hipStreamWaitEvent(ps, kv_ready_, 0) : hipSuccess;
                     if (status == hipSuccess)
-                        status = hipMemcpy2DAsync(vb_mix_v_stage_, bytes, values, pitch, bytes, kv_heads,
-                                                  hipMemcpyDeviceToDevice, ps);
+                        status = hipMemcpy2DAsync(vb_mix_k_stage_ + skip, bytes, keys + skip, pitch,
+                                                  tail, kv_heads, hipMemcpyDeviceToDevice, ps);
+                    if (status == hipSuccess)
+                        status = hipMemcpy2DAsync(vb_mix_v_stage_ + skip, bytes, values + skip, pitch,
+                                                  tail, kv_heads, hipMemcpyDeviceToDevice, ps);
                     if (status == hipSuccess) {
                         keys = vb_mix_k_stage_;
                         values = vb_mix_v_stage_;

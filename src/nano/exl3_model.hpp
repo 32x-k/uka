@@ -2268,7 +2268,21 @@ struct Exl3Model {
     Exl3Sizes sizes =
         exl3_sizes(stats, 3 * GiB / 2 +
                               DsaLong::workspace_extra(limit, mtp, chunk, long_buf.cfg));
-    Exl3Plan plan = plan_exl3(sizes, 31 * GiB);
+    using hcp::foundation::SerialScratch;
+    constexpr SerialScratch mixer{chunk * 4096 * sizeof(float),
+                                  chunk * H * V * sizeof(float)};
+    constexpr SerialScratch residual{chunk * 3 * D * sizeof(float),
+                                     chunk * 2 * D * sizeof(float)};
+    const bool share = dsa::env_flag("UKA_NANO_SHARE_SCRATCH");
+    const size_t saved = share ? mixer.saved() + residual.saved() : 0;
+    if (saved && dsa::env_flag("UKA_NANO_REINVEST"))
+      sizes.workspace -= saved;
+    if (share)
+      std::cout << "scratch_saved_bytes=" << saved << std::endl;
+    // The workspace estimate excludes HIP runtime allocations and arena
+    // fragmentation. Leave four 128 MiB chunks outside expert placement.
+    constexpr size_t placement_guard = GiB / 2;
+    Exl3Plan plan = plan_exl3(sizes, 31 * GiB - placement_guard);
     std::vector<std::string> groups;
     for (int i = 1; i < 72; i++)
       if (pattern[i] == 'E')
@@ -2312,8 +2326,9 @@ struct Exl3Model {
     gpu[0].select();
     out = (float *)gpu[0].alloc(cap_out * sizeof(float));
     act = (float *)gpu[0].alloc(cap_in * sizeof(float));
-    mqa = (float *)gpu[0].alloc(chunk * 4096 * sizeof(float));
-    gdp_out = (float *)gpu[0].alloc(chunk * H * V * sizeof(float));
+    // GDP and attention run in distinct layers. Draft starts only after
+    // forward has exported the residual into drows/dcarry.
+    mixer.allocate(gpu[0], mqa, gdp_out, share);
     tokens = (Token *)gpu[0].alloc(chunk * sizeof(Token));
     ids_dev = (int32_t *)gpu[0].alloc(chunk * sizeof(int32_t));
     state = (float *)gpu[0].alloc(size_t(mtp ? banks : 1) * state_size *
@@ -2330,7 +2345,7 @@ struct Exl3Model {
       long_buf.init(gpu[0], gpu[1], limit, mtp, chunk);
     else
       cache = (float *)gpu[0].alloc(9 * dsa::top * 512 * sizeof(float));
-    wide = (float *)gpu[0].alloc(chunk * 3 * D * sizeof(float));
+    wide = (float *)gpu[0].alloc(residual.first);
     dx = (float *)gpu[0].alloc(chunk * D * sizeof(float));
     dshort = (float *)gpu[0].alloc(chunk * D * sizeof(float));
     dproj = (float *)gpu[0].alloc(chunk * (E + L) * sizeof(float));
@@ -2341,7 +2356,7 @@ struct Exl3Model {
     // state here, and the widest block is the chunk. A round uses the first four.
     drows = (float *)gpu[0].alloc(size_t(chunk) * D * sizeof(float));
     dcarry = (float *)gpu[0].alloc(D * sizeof(float));
-    dtmp = (float *)gpu[0].alloc(chunk * 2 * D * sizeof(float));
+    dtmp = share ? wide : (float *)gpu[0].alloc(residual.second);
     hval = (float *)gpu[0].alloc(size_t(chunk) * 64 * sizeof(float));
     hidx = (int *)gpu[0].alloc(size_t(chunk) * 64 * sizeof(int));
     hbest = (int *)gpu[0].alloc(size_t(chunk) * sizeof(int));
@@ -2433,6 +2448,7 @@ struct Exl3Model {
     }
     upload_gdp_meta();
     upload_layer_meta();
+    preload_dense();
     hcp_init();
     if (long_buf.shards.cut && !hcp_active()) {
       // HCP normally probes peer payload integrity in both directions.
@@ -2902,6 +2918,72 @@ struct Exl3Model {
     DevBuf buf;
     std::vector<descriptor::Slot> slots;
   };
+  using Bank = descriptor::Bank;
+  const bool split_desc = dsa::env_flag("UKA_NANO_DESC_BANKS");
+  Bank active_bank = Bank::Plain;
+  // Compact fixed sites avoid multiplying the routed jobs_cap stride by five.
+  struct FixedBank {
+    void *device = nullptr;
+    std::vector<descriptor::Slot> slots;
+  };
+  FixedBank fixed_dense[size_t(Bank::Count)], fixed_exl3[size_t(Bank::Count)];
+
+  template <class J>
+  J *fixed_slot(FixedBank &bank, uint32_t key, const J *data, size_t count,
+                bool preload = false) {
+    constexpr size_t stride = 4;
+    const size_t n = desc_plan_.total_slots;
+    if (!bank.device) {
+      bank.device = gpu[0].alloc(n * stride * sizeof(J));
+      bank.slots.resize(n);
+    }
+    require(key < n && count <= stride);
+    auto dst = static_cast<J *>(bank.device) + key * stride;
+    // Compare complete records, including pointers after workspace growth
+    // and offsets for a partial final prefill chunk.
+    if (descriptor::needs_upload(bank.slots[key], descriptor::Class::Dynamic,
+                                 1, data, count * sizeof(J))) {
+      if (preload) {
+        HIP(hipMemcpy(dst, data, count * sizeof(J), hipMemcpyHostToDevice));
+      } else {
+        auto pin = desc_staging<J>(0, staging_pins(data)[0]);
+        std::copy_n(data, count, pin);
+        HIP(hipMemcpyAsync(dst, pin, count * sizeof(J), hipMemcpyHostToDevice,
+                           stream_of(0)));
+        ++hcp_exec_trace.descriptor_uploads;
+      }
+    } else if (!preload) {
+      ++hcp_exec_trace.descriptor_reuses;
+    }
+    return dst;
+  }
+  auto &staging_pins(const DenseJob *) { return dense_pin; }
+  auto &staging_pins(const Exl3Job *) { return jobs_pin; }
+
+  void preload_dense() {
+    if (!split_desc || (desc_resident_forced_ && !resident_desc())) return;
+    use(0);
+    size_t uploads = 0;
+    for (int i = 1; i < 72; ++i) {
+      if (pattern[i] != 'E') continue;
+      auto base = "layers." + std::to_string(i - 1) + ".";
+      auto job = [&](const char *name, const float *x, float *y) {
+        const auto &m = dense.at(base + name);
+        return DenseJob{m.p, x, y, m.rows, m.cols};
+      };
+      for (int rows : {1, 2, 4, int(chunk)}) {
+        if (!mtp && (rows == 2 || rows == 4)) continue;
+        auto &bank = fixed_dense[size_t(descriptor::bank(rows, rows == chunk))];
+        DenseJob down[] = {job("gate.weight", dshort, dproj),
+                           job("routed_expert_down_proj.weight", dshort, dproj + rows * E)};
+        auto up = job("routed_expert_up_proj.weight", dcomb, dmoe);
+        fixed_slot(bank, i * 4, down, 2, true);
+        fixed_slot(bank, i * 4 + 1, &up, 1, true);
+        uploads += 2;
+      }
+    }
+    std::cout << "descriptor_preloads=" << uploads << std::endl;
+  }
   DescPool desc_exl3[2], desc_dense[2];
   static constexpr size_t desc_pool_cap = size_t(16) << 20;
   descriptor::SlotPlan desc_plan_{};
@@ -2982,6 +3064,15 @@ struct Exl3Model {
     const size_t bytes = jobs.size() * sizeof(J);
     const size_t stride = jobs_cap * sizeof(J);
     const size_t index = size_t(key);
+    // Compact sites fit independently of the full routed pool, including
+    // verify plans that otherwise fall back to scratch.
+    if (split_desc && (!desc_resident_forced_ || resident_desc()) &&
+        dev == 0 && kind == descriptor::Class::Immutable &&
+        jobs.size() <= 4 && index < desc_plan_.total_slots) {
+      auto &bank = std::is_same_v<J, DenseJob> ? fixed_dense[size_t(active_bank)]
+                                              : fixed_exl3[size_t(active_bank)];
+      return fixed_slot(bank, key, jobs.data(), jobs.size());
+    }
     if (resident_desc() && desc_plan_.fits &&
         descriptor::slot_in_range(desc_plan_, index)) {
       const size_t need = (index + 1) * stride;
@@ -5208,6 +5299,7 @@ struct Exl3Model {
   // offset when a prefill fills several rows at once.
   void draft_dev(int row, int pos, const float *h, bool cache_only,
                  int emb = -1) {
+    active_bank = Bank::Draft;
     if (emb < 0)
       emb = row;
     const std::string b = "mtp_layers.0.";
@@ -5417,6 +5509,7 @@ struct Exl3Model {
     hcp_pool_open();
     // The descriptor slots are keyed by position in the pass, so a new pass
     // starts at slot 0 and a shape change is a new epoch.
+    active_bank = descriptor::bank(M, !every_row);
     desc_begin_pass(M);
     // The sequence this pass will read is a cost input; the reservation it has
     // to stay inside is the plan's validity signature.

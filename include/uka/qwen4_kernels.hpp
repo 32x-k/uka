@@ -255,7 +255,7 @@ void launch_gdn_step_out_norm_tree(
     size_t q_str, size_t k_str, size_t v_str,
     const float* gate, const float* beta, const float* z, const float* ssm_norm,
     float* y_out, const int32_t* parent, int n_k_heads, int n_v_heads, int S, float eps,
-    int N, hipStream_t stream);
+    int N, hipStream_t stream, const int32_t* leaf_mask = nullptr);
 
 // Fused variants (UKA_GDN_DECODE_FUSE=1): one launch each replaces
 // {ab_gate_batch, conv_silu_l2_tree, expand_qk, v-row memcpy2d} and
@@ -278,7 +278,7 @@ void launch_gdn_tree_step_norm(
     const float* gate, const float* beta, const float* z, const float* ssm_norm,
     float* y_out, unsigned* done_ctr, const int32_t* parent,
     int n_k_heads, int n_v_heads, int S, float eps, int N, hipStream_t stream,
-    __half* y_fp16 = nullptr);
+    __half* y_fp16 = nullptr, const int32_t* leaf_mask = nullptr);
 
 void launch_qsa_q_norm_rope_tree(
     const float* q_full, const float* q_norm, __half* q_out_fp16,

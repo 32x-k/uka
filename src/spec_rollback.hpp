@@ -5,6 +5,18 @@
 
 namespace uka::engine_detail {
 
+// Commit replays the accepted path. Only a later child can read a staged
+// recurrent matrix, including when the accepted terminal is itself a leaf.
+constexpr uint32_t replay_leaf_mask(std::span<const int32_t> parents) {
+    if (parents.empty() || parents.size() > 31 || parents[0] != -1) return 0;
+    uint32_t leaves = (1u << parents.size()) - 1;
+    for (int i = 1; i < int(parents.size()); ++i) {
+        if (parents[i] < 0 || parents[i] >= i) return 0;
+        leaves &= ~(1u << parents[i]);
+    }
+    return leaves;
+}
+
 // Restore the two-token PLE history and replay the committed verify rows.
 // The uncommitted suffix and the next pending token stay out of the history.
 inline void restore_ple_token_history(int32_t (&history)[2],

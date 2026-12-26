@@ -160,6 +160,15 @@ bool UkaEngine::init_kvoffload_runtime(std::string& err) {
         return false;
     }
 
+    if (kv_prefetch_enabled()) {
+        st = hipStreamCreateWithFlags(&kv_copy_, hipStreamNonBlocking);
+        if (st == hipSuccess) st = hipEventCreateWithFlags(&kv_free_, hipEventDisableTiming);
+        if (st == hipSuccess) st = hipEventCreateWithFlags(&kv_ready_, hipEventDisableTiming);
+        if (st != hipSuccess) {
+            err = std::string("KV prefetch initialization failed: ") + hipGetErrorString(st);
+            return false;
+        }
+    }
     size_t committed = 0, scratch = 0;
     int qsa_count = 0;
     for (const auto& layer : kvoff_layers_) {
@@ -175,10 +184,44 @@ bool UkaEngine::init_kvoffload_runtime(std::string& err) {
     return true;
 }
 
+// Publish the last reader of the staging buffers before scheduling the
+// next layer. Copy each contiguous head separately so HIP can use SDMA.
+hipError_t UkaEngine::prefetch_kv(int layer, int rows, int stride, hipStream_t ps) {
+    if (!kv_copy_ || !kv_prefix_fits(rows, stride) || !kv_prefix_fits(stride, max_seq_) ||
+        !vb_mix_k_stage_ || !vb_mix_v_stage_) return hipErrorInvalidValue;
+    auto st = hipEventRecord(kv_free_, ps);
+    if (st == hipSuccess) st = hipStreamWaitEvent(kv_copy_, kv_free_, 0);
+    const auto& cfg = model_.config();
+    const size_t hd = cfg.key_length;
+    for (size_t h = 0; st == hipSuccess && h < cfg.head_count_kv; ++h) {
+        const size_t dst = h * stride * hd, src = h * max_seq_ * hd;
+        const size_t bytes = rows * hd * sizeof(__half);
+        st = hipMemcpyAsync(vb_mix_k_stage_ + dst, k_cache_[layer] + src, bytes,
+                            hipMemcpyDeviceToDevice, kv_copy_);
+        if (st == hipSuccess)
+            st = hipMemcpyAsync(vb_mix_v_stage_ + dst, v_cache_[layer] + src, bytes,
+                                hipMemcpyDeviceToDevice, kv_copy_);
+    }
+    if (st == hipSuccess) st = hipEventRecord(kv_ready_, kv_copy_);
+    if (st == hipSuccess) ++kv_prefetch_count_;
+    return st;
+}
+
 void UkaEngine::free_kvoffload() {
     if (rt_.primary().id >= 0) {
         hipSetDevice(rt_.primary().id);
         hipStreamSynchronize(rt_.primary_stream());
+        if (kv_copy_) {
+            hipStreamSynchronize(kv_copy_);
+            hipStreamDestroy(kv_copy_);
+            kv_copy_ = nullptr;
+            std::fprintf(stderr, "[uka] KV prefetched layers=%llu\n",
+                         static_cast<unsigned long long>(kv_prefetch_count_));
+            kv_prefetch_count_ = 0;
+        }
+        if (kv_free_) hipEventDestroy(kv_free_);
+        if (kv_ready_) hipEventDestroy(kv_ready_);
+        kv_free_ = kv_ready_ = nullptr;
     }
     if (rt_.has_helper()) {
         hipSetDevice(rt_.helper().id);

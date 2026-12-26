@@ -163,6 +163,8 @@ void launch_verify_impl(const TreeSpec &t, const float *p, const float *loga,
   prefix<HV><<<1, HV, 0, st>>>(t, loga, scratch);
   coefficients<HV><<<dim3(HV, t.n_nodes, (t.n_nodes + 3) / 4), 128, 0, st>>>(t, p, scratch, beta, g, att);
   project<HV><<<dim3(HV, D / 4, t.n_nodes), 128, 0, st>>>(p, state, scratch, beta, u, y);
+  // Unlike the staged scan, this path stores no per-node state matrix.
+  // Keep even leaf updates in u: commit_state may select any terminal.
   solve<HV><<<HV, D, 0, st>>>(t, g, att, u, y);
   norm<<<rows, 32, 0, st>>>(y, z, gamma, eps);
 }

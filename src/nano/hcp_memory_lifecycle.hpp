@@ -11,6 +11,18 @@ struct Lifetime {
   uint64_t first_step, last_step, required;
 };
 
+// Static placement for two serial stages on the same ordered stream.
+// The arena owns the physical block. Neither view may escape its stage.
+struct SerialScratch {
+  size_t first, second;
+  size_t saved() const { return std::min(first, second); }
+  template <class Arena, class T>
+  void allocate(Arena &arena, T *&a, T *&b, bool share) const {
+    a = reinterpret_cast<T *>(arena.alloc(share ? std::max(first, second) : first));
+    b = share ? a : reinterpret_cast<T *>(arena.alloc(second));
+  }
+};
+
 // Single-owner ledger for existing, disjoint scratch allocations only.
 // IDs are canonical physical allocation IDs. No suballocation or eviction.
 // Submit, timeout and cancellation never count as visible completion.

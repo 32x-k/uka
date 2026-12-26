@@ -122,6 +122,11 @@ int placement_test() {
 int self_test() {
     if (placement_test()) return 1;
     bool ok = true;
+    static_assert(kv_extra_stage_bytes(4096, 2, 256, 16384) == 0);
+    static_assert(kv_extra_stage_bytes(1048576, 2, 256, 16384) == (224ull << 20));
+    static_assert(!kv_prefix_fits(0, 8) && !kv_prefix_fits(-1, 8));
+    static_assert(kv_prefix_fits(8, 8) && !kv_prefix_fits(9, 8));
+    static_assert(!kv_prefix_fits(kKvPrefetchRows + 1, 1048576));
     const auto small = make_kvoff_layout(NKV, MAXSEQ, HD, 16);
     ok &= kvoff_layout_disjoint(small);
     const auto large = make_kvoff_layout(2, 1048576, 256, 16);

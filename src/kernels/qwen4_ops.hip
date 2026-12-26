@@ -1434,7 +1434,7 @@ __global__ void gdn_step_tree_kernel(
     float* __restrict__ o_out,            // [N][h_v*S]
     const int32_t* __restrict__ parent,
     size_t q_str, size_t k_str, size_t v_str,
-    int h_k, int h_v, int N) {
+    int h_k, int h_v, int N, const int32_t* leaf_mask) {
     constexpr int S = 128;
     const int head = blockIdx.x;
     const int wave = threadIdx.x >> 5;
@@ -1443,6 +1443,7 @@ __global__ void gdn_step_tree_kernel(
     const int qh   = head % h_k;
     const size_t st_elems = static_cast<size_t>(S) * h_v * S;
     const size_t sl_off   = (static_cast<size_t>(head) * S + col) * S;
+    const uint32_t leaves = leaf_mask ? uint32_t(*leaf_mask) : 0;
     for (int n = 0; n < N; ++n) {
         asm volatile("" ::: "memory");
         const int par = parent[n];
@@ -1477,10 +1478,9 @@ __global__ void gdn_step_tree_kernel(
         if (lane == 0) {
             o_out[static_cast<size_t>(n) * h_v * S + head * S + col] = att * rsqrtf(float(S));
         }
-        #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            const int i = r * 32 + lane;
-            s_out[i] = s_sh[r];
+        if (!(leaves & (1u << n))) {
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) s_out[r * 32 + lane] = s_sh[r];
         }
         asm volatile("" ::: "memory");
     }
@@ -1651,7 +1651,7 @@ __global__ void gdn_tree_step_norm_kernel(
     float* __restrict__ y_out,            // [N][h_v*S]
     unsigned* __restrict__ done_ctr,      // [h_v]
     const int32_t* __restrict__ parent,
-    int h_k, int h_v, int N, float eps, __half* __restrict__ y_fp16) {
+    int h_k, int h_v, int N, float eps, __half* __restrict__ y_fp16, const int32_t* leaf_mask) {
     constexpr int S = 128;
     const int head = blockIdx.x;
     const int wave = threadIdx.x >> 5;
@@ -1660,6 +1660,7 @@ __global__ void gdn_tree_step_norm_kernel(
     const int qh   = head % qk_heads;
     const size_t st_elems = static_cast<size_t>(S) * h_v * S;
     const size_t sl_off   = (static_cast<size_t>(head) * S + col) * S;
+    const uint32_t leaves = leaf_mask ? uint32_t(*leaf_mask) : 0;
     for (int n = 0; n < N; ++n) {
         asm volatile("" ::: "memory");
         const int par = parent[n];
@@ -1694,10 +1695,9 @@ __global__ void gdn_tree_step_norm_kernel(
         if (lane == 0) {
             y_out[static_cast<size_t>(n) * h_v * S + head * S + col] = att * rsqrtf(float(S));
         }
-        #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            const int i = r * 32 + lane;
-            s_out[i] = s_sh[r];
+        if (!(leaves & (1u << n))) {
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) s_out[r * 32 + lane] = s_sh[r];
         }
         asm volatile("" ::: "memory");
     }
@@ -6073,10 +6073,10 @@ void launch_gdn_step_out_norm_tree(
     size_t q_str, size_t k_str, size_t v_str,
     const float* gate, const float* beta, const float* z, const float* ssm_norm,
     float* y_out, const int32_t* parent, int n_k_heads, int n_v_heads, int S, float eps,
-    int N, hipStream_t stream) {
+    int N, hipStream_t stream, const int32_t* leaf_mask) {
     gdn_step_tree_kernel<<<dim3(n_v_heads, S / 4), dim3(4 * 32), 0, stream>>>(
         state_base, state_stag, q, k, v, gate, beta, y_out, parent, q_str, k_str, v_str,
-        n_k_heads, n_v_heads, N);
+        n_k_heads, n_v_heads, N, leaf_mask);
     gdn_out_norm_sigmoid_tree_kernel<<<dim3(n_v_heads, N), dim3(32), 0, stream>>>(
         y_out, z, ssm_norm, y_out, S, n_v_heads, eps);
 }
@@ -6102,10 +6102,10 @@ void launch_gdn_tree_step_norm(
     int qk_heads,
     const float* gate, const float* beta, const float* z, const float* ssm_norm,
     float* y_out, unsigned* done_ctr, const int32_t* parent,
-    int n_k_heads, int n_v_heads, int S, float eps, int N, hipStream_t stream, __half* y_fp16) {
+    int n_k_heads, int n_v_heads, int S, float eps, int N, hipStream_t stream, __half* y_fp16, const int32_t* leaf_mask) {
     gdn_tree_step_norm_kernel<<<dim3(n_v_heads, S / 4), dim3(4 * 32), 0, stream>>>(
         state_base, state_stag, q, k, v, q_str, k_str, v_str, qk_heads,
-        gate, beta, z, ssm_norm, y_out, done_ctr, parent, n_k_heads, n_v_heads, N, eps, y_fp16);
+        gate, beta, z, ssm_norm, y_out, done_ctr, parent, n_k_heads, n_v_heads, N, eps, y_fp16, leaf_mask);
 }
 
 void launch_qsa_q_norm_rope_tree(const float* q_full, const float* q_norm, __half* q_out_fp16,
