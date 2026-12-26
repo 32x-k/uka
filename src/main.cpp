@@ -305,8 +305,8 @@ int main(int argc, char** argv) {
     }
     if (!exl3_dir.empty()) {
         if (!hot_explicit) hot_experts = 400;
-        if (!mtp_path.empty() || mtp_embedded_auto || !mmproj_path.empty()) {
-            std::fprintf(stderr, "EXL3 does not support --mtp or --mmproj\n");
+        if (!mtp_path.empty() || mtp_embedded_auto) {
+            std::fprintf(stderr, "EXL3 does not support --mtp\n");
             return 1;
         }
     }

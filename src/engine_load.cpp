@@ -2011,6 +2011,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
 }
 
 bool UkaEngine::load_vision(const std::string& mmproj_gguf_path, std::string& err) {
+    vision_.set_image_options({.max_tokens = max_seq_});
     return vision_.load(mmproj_gguf_path, rt_.primary().id, err);
 }
 

@@ -15,6 +15,7 @@
 // immutable. Restore copies bytes into the live device state (copy-on-write),
 // so a divergent branch can never mutate the checkpoint it was forked from.
 
+#include "uka/checkpoint_pages.hpp"
 #include <algorithm>
 #include <charconv>
 #include <cstddef>
@@ -43,12 +44,6 @@ inline uint64_t ckpt_hash_tokens(const std::vector<int32_t>& tokens) {
     return ckpt_hash_tokens(tokens.data(), tokens.size());
 }
 
-// One named device-state dump (e.g. "gdn_state[3]", "kv_k[7]").
-struct CheckpointBlob {
-    std::string name;
-    std::vector<uint8_t> bytes;
-};
-
 struct SequenceCheckpoint {
     std::string key;
     std::vector<int32_t> tokens;     // committed token prefix (size == cur_pos)
@@ -73,6 +68,11 @@ struct SequenceCheckpoint {
     // produced this state. Prefix reuse must compare this value, not tokens alone.
     std::string cache_identity;
     std::vector<CheckpointBlob> blobs;
+
+    const CheckpointBlob* blob(std::string_view name) const {
+        for (const auto& b : blobs) if (b.name == name) return &b;
+        return nullptr;
+    }
 
     bool disk_eligible = false;
     bool disk_origin = false;
@@ -142,6 +142,11 @@ public:
         on_evict_ = std::move(callback);
     }
 
+    const SequenceCheckpoint* peek(const std::string& key) const {
+        auto it = slots_.find(key);
+        return it == slots_.end() ? nullptr : &it->second;
+    }
+
     size_t max_bytes() const { return max_bytes_; }
     size_t max_slots() const { return max_slots_; }
     size_t size() const { return slots_.size(); }
@@ -183,7 +188,10 @@ public:
             return false;
         }
         ck.total_bytes = ck.tokens.size() * sizeof(int32_t);
-        for (const auto& b : ck.blobs) ck.total_bytes += b.bytes.size();
+        for (const auto& b : ck.blobs) {
+            if (!b.valid() || b.size() > SIZE_MAX - ck.total_bytes) return false;
+            ck.total_bytes += b.size();
+        }
         if (max_slots_ == 0 || ck.total_bytes > max_bytes_) return false;
         // A generated tail can diverge on the very next render. Reserve its
         // deepest reusable prefill ancestor even over older multi-hit entries.
@@ -200,7 +208,7 @@ public:
                     !strict_prefix(candidate.tokens, ck.tokens)) continue;
                 keep = &candidate;
             }
-            if (keep && (max_slots_ < 2 || keep->total_bytes > max_bytes_ - ck.total_bytes)) {
+            if (keep && (max_slots_ < 2 || keep->total_bytes > max_bytes_ - extra_bytes(ck, *keep))) {
                 if (skipped_tail) *skipped_tail = true;
                 return false;
             }
@@ -208,13 +216,13 @@ public:
         auto it = slots_.find(ck.key);
         if (it != slots_.end()) {
             radix_remove(it->second.tokens, it->second.key);
-            total_bytes_ -= it->second.total_bytes;
+            uncharge(it->second);
             slots_.erase(it);
         }
         compact_extended_ancestors(ck);
-        evict_until_fits(ck.total_bytes, true, keep);
+        charge(ck);
+        evict_until_fits(0, true, keep);
         ck.last_used = ++tick_;
-        total_bytes_ += ck.total_bytes;
         const std::string key = ck.key;
         auto ins = slots_.emplace(key, std::move(ck));
         radix_insert(ins.first->second.tokens, key);
@@ -339,12 +347,13 @@ public:
         auto it = slots_.find(key);
         if (it == slots_.end()) return false;
         radix_remove(it->second.tokens, it->second.key);
-        total_bytes_ -= it->second.total_bytes;
+        uncharge(it->second);
         slots_.erase(it);
         return true;
     }
 
     void clear() {
+        page_refs_.clear();
         slots_.clear();
         radix_root_ = RadixNode{};
         total_bytes_ = 0;
@@ -498,7 +507,7 @@ private:
     void remove_entry(SlotMap::iterator it, bool notify) {
         if (notify && on_evict_) on_evict_(it->second);
         radix_remove(it->second.tokens, it->second.key);
-        total_bytes_ -= it->second.total_bytes;
+        uncharge(it->second);
         slots_.erase(it);
     }
 
@@ -545,6 +554,40 @@ private:
             }
             remove_entry(victim, true);
         }
+    }
+
+    // Count store ownership separately from transient callers and disk readers.
+    using PageRefs = std::unordered_map<const void*, size_t>;
+    PageRefs page_refs_;
+
+    static size_t extra_bytes(const SequenceCheckpoint& ck, const SequenceCheckpoint& base) {
+        PageRefs seen;
+        for (const auto& b : base.blobs)
+            for (const auto& page : b.pages) seen.emplace(page.get(), 1);
+        size_t extra = ck.total_bytes;
+        for (const auto& b : ck.blobs)
+            for (const auto& page : b.pages)
+                if (!seen.emplace(page.get(), 1).second) extra -= page->size();
+        return extra;
+    }
+
+    void charge(const SequenceCheckpoint& ck) {
+        total_bytes_ += ck.total_bytes;
+        for (const auto& b : ck.blobs)
+            for (const auto& page : b.pages)
+                if (page_refs_[page.get()]++ != 0) total_bytes_ -= page->size();
+    }
+
+    void uncharge(const SequenceCheckpoint& ck) {
+        size_t freed = ck.total_bytes;
+        for (const auto& b : ck.blobs) {
+            for (const auto& page : b.pages) {
+                auto it = page_refs_.find(page.get());
+                if (--it->second) freed -= page->size();
+                else page_refs_.erase(it);
+            }
+        }
+        total_bytes_ -= freed;
     }
 
     SlotMap slots_;

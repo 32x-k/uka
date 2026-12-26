@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -24,6 +25,7 @@ namespace {
 
 constexpr uint64_t kMagic = 0x3154504b43414b55ULL;
 constexpr uint32_t kVersion = 1;
+constexpr uint32_t kPagedVersion = 2;
 constexpr size_t kDigestSize = 32;
 constexpr uint32_t kMaxName = 4096;
 constexpr uint32_t kMaxBlobs = 4096;
@@ -71,6 +73,7 @@ struct Reader {
     FILE* file;
     uintmax_t left;
     Sha256 hash;
+    bool paged = false;
     bool bytes(void* out, size_t n) {
         if (n > left || (n && std::fread(out, 1, n, file) != n)) return false;
         left -= n;
@@ -88,14 +91,38 @@ struct Writer {
     template<class T> bool field(T value) { return bytes(&value, sizeof(value)); }
 };
 
+// V2 puts the ordered page directory before the identity so eviction can
+// account for every model without reading tensor data. V1 remains inline.
+struct PageRef {
+    Digest digest;
+    uint32_t size;
+    std::string name() const { return hex_digest(digest) + ".upage"; }
+};
+using Directory = std::vector<PageRef>;
+
+bool read_directory(Reader& in, Directory& refs, uintmax_t budget) {
+    uint64_t magic;
+    uint32_t version, count;
+    if (!in.field(magic) || magic != kMagic || !in.field(version)) return false;
+    if (version == kVersion) return true;
+    in.paged = true;
+    if (version != kPagedVersion || !in.field(count) ||
+        count > in.left / (kDigestSize + 4)) return false;
+    for (uint32_t i = 0; i < count; ++i) {
+        PageRef ref;
+        if (!in.field(ref.digest) || !in.field(ref.size) || !ref.size ||
+            ref.size > CheckpointBlob::page_bytes || ref.size > budget) return false;
+        budget -= ref.size;
+        refs.push_back(ref);
+    }
+    return true;
+}
+
 bool read_prefix(Reader& in, const std::string& identity, size_t max_tokens,
                  SequenceCheckpoint& ck) {
-    uint64_t magic;
-    uint32_t version, count, flags;
+    uint32_t count, flags;
     std::array<char, 2 * kDigestSize> id;
-    if (!in.field(magic) || magic != kMagic ||
-        !in.field(version) || version != kVersion ||
-        !in.bytes(id.data(), id.size()) || std::string_view(id.data(), id.size()) != identity ||
+    if (!in.bytes(id.data(), id.size()) || std::string_view(id.data(), id.size()) != identity ||
         !in.field(count) || count == 0 || count > max_tokens ||
         !in.field(flags) || flags > 15 ||
         !in.field(ck.ple_prev[0]) || !in.field(ck.ple_prev[1]) ||
@@ -111,7 +138,9 @@ bool read_prefix(Reader& in, const std::string& identity, size_t max_tokens,
     return in.bytes(ck.tokens.data(), ck.tokens.size() * sizeof(int32_t));
 }
 
-bool read_payload(Reader& in, SequenceCheckpoint& ck) {
+template<class Load>
+bool read_payload(Reader& in, SequenceCheckpoint& ck, const Directory& refs, Load load) {
+    size_t next = 0;
     uint32_t count;
     if (!in.field(count) || count == 0 || count > kMaxBlobs) return false;
     ck.blobs.resize(count);
@@ -119,15 +148,32 @@ bool read_payload(Reader& in, SequenceCheckpoint& ck) {
         uint32_t name_size;
         uint64_t data_size;
         if (!in.field(name_size) || name_size == 0 || name_size > kMaxName ||
-            !in.field(data_size) || name_size > in.left || data_size > in.left - name_size) {
-            return false;
-        }
+            !in.field(data_size) || name_size > in.left) return false;
         blob.name.resize(name_size);
-        blob.bytes.resize(data_size);
-        if (!in.bytes(blob.name.data(), name_size) || !in.bytes(blob.bytes.data(), data_size)) {
-            return false;
+        if (!in.bytes(blob.name.data(), name_size)) return false;
+        if (in.paged) {
+            uint32_t heads;
+            if (!in.field(heads)) return false;
+            if (heads) {
+                if (data_size % heads) return false;
+                blob.heads = heads;
+                blob.head_bytes = data_size / heads;
+                const size_t n = heads * blob.per_head();
+                if (n > refs.size() - next) return false;
+                for (size_t i = 0; i < n; ++i) {
+                    auto page = load(refs[next++]);
+                    if (!page) return false;
+                    blob.pages.push_back(std::move(page));
+                }
+                if (!blob.valid()) return false;
+                continue;
+            }
         }
+        if (data_size > in.left) return false;
+        blob.bytes.resize(data_size);
+        if (!in.bytes(blob.bytes.data(), data_size)) return false;
     }
+    if (next != refs.size()) return false;
     Digest expected, actual;
     return in.left == 0 && in.hash.finish(actual) &&
            std::fread(expected.data(), 1, expected.size(), in.file) == expected.size() &&
@@ -135,18 +181,25 @@ bool read_payload(Reader& in, SequenceCheckpoint& ck) {
 }
 
 bool write_payload(Writer& out, const SequenceCheckpoint& ck, const std::string& identity,
-                   bool allow_hint) {
+                   bool allow_hint, bool paged, const Directory& refs) {
     const uint32_t flags = (ck.decode_index_valid ? 1 : 0) | (ck.kv_int8 ? 2 : 0) |
         (ck.fixed_prefix_boundary ? 4 : 0) | (ck.decode_produced ? 8 : 0);
-    if (!out.field(kMagic) || !out.field(kVersion) || !out.bytes(identity.data(), identity.size()) ||
+    if (!out.field(kMagic) || !out.field(paged ? kPagedVersion : kVersion)) return false;
+    if (paged) {
+        if (!out.field(uint32_t(refs.size()))) return false;
+        for (const auto& ref : refs)
+            if (!out.field(ref.digest) || !out.field(ref.size)) return false;
+    }
+    if (!out.bytes(identity.data(), identity.size()) ||
         !out.field(uint32_t(ck.tokens.size())) || !out.field(flags) ||
         !out.field(ck.ple_prev[0]) || !out.field(ck.ple_prev[1]) ||
         !out.field(allow_hint ? ck.next_token_hint : -1) || !out.field(int32_t(ck.dflash_ctx_next)) ||
         !out.bytes(ck.tokens.data(), ck.tokens.size() * sizeof(int32_t)) ||
         !out.field(uint32_t(ck.blobs.size()))) return false;
     for (const auto& blob : ck.blobs) {
-        if (!out.field(uint32_t(blob.name.size())) || !out.field(uint64_t(blob.bytes.size())) ||
+        if (!out.field(uint32_t(blob.name.size())) || !out.field(uint64_t(blob.size())) ||
             !out.bytes(blob.name.data(), blob.name.size()) ||
+            (paged && !out.field(uint32_t(blob.heads))) ||
             !out.bytes(blob.bytes.data(), blob.bytes.size())) return false;
     }
     Digest digest;
@@ -428,6 +481,11 @@ bool CheckpointDisk::open(const fs::path& dir, size_t budget, std::string identi
     max_tokens_ = max_tokens;
     for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
         const auto name = it->path().filename().string();
+        if (name.size() == 70 && name.ends_with(".upage") &&
+            name.find_first_not_of("0123456789abcdef") == 64 && fs::is_regular_file(it->symlink_status(ec))) {
+            pages_[name].bytes = it->file_size(ec);
+            continue;
+        }
         if (name.starts_with(".uka-prefix-tmp-")) {
             std::error_code ignored;
             fs::remove(it->path(), ignored);
@@ -445,7 +503,12 @@ bool CheckpointDisk::open(const fs::path& dir, size_t budget, std::string identi
         SequenceCheckpoint ck;
         if (file && entry.bytes >= kDigestSize && entry.bytes <= budget_) {
             Reader in{file.get(), entry.bytes - kDigestSize, {}};
-            if (read_prefix(in, identity_, max_tokens_, ck)) {
+            Directory refs;
+            const bool parsed = read_directory(in, refs, budget_);
+            if (parsed) {
+                for (const auto& ref : refs) entry.pages.push_back(ref.name());
+            }
+            if (parsed && read_prefix(in, identity_, max_tokens_, ck)) {
                 entry.tokens = std::move(ck.tokens);
                 entry.has_hint = ck.next_token_hint >= 0;
                 entry.fixed_prefix_boundary = ck.fixed_prefix_boundary;
@@ -458,11 +521,16 @@ bool CheckpointDisk::open(const fs::path& dir, size_t budget, std::string identi
         close();
         return false;
     }
-    prune(0, {});
+    prune(nullptr, {});
+    if (!collect_pages()) {
+        close();
+        return false;
+    }
     return true;
 }
 
 void CheckpointDisk::close() {
+    pages_.clear();
     entries_.clear();
     if (lock_ >= 0) ::close(lock_);
     lock_ = -1;
@@ -487,6 +555,7 @@ bool CheckpointDisk::clear() {
         }
     }
 
+    if (!collect_pages()) ok = false;
     std::error_code scan_ec;
     for (fs::directory_iterator it(dir_, scan_ec), end; !scan_ec && it != end; it.increment(scan_ec)) {
         const auto name = it->path().filename().string();
@@ -518,12 +587,47 @@ bool CheckpointDisk::clear() {
     return ok && entries_.empty();
 }
 
-void CheckpointDisk::prune(uintmax_t reserve, const std::string& replacing) {
-    uintmax_t total = reserve;
-    for (const auto& [key, entry] : entries_) {
-        if (key != replacing) total += entry.bytes;
+uintmax_t CheckpointDisk::total_bytes() const {
+    return projected(nullptr, {});
+}
+
+uintmax_t CheckpointDisk::projected(const Entry* incoming, const std::string& replacing) const {
+    std::set<std::string_view> seen;
+    uintmax_t total = 0;
+    auto add = [&](const Entry& e) {
+        total += e.bytes;
+        for (const auto& name : e.pages) {
+            auto it = pages_.find(name);
+            if (it != pages_.end() && seen.insert(name).second) total += it->second.bytes;
+        }
+    };
+    if (incoming) add(*incoming);
+    for (const auto& [key, entry] : entries_) if (key != replacing) add(entry);
+    return total;
+}
+
+bool CheckpointDisk::collect_pages() {
+    std::set<std::string_view> used;
+    for (const auto& [key, entry] : entries_)
+        for (const auto& name : entry.pages) used.insert(name);
+    bool ok = true;
+    for (auto it = pages_.begin(); it != pages_.end();) {
+        if (!used.contains(it->first)) {
+            std::error_code ec;
+            fs::remove(dir_ / it->first, ec);
+            if (!ec) {
+                it = pages_.erase(it);
+                continue;
+            }
+            ok = false;
+        }
+        ++it;
     }
-    while (total > budget_) {
+    return ok;
+}
+
+void CheckpointDisk::prune(const Entry* incoming, const std::string& replacing) {
+    while (projected(incoming, replacing) > budget_) {
         auto oldest = entries_.end();
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
             if (it->first != replacing &&
@@ -533,7 +637,6 @@ void CheckpointDisk::prune(uintmax_t reserve, const std::string& replacing) {
         std::error_code ec;
         fs::remove(dir_ / oldest->first, ec);
         if (ec) break;
-        total -= oldest->second.bytes;
         entries_.erase(oldest);
     }
 }
@@ -546,11 +649,42 @@ bool CheckpointDisk::save(const SequenceCheckpoint& ck, bool allow_hint) {
     const size_t token_bytes = ck.tokens.size() * sizeof(int32_t);
     uintmax_t bytes = 8 + 4 + identity_.size() + 7 * 4 + token_bytes + kDigestSize;
     if (bytes > budget_) return false;
+    Directory refs;
+    std::vector<CheckpointBlob::Page> data;
+    // Reuse digests only for still-live immutable objects. The index does
+    // not keep evicted RAM payloads alive between disk operations.
+    std::unordered_map<const void*, std::string_view> known;
+    for (const auto& [key, entry] : pages_) {
+        if (auto page = entry.resident.lock()) known.emplace(page.get(), std::string_view(key).substr(0, 64));
+    }
+    bool paged = false;
+    uintmax_t paged_bytes = 0;
     for (const auto& blob : ck.blobs) {
+        if (!blob.valid() || blob.heads > UINT32_MAX || blob.size() > budget_ - paged_bytes) return false;
+        if (blob.heads) {
+            paged = true;
+            paged_bytes += blob.size();
+        }
+        for (const auto& page : blob.pages) {
+            PageRef ref{{}, uint32_t(page->size())};
+            if (const auto it = known.find(page.get()); it != known.end()) {
+                if (!decode_digest(it->second, ref.digest)) return false;
+            } else {
+                Sha256 sha;
+                if (!sha.add(page->data(), page->size()) || !sha.finish(ref.digest)) return false;
+            }
+            refs.push_back(ref);
+            data.push_back(page);
+        }
         if (blob.name.empty() || blob.name.size() > kMaxName) return false;
         const auto overhead = 12 + blob.name.size();
         if (overhead > budget_ - bytes || blob.bytes.size() > budget_ - bytes - overhead) return false;
         bytes += overhead + blob.bytes.size();
+    }
+    if (paged) {
+        if (refs.size() > UINT32_MAX) return false;
+        bytes += 4 + refs.size() * (kDigestSize + 4) + ck.blobs.size() * 4;
+        if (bytes > budget_ || paged_bytes > budget_ - bytes) return false;
     }
     Sha256 hash;
     Digest digest;
@@ -558,38 +692,54 @@ bool CheckpointDisk::save(const SequenceCheckpoint& ck, bool allow_hint) {
         !hash.add(ck.tokens.data(), token_bytes) || !hash.finish(digest)) return false;
     const auto name = hex_digest(digest) + ".uckp";
     auto tmp = (dir_ / ".uka-prefix-tmp-XXXXXX").string();
+    Entry incoming{ck.tokens, allow_hint && ck.next_token_hint >= 0,
+                   ck.fixed_prefix_boundary, ck.decode_produced, bytes, fs::file_time_type::clock::now()};
+    // Publish immutable pages first. A crash before the manifest rename leaves
+    // only unreferenced files, collected under the exclusive lock on reopen.
+    for (size_t i = 0; i < refs.size(); ++i) {
+        const auto page_name = refs[i].name();
+        incoming.pages.push_back(page_name);
+        auto& page = pages_[page_name];
+        if (page.bytes != refs[i].size) {
+            auto path = tmp;
+            const int out = mkstemp(path.data());
+            if (out < 0) { collect_pages(); return false; }
+            bool written = write_all(out, reinterpret_cast<const char*>(data[i]->data()), data[i]->size()) &&
+                           fsync(out) == 0;
+            written = ::close(out) == 0 && written;
+            if (!written || ::rename(path.c_str(), (dir_ / page_name).c_str())) {
+                ::unlink(path.c_str());
+                collect_pages();
+                return false;
+            }
+            page.bytes = refs[i].size;
+        }
+        page.resident = data[i];
+    }
     const int fd = mkstemp(tmp.data());
-    if (fd < 0) return false;
+    if (fd < 0) { collect_pages(); return false; }
     FILE* file = fdopen(fd, "wb");
     bool ok = false;
     if (file) {
         Writer out{file, {}};
-        ok = write_payload(out, ck, identity_, allow_hint) && std::fflush(file) == 0 &&
+        ok = write_payload(out, ck, identity_, allow_hint, paged, refs) && std::fflush(file) == 0 &&
              fsync(fd) == 0;
         ok = std::fclose(file) == 0 && ok;
     } else {
         ::close(fd);
     }
     if (ok) {
-        prune(bytes, name);
-        uintmax_t remaining = budget_ - bytes;
-        for (const auto& [key, entry] : entries_) {
-            if (key == name) continue;
-            if (entry.bytes > remaining) {
-                ok = false;
-                break;
-            }
-            remaining -= entry.bytes;
-        }
-        if (ok) ok = ::rename(tmp.c_str(), (dir_ / name).c_str()) == 0;
+        prune(&incoming, name);
+        ok = projected(&incoming, name) <= budget_ &&
+             ::rename(tmp.c_str(), (dir_ / name).c_str()) == 0;
     }
     if (!ok) {
         ::unlink(tmp.c_str());
+        collect_pages();
         return false;
     }
-    entries_[name] = {ck.tokens, allow_hint && ck.next_token_hint >= 0,
-                      ck.fixed_prefix_boundary, ck.decode_produced, bytes,
-                      fs::file_time_type::clock::now()};
+    entries_[name] = std::move(incoming);
+    if (!collect_pages()) return false;
     const int dir_fd = ::open(dir_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dir_fd < 0) return false;
     ok = fsync(dir_fd) == 0;
@@ -620,8 +770,32 @@ std::optional<SequenceCheckpoint> CheckpointDisk::best_prefix(
         if (file && fstat(fileno(file.get()), &st) == 0 && S_ISREG(st.st_mode) &&
             st.st_size >= 0 && uintmax_t(st.st_size) == best->second.bytes) {
             Reader in{file.get(), best->second.bytes - kDigestSize, {}};
-            if (read_prefix(in, identity_, max_tokens_, ck) && ck.tokens == best->second.tokens &&
-                (hit < prompt.size() || ck.next_token_hint >= 0) && read_payload(in, ck)) {
+            Directory refs;
+            auto load = [&](const PageRef& ref) -> CheckpointBlob::Page {
+                const auto name = ref.name();
+                auto it = pages_.find(name);
+                if (it == pages_.end() || it->second.bytes != ref.size) return {};
+                if (auto cached = it->second.resident.lock()) return cached;
+                auto page = open_checkpoint(dir_ / name);
+                if (!page) {
+                    it->second.bytes = 0; // repair on the next save
+                    return {};
+                }
+                std::vector<uint8_t> data(ref.size);
+                Sha256 sha;
+                Digest digest;
+                if (std::fread(data.data(), 1, data.size(), page.get()) != data.size() ||
+                    std::fgetc(page.get()) != EOF || std::ferror(page.get()) ||
+                    !sha.add(data.data(), data.size()) || !sha.finish(digest) || digest != ref.digest) {
+                    it->second.bytes = 0;
+                    return {};
+                }
+                auto result = std::make_shared<const std::vector<uint8_t>>(std::move(data));
+                it->second.resident = result;
+                return result;
+            };
+            if (read_directory(in, refs, budget_) && read_prefix(in, identity_, max_tokens_, ck) && ck.tokens == best->second.tokens &&
+                (hit < prompt.size() || ck.next_token_hint >= 0) && read_payload(in, ck, refs, load)) {
                 ck.key = "disk:" + best->first;
                 ck.cache_identity = identity_;
                 return ck;

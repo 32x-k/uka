@@ -25,6 +25,13 @@ def main(generator, fixture):
         check(caps["default"] == "xhigh", caps)
         for stream in (False, True):
             for bad in (
+                *({"messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "before"}, part,
+                    {"type": "text", "text": "after"}]}]}
+                  for part in ({"type": "video_url", "video_url": {"url": "bad"}},
+                               {"type": "input_audio"}, {"type": "image_url"},
+                               {"type": "image_url", "image_url": "data:image/png;base64,AAAA"},
+                               {"type": "unknown", "text": "do not flatten"})),
                 {"tool_choice": "required"},
                 {"tool_choice": "none", "parallel_tool_calls": True},
                 {"parallel_tool_calls": 0},

@@ -325,6 +325,7 @@ void UkaEngine::unload() {
     exl3_direct_use_.clear();
     gguf_readers_.clear();
     gguf_direct_use_.clear();
+    ckpt_live_key_.clear();
     ckpt_store_.on_evict({});
     ckpt_store_.clear();
     ckpt_disk_.close();
@@ -348,6 +349,7 @@ void UkaEngine::note_ngram_tokens(const int32_t* tokens, size_t count) {
 }
 
 void UkaEngine::reset_state() {
+    ckpt_live_key_.clear();
     ckpt_live_had_vision_ = false;
     hipSetDevice(rt_.primary().id);
     const auto& cfg = model_.config();

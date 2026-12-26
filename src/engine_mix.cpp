@@ -925,7 +925,8 @@ int UkaEngine::verify_route_capacity() const {
 }
 
 bool UkaEngine::prefill_mix(const std::vector<int32_t>& tokens, int32_t& next, std::string& err,
-                            int fixed_prefix_pos, const std::vector<int>* branch_points) {
+                            int fixed_prefix_pos, const std::vector<int>* branch_points,
+                            const std::vector<VisionInjection>* vis_injs) {
     if (tokens.size() > size_t(max_seq_ - cur_pos_) ||
         std::ranges::any_of(tokens, [&](int32_t id) { return id < 0 || uint32_t(id) >= tok_.vocab_size(); })) {
         err = "MIX1 prompt exceeds context or contains an invalid token";
@@ -947,7 +948,7 @@ bool UkaEngine::prefill_mix(const std::vector<int32_t>& tokens, int32_t& next, s
     // Batch only whole aligned groups with no intermediate capture or
     // checkpoint. Short tails and multi-turn boundaries keep their old grid.
     const int bundle = verify_route_capacity();
-    const bool layer_first = bundle > kMixPrefillRows &&
+    const bool layer_first = (!vis_injs || vis_injs->empty()) && bundle > kMixPrefillRows &&
         !mtp_.is_loaded() && !dflash2_.is_loaded() && !twx_enabled_ && !kv_int8_ &&
         !std::getenv("UKA_BATCH_SERIAL") && prefill_checkpoint_alignment() == bundle;
     std::vector<int32_t> chunk, unused;
@@ -961,7 +962,7 @@ bool UkaEngine::prefill_mix(const std::vector<int32_t>& tokens, int32_t& next, s
         // The MIX1 prompt is executed through the verify batch, so the chunk is
         // the prefill shape the contract has to key.
         hcp_observe_prefill(int(count), cur_pos_);
-        if (!verify_tokens_batch(chunk, unused, err, true, off == tokens.size())) return false;
+        if (!verify_tokens_batch(chunk, unused, err, true, off == tokens.size(), vis_injs, int(off - count))) return false;
         if (dflash2_.is_loaded() &&
             !dflash2_.commit_context(v_dflash_cap_, int(count), cur_pos_ - int(count), rt_.primary_stream(), err))
             return false;
@@ -975,8 +976,7 @@ bool UkaEngine::prefill_mix(const std::vector<int32_t>& tokens, int32_t& next, s
             if (sync > 0 && !mtp_.prefill_kv_batch(tokens.data() + (off - count) + 1, vb_R_,
                                                    cur_pos_ - int(count), sync, ps, err))
                 return false;
-            if (off == tokens.size() &&
-                !gpu_status(hipMemcpyAsync(d_R_, vb_R_ + size_t(count - 1) * hc_dim,
+            if (!gpu_status(hipMemcpyAsync(d_R_, vb_R_ + size_t(count - 1) * hc_dim,
                                            size_t(hc_dim) * sizeof(float), hipMemcpyDeviceToDevice, ps), err))
                 return false;
         }
@@ -985,7 +985,7 @@ bool UkaEngine::prefill_mix(const std::vector<int32_t>& tokens, int32_t& next, s
         hist_note_appended(hist_base, count);
         if (suffix_drafter_) suffix_drafter_->append_tokens(chunk.data(), count);
         note_ngram_tokens(chunk.data(), count);
-        maybe_save_aligned_prefill_checkpoint(abs_end_pos, false, fixed_prefix_pos, branch_pos,
+        maybe_save_aligned_prefill_checkpoint(abs_end_pos, vis_injs && !vis_injs->empty(), fixed_prefix_pos, branch_pos,
                                               branch_points && !branch_points->empty() ? branch_points->back() : 0);
         report_prefill_progress(off, tokens.size());
     }

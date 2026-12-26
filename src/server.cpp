@@ -723,7 +723,10 @@ private:
                 const bool ok = engine_.vision().encode_image_bytes(
                     raw.data(), raw.size(), inj.embeds, inj.n_tokens,
                     engine_.runtime().primary_stream(), vis_err);
-                if (!ok) break;
+                if (!ok || inj.n_tokens <= 0) {
+                    if (vis_err.empty()) vis_err = "Image encoding failed";
+                    break;
+                }
                 job->prompt_ids.push_back(VisionEncoder::kVisionStartId);
                 inj.start_pos = static_cast<int>(job->prompt_ids.size());
                 job->prompt_ids.insert(job->prompt_ids.end(), inj.n_tokens, VisionEncoder::kImagePadId);
@@ -872,6 +875,11 @@ private:
         std::string err;
         if (!prepare_prompt(job, err)) {
             fail_job(job, err, 400, "Bad Request");
+            return false;
+        }
+        if (!send_sse_header(job)) {
+            mark_done(job);
+            release_job(job);
             return false;
         }
         if (!prefill_job(job, err)) {
@@ -1608,7 +1616,14 @@ void handle_connection(int cfd, EngineScheduler& scheduler, const ServerConfig& 
         send_http_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"" + json_escape(opt_err) + "\"}}");
         return;
     }
-    if (!send_sse_header(job)) {
+    // Media errors must retain HTTP 400 even for streaming requests. Keep
+    // early keepalives for plain text; defer multipart headers to the worker.
+    const auto* messages = chat ? job->root.get("messages") : nullptr;
+    const bool multipart = messages && std::ranges::any_of(messages->arr, [](const JsonVal& m) {
+        const auto* content = m.get("content");
+        return content && (content->type == JsonVal::Array || content->type == JsonVal::Object);
+    });
+    if (!multipart && !send_sse_header(job)) {
         return;
     }
     job->output_parser.set_tools(job->policy.tools());

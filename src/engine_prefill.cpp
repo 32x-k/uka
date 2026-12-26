@@ -291,6 +291,17 @@ bool UkaEngine::warm_prefill_scratch(std::string& err) {
     return ensure_prefill_scratch(kMaxChunk, err);
 }
 
+bool UkaEngine::inject_vision(const std::vector<VisionInjection>& inputs, int offset, int rows, int width,
+                              int hc, float* staging, float* residual, hipStream_t stream, std::string& err) {
+    return visit_injections(inputs, offset, rows, width,
+        [&](int dst, std::span<const float> data, std::span<const Position3D>) {
+            if (!gpu_status(hipMemcpyAsync(staging, data.data(), data.size_bytes(),
+                                           hipMemcpyHostToDevice, stream), err)) return false;
+            kernels::launch_embed_override_hc(staging, residual, dst, int(data.size() / width), width, hc, stream);
+            return gpu_status(hipGetLastError(), err);
+        });
+}
+
 bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& next_token, std::string& err,
                                const std::vector<VisionInjection>* vis_injs,
                                int fixed_prefix_pos,
@@ -302,10 +313,20 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
         return false;
     }
     const int n_tot = static_cast<int>(token_ids.size());
+    if (vis_injs && !vis_injs->empty() &&
+        (!valid_injections(*vis_injs, n_tot, model_.config().embedding_length) ||
+         std::ranges::any_of(token_ids, [&](int32_t id) { return id < 0 || uint32_t(id) >= tok_.vocab_size(); }))) {
+        err = "Invalid multimodal embedding shape, range or token";
+        return false;
+    }
+    // The first suffix token completes the last prefix MTP row. A branch
+    // may have a different successor from the one used during initial prefill.
+    if (mtp_.is_loaded() && cur_pos_ > 0 && n_tot <= max_seq_ - cur_pos_ &&
+        !mtp_.prefill_kv_batch(token_ids.data(), d_R_, cur_pos_ - 1, 1, rt_.primary_stream(), err))
+        return false;
     report_prefill_progress(0, n_tot);
     if (mix_) {
-        if (vis_injs && !vis_injs->empty()) { err = "MIX1 requires a text prompt"; return false; }
-        return prefill_mix(token_ids, next_token, err, fixed_prefix_pos, branch_points);
+        return prefill_mix(token_ids, next_token, err, fixed_prefix_pos, branch_points, vis_injs);
     }
     // Keep the batch plan unchanged. The generated assistant suffix may
     // disappear on re-render, so choose the last grid point at or before
@@ -313,9 +334,8 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
     const int stable_end = branch_points && !branch_points->empty()
         ? branch_points->back() : cur_pos_ + n_tot;
     if (exl3_) {
-        if (vis_injs && !vis_injs->empty()) { err = "EXL3 requires a text prompt"; return false; }
         if (token_ids.size() > size_t(max_seq_ - cur_pos_)) { err = "Prompt exceeds context"; return false; }
-        return prefill_tokens_exl3(token_ids, next_token, err, fixed_prefix_pos, stable_end);
+        return prefill_tokens_exl3(token_ids, next_token, err, fixed_prefix_pos, stable_end, vis_injs);
     }
     if (token_ids.size() == 1 && (!vis_injs || vis_injs->empty())) {
         if (!forward_token(token_ids[0], next_token, err)) return false;
@@ -465,22 +485,8 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
         if (w_token_embd_.type == TensorType::Q5_K) kernels::launch_embed_q5_k_to_hc_batch(w_token_embd_.ptr, b_toks, b_R, T, H, hc, ps);
         else kernels::launch_embed_q8_0_to_hc_batch(w_token_embd_.ptr, b_toks, b_R, T, H, hc, ps);
 
-        // 1b. Optional Multimodal Vision Embedding Injection at <|image_pad|> positions
-        if (vis_injs && !vis_injs->empty()) {
-            for (const auto& inj : *vis_injs) {
-                const int ov_beg = std::max(offset, inj.start_pos);
-                const int ov_end = std::min(offset + T, inj.start_pos + inj.n_tokens);
-                if (ov_beg < ov_end) {
-                    const int n_ov = ov_end - ov_beg;
-                    const int dst_row = ov_beg - offset;
-                    const int src_row = ov_beg - inj.start_pos;
-                    const float* src_h = inj.embeds.data() + static_cast<size_t>(src_row) * H;
-                    // Reuse b_bout [max_T, H] as temporary device staging buffer for visual embeddings!
-                    hipMemcpyAsync(b_bout, src_h, static_cast<size_t>(n_ov) * H * sizeof(float), hipMemcpyHostToDevice, ps);
-                    kernels::launch_embed_override_hc(b_bout, b_R, dst_row, n_ov, H, hc, ps);
-                }
-            }
-        }
+        if (vis_injs && !vis_injs->empty() &&
+            !inject_vision(*vis_injs, offset, T, H, hc, b_bout, b_R, ps, err)) return false;
 
         // 2. 48 Layers (with optional ASAP dual micro-batch A/B pipeline to hide 8060S Cold MoE behind R9700 Attn/GDN!)
         static const bool asap_enabled = []() {
@@ -959,6 +965,9 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
         // If MTP is loaded, sync MTP's KV cache on prompt tokens [offset .. offset + T - 1]
         // (for each token t < n_tot - 1, MTP takes (token_ids[t + 1], b_R[t]) at position pos0 + t)
         if (mtp_.is_loaded()) {
+            // Intermediate checkpoints need the residual before the next chunk.
+            if (!gpu_status(hipMemcpyAsync(d_R_, b_R + size_t(T - 1) * hc_dim,
+                    size_t(hc_dim) * sizeof(float), hipMemcpyDeviceToDevice, ps), err)) return false;
             const int sync_end = (offset + T < n_tot) ? T : (T - 1);
             if (sync_end > 0) {
                 if (!mtp_.prefill_kv_batch(token_ids.data() + offset + 1, b_R, pos0, sync_end, ps, err)) {
@@ -993,7 +1002,9 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
                 std::fprintf(stderr, "[uka-pf-prof2] packed_tasks=%lld\n", pf_ct_pack);
                 std::fflush(stderr);
             }
-            if (!gpu_status(hipMemcpyAsync(d_R_, b_R + size_t(T - 1) * hc_dim, size_t(hc_dim) * sizeof(float), hipMemcpyDeviceToDevice, ps), err)) return false;
+            if (!mtp_.is_loaded() &&
+                !gpu_status(hipMemcpyAsync(d_R_, b_R + size_t(T - 1) * hc_dim,
+                    size_t(hc_dim) * sizeof(float), hipMemcpyDeviceToDevice, ps), err)) return false;
             if (lmhead_decode_fused()) hist_flush(ps); // fused argmax reads d_tok_hist_ inside the lm head
             if (graphs_ready_ && lm_graph_ && !dfly2_exporter_) {
                 if (!gpu_status(hipGraphLaunch(lm_graph_, ps), err)) return false;
@@ -1022,7 +1033,7 @@ bool UkaEngine::prefill_tokens(const std::vector<int32_t>& token_ids, int32_t& n
 // ============================================================================
 
 bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32_t& next_token, std::string& err,
-                                    int fixed_prefix_pos, int stable_end) {
+                                    int fixed_prefix_pos, int stable_end, const std::vector<VisionInjection>* vis_injs) {
     const auto& cfg = model_.config();
     const auto rope = cfg.rope_params();
     const ModelGeometry geometry(cfg);
@@ -1312,6 +1323,9 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             std::copy_n(next_prev, 2, ple_prev_);
             upload_ple();
         }
+
+        if (vis_injs && !vis_injs->empty() &&
+            !inject_vision(*vis_injs, offset, T, H, hc, b_bout, b_R, ps, err)) return false;
 
         const bool last_chunk = (offset + T >= n_tot);
 
@@ -2390,6 +2404,9 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
 
         // If MTP is loaded, sync MTP's KV cache on prompt tokens [offset .. offset + T - 1]
         if (mtp_.is_loaded()) {
+            // Intermediate checkpoints need the residual before the next chunk.
+            if (!gpu_status(hipMemcpyAsync(d_R_, b_R + size_t(T - 1) * hc_dim,
+                    size_t(hc_dim) * sizeof(float), hipMemcpyDeviceToDevice, ps), err)) return false;
             const int sync_end = (offset + T < n_tot) ? T : (T - 1);
             if (sync_end > 0) {
                 if (!mtp_.prefill_kv_batch(token_ids.data() + offset + 1, b_R, pos0, sync_end, ps, err)) {
@@ -2411,11 +2428,13 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
 
         if (suffix_drafter_) suffix_drafter_->append_tokens(token_ids.data() + offset, T);
         note_ngram_tokens(token_ids.data() + offset, T);
-        maybe_save_aligned_prefill_checkpoint(abs_end_pos, false, fixed_prefix_pos, 0, stable_end);
+        maybe_save_aligned_prefill_checkpoint(abs_end_pos, vis_injs && !vis_injs->empty(), fixed_prefix_pos, 0, stable_end);
 
         // On the final chunk, copy the last token's R[4, H] into d_R_ and run LM Head -> Argmax/Sample!
         if (offset + T >= n_tot) {
-            if (!gpu_status(hipMemcpyAsync(d_R_, b_R + size_t(T - 1) * hc_dim, size_t(hc_dim) * sizeof(float), hipMemcpyDeviceToDevice, ps), err)) return false;
+            if (!mtp_.is_loaded() &&
+                !gpu_status(hipMemcpyAsync(d_R_, b_R + size_t(T - 1) * hc_dim,
+                    size_t(hc_dim) * sizeof(float), hipMemcpyDeviceToDevice, ps), err)) return false;
             if (lmhead_decode_fused()) hist_flush(ps); // fused argmax reads d_tok_hist_ inside the lm head
             if (graphs_ready_ && lm_graph_ && !dfly2_exporter_) {
                 if (!gpu_status(hipGraphLaunch(lm_graph_, ps), err)) return false;

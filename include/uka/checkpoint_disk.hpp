@@ -60,11 +60,7 @@ public:
     // Read-only occupancy and prefix-overlap introspection for cache telemetry.
     size_t entry_count() const { return entries_.size(); }
     uintmax_t budget_bytes() const { return budget_; }
-    uintmax_t total_bytes() const {
-        uintmax_t total = 0;
-        for (const auto& item : entries_) total += item.second.bytes;
-        return total;
-    }
+    uintmax_t total_bytes() const;
     size_t longest_prefix_overlap(const std::vector<int32_t>& prompt) const {
         size_t best = 0;
         for (const auto& item : entries_) {
@@ -85,9 +81,17 @@ private:
         bool decode_produced = false;
         uintmax_t bytes = 0;
         std::filesystem::file_time_type stamp;
+        std::vector<std::string> pages{};
     };
 
-    void prune(uintmax_t reserve, const std::string& replacing);
+    struct DiskPage {
+        size_t bytes = 0;
+        std::weak_ptr<const std::vector<uint8_t>> resident;
+    };
+    std::map<std::string, DiskPage> pages_;
+    uintmax_t projected(const Entry* incoming, const std::string& replacing) const;
+    void prune(const Entry* incoming, const std::string& replacing);
+    bool collect_pages();
     std::filesystem::path dir_;
     std::string identity_;
     uintmax_t budget_ = 0;

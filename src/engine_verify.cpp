@@ -1060,7 +1060,8 @@ hipError_t engine_detail::wait_verify_batch(hipStream_t stream, hipEvent_t event
 }
 
 bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vector<int32_t>& out_preds,
-                                    std::string& err, bool prefill, bool output) {
+                                    std::string& err, bool prefill, bool output,
+                                    const std::vector<VisionInjection>* vis_injs, int prompt_offset) {
     if (!require_valid_state(err)) return false;
     const int T = static_cast<int>(toks.size());
     if (T <= 0 || T > (prefill ? verify_route_capacity() : kMaxVerifyT) || !verify_ready_) {
@@ -1138,6 +1139,9 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
     } else {
         kernels::launch_embed_q8_0_to_hc_batch(w_token_embd_.ptr, vb_toks_, vb_R_, T, H, hc, ps);
     }
+
+    if (vis_injs && !vis_injs->empty() &&
+        !inject_vision(*vis_injs, prompt_offset, T, H, hc, vb_bout_, vb_R_, ps, err)) return false;
 
     // Zero-alloc O(T * k_used) flat linked-list bucketer (no heap allocs, no 512-loop clear!)
     int32_t b_head[512];

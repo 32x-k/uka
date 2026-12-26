@@ -79,6 +79,7 @@ void test_vision_ondemand() {
         v.release_gpu(); // must be a harmless no-op
         check(v.residency() == Residency::Unloaded, "release_gpu on Unloaded is a no-op");
 
+        v.set_ondemand(false);
         // Eager load of a missing file must fail the same way as before.
         err.clear();
         check(!v.load("/definitely/missing/mmproj.gguf", 0, err) && !err.empty(),
@@ -105,12 +106,15 @@ void test_vision_ondemand() {
         check(!v.gpu_resident() && v.residency() == Residency::Configured,
               "failed ensure keeps Configured state (retryable)");
 
-        // encode_* also route through ensure -> same safe failure, auto-release no-op.
+        // A missing image must leave the encoder configured.
         std::vector<float> out;
         int ntok = 0;
         err.clear();
         check(!v.encode_image_file("x.ppm", out, ntok, nullptr, err),
-              "encode fails safely when weights cannot be expanded");
+              "missing image fails safely");
+        err.clear();
+        check(!v.encode_image_bytes(reinterpret_cast<const uint8_t*>("P6"), 2, out, ntok, nullptr, err) &&
+              err == "Invalid PPM image", "reject malformed PPM before weight expansion");
         check(v.residency() == Residency::Configured, "failed encode returns to Configured");
 
         // Simulated residency: Resident -> release -> Configured -> reload -> Resident.
@@ -133,19 +137,20 @@ void test_vision_ondemand() {
     }
     unsetenv("UKA_VISION_ONDEMAND");
 
-    // --- On-demand via the programmatic flag (no env) ---
+    // --- Default on-demand mode (no env) ---
     {
         VisionEncoder v;
-        v.set_ondemand(true);
+        // Default mode must never expand weights on a text-only request.
         err.clear();
         check(v.load(dummy, 0, err) && v.residency() == Residency::Configured,
-              "set_ondemand(true) defers GPU expansion without env");
+              "default mode defers GPU expansion without env");
         v.unload();
     }
 
     // --- Eager mode still fails on a corrupt file, Unloaded afterwards ---
     {
         VisionEncoder v;
+        v.set_ondemand(false);
         err.clear();
         check(!v.load(dummy, 0, err), "eager load of corrupt mmproj fails");
         check(v.residency() == Residency::Unloaded, "eager failure leaves Unloaded");

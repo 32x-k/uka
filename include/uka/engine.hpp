@@ -424,7 +424,8 @@ private:
     bool upload_mix_experts(int layer, std::string& err);
     bool lookup_mix_ple(const int32_t ctx[3], float* output, std::string& err);
     bool prefill_mix(const std::vector<int32_t>& tokens, int32_t& next, std::string& err,
-                     int fixed_prefix_pos, const std::vector<int>* branch_points);
+                     int fixed_prefix_pos, const std::vector<int>* branch_points,
+                     const std::vector<VisionInjection>* vis_injs);
     // hc < 0 broadcasts each row to every hyper-connection stream (trunk input).
     void embed_mix(const int32_t* ids, int32_t token, float* out, int batch, hipStream_t stream, int hc = -1);
     void record_mix_experts(int layer, const float* x, const int32_t* ids, const float* weights,
@@ -495,6 +496,8 @@ private:
     // Single-Sequence Checkpoint Cache: RAM-resident state snapshots. The store is
     // pure host logic (uka/checkpoint_cache.hpp); D2H/H2D moves through ckpt_stage_.
     CheckpointStore ckpt_store_;
+    // Only the last successful save/restore proves device page residency.
+    std::string ckpt_live_key_;
     CheckpointDisk ckpt_disk_;
     bool ckpt_disk_enabled_ = false;
     bool ckpt_live_had_vision_ = false;
@@ -1194,7 +1197,7 @@ private:
     void free_prefill_scratch();
     bool ensure_prefill_scratch(int max_T, std::string& err);
     bool prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32_t& next_token, std::string& err,
-                             int fixed_prefix_pos, int stable_end);
+                             int fixed_prefix_pos, int stable_end, const std::vector<VisionInjection>* vis_injs);
     bool init_verify_scratch(int graph_T, std::string& err);
     void build_verify_graphs(int T);
     void destroy_verify_graphs();
@@ -1217,7 +1220,10 @@ private:
     void record_verify_lm(int T, hipStream_t ps);
     void free_verify_scratch();
     bool verify_tokens_batch(const std::vector<int32_t>& toks, std::vector<int32_t>& out_preds, std::string& err,
-                             bool prefill = false, bool output = true);
+                             bool prefill = false, bool output = true,
+                             const std::vector<VisionInjection>* vis_injs = nullptr, int offset = 0);
+    bool inject_vision(const std::vector<VisionInjection>& inputs, int offset, int rows, int width,
+                       int hc, float* staging, float* residual, hipStream_t stream, std::string& err);
     bool verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::vector<int32_t>& out_preds, std::string& err);
     bool rollback_verified_state(int pos0, int n_keep, const int32_t ple_prev_snap[2], const std::vector<int32_t>& toks, hipStream_t ps, std::string& err);
 

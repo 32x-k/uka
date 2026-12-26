@@ -9,6 +9,7 @@
 #include <cstring>
 #include <fstream>
 #include <thread>
+#include <stdexcept>
 #include <unistd.h>
 
 namespace uka {
@@ -78,38 +79,16 @@ void quantize_bf16_to_uka_q8_pad(const uint16_t* src_bf16, int N, int K_src, int
 }
 
 bool parse_ppm_p6(const uint8_t* data, size_t len, std::vector<uint8_t>& rgb, int& w, int& h) {
-    if (len < 10 || data[0] != 'P' || data[1] != '6') return false;
-    size_t pos = 2;
-    auto skip_ws_comments = [&]() {
-        while (pos < len) {
-            if (data[pos] == '#') {
-                while (pos < len && data[pos] != '\n') ++pos;
-            } else if (data[pos] == ' ' || data[pos] == '\t' || data[pos] == '\r' || data[pos] == '\n') {
-                ++pos;
-            } else {
-                break;
-            }
-        }
-    };
-    auto read_int = [&](int& out) -> bool {
-        skip_ws_comments();
-        if (pos >= len || data[pos] < '0' || data[pos] > '9') return false;
-        int v = 0;
-        while (pos < len && data[pos] >= '0' && data[pos] <= '9') {
-            v = v * 10 + (data[pos] - '0');
-            ++pos;
-        }
-        out = v;
+    if (len < 2 || data[0] != 'P' || data[1] != '6') return false;
+    try {
+        auto image = mm::decode({data, len});
+        rgb = std::move(image.rgb);
+        w = image.width;
+        h = image.height;
         return true;
-    };
-    int maxv = 0;
-    if (!read_int(w) || !read_int(h) || !read_int(maxv)) return false;
-    if (w <= 0 || h <= 0 || maxv != 255 || pos >= len) return false;
-    ++pos; // single whitespace byte after maxv
-    const size_t need = static_cast<size_t>(w) * h * 3;
-    if (pos + need > len) return false;
-    rgb.assign(data + pos, data + pos + need);
-    return true;
+    } catch (const std::invalid_argument&) {
+        return false;
+    }
 }
 
 bool decode_image_via_ffmpeg(const std::string& path, std::vector<uint8_t>& rgb, int& w, int& h, std::string& err) {
@@ -163,6 +142,7 @@ void VisionEncoder::release_gpu() {
     mm0_w_ = mm2_w_ = nullptr;
     mm0_b_ = mm2_b_ = nullptr;
     patch_w_.clear();
+    temporal_w_.clear();
     patch_b_.clear();
     pos_emb_.clear();
     resident_ = false;
@@ -233,7 +213,11 @@ bool VisionEncoder::load_weights_(std::string& err) {
         }
         void* p = nullptr;
         if (hipMalloc(&p, t->nbytes) != hipSuccess) { err = "hipMalloc failed for " + name; return false; }
-        hipMemcpy(p, t->ptr, t->nbytes, hipMemcpyHostToDevice);
+        if (hipMemcpy(p, t->ptr, t->nbytes, hipMemcpyHostToDevice) != hipSuccess) {
+            hipFree(p);
+            err = "Failed to upload " + name;
+            return false;
+        }
         dst = static_cast<float*>(p);
         vram_allocs_.push_back(p);
         return true;
@@ -261,7 +245,11 @@ bool VisionEncoder::load_weights_(std::string& err) {
         }
         void* p = nullptr;
         if (hipMalloc(&p, qbuf.size()) != hipSuccess) { err = "hipMalloc failed for " + name; return false; }
-        hipMemcpy(p, qbuf.data(), qbuf.size(), hipMemcpyHostToDevice);
+        if (hipMemcpy(p, qbuf.data(), qbuf.size(), hipMemcpyHostToDevice) != hipSuccess) {
+            hipFree(p);
+            err = "Failed to upload " + name;
+            return false;
+        }
         dst = p;
         vram_allocs_.push_back(p);
         total_vram += qbuf.size();
@@ -278,9 +266,21 @@ bool VisionEncoder::load_weights_(std::string& err) {
         return false;
     }
     const size_t pw_elems = static_cast<size_t>(kEmbedDim) * 3 * kPatchSize * kPatchSize;
+    auto valid = [](const GgufTensor* t, size_t count) {
+        return t->type == TensorType::F32 && t->nbytes == count * sizeof(float);
+    };
+    if (!valid(tw0, pw_elems) || (tw1 && !valid(tw1, pw_elems)) ||
+        !valid(tb, kEmbedDim) || !valid(tp, size_t(kPosGridSize) * kPosGridSize * kEmbedDim)) {
+        err = "Invalid mmproj patch or position tensor shape or type";
+        return false;
+    }
     patch_w_.assign(pw_elems, 0.0f);
     const float* w0f = reinterpret_cast<const float*>(tw0->ptr);
     const float* w1f = tw1 ? reinterpret_cast<const float*>(tw1->ptr) : nullptr;
+    if (w1f) {
+        temporal_w_.assign(w0f, w0f + pw_elems);
+        temporal_w_.insert(temporal_w_.end(), w1f, w1f + pw_elems);
+    }
     for (size_t i = 0; i < pw_elems; ++i) {
         patch_w_[i] = w0f[i] + (w1f ? w1f[i] : 0.0f);
     }
@@ -328,7 +328,7 @@ bool VisionEncoder::load_weights_(std::string& err) {
 }
 
 bool VisionEncoder::encode_image_file(const std::string& path, std::vector<float>& out_embeds, int& out_n_tokens, hipStream_t ps, std::string& err) {
-    if (!ensure_gpu_loaded(err)) return false;
+    if (!configured_) { err = "Vision encoder not loaded"; return false; }
     bool ok = false;
     std::ifstream f(path, std::ios::binary);
     if (!f) {
@@ -339,21 +339,25 @@ bool VisionEncoder::encode_image_file(const std::string& path, std::vector<float
         int w = 0, h = 0;
         if (parse_ppm_p6(raw.data(), raw.size(), rgb, w, h) ||
             decode_image_via_ffmpeg(path, rgb, w, h, err)) {
-            ok = encode_rgb(rgb.data(), w, h, out_embeds, out_n_tokens, ps, err);
+            ok = encode_rgb(std::move(rgb), w, h, out_embeds, out_n_tokens, ps, err);
         }
     }
-    if (ondemand_) release_gpu();
     return ok;
 }
 
 bool VisionEncoder::encode_image_bytes(const uint8_t* data, size_t len, std::vector<float>& out_embeds, int& out_n_tokens, hipStream_t ps, std::string& err) {
-    if (!ensure_gpu_loaded(err)) return false;
+    if (!configured_) { err = "Vision encoder not loaded"; return false; }
+    if (!data || !len) { err = "Empty image"; return false; }
     std::vector<uint8_t> rgb;
     int w = 0, h = 0;
     bool ok = false;
     if (parse_ppm_p6(data, len, rgb, w, h)) {
-        ok = encode_rgb(rgb.data(), w, h, out_embeds, out_n_tokens, ps, err);
+        ok = encode_rgb(std::move(rgb), w, h, out_embeds, out_n_tokens, ps, err);
     } else {
+        if (len >= 2 && data[0] == 'P' && data[1] == '6') {
+            err = "Invalid PPM image";
+            return false;
+        }
         // Write to temporary file and decode via ffmpeg
         char tmp_path[] = "/tmp/uka_img_XXXXXX";
         const int tmp_fd = ::mkstemp(tmp_path);
@@ -377,62 +381,63 @@ bool VisionEncoder::encode_image_bytes(const uint8_t* data, size_t len, std::vec
             }
             if (wrote) {
                 ok = decode_image_via_ffmpeg(tmp_path, rgb, w, h, err) &&
-                     encode_rgb(rgb.data(), w, h, out_embeds, out_n_tokens, ps, err);
+                     encode_rgb(std::move(rgb), w, h, out_embeds, out_n_tokens, ps, err);
             }
             ::unlink(tmp_path);
         }
     }
-    if (ondemand_) release_gpu();
     return ok;
 }
 
-bool VisionEncoder::encode_rgb(const uint8_t* rgb, int img_w, int img_h, std::vector<float>& out_embeds, int& out_n_tokens, hipStream_t ps, std::string& err) {
-    const auto t0 = std::chrono::steady_clock::now();
+void QwenEncoder::load() {
+    std::string err;
+    if (!vision_.ensure_gpu_loaded(err)) throw std::runtime_error(err);
+}
 
-    // 1. Compute target (W_tgt, H_tgt): multiples of 32 (patch_size * spatial_merge), max 768x768 (2304 patches)
-    constexpr int kFactor = kPatchSize * kSpatialMerge; // 32
-    constexpr int kMaxPixels = 768 * 768;
-    double scale = 1.0;
-    if (double(img_w) * double(img_h) > double(kMaxPixels)) {
-        scale = std::sqrt(double(kMaxPixels) / (double(img_w) * double(img_h)));
-    }
-    int tgt_w = std::max(kFactor, static_cast<int>(std::llround((img_w * scale) / kFactor)) * kFactor);
-    int tgt_h = std::max(kFactor, static_cast<int>(std::llround((img_h * scale) / kFactor)) * kFactor);
-    while ((tgt_w / kPatchSize) * (tgt_h / kPatchSize) > kPosGridSize * kPosGridSize) {
-        if (tgt_w >= tgt_h && tgt_w > kFactor) tgt_w -= kFactor;
-        else if (tgt_h > kFactor) tgt_h -= kFactor;
-        else break;
-    }
+void QwenEncoder::release() noexcept {
+    vision_.release_gpu();
+}
 
-    // 2. Bilinear resize + normalize to [-1, 1] in CHW layout [3, tgt_h, tgt_w]
-    std::vector<float> img_chw(static_cast<size_t>(3) * tgt_h * tgt_w);
-    const float sx = float(img_w) / float(tgt_w);
-    const float sy = float(img_h) / float(tgt_h);
-    for (int y = 0; y < tgt_h; ++y) {
-        const float fy = std::clamp((y + 0.5f) * sy - 0.5f, 0.0f, float(img_h - 1));
-        const int y0 = static_cast<int>(fy);
-        const int y1 = std::min(img_h - 1, y0 + 1);
-        const float wy = fy - y0;
-        for (int x = 0; x < tgt_w; ++x) {
-            const float fx = std::clamp((x + 0.5f) * sx - 0.5f, 0.0f, float(img_w - 1));
-            const int x0 = static_cast<int>(fx);
-            const int x1 = std::min(img_w - 1, x0 + 1);
-            const float wx = fx - x0;
-            for (int c = 0; c < 3; ++c) {
-                const float p00 = rgb[(size_t(y0) * img_w + x0) * 3 + c];
-                const float p01 = rgb[(size_t(y0) * img_w + x1) * 3 + c];
-                const float p10 = rgb[(size_t(y1) * img_w + x0) * 3 + c];
-                const float p11 = rgb[(size_t(y1) * img_w + x1) * 3 + c];
-                const float v = (p00 * (1.0f - wx) + p01 * wx) * (1.0f - wy) +
-                                (p10 * (1.0f - wx) + p11 * wx) * wy;
-                img_chw[(size_t(c) * tgt_h + y) * tgt_w + x] = v * (2.0f / 255.0f) - 1.0f;
-            }
-        }
-    }
+std::vector<float> QwenEncoder::encode(const mm::Patches& p) {
+    if (!vision_.gpu_resident() || p.model != mm::Model::Qwen || p.patch != VisionEncoder::kPatchSize ||
+        p.merge != VisionEncoder::kSpatialMerge || p.temporal != 2 || p.groups <= 0 ||
+        p.height <= 0 || p.width <= 0 || p.height % p.merge || p.width % p.merge ||
+        int64_t(p.height) * p.width > INT_MAX / VisionEncoder::kFfnDimPad ||
+        p.pixels.size() != size_t(p.groups) * p.height * p.width * 1536 ||
+        (p.kind == mm::Kind::Video && vision_.temporal_w_.empty()))
+        throw std::invalid_argument("patches incompatible with Qwen mmproj");
+    const size_t stride = size_t(p.height / p.merge) * (p.width / p.merge) * VisionEncoder::kProjDim;
+    std::vector<float> result(stride * p.groups);
+    std::string err;
+    // ViT attention is local to one temporal tubelet group.
+    for (int t = 0; t < p.groups; ++t)
+        if (!vision_.encode_group(p, t, result.data() + t * stride, stream_, err))
+            throw std::runtime_error(err);
+    return result;
+}
 
-    // 3. Extract patches in Qwen3-VL 2x2 spatial-merge order + patch_embd + 2D bilinear pos_embd
-    const int grid_h = tgt_h / kPatchSize;
-    const int grid_w = tgt_w / kPatchSize;
+bool VisionEncoder::encode_rgb(std::vector<uint8_t> rgb, int img_w, int img_h, std::vector<float>& out_embeds,
+                               int& out_n_tokens, hipStream_t ps, std::string& err) {
+    try {
+        auto patches = mm::preprocess({mm::Kind::Image, img_w, img_h, 0, std::move(rgb)},
+                                      mm::qwen(), image_options_);
+        struct Release {
+            VisionEncoder& v;
+            ~Release() { if (v.ondemand()) v.release_gpu(); }
+        } release{*this};
+        if (!ensure_gpu_loaded(err)) return false;
+        out_embeds = QwenEncoder(*this, ps).encode(patches);
+        out_n_tokens = patches.tokens();
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
+
+bool VisionEncoder::encode_group(const mm::Patches& patches, int group, float* output,
+                                 hipStream_t ps, std::string& err) {
+    const int grid_h = patches.height, grid_w = patches.width;
     const int N_patches = grid_h * grid_w;
     const int N_merged  = N_patches / 4;
 
@@ -469,15 +474,9 @@ bool VisionEncoder::encode_rgb(const uint8_t* rgb, int img_w, int img_h, std::ve
             for (int pidx = p0; pidx < p1; ++pidx) {
                 const int py = coords[pidx].py;
                 const int px = coords[pidx].px;
-                // Pack [3, 16, 16] matching GGUF (16, 16, 3, 1152) layout
-                int k = 0;
-                for (int c = 0; c < 3; ++c) {
-                    for (int dy = 0; dy < kPatchSize; ++dy) {
-                        const float* row_p = &img_chw[(size_t(c) * tgt_h + (py * kPatchSize + dy)) * tgt_w + px * kPatchSize];
-                        std::memcpy(patch_vec + k, row_p, kPatchSize * sizeof(float));
-                        k += kPatchSize;
-                    }
-                }
+                const float* pair = patches.pixels.data() + (size_t(group) * N_patches + pidx) * 1536;
+                for (int c = 0; c < 3; ++c)
+                    std::copy_n(pair + c * 512, 256, patch_vec + c * 256);
                 // Bilinear 2D position embedding from 48x48 grid
                 const float gy = (grid_h > 1) ? (float(py) * float(kPosGridSize - 1) / float(grid_h - 1)) : 0.0f;
                 const float gx = (grid_w > 1) ? (float(px) * float(kPosGridSize - 1) / float(grid_w - 1)) : 0.0f;
@@ -496,7 +495,14 @@ bool VisionEncoder::encode_rgb(const uint8_t* rgb, int img_w, int img_h, std::ve
                 for (int d = 0; d < kEmbedDim; ++d) {
                     const float* wrow = patch_w_.data() + static_cast<size_t>(d) * 768;
                     float sum = patch_b_[d];
-                    for (int j = 0; j < 768; ++j) sum += wrow[j] * patch_vec[j];
+                    if (patches.kind == mm::Kind::Image) {
+                        for (int j = 0; j < 768; ++j) sum += wrow[j] * patch_vec[j];
+                    } else {
+                        const float* w0 = temporal_w_.data() + size_t(d) * 768;
+                        const float* w1 = w0 + kEmbedDim * 768;
+                        for (int j = 0; j < 768; ++j)
+                            sum += w0[j] * patch_vec[j] + w1[j] * pair[(j / 256) * 512 + 256 + j % 256];
+                    }
                     const float pe = (pe00[d] * (1.0f - wx) + pe01[d] * wx) * (1.0f - wy) +
                                      (pe10[d] * (1.0f - wx) + pe11[d] * wx) * wy;
                     dst[d] = sum + pe;
@@ -540,16 +546,22 @@ bool VisionEncoder::encode_rgb(const uint8_t* rgb, int img_w, int img_h, std::ve
         return false;
     }
 
-    hipMemcpyAsync(d_x,   h_hidden.data(), static_cast<size_t>(N_patches) * kEmbedDim * sizeof(float), hipMemcpyHostToDevice, ps);
-    hipMemcpyAsync(d_pos, pos_yx.data(),   static_cast<size_t>(N_patches) * 2 * sizeof(int32_t),       hipMemcpyHostToDevice, ps);
+    if (hipMemcpyAsync(d_x, h_hidden.data(), h_hidden.size() * sizeof(float), hipMemcpyHostToDevice, ps) != hipSuccess ||
+        hipMemcpyAsync(d_pos, pos_yx.data(), pos_yx.size() * sizeof(int32_t), hipMemcpyHostToDevice, ps) != hipSuccess) {
+        free_tmp();
+        err = "Failed to upload vision features or positions";
+        return false;
+    }
 
+    // Reuse the idle FFN buffer for attention, no global VRAM cache.
+    static_assert(kFfnDim >= 3 * kEmbedDim);
     // 5. Run 27 ViT Transformer layers on R9700!
     for (int l = 0; l < kNumLayers; ++l) {
         const auto& bw = blocks_[l];
         // Self-attention
         kernels::launch_vision_layernorm(d_x, bw.ln1_w, bw.ln1_b, d_norm, N_patches, kEmbedDim, ln_eps_, ps);
         kernels::launch_gemm(TensorType::UKA_Q8, bw.qkv_w, d_norm, d_qkv, N_patches, 3 * kEmbedDim, kEmbedDim, ps);
-        kernels::launch_vision_qkv_rope_attn(d_qkv, bw.qkv_b, d_pos, d_attn, N_patches, kNumHeads, kHeadDim, rope_theta_, ps);
+        kernels::launch_vision_qkv_rope_attn(d_qkv, bw.qkv_b, d_pos, d_attn, d_ffn, N_patches, kNumHeads, kHeadDim, rope_theta_, ps);
         kernels::launch_gemm(TensorType::UKA_Q8, bw.attn_out_w, d_attn, d_proj, N_patches, kEmbedDim, kEmbedDim, ps);
         kernels::launch_vision_bias_add(d_proj, bw.attn_out_b, d_x, N_patches, kEmbedDim, ps);
         std::swap(d_x, d_proj);
@@ -570,15 +582,14 @@ bool VisionEncoder::encode_rgb(const uint8_t* rgb, int img_w, int img_h, std::ve
     kernels::launch_gemm(TensorType::UKA_Q8, mm2_w_, d_mm, d_out, N_merged, kProjDim, kMergeDim, ps);
     kernels::launch_vision_bias_add(d_out, mm2_b_, nullptr, N_merged, kProjDim, ps);
 
-    out_n_tokens = N_merged;
-    out_embeds.resize(static_cast<size_t>(N_merged) * kProjDim);
-    hipMemcpyAsync(out_embeds.data(), d_out, out_embeds.size() * sizeof(float), hipMemcpyDeviceToHost, ps);
-    hipStreamSynchronize(ps);
+    auto copy = hipMemcpyAsync(output, d_out, size_t(N_merged) * kProjDim * sizeof(float),
+                               hipMemcpyDeviceToHost, ps);
+    auto sync = hipStreamSynchronize(ps);
     free_tmp();
-
-    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr, "[uka-vision] Encoded %dx%d -> %dx%d (%d patches -> %d visual tokens) in %.1f ms\n",
-                 img_w, img_h, tgt_w, tgt_h, N_patches, N_merged, ms);
+    if (copy != hipSuccess || sync != hipSuccess) {
+        err = hipGetErrorString(copy != hipSuccess ? copy : sync);
+        return false;
+    }
     return true;
 }
 

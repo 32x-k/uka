@@ -13,7 +13,7 @@
 | **高** | `grouped_routed_gate_up/down` の stall 特定 | gate/up は verify で **125 µs/layer-step**、約 **269 GB/s**。DRAM floor は約 **53 µs**。重みの LDS staging と coalescingは既にあり、occupancy 8→4 waves は効果なし。rocprofv3 counter で `__syncthreads`・LDS・wave32 dot latency を切り分ける。 |
 | **高** | Tree verify の稀な非決定的 flip | final matrix で tree-n6/en1 が 1 回だけ token 167 で flip。直後の同一条件 2 回は一致。main の pre-existing 問題の可能性が高いが、fixed tree strict parity が run-to-run で bit-stable か専用調査が必要。 |
 | **中** | Batch `B=3/4` の自動 correctness matrix | Multi-session `B=1..4` は入ったが、B=3 batching、graph on/off、forced partial/full accept、post-rollback state の automated matrix は不足している。 |
-| **中** | Single-Sequence Checkpoint Cache | QSA KV・GDN state・Conv1D・DFlash2 ring の immutable checkpoint。checkpoint format は MTP/DFly2 を拒否する。agent 系の長い分岐作業で有効。 |
+| **中** | Single-Sequence Checkpoint Cache | QSA・MTP の確定 KV はヘッドごとに 256 KiB ページを共有。GDN・Conv1D・PLE・Indexer・DFlash2 ring・MTP の最終残差は個別に保存する。DFly2 はディスク保存対象外。実機での復元一致は要検証。 |
 | **中** | XGrammar / constrained decoding | OpenAI Tool Calling は入ったが、JSON schema jump-forward と構文保証は未統合。server の実用性向上。 |
 | **中** | QSA Index reordering / sparse attention | 選択 tile の順序・index reuse は未整理。QSA tile ID は layer/query 依存で、DFlash2 draft の事前選択と単純共有できない。committed-only handoff か GPU-resident selector が必要。 |
 | **中** | Kernel fusion による launch 数削減 | Tree verify の HIP Graph 化は host-data 依存で全体を capture できない。回収できるのは kernel 数そのものを減らす fusion だけ。GDN fusion で -4,300 launches/48tok ≈ +0.8% が規模感の目安。 |

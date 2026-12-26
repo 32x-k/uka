@@ -130,6 +130,13 @@ public:
 
     void unload();
     void reset();
+    const std::string& checkpoint_path() const { return gguf_path_; }
+    bool checkpoint_kv(__half*& k, __half*& v, std::string& err) {
+        if (!loaded_ || !complete_pending(err)) return false;
+        k = k_cache_;
+        v = v_cache_;
+        return true;
+    }
     void set_ban_mask(const uint8_t* ban_mask_dev, float ban_penalty, hipStream_t ps);
 
     bool failed() const { return failed_; }

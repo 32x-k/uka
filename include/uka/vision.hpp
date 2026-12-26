@@ -1,4 +1,5 @@
 #pragma once
+#include "uka/multimodal.hpp"
 #include "uka/gguf.hpp"
 #include "uka/quant.hpp"
 
@@ -19,16 +20,11 @@ void launch_vision_qkv_rope_attn(
     const float* qkv_bias,   // [3 * D]
     const int32_t* pos_yx,   // [N, 2] (row, col)
     float* out,              // [N, D]
+    float* scratch,          // [3, N, D], owned by the encoding call
     int N, int n_heads, int head_dim, float rope_theta, hipStream_t stream);
 void launch_embed_override_hc(const float* vis_embeds, float* R_hc, int dst_row_start, int n_rows, int H, int hc, hipStream_t stream);
 
 } // namespace kernels
-
-struct VisionInjection {
-    int start_pos = 0;               // token offset in prompt_ids where <|image_pad|> starts
-    int n_tokens  = 0;               // number of merged visual tokens
-    std::vector<float> embeds;       // [n_tokens * 2560] FP32
-};
 
 // Native R9700 HIP Vision Encoder for Qwen3-VL / Qwen3.8-Flash-Next mmproj (27-layer ViT + 2x2 Patch Merger)
 class VisionEncoder {
@@ -56,11 +52,10 @@ public:
 
     ~VisionEncoder();
 
-    // UKA_VISION_ONDEMAND=1 (or set_ondemand(true) before load) defers all GPU
+    // On-demand loading is the default and defers all GPU
     // work: load() only validates + remembers the mmproj path (Configured, 0 B
     // VRAM). The first encode_* call expands the weights via ensure_gpu_loaded()
-    // and releases them again right after encoding. Default keeps the legacy
-    // eager behaviour (weights resident for the process lifetime).
+    // and releases them again right after encoding. Explicit set_ondemand(false) selects eager loading.
     bool load(const std::string& mmproj_gguf_path, int primary_dev_id, std::string& err);
     void unload();
     bool is_loaded() const { return configured_; }
@@ -79,6 +74,8 @@ public:
     // transparently reloads.
     void release_gpu();
 
+    void set_image_options(mm::Options options) { image_options_ = options; }
+
     // Encode image from file path (PPM natively, or PNG/JPEG/WebP/BMP via ffmpeg) -> [out_n_tokens, 2560] FP32
     bool encode_image_file(const std::string& path, std::vector<float>& out_embeds, int& out_n_tokens, hipStream_t ps, std::string& err);
 
@@ -87,10 +84,12 @@ public:
 
 private:
     friend struct VisionEncoderTestAccess;
+    friend class QwenEncoder;
+    bool encode_group(const mm::Patches& patches, int group, float* output, hipStream_t ps, std::string& err);
 
     // GGUF re-parse + quantize + upload of all ViT weights (mmproj_path_ must be set).
     bool load_weights_(std::string& err);
-    bool encode_rgb(const uint8_t* rgb, int img_w, int img_h, std::vector<float>& out_embeds, int& out_n_tokens, hipStream_t ps, std::string& err);
+    bool encode_rgb(std::vector<uint8_t> rgb, int img_w, int img_h, std::vector<float>& out_embeds, int& out_n_tokens, hipStream_t ps, std::string& err);
 
     struct BlockWeights {
         float* ln1_w = nullptr;
@@ -107,10 +106,11 @@ private:
         float* ffn_down_b = nullptr; // F32 [1152]
     };
 
+    mm::Options image_options_;
     bool configured_ = false;      // mmproj path known (vision requests accepted)
     bool resident_   = false;      // ViT weights expanded on GPU
     bool ondemand_   = false;      // active mode (request flag || UKA_VISION_ONDEMAND)
-    bool ondemand_request_ = false;
+    bool ondemand_request_ = true;
     std::string mmproj_path_;
     int primary_dev_id_ = 0;
     float ln_eps_ = 1e-6f;
@@ -118,6 +118,7 @@ private:
 
     // Host patch & position embeddings (CPU pre-extract + bilinear interp -> upload [N_patches, 1152] once!)
     std::vector<float> patch_w_;  // [1152, 768] = w0 + w1 summed for still images
+    std::vector<float> temporal_w_; // separate frame weights, [2, 1152, 768]
     std::vector<float> patch_b_;  // [1152]
     std::vector<float> pos_emb_;  // [2304, 1152]
 
@@ -131,6 +132,18 @@ private:
     float* mm2_b_     = nullptr; // [2560]
 
     std::vector<void*> vram_allocs_;
+};
+
+// One lease per mixed prompt. The model remains configured between calls.
+class QwenEncoder final : public mm::Encoder {
+public:
+    QwenEncoder(VisionEncoder& vision, hipStream_t stream) : vision_(vision), stream_(stream) {}
+    void load() override;
+    std::vector<float> encode(const mm::Patches&) override;
+    void release() noexcept override;
+private:
+    VisionEncoder& vision_;
+    hipStream_t stream_;
 };
 
 } // namespace uka

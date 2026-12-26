@@ -109,6 +109,10 @@ bool UkaEngine::prepare_prefix_cache_identity(std::string& err) {
         "/native-head:" + std::to_string(!native_head_path_.empty()) +
         "/exl3-quant:" + std::to_string(quant_identity.size()) + ":" + quant_identity +
         ple_checkpoint_tag(ple_ng8_.get(), ple_table_type_ == TensorType::Q8_0);
+    if (mtp_.is_loaded()) {
+        files.push_back(mtp_.checkpoint_path());
+        config += "/mtp-kv:1";
+    }
     config += this->config().rope_tag();
     config += "/template:" + std::string(reasoning::qwen(this->config().block_count, this->config().expert_count).version);
     config += prefill_wmma_.checkpoint_tag();
@@ -190,8 +194,8 @@ void UkaEngine::init_prefix_disk() {
     }
     if (gb == 0) return;
     // These modes carry additional state outside SequenceCheckpoint.
-    if (mtp_.is_loaded() || dfly2_ckpt_.loaded || dfly2_exporter_) {
-        std::fprintf(stderr, "[uka] Disk checkpoints unavailable with MTP or DFly2\n");
+    if (dfly2_ckpt_.loaded || dfly2_exporter_) {
+        std::fprintf(stderr, "[uka] Disk checkpoints unavailable with DFly2\n");
         return;
     }
 
@@ -274,7 +278,7 @@ bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int
     }
     if (!ensure_prefix_cache_identity(err)) return false;
     if (!ensure_ckpt_stage(err)) return false;
-    hipSetDevice(rt_.primary().id);
+    if (!gpu_status(hipSetDevice(rt_.primary().id), err)) return false;
     hipStream_t ps = rt_.primary_stream();
     const auto& cfg = model_.config();
     const ModelGeometry geometry(cfg);
@@ -339,17 +343,18 @@ bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int
         ck.blobs.push_back(std::move(b));
         return true;
     };
+    const auto* live = ckpt_store_.peek(ckpt_live_key_);
     // Compact multi-head KV dump: [n_kv heads, pos rows each] (drops the max_seq tail)
     auto snap_kv = [&](const char* fmt, int l, const void* dev, size_t head_stride_elems,
                        size_t head_bytes, size_t elem_size) -> bool {
         CheckpointBlob b;
         std::snprintf(name, sizeof(name), fmt, l);
         b.name = name;
-        b.bytes.resize(n_kv * head_bytes);
-        for (size_t h = 0; h < n_kv; ++h) {
-            const uint8_t* src = static_cast<const uint8_t*>(dev) + h * head_stride_elems * elem_size;
-            if (!ckpt_d2h(b.bytes.data() + h * head_bytes, src, head_bytes, ps, err)) return false;
-        }
+        const auto* base = live ? live->blob(name) : nullptr;
+        if (!b.capture(n_kv, head_bytes, base, [&](size_t h, size_t off, uint8_t* dst, size_t n) {
+                const auto* src = static_cast<const uint8_t*>(dev) + h * head_stride_elems * elem_size;
+                return ckpt_d2h(dst, src + off, n, ps, err);
+            })) return false;
         ck.blobs.push_back(std::move(b));
         return true;
     };
@@ -398,6 +403,16 @@ bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int
             }
         }
     }
+    if (mtp_.is_loaded() && pos) {
+        // Row p uses token p+1. The final row belongs to the next branch.
+        __half *k = nullptr, *v = nullptr;
+        const size_t stride = size_t(max_seq_) * cfg.key_length;
+        const size_t committed = (pos - 1) * cfg.key_length * sizeof(__half);
+        if (!mtp_.checkpoint_kv(k, v, err) ||
+            !snap_kv("mtp_k", -1, k, stride, committed, sizeof(__half)) ||
+            !snap_kv("mtp_v", -1, v, stride, committed, sizeof(__half)) ||
+            !snap("mtp_hidden", -1, d_R_, size_t(cfg.hc_dim()) * sizeof(float))) return false;
+    }
     if (ple_hist_dev_ &&
         !snap("ple_hist", -1, ple_hist_dev_,
               size_t(cfg.embedding_length) * cfg.hc_count * 9 * sizeof(float))) {
@@ -423,10 +438,10 @@ bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int
             return false;
         }
     }
-    hipStreamSynchronize(ps);
+    if (!gpu_status(hipStreamSynchronize(ps), err)) return false;
 
     const size_t bytes = ck.tokens.size() * sizeof(int32_t) +
-        [&]() { size_t s = 0; for (const auto& b : ck.blobs) s += b.bytes.size(); return s; }();
+        [&]() { size_t s = 0; for (const auto& b : ck.blobs) s += b.size(); return s; }();
     const std::string key = ck.key;
     bool disk_saved = false;
     if (ckpt_disk_enabled_ && !ck.had_vision && ck.continuation_safe && disk_sampling_compatible()) {
@@ -448,7 +463,8 @@ bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int
               " MiB) exceeds the UKA_CKPT_MAX_MB budget";
         return false;
     }
-    std::fprintf(stderr, "[uka] Checkpoint '%s' saved: pos=%d, %.1f MiB RAM (%zu slots, %.1f MiB total)\n",
+    ckpt_live_key_ = key;
+    std::fprintf(stderr, "[uka] Checkpoint '%s' saved: pos=%d, %.1f MiB logical (%zu slots, %.1f MiB resident)\n",
                  key.c_str(), cur_pos_, double(bytes) / (1 << 20),
                  ckpt_store_.size(), double(ckpt_store_.total_bytes()) / (1 << 20));
     return true;
@@ -525,20 +541,27 @@ bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::str
         return false;
     }
     if (!ensure_ckpt_stage(err)) return false;
-    hipSetDevice(rt_.primary().id);
+    if (!gpu_status(hipSetDevice(rt_.primary().id), err)) return false;
     hipStream_t ps = rt_.primary_stream();
     const auto& cfg = model_.config();
     const ModelGeometry geometry(cfg);
     const int n_layers = static_cast<int>(layers_.size());
     const size_t n_kv = cfg.head_count_kv;
     const size_t pos = static_cast<size_t>(ck.cur_pos);
+    const auto* live = ckpt_store_.peek(ckpt_live_key_);
+    ckpt_live_key_.clear(); // a failed upload may leave a mixture of both snapshots
     // The restore writes slot 0 below; drop any in-flight commit and make
     // slot 0 the active parity base again.
-    if (gdn_commit_stream_) hipStreamSynchronize(gdn_commit_stream_);
+    if (gdn_commit_stream_ && !gpu_status(hipStreamSynchronize(gdn_commit_stream_), err)) return false;
     gdn_parity_ = 0;
 
     std::unordered_map<std::string, const CheckpointBlob*> blobs;
-    for (const auto& b : ck.blobs) blobs[b.name] = &b;
+    for (const auto& b : ck.blobs) {
+        if (!blobs.emplace(b.name, &b).second) {
+            err = "duplicate checkpoint blob: " + b.name;
+            return false;
+        }
+    }
 
     DiskCheckpointUpload upload(ckpt_stage_, kCkptStageBytes, ps);
     auto copy = [&](void* dst, const uint8_t* src, size_t bytes) {
@@ -553,7 +576,7 @@ bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::str
     auto load = [&](const char* fmt, int l, void* dev, size_t bytes, bool helper = false) -> bool {
         std::snprintf(name, sizeof(name), fmt, l);
         auto it = blobs.find(name);
-        if (it == blobs.end() || it->second->bytes.size() != bytes) {
+        if (it == blobs.end() || it->second->heads || it->second->bytes.size() != bytes) {
             err = std::string("checkpoint blob '") + name + "' missing or wrong size";
             return false;
         }
@@ -568,16 +591,15 @@ bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::str
                        size_t head_bytes, size_t elem_size) -> bool {
         std::snprintf(name, sizeof(name), fmt, l);
         auto it = blobs.find(name);
-        if (it == blobs.end() || it->second->bytes.size() != n_kv * head_bytes) {
-            err = std::string("checkpoint blob '") + name + "' missing or wrong size";
+        if (it == blobs.end() || it->second->heads != n_kv || it->second->head_bytes != head_bytes) {
+            err = std::string("checkpoint KV layout mismatch: ") + name;
             return false;
         }
-        const uint8_t* src = it->second->bytes.data();
-        for (size_t h = 0; h < n_kv; ++h) {
-            uint8_t* dst = static_cast<uint8_t*>(dev) + h * head_stride_elems * elem_size;
-            if (!copy(dst, src + h * head_bytes, head_bytes)) return false;
-        }
-        return true;
+        return it->second->restore(live ? live->blob(name) : nullptr,
+            [&](size_t h, size_t off, const uint8_t* src, size_t n) {
+                auto* dst = static_cast<uint8_t*>(dev) + h * head_stride_elems * elem_size;
+                return copy(dst + off, src, n);
+            });
     };
 
     for (int l = 0; l < n_layers; ++l) {
@@ -618,6 +640,16 @@ bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::str
                        idx_rows * 64 * sizeof(__half), twx_helper_))) return false;
         }
     }
+    if (mtp_.is_loaded() && pos) {
+        // Row p uses token p+1. The final row belongs to the next branch.
+        __half *k = nullptr, *v = nullptr;
+        const size_t stride = size_t(max_seq_) * cfg.key_length;
+        const size_t committed = (pos - 1) * cfg.key_length * sizeof(__half);
+        if (!mtp_.checkpoint_kv(k, v, err) ||
+            !load_kv("mtp_k", -1, k, stride, committed, sizeof(__half)) ||
+            !load_kv("mtp_v", -1, v, stride, committed, sizeof(__half)) ||
+            !load("mtp_hidden", -1, d_R_, size_t(cfg.hc_dim()) * sizeof(float))) return false;
+    }
     if (ple_hist_dev_ &&
         !load("ple_hist", -1, ple_hist_dev_,
               size_t(cfg.embedding_length) * cfg.hc_count * 9 * sizeof(float))) {
@@ -657,7 +689,8 @@ bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::str
     hist_ops_.clear();
     if (d_tok_hist_) {
         // Rebuild the repeat-penalty window: last kRepeatHistWindow tokens, +1 each.
-        hipMemsetAsync(d_tok_hist_, 0, size_t(tok_.vocab_size()) * sizeof(uint32_t), ps);
+        if (!gpu_status(hipMemsetAsync(d_tok_hist_, 0, size_t(tok_.vocab_size()) * sizeof(uint32_t), ps), err))
+            return false;
         const int V = static_cast<int>(tok_.vocab_size());
         const size_t n = cached_tokens_.size();
         const size_t beg = (n > kRepeatHistWindow) ? (n - kRepeatHistWindow) : 0;
@@ -669,8 +702,7 @@ bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::str
             }
         }
     }
-    hipStreamSynchronize(ps);
-    mtp_.reset();
+    if (!gpu_status(hipStreamSynchronize(ps), err)) return false;
     target_rows_.reset();
     unispec_.reset();
     if (!cached_tokens_.empty()) {
@@ -775,7 +807,10 @@ bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& full_prompt_id
                     (hit % static_cast<size_t>(prefill_checkpoint_alignment())) == 0;
                 const std::string promoted_key = disk->key;
                 if (restore_checkpoint_state_(*disk, err)) {
-                    if (ckpt_store_.put(std::move(*disk))) ckpt_store_.note_hit(promoted_key);
+                    if (ckpt_store_.put(std::move(*disk))) {
+                        ckpt_store_.note_hit(promoted_key);
+                        ckpt_live_key_ = promoted_key;
+                    }
                     out_cache_hit_tokens = static_cast<int>(hit);
                     std::fprintf(stderr, "[uka] Restored disk checkpoint: pos=%zu\n", hit);
                     finalize_observation(hit);
@@ -795,6 +830,7 @@ bool UkaEngine::prefill_tokens_cached(const std::vector<int32_t>& full_prompt_id
             const int32_t hint = ck->next_token_hint;
             const std::string hit_key = ck->key;
             if (!restore_checkpoint_state_(*ck, err)) return false;
+            ckpt_live_key_ = hit_key;
             ckpt_store_.note_hit(hit_key);
             out_cache_hit_tokens = static_cast<int>(ck_hit);
             finalize_observation(ck_hit);

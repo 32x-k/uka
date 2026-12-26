@@ -227,6 +227,15 @@ set(UKA_HIP_SOURCES
 )
 set_source_files_properties(${UKA_HIP_SOURCES} PROPERTIES LANGUAGE CXX)
 
+# Translate media parser / encoder errors to the engine's bool + error API.
+set_property(SOURCE src/vision.cpp APPEND PROPERTY COMPILE_OPTIONS -fexceptions)
+add_library(uka_multimodal STATIC src/media.cpp src/multimodal.cpp src/vision_cpu.cpp)
+target_include_directories(uka_multimodal PUBLIC include)
+target_compile_options(uka_multimodal PRIVATE -Wall -Wextra -Werror)
+add_executable(uka-multimodal-test src/multimodal_test.cpp)
+target_link_libraries(uka-multimodal-test PRIVATE uka_multimodal)
+target_compile_options(uka-multimodal-test PRIVATE -Wall -Wextra -Werror)
+
 add_library(uka_core STATIC
     src/exl3.cpp
     src/gguf.cpp
@@ -281,7 +290,7 @@ if(UKA_DISABLE_MACHINE_SINK)
     set_property(SOURCE src/kernels/exl3_ops.hip src/kernels/prefill_ops.hip
         APPEND PROPERTY COMPILE_OPTIONS "-mllvm" "-disable-machine-sink")
 endif()
-target_link_libraries(uka_core PUBLIC pthread uka_mix uka_ple_q8 PRIVATE OpenSSL::Crypto uka_ple_ng8 uka_gguf_index uka_rope)
+target_link_libraries(uka_core PUBLIC pthread uka_multimodal uka_mix uka_ple_q8 PRIVATE OpenSSL::Crypto uka_ple_ng8 uka_gguf_index uka_rope)
 
 # Main inference CLI
 add_executable(uka src/main.cpp)
@@ -601,6 +610,11 @@ target_include_directories(uka-ckpt-disk-test PRIVATE include)
 target_compile_options(uka-ckpt-disk-test PRIVATE -O3 -Wall -Wextra -Werror)
 target_link_libraries(uka-ckpt-disk-test PRIVATE OpenSSL::Crypto)
 
+add_executable(uka-prefix-cache-cow-test src/prefix_cache_cow_test.cpp src/checkpoint_disk.cpp)
+target_include_directories(uka-prefix-cache-cow-test PRIVATE include)
+target_compile_options(uka-prefix-cache-cow-test PRIVATE -O3 -Wall -Wextra -Werror)
+target_link_libraries(uka-prefix-cache-cow-test PRIVATE uka_rope OpenSSL::Crypto)
+
 add_executable(uka-batch-decode-test src/batch_decode_test.cpp)
 target_include_directories(uka-batch-decode-test PRIVATE include)
 target_compile_options(uka-batch-decode-test PRIVATE -O3 -Wall -Wextra -Werror -UNDEBUG)
@@ -820,6 +834,7 @@ enable_testing()
 
 uka_add_test(uka-mix-e2e gpu-smoke uka-mix-e2e-test)
 set_tests_properties(uka-mix-e2e PROPERTIES TIMEOUT 180)
+uka_add_test(uka-multimodal cpu-fast uka-multimodal-test)
 uka_add_test(uka-structured-output cpu-fast uka-structured-output-test)
 uka_add_test(uka-common-sampling cpu-fast uka-common-sampling-test)
 uka_add_test(uka-dflash-abc-plan cpu-fast uka-dflash-abc-plan-test)
@@ -859,6 +874,7 @@ set(cpu_fast_tests
     uka-bandit-test
     uka-batch-decode-test
     uka-ckpt-disk-test
+    uka-prefix-cache-cow-test
     uka-ckpt-test
     uka-dfly2-forward-test
     uka-dfly2-loader-test

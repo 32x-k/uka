@@ -202,19 +202,6 @@ __global__ void embed_override_hc_kernel(
     }
 }
 
-struct VisionAttnScratch {
-    float* d_qkv_buf = nullptr;
-    size_t cap_elems = 0;
-    bool ensure(size_t need_elems) {
-        if (d_qkv_buf && cap_elems >= need_elems) return true;
-        if (d_qkv_buf) { hipFree(d_qkv_buf); d_qkv_buf = nullptr; cap_elems = 0; }
-        if (hipMalloc(&d_qkv_buf, need_elems * sizeof(float)) != hipSuccess) return false;
-        cap_elems = need_elems;
-        return true;
-    }
-};
-VisionAttnScratch g_vis_attn_scratch;
-
 } // namespace
 
 void launch_vision_layernorm(const float* x, const float* w, const float* b, float* y, int rows, int D, float eps, hipStream_t stream) {
@@ -231,11 +218,10 @@ void launch_vision_gelu_bias(const float* x, const float* b, float* y, int rows,
 }
 
 void launch_vision_qkv_rope_attn(
-    const float* qkv, const float* qkv_bias, const int32_t* pos_yx, float* out,
+    const float* qkv, const float* qkv_bias, const int32_t* pos_yx, float* out, float* scratch,
     int N, int n_heads, int head_dim, float rope_theta, hipStream_t stream) {
     const size_t one = static_cast<size_t>(n_heads) * N * head_dim;
-    if (!g_vis_attn_scratch.ensure(3 * one)) return;
-    float* Q = g_vis_attn_scratch.d_qkv_buf;
+    float* Q = scratch;
     float* K = Q + one;
     float* V = K + one;
     hipLaunchKernelGGL(vision_qkv_rope_prep_kernel, dim3(n_heads, N), dim3(64), 0, stream,

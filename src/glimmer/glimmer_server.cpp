@@ -205,12 +205,19 @@ bool content_text(const JsonValue* content, std::string& out, std::string& error
         if (type_value != nullptr && type_value->is_string()) type = type_value->string;
         if (type == "text" || type == "input_text" || type == "output_text") {
             const JsonValue* text = part.find("text");
-            if (text != nullptr && text->is_string()) out += text->string;
+            if (!text || !text->is_string() || part.find("image_url") || part.find("video_url")) {
+                error = "invalid text content part";
+                return false;
+            }
+            out += text->string;
         } else if (type == "image" || type == "input_image" || type == "image_url") {
             error = "image inputs are not supported by this text runner";
             return false;
         } else if (type == "video" || type == "input_video" || type == "video_url") {
             error = "video inputs are not supported by this text runner";
+            return false;
+        } else {
+            error = "unsupported content part";
             return false;
         }
     }

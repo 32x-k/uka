@@ -395,6 +395,41 @@ inline bool render(const reasoning::Capabilities &c, const JsonVal &root,
     err = "missing messages";
     return false;
   }
+  // Validate before templates flatten arrays into text, including history.
+  for (const auto &message : messages->arr) {
+    auto content = message.get("content");
+    if (content && content->type == JsonVal::Object && chat_role(message) != "tool") {
+      err = "expected string or array of content parts";
+      return false;
+    }
+    if (!content || content->type != JsonVal::Array)
+      continue;
+    for (const auto &part : content->arr) {
+      if (part.type == JsonVal::String && chat_role(message) == "tool" &&
+          c.id == reasoning::qwen4.id)
+        continue;
+      auto type = part.get("type"), image = part.get("image_url");
+      if (type && type->type != JsonVal::String) {
+        err = "invalid content part type";
+        return false;
+      }
+      if (type && type->sval == "image_url" && !part.get("video_url")) {
+        auto url = image && image->type == JsonVal::Object ? image->get("url") : image;
+        if (url && url->type == JsonVal::String && !url->sval.empty() &&
+            (c.id == reasoning::qwen4.id || chat_role(message) == "user"))
+          continue;
+        err = "invalid image_url or unsupported image role";
+        return false;
+      }
+      auto text = part.get("text");
+      if (image || part.get("video_url") || !text || text->type != JsonVal::String ||
+          (type && type->sval != "text" && type->sval != "input_text" &&
+           type->sval != "output_text")) {
+        err = "unsupported or malformed chat content part";
+        return false;
+      }
+    }
+  }
   if (c.id == reasoning::qwen4.id)
     return Qwen4Encoder(parts).render(*messages, policy, s, err);
   if (c.id == reasoning::flash.id)
