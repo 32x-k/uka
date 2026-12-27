@@ -2,8 +2,10 @@
 // calls at link time so fault injection cannot affect the shipped runtime.
 #include "test_fixture.hpp"
 #include "../engine_internal.hpp"
+#include "../checkpoint_upload.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <unistd.h>
 
@@ -70,6 +72,128 @@ void check_offload_wait() {
           "ordinary verify retains event ordering");
 }
 
+static void check_strided_copy(hipStream_t stream, unsigned char* dst) {
+    constexpr size_t rows = 11, width = 48, spitch = 64, dpitch = 96;
+    std::array<unsigned char, rows * spitch> input{};
+    std::array<unsigned char, rows * dpitch> output{}, expected{};
+    expected.fill(0x5a);
+    for (size_t i = 0; i < input.size(); ++i) input[i] = (13 * i + i / 23) & 255;
+    for (size_t r = 0; r < rows; ++r)
+        std::copy_n(input.data() + r * spitch + 16, width, expected.data() + r * dpitch);
+    unsigned char* src{};
+    check(hipMalloc(&src, input.size()) == hipSuccess &&
+          hipMemcpy(src, input.data(), input.size(), hipMemcpyHostToDevice) == hipSuccess,
+          "upload strided source");
+    hipStream_t origin = stream;
+    auto copy = [&](size_t offset, size_t height) {
+        return hipMemcpy2DAsync(dst, dpitch, src + offset, spitch, width, height,
+                                hipMemcpyDeviceToDevice, origin);
+    };
+    check(copy(17, rows) == hipErrorInvalidValue && copy(0, SIZE_MAX) == hipErrorInvalidValue,
+          "strided range checks");
+    (void)hipGetLastError();
+    hipGraph_t graph{};
+    hipGraphExec_t exec{};
+    for (bool capture : {false, true}) {
+        check(hipMemset(dst, 0x5a, output.size()) == hipSuccess, "reset strided destination");
+        if (capture)
+            check(hipStreamCreateWithFlags(&origin, hipStreamNonBlocking) == hipSuccess &&
+                  hipStreamBeginCapture(origin, hipStreamCaptureModeRelaxed) == hipSuccess,
+                  "begin strided capture");
+        check(copy(16, rows) == hipSuccess, "strided copy to exact bound");
+        if (capture) {
+            check(hipStreamEndCapture(origin, &graph) == hipSuccess &&
+                  hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == hipSuccess &&
+                  hipGraphLaunch(exec, origin) == hipSuccess && hipStreamSynchronize(origin) == hipSuccess &&
+                  hipMemcpy(output.data(), dst, output.size(), hipMemcpyDeviceToHost) == hipSuccess &&
+                  output == expected, "replay strided copy on the original queue");
+            // Replaying on another queue must follow its reset, without
+            // looking up the now-destroyed stream or racing the next copy.
+            check(hipStreamDestroy(origin) == hipSuccess &&
+                  hipMemsetAsync(dst, 0x5a, output.size(), stream) == hipSuccess &&
+                  hipGraphLaunch(exec, stream) == hipSuccess, "replay after capture stream release");
+        }
+        check(hipStreamSynchronize(stream) == hipSuccess &&
+              hipMemcpy(output.data(), dst, output.size(), hipMemcpyDeviceToHost) == hipSuccess &&
+              output == expected, "strided payload and padding");
+    }
+    check(hipFree(src) == hipSuccess && hipGraphLaunch(exec, stream) == hipErrorInvalidValue,
+          "reject stale strided graph");
+    check(hipGraphExecDestroy(exec) == hipSuccess && hipGraphDestroy(graph) == hipSuccess,
+          "destroy strided graph");
+    (void)hipGetLastError();
+}
+
+static void check_large_fill(hipStream_t stream) {
+    constexpr size_t n = 1 << 16, guard = 16;
+    std::array<unsigned char, n + 2 * guard> output{}, expected{};
+    unsigned char* dst{};
+    check(hipMalloc(&dst, output.size()) == hipSuccess, "allocate fill destination");
+    check(hipMemsetAsync(dst + guard + 1, 0, n + guard, stream) == hipErrorInvalidValue,
+          "reject large memset overflow");
+    (void)hipGetLastError();
+
+    hipGraph_t graph{};
+    hipGraphExec_t exec{};
+    check(hipStreamBeginCapture(stream, hipStreamCaptureModeRelaxed) == hipSuccess &&
+          hipMemsetAsync(dst + guard, -2, n, stream) == hipSuccess &&
+          hipStreamEndCapture(stream, &graph) == hipSuccess &&
+          hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == hipSuccess,
+          "capture large fill");
+    for (bool replay : {false, true}) {
+        expected.fill(0x31);
+        std::fill_n(expected.begin() + guard + 1, n, 0x42);
+        std::fill_n(expected.begin() + guard, n, replay ? 0xfe : 0x5a);
+        check(hipMemset(dst, 0x131, output.size()) == hipSuccess &&
+              hipMemsetAsync(dst + guard + 1, 0x42, n, stream) == hipSuccess &&
+              (replay ? hipGraphLaunch(exec, stream)
+                      : hipMemsetAsync(dst + guard, 0x15a, n, stream)) == hipSuccess &&
+              hipMemcpyAsync(output.data(), dst, output.size(), hipMemcpyDeviceToHost, stream) == hipSuccess &&
+              hipStreamSynchronize(stream) == hipSuccess && output == expected,
+              "ordered large fill payload and guards");
+    }
+    check(hipFree(dst) == hipSuccess && hipGraphLaunch(exec, stream) == hipErrorInvalidValue,
+          "reject stale fill graph");
+    check(hipGraphExecDestroy(exec) == hipSuccess && hipGraphDestroy(graph) == hipSuccess,
+          "destroy fill graph");
+    (void)hipGetLastError();
+}
+
+static void check_checkpoint_upload(hipStream_t stream, uint8_t* stage, uint8_t* dev) {
+    using uka::engine_detail::CheckpointUpload;
+    constexpr size_t slice = 1 << 18;
+    std::vector<uint8_t> expected(6 * slice, 0xa5), actual(expected.size());
+    check(hipMemset(dev, 0xa5, expected.size()) == hipSuccess, "initialize checkpoint gaps");
+    {
+        CheckpointUpload upload(stage, 2 * slice, stream);
+        size_t pos = 16;
+        for (int i = 0; i < 9; ++i) {
+            // Unrelated host pages, a hole on the device, several slice
+            // crossings and a final partial slice.
+            if (i == 3) pos += 256;
+            std::vector<uint8_t> page(slice / 2 + 16, uint8_t(i + 1));
+            check(upload.copy(dev, pos, page.data(), page.size()) == hipSuccess,
+                  "queue checkpoint page");
+            std::copy(page.begin(), page.end(), expected.begin() + pos);
+            pos += page.size();
+        }
+        check(upload.finish() == hipSuccess, "finish checkpoint upload");
+    }
+    check(hipMemcpy(actual.data(), dev, actual.size(), hipMemcpyDeviceToHost) == hipSuccess &&
+          actual == expected, "checkpoint pages and untouched guards");
+    check(hipMemset(dev, 0xdb, slice) == hipSuccess, "poison failed publication target");
+    {
+        CheckpointUpload upload(stage, 2 * slice, stream);
+        fault = Fault::record;
+        check(upload.copy(dev, 0, expected.data(), slice) != hipSuccess && fault == Fault::none,
+              "reject failed checkpoint publication");
+    }
+    (void)hipGetLastError();
+    std::fill_n(stage, slice, 0);
+    check(hipMemcpy(actual.data(), dev, slice, hipMemcpyDeviceToHost) == hipSuccess &&
+          actual == expected, "failed checkpoint drains its pinned slice");
+}
+
 void check_native_transfers() {
     hipStream_t stream{};
     hipEvent_t event{};
@@ -84,6 +208,9 @@ void check_native_transfers() {
           hipEventRecord(event, stream) == hipSuccess &&
           hipEventSynchronize(event) == hipSuccess && hipEventQuery(event) == hipSuccess &&
           std::all_of(host, host + n, [](unsigned char x) { return x == 0x5a; }), "SDMA-only event");
+    check_strided_copy(stream, dev);
+    check_large_fill(stream);
+    check_checkpoint_upload(stream, host, dev);
 
     const size_t page = sysconf(_SC_PAGESIZE);
     auto* raw = static_cast<unsigned char*>(std::aligned_alloc(page, page));

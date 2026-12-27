@@ -1,5 +1,6 @@
 #pragma once
 #include "kernels.hpp"
+#include "uka/rdna_wave.hpp"
 
 struct GdpParams {
   float taps[4 * Conv4::width], log_a[H], bias[H], gain[H * V];
@@ -68,20 +69,26 @@ __global__ void prepare_gdp(const float *p, const float *history,
     t.k[dst * K + i] = a / norm;
 }
 
+__device__ __forceinline__ float gdp_history_value(const float *p, int pitch,
+                                                   int row, int i) {
+  int start = i < D ? 0 : i < D * (1 + R) ? D : D * (1 + R);
+  int width = start == 0 ? D : start == D ? R * D : R * H * V;
+  return p[start * pitch + row * width + i - start];
+}
+
 template <int M>
 __global__ void save_gdp_history(const float *p, float *history) {
   static_assert(M >= 3);
   int i = blockIdx.x * blockDim.x + threadIdx.x;
-  int start = i < D ? 0 : i < D * (1 + R) ? D : D * (1 + R);
-  int width = start == 0 ? D : start == D ? R * D : R * H * V;
   history[blockIdx.y * Conv4::width + i] =
-      p[start * M + (M - 3 + blockIdx.y) * width + i - start];
+      gdp_history_value(p, M, M - 3 + blockIdx.y, i);
 }
 
 // Each 16-lane subgroup owns one state column throughout the chunk.
 // There are no inter-column dependencies until the final RMS normalization.
-template <int M>
-__global__ void gdp_chunk(const Token *tokens, float *state, float *raw) {
+__device__ __forceinline__ void gdp_scan_rows(const Token *tokens, float *state,
+                                               float *raw, int rows,
+                                               int cut = 0, float *saved = nullptr) {
   int lane = threadIdx.x % 16;
   int j = blockIdx.x * 8 + threadIdx.x / 16, h = j / V;
   float st[K / 16];
@@ -89,19 +96,19 @@ __global__ void gdp_chunk(const Token *tokens, float *state, float *raw) {
   for (int i = 0; i < K / 16; i++)
     st[i] = state[j * K + 16 * i + lane];
 #pragma unroll 1
-  for (int m = 0; m < M; m++) {
+  for (int m = 0; m < rows; m++) {
     const auto &t = tokens[m];
 #pragma unroll
     for (int i = 0; i < K / 16; i++)
       st[i] *= t.decay[h];
-#pragma unroll 1
+#pragma unroll
     for (int r = 0; r < R; r++) {
       int b = r * H + h;
       float dot = 0;
 #pragma unroll
       for (int i = 0; i < K / 16; i++)
         dot += st[i] * t.k[b * K + 16 * i + lane];
-      float d = (t.v[r * H * V + j] - reduce16(dot)) * t.beta[b];
+      float d = (t.v[r * H * V + j] - uka::rdna::sum16(dot)) * t.beta[b];
 #pragma unroll
       for (int i = 0; i < K / 16; i++)
         st[i] += d * t.k[b * K + 16 * i + lane];
@@ -110,13 +117,43 @@ __global__ void gdp_chunk(const Token *tokens, float *state, float *raw) {
 #pragma unroll
     for (int i = 0; i < K / 16; i++)
       a += st[i] * t.q[h * K + 16 * i + lane];
-    a = reduce16(a) * 0.08838834764831845f * t.gate[j];
+    a = uka::rdna::sum16(a) * 0.08838834764831845f * t.gate[j];
     if (!lane)
       raw[m * H * V + j] = a;
+    if (saved && m + 1 == cut) {
+#pragma unroll
+      for (int i = 0; i < K / 16; i++)
+        saved[j * K + 16 * i + lane] = st[i];
+    }
   }
 #pragma unroll
   for (int i = 0; i < K / 16; i++)
     state[j * K + 16 * i + lane] = st[i];
+}
+
+template <int M>
+__global__ void gdp_chunk(const Token *tokens, float *state, float *raw) {
+  gdp_scan_rows(tokens, state, raw, M);
+}
+
+// Only the last projection tile can be short. Its padding must never
+// update the recurrent state, even if a padding row were all zeros.
+__global__ void gdp_tail(const Token *tokens, float *state, float *raw,
+                         int rows) {
+  gdp_scan_rows(tokens, state, raw, rows);
+}
+
+// One interior checkpoint per prompt. The incoming history has already
+// been consumed by preparation, so the cut needs only projected rows.
+__global__ void gdp_checkpoint(const Token *tokens, float *state, float *raw,
+                               int live, int cut, float *saved, const float *p,
+                               int pitch, float *history) {
+  gdp_scan_rows(tokens, state, raw, live, cut, saved);
+  constexpr int width = Conv4::width;
+  for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < 3 * width;
+       e += gridDim.x * blockDim.x) {
+    history[e] = gdp_history_value(p, pitch, cut - 3 + e / width, e % width);
+  }
 }
 
 template <int M = 1>
@@ -143,10 +180,7 @@ __global__ void gdp_norm(float *raw, const GdpParams *params,
       for (int e = blockIdx.x * blockDim.x + threadIdx.x;
            e < 3 * Conv4::width; e += stride) {
         int row = e / Conv4::width, idx = e % Conv4::width;
-        int s = idx < D ? 0 : idx < D * (1 + R) ? D : D * (1 + R);
-        int w = s == 0 ? D : s == D ? R * D : R * H * V;
-        history[row * Conv4::width + idx] =
-            p[s * M + (M - 3 + row) * w + idx - s];
+        history[e] = gdp_history_value(p, M, M - 3 + row, idx);
       }
     }
   }

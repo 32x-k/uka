@@ -311,7 +311,10 @@ void complete(int fd, const Request &r, const Tekken &t, Engine &engine) {
                      "close\r\n\r\n") ||
        !delta("\"role\":\"assistant\"")))
     return;
-  engine.reset();
+  if constexpr (requires { engine.reset(r.ids); })
+    engine.reset(r.ids);
+  else
+    engine.reset();
   engine.sampler.reset(r.sampling, r.ids);
   // The depth policy is armed per request, so a decision taken for an earlier
   // request cannot leak into this one: a new prompt is a new measurement
@@ -434,6 +437,8 @@ void complete(int fd, const Request &r, const Tekken &t, Engine &engine) {
     else send_http_json(fd, 500, "Internal Server Error", error);
     return;
   }
+  if constexpr (requires { engine.remember_answer(r.ids, toks); })
+    engine.remember_answer(r.ids, toks);
   auto finish = quote(!calls.empty()    ? "tool_calls"
                       : !stop_hit && used == r.count ? "length"
                                         : "stop");

@@ -37,7 +37,10 @@
 #include <utility>
 #include <vector>
 
+extern "C" void uka_native_memset_kernel(std::byte*, uint32_t, uint64_t);
 extern "C" void uka_native_memcpy_kernel(std::byte*, const std::byte*, uint64_t);
+extern "C" void uka_native_memcpy_2d_kernel(std::byte*, const std::byte*, uint64_t,
+                                            uint64_t, uint64_t, uint64_t);
 extern "C" void uka_native_perf_dump(int generated_tokens);
 #ifdef UKA_NANO_ACCESS
 std::string_view nano_kernel_access(const void* function);
@@ -125,7 +128,18 @@ struct EventState {
     std::chrono::steady_clock::time_point stamp{};
 };
 
+struct CopyRows {
+    uint64_t count = 1, dpitch = 0, spitch = 0;
+    static constexpr unsigned threads = 128;
+    dim3 grid(size_t width) const {
+        constexpr size_t tile = threads * 16;
+        return dim3(unsigned(std::min<size_t>(1 + (width - 1) / tile, 256)),
+                    unsigned(std::min<uint64_t>(count, 65535)));
+    }
+};
+
 struct ShimGraphNode {
+    bool origin = false;
     enum class Kind { kernel, copy, memset, write_value, wait_value, event_record, event_wait } kind = Kind::kernel;
     int device = 0;
     hipStream_t stream = nullptr;
@@ -140,6 +154,7 @@ struct ShimGraphNode {
     void* copy_dst = nullptr;
     const void* copy_src = nullptr;
     size_t copy_bytes = 0;
+    CopyRows copy_rows;
     std::vector<std::weak_ptr<int>> copy_allocations;
     int memset_value = 0;
     uint32_t value32 = 0;
@@ -151,6 +166,7 @@ struct ShimGraphNode {
     ShimGraphNode& operator=(const ShimGraphNode& other) {
         if (this == &other) return *this;
         kind = other.kind;
+        origin = other.origin;
         device = other.device;
         stream = other.stream;
         event = other.event;
@@ -163,6 +179,7 @@ struct ShimGraphNode {
         copy_dst = other.copy_dst;
         copy_src = other.copy_src;
         copy_bytes = other.copy_bytes;
+        copy_rows = other.copy_rows;
         copy_allocations = other.copy_allocations;
         memset_value = other.memset_value;
         value32 = other.value32;
@@ -833,6 +850,10 @@ std::span<const uka::amd::detail::Region> kernel_regions(
     std::string_view layout;
     if (function == reinterpret_cast<const void*>(&uka_native_memcpy_kernel))
         layout = "wr-";
+    else if (function == reinterpret_cast<const void*>(&uka_native_memcpy_2d_kernel))
+        layout = "wr----";
+    else if (function == reinterpret_cast<const void*>(&uka_native_memset_kernel))
+        layout = "w--";
 #ifdef UKA_NANO_ACCESS
     else
         layout = nano_kernel_access(function);
@@ -1531,7 +1552,8 @@ bool capture_access_allowed(State& s, int device, bool synchronous,
 
 hipError_t capture_copy_locked(State& s, hipStream_t stream, int device, bool synchronous,
                                void* dst, const void* src, size_t bytes,
-                               const AllocationRecord* dst_record, const AllocationRecord* src_record) {
+                               const AllocationRecord* dst_record, const AllocationRecord* src_record,
+                               CopyRows rows = {}) {
     // A CPU mapping of visible VRAM does not imply a peer GPU mapping.
     // Replay may turn this copy into a shader on the recording device.
     if (!capture_access_allowed(s, device, synchronous, dst_record, src_record))
@@ -1545,6 +1567,7 @@ hipError_t capture_copy_locked(State& s, hipStream_t stream, int device, bool sy
     node->copy_dst = dst;
     node->copy_src = src;
     node->copy_bytes = bytes;
+    node->copy_rows = rows;
     push_capture_node_locked(s, std::move(node));
     return hipSuccess;
 }
@@ -1769,12 +1792,25 @@ hipError_t copy_memory_impl(State& s, void* dst, const void* src, size_t bytes,
     }
 }
 
+// Large device fills otherwise write through the CPU mapping of VRAM. Leave
+// small ranges, host allocations and cross-device mappings on the CPU path.
+bool device_fill(const AllocationRecord* record, int device, void* dst, size_t bytes) {
+    return record && !record->host && record->device == device && bytes >= 65536 &&
+           ((reinterpret_cast<uintptr_t>(dst) | bytes) & 15) == 0;
+}
+
+uint32_t fill_word(int value) { return uint32_t(uint8_t(value)) * 0x01010101u; }
+
+unsigned fill_blocks(size_t bytes) {
+    return unsigned(std::min<size_t>(4096, (bytes / 16 + 255) / 256));
+}
+
 hipError_t memset_impl(State& s, void* dst, int value, size_t bytes, hipStream_t stream, bool synchronous) {
+    std::lock_guard lock(s.mutex);
     // A memset is not one of the operations a binding carries, so it ends the
     // bracket: the recorded prefix is replayed and the memset follows it.
     section_close_locked(s, "memset");
     if (!bytes) return hipSuccess;
-    std::lock_guard lock(s.mutex);
     try {
         auto& ss = stream_state_locked(s, stream);
         if (!ensure_device_locked(s, ss.device))
@@ -1796,12 +1832,23 @@ hipError_t memset_impl(State& s, void* dst, int value, size_t bytes, hipStream_t
             push_capture_node_locked(s, std::move(node));
             return hipSuccess;
         }
+        const bool fill = device_fill(record, ss.device, dst, bytes);
         const double wait0 = perf_enabled() ? perf_now_ms() : 0.0;
-        wait_idle_locked(s);
+        if (synchronous || !fill) wait_idle_locked(s);
         if (perf_enabled()) {
             perf().memset_wait_ms += perf_now_ms() - wait0;
             ++perf().memsets;
             perf().memset_bytes += bytes;
+        }
+        if (fill) {
+            uint32_t word = fill_word(value);
+            void* args[] = {&dst, &word, &bytes};
+            const auto status = launch_locked(
+                s, reinterpret_cast<const void*>(&uka_native_memset_kernel),
+                dim3(fill_blocks(bytes)), dim3(256), args, 0, stream);
+            if (status == hipSuccess && synchronous)
+                wait_idle_device_locked(device_context_locked(s, ss.device));
+            return status;
         }
         std::byte* d = cpu_pointer_locked(s, dst);
         if (!d) return fail(hipErrorInvalidValue, "native memset destination is not CPU-visible GPU memory");
@@ -1969,7 +2016,7 @@ NativeQueue& graph_queue_locked(State& s, StreamState& ss) {
 
 NativeQueue& graph_node_queue_locked(State& s, const ShimGraphNode& node,
                                      hipStream_t launch_stream, NativeQueue& launch_queue, int launch_queue_device) {
-    if (node.stream == launch_stream && node.device == launch_queue_device)
+    if ((node.origin || node.stream == launch_stream) && node.device == launch_queue_device)
         return launch_queue;
     if (!node.stream) {
         auto& ss = s.default_streams[node.device];
@@ -2033,7 +2080,9 @@ hipError_t execute_graph_node(State& s, ShimGraphNode& node, NativeQueue& queue,
         std::byte* src = cpu_pointer_locked(s, node.copy_src);
         if (!src) src = reinterpret_cast<std::byte*>(const_cast<void*>(node.copy_src));
         if (!dst || !src) return fail(hipErrorInvalidValue, "captured copy is not CPU-visible");
-        std::memcpy(dst, src, node.copy_bytes);
+        for (uint64_t r = 0; r < node.copy_rows.count; ++r)
+            std::memcpy(dst + r * node.copy_rows.dpitch, src + r * node.copy_rows.spitch,
+                        node.copy_bytes);
         return hipSuccess;
     }
     std::byte* dst = cpu_pointer_locked(s, node.copy_dst);
@@ -2977,11 +3026,39 @@ hipError_t hipMemcpy2DAsync(void* dst, size_t dpitch, const void* src, size_t sp
     if (dpitch == width && spitch == width)
         return copy_memory_impl(state(), dst, src, width * height, kind, stream, false);
     State& s = state();
-    {
+    try {
         std::lock_guard lock(s.mutex);
-        if (!valid_range(allocation_containing_locked(s, dst), dst, (height - 1) * dpitch + width) ||
-            !valid_range(allocation_containing_locked(s, src), src, (height - 1) * spitch + width))
+        const auto* to = allocation_containing_locked(s, dst);
+        const auto* from = allocation_containing_locked(s, src);
+        const size_t dst_span = (height - 1) * dpitch + width;
+        const size_t src_span = (height - 1) * spitch + width;
+        if (!valid_range(to, dst, dst_span) || !valid_range(from, src, src_span))
             return hipErrorInvalidValue;
+        // Batch local strided D2D copies on the compute queue. Peer and
+        // host copies retain their transfer engine and ordering policy.
+        const uintptr_t d = reinterpret_cast<uintptr_t>(dst);
+        const uintptr_t a = reinterpret_cast<uintptr_t>(src);
+        const bool disjoint = d >= a ? d - a >= src_span : a - d >= dst_span;
+        if (kind == hipMemcpyDeviceToDevice && height > 1 && disjoint &&
+            ((d | a | width | dpitch | spitch) & 15) == 0 && to && from &&
+            !to->host && !from->host && !section_active_locked(s)) {
+            const int device = stream_state_locked(s, stream).device;
+            if (to->device == device && from->device == device) {
+                CopyRows rows{height, dpitch, spitch};
+                if (capture_active_locked(s))
+                    return capture_copy_locked(s, stream, device, false, dst, src, width,
+                                               to, from, rows);
+                if (perf_enabled()) {
+                    ++perf().copies;
+                    perf().copy_bytes += width * height;
+                }
+                void* args[] = {&dst, &src, &width, &rows.count, &rows.dpitch, &rows.spitch};
+                return launch_locked(s, reinterpret_cast<const void*>(&uka_native_memcpy_2d_kernel),
+                                     rows.grid(width), dim3(CopyRows::threads), args, 0, stream);
+            }
+        }
+    } catch (const std::exception& e) {
+        return fail_exception(hipErrorUnknown, "native 2D copy", e);
     }
     for (size_t row = 0; row < height; ++row) {
         const hipError_t st = copy_memory_impl(
@@ -3382,7 +3459,13 @@ hipError_t hipStreamEndCapture(hipStream_t stream, hipGraph_t* out) {
         auto graph = std::make_unique<ShimGraph>();
         graph->device = ss.device;
         graph->nodes.reserve(ss.capture_nodes.size());
-        for (auto* node : ss.capture_nodes) graph->nodes.emplace_back(node);
+        // A replay can target a different stream, even after the capturing
+        // stream is gone. Only the origin follows the launch queue. Keep
+        // explicit branches on their own device and event dependencies.
+        for (auto* node : ss.capture_nodes) {
+            node->origin = node->stream == stream && node->device == ss.device;
+            graph->nodes.emplace_back(node);
+        }
         ss.capture_nodes.clear();
         ShimGraph* raw = graph.get();
         hipGraph_t handle = reinterpret_cast<hipGraph_t>(raw);
@@ -3412,26 +3495,52 @@ void append_value(ShimGraphNode& node, const void* data, size_t bytes) {
 }
 
 bool convert_copy_node_locked(State& s, ShimGraphNode& node) {
-    if (node.kind != ShimGraphNode::Kind::copy || !node.copy_bytes) return true;
+    const bool fill = node.kind == ShimGraphNode::Kind::memset;
+    if ((!fill && node.kind != ShimGraphNode::Kind::copy) || !node.copy_bytes) return true;
+    if (fill && !device_fill(allocation_containing_locked(s, node.copy_dst),
+                             node.device, node.copy_dst, node.copy_bytes)) return true;
     // Only lower endpoints whose mappings and lifetimes were both checked
     // during capture. A pageable pointer might have been registered since.
-    if (node.copy_allocations.size() != 2) return false;
+    if (node.copy_allocations.size() != (fill ? 1u : 2u)) return false;
     try {
-        const void* function = reinterpret_cast<const void*>(&uka_native_memcpy_kernel);
+        const auto& rows = node.copy_rows;
+        const void* function = fill ? reinterpret_cast<const void*>(&uka_native_memset_kernel)
+            : rows.count > 1
+            ? reinterpret_cast<const void*>(&uka_native_memcpy_2d_kernel)
+            : reinterpret_cast<const void*>(&uka_native_memcpy_kernel);
         const KernelImage& image = kernel_image_locked(s, function, node.device);
         node.kind = ShimGraphNode::Kind::kernel;
         node.kernel = &image;
         node.function = function;
         node.values.clear();
         append_value(node, &node.copy_dst, sizeof(node.copy_dst));
-        append_value(node, &node.copy_src, sizeof(node.copy_src));
+        if (fill) {
+            const uint32_t word = fill_word(node.memset_value);
+            append_value(node, &word, sizeof(word));
+        } else {
+            append_value(node, &node.copy_src, sizeof(node.copy_src));
+        }
         append_value(node, &node.copy_bytes, sizeof(node.copy_bytes));
+        if (rows.count > 1) {
+            append_value(node, &rows.count, sizeof(rows.count));
+            append_value(node, &rows.dpitch, sizeof(rows.dpitch));
+            append_value(node, &rows.spitch, sizeof(rows.spitch));
+        }
         node.params.assign(node.values.size(), nullptr);
         for (size_t i = 0; i < node.values.size(); ++i)
             node.params[i] = node.values[i].data();
-        node.threads = {256, 1, 1};
-        const uint64_t blocks = (node.copy_bytes + node.threads[0] - 1) / node.threads[0];
-        node.groups = {uint32_t(std::max<uint64_t>(1, std::min<uint64_t>(blocks, 4096))), 1, 1};
+        if (fill) {
+            node.threads = {256, 1, 1};
+            node.groups = {fill_blocks(node.copy_bytes), 1, 1};
+        } else if (rows.count > 1) {
+            const dim3 grid = rows.grid(node.copy_bytes);
+            node.threads = {CopyRows::threads, 1, 1};
+            node.groups = {grid.x, grid.y, grid.z};
+        } else {
+            node.threads = {256, 1, 1};
+            const uint64_t blocks = (node.copy_bytes + node.threads[0] - 1) / node.threads[0];
+            node.groups = {uint32_t(std::max<uint64_t>(1, std::min<uint64_t>(blocks, 4096))), 1, 1};
+        }
         node.dynamic_lds = 0;
         return true;
     } catch (...) {

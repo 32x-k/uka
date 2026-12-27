@@ -322,6 +322,12 @@ template <class Acc> void short_mqa_compare(bool benchmark, int tokens) {
     short_mqa<<<dim3(dsa::heads, tokens), 256, 0, st>>>(q.p, kv.p, count,
                                                         strict.p, stride);
   });
+  if constexpr (std::is_same_v<Acc, float>) {
+    short_mqa_prefill<<<dim3(dsa::heads, tokens), 256>>>(
+        q.p, kv.p, count, repeat.p, stride);
+    HIP(hipGetLastError());
+    check("MQA prefill", repeat.get(), strict.get());
+  }
   Graph split_graph([&](hipStream_t st) {
     short_mqa_launch_split(q.p, kv.p, count, split.p, stride, tokens, splits,
                            workspace, st);
@@ -496,6 +502,39 @@ void exl3_batch_parity() {
     require(bad == 0);
   }
 }
+// Exercise a partial final block, mixed output heights, and four Y
+// tiles per reference launch. Poison the destination to catch missed rows.
+void check_dense_prefill() {
+  constexpr int tokens = 64, cols = 768, rows = 72;
+  Buffer<BF> w(rows * cols);
+  Buffer<float> x(tokens * cols), ref(tokens * (rows + 24)), got(ref.n);
+  std::mt19937 gen(42);
+  std::vector<BF> weights(w.n);
+  Vec activations(x.n);
+  for (auto &v : weights)
+    v = bf(float(int(gen() % 2001) - 1000) * .001f);
+  for (auto &v : activations)
+    v = float(int(gen() % 2001) - 1000) * .001f;
+  w.put(weights.data());
+  x.put(activations.data());
+  HIP(hipMemset(got.p, 0xff, got.n * sizeof(float)));
+  DenseJob jobs[] = {{w.p, x.p, ref.p, rows, cols},
+                     {w.p, x.p, ref.p + tokens * rows, 24, cols}};
+  Buffer<DenseJob> desc(2);
+  desc.put(jobs);
+  for (int off : {0, 32}) {
+    exl3_dense_batch<32><<<dim3(rows / 4, 1, 2), 128>>>(desc.p, off);
+    HIP(hipGetLastError());
+  }
+  auto expected = ref.get();
+  jobs[0].y = got.p;
+  jobs[1].y = got.p + tokens * rows;
+  desc.put(jobs);
+  exl3_dense_tile<4, 8><<<dim3((rows + 15) / 16, tokens / 8, 2), 128>>>(desc.p);
+  HIP(hipGetLastError());
+  check("EXL3 dense prefill", got.get(), expected);
+}
+
 void exl3(bool benchmark) {
   for (int rate : {6, 7, 8, 12}) {
     auto w = exl3_module(256, 256, rate);
@@ -956,6 +995,12 @@ void dsa_gvr(bool benchmark) {
           x = normal(gen);
         q.put(input.data());
         gather_kv<<<top, 512>>>(cache.p, ids.p, kv.p, n);
+        HIP(hipGetLastError());
+        auto gathered = kv.get();
+        HIP(hipMemset(kv.p, 0xff, kv.n * sizeof(float)));
+        gather_kv_prefill<<<top, 128>>>(cache.p, ids.p, kv.p, n);
+        HIP(hipGetLastError());
+        check("MQA gather", kv.get(), gathered);
         short_mqa_launch(q.p, kv.p, n, strict.p, top * 512, 1);
         short_mqa_fp8_launch(q.p, cache.p, ids.p, n, fused.p, 1, weights.p);
         auto x = strict.get(), y = fused.get();
@@ -1352,6 +1397,7 @@ int main(int argc, char **argv) {
       HIP(hipGetDeviceProperties(&p, i));
       HIP(hipSetDevice(i));
       puts(p.gcnArchName);
+      check_dense_prefill();
       exl3(true);
     }
     return 0;

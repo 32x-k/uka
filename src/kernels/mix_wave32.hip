@@ -92,16 +92,20 @@ struct IqrLane {
     }
 };
 
-template<unsigned Bits, unsigned Row, unsigned Column>
-__device__ __forceinline__ float mad1_weight(
-    const IqrLane<Bits>& current, const uint8_t* previous, unsigned state_mask, float scale) {
-    const uint32_t state = current.template state<Column, Row>(previous) & state_mask;
+__device__ __forceinline__ float mad1_value(uint32_t state, float scale) {
     static_assert(MAX_STATE_BITS <= 24 && MAD_A < (1u << 24));
     uint32_t hash;
     asm("v_mad_u32_u24 %0, %1, %2, %3" : "=v"(hash) : "v"(state), "s"(MAD_A), "s"(MAD_B));
     const uint32_t p = hash & 0x3F3F3F3Fu;
     const int q = int(__builtin_amdgcn_sad_u8(p, 0u, uint32_t(-126)));
     return float(q) * scale;
+}
+
+template<unsigned Bits, unsigned Row, unsigned Column>
+__device__ __forceinline__ float mad1_weight(
+    const IqrLane<Bits>& current, const uint8_t* previous, unsigned state_mask, float scale) {
+    const uint32_t state = current.template state<Column, Row>(previous) & state_mask;
+    return mad1_value(state, scale);
 }
 
 // Match the CPU reference's four FMAs per lane and row in column order.
@@ -443,6 +447,8 @@ void mix_i8_g4(const float4* x, const uint4* codes, const uint16_t* scales,
     else if (batch == 2 && groups == 16) i8_g4<2>(x, codes, scales, y, rows, 16, 2, wave_index());
     else i8_g4<4>(x, codes, scales, y, rows, groups, batch, wave_index());
 }
+
+#include "mix_greedy.cuh"
 
 // Shared down has exactly four groups and rows divisible by eight.
 // Reuse the input across two rows per wave.
@@ -937,12 +943,57 @@ void mix_i8_g128_gemv_wave32_m1r2u4(const float4* x, const int8_t* codes, const 
         i8_gemv_m1_r2u4(x, codes, scales, y, rows, groups);
 }
 
+// Reuse activations and issue independent groups before the per-row FMA
+// chains. Each lane still processes the same four columns of every group.
+template<unsigned Rows, unsigned Groups, unsigned Step>
+__device__ __forceinline__ void i8_rows(const float4* x, const uint8_t* codes,
+                                         const uint16_t* scales, float* out) {
+    static_assert(Groups % Step == 0);
+    const unsigned start = wave_index() * Rows;
+    const auto* w = reinterpret_cast<const uint32_t*>(codes) + start * Groups * wave + lane_id();
+    float acc[Rows]{};
+    #pragma unroll 1
+    for (unsigned g = 0; g < Groups; g += Step) {
+        uint32_t words[Step][Rows];
+        float4 act[Step];
+        uint16_t scale[Rows][Step];
+        #pragma unroll
+        for (unsigned r = 0; r < Rows; ++r)
+            __builtin_memcpy(scale[r], scales + (start + r) * Groups + g, 2 * Step);
+        #pragma unroll
+        for (unsigned u = 0; u < Step; ++u) {
+            #pragma unroll
+            for (unsigned r = 0; r < Rows; ++r)
+                words[u][r] = w[(r * Groups + g + u) * wave];
+            act[u] = x[(g + u) * wave + lane_id()];
+        }
+        #pragma unroll
+        for (unsigned u = 0; u < Step; ++u) {
+            #pragma unroll
+            for (unsigned r = 0; r < Rows; ++r) {
+                const float s = bf16(scale[r][u]);
+                #pragma unroll
+                for (unsigned c = 0; c < 4; ++c)
+                    acc[r] = fmaf(int8_t(words[u][r] >> (c * 8)) * s, act[u][c], acc[r]);
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned r = 0; r < Rows; ++r) {
+        const float result = sum_wave(acc[r]);
+        if (!lane_id()) out[start + r] = result;
+    }
+}
+
+
 // Specialize the common unpermuted dense layout used with i8 WMMA prefill.
 extern "C" __global__ __launch_bounds__(threads)
 void mix_i8_g128_gemv_wave32_m1r2u4_dense(const float4* x, const int8_t* codes, const uint16_t* scales,
                                      float* y, unsigned rows, unsigned groups, unsigned batch) {
     if (batch) {
-        if (groups == 4 && rows == 2048)
+        if (groups == 32 && rows == 2048)
+            i8_rows<2, 32, 8>(x, reinterpret_cast<const uint8_t*>(codes), scales, y);
+        else if (groups == 4 && rows == 2048)
             i8_gemv_m1_r2u4(x, codes, scales, y, 2048, 4);
         else
             i8_gemv_m1_r2u4(x, codes, scales, y, rows, groups);
@@ -1067,6 +1118,57 @@ __device__ __forceinline__ void routed_mad1(const Matrix& m, const float* x, flo
                           rows, groups, m.run_tiles, m.state_mask, 1, 0);
 }
 
+// Each 6-bit column occupies three dwords. Four adjacent 12-bit
+// states need the same 30 bits (four codes and their predecessor).
+// Only the first wave crosses the seam into the previous tile.
+__device__ __forceinline__ void read_mad6(const Matrix& m, unsigned groups, unsigned g,
+                                          unsigned tile, unsigned w, uint32_t (&span)[4]) {
+    constexpr unsigned unit_words = tile_rows * BLOCK_K * 6 / 32;
+    const auto* data = reinterpret_cast<const uint32_t*>(m.codes);
+    const unsigned start = 72 - 24 * w, word = start / 32;
+    const auto* cur = data + size_t(tile) * groups * unit_words + 4 * lane_id();
+    const auto* prev = w ? cur : data + previous_tile(tile, m.run_tiles) * groups * unit_words + 4 * lane_id();
+    #pragma unroll
+    for (unsigned c = 0; c < 4; ++c) {
+        auto addr = [&](unsigned k) {
+            const unsigned j = c * 3 + k;
+            return (j / 4) * (wave * 4) + j % 4 + g * unit_words;
+        };
+        const unsigned a = cur[addr(word)], b = prev[addr(w ? word + 1 : 0)];
+        span[c] = __builtin_amdgcn_alignbit(b, a, start % 32);
+    }
+}
+
+// Single-token routed pairs need only four rows per wave. Keep each
+// 30-bit window in registers and preserve the exact lane-local FMA order.
+__device__ __forceinline__ void routed_six(const Matrix& m, const float* x, float* y, unsigned rows,
+                                           unsigned groups) {
+    const unsigned w = __builtin_amdgcn_readfirstlane(threadIdx.x / wave);
+    const unsigned tile = blockIdx.x;
+    if (tile * tile_rows >= rows) return;
+    float4 scale;
+    __builtin_memcpy(&scale, m.row_scale + tile * tile_rows + 4 * w, sizeof(scale));
+    float acc[4]{};
+    for (unsigned g = 0; g < groups; ++g) {
+        const auto act = reinterpret_cast<const float4*>(x)[g * wave + lane_id()];
+        uint32_t span[4];
+        read_mad6(m, groups, g, tile, w, span);
+        #pragma unroll
+        for (unsigned r = 0; r < 4; ++r) {
+            #pragma unroll
+            for (unsigned c = 0; c < 4; ++c) {
+                const unsigned state = (span[c] >> ((3 - r) * 6)) & 4095;
+                acc[r] = fmaf(mad1_value(state, scale[r]), act[c], acc[r]);
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned r = 0; r < 4; ++r) {
+        const float result = sum_wave(acc[r]);
+        if (lane_id() == 0) y[tile * tile_rows + 4 * w + r] = result;
+    }
+}
+
 // One grid row per routed pair. The selected descriptor is uniform within a
 // workgroup, so the MAD1 specialization never diverges within a wave.
 extern "C" __global__ __launch_bounds__(threads)
@@ -1084,7 +1186,15 @@ void mix_routed_project(const Expert* experts, const int32_t* ids, const float* 
     const Matrix& m = down ? experts[eid].down : experts[eid].gate_up;
     x += size_t(down ? pair : pair / top_k) * cols;
     y += size_t(pair) * rows;
-    // A common grid covers the narrower i8 workgroups.
+    // Two i8 rows per wave halve the grid for mixed i8/MAD1 routing.
+    if (m.bits == 8 && rows % tile_rows == 0 && (groups == 4 || groups == 16)) {
+        if (blockIdx.x >= rows / 8) return;
+        const auto* input = reinterpret_cast<const float4*>(x);
+        if (groups == 4) return i8_rows<2, 4, 4>(input, m.codes, m.group_scale, y);
+        return i8_rows<2, 16, 4>(input, m.codes, m.group_scale, y);
+    }
+    if (m.bits == 6 && m.row_scale && !m.col_scale && m.state_mask == 4095 && rows % tile_rows == 0)
+        return routed_six(m, x, y, rows, groups);
     switch (m.bits) {
     case 2: routed_mad1<2>(m, x, y, rows, groups); break;
     case 3: routed_mad1<3>(m, x, y, rows, groups); break;
@@ -1263,9 +1373,27 @@ __device__ __forceinline__ void stage_mad1_row(const Matrix& m, const IqrLane<Bi
     dst[3] = mad1_weight<Bits, R, 3>(current, previous, m.state_mask, scale);
 }
 
+__device__ __forceinline__ void stage_mad6(const Matrix& m, unsigned groups, unsigned g,
+                                          unsigned tile, unsigned w, _Float16* weights) {
+    float4 scale;
+    __builtin_memcpy(&scale, m.row_scale + tile * tile_rows + 4 * w, sizeof(scale));
+    uint32_t span[4];
+    read_mad6(m, groups, g, tile, w, span);
+    #pragma unroll
+    for (unsigned r = 0; r < 4; ++r) {
+        Half4 v;
+        #pragma unroll
+        for (unsigned c = 0; c < 4; ++c) {
+            const unsigned state = (span[c] >> ((3 - r) * 6)) & 4095;
+            v[c] = mad1_value(state, scale[r]);
+        }
+        __builtin_memcpy(weights + (w * 4 + r) * (BLOCK_K + 8) + lane_id() * 4, &v, sizeof(v));
+    }
+}
+
 // Four waves decode four rows each into one 16x128 LDS tile. Every
 // active wave then consumes the whole tile for up to two 16-pair panels.
-template <unsigned Bits, unsigned... R>
+template <unsigned Bits, bool FourStates = false, unsigned... R>
 __device__ __forceinline__ void grouped_wmma(const Matrix& m, const _Float16* x, float* y, unsigned rows,
                                              unsigned groups, const WmmaGroup& route, unsigned divisor,
                                              _Float16* weights, std::integer_sequence<unsigned, R...>) {
@@ -1284,7 +1412,10 @@ __device__ __forceinline__ void grouped_wmma(const Matrix& m, const _Float16* x,
     const auto* a1 = x + (route.pairs[col + first + 64] / divisor) * stride + half;
     Float8 sum[2]{};
     for (unsigned g = 0; g < groups; ++g) {
-        if constexpr (Bits == 8) {
+        if constexpr (FourStates) {
+            static_assert(Bits == 6);
+            stage_mad6(m, groups, g, tile, w, weights);
+        } else if constexpr (Bits == 8) {
             #pragma unroll
             for (unsigned r = 0; r < 4; r++) {
                 const unsigned outrow = min(row + w * 4 + r, rows - 1);
@@ -1319,7 +1450,8 @@ __device__ __forceinline__ void grouped_wmma(const Matrix& m, const _Float16* x,
                 break;
             }
         }
-        __syncthreads();
+        // Only the weight panel in LDS is exchanged between waves.
+        __work_group_barrier(__CLK_LOCAL_MEM_FENCE);
         #pragma unroll
         for (unsigned panel = 0; panel < 2; ++panel) {
             if (route.count <= first + panel * 64) continue;
@@ -1332,7 +1464,7 @@ __device__ __forceinline__ void grouped_wmma(const Matrix& m, const _Float16* x,
                 sum[panel] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av, bv, sum[panel]);
             }
         }
-        __syncthreads();
+        __work_group_barrier(__CLK_LOCAL_MEM_FENCE);
     }
     #pragma unroll
     for (unsigned panel = 0; panel < 2; ++panel) {
@@ -1369,7 +1501,13 @@ extern "C" __global__ __launch_bounds__(threads) void mix_prefill_group_wmma(
     case 3: project.template operator()<3>(); break;
     case 4: project.template operator()<4>(); break;
     case 5: project.template operator()<5>(); break;
-    case 6: project.template operator()<6>(); break;
+    case 6:
+        if (m.row_scale && !m.col_scale && m.state_mask == 4095 && rows % tile_rows == 0)
+            grouped_wmma<6, true>(m, x, y, rows, groups, route, divisor, stage,
+                                  std::make_integer_sequence<unsigned, 4>{});
+        else
+            project.template operator()<6>();
+        break;
     case 8: project.template operator()<8>(); break;
     }
 }

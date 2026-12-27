@@ -12,13 +12,24 @@
 
 namespace nano {
 
-// The draft layer keeps full float K/V (it is one layer, and its rows are
-// written one at a time during prefill), but its indexer key uses the same
-// FP8 block as the trunk cache.
+// The single draft layer keeps full float K/V. Its indexer key uses
+// the same FP8 block as the trunk cache.
 struct DraftRow {
   Block8 key;
   float kv[512];
 };
+
+// Match each successor embedding with the preceding target hidden row.
+// A final block may have fewer pairs. A valid duplicate keeps the
+// projection tile full, and only the real pairs reach the cache.
+__global__ void draft_join(const float *__restrict__ src, int pairs,
+                            float *__restrict__ dst) {
+  const int row = blockIdx.x, i = min(row, pairs - 1);
+  for (int c = threadIdx.x; c < D; c += blockDim.x) {
+    dst[2 * row * D + c] = src[i * D + c];
+    dst[(2 * row + 1) * D + c] = src[(pairs + i) * D + c];
+  }
+}
 
 // Fused MQA for the draft layer: its KV is already float, so the gather buffer
 // is pure overhead. Same lane order and softmax as short_mqa, so it is bit

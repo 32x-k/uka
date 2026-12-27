@@ -64,7 +64,7 @@ std::vector<float> exl3_dequantize(const Exl3Matrix &matrix);
 // Lossless load-time tile permutations for RDNA wave32 kernels. The repacked
 // payload has exactly the same byte count as the checkpoint tensor; no header,
 // padding, duplicate weight copy, or requantization is introduced. Gfx1201
-// groups the 4x8 K/N tiles consumed by one 1024-thread fdot2 GEMV block.
+// groups four consecutive sets of eight K/N tiles for fdot2 GEMV.
 // Gfx1151 groups the eight K tiles consumed by one 8-wave WMMA tile block.
 enum class Exl3RepackLayout : uint8_t {
   Gfx1201Gemv,
@@ -86,10 +86,8 @@ std::vector<float> exl3_wave32_dequantize(const Exl3Matrix &matrix,
 hipError_t launch_exl3_gemv_f16(Exl3Matrix w, const _Float16 *x, float *y,
                                 _Float16 *scratch, int m,
                                 hipStream_t stream = nullptr);
-// Unsplit compile-time probe for the Gfx1201Gemv repacked trellis layout.
-// This is not used by production dispatch and intentionally has no K-split
-// reduction path yet; it exists for static ISA comparison while GPU validation
-// is unavailable.
+// Unsplit test projection for the Gfx1201Gemv repacked trellis layout.
+// Production GEMV reads the checkpoint layout.
 hipError_t launch_exl3_wave32_repack_probe(Exl3Matrix w, const _Float16 *x,
                                           float *y, int m,
                                           hipStream_t stream = nullptr);
@@ -320,6 +318,16 @@ hipError_t launch_exl3_pf_moe_stage_gu(
     const _Float16 *x, _Float16 *xr_g, _Float16 *xr_u,
     float *y_g, float *y_u, hipStream_t stream,
     int part_id = 0, unsigned gcap = 128);
+
+// R9700, 2560 hidden channels, 640 expert channels. Requires GPU routes
+// with FP8 tasks only. pairs bounds the slot count, including cold rows.
+// xr and xr_up each hold pairs * 2560 half values.
+hipError_t launch_exl3_pf_moe_fp8_hot(
+    const Exl3Expert *experts, const int32_t *grp, const int32_t *path,
+    const int32_t *hdr, const int32_t *ata, int pairs, const _Float16 *x,
+    _Float16 *xr, _Float16 *xr_up, float *gate, float *up, float *y,
+    hipStream_t stream);
+
 // Range-limited element ops for cold chunks: element i belongs to pair
 // i/ffn and is processed only when the pair falls in the chunk's slot
 // range (same filter as the grouped kernels).

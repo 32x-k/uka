@@ -21,6 +21,7 @@ struct GlimmerServerOptions {
     int64_t draft_width = 0;
     bool adaptive_draft = false;
     std::string hcp; // empty: UKA_GLIMMER_HCP or off
+    bool reuse_prefix = false; // Only for a single trusted client (timing leaks prompt matches).
 };
 
 // Loads the model, serves until SIGINT/SIGTERM, and returns 0 on a clean stop.

@@ -27,15 +27,11 @@
 // The schedule is deterministic. The shallow depth and Plain alternate so both
 // are measured on the same stretch of the answer, then the request runs at the
 // depth that won and inserts one deeper round every `probe_rounds` rounds until
-// that depth has a sample. Every estimate is the average of every round measured
-// so far, not of a window: a dozen rounds of a bursty acceptance is a different
-// number every time, and a request that re-decided on one of them left a depth
-// that was 25% ahead over the answer as a whole. A step up has to clear `margin`,
-// a step down has to clear `down_margin`: leaving the depth that pays is the
-// mistake that cannot be undone, because the rounds that would bring it back are
-// the ones that made it stop paying. A request that cannot afford the probes, or
-// a depth the schedule named but never timed, keeps the shallow depth - which is
-// the shape a round can run and the cheapest one that drafts at all.
+// that depth has a sample. Use the full history of acceptances. When widening,
+// budget one more miss at each new stage so a short streak alone does not
+// select the wider verifier. Widening needs an advantage of `margin`.
+// Dropping a depth is final and requires the larger `down_margin`.
+// A request too short for the probes keeps the shallow depth.
 #include <cstddef>
 #include <cstdio>
 #include <string>
@@ -55,6 +51,16 @@ struct DepthCost {
   double ns = 0;
   int rounds = 0;
   int rows = 0;
+  double largest = 0, second = 0;
+
+  // A single startup stall can outweigh the entire three-round trial.
+  // Keep the actual totals for reporting and only discount an isolated
+  // outlier for the decision. Repeated slow rounds stay in the estimate.
+  double estimate() const {
+    if (rounds >= 3 && largest > 2 * second)
+      return (ns - largest + second) / rounds;
+    return rounds ? ns / rounds : 0;
+  }
 };
 
 class DepthPolicy {
@@ -78,8 +84,7 @@ public:
   // the drafts it adds are work that is thrown away when they are wrong, so a
   // measurement that only ties it must not move the request onto a wider block.
   static constexpr double margin = 0.02;
-  // Leaving the depth that pays is the one mistake that cannot be undone, so a
-  // step down is taken only when the shallower round is ahead by this much.
+  // Require a larger advantage to abandon the current depth.
   // Acceptance is bursty: without the wider margin a bad patch ends a request
   // that was ahead over the answer as a whole.
   static constexpr double down_margin = 0.10;
@@ -133,6 +138,7 @@ private:
   // The shallowest depth a round can run: the incumbent, and the depth the pair
   // is measured on.
   int shallow() const;
+  double expected_rows(int d, int miss_from) const;
   void note_probe();
   void decide_pair();
   void conclude_test();
@@ -241,6 +247,12 @@ inline void DepthPolicy::note(int depth, double ns, int rows) {
   if (test)
     test_pending_ = -1;
   DepthCost &c = cost_[size_t(depth)];
+  if (ns >= c.largest) {
+    c.second = c.largest;
+    c.largest = ns;
+  } else if (ns > c.second) {
+    c.second = ns;
+  }
   c.ns += ns;
   ++c.rounds;
   c.rows += rows;
@@ -286,10 +298,16 @@ inline Stage DepthPolicy::stage(int s) const {
 }
 
 inline double DepthPolicy::rows(int d) const {
+  return expected_rows(d, d);
+}
+
+inline double DepthPolicy::expected_rows(int d, int miss_from) const {
   double sum = 1, p = 1;
   for (int s = 0; s < d; ++s) {
     const Stage st = stage(s);
-    p *= st.tried ? double(st.accepted) / st.tried : 0.0;
+    if (!st.tried)
+      break;
+    p *= double(st.accepted) / (st.tried + (s >= miss_from));
     sum += p;
   }
   return sum;
@@ -299,26 +317,17 @@ inline double DepthPolicy::score(int d) const {
   const DepthCost &c = cost_[size_t(d)];
   if (!c.rounds || !(c.ns > 0))
     return 0;
-  return rows(d) / (c.ns / c.rounds);
+  return rows(d) / c.estimate();
 }
 
-// A pair that already shows Plain ahead stops probing: the remaining rounds
-// would only confirm it, and the deeper depth is not worth testing when the
-// shallow one does not pay. This is the one case where a measurement is not
-// worth taking, because the answer it would give is already known.
-//
-// What the pair does not do is conclude from it that the draft is worthless. One
-// shallow round that kept no draft is what a single miss looks like, and the
-// first round of a request is the one most likely to miss - the prompt's own
-// draft rows are the last thing the prefill wrote, so their low bits move with
-// the block it wrote them in. The choice therefore stays at the shallow depth,
-// and the rounds that follow demote it to Plain through step_down, which asks
-// the shallower arm to be ahead by down_margin instead of margin and averages
-// every round it has seen.
+// A missed first draft can end the probe early. Keep the shallow
+// verifier and let step_down() decide whether to abandon it after more
+// rounds. If any draft was kept, finish timing both shapes so that a
+// single slow first launch does not dictate the rest of the request.
 inline void DepthPolicy::note_probe() {
   if (!probing_ || !cost_[0].rounds)
     return;
-  if (score(depth_) > score(0) * (1.0 + margin))
+  if (stage_[0].accepted || score(depth_) > score(0) * (1.0 + margin))
     return;
   probing_ = false;
   decided_ = frozen_ = true;
@@ -364,7 +373,13 @@ inline void DepthPolicy::conclude_test() {
   const int t = test_;
   test_ = -1;
   frozen_ = true;
-  if (t > 0 && score(t) > score(depth_) * (1.0 + margin))
+  if (t <= depth_)
+    return;
+  // Only a few rounds have reached the new stages. Require the wider
+  // shape to pay even with one additional rejection at each new stage.
+  // Keep the observed counts intact for status and subsequent decisions.
+  if (expected_rows(t, depth_) >
+      score(depth_) * cost_[size_t(t)].estimate() * (1.0 + margin))
     depth_ = t;
 }
 

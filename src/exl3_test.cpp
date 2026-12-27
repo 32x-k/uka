@@ -28,6 +28,90 @@ template <class T> struct Device {
   ~Device() { hipFree(p); }
 };
 
+// Reconstruct the slot order independently. Cold rows come first, but hot
+// experts get the first compact IDs. Include duplicate routes, invalid IDs,
+// a run crossing 64 rows and a partial wave of experts.
+bool prefill_routes_exact(bool mixed) {
+  constexpr int tokens = 137, k = 10, experts = 67, pairs = tokens * k;
+  const Exl3MoeMeta lay{pairs, tokens, experts + pairs / 16, experts + pairs / 64 + 8};
+  std::vector<Exl3Expert> table(experts);
+  std::vector<int32_t> hot(experts), ids(pairs), pos(pairs, -1);
+  std::vector<float> weights(pairs);
+  std::vector<std::vector<int>> runs(experts);
+  for (int i = 0; i < experts; i++) {
+    hot[i] = i % 3 ? i : -1;
+    for (auto* w : {&table[i].gate, &table[i].up, &table[i].down}) {
+      w->rows = 128 * (i + 1);
+      w->bits = mixed ? 4 : 2;
+    }
+  }
+  for (int q = 0; q < pairs; q++) {
+    int e = q % k < 2 ? 6 : (13 * q) % experts;
+    ids[q] = q % 19 ? e : -1;
+    weights[q] = float(q + 1) / pairs;
+    if (ids[q] >= 0) runs[e].push_back(q);
+  }
+  Device<int32_t> rid(ids), slots(hot), primary(lay.total()), peer(lay.total());
+  Device<int32_t> scratch(experts * 17 + tokens + pairs);
+  Device<float> rw(weights);
+  Device<Exl3Expert> source(table), de(experts), pe(experts);
+  check(launch_exl3_moe_meta_build(rid.p, rw.p, tokens, k, experts, slots.p,
+        source.p, primary.p, peer.p, de.p, pe.p, scratch.p, lay, nullptr, mixed));
+  std::vector<int32_t> d(lay.total()), p(lay.total());
+  check(hipMemcpy(d.data(), primary.p, d.size() * sizeof(int32_t), hipMemcpyDeviceToHost));
+  check(hipMemcpy(p.data(), peer.p, p.size() * sizeof(int32_t), hipMemcpyDeviceToHost));
+  int rows = 0, pc = 0, work = 0, before = 0, sp = 0;
+  for (bool resident : {false, true}) {
+    for (int e = 0; e < experts; ++e) {
+      if (runs[e].empty() || resident != (hot[e] >= 0)) continue;
+      if (!resident) work += runs[e].size() >= 8 ? 2 : 1;
+      for (int q : runs[e]) {
+        if (d[lay.o_src() + rows] != q / k ||
+            std::memcmp(&weights[q], &d[lay.o_w() + rows], sizeof(float)))
+          return false;
+        pos[q] = rows++;
+      }
+    }
+    if (!resident) pc = rows;
+  }
+  int ng = 0, na = 0, nb = 0;
+  for (bool resident : {true, false}) {
+    const auto& md = resident ? d : p;
+    for (int e = 0; e < experts; ++e) {
+      if (runs[e].empty() || resident != (hot[e] >= 0)) continue;
+      int first = pos[runs[e][0]], m = int(runs[e].size());
+      if (!resident) {
+        if (!sp && before && before >= work / 2) sp = first;
+        before += m >= 8 ? 2 : 1;
+      }
+      for (int i = first; i < first + m; ++i)
+        if (md[lay.o_grp() + i] != ng || md[lay.o_path() + i] != int(!resident || mixed))
+          return false;
+      int base = !resident ? lay.o_cbta() : mixed ? lay.o_bta() : lay.o_ata();
+      int& count = resident ? na : nb;
+      for (int j = 0; j < m; j += 64) {
+        int start = base + 3 * count++;
+        if (md[start] != ng || md[start + 1] != first + j ||
+            md[start + 2] != std::min(64, m - j)) return false;
+      }
+      ++ng;
+    }
+  }
+  int offset = 0;
+  for (int t = 0; t < tokens; t++) {
+    if (d[lay.o_off() + t] != offset) return false;
+    for (int e = 0; e < experts; ++e)
+      for (int q : runs[e])
+        if (q / k == t && d[lay.o_list() + offset++] != pos[q]) return false;
+  }
+  const int expected[] = {pc, rows - pc, mixed ? 0 : na, mixed ? na : 0,
+                          0, 0, nb, 0, 0, 0, sp, rows, ng};
+  return offset == rows && d[lay.o_off() + tokens] == rows &&
+         !std::memcmp(expected, d.data() + lay.o_hdr(), sizeof(expected)) &&
+         !std::memcmp(expected, p.data() + lay.o_hdr(), sizeof(expected));
+}
+
+
 bool ordered_moe_combine_exact() {
   constexpr int width = 2560, pairs = 10, tokens = 4;
   // Empty, odd and even lists. The slot numbers are deliberately not sorted:
@@ -106,7 +190,15 @@ bool prefill_moe_exact(Exl3Matrix w, const _Float16 *x, _Float16 *scratch,
   Device<Exl3Expert> experts(std::vector<Exl3Expert>{{w, w, w}});
   Device<int32_t> grp(std::vector<int32_t>(m, 0)), path(m);
   std::vector<int32_t> tasks, header(32);
-  for (int row = 0; row < m; row += 64)
+  // Short expert runs and tile boundaries, including non-aligned starts.
+  int row = 0;
+  for (int count : {1, 5, 15, 16, 17, 33}) {
+    if (row + count > m)
+      break;
+    tasks.insert(tasks.end(), {0, row, count});
+    row += count;
+  }
+  for (; row < m; row += 64)
     tasks.insert(tasks.end(), {0, row, std::min(64, m - row)});
   Device<int32_t> task(tasks), hdr(32);
   Device<_Float16> scratch_up(size_t(m) * k);
@@ -143,6 +235,23 @@ bool prefill_moe_exact(Exl3Matrix w, const _Float16 *x, _Float16 *scratch,
         y, up.p, nullptr));
     ok &= matches(expected, y, fp8 ? "Hot FP8 fused gate" : "Hot FP16 fused gate");
     ok &= matches(expected, up.p, fp8 ? "Hot FP8 fused up" : "Hot FP16 fused up");
+    if (fp8) {
+      // The up projection may need a different rotation from the gate.
+      Device<_Float16> signs(std::vector<_Float16>(k, 1));
+      auto other = w;
+      other.suh = signs.p;
+      check(launch_exl3_gemm_wmma(other, x, y, scratch, m, nullptr));
+      std::vector<float> rotated(dense.size());
+      check(hipMemcpy(rotated.data(), y, rotated.size() * sizeof(float),
+                      hipMemcpyDeviceToHost));
+      Exl3Expert pair{w, other, w};
+      Device<Exl3Expert> distinct(&pair, 1);
+      check(launch_exl3_pf_moe_stage_gu(distinct.p, grp.p, path.p, hdr.p, -1,
+          ata, bta, nullptr, nullptr, m, 1, n, k, x, scratch, scratch_up.p,
+          y, up.p, nullptr, 0, 2));
+      ok &= matches(dense, y, "Hot FP8 distinct gate");
+      ok &= matches(rotated, up.p, "Hot FP8 distinct up");
+    }
   }
   return ok;
 }
@@ -293,6 +402,104 @@ struct Projection {
     matrix.svh = svh.p;
   }
 };
+
+// The fused chain must retain the intermediate half rounding. Include
+// unaligned hot starts, a full 64-row run and untouched cold slots.
+bool hot_fp8_chain_exact() {
+  constexpr int hidden = 2560, width = 640, cold = 3, pairs = cold + 64 + 11;
+  std::mt19937 rng(770);
+  std::vector<std::unique_ptr<Projection>> weights;
+  auto matrix = [&](int n, int k, int rate) {
+    std::vector<uint16_t> words(size_t(n) * k * rate / 32);
+    for (auto &w : words)
+      w = rng();
+    std::vector<_Float16> u(k), v(n);
+    for (auto *vec : {&u, &v})
+      for (auto &s : *vec)
+        s = (int(rng() % 2049) - 1024) / 1024.f;
+    Exl3Matrix m{words.data(), u.data(), v.data(), n, k, uint8_t(rate / 2),
+                 bool(rate & 1), Exl3Codebook::MUL1, words.size() * 2};
+    return weights.emplace_back(std::make_unique<Projection>(m))->matrix;
+  };
+  std::vector<Exl3Expert> entries;
+  for (int rate : {4, 5})
+    entries.push_back({matrix(width, hidden, rate), matrix(width, hidden, 9 - rate),
+                       matrix(hidden, width, rate)});
+  entries[0].up.suh = entries[0].gate.suh;
+  Device<Exl3Expert> experts(entries);
+  std::vector<int32_t> header(32), group(pairs);
+  header[kMoePc] = cold;
+  header[kMoePh] = pairs - cold;
+  header[kMoeP] = pairs;
+  header[kMoeNa] = 2;
+  std::fill(group.begin() + cold + 64, group.end(), 1);
+  Device<int32_t> hdr(header), grp(group), path(std::vector<int32_t>(pairs, 0));
+  Device<int32_t> tasks(std::vector<int32_t>{0, cold, 64, 1, cold + 64, 11});
+  std::vector<_Float16> data(pairs * hidden);
+  for (auto &v : data)
+    v = (int(rng() % 2049) - 1024) / 1024.f;
+  std::fill_n(data.begin() + cold * hidden, hidden, 0);
+  Device<_Float16> x(data), xr(data.size()), xu(data.size()), h(pairs * width);
+  Device<float> gate(pairs * width), up(pairs * width);
+  Device<float> ref(data.size()), out(data.size());
+  check(hipMemset(ref.p, 0x67, data.size() * sizeof(float)));
+  check(hipMemset(out.p, 0x67, data.size() * sizeof(float)));
+  check(launch_exl3_pf_moe_stage_gu(experts.p, grp.p, path.p, hdr.p, -1,
+      tasks.p, nullptr, nullptr, nullptr, pairs, 2, width, hidden,
+      x.p, xr.p, xu.p, gate.p, up.p, nullptr));
+  launch_exl3_moe_swiglu_rng(gate.p, up.p, hdr.p, -1, width, pairs, nullptr);
+  launch_exl3_moe_f32_to_fp16_rng(gate.p, h.p, hdr.p, -1, width, pairs, nullptr);
+  check(launch_exl3_pf_moe_stage(experts.p, grp.p, path.p, hdr.p, -1,
+      tasks.p, nullptr, nullptr, nullptr, nullptr, pairs, 2, 2, hidden, width,
+      h.p, xr.p, ref.p, nullptr));
+  check(hipMemset(xr.p, 0xff, data.size() * sizeof(_Float16)));
+  check(launch_exl3_pf_moe_fp8_hot(experts.p, grp.p, path.p, hdr.p, tasks.p,
+      pairs, x.p, xr.p, xu.p, gate.p, up.p, out.p, nullptr));
+  std::vector<float> a(data.size()), b(data.size());
+  check(hipMemcpy(a.data(), ref.p, a.size() * sizeof(float), hipMemcpyDeviceToHost));
+  check(hipMemcpy(b.data(), out.p, b.size() * sizeof(float), hipMemcpyDeviceToHost));
+  return !std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) &&
+         std::all_of(a.begin(), a.end(), [](float v) { return std::isfinite(v); });
+}
+
+
+// Exercise consecutive 1024-column chunks, a short last chunk, and both
+// the two-lane and runtime-rate decoders. The unsplit multi-row projection
+// retains the original four groups of eight waves.
+bool single_projection_exact() {
+  constexpr int n = 256, k = 2304, m = 3;
+  std::mt19937 rng(724);
+  std::vector<_Float16> x(m * k), u(k), v(n);
+  for (auto *vec : {&x, &u, &v})
+    for (auto &f : *vec)
+      f = (int(rng() % 2049) - 1024) / 1024.f;
+  Device<_Float16> dx(x);
+  Device<float> ref(m * n), out(m * n);
+  for (int rate : {4, 5, 10, 12}) {
+    std::vector<uint16_t> words(size_t(n) * k / 32 * rate), repacked;
+    for (auto &w : words)
+      w = rng();
+    Exl3Matrix host{words.data(), u.data(), v.data(), n, k, uint8_t(rate / 2),
+                    bool(rate % 2), Exl3Codebook::MUL1, words.size() * 2};
+    std::string error;
+    if (!exl3_wave32_repack(host, Exl3RepackLayout::Gfx1201Gemv, repacked, error))
+      return false;
+    Projection source(host);
+    Device<uint16_t> packed(repacked);
+    auto permuted = source.matrix;
+    permuted.trellis = packed.p;
+    check(launch_exl3_gemv_f16_rows(source.matrix, dx.p, ref.p, m, nullptr));
+    check(launch_exl3_wave32_repack_probe(permuted, dx.p, out.p, m, nullptr));
+    std::vector<float> a(m * n), b(m * n);
+    check(hipMemcpy(a.data(), ref.p, a.size() * sizeof(float), hipMemcpyDeviceToHost));
+    check(hipMemcpy(b.data(), out.p, b.size() * sizeof(float), hipMemcpyDeviceToHost));
+    if (std::memcmp(a.data(), b.data(), a.size() * sizeof(float))) {
+      std::fprintf(stderr, "Unsplit single-row mismatch at bits_x2=%d\n", rate);
+      return false;
+    }
+  }
+  return true;
+}
 
 std::vector<float> reference(Exl3Matrix matrix, const std::vector<float> &x) {
   int n = matrix.rows, k = matrix.cols;
@@ -918,6 +1125,7 @@ int main() {
       continue;
     check(hipSetDevice(d));
     printf("Device %d: %s (%s)\n", d, props.name, props.gcnArchName);
+    ok &= single_projection_exact();
     if (!std::getenv("UKA_EXL3_SYNTHETIC_ONLY") && !access(ckpt_dir, R_OK))
       ok &= run_checkpoint(ckpt_dir);
     for (int rate : {8, 12})
@@ -927,7 +1135,17 @@ int main() {
       ok &= run(256, 256, rate, Exl3Codebook::MUL1, false, {1, 2, 4, 8, 16, 17, 32}, true, true);
     if (primary) {
       found_primary = true;
+      if (!hot_fp8_chain_exact()) {
+        std::fprintf(stderr, "FP8 expert activation mismatch\n");
+        ok = false;
+      }
       ok &= ordered_moe_combine_exact();
+      for (bool mixed : {false, true}) {
+        if (!prefill_routes_exact(mixed)) {
+          std::fprintf(stderr, "Prefill route mismatch (mixed=%d)\n", int(mixed));
+          ok = false;
+        }
+      }
       ok &= tree_group_build_exact();
       for (int rate : {3, 4, 5, 6, 7, 8, 12})
         ok &= run(256, 384, rate, Exl3Codebook::MUL1, false, {65, 128, 129});

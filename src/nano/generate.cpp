@@ -21,7 +21,7 @@
 // of indirect accesses from the HSACO pointer annotations alone.
 std::string_view nano_kernel_access(const void *function) {
   if (function == reinterpret_cast<const void *>(&nano::wide_read))
-    return "rrrm-";
+    return "rrrm-w";
   if (function == reinterpret_cast<const void *>(&nano::wide_write))
     return "mrrr-";
   if (function == reinterpret_cast<const void *>(&nano::wide_init))
@@ -1151,6 +1151,7 @@ int main(int argc, char **argv) try {
                  "8060S carries the routed experts; off when the probe fails)\n"
                  "uka-nano --serve DIR [--port "
                  "N] [--max-seq N] [--hcp=off|probe|dispatch|auto] "
+                 "[--reuse-prefix] (one trusted client only) "
                  "[--mtp-auto] (--mtp-auto is off by default and re-decides "
                  "the depth for every request)\n";
     return 2;
@@ -1166,7 +1167,7 @@ int main(int argc, char **argv) try {
   // Serving accepts the depth policy as an opt-in: without --mtp-auto the
   // served engine is the Plain forward<1> path it has always been. The shape
   // the policy starts from is the same --mtp-depth the generator takes.
-  bool serve_mtp = false;
+  bool serve_mtp = false, reuse_prefix = false;
   int serve_depth = 3;
   // The control plane is a per-run choice in every mode, `--serve` included:
   // an explicit flag wins, then the environment, then dispatch.
@@ -1207,6 +1208,8 @@ int main(int argc, char **argv) try {
       if (!ok)
         throw std::invalid_argument("--hcp takes off|probe|dispatch|auto");
       hcp_cli = true;
+    } else if (serving && option == "--reuse-prefix") {
+      reuse_prefix = true;
     } else if (serving && option == "--mtp-auto") {
       serve_mtp = true;
     } else if (serving && option.rfind("--mtp-depth=", 0) == 0) {
@@ -1220,7 +1223,7 @@ int main(int argc, char **argv) try {
       throw std::invalid_argument(
           "--serve takes DIR [--port N] [--max-seq N] "
           "[--hcp=off|probe|dispatch|auto] [--mtp-auto] "
-          "[--mtp-depth=1|3]; got " +
+          "[--mtp-depth=1|3] [--reuse-prefix]; got " +
           option);
     else
       argv[dest++] = argv[i];
@@ -1249,6 +1252,10 @@ int main(int argc, char **argv) try {
       model.eos = Tekken::eos;
       model.depth_max = model.depth = serve_depth;
       model.auto_depth = serve_mtp;
+      if (reuse_prefix) {
+        model.enable_prefix_reuse();
+        std::cout << "prefix reuse enabled for one trusted client" << std::endl;
+      }
       model.gpu[0].sample();
       std::cout << "max_seq=" << capacity << " hot=" << model.hot
                 << " mtp=" << (serve_mtp ? "auto" : "off")
@@ -1257,6 +1264,9 @@ int main(int argc, char **argv) try {
       require(model.gpu[0].peak <= 31 * GiB);
       return http::serve(model, t, port, sampling);
     }
+    if (reuse_prefix)
+      throw std::invalid_argument(
+          "--serve --reuse-prefix needs the EXL3-INT8 checkpoint");
     // The MXFP4 engine has no draft layer, so the policy cannot be served
     // there. Say so by name instead of silently ignoring the flag.
     if (serve_mtp)

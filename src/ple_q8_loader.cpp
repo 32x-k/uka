@@ -27,6 +27,7 @@ bool zero_bytes(std::span<const uint8_t> bytes) {
 struct PleQ8Model::Impl {
     void* mapping = MAP_FAILED;
     size_t file_bytes = 0;
+    const long page_size = ::sysconf(_SC_PAGESIZE);
     std::map<std::string, GgufTensor, std::less<>> tensors;
 
     ~Impl() {
@@ -117,6 +118,20 @@ std::expected<void, std::string> PleQ8Model::decode(std::string_view tensor, std
     const size_t row_bytes = t->nbytes / t->dims[1];
     if (output.size() % columns || output.size() / columns != rows.size())
         return std::unexpected("incorrect PLE output span length");
+    // Each n-gram head names an unrelated short row. Let the filesystem
+    // issue those reads together before validating the scales. A row
+    // crossing a page boundary needs both pages. Advice is optional:
+    // validation and decoding below always read the original mapping.
+    if (rows.size() > 1 && impl_->page_size > 0 && row_bytes <= size_t(impl_->page_size)) {
+        const size_t page = size_t(impl_->page_size);
+        for (uint64_t row : rows) {
+            if (row >= t->dims[1]) break; // Preserve the original error order.
+            const size_t offset = t->data_offset + row * row_bytes;
+            const size_t begin = offset - offset % page;
+            (void)::madvise(static_cast<uint8_t*>(impl_->mapping) + begin,
+                            offset - begin + row_bytes, MADV_WILLNEED);
+        }
+    }
     for (uint64_t row : rows) {
         if (row >= t->dims[1])
             return std::unexpected("PLE row index out of range");

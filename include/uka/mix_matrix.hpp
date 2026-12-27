@@ -25,6 +25,12 @@ struct I8MultiProjection {
     unsigned count;
 };
 
+struct GreedyState {
+    float norm;
+    int lower;
+    int invalid;
+};
+
 // Preserve the scalar route layout and original pair slots. Only WMMA
 // buckets share a decoded weight tile across two panels per wave.
 template<unsigned Width>

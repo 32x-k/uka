@@ -39,6 +39,9 @@ private:
 size_t tile_bytes(size_t rows, size_t cols, unsigned bits);
 // Worker ranges own disjoint row tiles. The returned bytes are 256-byte aligned.
 IqrTile repack_mad1_to_iqr_tile(Bytes codes, size_t rows, size_t cols, unsigned bits, unsigned workers = 1);
+// The caller may supply an unaligned, disjoint range in a larger staging buffer.
+void repack_mad1_into(Bytes codes, size_t rows, size_t cols, unsigned bits,
+                      std::span<uint8_t> dst, unsigned workers = 1);
 std::vector<uint8_t> unrepack_iqr_tile_to_mad1(Bytes tile, size_t rows, size_t cols, unsigned bits);
 uint8_t iqr_tile_code(Bytes tile, size_t rows, size_t cols, unsigned bits, size_t row, size_t col);
 

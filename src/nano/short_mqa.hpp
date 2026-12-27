@@ -59,6 +59,81 @@ __device__ inline float short_mqa_max32(float a) {
   return a;
 }
 
+// The maximum and the elementwise operations can be parallelized.
+// Both sums follow the scalar kernel in key order, including the division
+// before multiplication. One block handles one or two adjacent heads.
+template <int Pitch, int Unroll = 8, int Heads>
+__device__ __forceinline__ void prefill_weighted(float (&scores)[Heads][dsa::top],
+                                                  const float *values, int count,
+                                                  float *out) {
+  int t = threadIdx.x;
+  __shared__ float peaks[Heads][8], peak[Heads], mass[Heads];
+  __syncthreads();
+#pragma unroll
+  for (int h = 0; h < Heads; h++) {
+    float mx = -INFINITY;
+    for (int j = t; j < count; j += 256)
+      mx = fmaxf(mx, scores[h][j]);
+    mx = short_mqa_max32(mx);
+    if (!(t % 32))
+      peaks[h][t / 32] = mx;
+  }
+  __syncthreads();
+  if (t < Heads) {
+    float p = peaks[t][0];
+    for (int w = 1; w < 8; w++)
+      p = fmaxf(p, peaks[t][w]);
+    peak[t] = p;
+  }
+  __syncthreads();
+  for (int j = t; j < count; j += 256)
+    for (int h = 0; h < Heads; h++)
+      scores[h][j] = expf(scores[h][j] - peak[h]);
+  __syncthreads();
+  if (t < Heads) {
+    float z = 0;
+    constexpr int mass_unroll = Unroll == 8 ? 8 : 64;
+#pragma unroll mass_unroll
+    for (int j = 0; j < count; j++)
+      z += scores[t][j];
+    mass[t] = z;
+  }
+  __syncthreads();
+  for (int j = t; j < count; j += 256)
+    for (int h = 0; h < Heads; h++)
+      scores[h][j] /= mass[h];
+  __syncthreads();
+  float a[Heads]{};
+#pragma unroll Unroll
+  for (int j = 0; j < count; j++) {
+    float v = values[j * Pitch + t];
+#pragma unroll
+    for (int h = 0; h < Heads; h++)
+      a[h] += scores[h][j] * v;
+  }
+  for (int h = 0; h < Heads; h++)
+    out[256 * h + t] = a[h];
+}
+
+__global__ void short_mqa_prefill(const float *q, const float *kv, int count,
+                                  float *out, int stride = 0) {
+  kv += blockIdx.y * stride;
+  q += blockIdx.y * 4096;
+  out += blockIdx.y * 4096;
+  count = min(count + int(blockIdx.y), dsa::top);
+  __shared__ float scores[1][dsa::top];
+  int t = threadIdx.x, base = blockIdx.x * 256;
+  for (int j = t / 32; j < count; j += 8) {
+    float a = 0;
+    for (int k = t % 32; k < 256; k += 32)
+      a += q[base + k] * kv[j * 512 + k];
+    a = sum32(a);
+    if (t % 32 == 0)
+      scores[0][j] = a / 16;
+  }
+  prefill_weighted<512>(scores, kv + 256, count, out + base);
+}
+
 template <class Acc>
 __global__ void short_mqa_split(const float *q, const float *kv, int count,
                                 float *peaks, Acc *masses, Acc *partial,
@@ -244,6 +319,9 @@ inline void short_mqa_launch(const float *q, const float *kv, int count,
                              cached[device & 7]);
     return;
   }
-  short_mqa<<<dim3(dsa::heads, tokens), 256>>>(q, kv, count, out, stride);
+  if (tokens >= 16 || count >= 256)
+    short_mqa_prefill<<<dim3(dsa::heads, tokens), 256>>>(q, kv, count, out, stride);
+  else
+    short_mqa<<<dim3(dsa::heads, tokens), 256>>>(q, kv, count, out, stride);
   HIP(hipGetLastError());
 }

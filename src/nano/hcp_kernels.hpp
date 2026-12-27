@@ -45,6 +45,61 @@ __device__ __forceinline__ float hcp_sigmoid(float x) {
   return hcp::sigmoid(x);
 }
 
+// A prefill row needs only the winning IDs and normalized weights on the
+// host. Keep the HCP ordering (descending score, ascending ID on ties).
+__global__ void prefill_choices(const float *proj, const float *bias,
+                                Choice *choices, int pitch) {
+  int m = blockIdx.x, t = threadIdx.x;
+  auto *logits = proj + m * E;
+  __shared__ float keys[E], weights[A], total;
+  __shared__ int ids[E], invalid;
+  if (!t)
+    invalid = 0;
+  float v = logits[t], b = bias[t];
+  keys[t] = hcp_sigmoid(v) + b;
+  ids[t] = t;
+  __syncthreads();
+  // The latent rows follow all gate logits. A peer transfer can bypass
+  // the host entirely, so keep the finite check in the same fault mask.
+  bool valid = __builtin_isfinite(v) && __builtin_isfinite(b);
+  for (int i = t; i < L; i += E)
+    valid &= __builtin_isfinite(proj[pitch * E + m * L + i]);
+  if (!valid)
+    atomicOr(&invalid, 1);
+  for (int size = 2; size <= E; size *= 2) {
+    for (int step = size / 2; step; step /= 2) {
+      if (t < E / 2) {
+        int i = t + (t / step) * step, j = i + step;
+        float x = keys[i], y = keys[j];
+        int a = ids[i], c = ids[j];
+        bool better = x > y || (x == y && a < c);
+        if (better != ((i & size) == 0)) {
+          keys[i] = y;
+          keys[j] = x;
+          ids[i] = c;
+          ids[j] = a;
+        }
+      }
+      __syncthreads();
+    }
+  }
+  if (t < A)
+    weights[t] = hcp_sigmoid(logits[ids[t]]);
+  __syncthreads();
+  if (!t) {
+    float z = 0;
+    for (int i = 0; i < A; i++)
+      z += weights[i];
+    total = z;
+    if (!(z > 0))
+      invalid = 1;
+  }
+  __syncthreads();
+  if (t < A)
+    choices[m * A + t] = invalid ? Choice{-1, 0.f}
+                                 : Choice{ids[t], weights[t] * (3.16f / total)};
+}
+
 // The host router (reference.hpp route(), exl3_int8.hpp exl3_route()) as a
 // device kernel: one block per row, one thread per expert. An entry's rank is
 // its position in the (key descending, id ascending) order, so a bitonic sort of
@@ -145,6 +200,69 @@ __global__ void hcp_check_jobs(HcpPlan plan, const int *ids) {
   }
 }
 
+// Keep the best 16 of each sorted wave. A discarded entry has at least
+// 16 predecessors in its own wave, so it cannot enter a top-10 result.
+// Merging two such lists in opposite order needs only a bitonic merge.
+__device__ __forceinline__ void hcp_compare(float &key, int &id, int lane,
+                                             int size, int step) {
+  const float other = __shfl_xor(key, step);
+  const int peer = __shfl_xor(id, step);
+  const bool first = key > other || (key == other && id < peer);
+  const bool want_first = bool(lane & step) == bool(lane & size);
+  if (first != want_first) {
+    key = other;
+    id = peer;
+  }
+}
+
+template <int Width>
+__device__ __forceinline__ void hcp_top16(float key, float *sk, int *si) {
+  static_assert(Width >= 32 && !(Width & (Width - 1)));
+  const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+  int id = tid;
+#pragma unroll
+  for (int size = 2; size <= 32; size *= 2)
+#pragma unroll
+    for (int step = size / 2; step; step /= 2)
+      hcp_compare(key, id, lane, size, step);
+  if (lane < 16) {
+    sk[wave * 16 + lane] = key;
+    si[wave * 16 + lane] = id;
+  }
+  __syncthreads();
+  // Each active wave consumes two private 16-entry runs, overwriting
+  // only its own first run. The next stage doubles their spacing.
+  for (int stride = 16; stride < Width / 2; stride *= 2) {
+    if (wave < Width / (4 * stride)) {
+      const int base = wave * (2 * stride);
+      const int i = base + (lane < 16 ? lane : stride + 31 - lane);
+      key = sk[i];
+      id = si[i];
+#pragma unroll
+      for (int step = 16; step; step /= 2)
+        hcp_compare(key, id, lane, 32, step);
+      if (lane < 16) {
+        sk[base + lane] = key;
+        si[base + lane] = id;
+      }
+    }
+    __syncthreads();
+  }
+}
+
+__device__ __forceinline__ void hcp_stamp(
+    HcpMailbox *mbox, unsigned slot, unsigned epoch, int layer, int rows,
+    int per_row) {
+  HcpMailbox &m = mbox[slot];
+  m.epoch = epoch;
+  m.tag = hcp::tag_magic ^ epoch;
+  m.layer = layer;
+  m.rows = rows;
+  m.per_row = per_row;
+  m.abort = 0;
+  m.valid = 1;
+}
+
 // The plan it publishes is the layer's own decision: the top-A ids, their
 // weights, which card each job runs on and the two descriptors of every job.
 // `ring` is written only by the card that owns the completion ring (device 0),
@@ -161,22 +279,26 @@ __global__ __launch_bounds__(E_) void hcp_route(
     int8_t *__restrict__ dev, int split, int rows, int per_row,
     HcpRecord *__restrict__ ring, unsigned slots, unsigned epoch, int layer,
     unsigned *__restrict__ rowfault, HcpMailbox *__restrict__ mbox,
-    unsigned mslot, unsigned *__restrict__ owned_count) {
+    unsigned mslot, unsigned *__restrict__ owned_count,
+    float *__restrict__ latents = nullptr, int local_limit = A_) {
   Exl3Job *jobs = plan.jobs;
   const int row = blockIdx.x;
   const int tid = threadIdx.x;
   // The router pass writes the gate logits of all rows as one [M][E] block, so
   // a row starts at row * E, not at row * (E + L).
   const float *logits = proj + size_t(row) * E_;
-  __shared__ float sk[E_];
-  __shared__ int si[E_];
+  // The stream event exposes the mailbox after all producer writes.
+  // Write the latent once, alongside the plan, for the other card's up pass.
+  if (latents)
+    for (int i = tid; i < L; i += E_)
+      latents[row * L + i] = proj[rows * E_ + row * L + i];
+  __shared__ float sk[E_ / 2];
+  __shared__ int si[E_ / 2];
   __shared__ float sw[A_];
   __shared__ float ssum;
   __shared__ int sfault;
   const float raw = logits[tid], b = g.bias[tid];
   const float key = hcp_sigmoid(raw) + b;
-  sk[tid] = key;
-  si[tid] = tid;
   if (!tid)
     sfault = 0;
   __syncthreads();
@@ -185,28 +307,10 @@ __global__ __launch_bounds__(E_) void hcp_route(
   // accept it; test the inputs the host tests.
   if (raw - raw != 0.f || b - b != 0.f)
     atomicOr(&sfault, int(hcp::fault_non_finite));
-  // Bitonic sort over the whole array, descending: 45 stages for E = 512. A
-  // 512-wide block sorts one row in about a microsecond, which the layer it
-  // belongs to cannot notice next to the expert passes it precedes.
-  for (int size = 2; size <= E_; size <<= 1)
-    for (int step = size >> 1; step > 0; step >>= 1) {
-      if (tid < E_ / 2) {
-        const int low = tid + (tid / step) * step;
-        const int high = low + step;
-        const bool down = (low & size) == 0;
-        const bool better =
-            sk[low] > sk[high] || (sk[low] == sk[high] && si[low] < si[high]);
-        if (better != down) {
-          const float tk = sk[low];
-          sk[low] = sk[high];
-          sk[high] = tk;
-          const int ti = si[low];
-          si[low] = si[high];
-          si[high] = ti;
-        }
-      }
-      __syncthreads();
-    }
+  static_assert(A_ <= 16);
+  // On a faulted row keep the comparisons ordered even if a key is NaN.
+  // The fault mask suppresses all weights and jobs for that row below.
+  hcp_top16<E_>(key == key ? key : 0.f, sk, si);
   if (tid < A_)
     sw[tid] = hcp_sigmoid(logits[si[tid]]);
   __syncthreads();
@@ -236,9 +340,16 @@ __global__ __launch_bounds__(E_) void hcp_route(
     }
     // Nothing outside the table is read for an id the sort could not produce;
     // a fault bit is raised instead and the host path takes the next layer.
-    const int mine =
-        ok ? hcp::expert_device(row, tid, g.hot[id] != 0, split, rows, per_row)
-           : 0;
+    const bool hot = ok && g.hot[id] != 0;
+    int mine = ok ? hcp::expert_device(row, tid, hot, split, rows, per_row) : 0;
+    if (local_limit < A_) {
+      static_assert(A_ <= 32);
+      // All selected entries are active lanes of one wave. Count only
+      // preceding hot slots. A cold slot always stays on the secondary.
+      const unsigned earlier = unsigned(__ballot(hot)) & ((1u << tid) - 1);
+      if (hot && int(__popc(earlier)) >= local_limit)
+        mine = 1;
+    }
     ids[size_t(job)] = id;
     // A plan whose weights do not sum to a positive value cannot be scaled;
     // zero is the only weight that keeps the combine finite.
@@ -274,6 +385,8 @@ __global__ __launch_bounds__(E_) void hcp_route(
       r.rows = rows;
       r.fault = f;
       r.published = 1;
+      if (rows == 1 && mbox)
+        hcp_stamp(mbox, mslot, epoch, layer, rows, per_row);
     }
   }
 }
@@ -283,14 +396,7 @@ __global__ __launch_bounds__(E_) void hcp_route(
 // half written plan; `valid` is the last field written.
 __global__ void hcp_publish(HcpMailbox *mbox, unsigned slot, unsigned epoch,
                             int layer, int rows, int per_row) {
-  HcpMailbox &m = mbox[slot];
-  m.epoch = epoch;
-  m.tag = hcp::tag_magic ^ epoch;
-  m.layer = layer;
-  m.rows = rows;
-  m.per_row = per_row;
-  m.abort = 0;
-  m.valid = 1;
+  hcp_stamp(mbox, slot, epoch, layer, rows, per_row);
 }
 
 // The second card turns the published plan into its own batch. One block is
@@ -298,7 +404,7 @@ __global__ void hcp_publish(HcpMailbox *mbox, unsigned slot, unsigned epoch,
 // A rejected record leaves the card with an empty batch and a fault bit for
 // every row, so the host fails the request at the next wait instead of running
 // work the producer did not ask for.
-template <int A_>
+template <int A_, bool Mapped = false>
 __global__ __launch_bounds__(64) void hcp_plan_from(
     const HcpMailbox &m, const HcpPlan plan, int rows, int dsel,
     unsigned *__restrict__ rowfault, int experts,
@@ -312,8 +418,16 @@ __global__ __launch_bounds__(64) void hcp_plan_from(
     const int row = job / A_;
     const int id = ok ? m.ids[job] : 0;
     const int mine = ok ? m.mask[job] : 0;
-    if (!ok && rowfault)
-      atomicOr(rowfault + row, unsigned(hcp::fault_peer_plan));
+    if (!ok && rowfault) {
+      if constexpr (Mapped) {
+        // One writer per row, one ordered secondary stream. This flag is
+        // sticky until the next request and needs no atomic on host memory.
+        if (job % A_ == 0)
+          rowfault[row] = unsigned(hcp::fault_peer_plan);
+      } else {
+        atomicOr(rowfault + row, unsigned(hcp::fault_peer_plan));
+      }
+    }
     const int owned = ok && mine == dsel;
     if (owned_count && owned)
       atomicAdd(owned_count, 1u);
@@ -322,54 +436,57 @@ __global__ __launch_bounds__(64) void hcp_plan_from(
   }
 }
 
-// The batched trellis kernels above index jobs[blockIdx.z], which only works
-// when the host assembled the list. A device-built plan fills the same array,
-// one slot per (row, expert) pair, and marks the pairs the other card owns with
-// a zero shape so their grid slots exit before touching a descriptor. The
-// bodies are the host-path ones, so a dispatched job is reduced exactly as the
-// same job is on the host path.
-template <int M>
-__global__ void hcp_input_batch(const Exl3Job *__restrict__ jobs) {
+// The up and down descriptors have fixed shape and share no partial
+// products. Keep the split order, including the empty tail of down.
+template <int Rate, bool Up>
+__global__ void hcp_single(const Exl3Job *__restrict__ jobs) {
   const Exl3Job &j = jobs[blockIdx.z];
-  if (int(blockIdx.x) >= j.cols / 128)
+  if (!j.rows)
     return;
-  int lane = threadIdx.x;
-  int col = blockIdx.x * 128 + lane * 4;
-  size_t base = size_t(blockIdx.y) * j.cols + col;
-  float4 v = *reinterpret_cast<const float4 *>(j.x + base);
-  for (int i = 0; i < 4; ++i)
-    v[i] *= float(j.suh[col + i]) * exl3_hscale;
-  v = exl3_rotate128(v, lane);
-  *reinterpret_cast<float4 *>(j.xh + base) = v;
+  constexpr int rows = Up ? F : L, cols = Up ? L : F;
+  constexpr int splits = exl3_splits(rows);
+  constexpr int per = (cols / 16 + splits - 1) / splits;
+  int row = blockIdx.x * 128 + threadIdx.x, s = blockIdx.y;
+  int first = s * per, end = min(cols / 16, first + per);
+  float acc[1]{};
+  int win[16]{};
+#pragma unroll 2
+  for (int kt = first; kt < end; kt++)
+    exl3_matvec_range<1, Rate, true, true>(j.trellis, rows, win, 0, kt, kt + 1,
+                                           row, j.xh, cols, acc);
+  j.raw[s * rows + row] = acc[0];
 }
 
-template <int M, int RATE>
-__global__ void hcp_matvec_batch(const Exl3Job *__restrict__ jobs) {
+// One slot owns both descriptors or neither. All up matvecs finish before
+// this launch; the same xh arena can now hold the down inputs. The two
+// rotations remain separated by the full FP32 postscale and activation.
+template <bool Bridge>
+__global__ void hcp_transform(const Exl3Job *__restrict__ jobs) {
   const Exl3Job &j = jobs[blockIdx.z];
-  if (int(blockIdx.x) >= j.nblocks || int(blockIdx.y) >= j.splits)
+  if (!j.rows)
     return;
-  int lane = threadIdx.x & 31;
-  int row = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * 32 + lane;
-  exl3_matvec_body<M, RATE>(j.trellis, j.rows, j.cols, j.xh, j.raw, j.per, row,
-                            blockIdx.y);
-}
-
-template <int M>
-__global__ void hcp_output_batch(const Exl3Job *__restrict__ jobs) {
-  const Exl3Job &j = jobs[blockIdx.z];
-  if (int(blockIdx.x) >= j.rows / 128)
-    return;
-  int lane = threadIdx.x;
-  int m = blockIdx.y, row = blockIdx.x * 128 + lane * 4;
+  constexpr int rows = Bridge ? F : L;
+  constexpr int splits = exl3_splits(rows);
+  const int lane = threadIdx.x, row = blockIdx.x * 128 + lane * 4;
   float4 v{};
-  for (int s = 0; s < j.splits; s++)
-    for (int i = 0; i < 4; ++i)
-      v[i] += j.raw[(size_t(s) * M + m) * j.rows + row + i];
+#pragma unroll 7
+  for (int s = 0; s < splits; s++) {
+    float4 t = *reinterpret_cast<const float4 *>(j.raw + s * rows + row);
+    for (int i = 0; i < 4; i++)
+      v[i] += t[i];
+  }
   v = exl3_rotate128(v, lane);
-  for (int i = 0; i < 4; ++i)
+  for (int i = 0; i < 4; i++)
     v[i] = (v[i] * float(j.svh[row + i])) * exl3_hscale;
-  *reinterpret_cast<float4 *>(j.y + size_t(m) * j.rows + row) = v;
+  if constexpr (Bridge) {
+    const Exl3Job &next = jobs[gridDim.z + blockIdx.z];
+    v = exl3_activation_input(v, next.suh + row, lane);
+    *reinterpret_cast<float4 *>(next.xh + row) = v;
+  } else {
+    *reinterpret_cast<float4 *>(j.y + row) = v;
+  }
 }
+
 
 // r[m] = rms(sum_j weight[m][j] * eout[m][j], gain), where job j reads whichever
 // card ran it. The norm is one double sum of the float squares, folded by the
@@ -379,42 +496,51 @@ __global__ void hcp_output_batch(const Exl3Job *__restrict__ jobs) {
 // two land on the same double, and a probe that poisoned the norm whenever they
 // differed reproduced every id of five 256-token runs, so one tree serves both
 // and no thread has to walk the row alone.
+// Each lane owns the same three float squares as the original reduction.
+// Unrolling the expert loop exposes independent local or mapped peer loads.
+// Only lane 0 consumes each adjacent-pair sum.
 __global__ __launch_bounds__(256) void hcp_combine(
     const float *__restrict__ e0, const float *__restrict__ e1,
     const int8_t *__restrict__ dev, const float *__restrict__ weight,
-    const float *__restrict__ gain, float *__restrict__ r, int experts,
-    int dim) {
-  const int base = blockIdx.x * experts;
-  float *dst = r + size_t(blockIdx.x) * dim;
-  double acc = 0;
-  for (int i = threadIdx.x; i < dim; i += blockDim.x) {
-    float s = 0;
-    for (int j = 0; j < experts; j++) {
-      const int job = base + j;
-      const float *src = (dev[job] && e1) ? e1 + size_t(job) * dim
-                                          : e0 + size_t(job) * dim;
-      s += src[i] * weight[job];
-    }
-    dst[i] = s;
-    // rms() accumulates the float square of each element into a double; a
-    // double square here would round the other way once in a while.
-    acc += double(s * s);
+    const float *__restrict__ gain, float *__restrict__ r) {
+  const int tid = threadIdx.x, lane = tid & 31;
+  const int base = blockIdx.x * A;
+  float acc[L / 256]{};
+  static_assert(L % 256 == 0);
+#pragma unroll
+  for (int j = 0; j < A; j++) {
+    const int job = base + j;
+    const float *src = (dev[job] && e1 ? e1 : e0) + job * L + tid;
+#pragma unroll
+    for (int k = 0; k < L / 256; k++)
+      acc[k] += src[k * 256] * weight[job];
   }
-  __shared__ double sd[256];
-  __shared__ float sinv;
-  sd[threadIdx.x] = acc;
+  double mass = 0;
+#pragma unroll
+  for (float v : acc)
+    mass += double(v * v);
+#pragma unroll
+  for (int i = 1; i < 32; i *= 2)
+    mass += __shfl_down(mass, i);
+  __shared__ double sums[8];
+  __shared__ float inv;
+  if (!lane)
+    sums[tid / 32] = mass;
   __syncthreads();
-  for (int step = 1; step < 256; step *= 2) {
-    if (!(threadIdx.x & (2 * step - 1)))
-      sd[threadIdx.x] += sd[threadIdx.x + step];
-    __syncthreads();
+  if (tid < 32) {
+    mass = lane < 8 ? sums[lane] : 0;
+#pragma unroll
+    for (int i = 1; i < 8; i *= 2)
+      mass += __shfl_down(mass, i);
+    if (!lane)
+      inv = float(1.0 / sqrt(mass / L + 1e-5f));
   }
-  if (!threadIdx.x)
-    sinv = float(1.0 / sqrt(sd[0] / dim + 1e-5f));
   __syncthreads();
-  const float inv = sinv;
-  for (int i = threadIdx.x; i < dim; i += blockDim.x)
-    dst[i] = dst[i] * inv * gain[i];
+#pragma unroll
+  for (int k = 0; k < L / 256; k++) {
+    const int i = tid + k * 256;
+    r[blockIdx.x * L + i] = acc[k] * inv * gain[i];
+  }
 }
 
 } // namespace nano

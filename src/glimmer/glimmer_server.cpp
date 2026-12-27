@@ -12,6 +12,7 @@
 #include "uka/glimmer_tokenizer.hpp"
 
 #include "glimmer_hcp.hpp"
+#include "glimmer_prefix.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -432,6 +433,7 @@ struct Server {
     int64_t chunk = 0;
     int64_t capacity = 0;
     hcp::Adapter hcp_adapter;
+    GlimmerPrefix prefix;
 };
 
 int32_t argmax(const float* values, int64_t count) {
@@ -447,11 +449,13 @@ bool is_eos(int32_t token) { return token == 200001 || token == 200008; }
 bool prefill_plain(Server& server, std::span<const int32_t> prompt, std::vector<float>& logits,
                    std::string& error) {
     const int64_t count = static_cast<int64_t>(prompt.size());
-    int64_t position = 0;
-    for (int64_t offset = 0; offset < count; offset += server.chunk) {
-        const int64_t rows = std::min(server.chunk, count - offset);
-        const bool last = offset + rows >= count;
-        const std::span<const int32_t> batch(prompt.data() + offset, static_cast<size_t>(rows));
+    int64_t position = server.options.reuse_prefix
+        ? server.prefix.take(prompt, server.chunk, server.config) : 0;
+    logits.resize(static_cast<size_t>(server.config.vocab));
+    while (position < count) {
+        const int64_t rows = std::min(server.chunk, count - position);
+        const bool last = position + rows >= count;
+        const auto batch = prompt.subspan(position, rows);
         const std::span<float> out_logits =
             last ? std::span<float>(logits.data(), logits.size()) : std::span<float>();
         if (!gpu::forward(*server.model, *server.cache, batch, position, last ? 1 : -1,
@@ -469,14 +473,15 @@ bool prefill_plain(Server& server, std::span<const int32_t> prompt, std::vector<
 bool generate_plain(Server& server, const SamplingParams& params, std::span<const int32_t> prompt, int64_t max_new,
                     const std::function<void(int32_t)>& on_token,
                     std::vector<int32_t>& generated, bool& stopped, std::string& error) {
-    std::vector<float> logits(static_cast<size_t>(server.config.vocab), 0.0f);
-    if (!prefill_plain(server, prompt, logits, error)) return false;
+    std::vector<float> logits;
+    auto& first = server.options.reuse_prefix ? server.prefix.logits : logits;
+    if (!prefill_plain(server, prompt, first, error)) return false;
     sampling::Sampler sampler;
     sampler.reset(params, prompt);
-    auto pick = [&] {
-        return sampler.active() ? sampler.next(logits) : argmax(logits.data(), server.config.vocab);
+    auto pick = [&](const std::vector<float>& row) {
+        return sampler.active() ? sampler.next(row) : argmax(row.data(), server.config.vocab);
     };
-    int32_t next = pick();
+    int32_t next = pick(first);
     int64_t position = static_cast<int64_t>(prompt.size());
     for (int64_t step = 0; step < max_new; ++step) {
         if (next < 0) { error = "no eligible token"; return false; }
@@ -486,20 +491,26 @@ bool generate_plain(Server& server, const SamplingParams& params, std::span<cons
             stopped = true;
             break;
         }
+        // The last token already went to the client. There is no consumer for
+        // another logits row or sampler step once this request hits its limit.
+        if (step + 1 == max_new) break;
+        if (logits.empty()) logits.resize(first.size());
         if (!gpu::forward_decode(*server.model, *server.cache, next, position, logits, error)) {
             return false;
         }
         server.hcp_adapter.observe({hcp::specialize::PlanPhase::Decode, 1,
                                     static_cast<uint32_t>(position + 1)});
         ++position;
-        next = pick();
+        next = pick(logits);
     }
+    if (server.options.reuse_prefix) server.prefix.remember(prompt, position);
     return true;
 }
 
 bool generate_speculative(Server& server, std::span<const int32_t> prompt, int64_t max_new,
                           const std::function<void(int32_t)>& on_token,
                           std::vector<int32_t>& generated, bool& stopped, std::string& error) {
+    server.prefix.clear();
     gpu::drafter_cache_truncate(*server.drafter_cache, 0);
     std::vector<int64_t> taps(server.drafter_config.target_layer_ids.begin(),
                               server.drafter_config.target_layer_ids.end());

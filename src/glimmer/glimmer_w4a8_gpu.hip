@@ -16,8 +16,10 @@
 // gfx1201 (R9700) and gfx1151 (8060S) share the source; both are compiled and
 // checked for numeric parity and Spill = 0 / Scratch = 0.
 
+#include "glimmer_attention.hpp"
 #include "uka/glimmer_drafter_gpu.hpp"
 #include "uka/glimmer_gpu.hpp"
+#include "uka/rdna_wave.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -582,6 +584,99 @@ __device__ __forceinline__ int8v wmma_iu4_unsigned(int8v acc, int2v a, int2v b) 
     (void)b;
     return acc;
 #endif
+}
+
+// One wave owns two N tiles. A fragment is read once and consumed
+// twice, including both signed and unsigned activation nibbles.
+// A block owns 128 tokens by 64 rows. The caller checks that all
+// tiles and both 256-column groups of each stage are complete.
+__global__ void w4a8_wmma_pair_kernel(const uint8_t* __restrict__ packed,
+                                      const uint16_t* __restrict__ scale,
+                                      const uint16_t* __restrict__ offset,
+                                      const int8_t* __restrict__ act_hi,
+                                      const int8_t* __restrict__ act_lo,
+                                      const int32_t* __restrict__ sums,
+                                      const uint16_t* __restrict__ scales,
+                                      int rows, int cols, float* __restrict__ out) {
+    constexpr int MT = 8, NT = 4, Tiles = 2;
+    constexpr int nr = NT * 16, mr = MT * 16, span = 2 * kWmmaGroupBytes;
+    constexpr int threads = MT * (NT / Tiles) * 32;
+    struct alignas(16) WeightPair {
+        uint2 half[2];
+    };
+    __shared__ WeightPair w[2][nr][span / 16];
+    __shared__ int2 sum[2][mr];
+    const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
+    const int mt = wave / (NT / Tiles), nr0 = (wave % (NT / Tiles)) * 16 * Tiles;
+    const int groups = cols / 256, bytes = cols / 2;
+    const int row0 = blockIdx.x * nr, tok0 = blockIdx.y * mr;
+    auto stage = [&](int sp) {
+#pragma unroll
+        for (int i = 0; i < nr * (span / 16); i += threads) {
+            int index = tid + i;
+            int r = index / (span / 16), b = index % (span / 16);
+            auto src = packed + int64_t(row0 + r) * bytes + sp * span;
+            // Skew the vector slot by row to spread simultaneous reads
+            // over the banks while keeping each transfer 16-byte aligned.
+            __builtin_memcpy(&w[sp & 1][r][b ^ (r & 7)], src + b * 16, 16);
+        }
+        if (tid < mr) {
+            auto s = sums + int64_t(tok0 + tid) * groups;
+            __builtin_memcpy(&sum[sp & 1][tid], s + sp * 2, sizeof(int2));
+        }
+    };
+    // The next stage writes a disjoint page. One barrier per step
+    // covers both readiness of the next page and reuse of the old one.
+    stage(0);
+    __syncthreads();
+    float acc[Tiles][8]{};
+    const int half_k = lane / 16, l = lane % 16, ti = mt * 16 + l;
+    const int64_t act = int64_t(tok0 + ti) * bytes + half_k * 8;
+    for (int sp = 0; sp < groups / 2; ++sp) {
+        if (sp + 1 < groups / 2) stage(sp + 1);
+        const auto* hi = reinterpret_cast<const uint8_t*>(act_hi) + act + sp * span;
+        const auto* lo = reinterpret_cast<const uint8_t*>(act_lo) + act + sp * span;
+#pragma unroll
+        for (int gg = 0; gg < 2; ++gg) {
+            int8v ah[Tiles]{}, al[Tiles]{};
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                int step = gg * 8 + k;
+                int2v x = to_int2v(*reinterpret_cast<const uint2*>(hi + step * 16));
+                int2v y = to_int2v(*reinterpret_cast<const uint2*>(lo + step * 16));
+#pragma unroll
+                for (int b = 0; b < Tiles; ++b) {
+                    int r = nr0 + l + b * 16;
+                    const auto& pair = w[sp & 1][r][step ^ (r & 7)];
+                    int2v f = to_int2v(pair.half[half_k]);
+                    ah[b] = wmma_iu4_signed(ah[b], x, f);
+                    al[b] = wmma_iu4_unsigned(al[b], y, f);
+                }
+            }
+#pragma unroll
+            for (int b = 0; b < Tiles; ++b) {
+                int row = row0 + nr0 + l + b * 16;
+                int64_t gi = int64_t(row) * groups + sp * 2 + gg;
+                float s = f16_to_f32(scale[gi]), z = f16_to_f32(offset[gi]);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    int dot = 16 * ah[b][i] + al[b][i];
+                    auto ab = sum[sp & 1][mt * 16 + 8 * half_k + i];
+                    float sa = static_cast<float>(gg ? ab.y : ab.x);
+                    acc[b][i] += s * (static_cast<float>(dot) + z * sa);
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int tok = tok0 + mt * 16 + half_k * 8 + i;
+        float a_scale = f16_to_f32(scales[tok]);
+#pragma unroll
+        for (int b = 0; b < Tiles; ++b)
+            out[int64_t(tok) * rows + row0 + nr0 + l + b * 16] = a_scale * acc[b][i];
+    }
 }
 
 template <int MT, int NT, int GRP>
@@ -1636,6 +1731,190 @@ __global__ void attention_kernel_n(const float* __restrict__ q,
     }
 }
 
+// Head dimension 128, with the same split boundaries and online softmax
+// as attention_kernel and attention_kernel_n. Issue several independent
+// KV loads and dot products before advancing the recurrence in key order.
+// A single decode row needs more independent work per wave. Prefill
+// instead shares each key and value between four neighbouring heads.
+template <int Heads, bool Global>
+__global__ void attention_vectors(const float* __restrict__ q,
+                                  const uint16_t* __restrict__ k_swa,
+                                  const uint16_t* __restrict__ v_swa,
+                                  const uint8_t* __restrict__ k_packed,
+                                  const uint8_t* __restrict__ v_packed,
+                                  const uint16_t* __restrict__ k_scale,
+                                  const uint16_t* __restrict__ k_offset,
+                                  const uint16_t* __restrict__ v_scale,
+                                  const uint16_t* __restrict__ v_offset, int q_heads,
+                                  int kv_heads, int window, int ring, int64_t capacity,
+                                  int64_t start_position, const int64_t* __restrict__ position_dev,
+                                  float* __restrict__ out) {
+    constexpr int Unroll = Heads == 1 ? 16 : 4;
+    const int64_t start = position_dev ? *position_dev : start_position;
+    __shared__ float s_m[Heads][kAttnSplits];
+    __shared__ float s_l[Heads][kAttnSplits];
+    __shared__ float s_acc[Heads][kAttnSplits][32][4];
+
+    const int64_t t = blockIdx.x;
+    const int qh0 = blockIdx.y * Heads;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    constexpr int head_dim = 128, dims = 4;
+    const int d0 = lane * dims;
+    const int64_t position = start + t;
+    const int kvh = qh0 / (q_heads / kv_heads);
+    const float inv_scale = 1.0f / sqrtf(static_cast<float>(head_dim));
+
+    float qreg[Heads][4];
+#pragma unroll
+    for (int h = 0; h < Heads; ++h) {
+        const float* qrow = q + (t * q_heads + qh0 + h) * head_dim;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) qreg[h][j] = qrow[d0 + j];
+    }
+
+    const int64_t first = Global || position < window ? 0 : position - window + 1;
+    const int group = d0 / 32;
+
+    const int64_t keys = position - first + 1;
+    const int64_t chunk = (keys + kAttnSplits - 1) / kAttnSplits;
+    const int64_t begin = first + wave * chunk;
+    const int64_t last_key = first + (wave + 1) * chunk;
+    const int64_t end = last_key < position + 1 ? last_key : position + 1;
+
+    float acc[Heads][4] = {};
+    float m[Heads];
+    float l[Heads];
+#pragma unroll
+    for (int h = 0; h < Heads; ++h) {
+        m[h] = -3.4028234663852886e+38f;
+        l[h] = 0.0f;
+    }
+
+    const int64_t base = static_cast<int64_t>(kvh) * (Global ? capacity : ring);
+    int64_t slot = Global ? begin : begin % ring;
+    for (int64_t p = begin; p < end;) {
+        auto batch = [&]<int Count>() {
+            float k[Count][4], v[Count][4];
+#pragma unroll
+            for (int i = 0; i < Count; ++i) {
+                const int64_t row = base + slot;
+                if constexpr (Global) {
+                    int64_t param = row * 4 + group;
+                    float ks = f16_to_f32(k_scale[param]), ko = f16_to_f32(k_offset[param]);
+                    float vs = f16_to_f32(v_scale[param]), vo = f16_to_f32(v_offset[param]);
+                    uint16_t kb, vb;
+                    __builtin_memcpy(&kb, k_packed + row * 64 + lane * 2, 2);
+                    __builtin_memcpy(&vb, v_packed + row * 64 + lane * 2, 2);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        k[i][j] = (static_cast<float>(kb >> (j * 4) & 15) + ko) * ks;
+                        v[i][j] = (static_cast<float>(vb >> (j * 4) & 15) + vo) * vs;
+                    }
+                } else {
+                    ushort4 kb, vb;
+                    __builtin_memcpy(&kb, k_swa + row * 128 + d0, 8);
+                    __builtin_memcpy(&vb, v_swa + row * 128 + d0, 8);
+                    k[i][0] = bf16_to_f32(kb.x);
+                    k[i][1] = bf16_to_f32(kb.y);
+                    k[i][2] = bf16_to_f32(kb.z);
+                    k[i][3] = bf16_to_f32(kb.w);
+                    v[i][0] = bf16_to_f32(vb.x);
+                    v[i][1] = bf16_to_f32(vb.y);
+                    v[i][2] = bf16_to_f32(vb.z);
+                    v[i][3] = bf16_to_f32(vb.w);
+                }
+                ++slot;
+                if (!Global && slot == ring) slot = 0;
+            }
+            float dot[Count][Heads]{};
+#pragma unroll
+            for (int i = 0; i < Count; ++i) {
+#pragma unroll
+                for (int h = 0; h < Heads; ++h) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) dot[i][h] += qreg[h][j] * k[i][j];
+                    dot[i][h] = uka::rdna::xor_sum32(dot[i][h]);
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < Count; ++i) {
+#pragma unroll
+                for (int h = 0; h < Heads; ++h) {
+                    const float score = dot[i][h] * inv_scale;
+                    if constexpr (Heads == 1) {
+                        // One expf as before. A factor of one preserves each
+                        // unscaled term, avoiding a branch for every key.
+                        bool update = score > m[h];
+                        float e = expf(update ? m[h] - score : score - m[h]);
+                        m[h] = update ? score : m[h];
+                        float a = update ? e : 1.0f, b = update ? 1.0f : e;
+                        l[h] = l[h] * a + b;
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) acc[h][j] = acc[h][j] * a + b * v[i][j];
+                    } else if (score > m[h]) {
+                        const float alpha = expf(m[h] - score);
+                        m[h] = score;
+                        l[h] = l[h] * alpha + 1.0f;
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) acc[h][j] = acc[h][j] * alpha + v[i][j];
+                    } else {
+                        const float pw = expf(score - m[h]);
+                        l[h] += pw;
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) acc[h][j] = acc[h][j] + pw * v[i][j];
+                    }
+                }
+            }
+        };
+        if (end - p >= Unroll) {
+            batch.template operator()<Unroll>();
+            p += Unroll;
+        } else {
+            batch.template operator()<1>();
+            ++p;
+        }
+    }
+
+    if (lane == 0) {
+#pragma unroll
+        for (int h = 0; h < Heads; ++h) {
+            s_m[h][wave] = m[h];
+            s_l[h][wave] = l[h];
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < Heads; ++h) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) s_acc[h][wave][lane][j] = acc[h][j];
+    }
+    __syncthreads();
+
+    if (wave != 0) return;
+#pragma unroll
+    for (int h = 0; h < Heads; ++h) {
+        float m_all = s_m[h][0];
+#pragma unroll
+        for (int w = 1; w < kAttnSplits; ++w) m_all = fmaxf(m_all, s_m[h][w]);
+        float l_all = 0.0f;
+        float total[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int w = 0; w < kAttnSplits; ++w) {
+            const float weight = expf(s_m[h][w] - m_all);
+            l_all += s_l[h][w] * weight;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) total[j] += s_acc[h][w][lane][j] * weight;
+        }
+        const float inv_l = 1.0f / l_all;
+        float* dst = out + (t * q_heads + qh0 + h) * head_dim + d0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            dst[j] = total[j] * inv_l;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Global-layer fast paths: INT4 gs32 KV, head_dim 128.
 //
@@ -2149,6 +2428,180 @@ __global__ void attention_global_wmma_kernel(
 }
 
 // ---------------------------------------------------------------------------
+
+// Expand one global layer's quantized K and V once per prompt block.
+// K stores 16 keys x 16 channels per fragment. V stores the transpose.
+// Consecutive half8 vectors are the operands of lanes 0..31 on gfx12.
+__global__ void expand_global_fragments(
+    const uint8_t* __restrict__ packed, const uint16_t* __restrict__ scale,
+    const uint16_t* __restrict__ offset, int64_t capacity, int keys, bool transpose,
+    half8* __restrict__ dst) {
+    constexpr int head = 128, tile = 32;
+    __shared__ _Float16 transposed[tile][head + 8];
+    const int t = threadIdx.x, r = t / 8, g = t % 8;
+    const int pos = blockIdx.x * tile + r;
+    auto* block = dst + (size_t(blockIdx.y) * gridDim.x + blockIdx.x) * (tile * head / 8);
+    half8 lo{}, hi{};
+    if (pos < keys) {
+        const int64_t row = blockIdx.y * capacity + pos;
+        const auto param = row * 4 + g / 2;
+        const float s = f16_to_f32(scale[param]);
+        const float o = f16_to_f32(offset[param]);
+        const uint2 pair = reinterpret_cast<const uint2*>(packed)[row * 8 + g];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            lo[i] = static_cast<_Float16>((static_cast<float>((pair.x >> (i * 4)) & 15) + o) * s);
+            hi[i] = static_cast<_Float16>((static_cast<float>((pair.y >> (i * 4)) & 15) + o) * s);
+        }
+    }
+    if (!transpose) {
+        const int k = (g * 2 + r / 16) * 32 + r % 16;
+        block[k] = lo;
+        block[k + 16] = hi;
+        return;
+    }
+    __builtin_memcpy(&transposed[r][g * 16], &lo, sizeof(lo));
+    __builtin_memcpy(&transposed[r][g * 16 + 8], &hi, sizeof(hi));
+    __syncthreads();
+    // V[16 keys, 16 channels] transposed into two groups of eight keys.
+#pragma unroll
+    for (int part = 0; part < 2; ++part) {
+        int c = t / 32 * 16 + t % 16;
+        int first = part * 16 + (t % 32 / 16) * 8;
+        half8 value;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) value[i] = transposed[first + i][c];
+        block[part * 256 + t] = value;
+    }
+}
+
+// One wave computes a 16-query by 16-key score tile. Keep the pre-scaled
+// query in registers and stream the packed K/V tiles without LDS expansion.
+__global__ __launch_bounds__(256) void attend_fragments(
+    const float* __restrict__ q, const half8* __restrict__ kr,
+    const half8* __restrict__ vr, int q_heads, int kv_heads, int keys, int start,
+    float* __restrict__ out) {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+    constexpr int kHead = 128, kTileKV = 32, n_q_valid = 16;
+    const int qh0 = static_cast<int>(blockIdx.x) * 4;
+    const int q0 = static_cast<int>(blockIdx.y) * 16;
+    const int kvh = qh0 / (q_heads / kv_heads);
+    const int tid = threadIdx.x, lane = tid % 32;
+    const int wave_m = tid / 64, wave_k = tid / 32 % 2;
+    const int gt0 = q0 + lane % 16;
+    const float inv_scale = 1.0f / sqrtf(static_cast<float>(kHead));
+    const float* query = q + (size_t(gt0) * q_heads + qh0 + wave_m) * kHead;
+    half8 qa[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            qa[i][j] = static_cast<_Float16>(query[i * 16 + lane / 16 * 8 + j] * inv_scale);
+        }
+    }
+
+    __shared__ float s_S[64][kTileKV];
+    __shared__ _Float16 s_P[64][kTileKV];
+    __shared__ float s_alpha[64];
+    float m = -3.4028234663852886e+38f, l = 0.0f;
+    __shared__ float s_l[64];
+    float8 o[4]{};
+    const int max_kv = start + q0 + n_q_valid;
+    const size_t offset = size_t(kvh) * ((keys + 31) / 32) * 512;
+    for (int kv0 = 0; kv0 < max_kv; kv0 += kTileKV) {
+        const size_t tile = offset + size_t(kv0) * 16 + lane;
+        float8 s_acc{};
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const half8 b = kr[tile + (k * 2 + wave_k) * 32];
+            s_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(qa[k], b, s_acc);
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            s_S[wave_m * 16 + lane / 16 * 8 + i][wave_k * 16 + lane % 16] = s_acc[i];
+        __syncthreads();
+
+        // C. FP32 online softmax, 4 threads per row (8 columns each).
+        {
+            const int r = tid >> 2;
+            const int sub = tid & 3;
+            const int c0 = sub << 3;
+            const int t_loc = r & 15;
+            const int q_pos = static_cast<int>(start) + q0 + t_loc;
+            float sc[8];
+            float local_max = -3.4028234663852886e+38f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int k_pos = kv0 + c0 + i;
+                if (t_loc < n_q_valid && k_pos <= q_pos && k_pos < max_kv) {
+                    const float v = s_S[r][c0 + i];
+                    sc[i] = v;
+                    local_max = fmaxf(local_max, v);
+                } else {
+                    sc[i] = -3.4028234663852886e+38f;
+                }
+            }
+            local_max = fmaxf(local_max, __shfl_xor(local_max, 1, 32));
+            local_max = fmaxf(local_max, __shfl_xor(local_max, 2, 32));
+            const float m_old = m;
+            const float row_max = fmaxf(m_old, local_max);
+            const float alpha =
+                (row_max > -1e29f && m_old > -1e29f) ? __expf(m_old - row_max) : 0.0f;
+            float local_sum = 0.0f;
+            half8 pv;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float p = (sc[i] > -1e29f) ? __expf(sc[i] - row_max) : 0.0f;
+                local_sum += p;
+                pv[i] = static_cast<_Float16>(p);
+            }
+            *reinterpret_cast<half8*>(&s_P[r][c0]) = pv;
+            local_sum += __shfl_xor(local_sum, 1, 32);
+            local_sum += __shfl_xor(local_sum, 2, 32);
+            m = row_max;
+            l = l * alpha + local_sum;
+            if (sub == 0) {
+                s_l[r] = l;
+                s_alpha[r] = alpha;
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r = wave_m * 16 + lane / 16 * 8 + i;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) o[j][i] *= s_alpha[r];
+        }
+#pragma unroll
+        for (int pk = 0; pk < 2; ++pk) {
+            const int kh = pk * 16 + lane / 16 * 8;
+            const half8 p = *reinterpret_cast<const half8*>(&s_P[wave_m * 16 + lane % 16][kh]);
+#pragma unroll
+            for (int dt = 0; dt < 4; ++dt) {
+                const size_t loc = tile + (pk * 8 + wave_k * 4 + dt) * 32;
+                const half8 v = kv0 + pk * 16 < max_kv ? vr[loc] : half8{};
+                o[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(p, v, o[dt]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int r = wave_m * 16 + lane / 16 * 8 + i;
+        const int gt = q0 + (r & 15);
+        const float inv_l = s_l[r] > 0.0f ? 1.0f / s_l[r] : 0.0f;
+        float* dest = out + (size_t(gt) * q_heads + qh0 + wave_m) * kHead;
+#pragma unroll
+        for (int dt = 0; dt < 4; ++dt)
+            dest[wave_k * 64 + dt * 16 + lane % 16] = o[dt][i] * inv_l;
+    }
+#else
+    (void)q; (void)kr; (void)vr; (void)q_heads; (void)kv_heads;
+    (void)keys; (void)start; (void)out;
+#endif
+}
+
 // Verify support: a block forward writes every row it attends to, so the rows a
 // speculative round ends up rejecting have to be undone. The ring keeps a slack
 // of `slack_rows` slots behind the visibility window, which guarantees that the
@@ -2324,17 +2777,27 @@ bool upload_vector(void*& dst, std::span<const float> src, std::string& error, c
 
 int64_t ceil_div(int64_t a, int64_t b) { return (a + b - 1) / b; }
 
-// The 4-bit matrix core is available on gfx12 (RDNA4) only; the dot4 kernels
-// stay in use everywhere else.
-bool wmma_gemm_ready() {
-    static const bool ready = [] {
-        int device = 0;
-        if (hipGetDevice(&device) != hipSuccess) return false;
-        hipDeviceProp_t properties{};
-        if (hipGetDeviceProperties(&properties, device) != hipSuccess) return false;
-        return std::strncmp(properties.gcnArchName, "gfx12", 5) == 0;
-    }();
-    return ready;
+// A thread can change device between model loads. The 4-bit matrix
+// instructions exist only on gfx12, so never reuse another GPU's choice.
+enum class GemmTarget { Generic, Gfx12, Gfx1151 };
+
+GemmTarget gemm_target() {
+    int device = -1;
+    if (hipGetDevice(&device) != hipSuccess) return GemmTarget::Generic;
+    static thread_local int cached_device = -1;
+    static thread_local GemmTarget target = GemmTarget::Generic;
+    if (device != cached_device) {
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, device) != hipSuccess) return GemmTarget::Generic;
+        if (std::strncmp(prop.gcnArchName, "gfx12", 5) == 0)
+            target = GemmTarget::Gfx12;
+        else if (std::strncmp(prop.gcnArchName, "gfx1151", 7) == 0)
+            target = GemmTarget::Gfx1151;
+        else
+            target = GemmTarget::Generic;
+        cached_device = device;
+    }
+    return target;
 }
 
 void w4a8_wmma_gemm(hipStream_t stream, const MatrixView& matrix, const ActivationView& activation,
@@ -2349,6 +2812,14 @@ void w4a8_wmma_gemm(hipStream_t stream, const MatrixView& matrix, const Activati
     const int cols_i = static_cast<int>(cols);
     const int rows_i = static_cast<int>(rows);
     const int tokens_i = static_cast<int>(tokens);
+
+    if (tokens % 128 == 0 && rows % 64 == 0 && cols % 512 == 0) {
+        dim3 grid(static_cast<unsigned>(rows / 64), static_cast<unsigned>(tokens / 128));
+        w4a8_wmma_pair_kernel<<<grid, 512, 0, stream>>>(
+            packed, scale, offset, activation.codes_hi, activation.codes_lo,
+            activation.group_sums, activation.scale_bits, rows_i, cols_i, out);
+        return;
+    }
 
     // Token tiles drive M, weight tiles drive N; both stay at one 16x16 tile per
     // wave so a workgroup never holds more than two accumulator chains. Long
@@ -2577,31 +3048,21 @@ void w4a8_gemv_multi(hipStream_t stream, const MatrixView& m0, const MatrixView&
 void w4a8_gemm(hipStream_t stream, const MatrixView& matrix, const ActivationView& activation,
                int64_t tokens, float* out) {
     if (tokens <= 0) return;
+    const auto target = gemm_target();
     if (activation.codes_hi != nullptr && activation.codes_lo != nullptr &&
-        matrix.rows % 16 == 0 && wmma_gemm_ready()) {
+        matrix.rows % 16 == 0 && target == GemmTarget::Gfx12) {
         w4a8_wmma_gemm(stream, matrix, activation, tokens, out);
         return;
     }
-    int device = 0;
-    static thread_local int cached_device = -1;
-    static thread_local bool wave64 = false;
-    if (matrix.rows % 32 == 0 && hipGetDevice(&device) == hipSuccess) {
-        if (device != cached_device) {
-            hipDeviceProp_t prop{};
-            wave64 = hipGetDeviceProperties(&prop, device) == hipSuccess &&
-                     std::strncmp(prop.gcnArchName, "gfx1151", 7) == 0;
-            cached_device = device;
+    if (matrix.rows % 32 == 0 && target == GemmTarget::Gfx1151) {
+        if (tokens <= 16) {
+            w4a8_wave64_kernel<1><<<matrix.rows / 32, 128, 0, stream>>>(
+                matrix, activation, tokens, out);
+        } else {
+            const dim3 tiles(matrix.rows / 32, ceil_div(tokens, 32));
+            w4a8_wave64_kernel<2><<<tiles, 128, 0, stream>>>(matrix, activation, tokens, out);
         }
-        if (wave64) {
-            if (tokens <= 16) {
-                w4a8_wave64_kernel<1><<<matrix.rows / 32, 128, 0, stream>>>(
-                    matrix, activation, tokens, out);
-            } else {
-                const dim3 tiles(matrix.rows / 32, ceil_div(tokens, 32));
-                w4a8_wave64_kernel<2><<<tiles, 128, 0, stream>>>(matrix, activation, tokens, out);
-            }
-            return;
-        }
+        return;
     }
     const dim3 grid(static_cast<unsigned>(ceil_div(matrix.rows, kGemmRows)),
                     static_cast<unsigned>(ceil_div(tokens, kGemmTokens)));
@@ -2805,6 +3266,31 @@ void attention(hipStream_t stream, Cache& cache, int64_t layer_index, const floa
                         (cfg.q_heads / cfg.kv_heads) % 4 == 0;
     const bool heads2 = tokens > 1 && cfg.q_heads % 2 == 0 &&
                         (cfg.q_heads / cfg.kv_heads) % 2 == 0;
+    if (cfg.head_dim == kGlimmerHeadDim && (!layer.global || cfg.global_kv_group == 32) &&
+        (tokens == 1 || (tokens >= 32 && heads4)) && attention_fast_enabled()) {
+        auto launch = [&]<int Heads, bool Global>() {
+            const dim3 blocks(static_cast<unsigned>(tokens),
+                              static_cast<unsigned>(cfg.q_heads / Heads));
+            attention_vectors<Heads, Global><<<blocks, kAttnSplits * 32, 0, stream>>>(
+                q, static_cast<const uint16_t*>(layer.k), static_cast<const uint16_t*>(layer.v),
+                static_cast<const uint8_t*>(layer.k_packed),
+                static_cast<const uint8_t*>(layer.v_packed),
+                static_cast<const uint16_t*>(layer.k_scale),
+                static_cast<const uint16_t*>(layer.k_offset),
+                static_cast<const uint16_t*>(layer.v_scale),
+                static_cast<const uint16_t*>(layer.v_offset), static_cast<int>(cfg.q_heads),
+                static_cast<int>(cfg.kv_heads), static_cast<int>(cfg.sliding_window),
+                static_cast<int>(cfg.ring_slots()), cache.capacity, start_position, position_dev, out);
+        };
+        if (layer.global) {
+            if (tokens == 1) launch.template operator()<1, true>();
+            else launch.template operator()<4, true>();
+        } else {
+            if (tokens == 1) launch.template operator()<1, false>();
+            else launch.template operator()<4, false>();
+        }
+        return;
+    }
 #define UKA_ATTN_N_GLOBAL(HEADS, GLOBAL, HAS_POS, DEVPOS, GRID)                                        \
     attention_kernel_n<HEADS, GLOBAL, HAS_POS><<<GRID, kAttnSplits * 32, 0, stream>>>(          \
         q, nullptr, nullptr, static_cast<const uint8_t*>(layer.k_packed),                      \
@@ -3229,6 +3715,48 @@ size_t model_bytes(const Model& model) { return model.bytes; }
 // ---------------------------------------------------------------------------
 // Forward
 // ---------------------------------------------------------------------------
+// Use the FFN workspaces for packed K and V until the following matmul.
+// Only fixed-position prefill can use the host position. A captured decode
+// may read a new position on every replay.
+bool detail::packed_attention(hipStream_t stream, const Cache& cache, int64_t layer_index,
+                              const float* q, int64_t start, int64_t count, float* out,
+                              std::span<float> key_tmp, std::span<float> value_tmp) {
+    if (layer_index < 0 || size_t(layer_index) >= cache.layers.size() ||
+        start < 0 || count > cache.capacity - start) {
+        return false;
+    }
+    const auto& cfg = cache.config;
+    const auto& layer = cache.layers[static_cast<size_t>(layer_index)];
+    const int64_t capacity = cache.capacity;
+    const int64_t keys = start + count;
+    if (!layer.global || count < 128 || count % 16 || start % 16 ||
+        keys < kWmmaPrefillMinKeys || keys > INT32_MAX - 31 ||
+        cfg.head_dim != kGlimmerHeadDim || cfg.global_kv_group != 32 ||
+        cfg.q_heads % cfg.kv_heads || (cfg.q_heads / cfg.kv_heads) % 4) {
+        return false;
+    }
+    const int tiles = static_cast<int>((keys + 31) / 32);
+    const size_t floats = size_t(tiles) * 16 * cfg.kv_width();
+    if (floats > key_tmp.size() || floats > value_tmp.size() ||
+        !attention_fast_enabled() || gemm_target() != GemmTarget::Gfx12) {
+        return false;
+    }
+    const dim3 grid(tiles, static_cast<unsigned>(cfg.kv_heads));
+    auto* k = reinterpret_cast<half8*>(key_tmp.data());
+    auto* v = reinterpret_cast<half8*>(value_tmp.data());
+    expand_global_fragments<<<grid, 256, 0, stream>>>(
+        static_cast<const uint8_t*>(layer.k_packed), static_cast<const uint16_t*>(layer.k_scale),
+        static_cast<const uint16_t*>(layer.k_offset), capacity, static_cast<int>(keys), false, k);
+    expand_global_fragments<<<grid, 256, 0, stream>>>(
+        static_cast<const uint8_t*>(layer.v_packed), static_cast<const uint16_t*>(layer.v_scale),
+        static_cast<const uint16_t*>(layer.v_offset), capacity, static_cast<int>(keys), true, v);
+    const dim3 rows(static_cast<unsigned>(cfg.q_heads / 4), static_cast<unsigned>(count / 16));
+    attend_fragments<<<rows, 256, 0, stream>>>(
+        q, k, v, static_cast<int>(cfg.q_heads), static_cast<int>(cfg.kv_heads),
+        static_cast<int>(keys), static_cast<int>(start), out);
+    return true;
+}
+
 namespace {
 
 // Runs the layer stack for a batch that has already been validated, uploaded and
@@ -3254,6 +3782,10 @@ bool forward_chunk_body(Model& model, Cache& cache, int64_t count, int64_t start
     for (int64_t i = 0; i < cfg.layers; ++i) {
         const LayerWeights& layer = model.layers[static_cast<size_t>(i)];
         const bool global = cfg.global_layer(i);
+        // Intermediate chunks publish no logits. Once the last layer's
+        // cache is complete, only taps or rollback can observe further work.
+        const bool kv_only = count > 1 && i + 1 == cfg.layers && !emit_logits &&
+                             !tap_count && commit == count && !opts.keep_rollback_staging;
 
         {
             launch_rmsnorm_quantize(stream, count, count == 1, model.normed,
@@ -3268,26 +3800,31 @@ bool forward_chunk_body(Model& model, Cache& cache, int64_t count, int64_t start
                                 layer.v_proj.view(), layer.gate_proj.view(), act, model.q,
                                 model.k, model.v, model.gate);
             } else {
-                w4a8_matmul(stream, layer.q_proj.view(), act, count, model.q);
+                if (!kv_only) {
+                    w4a8_matmul(stream, layer.q_proj.view(), act, count, model.q);
+                }
                 w4a8_matmul(stream, layer.k_proj.view(), act, count, model.k);
                 w4a8_matmul(stream, layer.v_proj.view(), act, count, model.v);
-                w4a8_matmul(stream, layer.gate_proj.view(), act, count, model.gate);
+                if (!kv_only) {
+                    w4a8_matmul(stream, layer.gate_proj.view(), act, count, model.gate);
+                }
             }
         }
 
-        const int64_t qk_blocks = count * (cfg.q_heads + cfg.kv_heads);
+        const int64_t q_rows = kv_only ? 0 : count * cfg.q_heads;
+        const int64_t qk_blocks = q_rows + count * cfg.kv_heads;
         qk_rmsnorm_kernel<<<static_cast<unsigned>(qk_blocks), kNormThreads, 0, stream>>>(
-            model.q, model.k, count * cfg.q_heads, count * cfg.kv_heads,
+            model.q, model.k, q_rows, count * cfg.kv_heads,
             static_cast<int>(cfg.head_dim), cfg.rms_norm_eps, cfg.qk_scale, 1.0f);
         if (!global) {
             if (model.position_dev != nullptr) {
                 qk_rope_kernel<true><<<static_cast<unsigned>(qk_blocks), 32, 0, stream>>>(
-                    model.q, model.k, count * cfg.q_heads, count * cfg.kv_heads, cfg.q_heads,
+                    model.q, model.k, q_rows, count * cfg.kv_heads, cfg.q_heads,
                     cfg.kv_heads, static_cast<int>(cfg.head_dim), start_position,
                     model.position_dev, static_cast<float>(cfg.rope_theta));
             } else {
                 qk_rope_kernel<false><<<static_cast<unsigned>(qk_blocks), 32, 0, stream>>>(
-                    model.q, model.k, count * cfg.q_heads, count * cfg.kv_heads, cfg.q_heads,
+                    model.q, model.k, q_rows, count * cfg.kv_heads, cfg.q_heads,
                     cfg.kv_heads, static_cast<int>(cfg.head_dim), start_position, nullptr,
                     static_cast<float>(cfg.rope_theta));
             }
@@ -3321,7 +3858,11 @@ bool forward_chunk_body(Model& model, Cache& cache, int64_t count, int64_t start
             }
         }
         kv_store(stream, cache, i, start_position, count, model.k, model.v, model.position_dev);
-        {
+        if (kv_only) break;
+        const size_t slots = static_cast<size_t>(count * inter);
+        if (!global || count < 128 ||
+            !detail::packed_attention(stream, cache, i, model.q, start_position, count, model.attn,
+                                      {model.ffn, slots}, {model.ffn_up, slots})) {
             attention(stream, cache, i, model.q, start_position, count, model.attn,
                       model.position_dev);
         }

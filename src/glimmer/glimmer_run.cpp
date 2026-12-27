@@ -77,6 +77,7 @@ void usage() {
         "  --tokenize T   print the token ids for T and exit\n"
         "  --detokenize IDS  print the text for comma/space separated ids and exit\n"
         "  --serve HOST:PORT  OpenAI-compatible HTTP server (needs --model)\n"
+        "  --reuse-prefix  reuse plain prompt KV across requests (one trusted client only)\n"
         "  --hcp MODE     uka-hcp v3.3 contracts: off, probe, dispatch, auto\n");
 }
 
@@ -353,6 +354,7 @@ int main(int argc, char** argv) {
     std::string dump_features_dir;
     std::string prompt_batch_file;
     std::string serve_addr;
+    bool reuse_prefix = false;
     std::string hcp_text;
     std::string tokenizer_path;
     uka::reasoning::Options reasoning_options;
@@ -435,6 +437,7 @@ int main(int argc, char** argv) {
         else if (arg == "--tokenize") tokenize_text = value("--tokenize");
         else if (arg == "--detokenize") detokenize_ids = value("--detokenize");
         else if (arg == "--serve") serve_addr = value("--serve");
+        else if (arg == "--reuse-prefix") reuse_prefix = true;
         else if (arg == "--hcp") hcp_text = value("--hcp");
         else if (arg.rfind("--hcp=", 0) == 0) hcp_text = arg.substr(6);
         else if (arg == "--chunk") chunk = std::atoll(value("--chunk"));
@@ -495,6 +498,10 @@ int main(int argc, char** argv) {
     }
     if (cpu && *hcp_mode != nano::hcp::Mode::Off) {
         std::printf("error: --hcp needs the GPU executor (drop --cpu)\n");
+        return 2;
+    }
+    if (reuse_prefix && serve_addr.empty()) {
+        std::printf("error: --reuse-prefix needs --serve\n");
         return 2;
     }
     if (max_new < 0 || chunk <= 0) {
@@ -625,6 +632,7 @@ int main(int argc, char** argv) {
         options.device = device;
         options.max_seq = max_seq > 0 ? max_seq : 32768;
         options.chunk = chunk;
+        options.reuse_prefix = reuse_prefix;
         options.sampling = sampling;
         options.draft_width = draft_width;
         options.adaptive_draft = adaptive;

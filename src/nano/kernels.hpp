@@ -22,6 +22,31 @@ __host__ __device__ BF bf(float x) {
   return (u + 32767 + ((u >> 16) & 1)) >> 16;
 }
 __host__ __device__ float expand(BF x) { return bits(unsigned(x) << 16); }
+
+// A wave owns one BF16 row. Preserve the grouping of eight contiguous
+// products per lane and the order across groups of 256 input channels.
+template <int M, int Cols>
+__device__ __forceinline__ void dense_bf16_accumulate(
+    const BF *weights, const float *input, float (&acc)[M]) {
+  static_assert(Cols % 256 == 0);
+  const int lane = threadIdx.x % 32;
+  // Bound live vector loads for the two-row, 3072-column projection.
+  constexpr int tiles_per_pass = M == 2 && Cols == D ? 4 : Cols / 256;
+#pragma unroll tiles_per_pass
+  for (int tile = 0; tile < Cols / 256; tile++) {
+    int c = tile * 256 + lane * 8;
+    uint4 raw = *reinterpret_cast<const uint4 *>(weights + c);
+    const auto *b = reinterpret_cast<const BF *>(&raw);
+#pragma unroll
+    for (int m = 0; m < M; m++) {
+      auto x = reinterpret_cast<const float4 *>(input + m * Cols + c);
+#pragma unroll
+      for (int i = 0; i < 8; i++)
+        acc[m] = fmaf(expand(b[i]), x[i / 4][i % 4], acc[m]);
+    }
+  }
+}
+
 __device__ float e4(unsigned x) {
   unsigned m = x & 127;
   float v = m < 8 ? m * (1.f / 512) : bits((m << 20) + (120u << 23));

@@ -21,6 +21,9 @@ public:
     bool direct_ok() const { return align_ != 0; }
     size_t align() const { return align_; }
     int fd() const { return fd_; }
+    // Read a contiguous range from an already open buffered shard. The
+    // file position is shared with other readers and is never changed.
+    static bool read_buffered(int fd, void* dst, uint64_t off, size_t n);
     bool read_into(void* dst, uint64_t off, size_t n) const;
     // Same as read_into but splits the range across worker threads.
     bool read_into_mt(void* dst, uint64_t off, size_t n, int threads) const;

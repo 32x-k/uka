@@ -153,6 +153,36 @@ int main(int argc, char** argv) {
           stats.bytes_hashed == 0 && warm_ms < 1000.0,
           "warm persistent identity computation completes in milliseconds");
 
+    // These sizes deliberately schedule in a different order from the
+    // model manifest. The repeated path must contribute its digest twice.
+    std::vector<std::string> shards;
+    uint64_t total_bytes = 0;
+    for (int id : {3, 9, 2, 7}) {
+        auto file = (dir / ("part-" + std::to_string(id))).string();
+        const size_t n = (1u << 20) + id * 103;
+        std::ofstream(file, std::ios::binary) << std::string(n, char(id));
+        total_bytes += n;
+        shards.push_back(file);
+    }
+    shards.push_back(shards.front());
+    const auto multi = checkpoint_identity(shards, "shard-set-v1", cache_options, &stats);
+    check(multi == "15a1acf949f96e39a589aa9dd7077c66c98c8c80a3fe989f38534e0cfd1cc08e" &&
+          stats.files == 5 && stats.cache_misses == 4 && stats.cache_hits == 1 &&
+          stats.bytes_hashed == total_bytes, "concurrent shard reads preserve manifest order");
+    std::swap(shards[1], shards[3]);
+    const auto swapped = checkpoint_identity(shards, "shard-set-v1", cache_options, &stats);
+    check(!swapped.empty() && swapped != multi && stats.cache_hits == shards.size() &&
+          !stats.bytes_hashed, "warm identity still depends on shard order");
+    std::swap(shards[1], shards[3]);
+    std::ofstream(shards[2], std::ios::binary | std::ios::app) << 'z';
+    std::ofstream(shards[3], std::ios::binary | std::ios::app) << 'x';
+    const auto mixed = checkpoint_identity(shards, "shard-set-v1", cache_options, &stats);
+    check(!mixed.empty() && mixed != multi && stats.cache_hits == 3 && stats.cache_misses == 2 &&
+          stats.bytes_hashed == (2u << 20) + 9 * 103 + 2, "mixed hits read only changed shards");
+    shards.push_back((dir / "absent-shard").string());
+    check(checkpoint_identity(shards, "shard-set-v1", cache_options).empty(),
+          "a missing shard invalidates the entire manifest");
+
     const auto a = checkpoint(1);
     const auto b = checkpoint(11);
     CheckpointStore ram(1024, 1);

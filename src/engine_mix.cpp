@@ -53,6 +53,9 @@ bool Runtime::init(PrefillWmma wmma, unsigned max_cols, unsigned hidden, unsigne
         !load(i8_m1_multi_, wmma.int8 ? "mix_i8_g128_gemv_wave32_m1multi_dense" : "mix_i8_g128_gemv_wave32_m1multi") ||
         !load(embed_, "mix_embed") || !load(routed_, "mix_routed_project") ||
         !load(g4_, "mix_i8_g4") || !load(g4_multi_, "mix_i8_g4_multi") ||
+        !load(head_pack_, "mix_head_pack") || !load(head_start_, "mix_head_start") ||
+        !load(head_score_, "mix_head_score") || !load(head_seed_, "mix_head_seed") ||
+        !load(head_refine_, "mix_head_refine") ||
         !load(g4_down_, "mix_i8_g4_down") ||
         !load(g4_tile_, "mix_i8_tile4_g4") || !load(swiglu_, "mix_swiglu_fwht") ||
         !load(swiglu_half_, "mix_swiglu_fwht_half") || !load(reduce_, "mix_routed_reduce")) return false;
@@ -111,6 +114,45 @@ void Runtime::rotate(const float* x, float* y, uint64_t groups, hipStream_t stre
     launch(fwht_, (groups + 3) / 4, 1, stream, x, y, groups);
 }
 
+bool Runtime::index_head(const Projection& head, unsigned vocab, uint64_t available, hipStream_t stream,
+                         std::vector<void*>& allocations, std::string& err) {
+    const auto& m = head.matrix;
+    // Plane offsets are 32-bit dword indices in the kernels.
+    constexpr unsigned words_per_row = 2048 * 3 / 32;
+    if (head.cols != 2048 || vocab < 512 || vocab > head.rows || !m.g4 || m.bits != 8 || m.rotated ||
+        !m.group_scale || vocab > UINT32_MAX / words_per_row || std::getenv("UKA_NO_FUSED_LMHEAD"))
+        return true;
+    // Do not displace KV, TWX or any of the full weights for this optional
+    // index. Check the actual device as well as the original placement plan.
+    const size_t words = size_t(vocab) * words_per_row;
+    const size_t bytes = (words + vocab) * sizeof(uint32_t) + sizeof(GreedyState);
+    size_t free = 0, total = 0;
+    if (bytes + (128ull << 20) > available || hipMemGetInfo(&free, &total) != hipSuccess ||
+        free < bytes + (1ull << 30)) return true;
+    if (!engine_detail::alloc_vram(head_planes_, bytes / sizeof(uint32_t), allocations, err)) return false;
+    head_radius_ = reinterpret_cast<float*>(head_planes_ + words);
+    head_state_ = reinterpret_cast<GreedyState*>(head_radius_ + vocab);
+    if (!engine_detail::exl3_status(hipMemsetAsync(head_state_, 0, sizeof(GreedyState), stream), err)) return false;
+    launch(head_pack_, (vocab + 3) / 4, 1, stream, m.codes, m.group_scale, head_planes_, head_radius_,
+           head_state_, vocab);
+    if (!check(err) || !engine_detail::exl3_status(hipStreamSynchronize(stream), err)) return false;
+    head_ = &m;
+    head_vocab_ = vocab;
+    std::fprintf(stderr, "[uka] MIX1 greedy index: %u rows (%.2f MiB)\n", vocab, bytes / 1048576.0);
+    return true;
+}
+
+bool Runtime::greedy_head(const float* input, float* scores, hipStream_t stream) {
+    if (!head_) return false;
+    const unsigned blocks = (head_vocab_ + 3) / 4;
+    launch(head_start_, 1, 1, stream, input, head_state_);
+    launch(head_score_, blocks, 1, stream, head_planes_, head_->group_scale, input, scores, head_vocab_);
+    launch(head_seed_, head_vocab_ / 512, 1, stream, head_->codes, head_->group_scale, input, scores, head_state_);
+    launch(head_refine_, blocks, 1, stream, head_->codes, head_->group_scale, input, scores, head_radius_,
+           head_state_, head_vocab_);
+    return true;
+}
+
 void Runtime::launch_project(const DenseMatrix& m, const float* input, float* output, unsigned count,
                              unsigned rows, unsigned groups, hipStream_t stream) {
     if (m.g4 && count == 1 && groups == 4 && rows % 8 == 0) {
@@ -120,7 +162,7 @@ void Runtime::launch_project(const DenseMatrix& m, const float* input, float* ou
                m.group_scale, output, rows, groups, count);
     } else if (m.bits == 8) {
         if (count == 1) {
-            if (groups <= 8 && rows >= 1024) {
+            if ((groups <= 8 && rows >= 1024) || (i8_wmma_ && groups == 32 && rows == 2048)) {
                 launch(i8_m1_r2_, (rows + 7) / 8, 1, stream, input, m.codes,
                        m.group_scale, output, rows, groups, count);
             } else if (groups >= 24) {
@@ -298,7 +340,8 @@ void Runtime::moe(const Expert* experts, const float* x, const int32_t* ids, con
                        (rows + height - 1) / height, tiles, stream, experts, groups_, group_count_,
                        rotate_, out, rows, cols / BLOCK_K, top_k, expert_count, down);
             } else {
-                launch(routed_, (rows + 3) / 4, pairs, stream, experts, route_ids,
+                const unsigned height = rows % 16 == 0 && (cols == 512 || cols == 2048) ? 8 : 4;
+                launch(routed_, (rows + height - 1) / height, pairs, stream, experts, route_ids,
                        rotate_, out, rows, cols / BLOCK_K, top_k, expert_count, down);
             }
         };
@@ -483,12 +526,19 @@ PackedMatrix layout_matrix(const MixReader& reader, const MixEntry& e, size_t& s
 }
 
 void pack_matrix(const MixReader& reader, const MixEntry& e, const PackedMatrix& layout,
-                 uint8_t* buffer, unsigned workers = 1, bool g4 = false) {
+                 std::span<uint8_t> buffer, unsigned workers = 1, bool g4 = false) {
     const auto& enc = reader.encoding(e.index);
     const bool i8 = layout.matrix.bits == 8;
+    size_t end = 0;
     for (int i = 0; i < enc.n_planes; ++i) {
         if (!i8 && i == 1) continue;
         auto bytes = reader.plane_span(e.index, i);
+        const size_t offset = layout.offsets[i] - layout.offsets[0];
+        if (offset < end || offset > buffer.size() || bytes.size() > buffer.size() - offset)
+            throw MixError("invalid MIX1 matrix extent");
+        std::fill(buffer.begin() + end, buffer.begin() + offset, 0);
+        auto dst = buffer.subspan(offset, bytes.size());
+        end = offset + bytes.size();
         if (i == (i8 ? 1 : 2) || i == 3) {
             const bool grouped = DType(enc.planes[i].dtype) == DType::bf16;
             const size_t stride = grouped ? sizeof(uint16_t) : sizeof(float);
@@ -506,14 +556,14 @@ void pack_matrix(const MixReader& reader, const MixEntry& e, const PackedMatrix&
             }
         }
         if (g4 && i == 0) {
-            repack_i8_g4(bytes, {buffer + layout.offsets[i], bytes.size()});
+            repack_i8_g4(bytes, dst);
         } else if (!i8 && i == 0) {
-            auto tile = repack_mad1_to_iqr_tile(bytes, e.rows, e.cols, layout.matrix.bits, workers);
-            std::memcpy(buffer + layout.offsets[i], tile.bytes().data(), tile.bytes().size());
+            repack_mad1_into(bytes, e.rows, e.cols, layout.matrix.bits, dst, workers);
         } else {
-            std::memcpy(buffer + layout.offsets[i], bytes.data(), bytes.size());
+            std::memcpy(dst.data(), bytes.data(), bytes.size());
         }
     }
+    std::fill(buffer.begin() + end, buffer.end(), 0);
 }
 
 Matrix device_matrix(const MixReader& reader, const MixEntry& e, const PackedMatrix& layout,
@@ -810,7 +860,7 @@ bool UkaEngine::upload_mix_tensor(const std::string& name, DeviceTensor& dst, st
         const bool g4 = layout.matrix.bits == 8 && e->cols % 512 == 0 &&
             (head || (!prefill_wmma_.int8 && (name.ends_with("attn_qkv.weight") ||
                 name.ends_with("attn_gate.weight") || name.ends_with("ffn_down_shexp.weight"))));
-        pack_matrix(reader, *e, layout, packed.data(), 8, g4);
+        pack_matrix(reader, *e, layout, packed, 8, g4);
         // Only the tiled MAD1 layout is a legal IQR view; group i8 keeps its
         // own row layout and is not claimed by the contract.
         if (!g4 && layout.matrix.bits != 8 && std::string_view(enc.scheme) == "mix.mad1")
@@ -830,7 +880,8 @@ bool UkaEngine::upload_mix_tensor(const std::string& name, DeviceTensor& dst, st
     }
 }
 
-bool UkaEngine::upload_mix_experts(int layer, std::string& err) {
+bool UkaEngine::upload_mix_experts(int layer, std::span<uint8_t*, 2> buffers, std::span<hipEvent_t, 2> events,
+                                   size_t capacity, std::string& err) {
     try {
         const auto& reader = *mix_->reader;
         const auto& c = model_.config();
@@ -853,29 +904,60 @@ bool UkaEngine::upload_mix_experts(int layer, std::string& err) {
             hcp_proofs_.push_back({int64_t(entries[i]->rows), int64_t(entries[i]->cols),
                                    int(layouts[i].matrix.bits),
                                    uint64_t(reader.plane_span(entries[i]->index, 0).size()), 0});
-        std::vector<uint8_t> packed(bytes);
-        std::array<std::exception_ptr, 8> failures{};
-        std::atomic<size_t> next{0};
-        {
-            std::vector<std::jthread> threads;
-            for (size_t worker = 0; worker < failures.size(); ++worker) {
-                threads.emplace_back([&, worker] {
-                    try {
-                        for (size_t i = next++; i < count; i = next++)
-                            pack_matrix(reader, *entries[i], layouts[i], packed.data());
-                    } catch (...) {
-                        failures[worker] = std::current_exception();
-                    }
-                });
+        auto offset = [&](size_t i) { return i < count ? layouts[i].offsets[0] : bytes; };
+        auto pack = [&](size_t begin, size_t end, uint8_t* dst) {
+            std::array<std::exception_ptr, 8> failures{};
+            std::atomic<size_t> next{begin};
+            {
+                std::vector<std::jthread> threads;
+                for (size_t worker = 0; worker < std::min(end - begin, failures.size()); ++worker) {
+                    threads.emplace_back([&, worker] {
+                        try {
+                            for (size_t i = next++; i < end; i = next++) {
+                                auto* matrix = dst + (offset(i) - offset(begin));
+                                pack_matrix(reader, *entries[i], layouts[i], {matrix, offset(i + 1) - offset(i)});
+                            }
+                        } catch (...) {
+                            failures[worker] = std::current_exception();
+                        }
+                    });
+                }
             }
+            for (const auto& failure : failures) if (failure) std::rethrow_exception(failure);
+        };
+        // Reuse the loader's pinned buffers. A transfer owns its buffer
+        // until the recorded event completes. Keep whole matrices together
+        // so each worker writes its final IQR layout directly into staging.
+        bool staged = buffers[0] && buffers[1];
+        for (size_t i = 0; staged && i < count; ++i)
+            staged = offset(i + 1) - offset(i) <= capacity;
+        uint8_t* dev = nullptr;
+        if (!alloc_vram(dev, bytes, vram_allocs_, err)) return false;
+        if (staged) {
+            auto stream = rt_.primary_xfer_stream();
+            bool used[2]{};
+            int slot = 0;
+            for (size_t begin = 0; begin < count; slot ^= 1) {
+                size_t end = begin + 1;
+                while (end < count && offset(end + 1) - offset(begin) <= capacity) ++end;
+                if (used[slot] && !exl3_status(hipEventSynchronize(events[slot]), err)) return false;
+                pack(begin, end, buffers[slot]);
+                if (!exl3_status(hipMemcpyAsync(dev + offset(begin), buffers[slot], offset(end) - offset(begin),
+                                                hipMemcpyHostToDevice, stream), err) ||
+                    !exl3_status(hipEventRecord(events[slot], stream), err)) return false;
+                used[slot] = true;
+                begin = end;
+            }
+            if (!exl3_status(hipStreamSynchronize(stream), err)) return false;
+        } else {
+            std::vector<uint8_t> packed(bytes);
+            pack(0, count, packed.data());
+            if (!exl3_status(hipMemcpy(dev, packed.data(), bytes, hipMemcpyHostToDevice), err)) return false;
         }
-        for (const auto& failure : failures) if (failure) std::rethrow_exception(failure);
-        void* dev = nullptr;
-        if (!upload_bytes(packed.data(), packed.size(), dev, vram_allocs_, err)) return false;
         std::vector<Expert> descriptors(c.expert_count);
         for (size_t i = 0; i < count; ++i) {
             auto& matrix = i % 2 ? descriptors[i / 2].down : descriptors[i / 2].gate_up;
-            matrix = device_matrix(reader, *entries[i], layouts[i], static_cast<const uint8_t*>(dev));
+            matrix = device_matrix(reader, *entries[i], layouts[i], dev);
         }
         void* table = nullptr;
         if (!upload_bytes(descriptors.data(), descriptors.size() * sizeof(Expert), table, vram_allocs_, err))

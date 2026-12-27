@@ -429,6 +429,30 @@ bool test_mix_prefill_tiles() {
         !cmp_dev("MIX1 packed state", a, b, size) || !cmp_dev("MIX1 packed output", x, y, count))
         return false;
 
+    if (!std::getenv("UKA_NO_GDN_WY")) {
+        // Flash-Next shares each Q/K head across three value heads.
+        // Compare the packed sweep to the explicit expansion it replaces.
+        constexpr int q = 2, v = 3 * q, cols = (2 * q + v) * S;
+        constexpr int channels = v * S, n = T * channels, bank = channels * S;
+        Dev<float> input(values(T * cols, -.15f, .15f)), expanded(3 * n);
+        Dev<float> gate(values(T * v, -.1f, 0)), rates(values(T * v, 0, 1));
+        Dev<float> act(values(n, -1, 1)), work(T * cols);
+        auto seed = values(bank, -.1f, .1f);
+        Dev<float> ref(seed), state(seed), baseline(n), result(n);
+        launch_exl3_expand_qk_batch(input.p, expanded.p, q, v, S, T, cols, 3 * channels, nullptr);
+        HIP_CHECK(hipMemcpy2DAsync(expanded.p + 2 * channels, 3 * channels * sizeof(float),
+                                   input.p + 2 * q * S, cols * sizeof(float),
+                                   channels * sizeof(float), T, hipMemcpyDeviceToDevice, nullptr));
+        kernels::launch_gdn_chunk_step_out_norm(ref.p, ref.p, expanded.p, gate.p, rates.p, act.p,
+                                                norm.p, baseline.p, T, 3 * channels, v, v, S, kEps, nullptr);
+        if (!kernels::launch_mix_gdn_wy(state.p, input.p, gate.p, rates.p, act.p, norm.p, result.p,
+                                        work.p, T, cols, q, v, kEps, nullptr, expanded.p) ||
+            !cmp_dev("EXL3 packed state", ref, state, bank) ||
+            !cmp_dev("EXL3 packed output", baseline, result, n))
+            return false;
+    }
+
+
     {
         constexpr int hidden = 2048, heads = 32, cols = 8192;
         const int n = T * heads;

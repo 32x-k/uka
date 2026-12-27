@@ -736,6 +736,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
                      const std::string& native_head_path, const std::string& ple_path, const std::string& twx_path, uint64_t mtp_weight_bytes) {
     unload();
     const bool mix_model = std::filesystem::path(model_dir).extension() == ".mix";
+    uint64_t mix_head_available = 0;
     if (!mix_model && !ple_path.empty()) {
         err = "--ple requires a MIX1 model";
         return false;
@@ -818,6 +819,7 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
                                               kMixPrefillStagedContext);
         }
         const auto plan = place_mix(v, budget, helper, kv, twx);
+        if (budget > plan.primary) mix_head_available = budget - plan.primary;
         kv_offload_ = plan.kv;
         twx_helper_ = plan.twx;
         const double g = kVramGiB;
@@ -996,17 +998,31 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
                 ple_dr.read_into_mt(const_cast<uint8_t*>(ple_table_host_),
                                     ple_t->data_offset, ple_t->nbytes, nt);
             if (!copied) {
+                // GGUF mappings are MADV_RANDOM for sparse tensor lookups.
+                // A resident EXL3 PLE copy consumes the whole range. Read
+                // large consecutive chunks from the original open shard.
+                const int fd = exl3_ ? model_.shards().at(ple_t->shard_idx).fd : -1;
+                std::atomic<bool> failed{false};
                 const size_t slice = (ple_t->nbytes + size_t(nt) - 1) / size_t(nt);
                 std::vector<std::thread> ple_workers;
                 ple_workers.reserve(nt);
                 for (int i = 0; i < nt; ++i) {
                     const size_t off = size_t(i) * slice;
+                    if (off >= ple_t->nbytes) break;
                     const size_t len = std::min(slice, ple_t->nbytes - off);
-                    if (len) ple_workers.emplace_back([this, ple_t, off, len] {
-                        std::memcpy(const_cast<uint8_t*>(ple_table_host_) + off, ple_t->ptr + off, len);
+                    ple_workers.emplace_back([this, ple_t, off, len, fd, &failed] {
+                        auto* dst = const_cast<uint8_t*>(ple_table_host_) + off;
+                        if (fd < 0)
+                            std::memcpy(dst, ple_t->ptr + off, len);
+                        else if (!DirectReader::read_buffered(fd, dst, ple_t->data_offset + off, len))
+                            failed.store(true, std::memory_order_relaxed);
                     });
                 }
                 for (auto& w : ple_workers) w.join();
+                if (failed.load(std::memory_order_relaxed)) {
+                    err = "Could not read the complete PLE table from the GGUF shard";
+                    return false;
+                }
             }
             // Release the page-cache pages the copy just faulted in.
             ::madvise(const_cast<uint8_t*>(ple_t->ptr), ple_t->nbytes, MADV_DONTNEED);
@@ -1184,7 +1200,8 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
 
     // Compute max per-layer hot expert staged size for double-buffered pinned host staging
     auto align256 = [](size_t v) -> size_t { return (v + 255ULL) & ~255ULL; };
-    size_t max_stage_bytes = 0;
+    // MIX1 packs bounded runs of complete expert matrices.
+    size_t max_stage_bytes = mix_ ? size_t(64) << 20 : 0;
     for (int l = 0; l < n_layers; ++l) {
         const int nh = layer_n_hot[l];
         if (mix_ || exl3_ || nh <= 0) continue;
@@ -1448,7 +1465,11 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
         }
 
         if (mix_) {
-            if (!upload_mix_experts(l, err)) return false;
+            if (!upload_mix_experts(l, stage_buf, ev_stage, max_stage_bytes, err)) {
+                hipStreamSynchronize(rt_.primary_xfer_stream());
+                cleanup_load_tmp();
+                return false;
+            }
             continue;
         }
         if (exl3_) {
@@ -1957,6 +1978,10 @@ bool UkaEngine::load(const std::string& model_dir, int max_seq, int hot_experts_
     // Single-Sequence Checkpoint Cache RAM budgets (0 MiB or 0 slots disables saves)
     configure_prefix_checkpoint_store_from_env();
     if (!init_kvoffload_runtime(err)) return false;
+    if (mix_ && w_output_.type == TensorType::MIX1 && mix_head_available &&
+        !mix_->index_head(*static_cast<const mix::Runtime::Projection*>(w_output_.ptr), tok_.vocab_size(),
+                          mix_head_available, rt_.primary_stream(), vram_allocs_, err))
+        return false;
     lt.mark("reserve");
     reset_state();
     lt.mark("reset_state");

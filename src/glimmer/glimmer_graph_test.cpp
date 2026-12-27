@@ -6,6 +6,7 @@
 // executor is compared against this oracle by uka-glimmer-gpu-test.
 
 #include "uka/glimmer_graph.hpp"
+#include "glimmer_prefix.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -83,6 +84,44 @@ void test_config() {
     bad = mini;
     bad.post_norm_eps = 0.0f;
     check(!bad.validate(error), "eps must be positive");
+}
+
+void test_server_prefix() {
+    GlimmerConfig cfg;
+    cfg.sliding_window = 4;
+    cfg.slack_rows = 3;
+    cfg.vocab = 2;
+    const std::vector<int32_t> input{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    const auto short_prompt = std::span(input).first(8);
+    GlimmerPrefix prefix;
+    prefix.logits = {1.5f, -0.25f};
+    auto take = [&](std::span<const int32_t> prompt) { return prefix.take(prompt, 3, cfg); };
+    check(take(input) == 0, "cold cache");
+    prefix.remember(short_prompt, 10);
+    check(take(input) == 6, "oldest needed slot still present, partial chunk recomputed");
+    check(take(input) == 0, "a failed request cannot republish its predecessor");
+    prefix.remember(short_prompt, 11);
+    check(take(input) == 0, "one overwritten slot requires a full prefill");
+    prefix.remember(input, 15);
+    check(take(input) == 12 && prefix.logits[0] == 1.5f, "repeat reuses raw prompt logits");
+    prefix.remember(input, 12);
+    auto changed = input;
+    ++changed.back();
+    check(take(changed) == 0, "shorter decode cannot resurrect overwritten keys");
+    prefix.remember(input, 12);
+    check(take(changed) == 9, "changed last token invalidates the entire last chunk");
+    prefix.remember(input, 12);
+    ++changed[2];
+    check(take(changed) == 0, "changed first chunk misses");
+    prefix.remember(input, 12);
+    check(take(std::span(input).first(9)) == 0, "shorter exact prefix needs its last chunk");
+    prefix.remember(short_prompt, 8);
+    check(take(std::span(input).first(6)) == 0, "rewind before first ring wrap is unsafe");
+    prefix.remember(std::span(input).first(7), 7);
+    check(take(std::span(input).first(6)) == 3, "short aligned prompt recomputes logits");
+    prefix.remember(short_prompt, 8);
+    prefix.clear();
+    check(take(short_prompt) == 0, "speculative use invalidates a plain key");
 }
 
 void test_weights() {
@@ -314,6 +353,7 @@ void test_norm_and_rope() {
 
 int main() {
     test_config();
+    test_server_prefix();
     test_weights();
     test_forward_shapes();
     test_incremental_matches_batch();

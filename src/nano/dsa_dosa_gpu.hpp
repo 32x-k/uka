@@ -2,6 +2,7 @@
 #include "dsa_dosa.hpp"
 #include "dsa_exec.hpp"
 #include "dsa_stream.hpp"
+#include "uka/rdna_wave.hpp"
 
 namespace nano::dsa::dosa {
 struct Expanded {
@@ -73,44 +74,134 @@ __global__ void unpack_queries(const Query8 *queries, Expanded *out) {
                   e4(q.codes[lane + 64]), e4(q.codes[lane + 96]));
 }
 
+// Block8 uses the last two E4M3 codes as finite +/-480, including
+// checkpoints or tests with values beyond the encoder's saturation.
+__device__ __forceinline__ float4 decode_four(const byte *src) {
+#if defined(__gfx1201__)
+  unsigned bits;
+  __builtin_memcpy(&bits, src, sizeof(bits));
+  auto lo = __builtin_amdgcn_cvt_pk_f32_fp8(bits << 16, true);
+  auto hi = __builtin_amdgcn_cvt_pk_f32_fp8(bits, true);
+  float4 v{lo[0], lo[1], hi[0], hi[1]};
+  if (__builtin_expect(((bits & 0x7f7f7f7fu) + 0x01010101u) & 0x80808080u, 0)) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      unsigned c = byte(bits >> (8 * i));
+      if ((c & 127) == 127)
+        v[i] = c & 128 ? -480.f : 480.f;
+    }
+  }
+  return v;
+#else
+  return make_float4(e4(src[0]), e4(src[1]), e4(src[2]), e4(src[3]));
+#endif
+}
+
 // Eight physical lanes emulate a wave per key. Reuse the decoded key
 // across queries, but never share scores, head activations or cutoffs.
-template <class Key>
+template <int Keys = 1, bool ExactFma = false, int Packed = 0, class Key>
 __global__ void rank_tile(const Query8 *queries, const Expanded *expanded,
                           const Key *cache, float *scores, int stride, int n,
                           int rows) {
-  int j = blockIdx.x * 16 + threadIdx.x / 8, lane = threadIdx.x % 8;
-  int first = blockIdx.y * 16, end = min(first + 16, rows);
-  if (j >= n + end - 1)
+  int j = blockIdx.x * (16 * Keys) + threadIdx.x / 8, lane = threadIdx.x % 8;
+  static_assert(!Packed || (ExactFma && (Packed == 1 || Packed == 2)));
+  int first = Packed ? 0 : blockIdx.y * 16;
+  int end = Packed ? Packed : min(first + 16, rows), len = n + end - 1;
+  if (j >= len)
     return;
-  const auto &k = cache[j].key;
-  float4 v[4];
+  float4 v[Keys][4];
+  float scale[Keys];
 #pragma unroll
-  for (int t = 0; t < 4; ++t) {
-    auto b = k.codes + lane + 8 * t;
-    v[t] = make_float4(e4(b[0]), e4(b[32]), e4(b[64]), e4(b[96]));
+  for (int r = 0; r < Keys; r++) {
+    const auto &k = cache[min(j + 16 * r, len - 1)].key;
+    scale[r] = k.scale;
+#pragma unroll
+    for (int t = 0; t < 4; t++) {
+      if constexpr (Packed) {
+        float4 f = decode_four(k.codes + 32 * t + 4 * lane);
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+          v[r][i][t] = f[i];
+      } else {
+        auto b = k.codes + lane + 8 * t;
+        v[r][t] = make_float4(e4(b[0]), e4(b[32]), e4(b[64]), e4(b[96]));
+      }
+    }
   }
 #pragma unroll 1
-  for (int m = first; m < end; ++m) {
-    float s = 0;
+  for (int m = first; m < end; m++) {
+    float s[Keys]{};
 #pragma unroll
-    for (int h = 0; h < ih; ++h) {
-      float a[4];
+    for (int h = 0; h < ih; h++) {
+      float a[Keys][4];
 #pragma unroll
-      for (int t = 0; t < 4; ++t) {
-        auto x = expanded[m].head[h][lane + 8 * t];
-        a[t] = x.x * v[t].x + x.y * v[t].y + x.z * v[t].z + x.w * v[t].w;
+      for (int t = 0; t < 4; t++) {
+        auto x = expanded[m].head[h][Packed ? lane * 4 + t : lane + 8 * t];
+#pragma unroll
+        for (int r = 0; r < Keys; r++) {
+          auto y = v[r][t];
+          if constexpr (ExactFma) {
+            // Before scaling, an E4M3 product needs at most eight
+            // significand bits. Each product is exact in FP32, so this
+            // only removes redundant rounding of the multiplication.
+            float p = x.x * y.x;
+            p = fmaf(x.y, y.y, p);
+            p = fmaf(x.z, y.z, p);
+            a[r][t] = fmaf(x.w, y.w, p);
+          } else
+            a[r][t] = x.x * y.x + x.y * y.y + x.z * y.z + x.w * y.w;
+        }
       }
-      float d = fold(a);
 #pragma unroll
-      for (int step = 4; step; step /= 2)
-        d += __shfl_down(d, step, 8);
-      const auto &q = queries[m];
-      s += q.mix[h] * fmaxf(0.f, d * q.heads[h].scale * k.scale);
+      for (int r = 0; r < Keys; r++) {
+        // With adjacent components each lane owns four consecutive
+        // original lanes. Finish strides 16, 8 and 4 across the group
+        // before folding strides 2 and 1 inside its first lane.
+        if constexpr (Packed) {
+#pragma unroll
+          for (int i = 0; i < 4; ++i)
+            a[r][i] = uka::rdna::sum8_lane0(a[r][i]);
+        }
+        float d = fold(a[r]);
+        if constexpr (ExactFma && !Packed)
+          d = uka::rdna::sum8_lane0(d);
+        else if constexpr (!ExactFma) {
+#pragma unroll
+          for (int step = 4; step; step /= 2)
+            d += __shfl_down(d, step, 8);
+        }
+        const auto &q = queries[m];
+        s[r] += q.mix[h] * fmaxf(0.f, d * q.heads[h].scale * scale[r]);
+      }
     }
-    if (!lane && j < n + m)
-      scores[m * stride + j] = s;
+#pragma unroll
+    for (int r = 0; r < Keys; r++)
+      if (!lane && j + 16 * r < n + m)
+        scores[m * stride + j + 16 * r] = s[r];
   }
+}
+
+// Long rows have enough keys to fill the device even in a single-row
+// decode. Full query batches also share the query loads between two keys.
+template <class Key>
+inline void rank_long(const Query8 *q, const Key *cache, float *scores,
+                      int stride, int n, int rows, void *work,
+                      hipStream_t st = nullptr) {
+  int len = n + rows - 1;
+  auto *expanded = static_cast<Expanded *>(work);
+  unpack_queries<<<rows, idim, 0, st>>>(q, expanded);
+  if (rows == 1 && n >= 8192)
+    rank_tile<2, true, 1><<<(len + 31) / 32, 128, 0, st>>>(
+        q, expanded, cache, scores, stride, n, rows);
+  else if (rows == 2 && n >= 8192)
+    rank_tile<2, true, 2><<<(len + 31) / 32, 128, 0, st>>>(
+        q, expanded, cache, scores, stride, n, rows);
+  else if (rows >= 16)
+    rank_tile<2, true><<<dim3((len + 31) / 32, (rows + 15) / 16), 128, 0, st>>>(
+        q, expanded, cache, scores, stride, n, rows);
+  else
+    rank_tile<1, true><<<(len + 15) / 16, 128, 0, st>>>(
+        q, expanded, cache, scores, stride, n, rows);
 }
 
 template <class Key>

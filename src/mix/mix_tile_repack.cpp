@@ -5,6 +5,10 @@
 #include "common.hpp"
 
 #include <algorithm>
+#include <functional>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
 #include <new>
 #include <thread>
 
@@ -27,6 +31,71 @@ constexpr size_t columns_per_lane = BLOCK_K / IQR_LANES;
 using detail::code_at;
 using detail::le;
 using detail::require;
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+// Transpose fields of size Shift between two sets of 24-bit words.
+// Each pair first trades alternating 6-bit codes, then each set of
+// four trades 12-bit pairs. No field crosses into a different lane.
+template <unsigned Shift>
+__attribute__((target("avx512f"))) inline void exchange_fields(__m512i& a, __m512i& b) {
+    const auto low = _mm512_set1_epi32(Shift == 6 ? 0x03f03f : 0xfff);
+    const auto diff = _mm512_and_si512(low, _mm512_xor_si512(b, _mm512_srli_epi32(a, Shift)));
+    a = _mm512_xor_si512(a, _mm512_slli_epi32(diff, Shift));
+    b = _mm512_xor_si512(b, diff);
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vbmi"))) void pack_six_rows(const uint8_t* src, uint8_t* dst,
+                                                                          size_t stride, size_t blocks) {
+    // Each half of a 128-column K block has exactly 48 input bytes per row.
+    // Zero the other bytes so index 48 supplies a padding byte even at EOF.
+    // 16 lanes of four columns, interleaved in the order needed by
+    // the final lane-local 4x4 dword transposes.
+    static constexpr auto shuffle = [] {
+        std::array<uint8_t, 64> v{};
+        for (unsigned j = 0; j < 16; ++j) {
+            const unsigned lane = (j % 4) * 4 + j / 4;
+            for (unsigned b = 0; b < 4; ++b)
+                v[4 * j + b] = b == 3 ? 48 : lane * 3 + b;
+        }
+        return v;
+    }();
+    const auto perm = _mm512_loadu_si512(shuffle.data());
+    for (size_t block = 0; block < blocks; ++block)
+        for (unsigned half = 0; half < 2; ++half) {
+            __m512i row[16], word[12];
+            for (unsigned i = 0; i < 16; ++i) {
+                const auto* q = src + (15 - i) * stride + block * 96 + half * 48;
+                auto v = _mm512_maskz_loadu_epi8((1ull << 48) - 1, q);
+                row[i] = _mm512_permutexvar_epi8(perm, v);
+            }
+            for (unsigned i = 0; i < 16; i += 4) {
+                exchange_fields<6>(row[i], row[i + 1]);
+                exchange_fields<6>(row[i + 2], row[i + 3]);
+                exchange_fields<12>(row[i], row[i + 2]);
+                exchange_fields<12>(row[i + 1], row[i + 3]);
+            }
+            // A column has four 24-bit runs, packed into three dwords.
+            for (unsigned i = 0; i < 4; ++i) {
+                word[3 * i] = _mm512_or_si512(row[i], _mm512_slli_epi32(row[4 + i], 24));
+                word[3 * i + 1] =
+                    _mm512_or_si512(_mm512_srli_epi32(row[4 + i], 8), _mm512_slli_epi32(row[8 + i], 16));
+                word[3 * i + 2] =
+                    _mm512_or_si512(_mm512_srli_epi32(row[8 + i], 16), _mm512_slli_epi32(row[12 + i], 8));
+            }
+            for (unsigned i = 0; i < 12; i += 4) {
+                auto* p = dst + block * 1536 + (i / 4) * 512 + half * 256;
+                auto a = _mm512_unpacklo_epi32(word[i], word[i + 2]);
+                auto b = _mm512_unpacklo_epi32(word[i + 1], word[i + 3]);
+                auto c = _mm512_unpackhi_epi32(word[i], word[i + 2]);
+                auto e = _mm512_unpackhi_epi32(word[i + 1], word[i + 3]);
+                _mm512_storeu_si512(p, _mm512_unpacklo_epi32(a, b));
+                _mm512_storeu_si512(p + 64, _mm512_unpackhi_epi32(a, b));
+                _mm512_storeu_si512(p + 128, _mm512_unpacklo_epi32(c, e));
+                _mm512_storeu_si512(p + 192, _mm512_unpackhi_epi32(c, e));
+            }
+        }
+}
+#endif
 
 // Coalesced lanes contain their four columns in order, with rows in reverse
 // order inside each column. Each lane owns exactly 2*bits dwords.
@@ -56,16 +125,41 @@ IqrTile repack_mad1_to_iqr_tile(Bytes codes, size_t rows, size_t cols, unsigned 
     const size_t bytes = tile_bytes(rows, cols, bits);
     require(codes.size() == bytes, "packed codes have incorrect length");
     require(workers > 0, "repack worker count must be positive");
-    const size_t rt_count = rows / IQR_TILE_ROWS, kb_count = cols / BLOCK_K;
-    const size_t stride = bytes / rows, unit_bytes = IQR_TILE_ALIGNMENT * bits;
-
     IqrTile output;
     output.data_.reset(static_cast<uint8_t*>(::operator new[](bytes, std::align_val_t{IQR_TILE_ALIGNMENT})));
     output.size_ = bytes;
+    repack_mad1_into(codes, rows, cols, bits, {output.data_.get(), bytes}, workers);
+    return output;
+}
+
+void repack_mad1_into(Bytes codes, size_t rows, size_t cols, unsigned bits,
+                      std::span<uint8_t> dst, unsigned workers) {
+    const size_t bytes = tile_bytes(rows, cols, bits);
+    require(codes.size() == bytes, "packed codes have incorrect length");
+    require(dst.size() == bytes, "IQR destination has incorrect length");
+    require(workers > 0, "repack worker count must be positive");
+    const std::less_equal<const uint8_t*> before;
+    require(before(codes.data() + bytes, dst.data()) || before(dst.data() + bytes, codes.data()),
+            "IQR destination overlaps input");
+    const size_t rt_count = rows / IQR_TILE_ROWS, kb_count = cols / BLOCK_K;
+    const size_t stride = bytes / rows, unit_bytes = IQR_TILE_ALIGNMENT * bits;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    const bool vector_six = bits == 6 && __builtin_cpu_supports("avx512vbmi") &&
+                            __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512f");
+#endif
     const auto repack_rows = [&](size_t begin, size_t end) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (vector_six) {
+            for (size_t rt = begin; rt < end; ++rt) {
+                const size_t offset = rt * IQR_TILE_ROWS * stride;
+                pack_six_rows(codes.data() + offset, dst.data() + offset, stride, kb_count);
+            }
+            return;
+        }
+#endif
         for (size_t rt = begin; rt < end; ++rt) {
             for (size_t kb = 0; kb < kb_count; ++kb) {
-                auto* unit = output.data_.get() + (rt * kb_count + kb) * unit_bytes;
+                auto* unit = dst.data() + (rt * kb_count + kb) * unit_bytes;
                 const auto* tile_input = codes.data() + rt * IQR_TILE_ROWS * stride + kb * (BLOCK_K / 8) * bits;
                 for (size_t lane = 0; lane < IQR_LANES; ++lane) {
                     std::array<uint32_t, 14> words{};
@@ -101,7 +195,6 @@ IqrTile repack_mad1_to_iqr_tile(Bytes codes, size_t rows, size_t cols, unsigned 
         }
         repack_rows(0, first_end);
     }
-    return output;
 }
 
 std::vector<uint8_t> unrepack_iqr_tile_to_mad1(Bytes tile, size_t rows, size_t cols, unsigned bits) {

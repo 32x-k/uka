@@ -266,6 +266,22 @@ public:
                       w.columns.empty() ? nullptr : reinterpret_cast<const float*>(columns.va()),
                       w.bits, unsigned(w.run / IQR_TILE_ROWS), (1u << w.state) - 1, 1};
         auto experts = upload(device, bytes_of(std::vector<Expert>{{matrix, matrix}}));
+        if (w.bits == 6 && w.state == 12 && matrix.row_scale && !matrix.col_scale) {
+            using Project = uka::backend::StaticKernelSpec<const Expert*, const int32_t*, const float*, float*,
+                                                           unsigned, unsigned, unsigned, unsigned, bool>;
+            // Include both one-hot windows and a full reduction across K.
+            constexpr unsigned pairs = 5;
+            auto ids = upload(device, bytes_of(std::vector<int32_t>(pairs, 0)));
+            std::vector<float> got(pairs * w.rows, std::numeric_limits<float>::quiet_NaN());
+            auto y = upload(device, bytes_of(got));
+            const Project::packet_type args(reinterpret_cast<const Expert*>(experts.va()),
+                reinterpret_cast<const int32_t*>(ids.va()), reinterpret_cast<const float*>(x),
+                reinterpret_cast<float*>(y.va()), w.rows, w.cols / BLOCK_K, 1u, 1u, false);
+            device.launch(device.kernel("mix_routed_project"), args.bytes(), {ceil_div(w.rows, 8), pairs, 1});
+            device.sync();
+            y.read(got);
+            exact(got, singles.first(got.size()), "6-bit routed projection");
+        }
         auto verify = [&]<class Group>(bool fast) {
             using Project = uka::backend::StaticKernelSpec<const Expert*, const Group*,
                 const unsigned*, const float*, float*, unsigned, unsigned, unsigned, unsigned, bool>;
@@ -325,6 +341,27 @@ public:
             device.sync();
             output.read(result);
             exact(result, expected, fast ? "group WMMA" : "group exact");
+            if (fast && w.bits == 6 && w.state == 12 && matrix.row_scale && !matrix.col_scale) {
+                // Adding a column scale of one forces generic staging
+                // without changing a weight. Exercise all K positions.
+                std::vector<_Float16> dense(size_t(batch) * w.cols);
+                for (size_t i = 0; i < dense.size(); ++i)
+                    dense[i] = float(int(i * 73 % 127) - 63) / 128.0f;
+                input.write(bytes_of(dense));
+                launch();
+                device.sync();
+                output.read(result);
+                auto ones = upload(device, bytes_of(std::vector<float>(w.groups(), 1.0f)));
+                Matrix generic = matrix;
+                generic.col_scale = reinterpret_cast<const float*>(ones.va());
+                experts.write(bytes_of(std::vector<Expert>{{generic, generic}}));
+                std::ranges::fill(expected, std::numeric_limits<float>::quiet_NaN());
+                output.write(bytes_of(expected));
+                launch();
+                device.sync();
+                output.read(expected);
+                exact(result, expected, "four adjacent MAD1 states");
+            }
         };
         verify.template operator()<RoutedGroup>(false);
         verify.template operator()<WmmaGroup>(true);
@@ -627,6 +664,114 @@ void verify_decode_fusions(Device& device) {
 }
 
 template<class Device>
+void verify_greedy_head(Device& device) {
+    // The last five rows have no seed and the last block has three inactive
+    // waves. The tail must still retain both a unique winner and a tie.
+    constexpr unsigned rows = 517, k = 2048, blocks = (rows + 3) / 4;
+    std::vector<uint8_t> w(rows * k), packed(w.size());
+    for (unsigned i = 0; i < w.size(); ++i) w[i] = uint8_t(scramble(i));
+    std::fill_n(w.begin() + 7 * k, k, 127);
+    std::fill_n(w.end() - k, k, 127);
+    std::fill_n(w.begin() + 40 * k, k, 128);
+    repack_i8_g4(w, packed);
+    auto codes = upload(device, packed);
+    auto planes = device.allocate(rows * k * 3 / 8);
+    auto radii = device.allocate(rows * sizeof(float));
+    auto state = upload(device, bytes_of(std::vector<GreedyState>(1)));
+    auto* q = reinterpret_cast<const int8_t*>(codes.va());
+    auto* hi = reinterpret_cast<uint32_t*>(planes.va());
+    auto* radius = reinterpret_cast<float*>(radii.va());
+    auto* control = reinterpret_cast<GreedyState*>(state.va());
+    auto run = [&]<class... Args>(const char* name, unsigned count, Args... args) {
+        using Spec = uka::backend::StaticKernelSpec<Args...>;
+        const typename Spec::packet_type params(args...);
+        device.launch(device.kernel(name), params.bytes(), {count, 1, 1});
+    };
+    for (int mode = 0; mode < 5; ++mode) {
+        auto a = activations(k);
+        for (auto& v : a) v = mode == 2 ? 0.0f : std::abs(v) + 0.125f;
+        if (mode == 3) a[5] = 0x1p65f;
+        std::vector<uint16_t> scales(rows * 16, 0x3c00);
+        if (mode == 1) scales[7 * 16] = 0x3b00;
+        if (mode == 4) scales[40 * 16] = 0x5000;
+        auto sw = upload(device, bytes_of(scales)), input = upload(device, bytes_of(a));
+        auto* s = reinterpret_cast<const uint16_t*>(sw.va());
+        auto* x = reinterpret_cast<const float*>(input.va());
+        constexpr float sentinel = 0x1.3p30f;
+        std::vector<float> full(rows + 3, sentinel), got(rows + 3, sentinel);
+        auto ref = upload(device, bytes_of(full)), result = upload(device, bytes_of(got));
+        auto* y = reinterpret_cast<float*>(result.va());
+        run("mix_i8_g4", blocks, x, q, s, reinterpret_cast<float*>(ref.va()), rows, 16u, 1u);
+        run("mix_head_pack", blocks, q, s, hi, radius, control, rows);
+        run("mix_head_start", 1, x, control);
+        run("mix_head_score", blocks, hi, s, x, y, rows);
+        run("mix_head_seed", rows / 512, q, s, x, y, control);
+        run("mix_head_refine", blocks, q, s, x, y, radius, control, rows);
+        device.sync();
+        ref.read(full);
+        result.read(got);
+        const float best = *std::max_element(full.begin(), full.begin() + rows);
+        if (mode <= 1)
+            check(best == full[rows - 1] && (mode == 0 ? best == full[7] : best > full[7]), "tail winner");
+        unsigned dropped = 0;
+        for (unsigned i = 0; i < rows; ++i) {
+            if (got[i] == -std::numeric_limits<float>::infinity()) {
+                check(full[i] < best, "screened possible winner");
+                ++dropped;
+            } else {
+                check(std::bit_cast<uint32_t>(full[i]) == std::bit_cast<uint32_t>(got[i]), "greedy exact score");
+            }
+        }
+        check(mode < 2 ? dropped > 0 : dropped == 0, "greedy index fallback");
+        for (unsigned i = rows; i < got.size(); ++i) check(got[i] == sentinel, "greedy tail overwrite");
+    }
+}
+
+template<class Device>
+void verify_paired_rows(Device& device) {
+    for (unsigned k : {512u, 2048u, 4096u}) {
+        constexpr unsigned rows = 2048;
+        std::vector<uint8_t> weight(rows * k);
+        std::vector<uint16_t> scale(rows * k / BLOCK_K);
+        for (unsigned i = 0; i < weight.size(); ++i) weight[i] = uint8_t(scramble(i));
+        for (unsigned i = 0; i < scale.size(); ++i) scale[i] = 0x3a00 + (i % 768);
+        auto w = upload(device, weight), sw = upload(device, bytes_of(scale));
+        auto input = upload(device, bytes_of(activations(k)));
+        auto* s = reinterpret_cast<const uint16_t*>(sw.va());
+        auto* x = reinterpret_cast<const float*>(input.va());
+        auto* q = reinterpret_cast<const int8_t*>(w.va());
+        const unsigned groups = k / BLOCK_K;
+        std::vector<float> ref(rows, 0.0f), got(rows, -1.0f);
+        auto a = upload(device, bytes_of(ref)), b = upload(device, bytes_of(got));
+        auto* y = reinterpret_cast<float*>(b.va());
+        const MixI8Wave32::packet_type base(x, q, s, reinterpret_cast<float*>(a.va()), rows, groups, 1);
+        device.launch(device.kernel("mix_i8_g128_gemv_wave32"), base.bytes(), {rows / 4, 1, 1});
+        if (k == 4096) {
+            const MixI8Wave32::packet_type args(x, q, s, y, rows, groups, 1);
+            device.launch(device.kernel("mix_i8_g128_gemv_wave32_m1r2u4_dense"), args.bytes(), {rows / 8, 1, 1});
+        } else {
+            Matrix m{};
+            m.codes = reinterpret_cast<const uint8_t*>(w.va());
+            m.bits = 8;
+            m.group_scale = s;
+            auto table = upload(device, bytes_of(std::vector<Expert>{{m, m}}));
+            auto ids = upload(device, bytes_of(std::vector<int32_t>{0}));
+            using Routed = uka::backend::StaticKernelSpec<const Expert*, const int32_t*, const float*, float*,
+                                                          unsigned, unsigned, unsigned, unsigned, bool>;
+            const Routed::packet_type args(reinterpret_cast<const Expert*>(table.va()),
+                reinterpret_cast<const int32_t*>(ids.va()), x, y, rows, groups, 1u, 1u, k == 512);
+            device.launch(device.kernel("mix_routed_project"), args.bytes(), {rows / 8, 1, 1});
+            device.sync();
+        }
+        device.sync();
+        a.read(ref);
+        b.read(got);
+        exact(ref, got, "i8 paired decode");
+    }
+}
+
+
+template<class Device>
 void verify_hc_down(Device& device) {
     // One-hot rows make the expected value exact, including conversion
     // to half. Sample across K fragments, both half-waves and all tiles.
@@ -663,6 +808,8 @@ void verify_hc_down(Device& device) {
 template<class Device>
 void verify(Device& device) {
     verify_decode_fusions(device);
+    verify_greedy_head(device);
+    verify_paired_rows(device);
     self_test();
     verify_int8_prefill(device);
     verify_hc_down(device);

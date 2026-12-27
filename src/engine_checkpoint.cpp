@@ -1,4 +1,5 @@
 #include "engine_internal.hpp"
+#include "checkpoint_upload.hpp"
 #include "uka/reasoning.hpp"
 #include "uka/env_flags.hpp"
 #include "uka/dfly2_export.hpp"
@@ -45,21 +46,6 @@ bool UkaEngine::ckpt_d2h(uint8_t* dst_host, const void* src_dev, size_t bytes, h
             return false;
         }
         std::memcpy(dst_host + off, ckpt_stage_, n);
-    }
-    return true;
-}
-
-bool UkaEngine::ckpt_h2d(void* dst_dev, const uint8_t* src_host, size_t bytes, hipStream_t ps, std::string& err) {
-    uint8_t* dst = static_cast<uint8_t*>(dst_dev);
-    for (size_t off = 0; off < bytes; off += kCkptStageBytes) {
-        const size_t n = std::min(kCkptStageBytes, bytes - off);
-        std::memcpy(ckpt_stage_, src_host + off, n);
-        hipError_t st = hipMemcpyAsync(dst + off, ckpt_stage_, n, hipMemcpyHostToDevice, ps);
-        if (st == hipSuccess) st = hipStreamSynchronize(ps); // stage-reuse barrier
-        if (st != hipSuccess) {
-            err = std::string("checkpoint H2D failed: ") + hipGetErrorString(st);
-            return false;
-        }
     }
     return true;
 }
@@ -470,58 +456,6 @@ bool UkaEngine::save_checkpoint(const std::string& key_in, std::string& err, int
     return true;
 }
 
-namespace {
-
-// Two pinned staging slices let the CPU fill one slice while HIP uploads
-// the other. Each slice is reusable only after its transfer has completed.
-class DiskCheckpointUpload {
-public:
-    DiskCheckpointUpload(uint8_t* stage, size_t stage_bytes, hipStream_t stream)
-        : stage_(stage), slice_bytes_(stage_bytes / 2), stream_(stream) {}
-    ~DiskCheckpointUpload() {
-        if (submitted_) hipStreamSynchronize(stream_);
-        for (auto event : ready_) {
-            if (event) hipEventDestroy(event);
-        }
-    }
-
-    hipError_t copy(void* dst, const uint8_t* src, size_t bytes) {
-        for (size_t offset = 0; offset < bytes; offset += slice_bytes_) {
-            auto& event = ready_[next_];
-            auto status = event ? hipEventSynchronize(event)
-                                : hipEventCreateWithFlags(&event, hipEventDisableTiming);
-            if (status != hipSuccess) return status;
-            auto* staging = stage_ + next_ * slice_bytes_;
-            const size_t count = std::min(slice_bytes_, bytes - offset);
-            std::memcpy(staging, src + offset, count);
-            status = hipMemcpyAsync(static_cast<uint8_t*>(dst) + offset, staging, count,
-                                    hipMemcpyHostToDevice, stream_);
-            if (status != hipSuccess) return status;
-            submitted_ = true;
-            status = hipEventRecord(event, stream_);
-            if (status != hipSuccess) return status;
-            next_ ^= 1;
-        }
-        return hipSuccess;
-    }
-
-    hipError_t finish() {
-        if (!submitted_) return hipSuccess;
-        submitted_ = false;
-        return hipStreamSynchronize(stream_);
-    }
-
-private:
-    uint8_t* stage_;
-    size_t slice_bytes_;
-    hipStream_t stream_;
-    hipEvent_t ready_[2]{};
-    size_t next_ = 0;
-    bool submitted_ = false;
-};
-
-} // namespace
-
 // H2D-restore every committed tensor + rebuild all host-derived state so the
 // engine resumes exactly at ck.cur_pos with zero drift.
 bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::string& err) {
@@ -563,15 +497,7 @@ bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::str
         }
     }
 
-    DiskCheckpointUpload upload(ckpt_stage_, kCkptStageBytes, ps);
-    auto copy = [&](void* dst, const uint8_t* src, size_t bytes) {
-        if (!ck.disk_origin) return ckpt_h2d(dst, src, bytes, ps, err);
-        const auto status = upload.copy(dst, src, bytes);
-        if (status == hipSuccess) return true;
-        err = std::string("disk checkpoint H2D failed: ") + hipGetErrorString(status);
-        return false;
-    };
-
+    CheckpointUpload upload(ckpt_stage_, kCkptStageBytes, ps);
     char name[64];
     auto load = [&](const char* fmt, int l, void* dev, size_t bytes, bool helper = false) -> bool {
         std::snprintf(name, sizeof(name), fmt, l);
@@ -585,7 +511,7 @@ bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::str
             const auto st = hipMemcpy(dev, it->second->bytes.data(), bytes, hipMemcpyHostToDevice);
             return gpu_status(hipSetDevice(rt_.primary().id), err) && gpu_status(st, err);
         }
-        return copy(dev, it->second->bytes.data(), bytes);
+        return gpu_status(upload.copy(dev, 0, it->second->bytes.data(), bytes), err);
     };
     auto load_kv = [&](const char* fmt, int l, void* dev, size_t head_stride_elems,
                        size_t head_bytes, size_t elem_size) -> bool {
@@ -598,7 +524,7 @@ bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::str
         return it->second->restore(live ? live->blob(name) : nullptr,
             [&](size_t h, size_t off, const uint8_t* src, size_t n) {
                 auto* dst = static_cast<uint8_t*>(dev) + h * head_stride_elems * elem_size;
-                return copy(dst + off, src, n);
+                return gpu_status(upload.copy(dst, off, src, n), err);
             });
     };
 
@@ -676,7 +602,7 @@ bool UkaEngine::restore_checkpoint_state_(const SequenceCheckpoint& ck, std::str
     }
 
     if (const auto status = upload.finish(); status != hipSuccess) {
-        err = std::string("disk checkpoint H2D synchronization failed: ") + hipGetErrorString(status);
+        err = std::string("checkpoint H2D synchronization failed: ") + hipGetErrorString(status);
         return false;
     }
     // Logical state + host-side derived state

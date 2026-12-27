@@ -273,7 +273,51 @@ static void adopts_a_cached_depth() {
   CHECK(!deep.decided() && deep.probing() && deep.depth() == 1);
 }
 
+static void noisy_rounds() {
+  for (bool sustained : {false, true}) {
+    DepthPolicy p(3, 256);
+    for (int i = 0; i < 6; ++i) {
+      int d = p.next(256);
+      CHECK(d == (i % 2 ? 0 : 1));
+      p.note(d, d ? (sustained || !i ? 48.0e6 : 14.0e6) : 10.0e6, d + 1);
+    }
+    CHECK(p.next(256) == (sustained ? 0 : 1));
+    CHECK(p.cost(1).ns == (sustained ? 144e6 : 76e6));
+  }
+  // Three very early wider rounds kept two extra tokens twice.
+  // Their unadjusted mean alone would favour the wider shape.
+  DepthPolicy p(3, 256);
+  int deep = 0;
+  for (int i = 0; i < 18; ++i) {
+    int d = p.next(256);
+    int rows = d == 3 ? (++deep == 3 ? 2 : 4) : d + 1;
+    p.note(d, d == 3 ? 21e6 : d ? 14e6 : 10e6, rows);
+  }
+  CHECK(deep == 3 && p.score(3) > p.score(1));
+  CHECK(p.depth() == 1 && p.frozen());
+
+  // After steady acceptance earns a wider verifier, a brief 2-10%
+  // advantage for the shallow verifier should not end the test early.
+  DepthPolicy wide(3, 256);
+  for (int i = 0; i < 18; ++i) {
+    int d = wide.next(256);
+    wide.note(d, d == 3 ? 21.5e6 : d ? 14e6 : 10e6, d + 1);
+  }
+  CHECK(wide.depth() == 3 && wide.frozen());
+  for (int i = 0; i < 3; ++i) {
+    CHECK(wide.next(256) == 3);
+    wide.note(3, 21.5e6, 2);
+  }
+  CHECK(wide.score(1) > wide.score(3) * 1.02);
+  CHECK(wide.score(1) < wide.score(3) * 1.10);
+  CHECK(wide.depth() == 3);
+  for (int i = 0; i < 3; ++i)
+    wide.note(wide.next(256), 21.5e6, 2);
+  CHECK(wide.depth() == 1);
+}
+
 int main() {
+  noisy_rounds();
   profiles();
   schedules();
   head_is_not_the_middle();

@@ -174,7 +174,9 @@ persists its post-prefill snapshot immediately. Disk reuse is available for
 greedy text requests with the default repeat penalty.
 
 At startup the server fingerprints the model files, including the tokenizer,
-and indexes the directory. It verifies the full file with SHA-256 before
+and indexes the directory. When several large files need fingerprinting, up
+to four readers process them concurrently. The server combines their digests
+in the original file order. It verifies each checkpoint with SHA-256 before
 restoring a match. A rejected file falls back to the remaining cache tiers or
 cold prefill. The GPU verifier checks target token IDs after a restart and
 reports warm streaming TTFT for 16K and 64K contexts.

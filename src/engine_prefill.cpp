@@ -242,8 +242,6 @@ bool UkaEngine::ensure_prefill_scratch(int max_T, std::string& err) {
                                   int(max_pairs) / 16 + n_exp,
                                   n_exp + int(max_pairs) / 64 + 8}.total())) ||
                    !alloc_tmp(S.moe_exp, n_exp) ||
-                   !alloc_tmp(S.dev_hot, n_exp) ||
-                   !alloc_tmp(S.dev_exp, n_exp) ||
                    !alloc_tmp(S.moe_scratch, std::max(
                        n_exp + size_t(max_T) + 17 * n_exp + max_pairs,
                        size_t(n_exp) * 32 + 7 * max_pairs + 8))))) {
@@ -1059,6 +1057,10 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
     const bool enable_mixed_wmma = mixed_wmma_env ? std::atoi(mixed_wmma_env) != 0
                                                  : n_tot >= kMaxChunk;
     const bool r9700 = rt_.primary().arch.rfind("gfx1201", 0) == 0;
+    const bool direct_wy = r9700 && Sd == 128 && h_k > 0 && h_v % h_k == 0 &&
+                           !std::getenv("UKA_NO_GDN_WY");
+    const bool fused_hot = H == 2560 && FFN == 640 &&
+                           !std::getenv("UKA_EXL3_MOE_PREFILL_REUSE");
     const bool helper_wmma = rt_.has_helper() &&
         (rt_.helper().arch.rfind("gfx1151", 0) == 0 ||
          rt_.helper().arch.rfind("gfx1201", 0) == 0);
@@ -1573,14 +1575,20 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                 kernels::launch_gdn_chunk_alpha_beta_gate(b_alpha, static_cast<const float*>(lw.ssm_dt_bias.ptr),
                                                           static_cast<const float*>(lw.ssm_a.ptr), b_beta, b_ggate, mT, h_v, ps);
                 if (!exl3_mm(lw.attn_gate, e_x, b_z, mT)) return false;
-                // The checkpoint stores q/k as h_k grouped heads; expand to the h_v
-                // value-head layout the chunked GDN kernel consumes, then append v.
-                launch_exl3_expand_qk_batch(b_h, e_qkexp, h_k, h_v, Sd, mT, gdn_width_, Cexp, ps);
-                hipMemcpy2DAsync(e_qkexp + 2 * V, size_t(Cexp) * 4, b_h + 2 * qk, size_t(gdn_width_) * 4,
-                                 size_t(V) * 4, mT, hipMemcpyDeviceToDevice, ps);
-                kernels::launch_gdn_chunk_step_out_norm(gdn_state_base(l), gdn_state_base(l), e_qkexp, b_ggate, b_beta, b_z,
-                                                        static_cast<const float*>(lw.ssm_norm.ptr), b_y,
-                                                        mT, Cexp, h_v, h_v, Sd, eps, ps);
+                // The contiguous-head WY sweep reads the checkpoint's Q/K
+                // groups directly. QKV has already fed the convolution, so
+                // its space and the expansion buffer can hold the two tiles.
+                const auto* norm = static_cast<const float*>(lw.ssm_norm.ptr);
+                auto* state = gdn_state_base(l);
+                if (!direct_wy || !kernels::launch_mix_gdn_wy(
+                        state, b_h, b_ggate, b_beta, b_z, norm, b_y, b_qkv,
+                        mT, gdn_width_, h_k, h_v, eps, ps, e_qkexp)) {
+                    launch_exl3_expand_qk_batch(b_h, e_qkexp, h_k, h_v, Sd, mT, gdn_width_, Cexp, ps);
+                    hipMemcpy2DAsync(e_qkexp + 2 * V, size_t(Cexp) * 4, b_h + 2 * qk, size_t(gdn_width_) * 4,
+                                     size_t(V) * 4, mT, hipMemcpyDeviceToDevice, ps);
+                    kernels::launch_gdn_chunk_step_out_norm(state, state, e_qkexp, b_ggate, b_beta, b_z,
+                                                            norm, b_y, mT, Cexp, h_v, h_v, Sd, eps, ps);
+                }
                 kernels::launch_f32_to_fp16_batch(b_y, e_x, mT * V, ps);
                 if (!exl3_mm(lw.ssm_out, e_x, b_bout, mT)) return false;
             }
@@ -1648,6 +1656,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             const int expert_down_rate = uniform_expert_rate(lw.exl3_experts, 2);
             const bool grouped_moe = (low_rate || mixed_wmma) && r9700;
             const bool gpu_meta = gpu_moe_enabled && grouped_moe && helper_wmma &&
+                lw.m1_experts && lw.m1_hot_slot &&
                 !expert_trace_fp_ && !getenv("UKA_NO_GPU_META") &&
                 !getenv("UKA_COLD_PRUNE");
             if (gpu_moe_enabled && !gpu_meta) hipEventSynchronize(pf_ev_router_[mb]);
@@ -1763,14 +1772,9 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                 int32_t* m_cfta = sh_meta_g + lay.o_cfta();
                 int32_t* m_hdr  = sh_meta_g + lay.o_hdr();
                 if (gpu_meta) {
-                    // Stream-ordered table build on dev0 — writes dev0 meta
-                    // and the pinned cold sections dev1 reads.
-                    hipMemcpyAsync(S.dev_hot, lw.hot_slot.data(),
-                                   size_t(n_exp) * sizeof(int32_t),
-                                   hipMemcpyHostToDevice, ps);
-                    hipMemcpyAsync(S.dev_exp, lw.exl3_experts.data(),
-                                   size_t(n_exp) * sizeof(Exl3Expert),
-                                   hipMemcpyHostToDevice, ps);
+                    // Use the immutable layer tables already uploaded for
+                    // decode. Re-uploading pageable host vectors here drains
+                    // both devices on every micro-batch in the native runtime.
                     // dev1 lazily reads the pinned sections of this generation;
                     // the device build must wait for the cold dispatch that
                     // consumed this same generation two layers ago.
@@ -1778,7 +1782,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     hipStreamWaitEvent(ps, pf_ev_meta_[mgen][1], 0);
                     if (launch_exl3_moe_meta_build(
                             to_d0(mb_rids), to_d0(mb_rw), fT, k_used, n_exp,
-                            S.dev_hot, S.dev_exp, d_meta_g,
+                            lw.m1_hot_slot, lw.m1_experts, d_meta_g,
                             to_d0(sh_meta_g), S.moe_exp, to_d0(sh_exp_g),
                             S.moe_scratch, lay, ps, mixed_wmma) != hipSuccess) {
                         err = "EXL3 MoE meta build launch failed";
@@ -1888,9 +1892,12 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                 const int32_t* d_grp  = d_meta_g + lay.o_grp();
                 const int32_t* d_path = d_meta_g + lay.o_path();
                 const int32_t* d_ata  = d_meta_g + lay.o_ata();
-                const int32_t* d_bta  = d_meta_g + lay.o_bta();
-                const int32_t* d_cpa  = d_meta_g + lay.o_cpa();
-                const int32_t* d_fta  = d_meta_g + lay.o_fta();
+                // Both GPU route builders issue only A tasks for FP8 or B
+                // tasks for mixed WMMA. Omit the unused grids and split-K
+                // scratch without reading counts back from the device.
+                const int32_t* d_bta  = gpu_meta && !mixed_wmma ? nullptr : d_meta_g + lay.o_bta();
+                const int32_t* d_cpa  = gpu_meta ? nullptr : d_meta_g + lay.o_cpa();
+                const int32_t* d_fta  = gpu_meta ? nullptr : d_meta_g + lay.o_fta();
                 const int32_t* d_hdr  = d_meta_g + lay.o_hdr();
                 const int32_t* m_hdr_p = sh_meta_g + lay.o_hdr();
                 // GPU gather: hot slots -> VRAM. With peer access the 8060S
@@ -2171,7 +2178,17 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     float* hu = e_hu;
                     __half* hh = e_hh;
                     float* ho = hot_out_base;
-                    if (grouped_moe) {
+                    if (fused_hot && gpu_meta && !mixed_wmma && e_xr2) {
+                        auto st = launch_exl3_pf_moe_fp8_hot(
+                            S.moe_exp, d_grp, d_path, d_hdr, d_ata, pair_capacity,
+                            reinterpret_cast<const _Float16*>(hx),
+                            reinterpret_cast<_Float16*>(e_xr),
+                            reinterpret_cast<_Float16*>(e_xr2), hg, hu, ho, ps);
+                        if (!exl3_status(st, err)) return false;
+                        // The gate event covers the entire fused hot chain.
+                        pf_mark(pf_ev_gu);
+                        pf_mark(pf_ev_sw);
+                    } else if (grouped_moe) {
                         // Hot stage mode -1: kernels read pc/P/counts from hdr
                         // and self-prune, so the host needs no routing data.
                         const int mcap = pair_capacity;

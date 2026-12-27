@@ -190,6 +190,14 @@ void compare_reference(const MixReader& reader) {
         const auto bits = dtype_bits(DType(enc.planes[0].dtype));
         const auto packed = reader.plane_span(i, "codes");
         const auto tile = repack_mad1_to_iqr_tile(packed, rows, e.cols, bits, 3);
+        Buffer stage(packed.size() + 8, 0x5a);
+        auto dst = std::span(stage).subspan(3, packed.size());
+        repack_mad1_into(packed, rows, e.cols, bits, dst, 2);
+        check(std::ranges::equal(tile.bytes(), dst) && stage[2] == 0x5a && stage[3 + packed.size()] == 0x5a,
+              "IQR staged range");
+        throws_mix([&] { repack_mad1_into(packed, rows, e.cols, bits, dst.subspan(1)); });
+        throws_mix([&] { repack_mad1_into(dst, rows, e.cols, bits, dst); });
+        throws_mix([&] { repack_mad1_into(Bytes(stage).first(dst.size()), rows, e.cols, bits, dst); });
         check(reinterpret_cast<uintptr_t>(tile.bytes().data()) % 256 == 0, "tile base alignment");
         const auto serial = repack_mad1_to_iqr_tile(packed, rows, e.cols, bits);
         check(std::ranges::equal(tile.bytes(), serial.bytes()), "parallel tile bytes");
@@ -259,6 +267,21 @@ void fast() {
         }
     }
     check(unpack_codes(Buffer{0x95, 0x01}, 1, 3, 3) == Buffer{5, 2, 6}, "LSB codes across byte boundary");
+    {
+        // A 6-bit stream may start unaligned and end at the last 48-byte
+        // half block. Exercise uneven worker ranges and all three planes.
+        constexpr size_t rows = 80, cols = 384;
+        Buffer input(1 + tile_bytes(rows, cols, 6));
+        uint32_t v = 127;
+        for (auto& b : input) {
+            v = v * 1664525u + 1013904223u;
+            b = uint8_t(v >> 24);
+        }
+        const auto codes = Bytes(input).subspan(1);
+        const auto packed = repack_mad1_to_iqr_tile(codes, rows, cols, 6, 3);
+        check(std::ranges::equal(unrepack_iqr_tile_to_mad1(packed.bytes(), rows, cols, 6), codes),
+              "unaligned six-bit tile inverse");
+    }
     throws_mix([] { unpack_codes(Buffer{0x95, 0x03}, 1, 3, 3); });
     throws_mix([] { unpack_codes({}, 1, 3, 3); });
     throws_mix([] { tile_bytes(15, 128, 4); });
@@ -561,6 +584,14 @@ void test_ple_q8() {
         check(!model.lookup("unknown.weight", rows, decoded), "unknown tensor");
         check(!model.lookup(ple_tensor, rows, std::span(decoded).first(cols)), "short output span");
         check(!model.lookup(ple_tensor, std::array<uint64_t, 1>{3}, std::span(decoded).first(cols)), "invalid row");
+        // A later invalid index must not be used for a page hint or allow
+        // partial results from the rows preceding it.
+        decoded.fill(123.0f);
+        const std::array<uint64_t, 4> invalid_ids{2, 0, UINT64_MAX, 1};
+        const auto invalid = model.lookup(ple_tensor, invalid_ids, decoded);
+        check(!invalid && invalid.error().find("out of range") != std::string::npos &&
+              std::ranges::all_of(decoded, [](float x) { return x == 123.0f; }),
+              "invalid row in a batch leaves output untouched");
         std::array<float, 32> other;
         check(bool(model.lookup("other.weight", std::array<uint64_t, 1>{0}, other)) &&
               std::ranges::all_of(other, [](float x) { return x == 42.0f; }), "lookup second tensor");

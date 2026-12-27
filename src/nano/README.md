@@ -118,6 +118,36 @@ then a finish reason and [DONE]. Tool arguments are returned to the caller
 for validation and execution. SIGINT stops the server between generation
 steps or prefill chunks. Wait for the job to exit before releasing the lease.
 
+For repeated or extended prompts from one trusted client, the EXL3-INT8
+server accepts `--reuse-prefix`. It is off by default. Keep it off when
+unrelated callers share the endpoint. Timing and the server log reveal
+whether a prompt shares a prefix with the previous request.
+
+For a continuation, the server compares the new token IDs with the previous
+prompt and the answer tokens the model has already consumed. An exact
+extension keeps the live KV, recurrent state and convolution history. The
+last prediction has yet to enter the model, so the new request supplies
+that token. With MTP, it also completes the last draft row. Reformatting
+the conversation or dropping reasoning content can prevent a match.
+
+The server can also restart from the last prompt block, from just before
+the last user turn, or from the end of the prompt. For a long single
+message it favors a checkpoint near the end for small edits. It keeps the
+KV rows in place and saves the recurrent state and convolution history.
+The three snapshots and final hidden row use about 90.6 MiB on the
+primary GPU when space permits, with pinned host memory as a fallback.
+
+A restart requires matching token IDs and the same draft mode. With
+drafts, an interior checkpoint must also match the next token. At the
+endpoint the server can rebuild the last draft row for a new continuation.
+For an identical prompt it runs the output head on the saved hidden row
+and applies the current request's sampler again. If no checkpoint or
+continuation matches, the server starts a fresh prefill.
+
+The log reports `reused_prompt_tokens`. Serial and approximate WMMA
+prefill bypass reuse. Saving a checkpoint can add latency on unrelated
+prompts.
+
 For a self-contained loopback smoke test with automatic SIGINT shutdown,
 run the following command under the same lease in place of the server.
 
@@ -178,7 +208,18 @@ It excludes runtime overhead, other processes, profiling and optional sidecars.
 
 At 2048 the arena reserves 30592 MiB including weights, activations and
 padding. Direct requests add 38,353,064 bytes plus 80 MiB of split results
-and 10 MiB of inputs. Sharing reduces the activation request from 551,175,168
-to 511,329,280 bytes without changing that rounded arena total. The runtime
+and 10 MiB of inputs. Sharing reduces the activation request from 544,883,712
+to 505,037,824 bytes without changing that rounded arena total. The runtime
 memory guards remain authoritative. GPU parity and performance require
 separate validation.
+
+The CPU layout test checks successor indices and allocation sizes. To check
+device contents, build the optional HIP target and run it under a dual GPU
+lease with an EXL3-INT8 checkpoint. It compares live target KV, draft KV and
+index keys, committed GDP and convolution banks, and carry bytes against
+serial prefill after poisoning the draft allocation between requests.
+
+```sh
+cmake --build build --target uka-nano-exl3-cache-test
+gpu-run all -- ./build/uka-nano-exl3-cache-test "$UKA_NANO_MODEL_DIR"
+```

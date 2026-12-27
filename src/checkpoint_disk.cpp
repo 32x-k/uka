@@ -13,6 +13,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 #include <openssl/evp.h>
 #include <sys/file.h>
@@ -429,30 +430,94 @@ std::string checkpoint_identity(const std::vector<std::string>& files, const std
                                 const CheckpointIdentityOptions& options,
                                 CheckpointIdentityStats* stats) {
     if (stats) *stats = CheckpointIdentityStats{};
-    Sha256 identity;
-    for (const auto& path : files) {
-        FileIdentityKey file_key;
-        if (!make_file_identity_key(path, file_key)) return {};
-        if (stats) ++stats->files;
+    struct Shard {
+        FileIdentityKey file;
         Digest digest{};
+        std::string cache;
+        uint64_t bytes = 0;
         bool hit = false;
-        std::string cache_name;
+    };
+    std::vector<Shard> shards(files.size());
+    std::vector<size_t> missing;
+    std::set<std::string> scheduled;
+    std::vector<size_t> aliases;
+    size_t large = 0;
+    auto cached = [&](Shard& s) {
+        return !s.cache.empty() &&
+               read_identity_cache_entry(options.cache_dir / s.cache, s.file.key, s.digest);
+    };
+    for (size_t i = 0; i < files.size(); ++i) {
+        auto& s = shards[i];
+        if (!make_file_identity_key(files[i], s.file)) return {};
         if (options.use_cache && !options.cache_dir.empty()) {
-            cache_name = identity_cache_name(file_key.key);
-            if (cache_name.empty()) return {};
-            hit = read_identity_cache_entry(options.cache_dir / cache_name, file_key.key, digest);
+            s.cache = identity_cache_name(s.file.key);
+            if (s.cache.empty()) return {};
+            if (cached(s)) {
+                s.hit = true;
+                continue;
+            }
+            // Encountering the same path twice must not race a cache write.
+            if (!scheduled.insert(s.file.key).second) {
+                aliases.push_back(i);
+                continue;
+            }
         }
-        if (hit) {
-            if (stats) ++stats->cache_hits;
-        } else {
-            if (stats) ++stats->cache_misses;
-            uint64_t bytes = 0;
-            if (!hash_file_contents(file_key, digest, bytes, options.progress)) return {};
-            if (stats) stats->bytes_hashed += bytes;
-            if (!cache_name.empty())
-                (void)write_identity_cache_entry(options.cache_dir, cache_name, file_key.key, digest);
+        missing.push_back(i);
+        large += s.file.size >= (1u << 20);
+    }
+
+    auto hash_one = [&](Shard& s) {
+        if (!hash_file_contents(s.file, s.digest, s.bytes, options.progress)) return false;
+        if (!s.cache.empty())
+            (void)write_identity_cache_entry(options.cache_dir, s.cache, s.file.key, s.digest);
+        return true;
+    };
+    if (large > 1) {
+        // A GGUF shard and each separate weight file have independent
+        // digests. Start the largest first, but combine in input order.
+        std::stable_sort(missing.begin(), missing.end(), [&](size_t a, size_t b) {
+            return shards[a].file.size > shards[b].file.size;
+        });
+        std::atomic_size_t cursor{0};
+        std::atomic_bool failed{false};
+        auto run = [&] {
+            while (!failed.load(std::memory_order_relaxed)) {
+                const size_t i = cursor.fetch_add(1, std::memory_order_relaxed);
+                if (i >= missing.size()) break;
+                if (!hash_one(shards[missing[i]])) failed.store(true, std::memory_order_relaxed);
+            }
+        };
+        {
+            std::vector<std::jthread> workers;
+            for (size_t i = 1; i < std::min<size_t>(large, 4); ++i)
+                workers.emplace_back(run);
+            run();
         }
-        if (!identity.add(digest.data(), digest.size())) return {};
+        if (failed.load()) return {};
+        for (size_t i = 0; i < files.size(); ++i) {
+            FileIdentityKey check;
+            if (!make_file_identity_key(files[i], check) || check.key != shards[i].file.key)
+                return {};
+        }
+    } else {
+        for (size_t i : missing)
+            if (!hash_one(shards[i])) return {};
+    }
+    for (size_t i : aliases) {
+        auto& s = shards[i];
+        s.hit = cached(s);
+        if (!s.hit && !hash_one(s)) return {};
+    }
+
+    Sha256 identity;
+    for (const auto& s : shards) {
+        if (stats) {
+            ++stats->files;
+            stats->cache_hits += s.hit;
+            stats->cache_misses += !s.hit;
+            stats->bytes_hashed += s.bytes;
+        }
+        if (!identity.add(s.digest.data(), s.digest.size())) return {};
     }
     Digest result;
     if (!identity.add(config.data(), config.size()) || !identity.finish(result)) return {};

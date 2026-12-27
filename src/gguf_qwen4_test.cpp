@@ -1,4 +1,5 @@
 #include "uka/gguf.hpp"
+#include "uka/direct_reader.hpp"
 #include "uka/qwen4exp_support.hpp"
 #include "uka/native_mtp.hpp"
 #include "uka/tree_indexer_layout.hpp"
@@ -6,6 +7,7 @@
 #include <openssl/evp.h>
 
 #include <cmath>
+#include <cstring>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -239,6 +241,24 @@ int test_split_gguf() {
 
     const uka::GgufTensor* ple = model.find("per_layer_token_embd.weight");
     CHECK(ple && ple->shard_idx == 1);
+    const auto& shard = model.shards()[ple->shard_idx];
+    std::vector<uint8_t> table(ple->nbytes, 0x5a);
+    CHECK(uka::DirectReader::read_buffered(shard.fd, table.data(), ple->data_offset, table.size()));
+    CHECK(std::memcmp(ple->ptr, table.data(), table.size()) == 0);
+    // Also compare nonzero header bytes and reject incomplete ranges.
+    CHECK(uka::DirectReader::read_buffered(shard.fd, table.data(), 1, 15));
+    CHECK(std::memcmp(static_cast<const uint8_t*>(shard.base) + 1, table.data(), 15) == 0);
+    CHECK(!uka::DirectReader::read_buffered(shard.fd, table.data(), shard.size - 1, 2));
+    CHECK(!uka::DirectReader::read_buffered(shard.fd, table.data(), UINT64_MAX, 1));
+    uka::DirectReader direct;
+    CHECK(direct.open(s2.string()));
+    CHECK(!direct.read_into(table.data(), UINT64_MAX, 64u << 10));
+    CHECK(!direct.read_into_mt(table.data(), INT64_MAX - 1, 64u << 20, 2));
+    const auto& large = model.shards()[0];
+    table.resize((4u << 20) + 17, 0x5a);
+    CHECK(large.size > table.size());
+    CHECK(uka::DirectReader::read_buffered(large.fd, table.data(), 1, table.size()));
+    CHECK(std::memcmp(static_cast<const uint8_t*>(large.base) + 1, table.data(), table.size()) == 0);
     const uka::GgufTensor* qkv = model.find("blk.0.attn_qkv.weight");
     const uka::GgufTensor* gate = model.find("blk.0.attn_gate.weight");
     CHECK(qkv && gate && qkv->row_view && gate->row_view);

@@ -6,6 +6,7 @@
 // and the P0 fractional_q4 helpers) at the canonical 4096x6656 / 19968x6656 /
 // 6656x19968 / 202048x6656 shapes and at a mini graph configuration.
 
+#include "glimmer_attention.hpp"
 #include "uka/glimmer_drafter_gpu.hpp"
 #include "uka/glimmer_fractional_q4.hpp"
 #include "uka/glimmer_gpu.hpp"
@@ -248,7 +249,7 @@ void test_matmul(int64_t rows, int64_t cols, int64_t tokens, bool exact = false)
 
     if (exact) {
         check(std::memcmp(expected.data(), actual.data(), expected.size() * sizeof(float)) == 0,
-              "gfx1151 W4A8 WMMA matches CPU group identity bit for bit");
+              "W4A8 WMMA matches CPU group identity bit for bit");
     }
 
     // GEMV and GEMM must agree on the first token when both paths are exercised.
@@ -269,6 +270,10 @@ void test_matmul(int64_t rows, int64_t cols, int64_t tokens, bool exact = false)
             }
             std::printf("  gemv vs gemm row-0 max|diff|=%.3g\n", static_cast<double>(gemv_worst));
             check(gemv_worst <= 1e-3f * std::max(1.0f, scale_ref), "GEMV and GEMM agree");
+            if (exact) {
+                check(std::memcmp(gemv.data(), actual.data(), gemv.size() * sizeof(float)) == 0,
+                      "W4A8 GEMV and GEMM agree bit for bit");
+            }
             free_device(single);
         }
     }
@@ -655,14 +660,15 @@ void test_attention_long_context() {
     float* dq1 = nullptr;
     check(hipMalloc(&dq1, static_cast<size_t>(aw) * sizeof(float)) == hipSuccess,
           "long-context single-row buffer allocated");
-    auto run = [&](int64_t start, int64_t tokens, float tolerance, const char* label) {
+    auto run = [&](int64_t start, int64_t tokens, float tolerance, const char* label,
+                   Cache* exact = nullptr) {
         const size_t rows = static_cast<size_t>(tokens * aw);
         check(hipMemcpy(dq, q.data() + static_cast<size_t>(start * aw), rows * sizeof(float),
                         hipMemcpyHostToDevice) == hipSuccess,
               std::string(label) + ": upload q");
-        attention(0, *wide, 0, dq, start, tokens, out_a);
+        attention(0, exact ? *exact : *wide, 0, dq, start, tokens, out_a);
         setenv("UKA_GLIMMER_ATTN_FAST", "0", 1);
-        attention(0, *ref, 0, dq, start, tokens, out_b);
+        attention(0, exact ? *exact : *ref, 0, dq, start, tokens, out_b);
         unsetenv("UKA_GLIMMER_ATTN_FAST");
         std::vector<float> a(rows);
         std::vector<float> b(rows);
@@ -681,7 +687,31 @@ void test_attention_long_context() {
                     label, static_cast<long long>(start), static_cast<long long>(tokens),
                     static_cast<double>(worst), static_cast<double>(worst / scale));
         check(worst <= tolerance * scale, std::string(label) + " matches the scalar attention");
+        if (exact) {
+            check(std::memcmp(a.data(), b.data(), rows * sizeof(float)) == 0,
+                  std::string(label) + " matches the scalar attention bit for bit");
+        }
     };
+
+    // Use the same cache with and without vector loads. Keep global rows below
+    // the WMMA threshold. Exercise both empty splits and partial final batches.
+    run(0, 1, 0.0f, "global first key", ref);
+    run(413, 1, 0.0f, "global decode", ref);
+    run(513, 33, 0.0f, "global prefill", ref);
+    GlimmerConfig local = cfg;
+    local.global_layer_period = 2;
+    local.sliding_window = 131;
+    local.slack_rows = 64;
+    Cache* ring = create_cache(local, keys, error);
+    check(ring != nullptr, "sliding-window attention cache: " + error);
+    if (ring) {
+        // One full turn, starting off the slot boundary. Every row in each
+        // query window is still live, including the keys across the wrap.
+        kv_store(0, *ring, 0, 117, local.ring_slots(), dk, dv);
+        run(275, 37, 0.0f, "sliding prefill wrap", ring);
+        run(311, 1, 0.0f, "sliding decode wrap", ring);
+        destroy_cache(ring);
+    }
 
     // Split-KV decode: a short prefix (most splits empty) and the full cache.
     // The reference cache holds exactly `keys` rows, so the last legal position
@@ -693,6 +723,42 @@ void test_attention_long_context() {
     // WMMA tiled prefill: one row tile, then two row tiles and four head tiles.
     run(keys - 32, 32, 5e-3f, "wmma prefill 32");
     run(keys - 64, 64, 5e-3f, "wmma prefill 64");
+    // Compare the packed path with the original WMMA operands, including a
+    // final half tile. The unused output rows supply two disjoint workspaces.
+    {
+        int device = 0;
+        hipDeviceProp_t props{};
+        check(hipGetDevice(&device) == hipSuccess &&
+                  hipGetDeviceProperties(&props, device) == hipSuccess,
+              "packed attention device");
+        const bool gfx12 = std::strncmp(props.gcnArchName, "gfx12", 5) == 0;
+        constexpr int64_t tokens = 128;
+        const size_t rows = static_cast<size_t>(tokens * aw);
+        const size_t slots = static_cast<size_t>(keys * kw / 2);
+        check((rows + slots) * sizeof(float) <= bytes_out, "packed attention workspace");
+        for (int64_t start : {keys - tokens, keys - tokens - 16}) {
+            const std::span<float> tmp_k(out_a + rows, slots), tmp_v(out_b + rows, slots);
+            check(hipMemcpy(dq, q.data() + start * aw, rows * sizeof(float),
+                            hipMemcpyHostToDevice) == hipSuccess,
+                  "packed attention query upload");
+            attention(0, *wide, 0, dq, start, tokens, out_a);
+            auto packed = [&](size_t size) {
+                return uka::glimmer::gpu::detail::packed_attention(
+                    0, *wide, 0, dq, start, tokens, out_b, tmp_k.first(size), tmp_v);
+            };
+            check(!packed(slots - 1), "packed attention rejects short workspace");
+            const bool launched = packed(slots);
+            check(launched == gfx12, "packed attention device gate");
+            if (!launched) continue;
+            std::vector<float> a(rows), b(rows);
+            check(hipMemcpy(a.data(), out_a, rows * sizeof(float), hipMemcpyDeviceToHost) ==
+                          hipSuccess &&
+                      hipMemcpy(b.data(), out_b, rows * sizeof(float), hipMemcpyDeviceToHost) ==
+                          hipSuccess &&
+                      std::memcmp(a.data(), b.data(), rows * sizeof(float)) == 0,
+                  "packed global prefill matches WMMA bit for bit");
+        }
+    }
     // WMMA prefill against the Split-KV path row by row: both are new code, so a
     // shared mistake would not show up in the comparisons above.
     {
@@ -1061,8 +1127,26 @@ void test_speculative_lossless() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
+    // Explicit dual-device lane. The normal smoke test uses device 0 only.
+    if (argc == 2 && std::strcmp(argv[1], "--switch-devices") == 0) {
+        int count = 0;
+        if (hipGetDeviceCount(&count) != hipSuccess || count < 2) {
+            std::fprintf(stderr, "device switching requires two visible GPUs\n");
+            return 1;
+        }
+        for (int device : {0, 1, 0}) {
+            if (hipSetDevice(device) != hipSuccess) return 1;
+            test_matmul(128, 6656, 128, true);
+            if (g_failures) return 1;
+        }
+        return 0;
+    }
+    if (argc != 1) {
+        std::fprintf(stderr, "usage: uka-glimmer-gpu-test [--switch-devices]\n");
+        return 2;
+    }
     hipDeviceProp_t properties{};
     if (hipGetDeviceProperties(&properties, 0) != hipSuccess) {
         std::printf("FAIL no HIP device\n");
@@ -1086,8 +1170,11 @@ int main() {
     test_matmul(4096, 6656, 16);
     test_matmul(6656, 19968, 17);
     test_matmul(19968, 6656, 129);
-    // 512-token WMMA tiling (MT=32/NT=1) and the GRP=3 weight staging used by
-    // the 78-group FFN matrices.
+    // Full paired tiles with 16, 26 and 78 groups, including a second
+    // token block. A 96-row matrix must stay on the unpaired path.
+    test_matmul(128, 4096, 128, true);
+    test_matmul(128, 6656, 256, true);
+    test_matmul(128, 19968, 128, true);
     test_matmul(96, 6656, 512, true);
     test_matmul(96, 19968, 512, true);
     if (std::strncmp(properties.gcnArchName, "gfx1151", 7) == 0) {

@@ -398,6 +398,15 @@ void UkaEngine::record_layer_shared(int l, hipStream_t ps, bool reuse_m1_input) 
 void UkaEngine::record_lm_head(hipStream_t ps) {
     record_final_hc(ps);
     const int H = ModelGeometry(model_.config()).hidden();
+    // Only the argmax is observable on this path. Keep all logits for
+    // penalized or masked scoring, sampling, diagnostics and teacher export.
+    if (mix_ && !use_host_sampling() && !d_ban_mask_ && !dfly2_exporter_ && !state_dump_enabled() &&
+        mix_->greedy_head(d_mixed_, d_logits_, ps)) {
+        kernels::launch_logits_argmax(d_logits_, static_cast<int>(tok_.vocab_size()), d_argmax_parts_,
+                                      dev0_ptr(s_next_tok_), ps);
+        lm_head_record_fused_ = true;
+        return;
+    }
     if (lmhead_decode_fused()) {
         const uint32_t* hist = (sampling_.repetition_penalty > 1.0f) ? d_tok_hist_ : nullptr;
         if (exl3_) {

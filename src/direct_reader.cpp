@@ -1,6 +1,7 @@
 #include "uka/direct_reader.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -11,15 +12,14 @@
 #include <vector>
 
 namespace uka {
-namespace {
 
-constexpr size_t kBounce = 8u << 20;   // bounce buffer for misaligned destinations
-constexpr size_t kReqMax = 16u << 20;  // max bytes per direct read request
-
-bool pread_all(int fd, void* dst, uint64_t off, size_t n) {
+bool DirectReader::read_buffered(int fd, void* dst, uint64_t off, size_t n) {
+    if (off > INT64_MAX || n > INT64_MAX - off) return false;
     auto* p = static_cast<uint8_t*>(dst);
     while (n) {
-        ssize_t r = ::pread(fd, p, n, static_cast<off_t>(off));
+        const size_t chunk = std::min(n, size_t(4) << 20);
+        ssize_t r = ::pread(fd, p, chunk, static_cast<off_t>(off));
+        if (r < 0 && errno == EINTR) continue;
         if (r <= 0) return false;
         p += r;
         off += uint64_t(r);
@@ -27,6 +27,11 @@ bool pread_all(int fd, void* dst, uint64_t off, size_t n) {
     }
     return true;
 }
+
+namespace {
+
+constexpr size_t kBounce = 8u << 20;   // bounce buffer for misaligned destinations
+constexpr size_t kReqMax = 16u << 20;  // max bytes per direct read request
 
 // Sequential O_DIRECT reads of an aligned range into an aligned buffer.
 bool direct_seq(int fd, void* dst, uint64_t off, size_t n) {
@@ -71,16 +76,17 @@ bool DirectReader::open(const std::string& path) {
 
 bool DirectReader::read_into(void* dst, uint64_t off, size_t n) const {
     if (fd_ < 0 || n == 0) return n == 0;
-    if (!align_ || n < (64u << 10)) return pread_all(fd_, dst, off, n);
+    if (off > INT64_MAX || n > INT64_MAX - off) return false;
+    if (!align_ || n < (64u << 10)) return read_buffered(fd_, dst, off, n);
 
     const uint64_t mid_beg = (off + align_ - 1) & ~(align_ - 1);
     const uint64_t mid_end = (off + n) & ~(align_ - 1);
-    if (mid_beg >= mid_end) return pread_all(fd_, dst, off, n);
+    if (mid_beg >= mid_end) return read_buffered(fd_, dst, off, n);
 
     auto* d = static_cast<uint8_t*>(dst);
-    if (mid_beg > off && !pread_all(fd_, d, off, size_t(mid_beg - off))) return false;
+    if (mid_beg > off && !read_buffered(fd_, d, off, size_t(mid_beg - off))) return false;
     if (off + n > mid_end &&
-        !pread_all(fd_, d + (mid_end - off), mid_end, size_t(off + n - mid_end))) return false;
+        !read_buffered(fd_, d + (mid_end - off), mid_end, size_t(off + n - mid_end))) return false;
 
     void* mid_dst = d + (mid_beg - off);
     const size_t mid_len = size_t(mid_end - mid_beg);
@@ -90,7 +96,7 @@ bool DirectReader::read_into(void* dst, uint64_t off, size_t n) const {
     // Misaligned destination: direct-read aligned chunks into a bounce buffer.
     void* bounce = nullptr;
     if (posix_memalign(&bounce, align_, kBounce) != 0)
-        return pread_all(fd_, mid_dst, mid_beg, mid_len);
+        return read_buffered(fd_, mid_dst, mid_beg, mid_len);
     bool ok = true;
     for (size_t done = 0; ok && done < mid_len;) {
         const size_t req = std::min(mid_len - done, kBounce);
@@ -105,6 +111,7 @@ bool DirectReader::read_into(void* dst, uint64_t off, size_t n) const {
 bool DirectReader::read_into_mt(void* dst, uint64_t off, size_t n, int threads) const {
     if (threads < 2 || n < (64u << 20)) return read_into(dst, off, n);
     if (!align_) return read_into(dst, off, n);
+    if (off > INT64_MAX || n > INT64_MAX - off) return false;
     // Split at alignment boundaries so each worker keeps the dst/off relation.
     const uint64_t a = align_;
     const uint64_t beg = (off + a - 1) & ~(a - 1);
@@ -114,13 +121,15 @@ bool DirectReader::read_into_mt(void* dst, uint64_t off, size_t n, int threads) 
     const int nt = std::min(threads, int(mid / (16u << 20)) + 1);
     std::vector<std::thread> ws;
     ws.reserve(nt + 2);
-    std::vector<bool> ok(size_t(nt) + 2, true);
+    // Separate byte-sized objects let each reader publish its own result.
+    // Packed bits would race when workers complete on the same word.
+    std::vector<uint8_t> ok(size_t(nt) + 2, true);
     auto* d = static_cast<uint8_t*>(dst);
     if (beg > off)
-        ws.emplace_back([&, this] { ok[nt] = pread_all(fd_, d, off, size_t(beg - off)); });
+        ws.emplace_back([&, this] { ok[nt] = read_buffered(fd_, d, off, size_t(beg - off)); });
     if (off + n > end)
         ws.emplace_back([&, this] {
-            ok[nt + 1] = pread_all(fd_, d + (end - off), end, size_t(off + n - end));
+            ok[nt + 1] = read_buffered(fd_, d + (end - off), end, size_t(off + n - end));
         });
     for (int t = 0; t < nt; ++t) {
         const size_t c0 = (mid * size_t(t) / nt + a - 1) & ~(a - 1);

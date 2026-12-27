@@ -63,7 +63,7 @@ Arena activations(size_t limit, bool mtp, pl::Layout l) {
   a.alloc(banks * 32 * 3 * Conv4::width * 4);
   a.alloc(cache(limit, mtp, rows));
   add(pl::Wide);
-  for (int w : {D, D, E + L, L, D, D, D})
+  for (int w : {D, D, E + L, L, D, D})
     a.alloc(rows * w * 4);
   a.alloc(D * 4);
   add(pl::Draft);
@@ -171,11 +171,11 @@ void check_capacity(const char *path) {
   for (size_t rows : {256, 512}) {
     for (bool share : {false, true}) {
       pl::Layout l{rows, share};
-      auto base = rows == 512 ? 551175168u : 373602816u;
+      auto base = rows == 512 ? 544883712u : 370457088u;
       nano::require(activations(2048, true, l).requested == base - l.saved());
       nano::require(activations(2048, false, l).requested ==
                     base - l.saved() - 126615552u);
-      auto long_bytes = rows == 512 ? 835627008u : 653979136u;
+      auto long_bytes = rows == 512 ? 829335552u : 650833408u;
       nano::require(activations(32768, true, l).requested ==
                     long_bytes - l.saved());
     }

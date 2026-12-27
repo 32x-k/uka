@@ -28,6 +28,9 @@ public:
     bool init(PrefillWmma wmma, unsigned max_cols, unsigned hidden, unsigned ffn, unsigned top_k, unsigned experts,
               unsigned max_batch, bool bundle, std::vector<void*>& allocations, std::string& err);
     bool check(std::string& err);
+    bool index_head(const Projection& head, unsigned vocab, uint64_t available, hipStream_t stream,
+                    std::vector<void*>& allocations, std::string& err);
+    bool greedy_head(const float* input, float* scores, hipStream_t stream);
     unsigned moe_batch() const { return moe_batch_; }
     bool use_prefill_wmma() const { return group_wmma_ != nullptr; }
     bool use_int8_wmma(unsigned tokens) const { return i8_wmma_ && tokens >= 16; }
@@ -83,6 +86,13 @@ private:
     uint8_t* groups_ = nullptr;
     unsigned* group_count_ = nullptr;
     hipFunction_t g4_ = nullptr, g4_multi_ = nullptr, g4_down_ = nullptr, g4_tile_ = nullptr;
+    hipFunction_t head_pack_ = nullptr, head_start_ = nullptr, head_score_ = nullptr;
+    hipFunction_t head_seed_ = nullptr, head_refine_ = nullptr;
+    const DenseMatrix* head_ = nullptr;
+    unsigned head_vocab_ = 0;
+    uint32_t* head_planes_ = nullptr;
+    float* head_radius_ = nullptr;
+    GreedyState* head_state_ = nullptr;
     hipFunction_t swiglu_ = nullptr, swiglu_half_ = nullptr, reduce_ = nullptr;
     std::array<hipFunction_t, 5> mad1_{};
     hipError_t status_ = hipSuccess;

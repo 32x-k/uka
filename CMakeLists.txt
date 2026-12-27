@@ -627,6 +627,7 @@ target_link_libraries(uka-batch-bench PRIVATE uka_core)
 add_executable(uka-gguf-qwen4-test
     src/gguf_qwen4_test.cpp
     src/gguf.cpp
+    src/direct_reader.cpp
 )
 target_include_directories(uka-gguf-qwen4-test PRIVATE include)
 target_compile_options(uka-gguf-qwen4-test PRIVATE -Wall -Wextra -Werror -fexceptions)
@@ -790,7 +791,8 @@ add_custom_command(
     COMMAND "${UKA_MIX_OFFLOAD_BUNDLER}" --type=o
             --targets=hipv4-amdgcn-amd-amdhsa--gfx1201,host-x86_64-unknown-linux-gnu-
             --input=${UKA_MIX_HSACO}.bundle --output=${UKA_MIX_HSACO} --output=/dev/null --unbundle
-    DEPENDS src/kernels/mix_wave32.hip src/kernels/reduce_tile.cuh include/uka/mix_abi.hpp include/uka/mix_matrix.hpp
+    DEPENDS src/kernels/mix_wave32.hip src/kernels/mix_greedy.cuh src/kernels/reduce_tile.cuh
+            include/uka/mix_abi.hpp include/uka/mix_matrix.hpp
     VERBATIM)
 add_custom_target(uka-mix-hsaco ALL DEPENDS "${UKA_MIX_HSACO}")
 set_source_files_properties(src/engine_mix.cpp PROPERTIES
@@ -1139,6 +1141,14 @@ if(UKA_PCRE2_8)
     target_compile_definitions(uka-nano-generate PRIVATE UKA_NANO_CHUNK=${UKA_NANO_CHUNK})
     target_compile_options(uka-nano-generate PRIVATE -Rpass-analysis=kernel-resource-usage ${HIP_ARCH_FLAGS})
     target_link_libraries(uka-nano-generate PRIVATE amdhip64)
+    # Optional real-checkpoint cache parity test, outside the CPU/smoke lanes.
+    add_executable(uka-nano-exl3-cache-test EXCLUDE_FROM_ALL src/nano/exl3_cache_test.cpp)
+    target_compile_features(uka-nano-exl3-cache-test PRIVATE cxx_std_20)
+    target_include_directories(uka-nano-exl3-cache-test PRIVATE include)
+    target_compile_definitions(uka-nano-exl3-cache-test PRIVATE UKA_NANO_CHUNK=${UKA_NANO_CHUNK})
+    target_compile_options(uka-nano-exl3-cache-test PRIVATE -O3 -Wall -Wextra -Werror
+        -ffp-contract=off ${HIP_ARCH_FLAGS})
+    target_link_libraries(uka-nano-exl3-cache-test PRIVATE amdhip64 ${UKA_PCRE2_8})
     add_custom_target(uka-nano
         COMMAND ${CMAKE_COMMAND} -E create_symlink $<TARGET_FILE_NAME:uka-nano-generate> $<TARGET_FILE_DIR:uka-nano-generate>/uka-nano
         DEPENDS uka-nano-generate)

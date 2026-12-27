@@ -65,7 +65,7 @@ inline size_t exl3_tile_bytes(int rate) { return size_t(rate) * 16; }
 // prefill chunk (M=8), and the three stop agreeing token by token. One rule for
 // every M keeps the paths bit identical; the count is the one a single decode
 // row already needed to fill the card.
-inline int exl3_splits(int rows) {
+inline constexpr int exl3_splits(int rows) {
   return std::clamp(32768 / (rows > 0 ? rows : 1), 1, 64);
 }
 

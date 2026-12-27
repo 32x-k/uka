@@ -421,7 +421,8 @@ private:
     bool open_mix(const std::string& path, const std::string& ple_path, const std::string& twx_path, std::string& err);
     bool upload_twx(std::string& err);
     bool upload_mix_tensor(const std::string& name, DeviceTensor& dst, std::string& err);
-    bool upload_mix_experts(int layer, std::string& err);
+    bool upload_mix_experts(int layer, std::span<uint8_t*, 2> buffers, std::span<hipEvent_t, 2> events,
+                            size_t capacity, std::string& err);
     bool lookup_mix_ple(const int32_t ctx[3], float* output, std::string& err);
     bool prefill_mix(const std::vector<int32_t>& tokens, int32_t& next, std::string& err,
                      int fixed_prefix_pos, const std::vector<int>* branch_points,
@@ -515,7 +516,6 @@ private:
     static constexpr size_t kCkptStageBytes = 16u << 20;
     bool ensure_ckpt_stage(std::string& err);
     bool ckpt_d2h(uint8_t* dst_host, const void* src_dev, size_t bytes, hipStream_t ps, std::string& err);
-    bool ckpt_h2d(void* dst_dev, const uint8_t* src_host, size_t bytes, hipStream_t ps, std::string& err);
     bool restore_checkpoint_state_(const SequenceCheckpoint& ck, std::string& err);
     int prefill_checkpoint_alignment() const;
     // `branch_pos` (> 0) is an interior chat branch point to snapshot as a
@@ -1192,8 +1192,6 @@ private:
         float  *exl3_perm_out = nullptr;            // [max_pairs*H] hot expert outputs for GPU scatter
         int32_t *moe_meta = nullptr;                // pair_src|pair_w|tok_list|tok_off|grp|path|tasks
         Exl3Expert *moe_exp = nullptr;              // [n_exp] compacted hot-expert table for grouped MoE
-        int32_t *dev_hot = nullptr;                 // [n_exp] hot_slot mirror for device meta build
-        Exl3Expert *dev_exp = nullptr;              // [n_exp] per-layer expert table mirror
         int32_t *moe_scratch = nullptr;             // ecnt|vc|srec|slot for device meta build
     };
     PfScratch pf_scr_;
