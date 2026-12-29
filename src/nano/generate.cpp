@@ -885,7 +885,7 @@ static uint64_t mtp_cache_binary_id() {
 }
 // The EXL3-INT8 checkpoint has the same module layout, prompts and flags as
 // the MXFP4 build, so the one-shot generator drives it through the same
-// report format. Serving is not wired to this path.
+// report format.
 static int exl3_generate(const std::string &dir, int count,
                          std::span<char *> prompts, bool repeat, bool mtp,
                          bool auto_mtp, bool fixed, bool serial, int limit,
@@ -894,7 +894,9 @@ static int exl3_generate(const std::string &dir, int count,
                          const std::string &dump, EngramSidecar *engram,
                          hcp::Mode hcp_mode, int mtp_depth,
                          const uka::reasoning::Options &options,
-                         const uka::SamplingParams &sampling) {
+                         const uka::SamplingParams &sampling,
+                         const vision::Config &vision_config,
+                         const std::vector<std::string> &image_paths) {
   auto start = Clock::now();
   Exl3Checkpoint ck(dir);
   ExpertHits hits;
@@ -949,6 +951,15 @@ static int exl3_generate(const std::string &dir, int count,
     if (prompt == "-")
       prompt.assign(std::istreambuf_iterator<char>(std::cin), {});
     auto ids = t.cli_chat(prompt, options);
+    std::vector<uka::VisionInjection> injections;
+    if (!image_paths.empty()) {
+      auto inst = std::find(ids.begin(), ids.end(), 3);
+      require(inst != ids.end());
+      std::vector<vision::Image> images;
+      for (const auto &path : image_paths)
+        images.push_back(vision::file(size_t(inst - ids.begin()) + 1, path));
+      injections = vision::prepare(vision_config, ids, std::move(images), limit - count + 1);
+    }
     require(ids.size() + count - 1 <= size_t(limit));
     std::cout << "prompt_tokens=" << ids.size() << std::endl;
     std::cout << "prompt=" << raw << " ids=";
@@ -984,7 +995,8 @@ static int exl3_generate(const std::string &dir, int count,
       if (prefill_profile)
         uka_native_perf_reset();
 #endif
-      int next = model.prefill(ids);
+      int next = injections.empty() ? model.prefill(ids)
+                                    : model.prefill_images(ids, injections);
       auto prefill = elapsed(begin);
       std::vector<int> out{next};
 #ifdef UKA_NATIVE_PROCESS
@@ -1139,19 +1151,21 @@ static ExpertSets load_expert_profile(const std::string &path,
   return sets;
 }
 int main(int argc, char **argv) try {
-  if (argc < 3) {
+  const auto exe = std::filesystem::path(argv[0]).filename();
+  const bool server_alias = exe == "uka-nano-serve" || exe == "uka-nano-serve-native";
+  if (argc < (server_alias ? 2 : 3)) {
     std::cerr << "usage: uka-nano-generate DIR COUNT PROMPT... "
                  "[--mtp|--no-mtp] [--repeat-check] [--serial-prefill] "
                  "[--fixed-count] [--max-seq N] [--mtp-auto] "
                  "[--expert-profile=PATH] [--record-experts=PATH] "
-                 "[--dump-logits=PATH] "
+                 "[--dump-logits=PATH] [--image FILE] [--vision-model DIR] "
                  "[--engram PATH --engram-adapter PATH] "
                  "[--engram-tau F] [--engram-alpha F] [--engram-shuffled] "
                  "[--hcp=off|probe|dispatch|auto]  (default dispatch: the "
                  "8060S carries the routed experts; off when the probe fails)\n"
                  "uka-nano --serve DIR [--port "
                  "N] [--max-seq N] [--hcp=off|probe|dispatch|auto] "
-                 "[--reuse-prefix] (one trusted client only) "
+                 "[--vision-model DIR] [--reuse-prefix] (one trusted client only) "
                  "[--mtp-auto] (--mtp-auto is off by default and re-decides "
                  "the depth for every request)\n";
     return 2;
@@ -1162,7 +1176,10 @@ int main(int argc, char **argv) try {
   bool engram_shuffled = false;
   uint64_t engram_offset = 0;
   uint32_t engram_rows = 0, engram_dim = 0;
-  bool serving = std::string(argv[1]) == "--serve";
+  bool serving = server_alias || std::string(argv[1]) == "--serve";
+  const int model_arg = serving && !server_alias ? 2 : 1;
+  vision::Config vision_config{argv[model_arg], {}};
+  std::vector<std::string> image_paths;
   int port = 18080;
   // Serving accepts the depth policy as an opt-in: without --mtp-auto the
   // served engine is the Plain forward<1> path it has always been. The shape
@@ -1180,11 +1197,22 @@ int main(int argc, char **argv) try {
   bool hcp_cli = false;
   uka::reasoning::Options options;
   uka::SamplingParams sampling;
-  int dest = serving ? 3 : 2;
+  int dest = model_arg + 1;
   for (int i = dest; i < argc; i++) {
     std::string option = argv[i];
     const auto name = option.substr(0, option.find('='));
-    if (uka::sampling::option(name)) {
+    if (name == "--image" || name == "--vision-model") {
+      require(name != option || ++i < argc);
+      std::string value = name == option ? argv[i] : option.substr(name.size() + 1);
+      require(!value.empty());
+      if (name == "--image") {
+        require(!serving);
+        image_paths.push_back(value);
+      } else {
+        require(vision_config.weights.empty());
+        vision_config.weights = value;
+      }
+    } else if (uka::sampling::option(name)) {
       const bool pair = name == option;
       require(!pair || ++i < argc);
       require(uka::sampling::set_option(sampling, name, pair ? argv[i] : option.substr(name.size() + 1)));
@@ -1221,7 +1249,7 @@ int main(int argc, char **argv) try {
       // it by name here instead of letting it break the argv shape later with
       // a message that says nothing about what was wrong.
       throw std::invalid_argument(
-          "--serve takes DIR [--port N] [--max-seq N] "
+          "--serve takes DIR [--port N] [--max-seq N] [--vision-model DIR] "
           "[--hcp=off|probe|dispatch|auto] [--mtp-auto] "
           "[--mtp-depth=1|3] [--reuse-prefix]; got " +
           option);
@@ -1237,8 +1265,8 @@ int main(int argc, char **argv) try {
         throw std::invalid_argument("UKA_HCP takes off|probe|dispatch|auto");
     }
   if (serving) {
-    require(argc == 3);
-    std::string dir = argv[2];
+    require(argc == model_arg + 1);
+    std::string dir = argv[model_arg];
     Tekken t(dir + "/tekken.json");
     // The EXL3-INT8 checkpoint keeps its projections in the trellis format, so
     // the server runs the trellis engine. Past dsa::top the model owns the FP8
@@ -1262,7 +1290,7 @@ int main(int argc, char **argv) try {
                 << " hcp=" << model.hcp_status()
                 << " peak_GiB=" << double(model.gpu[0].peak) / GiB << std::endl;
       require(model.gpu[0].peak <= 31 * GiB);
-      return http::serve(model, t, port, sampling);
+      return http::serve(model, t, port, sampling, &vision_config);
     }
     if (reuse_prefix)
       throw std::invalid_argument(
@@ -1415,8 +1443,11 @@ int main(int argc, char **argv) try {
   if (detect_format(argv[1]) == Exl3Format::Exl3Int8) {
     return exl3_generate(argv[1], count, std::span<char *>(argv + 3, argc - 3),
                          repeat, mtp, auto_mtp, fixed, serial, limit, profile,
-                         record, dump, engram.get(), hcp_mode, mtp_depth, options, sampling);
+                         record, dump, engram.get(), hcp_mode, mtp_depth, options, sampling,
+                         vision_config, image_paths);
   }
+  if (!image_paths.empty())
+    throw std::invalid_argument("--image requires EXL3-INT8");
   // The depth is a property of the EXL3 draft layer this path runs; the other
   // checkpoint format has one fixed shape, so asking for another is a mistake
   // rather than something to ignore.

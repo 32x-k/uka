@@ -1,3 +1,4 @@
+#include "uka/image.hpp"
 #include "uka/vision.hpp"
 #include "uka/prefill_kernels.hpp"
 
@@ -76,53 +77,6 @@ void quantize_bf16_to_uka_q8_pad(const uint16_t* src_bf16, int N, int K_src, int
         });
     }
     for (auto& th : threads) th.join();
-}
-
-bool parse_ppm_p6(const uint8_t* data, size_t len, std::vector<uint8_t>& rgb, int& w, int& h) {
-    if (len < 2 || data[0] != 'P' || data[1] != '6') return false;
-    try {
-        auto image = mm::decode({data, len});
-        rgb = std::move(image.rgb);
-        w = image.width;
-        h = image.height;
-        return true;
-    } catch (const std::invalid_argument&) {
-        return false;
-    }
-}
-
-bool decode_image_via_ffmpeg(const std::string& path, std::vector<uint8_t>& rgb, int& w, int& h, std::string& err) {
-    // Quote path safely for shell
-    std::string safe;
-    safe.reserve(path.size() + 8);
-    safe.push_back('\'');
-    for (char c : path) {
-        if (c == '\'') safe += "'\\''";
-        else safe.push_back(c);
-    }
-    safe.push_back('\'');
-    std::string cmd = "ffmpeg -v error -i " + safe + " -frames:v 1 -f image2pipe -vcodec ppm -";
-    FILE* fp = ::popen(cmd.c_str(), "r");
-    if (!fp) {
-        err = "Failed to invoke ffmpeg for image decoding";
-        return false;
-    }
-    std::vector<uint8_t> ppm;
-    uint8_t buf[16384];
-    size_t n = 0;
-    while ((n = std::fread(buf, 1, sizeof(buf), fp)) > 0) {
-        ppm.insert(ppm.end(), buf, buf + n);
-    }
-    int rc = ::pclose(fp);
-    if (rc != 0 || ppm.empty()) {
-        err = "ffmpeg failed to decode image: " + path;
-        return false;
-    }
-    if (!parse_ppm_p6(ppm.data(), ppm.size(), rgb, w, h)) {
-        err = "Failed to parse decoded PPM stream from ffmpeg";
-        return false;
-    }
-    return true;
 }
 
 } // namespace
@@ -337,8 +291,8 @@ bool VisionEncoder::encode_image_file(const std::string& path, std::vector<float
         std::vector<uint8_t> raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
         std::vector<uint8_t> rgb;
         int w = 0, h = 0;
-        if (parse_ppm_p6(raw.data(), raw.size(), rgb, w, h) ||
-            decode_image_via_ffmpeg(path, rgb, w, h, err)) {
+        if (uka::mm::parse_ppm_p6(raw.data(), raw.size(), rgb, w, h) ||
+            uka::mm::decode_image_via_ffmpeg(path, rgb, w, h, err)) {
             ok = encode_rgb(std::move(rgb), w, h, out_embeds, out_n_tokens, ps, err);
         }
     }
@@ -351,7 +305,7 @@ bool VisionEncoder::encode_image_bytes(const uint8_t* data, size_t len, std::vec
     std::vector<uint8_t> rgb;
     int w = 0, h = 0;
     bool ok = false;
-    if (parse_ppm_p6(data, len, rgb, w, h)) {
+    if (uka::mm::parse_ppm_p6(data, len, rgb, w, h)) {
         ok = encode_rgb(std::move(rgb), w, h, out_embeds, out_n_tokens, ps, err);
     } else {
         if (len >= 2 && data[0] == 'P' && data[1] == '6') {
@@ -380,7 +334,7 @@ bool VisionEncoder::encode_image_bytes(const uint8_t* data, size_t len, std::vec
                 err = "Failed to close temp image file";
             }
             if (wrote) {
-                ok = decode_image_via_ffmpeg(tmp_path, rgb, w, h, err) &&
+                ok = uka::mm::decode_image_via_ffmpeg(tmp_path, rgb, w, h, err) &&
                      encode_rgb(std::move(rgb), w, h, out_embeds, out_n_tokens, ps, err);
             }
             ::unlink(tmp_path);

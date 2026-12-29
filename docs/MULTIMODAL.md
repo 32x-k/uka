@@ -32,6 +32,8 @@ The caller must budget source bytes separately because decoding precedes samplin
 
 * [Mistral 5 Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/params.json)
   uses Pixtral image rows with break and end tokens. Video is rejected.
+  The [Nano EXL3-INT8 CLI and server](../src/nano/README.md#image-input-with-exl3-int8)
+  load the original BF16 vision tensors on CPU for each image-bearing prompt.
 * [Muse Glimmer 1.5](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/config.json)
   uses temporal-first raster patches. For video, pass a timestamp tokenizer
   without automatic BOS/EOS. The caller can select the published

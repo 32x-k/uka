@@ -1,4 +1,4 @@
-# Nano text generation
+# Nano generation
 
 The standalone Nano generator uses a native Nano v15 checkpoint (params.json,
 tekken.json, the consolidated index and all four shards). Build with HIP for
@@ -52,7 +52,7 @@ nonzero. Their numerators sum to `accepted`. The draft receives the normalized
 final wide readout and the next token embedding. Each subsequent draft step
 uses the normalized output of the preceding draft layer. Both inputs
 have their own additional Megatron RMSNorm before projection.
-Vision weights are omitted. At the default capacity both modes bind routed expert
+At the default capacity both modes bind routed expert
 IDs 0 through 232 to gfx1201 and the remaining IDs to gfx1151. Larger
 capacities automatically reduce this split to reserve cache space.
 MTP has a separate dense draft cache and is limited to 2048. The loader
@@ -95,6 +95,49 @@ and `--repeat-check` for greedy repeatability. MTP uses the scalar prompt
 path. The device test covers projection layout, causal convolution, GDP
 state and expert tiles without loading the checkpoint.
 
+## Image input with EXL3-INT8
+
+Both the HIP and Native generators accept repeated `--image FILE` options.
+Images appear in argument order immediately after the opening instruction
+token of each prompt. `--vision-model DIR` points to the original Nano
+checkpoint containing params.json, the consolidated index and the original
+vision shard. If omitted, the loader looks in the language model directory
+and then in its sibling with the `-EXL3-INT8` suffix removed.
+
+Build the server aliases and generators with
+`cmake --build build --target uka-nano-serve uka-nano-serve-native`.
+With both GPUs leased, for example:
+
+```sh
+gpu-run all -- ./build/uka-nano-generate "$EXL3_DIR" 128 "Describe this image" --image photo.jpg --vision-model "$ORIGINAL_DIR"
+gpu-run all --detach -- ./build/uka-nano-serve-native "$EXL3_DIR" --vision-model "$ORIGINAL_DIR" --port 18080
+```
+
+The server aliases take the same options as the corresponding generator
+with `--serve`. User content arrays preserve the order of text and inline
+image parts. For example, this request contains one red PPM pixel:
+
+```json
+{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/ppm;base64,UDYKMSAxCjI1NQr/AAA="}},{"type":"text","text":"What color is this?"}]}],"max_tokens":128}
+```
+
+Video and remote URLs return HTTP 400 before streaming starts. P6 PPM works
+directly. PNG and JPEG use libpng and TurboJPEG when found at configure time.
+Other builds and WebP require ffmpeg. The server limits decoded RGB data
+to 256 MiB per request. Image patches, row breaks and end markers count
+towards the context limit. Smaller images reduce CPU encoding time.
+
+The CPU loads only the vision tensors once per image-bearing prompt and
+releases the FP32 tower after encoding. Allow about 7 GiB of extra host RAM
+for small images and more for large grids. Text requests skip the tower.
+Image requests bypass token-only prefix reuse. The existing generation
+timers exclude image preparation.
+
+To test the loader and prompt construction on CPU, build
+`uka-nano-vision-test` and run
+`./build/uka-nano-vision-test "$EXL3_DIR" "$ORIGINAL_DIR"` with the usual
+sibling layout. Without arguments it runs the model-free checks.
+
 ## Local chat server
 
 Build the `uka-nano` target above. With both GPUs leased, run the server
@@ -111,9 +154,9 @@ The loopback-only server accepts one request at a time. POST JSON to
 {"model":"mistral-5-nano","messages":[{"role":"user","content":"こんにちは"}],"stream":true,"max_tokens":512}
 ```
 
-This is a text-only greedy endpoint. It accepts string messages, function
-tools, and either max_tokens or max_completion_tokens. Sampling options
-are ignored. SSE emits reasoning_content, content and structured tool_calls,
+The endpoint accepts string messages, function tools and either max_tokens
+or max_completion_tokens. EXL3-INT8 also accepts the image parts above.
+SSE emits reasoning_content, content and structured tool_calls,
 then a finish reason and [DONE]. Tool arguments are returned to the caller
 for validation and execution. SIGINT stops the server between generation
 steps or prefill chunks. Wait for the job to exit before releasing the lease.

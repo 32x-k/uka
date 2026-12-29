@@ -2,6 +2,7 @@
 #include <cmath>
 #include <numeric>
 #include <stdexcept>
+#include <thread>
 
 namespace uka::mm {
 namespace {
@@ -17,6 +18,38 @@ Matrix linear(const Linear &layer, std::span<const float> x, size_t rows) {
     check(layer.weight.size() / m == n && layer.weight.size() % m == 0 &&
           (layer.bias.empty() || layer.bias.size() == m) && rows <= Matrix().max_size() / m);
     Matrix out(rows * m);
+    // Large image towers stream gigabytes of weights. Process 16 patches
+    // together, vectorizing across independent rows without reassociating
+    // any dot product. Each worker owns a disjoint band of output channels.
+    if (rows >= 4 && m >= 1024 && n >= 512) {
+        constexpr size_t tile = 16;
+        const size_t blocks = (rows + tile - 1) / tile;
+        check(blocks <= Matrix().max_size() / tile / n);
+        Matrix packed(blocks * n * tile);
+        for (size_t r = 0; r < rows; ++r)
+            for (size_t k = 0; k < n; ++k)
+                packed[(r / tile * n + k) * tile + r % tile] = x[r * n + k];
+        const auto workers = std::clamp(std::thread::hardware_concurrency(), 1u, 16u);
+        {
+            std::vector<std::jthread> threads;
+            for (unsigned t = 0; t < workers; ++t)
+                threads.emplace_back([&, t] {
+                    for (size_t d = t * m / workers; d < (t + 1) * m / workers; ++d)
+                        for (size_t b = 0; b < blocks; ++b) {
+                            std::array<float, tile> sums;
+                            sums.fill(layer.bias.empty() ? 0 : layer.bias[d]);
+                            for (size_t k = 0; k < n; ++k) {
+                                float weight = layer.weight[d * n + k];
+                                for (size_t j = 0; j < tile; ++j)
+                                    sums[j] += packed[(b * n + k) * tile + j] * weight;
+                            }
+                            for (size_t j = 0; j < std::min(tile, rows - b * tile); ++j)
+                                out[(b * tile + j) * m + d] = sums[j];
+                        }
+                });
+        }
+        return out;
+    }
     for (size_t r = 0; r < rows; ++r)
         for (size_t d = 0; d < m; ++d) {
             float sum = layer.bias.empty() ? 0 : layer.bias[d];

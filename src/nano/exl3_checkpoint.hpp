@@ -19,8 +19,8 @@ enum class Exl3Format { Mxfp4, Exl3Int8 };
 // Official MXFP4 builds ship a consolidated index; EXL3-INT8 builds ship
 // model-*.safetensors shards and move the embeddings to Int8W32.
 inline Exl3Format detect_format(const std::filesystem::path &dir) {
-  if (std::filesystem::exists(dir / "consolidated.safetensors.index.json"))
-    return Exl3Format::Mxfp4;
+  // A co-located original index can supply the EXL3 vision tower.
+  // Prefer an explicit Int8W32 language table when both indices exist.
   std::ifstream index(dir / "model.safetensors.index.json");
   // Anything else is left to the MXFP4 reader, which reports its own errors.
   if (!index)
@@ -29,6 +29,8 @@ inline Exl3Format detect_format(const std::filesystem::path &dir) {
   for (auto &name : field(j, "weight_map").obj_keys)
     if (name.starts_with("tok_embeddings.int8_w32"))
       return Exl3Format::Exl3Int8;
+  if (std::filesystem::exists(dir / "consolidated.safetensors.index.json"))
+    return Exl3Format::Mxfp4;
   throw std::runtime_error("unsupported safetensors layout: " + dir.string());
 }
 

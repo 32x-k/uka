@@ -2,6 +2,7 @@
 #pragma once
 #include "uka/sampling_options.hpp"
 #include "tekken.hpp"
+#include "vision.hpp"
 #include "uka/server_format.hpp"
 #include <arpa/inet.h>
 #include <ctime>
@@ -119,6 +120,7 @@ struct Request {
   uka::SamplingParams sampling;
   std::unique_ptr<uka::structured::Grammar> grammar;
   std::vector<int> ids{Tekken::bos};
+  std::vector<uka::VisionInjection> injections;
   int count;
   bool stream;
   bool include_usage = false;
@@ -126,7 +128,8 @@ struct Request {
   string model;
   template<class Tokenizer>
   Request(const Tokenizer &t, const string &body, int limit,
-          uka::SamplingParams defaults = {})
+          uka::SamplingParams defaults = {},
+          const vision::Config *vision_config = nullptr)
       : root(document(body)), sampling(defaults) {
     require(uka::sampling::read_json(root, sampling));
     stream = root.get("stream") && flag(root, "stream");
@@ -168,6 +171,8 @@ struct Request {
       });
       sampling.grammar = grammar.get();
     }
+    std::vector<vision::Image> images;
+    size_t decoded_bytes = 0;
     bool first_user = true;
     for (auto &m : messages) {
       auto role = str(m, "role");
@@ -191,12 +196,35 @@ struct Request {
         }
         if (first_user) t.settings(ids, options);
         first_user = false;
-        section(3, str(m, "content"));
+        if (auto c = m.get("content"); c && c->type == Json::Array) {
+          ids.push_back(3);
+          for (const auto &part : c->arr) {
+            auto type = str(part, "type");
+            if (type == "text") {
+              text(str(part, "text"));
+            } else if (type == "image_url" && vision_config) {
+              auto url = part.get("image_url");
+              require(url);
+              images.push_back(vision::inline_image(ids.size(),
+                  url->type == Json::String ? url->sval : str(*url, "url")));
+              decoded_bytes += images.back().media.rgb.size();
+              if (decoded_bytes > 256u * 1024 * 1024)
+                throw std::invalid_argument("decoded images exceed 256 MiB");
+            } else {
+              throw std::invalid_argument("unsupported Nano content part (video is not supported)");
+            }
+          }
+          ids.push_back(4);
+        } else {
+          section(3, str(m, "content"));
+        }
       } else if (role == "assistant") {
         auto thought = uka::reasoning::history(m);
         if (!thought.empty()) section(34, thought);
-        if (auto c = m.get("content"); c && c->type == Json::String)
+        if (auto c = m.get("content"); c && c->type != Json::Null) {
+          require(c->type == Json::String);
           text(c->sval);
+        }
         if (auto calls = m.get("tool_calls"); calls && calls->type != Json::Null) {
           for (auto &call : field(m, "tool_calls", Json::Array).arr) {
             auto &fn = field(call, "function");
@@ -227,13 +255,14 @@ struct Request {
         require(false);
     }
     require(!first_user && ids.size() <= size_t(limit));
-    auto available = limit - ids.size() + 1;
-    auto n = root.get("max_completion_tokens")
-                 ? number(root, "max_completion_tokens")
-             : root.get("max_tokens") ? number(root, "max_tokens")
-                                      : std::min<size_t>(1024, available);
-    require(n > 0 && n <= available);
-    count = int(n);
+    const char *budget = root.get("max_completion_tokens") ? "max_completion_tokens"
+                         : root.get("max_tokens") ? "max_tokens" : nullptr;
+    auto n = budget ? number(root, budget) : 1;
+    require(n > 0 && n <= limit - ids.size() + 1);
+    if (!images.empty())
+      injections = vision::prepare(*vision_config, ids, std::move(images),
+                                   limit - int(n) + 1);
+    count = budget ? int(n) : std::min(1024, limit - int(ids.size()) + 1);
   }
 };
 
@@ -312,7 +341,7 @@ void complete(int fd, const Request &r, const Tekken &t, Engine &engine) {
        !delta("\"role\":\"assistant\"")))
     return;
   if constexpr (requires { engine.reset(r.ids); })
-    engine.reset(r.ids);
+    engine.reset(r.injections.empty() ? std::span<const int>(r.ids) : std::span<const int>{});
   else
     engine.reset();
   engine.sampler.reset(r.sampling, r.ids);
@@ -327,7 +356,14 @@ void complete(int fd, const Request &r, const Tekken &t, Engine &engine) {
   // an MTP round appends the prefix it committed. The loop below turns them
   // into events one at a time, so a round that commits several tokens still
   // produces the same ordered stream a Plain step would have produced.
-  std::vector<int> toks{engine.prefill_prompt(r.ids, false)};
+  auto prefill = [&] {
+    if constexpr (requires { engine.prefill_images(r.ids, r.injections); })
+      if (!r.injections.empty())
+        return engine.prefill_images(r.ids, r.injections);
+    require(r.injections.empty());
+    return engine.prefill_prompt(r.ids, false);
+  };
+  std::vector<int> toks{prefill()};
   size_t next = 0;
   uka::ChatMarkupParser parser(r.policy.tools());
   size_t accepted = 0;
@@ -438,7 +474,8 @@ void complete(int fd, const Request &r, const Tekken &t, Engine &engine) {
     return;
   }
   if constexpr (requires { engine.remember_answer(r.ids, toks); })
-    engine.remember_answer(r.ids, toks);
+    if (r.injections.empty())
+      engine.remember_answer(r.ids, toks);
   auto finish = quote(!calls.empty()    ? "tool_calls"
                       : !stop_hit && used == r.count ? "length"
                                         : "stop");
@@ -467,7 +504,8 @@ struct Socket {
   }
 };
 template <class Engine> int serve(Engine &engine, const Tekken &t, int port,
-                                 uka::SamplingParams defaults = {}) {
+                                 uka::SamplingParams defaults = {},
+                                 const vision::Config *vision_config = nullptr) {
   struct sigaction sa{};
   sa.sa_handler = interrupt;
   sigemptyset(&sa.sa_mask);
@@ -514,12 +552,17 @@ template <class Engine> int serve(Engine &engine, const Tekken &t, int port,
     }
     std::unique_ptr<Request> request;
     try {
-      request = std::make_unique<Request>(t, req.body, engine.limit, defaults);
+      request = std::make_unique<Request>(t, req.body, engine.limit, defaults, vision_config);
     } catch (const std::invalid_argument &ex) {
       send_http_json(
           client.fd, 400, "Bad Request",
           "{\"error\":{\"message\":" + quote(string(ex.what()) == "invalid Nano tensor"
                   ? "invalid chat request or context limit exceeded" : ex.what()) + "}}");
+      continue;
+    } catch (const std::exception &ex) {
+      std::cerr << "Nano request failed: " << ex.what() << '\n';
+      send_http_json(client.fd, 500, "Internal Server Error",
+                     R"({"error":{"message":"failed to prepare request"}})");
       continue;
     }
     complete(client.fd, *request, t, engine);

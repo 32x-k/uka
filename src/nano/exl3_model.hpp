@@ -10,6 +10,7 @@
 // decides placement and drives the same reference arithmetic the MXFP4 path
 // uses for the residual, routing, GDP recurrence and head selection.
 #include "uka/common_sampling.hpp"
+#include "uka/vision_injection.hpp"
 #include "commit.hpp"
 #include "draft_readback.hpp"
 #include "descriptor_slots.hpp"
@@ -3814,6 +3815,29 @@ struct Exl3Model {
     return y;
   }
 
+  // Borrow only during prefill. The same pad IDs can describe entirely
+  // different images, so no token-only snapshot is valid for this pass.
+  std::span<const uka::VisionInjection> visual_rows;
+  int prefill_images(std::span<const int> ids,
+                     std::span<const uka::VisionInjection> images) {
+    require(position == 0 && !images.empty() &&
+            uka::valid_injections(images, int(ids.size()), D));
+    struct Clear {
+      decltype(visual_rows) &rows;
+      ~Clear() { rows = {}; }
+    } clear{visual_rows};
+    visual_rows = images;
+    return prefill(ids);
+  }
+
+  void overlay(float *dst, int offset, int rows) {
+    uka::visit_injections(visual_rows, offset, rows, D, [&](int row, auto data, auto) {
+      HIP(hipMemcpy(dst + size_t(row) * D, data.data(), data.size_bytes(),
+                    hipMemcpyHostToDevice));
+      return true;
+    });
+  }
+
   template <size_t M> void embed_dev(const std::array<int, M> &ids) {
     auto &e = int8.at("tok_embeddings");
     require(e.rows == 262144 && e.cols == D);
@@ -3836,6 +3860,8 @@ struct Exl3Model {
     use(0);
     int8w32_rows<<<int(M), 64, 0, 0>>>(e.q, e.scales, ids_dev, int(M), D, out,
                                      e.rows);
+    if (!visual_rows.empty())
+      overlay(out, position, int(M));
     wide_init<<<dim3(int(M), (D + 255) / 256), 256, 0, 0>>>(wide, out, D);
     HIP(hipGetLastError());
   }
@@ -6119,6 +6145,8 @@ struct Exl3Model {
     auto &te = int8.at("tok_embeddings");
     int8w32_rows<<<1, 64, 0, 0>>>(te.q, te.scales, ids_dev + emb, 1, D, dtmp,
                                  te.rows);
+    if (!visual_rows.empty())
+      overlay(dtmp, pos + 1, 1);
     rms_norm<<<1, 256, 0, 0>>>(dtmp, vdev("mtp_norm_e.weight"), D);
     HIP(hipMemcpyAsync(dtmp + D, h, D * sizeof(float),
                        hipMemcpyDeviceToDevice, 0));
@@ -6528,6 +6556,8 @@ struct Exl3Model {
     use(0);
     auto &te = int8.at("tok_embeddings");
     int8w32_rows<<<pairs, 64>>>(te.q, te.scales, ids_dev, pairs, D, act, te.rows);
+    if (!visual_rows.empty())
+      overlay(act, base + 1, pairs);
     rms_norm<<<pairs, 256>>>(act, vdev("mtp_norm_e.weight"), D);
     float *h = act + size_t(pairs) * D;
     HIP(hipMemcpyAsync(h, dhid, size_t(pairs) * D * sizeof(float),
@@ -6627,7 +6657,7 @@ struct Exl3Model {
                       !logit_dump && !prefill_wmma() && !fuse_mode() &&
                       !desc_fuse_forced_ && cap == chunk && hcp_active();
     const bool drafts = mtp && !sampler.active();
-    const bool reuse = can_reuse();
+    const bool reuse = visual_rows.empty() && can_reuse();
     int save_at = -1, saved = 0, edit = 0;
     edit_at = 0;
     reused_tokens = position;

@@ -12,18 +12,29 @@ struct Weight {
   int expert = -1;
 };
 struct Checkpoint {
-  Native cfg;
+  Native cfg{};
   std::map<std::string, Weight> weights;
   std::array<std::ifstream, 4> files;
-  explicit Checkpoint(const std::filesystem::path &dir, bool mtp = false) {
-    std::ifstream params(dir / "params.json");
-    cfg = Native::read(params);
+  enum class Scope { Language, Vision };
+  explicit Checkpoint(const std::filesystem::path &dir, bool mtp = false,
+                      Scope scope = Scope::Language) {
+    const bool vision = scope == Scope::Vision;
+    auto visual = [](const std::string &key) {
+      return key.starts_with("vision_") || key.starts_with("patch_merger.") ||
+             key.starts_with("pre_mm_projector_norm.");
+    };
+    if (!vision) {
+      std::ifstream params(dir / "params.json");
+      cfg = Native::read(params);
+    }
     std::ifstream index(dir / "consolidated.safetensors.index.json");
     auto j = document(std::string(std::istreambuf_iterator<char>(index), {}));
     auto &wm = field(j, "weight_map");
     std::map<std::string, std::string> pending;
     for (size_t i = 0; i < wm.obj_keys.size(); i++) {
       auto &v = wm.obj_vals[i];
+      if (vision && !visual(wm.obj_keys[i]))
+        continue;
       require(v.type == Json::String &&
               pending.emplace(wm.obj_keys[i], v.sval).second);
     }
@@ -31,6 +42,10 @@ struct Checkpoint {
     for (int i = 0; i < 4; i++) {
       auto name =
           "consolidated-0000" + std::to_string(i + 1) + "-of-00004.safetensors";
+      if (vision && std::ranges::none_of(pending, [&](const auto &entry) {
+            return entry.second == name;
+          }))
+        continue;
       auto &in = files[i];
       in.exceptions(std::ios::failbit | std::ios::badbit);
       in.open(dir / name, std::ios::binary);
@@ -44,6 +59,8 @@ struct Checkpoint {
       for (size_t k = 0; k < header.obj_keys.size(); k++) {
         auto &key = header.obj_keys[k];
         if (key == "__metadata__")
+          continue;
+        if (vision && !visual(key))
           continue;
         require(pending.at(key) == name);
         pending.erase(key);
@@ -65,22 +82,25 @@ struct Checkpoint {
           w.shape.push_back(int(d));
         }
         require(bytes == w.bytes);
-        if ((mtp && key.starts_with("mtp_")) || key.starts_with("layers.") ||
+        if (vision || (mtp && key.starts_with("mtp_")) || key.starts_with("layers.") ||
             key == "tok_embeddings.weight" || key == "output.weight" ||
             key == "norm.weight" || key == "wide_residual_readout.read_logit")
           weights.emplace(key, std::move(w));
         else
-          require(key.starts_with("mtp_") || key.starts_with("vision_") ||
-                  key.starts_with("patch_merger.") ||
-                  key.starts_with("pre_mm_projector_norm."));
+          require(key.starts_with("mtp_") || visual(key));
       }
       uint64_t end = 0;
       for (auto [a, b] : ranges) {
-        require(a == end);
+        require(vision ? a >= end : a == end);
         end = b;
       }
-      require(n + 8 + end == std::filesystem::file_size(dir / name));
+      auto size = std::filesystem::file_size(dir / name);
+      require(vision ? n + 8 + end <= size : n + 8 + end == size);
       total += end;
+    }
+    if (vision) {
+      require(pending.empty() && !weights.empty());
+      return;
     }
     require(pending.empty() &&
             total == number(field(j, "metadata"), "total_size"));

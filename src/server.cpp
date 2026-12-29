@@ -1,3 +1,4 @@
+#include "uka/image.hpp"
 #include "uka/structured_output.hpp"
 #include "uka/sampling_options.hpp"
 #include "uka/server.hpp"
@@ -135,52 +136,6 @@ bool read_http_request(int fd, HttpRequest& req) {
     if (qm != std::string::npos) req.path.resize(qm);
     req.body = raw.substr(hdr_end + 4, content_len);
     return true;
-}
-
-std::vector<uint8_t> decode_base64(const std::string& in) {
-    static constexpr int8_t kLut[256] = {
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
-        52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
-        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
-        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
-        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
-        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
-    };
-    std::vector<uint8_t> out;
-    out.reserve((in.size() * 3) / 4);
-    uint32_t val = 0;
-    int valb = -8;
-    for (unsigned char c : in) {
-        if (c == '=') break;
-        int8_t d = kLut[c];
-        if (d < 0) continue;
-        val = (val << 6) | static_cast<uint32_t>(d);
-        valb += 6;
-        if (valb >= 0) {
-            out.push_back(static_cast<uint8_t>((val >> valb) & 0xFFu));
-            valb -= 8;
-        }
-    }
-    return out;
-}
-
-size_t inline_image_base64_payload_pos(const std::string& url) {
-    static constexpr char kPrefix[] = "data:image/";
-    constexpr size_t prefix_len = sizeof(kPrefix) - 1;
-    if (url.rfind(kPrefix, 0) != 0) return std::string::npos;
-    const size_t marker = url.find(";base64,", prefix_len);
-    if (marker == std::string::npos) return std::string::npos;
-    return marker + 8;
 }
 
 volatile sig_atomic_t g_stop_server = 0;
@@ -709,7 +664,7 @@ private:
                     continue;
                 }
                 const std::string& u = part.text;
-                const size_t payload_pos = inline_image_base64_payload_pos(u);
+                const size_t payload_pos = uka::mm::inline_image_base64_payload_pos(u);
                 if (payload_pos == std::string::npos) {
                     vis_err = "image_url must be an inline base64 data URI (data:image/...;base64,...)";
                     break;
@@ -719,7 +674,7 @@ private:
                     break;
                 }
                 VisionInjection inj{};
-                auto raw = decode_base64(u.substr(payload_pos));
+                auto raw = uka::mm::decode_base64(u.substr(payload_pos));
                 const bool ok = engine_.vision().encode_image_bytes(
                     raw.data(), raw.size(), inj.embeds, inj.n_tokens,
                     engine_.runtime().primary_stream(), vis_err);
