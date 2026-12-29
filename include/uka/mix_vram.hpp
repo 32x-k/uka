@@ -52,6 +52,24 @@ inline MixVram estimate_mix_vram(const Qwen4ExpConfig& c, uint64_t seq, uint64_t
             twx ? rows * (c.indexer_key_length * sizeof(float) + 64 * sizeof(uint16_t)) : 0};
 }
 
+// Moving from one chunk to four grows only the routed pairs and
+// the per-token residual, three hidden rows, injection, index and token.
+// Dense projection and recurrent scratch stay at one chunk.
+inline uint64_t mix_route_bundle_bytes(const Qwen4ExpConfig& c, uint64_t chunk) {
+    const uint64_t h = c.embedding_length, ffn = c.expert_ffn_length;
+    const uint64_t per_pair = std::max(h, 2 * ffn) + ffn;
+    const uint64_t per_token = c.hc_dim() + 3 * h + c.hc_count + c.indexer_key_length + 1;
+    // Include the route buckets and allocation granularity.
+    return 3 * chunk * sizeof(float) * (per_token + c.expert_used_count * per_pair) + (32ull << 20);
+}
+
+inline bool mix_route_bundle_fits(uint64_t bytes, uint64_t vocab, uint64_t available, uint64_t free) {
+    // Leave the optional 3-bit greedy index, its radii and allocator margin
+    // the same space it would have had without bundling.
+    const uint64_t index = vocab * (2048 * 3 / 8 + sizeof(uint32_t)) + (160ull << 20);
+    return available >= bytes + index && free >= bytes + index + kVramGiB;
+}
+
 struct MixPlacement {
     bool kv, twx;
     uint64_t primary;

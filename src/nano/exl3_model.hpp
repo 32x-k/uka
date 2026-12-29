@@ -22,6 +22,10 @@
 #include "exl3_grouped.hpp"
 #include "exl3_head.hpp"
 #include "weight_upload.hpp"
+#ifdef UKA_NATIVE_PROCESS
+#include "uka/direct_reader.hpp"
+#include <thread>
+#endif
 // hcp_kernels.hpp defines HCP_DEVICE_CODE before it includes hcp.hpp, so it has
 // to come first: otherwise the shared POD helpers are parsed host-only and the
 // router kernels cannot call them.
@@ -157,53 +161,12 @@ __global__ __launch_bounds__(256) void wide_read_cached(
     value[i] = x;
     acc += double(x * x);
   }
-  __shared__ double sum[8];
-  __shared__ float inv;
-#pragma unroll
-  for (int s = 1; s < 32; s *= 2)
-    acc += __shfl_down(acc, s, 32);
-  if (!(t % 32))
-    sum[t / 32] = acc;
-  __syncthreads();
-  if (t < 32) {
-    acc = t < 8 ? sum[t] : 0;
-#pragma unroll
-    for (int s = 1; s < 8; s *= 2)
-      acc += __shfl_down(acc, s, 32);
-    if (!t)
-      inv = float(1.0 / sqrt(acc / D + 1e-5f));
-  }
-  __syncthreads();
+  const float inv = rms_inverse_256(acc);
 #pragma unroll
   for (int i = 0; i < D / 256; i++) {
     int c = i * 256 + t;
     dst[c] = value[i] * inv * gain[c];
   }
-}
-
-// In-place RMS norm of one row per block.
-__global__ __launch_bounds__(256) void rms_norm(float *__restrict__ x,
-                                               const float *__restrict__ gain,
-                                               int dim) {
-  float *p = x + size_t(blockIdx.x) * dim;
-  double acc = 0;
-  for (int i = threadIdx.x; i < dim; i += blockDim.x)
-    acc += double(p[i] * p[i]);
-  __shared__ double sd[256];
-  __shared__ float sinv;
-  sd[threadIdx.x] = acc;
-  __syncthreads();
-  for (int step = 1; step < 256; step *= 2) {
-    if (!(threadIdx.x & (2 * step - 1)))
-      sd[threadIdx.x] += sd[threadIdx.x + step];
-    __syncthreads();
-  }
-  if (!threadIdx.x)
-    sinv = float(1.0 / sqrt(sd[0] / dim + 1e-5f));
-  __syncthreads();
-  const float inv = sinv;
-  for (int i = threadIdx.x; i < dim; i += blockDim.x)
-    p[i] = p[i] * inv * gain[i];
 }
 
 // wide[m][s] = keep[s] * wide[m][s] + weight[s] * y[m]
@@ -378,87 +341,6 @@ __global__ __launch_bounds__(256) void moe_combine(
 }
 
 
-// First index of the maximum, the answer std::max_element gives. A row with no
-// finite value reports -1 instead of index 0: a non-finite head means the row
-// cannot be decoded, and picking an arbitrary token would hide it. Every
-// comparison ignores a NaN, so the check is a separate pass over the value.
-__global__ void argmax_part(const float *__restrict__ s, int n, int stride,
-                            float *__restrict__ val, int *__restrict__ idx) {
-  const float *p = s + size_t(blockIdx.y) * n;
-  float bv = -INFINITY;
-  int bi = n;
-  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
-    float v = p[i];
-    if (v > bv) {
-      bv = v;
-      bi = i;
-    }
-  }
-  __shared__ float sv[256];
-  __shared__ int si[256];
-  sv[threadIdx.x] = bv;
-  si[threadIdx.x] = bi;
-  __syncthreads();
-  for (int step = 1; step < 256; step *= 2) {
-    if (!(threadIdx.x & (2 * step - 1))) {
-      float ov = sv[threadIdx.x + step];
-      int oi = si[threadIdx.x + step];
-      if (ov > sv[threadIdx.x] ||
-          (ov == sv[threadIdx.x] && oi < si[threadIdx.x])) {
-        sv[threadIdx.x] = ov;
-        si[threadIdx.x] = oi;
-      }
-    }
-    __syncthreads();
-  }
-  float *vo = val + size_t(blockIdx.y) * gridDim.x;
-  int *io = idx + size_t(blockIdx.y) * gridDim.x;
-  if (!threadIdx.x) {
-    const bool finite = sv[0] - sv[0] == 0.f && si[0] < n;
-    vo[blockIdx.x] = sv[0];
-    io[blockIdx.x] = finite ? si[0] : -1;
-  }
-}
-
-__global__ void argmax_final(const float *__restrict__ val,
-                             const int *__restrict__ idx, int n,
-                             int *__restrict__ best) {
-  val += size_t(blockIdx.y) * n;
-  idx += size_t(blockIdx.y) * n;
-  float bv = -INFINITY;
-  int bi = 0x7fffffff;
-  for (int i = threadIdx.x; i < n; i += blockDim.x) {
-    float v = val[i];
-    int k = idx[i];
-    if (k < 0)
-      continue; // that partial had no finite value
-    if (v > bv || (v == bv && k < bi)) {
-      bv = v;
-      bi = k;
-    }
-  }
-  __shared__ float sv[64];
-  __shared__ int si[64];
-  sv[threadIdx.x] = bv;
-  si[threadIdx.x] = bi;
-  __syncthreads();
-  for (int step = 1; step < 64; step *= 2) {
-    if (!(threadIdx.x & (2 * step - 1))) {
-      float ov = sv[threadIdx.x + step];
-      int oi = si[threadIdx.x + step];
-      if (ov > sv[threadIdx.x] ||
-          (ov == sv[threadIdx.x] && oi < si[threadIdx.x])) {
-        sv[threadIdx.x] = ov;
-        si[threadIdx.x] = oi;
-      }
-    }
-    __syncthreads();
-  }
-  if (!threadIdx.x)
-    best[blockIdx.y] =
-        (si[0] != 0x7fffffff && sv[0] - sv[0] == 0.f) ? si[0] : -1;
-}
-
 // One EXL3 matrix resident on one device.
 struct Exl3Mat {
   int rows = 0, cols = 0, rate = 0, dev = 0;
@@ -602,12 +484,20 @@ struct Exl3Model {
   // Native maps pinned GTT in both VMs. A shared mailbox selects direct
   // producer/consumer access to the matching pinned staging slots.
   HcpMailbox *hcp_shared = nullptr;
-  // One immutable suffix of the output table in UMA. Keep the entire
+  // Mirror the tail and optional witness rows in UMA. Keep the entire
   // primary copy for fallback, non-dispatched execution and larger batches.
   static constexpr int head_tail = 3 * 16384;
   static constexpr int cut_tail = head_tail - 4096;
+  static constexpr int indexed_tail = 65536;
+  static constexpr int witness_start = 1024, witness_rows = 3072;
+  static constexpr int helper_rows = indexed_tail + witness_rows;
   int8_t *head_replica = nullptr;
+  uint32_t *peer_hi = nullptr;
+  float *peer_rad = nullptr;
+  head_index::State *peer_bound = nullptr;
   uint32_t *head_hi = nullptr;
+  uint32_t *head_fifth = nullptr;
+  float *head_rad5 = nullptr;
   float *head_rad = nullptr;
   head_index::State *head_bound = nullptr;
   // At most three drafts followed by one target before the host reads IDs.
@@ -2524,7 +2414,31 @@ struct Exl3Model {
         HIP(hipHostMalloc(&jobs_pin[d][r], jobs_cap * sizeof(Exl3Job)));
         HIP(hipHostMalloc(&dense_pin[d][r], jobs_cap * sizeof(DenseJob)));
       }
+#ifdef UKA_NATIVE_PROCESS
+    // Warm only cold files. Keep all tensor validation, upload slots and GPU
+    // work on the loading thread and join the reader before inference.
+    std::jthread prefetch;
+    if (dual_moe && !ck.metadata_only) {
+      try {
+        prefetch = std::jthread([this](std::stop_token stop) {
+          for (const auto &path : ck.shard_paths) {
+            if (stop.stop_requested())
+              break;
+            uka::prefetch_checkpoint_file(stop, path);
+          }
+        });
+      } catch (const std::system_error &) {
+        // Continue with the original synchronous reader.
+      }
+    }
+#endif
     load();
+#ifdef UKA_NATIVE_PROCESS
+    if (prefetch.joinable()) {
+      prefetch.request_stop();
+      prefetch.join();
+    }
+#endif
     // The indexer norms are small BF16 vectors. Copy them into the long block
     // once, before the expert weights fill the card, instead of letting the
     // first forward pass ask the arena for a new chunk under pressure.
@@ -5922,15 +5836,25 @@ struct Exl3Model {
     constexpr size_t bytes =
         packed + sizeof(float) * local + sizeof(head_index::State);
     constexpr size_t margin = size_t(128) << 20;
-    if (gpu[0].sample() <= bytes + GiB ||
-        gpu[0].peak + bytes + margin >= 31 * GiB)
+    const size_t free = gpu[0].sample();
+    if (free <= bytes + GiB || gpu[0].peak + bytes + margin >= 31 * GiB)
       return;
-    HIP(hipMalloc(&head_hi, bytes));
+    // Reserve the optional bit plane only from remaining headroom.
+    // Keep expert placement and the greedy index independent of it.
+    constexpr size_t words = size_t(local) * D / 32;
+    constexpr size_t total = bytes + words * sizeof(uint32_t) + local * sizeof(float);
+    const bool fine = free > total + GiB &&
+                      gpu[0].peak + total + margin < 31 * GiB;
+    HIP(hipMalloc(&head_hi, fine ? total : bytes));
     head_rad = reinterpret_cast<float *>(head_hi + packed / 4);
     head_bound = reinterpret_cast<head_index::State *>(head_rad + local);
+    if (fine) {
+      head_fifth = reinterpret_cast<uint32_t *>(head_bound + 1);
+      head_rad5 = reinterpret_cast<float *>(head_fifth + words);
+    }
     HIP(hipMemset(head_bound, 0, sizeof(head_index::State)));
     head_index::pack<<<o.rows / 4, 128>>>(o.q, o.scales, head_hi, head_rad,
-                                         head_bound, local);
+                                         head_bound, local, head_fifth, head_rad5);
     HIP(hipGetLastError());
   }
 
@@ -5939,14 +5863,23 @@ struct Exl3Model {
       return;
     auto &o = int8.at("output");
     require(o.rows == 262144 && o.cols == D);
-    constexpr size_t bytes = size_t(head_tail) * D;
-    constexpr size_t total = bytes + bytes / 32 * sizeof(__half);
+    constexpr size_t per_row = D + D / 32 * sizeof(__half);
+    constexpr size_t base = size_t(head_tail) * per_row;
+    constexpr size_t weights = size_t(helper_rows) * per_row;
+    constexpr size_t total = weights + sizeof(head_index::State) +
+                             size_t(helper_rows) * (D / 2 + sizeof(float));
+    static_assert(helper_rows % 512 == 0 && indexed_tail >= head_tail &&
+                  4 * helper_rows <= chunk * A * F);
     use(1);
-    if (gpu[1].sample() <= total + GiB) {
+    const auto free_bytes = gpu[1].sample();
+    if (free_bytes <= base + GiB) {
       use(0);
       return;
     }
-    HIP(hipMalloc(&head_replica, total));
+    // The two screens use independent lower bounds. Disable the peer
+    // screen if any output scale could invalidate an argmax partition.
+    const bool extra = bounded_head && free_bytes > total + GiB;
+    HIP(hipMalloc(&head_replica, extra ? total : base));
     for (auto &ev : head_events)
       HIP(hipEventCreateWithFlags(&ev.returned, hipEventDisableTiming));
     // Reuse the pinned input buffer before the first forward pass.
@@ -5961,9 +5894,32 @@ struct Exl3Model {
         i += len;
       }
     };
-    const size_t start = size_t(o.rows - head_tail) * D;
+    const int mirrored = extra ? indexed_tail : head_tail;
+    const int rows = extra ? helper_rows : head_tail;
+    const size_t start = size_t(o.rows - mirrored) * D;
+    const size_t bytes = size_t(mirrored) * D;
+    auto *scales = head_replica + size_t(rows) * D;
     mirror(head_replica, o.q + start, bytes);
-    mirror(head_replica + bytes, o.scales + start / 32, total - bytes);
+    mirror(scales, o.scales + start / 32, bytes / 32 * sizeof(__half));
+    if (extra) {
+      // Replicate a small prefix whose exact scores act as additional
+      // witnesses for the tail. Only actual tail rows are returned.
+      constexpr size_t witness = size_t(witness_start) * D;
+      constexpr size_t length = size_t(witness_rows) * D;
+      mirror(head_replica + bytes, o.q + witness, length);
+      mirror(scales + bytes / 32 * sizeof(__half), o.scales + witness / 32,
+             length / 32 * sizeof(__half));
+      peer_hi = reinterpret_cast<uint32_t *>(head_replica + weights);
+      peer_rad = reinterpret_cast<float *>(peer_hi + size_t(helper_rows) * D / 8);
+      peer_bound = reinterpret_cast<head_index::State *>(peer_rad + helper_rows);
+      use(1);
+      HIP(hipMemset(peer_bound, 0, sizeof(head_index::State)));
+      head_index::pack<<<helper_rows / 4, 128>>>(
+          head_replica, reinterpret_cast<const __half *>(scales), peer_hi,
+          peer_rad, peer_bound, helper_rows);
+      HIP(hipGetLastError());
+      HIP(hipStreamSynchronize(0));
+    }
     use(0);
     init_head_index(o);
     for (auto &ev : head_events) {
@@ -5972,22 +5928,41 @@ struct Exl3Model {
     }
   }
 
+  enum class HeadResult { Full, Shortlist, Split };
+
+  void pick_head(HeadResult result, int rows, int n, int *ids) {
+    const int first = result == HeadResult::Split ? n - indexed_tail : 0;
+    argmax_part<<<dim3(64, rows), 256>>>(out, first ? first : n, n, hval, hidx);
+    argmax_final<<<dim3(1, rows), 64>>>(hval, hidx, first, ids);
+    HIP(hipGetLastError());
+  }
+
   // Split across independent vocabulary rows. The primary keeps the
   // original ordering and resolves ties after the source-queued copies.
-  // Only greedy argmax can consume a table with proven losers elided.
-  // The faster local pass covers an extra 4096 rows of the mirrored tail.
+  // Greedy argmax and unmasked top-k may skip strictly dominated rows.
+  // With two indices each GPU filters its own rows. Only the 64
+  // partial maxima and their IDs per row have to cross back for argmax.
   template <int M>
-  void project_head(const Exl3Int8 &o, const float *x, float *y, int slot) {
+  HeadResult project_head(const Exl3Int8 &o, const float *x, float *y, int slot,
+                          int top_k = 0) {
     if (!head_replica || !hcp_active()) {
       int8w32_gemv<M><<<o.rows, 32>>>(o.q, o.scales, x, y, o.rows, o.cols);
-      return;
+      return HeadResult::Full;
     }
     static_assert(M <= 4 && M * D <= chunk * L &&
                   M * head_tail <= chunk * A * F);
-    const bool cut = M <= 2 && head_hi && !logit_dump && !sampler.active();
-    const int remote = cut ? cut_tail : head_tail;
+    const bool cut = head_hi && !logit_dump && (!sampler.active() || top_k);
+    static_assert(uka::sampling::window == 128);
+    const auto history = sampler.penalty_window();
+    const int recent = cut && top_k ? int(history.size()) : 0;
+    if (recent)
+      put_ids(head_bound->history, history.data(), recent);
+    const bool peer_cut = cut && !top_k && peer_hi;
+    const int remote = peer_cut ? indexed_tail : (cut ? cut_tail : head_tail);
     const int local = o.rows - remote;
-    const int off = head_tail - remote;
+    // Sampling and full-logit reads use the original, shorter suffix
+    // even if the peer owns the larger replica.
+    const int off = (peer_hi ? indexed_tail : head_tail) - remote;
     auto &ev = head_events.at(slot);
     // The final expert combine has joined the peer stream. Stage and
     // preactivation storage are idle until the next expert pass.
@@ -5996,35 +5971,63 @@ struct Exl3Model {
     HIP(hipMemcpyPeerAsync(stage[1], gpu[1].id, x, gpu[0].id,
                            M * D * sizeof(float), hcp_copy));
     HIP(hipEventRecord(ev.copied, hcp_copy));
-    if constexpr (M <= 2) {
-      if (cut)
-        head_index::launch<M>(o.q, o.scales, head_hi, head_rad, x, y, local,
-                              o.rows, head_bound, 0);
-    }
-    if (!cut)
+    if (cut)
+      head_index::launch<M>(o.q, o.scales, head_hi, top_k ? head_rad5 : head_rad,
+                            x, y, local, o.rows, head_bound, 0, top_k, head_fifth, recent);
+    else
       int8w32_gemv<M><<<local, 32>>>(o.q, o.scales, x, y, o.rows, o.cols);
     HIP(hipGetLastError());
     use(1);
     HIP(hipStreamWaitEvent(streams[1], ev.copied, 0));
-    auto *scales =
-        reinterpret_cast<const __half *>(head_replica + head_tail * D);
-    int8w32_gemv<M><<<remote, 32, 0, streams[1]>>>(
-        head_replica + off * D, scales + off * (D / 32), stage[1], pre[1],
-        remote, D);
+    auto *scales = reinterpret_cast<const __half *>(
+        head_replica + size_t(peer_hi ? helper_rows : head_tail) * D);
+    if (peer_cut)
+      head_index::launch<M>(head_replica, scales, peer_hi, peer_rad, stage[1],
+                            pre[1], helper_rows, helper_rows, peer_bound, streams[1]);
+    else
+      int8w32_gemv<M><<<remote, 32, 0, streams[1]>>>(
+          head_replica + off * D, scales + off * (D / 32), stage[1], pre[1],
+          remote, D);
     HIP(hipGetLastError());
-    for (int m = 0; m < M; ++m)
-      HIP(hipMemcpyPeerAsync(y + m * o.rows + local, gpu[0].id,
-                             pre[1] + m * remote, gpu[1].id,
-                             remote * sizeof(float), streams[1]));
+    if (peer_cut) {
+      // stage[1] is idle once the projection has consumed its inputs.
+      // Reserve the first M*64 values of hval for the local reduction.
+      static_assert(3 * M <= chunk && (262144 - indexed_tail) % (64 * 256) == 0);
+      constexpr size_t count = M * 64;
+      argmax_part<<<dim3(64, M), 256, 0, streams[1]>>>(
+          pre[1], remote, helper_rows, stage[1],
+          reinterpret_cast<int *>(stage[1] + count));
+      HIP(hipGetLastError());
+      HIP(hipMemcpyPeerAsync(hval + count, gpu[0].id, stage[1], gpu[1].id,
+                             2 * count * sizeof(float), streams[1]));
+    } else {
+      for (int m = 0; m < M; ++m)
+        HIP(hipMemcpyPeerAsync(y + m * o.rows + local, gpu[0].id,
+                               pre[1] + m * remote, gpu[1].id,
+                               remote * sizeof(float), streams[1]));
+    }
     HIP(hipEventRecord(ev.returned, streams[1]));
     use(0);
     HIP(hipStreamWaitEvent(0, ev.returned, 0));
+    if (cut && top_k) {
+      head_index::collect<<<(o.rows + 255) / 256, 256>>>(y, o.rows, head_bound, recent != 0);
+      HIP(hipGetLastError());
+      return HeadResult::Shortlist;
+    }
+    return peer_cut ? HeadResult::Split : HeadResult::Full;
   }
 
   template <size_t M>
   std::array<int, M> head_dev(bool every_row, bool ids_ready, int live) {
     auto &o = int8.at("output");
     require(o.rows == 262144 && o.cols == D);
+    // Single rows advance position inside forward, batches in prefill_block.
+    const int end = position + (M == 1 ? 0 : live);
+    const int k = sampler.candidate_top_k();
+    const int top_k = M == 1 && head_fifth && size_t(end) == sampler.position() &&
+                              k > 0 && k <= head_index::max_k
+                          ? k : 0;
+    auto result = HeadResult::Full;
     const int rows = every_row ? int(M) : 1;
     // Only plain and verify request every row. Prefill emits one prediction.
     static_assert(cap_out >= 4 * 262144);
@@ -6047,31 +6050,56 @@ struct Exl3Model {
           int8w32_gemv<8><<<o.rows, 32, 0, 0>>>(o.q, o.scales, sx, sy, o.rows,
                                                 o.cols);
         else if (n == 4)
-          project_head<4>(o, sx, sy, 3);
+          result = project_head<4>(o, sx, sy, 3);
         else if (n == 2)
-          project_head<2>(o, sx, sy, 3);
+          result = project_head<2>(o, sx, sy, 3);
         else
-          project_head<1>(o, sx, sy, 3);
+          result = project_head<1>(o, sx, sy, 3, top_k);
       }
     } else
       int8w32_gemv<1><<<o.rows, 32, 0, 0>>>(o.q, o.scales, src, out, o.rows,
                                             o.cols);
-    // Single rows advance position inside forward, batches in prefill_block.
-    const int end = position + (M == 1 ? 0 : live);
     dump_head(out, rows, end - rows);
     // Ignore intermediate chunk predictions without advancing the request RNG.
     if (sampler.active() && size_t(end) == sampler.position()) {
       require(rows == 1);
-      std::vector<float> logits(size_t(o.rows), 0.f);
-      HIP(hipMemcpy(logits.data(), out, logits.size() * sizeof(float), hipMemcpyDeviceToHost));
+      if (result == HeadResult::Shortlist) {
+        using namespace head_index;
+        HIP(hipMemcpyAsync(download, &head_bound->list, sizeof(Shortlist),
+                           hipMemcpyDeviceToHost, 0));
+        sync(0);
+        Shortlist list;
+        std::memcpy(&list, download, sizeof(list));
+        if (list.count >= unsigned(top_k) && list.count <= capacity) {
+          std::sort(list.entries, list.entries + list.count,
+                    [](Entry a, Entry b) { return a.id < b.id; });
+          std::array<float, capacity> scores;
+          std::array<int32_t, capacity> ids;
+          for (unsigned i = 0; i < list.count; ++i) {
+            scores[i] = list.entries[i].score;
+            ids[i] = list.entries[i].id;
+          }
+          std::array<int, M> sampled{};
+          sampled.back() = sampler.next_top_k({scores.data(), list.count},
+                                              {ids.data(), list.count}, o.rows);
+          require(sampled.back() >= 0);
+          return sampled;
+        }
+      }
+      // The routing scratch is idle here. Reuse its pinned mapping so
+      // Native can read back via SDMA instead of CPU reads from VRAM.
+      // dump_head already synchronized the only row when dumping logits.
+      if (!logit_dump) {
+        HIP(hipMemcpyAsync(download, out, size_t(o.rows) * sizeof(float),
+                           hipMemcpyDeviceToHost, 0));
+        sync(0);
+      }
       std::array<int, M> sampled{};
-      sampled.back() = sampler.next(logits);
+      sampled.back() = sampler.next({download, size_t(o.rows)});
       require(sampled.back() >= 0);
       return sampled;
     }
-    argmax_part<<<dim3(64, rows), 256, 0, 0>>>(out, o.rows, 64 * 256, hval,
-                                               hidx);
-    argmax_final<<<dim3(1, rows), 64, 0, 0>>>(hval, hidx, 64, hbest);
+    pick_head(result, rows, o.rows, hbest);
     // Queue both D2H transfers after the last compute dispatch. No intervening
     // kernel needs to wait for the draft transfer on the SDMA timeline.
     draft_readback.finish(
@@ -6129,7 +6157,7 @@ struct Exl3Model {
   // three draft rows of a round never leave the device.
   //
   // h points to the committed carry, a previous draft or a target row.
-  // Copy into the normalization input before overwriting any chain output.
+  // Finish normalization into dtmp before overwriting any chain output.
   // `emb` is the slot of ids_dev that holds the token this row embeds, which is
   // `row` for a decode round (the chain numbers its rows from 0) and the chunk
   // offset when a prefill fills several rows at once.
@@ -6148,14 +6176,11 @@ struct Exl3Model {
     if (!visual_rows.empty())
       overlay(dtmp, pos + 1, 1);
     rms_norm<<<1, 256, 0, 0>>>(dtmp, vdev("mtp_norm_e.weight"), D);
-    HIP(hipMemcpyAsync(dtmp + D, h, D * sizeof(float),
-                       hipMemcpyDeviceToDevice, 0));
-    rms_norm<<<1, 256, 0, 0>>>(dtmp + D, vdev("mtp_norm_h.weight"), D);
+    rms_from<<<1, 256>>>(h, vdev("mtp_norm_h.weight"), dtmp + D);
     float *x = dtmp + 2 * D;
     push_exl3(mats.at("mtp_linear"), dtmp, x);
     submit_exl3(0, 1, mats.at("mtp_linear").rate, key + 0);
-    HIP(hipMemcpyAsync(dx, x, D * sizeof(float), hipMemcpyDeviceToDevice, 0));
-    rms_norm<<<1, 256, 0, 0>>>(dx, vdev(b + "attention_norm.weight"), D);
+    rms_from<<<1, 256>>>(x, vdev(b + "attention_norm.weight"), dx);
     if (cache_only) {
       auto &wk = mats.at(b + "attention.wk");
       auto &wv = mats.at(b + "attention.wv");
@@ -6186,28 +6211,20 @@ struct Exl3Model {
       HIP(hipGetLastError());
       return;
     }
-    HIP(hipMemcpyAsync(dshort, x, D * sizeof(float), hipMemcpyDeviceToDevice,
-                       0));
-    rms_norm<<<1, 256, 0, 0>>>(dshort,
-                               vdev(b + "shortcut_moe_pre_norm.weight"), D);
+    rms_from<<<1, 256>>>(x, vdev(b + "shortcut_moe_pre_norm.weight"), dshort);
     Route rt;
     moe_begin<1>(b, dshort, rt, key + 0);
     attention_dev<1>(b + "attention.", dx, 8, pos, key + 2, false);
     add_inplace<<<(D + 255) / 256, 256, 0, 0>>>(x, out, D);
-    HIP(hipMemcpyAsync(dx, x, D * sizeof(float), hipMemcpyDeviceToDevice, 0));
-    rms_norm<<<1, 256, 0, 0>>>(dx, vdev(b + "ffn_norm.weight"), D);
+    rms_from<<<1, 256>>>(x, vdev(b + "ffn_norm.weight"), dx);
     ffn_dev<1>(b + "shared_experts.", dx, key + 4);
     moe_finish<1>(b, rt, key + 6);
     // x += u + r, the same association the host loop uses.
     add2_inplace<<<(D + 255) / 256, 256, 0, 0>>>(x, out, dmoe, D);
-    HIP(hipMemcpyAsync(dhid, x, D * sizeof(float), hipMemcpyDeviceToDevice, 0));
-    rms_norm<<<1, 256, 0, 0>>>(dhid, vdev("mtp_norm.weight"), D);
+    rms_from<<<1, 256>>>(x, vdev("mtp_norm.weight"), dhid);
     auto &o = int8.at("output");
-    project_head<1>(o, dhid, out, row);
-    argmax_part<<<dim3(64, 1), 256, 0, 0>>>(out, o.rows, 64 * 256, hval, hidx);
-    argmax_final<<<dim3(1, 1), 64, 0, 0>>>(hval, hidx, 64,
-                                             ids_dev + emb + 1);
-    HIP(hipGetLastError());
+    auto result = project_head<1>(o, dhid, out, row);
+    pick_head(result, 1, o.rows, ids_dev + emb + 1);
   }
 
   // One MTP round: `depth` drafts, one Verify block of `depth + 1` rows, then
@@ -6432,8 +6449,12 @@ struct Exl3Model {
     if constexpr (M == 1)
       ++position;
     static_assert(M * D <= hidden_rows);
+    // Sampling advances only on the final prompt row. Intermediate
+    // blocks still retire through the same finite check and HCP wait.
+    const int end = position + (M == 1 ? 0 : live);
     const bool skip = intermediate && bounded_head && !logit_dump &&
-                      !sampler.active() && !serial && !ids_ready;
+                      (!sampler.active() || size_t(end) < sampler.position()) &&
+                      !serial && !ids_ready;
     wide_read<<<live, 256, 0, 0>>>(wide, dread, dnorm, dhid, D,
                                      skip ? idpin_dev : nullptr);
     if (ids_ready && !pinned_draft)
@@ -6560,9 +6581,7 @@ struct Exl3Model {
       overlay(act, base + 1, pairs);
     rms_norm<<<pairs, 256>>>(act, vdev("mtp_norm_e.weight"), D);
     float *h = act + size_t(pairs) * D;
-    HIP(hipMemcpyAsync(h, dhid, size_t(pairs) * D * sizeof(float),
-                       hipMemcpyDeviceToDevice, 0));
-    rms_norm<<<pairs, 256>>>(h, vdev("mtp_norm_h.weight"), D);
+    rms_from<<<pairs, 256>>>(dhid, vdev("mtp_norm_h.weight"), h);
     draft_join<<<block, 256>>>(act, pairs, dtmp);
     HIP(hipGetLastError());
 
@@ -6653,7 +6672,10 @@ struct Exl3Model {
     committed.clear();
     int next = -1;
     const int cap = prefill_block_limit();
-    const bool fold = !serial && !engram && !record_hits && !sampler.active() &&
+    // The sampler tracks the complete prompt. Padding changes only
+    // projection pitch, never the live count used to sample its last row.
+    const bool full_prompt = !sampler.active() || sampler.position() == ids.size();
+    const bool fold = !serial && !engram && !record_hits && full_prompt &&
                       !logit_dump && !prefill_wmma() && !fuse_mode() &&
                       !desc_fuse_forced_ && cap == chunk && hcp_active();
     const bool drafts = mtp && !sampler.active();

@@ -1,4 +1,5 @@
 #include "uka/vision_cpu.hpp"
+#include <bit>
 #include <cmath>
 #include <numeric>
 #include <stdexcept>
@@ -12,10 +13,14 @@ void check(bool ok) {
         throw std::invalid_argument("incompatible vision tower dimensions");
 }
 
-Matrix linear(const Linear &layer, std::span<const float> x, size_t rows) {
+float coefficient(float x) { return x; }
+float coefficient(uint16_t x) { return std::bit_cast<float>(uint32_t(x) << 16); }
+
+template <typename T>
+Matrix linear_impl(const Linear &layer, std::span<const float> x, size_t rows, const std::vector<T> &weights) {
     check(rows && !x.empty() && x.size() % rows == 0 && layer.out > 0);
     const size_t n = x.size() / rows, m = layer.out;
-    check(layer.weight.size() / m == n && layer.weight.size() % m == 0 &&
+    check(weights.size() / m == n && weights.size() % m == 0 &&
           (layer.bias.empty() || layer.bias.size() == m) && rows <= Matrix().max_size() / m);
     Matrix out(rows * m);
     // Large image towers stream gigabytes of weights. Process 16 patches
@@ -39,7 +44,7 @@ Matrix linear(const Linear &layer, std::span<const float> x, size_t rows) {
                             std::array<float, tile> sums;
                             sums.fill(layer.bias.empty() ? 0 : layer.bias[d]);
                             for (size_t k = 0; k < n; ++k) {
-                                float weight = layer.weight[d * n + k];
+                                float weight = coefficient(weights[d * n + k]);
                                 for (size_t j = 0; j < tile; ++j)
                                     sums[j] += packed[(b * n + k) * tile + j] * weight;
                             }
@@ -54,10 +59,17 @@ Matrix linear(const Linear &layer, std::span<const float> x, size_t rows) {
         for (size_t d = 0; d < m; ++d) {
             float sum = layer.bias.empty() ? 0 : layer.bias[d];
             for (size_t k = 0; k < n; ++k)
-                sum += x[r * n + k] * layer.weight[d * n + k];
+                sum += x[r * n + k] * coefficient(weights[d * n + k]);
             out[r * m + d] = sum;
         }
     return out;
+}
+
+Matrix linear(const Linear &layer, std::span<const float> x, size_t rows) {
+    if (layer.bf16.empty())
+        return linear_impl(layer, x, rows, layer.weight);
+    check(layer.weight.empty());
+    return linear_impl(layer, x, rows, layer.bf16);
 }
 
 Matrix norm(const Matrix &x, size_t rows, const Norm &w, bool rms, float eps) {

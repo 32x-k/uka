@@ -30,6 +30,7 @@
 #include <new>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
@@ -246,7 +247,11 @@ struct DeviceContext {
     std::unique_ptr<NativeQueue> queue;
     std::unique_ptr<uka::amd::NativeSdmaQueue> sdma;
     std::vector<std::unique_ptr<NativeQueue>> stream_queues;
+    // Events may outlive a stream. Keep each queue and its fence timeline
+    // intact, recycling only the one-based indices of fully drained queues.
+    std::vector<int> idle_stream_queues;
     uka::amd::NativeFence sdma_latest;
+    std::unique_ptr<NativeAllocation> readback_stage;
     // Nonzero and unique per device: the direct binding identifies an owner by
     // (device, context, epoch), never by the KFD node or the ordinal alone.
     uint64_t context_id = 0;
@@ -568,9 +573,14 @@ void align_queue_clock(DeviceContext& ctx, NativeQueue& queue) {
 NativeQueue& stream_queue_locked(State& s, StreamState& ss) {
     auto& ctx = device_context_locked(s, ss.device);
     if (ss.queue_index < 0) {
-        ctx.stream_queues.push_back(make_compute_queue_locked(s, ss.device));
-        ss.queue_index = static_cast<int>(ctx.stream_queues.size());
-        align_queue_clock(ctx, *ctx.stream_queues.back());
+        if (!ctx.idle_stream_queues.empty()) {
+            ss.queue_index = ctx.idle_stream_queues.back();
+            ctx.idle_stream_queues.pop_back();
+        } else {
+            ctx.stream_queues.push_back(make_compute_queue_locked(s, ss.device));
+            ss.queue_index = static_cast<int>(ctx.stream_queues.size());
+            align_queue_clock(ctx, *ctx.stream_queues.back());
+        }
     }
     if (!ss.queue_index) return *ctx.queue;
     return *ctx.stream_queues.at(size_t(ss.queue_index - 1));
@@ -1572,6 +1582,43 @@ hipError_t capture_copy_locked(State& s, hipStream_t stream, int device, bool sy
     return hipSuccess;
 }
 
+// Pageable D2H retains its global drain and synchronous completion. After
+// the drain, avoid CPU reads over the VRAM BAR. The shim mutex and a wait
+// before each reuse protect the private GTT slice across all streams.
+bool staged_readback(DeviceContext& ctx, NativeAllocation& source, size_t offset,
+                     std::byte* dst, size_t bytes) {
+    constexpr size_t slice = 1u << 20;
+    if (!ctx.readback_stage) {
+        try {
+            ctx.readback_stage = std::make_unique<NativeAllocation>(
+                ctx.device->allocate(slice, MemoryDomain::gtt));
+        } catch (const std::bad_alloc&) {
+            return false;
+        } catch (const std::system_error& e) {
+            if (e.code() != std::errc::not_enough_memory) throw;
+            return false;
+        }
+    }
+    auto& stage = *ctx.readback_stage;
+    for (size_t pos = 0; pos < bytes;) {
+        const size_t n = std::min(slice, bytes - pos);
+        const double start = perf_enabled() ? perf_now_ms() : 0.0;
+        ctx.sdma_latest = ctx.sdma->copy(source, offset + pos, stage, 0, n, {}, kWaitTimeout);
+        ctx.sdma->wait(ctx.sdma_latest, kWaitTimeout);
+        const double ready = perf_enabled() ? perf_now_ms() : 0.0;
+        std::memcpy(dst + pos, stage.cpu().data(), n);
+        if (perf_enabled()) {
+            const double copied = perf_now_ms() - ready;
+            perf().copy_wait_ms += ready - start;
+            perf().fallback_wait_ms[hipMemcpyDeviceToHost] += ready - start;
+            perf().copy_cpu_ms += copied;
+            perf().fallback_cpu_ms[hipMemcpyDeviceToHost] += copied;
+        }
+        pos += n;
+    }
+    return true;
+}
+
 hipError_t copy_memory_impl(State& s, void* dst, const void* src, size_t bytes,
                             hipMemcpyKind kind, hipStream_t stream, bool synchronous,
                             bool draft = false) {
@@ -1780,6 +1827,13 @@ hipError_t copy_memory_impl(State& s, void* dst, const void* src, size_t bytes,
         if (!d) d = static_cast<std::byte*>(dst);
         if (!sp) sp = reinterpret_cast<std::byte*>(const_cast<void*>(src));
         const double cpu0 = perf_enabled() ? perf_now_ms() : 0.0;
+        if (kind == hipMemcpyDeviceToHost && !dst_record && src_local &&
+            !src_record->host && src_record->device == ss.device &&
+            ctx.arch_version == 120001 && bytes >= (64u << 10) &&
+            !disable_sdma && !disable_sdma_d2h && ctx.sdma &&
+            staged_readback(ctx, *src_record->allocation,
+                            reinterpret_cast<uintptr_t>(src) - src_record->allocation->va(), d, bytes))
+            return hipSuccess;
         std::memcpy(d, sp, bytes);
         if (perf_enabled()) {
             const double copied = perf_now_ms() - cpu0;
@@ -3221,6 +3275,8 @@ hipError_t hipStreamDestroy(hipStream_t stream) {
                 wait_idle_queue(stream_queue_locked(s, *it->second));
             if (it->second->copy_dependency.value() && ctx.sdma)
                 wait_copy_dependency_locked(ctx, it->second->copy_dependency);
+            if (it->second->queue_index > 0)
+                ctx.idle_stream_queues.push_back(it->second->queue_index);
         }
     } catch (...) {
         return hipErrorUnknown;
@@ -3576,6 +3632,17 @@ hipError_t hipGraphInstantiate(hipGraphExec_t* out, hipGraph_t graph,
 }
 
 #ifdef UKA_TEST_NATIVE_SHIM
+// Count allocated queues only if both live streams own distinct non-default queues.
+size_t uka_test_stream_queue_count(hipStream_t a, hipStream_t b) {
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    const auto& x = stream_state_locked(s, a);
+    const auto& y = stream_state_locked(s, b);
+    if (x.device != y.device || x.queue_index <= 0 || y.queue_index <= 0 ||
+        x.queue_index == y.queue_index) return 0;
+    return device_context_locked(s, x.device).stream_queues.size();
+}
+
 // Isolated CPU fixture. No device discovery, allocations or submissions.
 bool uka_test_capture_guards() {
     State& s = state();

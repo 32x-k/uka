@@ -114,6 +114,27 @@ using std::string;
 inline string quote(const string &s) {
   return "\"" + uka::json_escape(s) + "\"";
 }
+
+// System and assistant text form a single Tekken segment. In user/tool
+// messages keep the existing per-part boundaries, including image positions.
+inline string content_text(const Json &m, bool optional = false) {
+  auto c = m.get("content");
+  if (!c && optional) return {};
+  if (c && c->type == Json::Null) {
+    field(m, "content", Json::Null);
+    return {};
+  }
+  if (c && c->type == Json::Array) {
+    string result;
+    for (const auto &part : field(m, "content", Json::Array).arr) {
+      require(uka::chat_text_part(part));
+      result += str(part, "text");
+    }
+    return result;
+  }
+  return str(m, "content");
+}
+
 struct Request {
   Json root;
   uka::ToolPolicy policy;
@@ -132,8 +153,8 @@ struct Request {
           const vision::Config *vision_config = nullptr)
       : root(document(body)), sampling(defaults) {
     require(uka::sampling::read_json(root, sampling));
-    stream = root.get("stream") && flag(root, "stream");
-    if (auto opts = root.get("stream_options"); opts && opts->get("include_usage"))
+    stream = root.get_non_null("stream") && flag(root, "stream");
+    if (auto opts = root.get("stream_options"); opts && opts->get_non_null("include_usage"))
       include_usage = flag(*opts, "include_usage");
     if (auto stop = root.get("stop"); stop && stop->type != Json::Null) {
       if (stop->type == Json::String) stops.push_back(stop->sval);
@@ -145,7 +166,7 @@ struct Request {
         }
       }
     }
-    model = root.get("model") ? str(root, "model") : "mistral-5-nano";
+    model = root.get_non_null("model") ? str(root, "model") : "mistral-5-nano";
     auto text = [&](const string &s) {
       auto part = t.encode(s);
       ids.insert(ids.end(), part.begin(), part.end());
@@ -162,7 +183,8 @@ struct Request {
     require(uka::reasoning::parse(root, options, error));
     if (!policy.parse(root, error)) throw std::invalid_argument(error);
     auto instruction = policy.instruction();
-    if (!instruction.empty() && str(messages.front(), "role") != "system")
+    if (!instruction.empty() &&
+        !uka::chat_instruction_role(str(messages.front(), "role")))
       section(17, instruction);
     require(uka::structured::parse(root, grammar, error, body));
     if (grammar) {
@@ -176,10 +198,12 @@ struct Request {
     bool first_user = true;
     for (auto &m : messages) {
       auto role = str(m, "role");
-      if (role == "system")
-        section(17, str(m, "content") + (&m == &messages.front() && !instruction.empty()
-                                            ? "\n\n" + instruction : ""));
-      else if (role == "user") {
+      if (uka::chat_instruction_role(role)) {
+        auto body = content_text(m);
+        if (&m == &messages.front() && !instruction.empty())
+          body += "\n\n" + instruction;
+        section(17, body);
+      } else if (role == "user") {
         if (first_user && policy.tools()) {
           // V15 inherits the V13 wire format. Function.strict is API-only.
           const auto &list = *policy.tools();
@@ -198,11 +222,11 @@ struct Request {
         first_user = false;
         if (auto c = m.get("content"); c && c->type == Json::Array) {
           ids.push_back(3);
-          for (const auto &part : c->arr) {
-            auto type = str(part, "type");
-            if (type == "text") {
+          for (const auto &part : field(m, "content", Json::Array).arr) {
+            if (uka::chat_text_part(part)) {
               text(str(part, "text"));
-            } else if (type == "image_url" && vision_config) {
+            } else if (vision_config && str(part, "type") == "image_url" &&
+                       !part.get("video_url")) {
               auto url = part.get("image_url");
               require(url);
               images.push_back(vision::inline_image(ids.size(),
@@ -221,13 +245,10 @@ struct Request {
       } else if (role == "assistant") {
         auto thought = uka::reasoning::history(m);
         if (!thought.empty()) section(34, thought);
-        if (auto c = m.get("content"); c && c->type != Json::Null) {
-          require(c->type == Json::String);
-          text(c->sval);
-        }
+        text(content_text(m, true));
         if (auto calls = m.get("tool_calls"); calls && calls->type != Json::Null) {
           for (auto &call : field(m, "tool_calls", Json::Array).arr) {
-            auto &fn = field(call, "function");
+            const auto &fn = call.get("function") ? field(call, "function") : call;
             auto id = call.get("id");
             if (!id || id->sval.empty() || id->sval == "null")
               throw std::invalid_argument("Nano requires a tool call id");
@@ -235,8 +256,10 @@ struct Request {
             text(str(fn, "name"));
             ids.push_back(Tekken::args);
             auto args = fn.get("arguments");
-            require(args && (args->type == Json::Object || args->type == Json::String));
-            text(uka::json_template_python(args->type == Json::String ? document(args->sval) : *args));
+            if (uka::ToolPolicy::empty_arguments(args))
+              text("{}");
+            else
+              text(uka::json_template_python(args->type == Json::String ? document(args->sval) : *args));
           }
         }
         ids.push_back(Tekken::eos);
@@ -245,18 +268,18 @@ struct Request {
           throw std::invalid_argument("Nano requires tool_call_id for tool results");
         ids.push_back(Tekken::results);
         if (auto body = m.get("content"); body && body->type == Json::Array) {
-          for (const auto &chunk : body->arr) {
-            require(str(chunk, "type") == "text");
+          for (const auto &chunk : field(m, "content", Json::Array).arr) {
+            require(uka::chat_text_part(chunk));
             text(str(chunk, "text"));
           }
-        } else text(str(m, "content"));
+        } else text(content_text(m));
         ids.push_back(Tekken::results + 1);
       } else
         require(false);
     }
     require(!first_user && ids.size() <= size_t(limit));
-    const char *budget = root.get("max_completion_tokens") ? "max_completion_tokens"
-                         : root.get("max_tokens") ? "max_tokens" : nullptr;
+    const char *budget = root.get_non_null("max_completion_tokens") ? "max_completion_tokens"
+                         : root.get_non_null("max_tokens") ? "max_tokens" : nullptr;
     auto n = budget ? number(root, budget) : 1;
     require(n > 0 && n <= limit - ids.size() + 1);
     if (!images.empty())
@@ -538,6 +561,14 @@ template <class Engine> int serve(Engine &engine, const Tekken &t, int port,
     HttpRequest req;
     if (!read_http_request(client.fd, req))
       continue;
+    if (req.method == "OPTIONS") {
+      send_str(client.fd, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+      continue;
+    }
+    if (req.method == "GET" && (req.path == "/health" || req.path == "/v1/health")) {
+      send_http_json(client.fd, 200, "OK", R"({"status":"ok"})");
+      continue;
+    }
     if (req.method == "GET" && req.path == "/v1/models") {
       send_http_json(client.fd, 200, "OK",
                      R"({"object":"list","data":[{"id":"mistral-5-nano",)"

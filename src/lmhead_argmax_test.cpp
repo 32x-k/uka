@@ -5,6 +5,7 @@
 //   for random weights, forced exact ties, ban_mask, and repeat_penalty > 1.
 //   launch_exl3_lmhead_argmax is checked the same way (m in {1,2,4,8}, plus a
 //   split-trellis case where it must return hipErrorNotSupported).
+//   The 6-bit verification path covers 2..16 rows against eight-row slices.
 //   Ends with a us benchmark of fused vs unfused pipelines.
 #include "uka/exl3.hpp"
 #include "uka/lmhead_fused.hpp"
@@ -229,7 +230,7 @@ void run_uka_q8(std::mt19937_64& rng) {
 // EXL3 fused argmax: reference = launch_exl3_gemv_f16 -> bias -> argmax.
 bool exl3_case(uka::Exl3Matrix w, const std::vector<float>& x_h, int m,
                const uint8_t* ban_h, float bp, const uint32_t* hist_h, float rp,
-               hipStream_t ps) {
+               hipStream_t ps, bool verify = false) {
     const int before = g_fail;
     const int N = w.rows, K = w.cols;
     std::vector<_Float16> xh(x_h.begin(), x_h.end());
@@ -248,14 +249,18 @@ bool exl3_case(uka::Exl3Matrix w, const std::vector<float>& x_h, int m,
         check_hip(hipMemcpy(d_hist.p, hist_h, size_t(N) * 4, hipMemcpyHostToDevice));
         hist = d_hist.p;
     }
-    check_hip(uka::launch_exl3_gemv_f16(w, dx.p, d_logits.p, d_scr.p, m, ps));
+    // The unfused verify projection is issued in slices of at most eight.
+    for (int off = 0; off < m; off += 8)
+        check_hip(uka::launch_exl3_gemv_f16(w, dx.p + off * K, d_logits.p + off * N,
+                                            d_scr.p, std::min(8, m - off), ps));
     for (int t = 0; t < m; ++t) {
         uka::kernels::launch_apply_logit_bias(d_logits.p + size_t(t) * N, d_pen.p + size_t(t) * N,
                                               N, ban, bp, hist, rp, ps);
         uka::kernels::launch_gpu_argmax_fast(d_pen.p + size_t(t) * N, d_ref.p + t, N, ps);
     }
-    hipError_t e = uka::launch_exl3_lmhead_argmax(w, dx.p, m, ban, bp, hist, rp,
-                                                d_out.p, ps);
+    hipError_t e = verify
+        ? uka::launch_exl3_verify_argmax(w, dx.p, d_scr.p, m, ban, bp, hist, rp, d_out.p, ps)
+        : uka::launch_exl3_lmhead_argmax(w, dx.p, m, ban, bp, hist, rp, d_out.p, ps);
     if (e != hipSuccess) {
         std::fprintf(stderr, "  exl3 fused returned %s (expected success)\n",
                      hipGetErrorString(e));
@@ -277,6 +282,13 @@ bool exl3_case(uka::Exl3Matrix w, const std::vector<float>& x_h, int m,
 void run_exl3(std::mt19937_64& rng) {
     hipStream_t ps;
     check_hip(hipStreamCreate(&ps));
+
+    int device;
+    hipDeviceProp_t prop{};
+    check_hip(hipGetDevice(&device));
+    check_hip(hipGetDeviceProperties(&prop, device));
+    const bool verify_supported = !std::strncmp(prop.gcnArchName, "gfx1201", 7) &&
+                                  !std::getenv("UKA_SPLITS");
 
     // rows/128 >= 160 -> pick_splits returns 1 (z == 1) so the fused kernel runs.
     for (int bits_x2 : {12, 16}) {
@@ -319,6 +331,17 @@ void run_exl3(std::mt19937_64& rng) {
             std::fprintf(stderr, "exl3 ban+rp N=%d m=%d: %s\n", N, m,
                          g_fail == before ? "OK" : "FAIL");
         }
+        if (bits_x2 == 12 && verify_supported) {
+            auto draw = rng;
+            for (int m = 2; m <= 16; ++m) {
+                std::vector<float> x(size_t(m) * K);
+                for (auto& v : x) v = nd(draw);
+                exl3_case(w, x, m, nullptr, 0.0f, nullptr, 1.0f, ps, true);
+                exl3_case(w, x, m, ban.data(), -8.0f, hist.data(), 1.15f, ps, true);
+                std::fill(x.begin(), x.end(), 0.f);
+                exl3_case(w, x, m, nullptr, 0.0f, nullptr, 1.0f, ps, true);
+            }
+        }
     }
 
     // Small matrix -> pick_splits > 1 -> launch must return hipErrorNotSupported
@@ -344,6 +367,9 @@ void run_exl3(std::mt19937_64& rng) {
         hipError_t e = uka::launch_exl3_lmhead_argmax(w, dx.p, 2, nullptr, 0.0f,
                                                     nullptr, 1.0f, d_out.p, ps);
         CHECK(e == hipErrorNotSupported);
+        Device<_Float16> rotated(2 * K);
+        CHECK(uka::launch_exl3_verify_argmax(w, dx.p, rotated.p, 2, nullptr, 0.0f,
+                                             nullptr, 1.0f, d_out.p, ps) == hipErrorNotSupported);
         check_hip(hipGetLastError()); // clear sticky error
         std::fprintf(stderr, "exl3 split-trellis fallback: %s\n",
                      e == hipErrorNotSupported ? "OK" : "FAIL");

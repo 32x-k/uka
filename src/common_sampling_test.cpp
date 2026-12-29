@@ -29,6 +29,18 @@ int main() {
     CHECK(sample(logits, {}, p, UINT64_MAX) == 511);
     p.top_k = 7;
     CHECK(sample(logits, {}, p, UINT64_MAX) == 3);
+    // The last two high scores must displace the largest IDs among
+    // equal candidates, including when the initial prefix contains holes.
+    p.top_p = 1;
+    p.top_k = 3;
+    logits = {NAN, 1, -INFINITY, 1, 1, 2, 1, 2, 1};
+    auto top = distribution(logits, {}, p);
+    CHECK(top.size() == 3 && top[0].id == 5 && top[1].id == 7 && top[2].id == 1);
+    CHECK(top[0].value == top[1].value);
+    p.repetition_penalty = 4;
+    top = distribution(logits, std::array<int32_t, 2>{5, 7}, p);
+    CHECK(top.size() == 3 && top[0].id == 1 && top[1].id == 3 && top[2].id == 4);
+    p.repetition_penalty = 1;
     p.top_k = 0;
     p.top_p = 1;
     p.temperature = 2;
@@ -87,6 +99,87 @@ int main() {
         different |= id != c.next(logits);
     }
     CHECK(different && a.position() == 66);
+    // Missing rows are strictly below top-k, including the ID holes
+    // between equal logits at the cutoff. The RNG must advance once.
+    {
+        Sampler dense, compact;
+        const std::array<int32_t, 5> kept{1, 3, 5, 6, 7};
+        const std::array<float, 5> scores{2, 1, 0, 0, 0};
+        const std::array<float, 8> full{-1, 2, -1, 1, -2, 0, 0, 0};
+        p = {.temperature = .8f, .top_p = .95f, .top_k = 4, .min_p = .01f, .seed = 43};
+        dense.reset(p, twice);
+        compact.reset(p, twice);
+        CHECK(compact.unmasked_top_k() == 4);
+        CHECK(compact.next_top_k({}, {}) == -1);
+        CHECK(compact.next_top_k(scores, std::span(kept).first(4)) == -1);
+        CHECK(compact.next_top_k(scores, std::array<int32_t, 5>{1, 3, 5, 6, 6}) == -1);
+        CHECK(compact.next_top_k(scores, std::array<int32_t, 5>{1, 3, 5, 7, 6}) == -1);
+        for (int i = 0; i < 256; ++i)
+            CHECK(dense.next(full) == compact.next_top_k(scores, kept));
+        CHECK(compact.position() == 258);
+        p.presence_penalty = .1f;
+        compact.reset(p, twice);
+        CHECK(!compact.unmasked_top_k() && compact.next_top_k(scores, kept) == -1);
+        CHECK(compact.position() == twice.size());
+        struct Mask : uka::TokenMask {
+            void apply(std::span<float>) const override {}
+            bool accept(int32_t) override { return true; }
+        } mask;
+        for (uka::SamplingParams other : {
+                 uka::SamplingParams{.temperature = .8f, .top_k = 0},
+                 uka::SamplingParams{.temperature = .8f, .frequency_penalty = .2f},
+                 uka::SamplingParams{.temperature = .8f, .repetition_penalty = 1.1f},
+                 uka::SamplingParams{.temperature = .8f, .grammar = &mask},
+                 uka::SamplingParams{}}) {
+            other.seed = 43;
+            compact.reset(other, twice);
+            CHECK(!compact.unmasked_top_k() && compact.next_top_k(scores, kept) == -1);
+        }
+    }
+    // The cutoff excludes all history entries. Changing either their
+    // sign or multiplicity must give the same dense row and RNG sequence.
+    for (int test = 0; test < 6; ++test) {
+        p = {.temperature = test < 2 ? 0.f : .88f, .top_p = .91f, .top_k = 7,
+             .min_p = .01f, .presence_penalty = test == 1 ? -.65f : 0.f,
+             .frequency_penalty = test > 1 ? (test & 1 ? .1f : -.1f) : 0.f,
+             .repetition_penalty = test % 3 ? .85f : 1.2f, .seed = 43};
+        std::vector<int32_t> history(136, 16);
+        history[0] = 4;
+        history[10] = -1;
+        history[11] = 512;
+        history[12] = 222;
+        Sampler dense, compact;
+        dense.reset(p, history);
+        compact.reset(p, history);
+        const int k = compact.candidate_top_k();
+        CHECK(k == (test < 2 ? 1 : p.top_k));
+        CHECK(compact.penalty_window().size() == window);
+        std::array<float, 256> full{};
+        std::array<int32_t, 7> missing{2, 7, 16, 23, 24, 25, 254};
+        CHECK(compact.next_top_k(std::array<float, 7>{}, missing, 256) == -1);
+        CHECK(compact.position() == history.size());
+        for (int i = 0; i < 256; ++i) {
+            std::array<bool, 256> keep{};
+            for (int j : std::span(history).last(window))
+                if (unsigned(j) < keep.size()) keep[j] = true;
+            std::vector<float> unadjusted;
+            for (size_t j = 0; j < full.size(); ++j) {
+                full[j] = float(int(rng() % 33) - 16) * .25f;
+                if (!keep[j]) unadjusted.push_back(full[j]);
+            }
+            std::sort(unadjusted.begin(), unadjusted.end(), std::greater<>());
+            std::vector<float> scores;
+            std::vector<int32_t> ids;
+            for (int j = 0; j < int(full.size()); ++j)
+                if (keep[j] || full[j] >= unadjusted[k - 1]) {
+                    ids.push_back(j);
+                    scores.push_back(full[j]);
+                }
+            const int id = dense.next(full);
+            CHECK(id >= 0 && id == compact.next_top_k(scores, ids, int(full.size())));
+            history.push_back(id);
+        }
+    }
     for (auto [name, text] : std::initializer_list<std::pair<const char*, const char*>>{
              {"--temp","nan"}, {"--temp","-1"}, {"--top-p","0"}, {"--top-k","-1"},
              {"--top-k","2.3"}, {"--min-p","1.1"}, {"--frequency-penalty","inf"},

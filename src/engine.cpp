@@ -191,7 +191,6 @@ void UkaEngine::unload() {
     dfly2_exporter_.reset();
     dfly2_logit_slab_ = nullptr;  // device slab freed via vram_allocs_
     dfly2_f16_a_ = dfly2_f16_b_ = nullptr;
-    if (exl3_prefetch_th_.joinable()) exl3_prefetch_th_.join();
     if (exl3_alloc_th_.joinable()) exl3_alloc_th_.join();
     if (exl3_alloc_host_) {
         hipHostFree(exl3_alloc_host_);
@@ -209,8 +208,6 @@ void UkaEngine::unload() {
     }
     ple_ng8_.reset();
     exl3_dir_.clear();
-    exl3_shards_total_ = 0;
-    exl3_advised_vmas_.clear();
     if (expert_trace_fp_) {
         std::fclose(expert_trace_fp_);
         expert_trace_fp_ = nullptr;

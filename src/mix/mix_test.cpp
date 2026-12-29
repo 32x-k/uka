@@ -241,7 +241,34 @@ void compare_reference(const MixReader& reader) {
     check_golden(manifests, "f383856ed186a38bb8a3de4a1128b2b9908fccd6e540e58635ec006dcaac9d41", "manifest");
 }
 
+void test_parallel_padding() {
+    // Every short BF16 payload except the last leaves a gap before the
+    // next tensor. Cross the parallel threshold with unaligned group tails.
+    std::vector<std::string> names(522);
+    std::vector<Tensor> tensors;
+    for (size_t i = 0; i < names.size(); ++i) {
+        names[i] = "x." + std::to_string(1000 + i);
+        Tensor t{names[i], "plain", "", {1}, -1, -1, -1, {}, {}};
+        t.plane({"codes", DType::bf16, 1, 1}, Buffer{0x80, 0x3f});
+        tensors.push_back(std::move(t));
+    }
+    Fixture fixture(tensors);
+    const TempFile temp;
+    temp.write(fixture.file);
+    check(bool(MixReader::open(temp.path)), "valid multi-entry padding");
+    for (size_t index : {521, 255, 1}) {
+        // Keep later corruptions in place. Diagnostics must be independent
+        // of the order in which the workers encounter them.
+        fixture.file.at(fixture.planes.at(index).at(0) - 1) = 1;
+        temp.write(fixture.file);
+        const auto r = MixReader::open(temp.path, {.deep_validate = false, .strict_v1 = false});
+        check(!r && r.error().starts_with(std::string(temp.path) + ": " + names[index] + ": non-zero padding"),
+              "first malformed padding in directory order");
+    }
+}
+
 void fast() {
+    test_parallel_padding();
     Buffer mad(1u << MAX_STATE_BITS);
     for (uint32_t st = 0; st < mad.size(); ++st)
         mad[st] = uint8_t(mad_value(st));

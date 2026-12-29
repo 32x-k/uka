@@ -1,9 +1,15 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <stop_token>
 #include <string>
 
 namespace uka {
+
+// Best-effort page-cache warmup. These helpers never supply model bytes.
+bool cold_checkpoint_file(const std::string& path);
+void prefetch_range(std::stop_token stop, const std::string& path, size_t first, size_t end);
+void prefetch_checkpoint_file(std::stop_token stop, const std::string& path) noexcept;
 
 // O_DIRECT file reader for model loading on filesystems where buffered mmap
 // faulting is slower than direct reads (ntfs3 on this box: buffered ~2.3 GB/s

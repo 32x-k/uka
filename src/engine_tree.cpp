@@ -1,4 +1,5 @@
 #include "engine_backend.hpp"
+#include "engine_verify_groups.hpp"
 #include "spec_rollback.hpp"
 #include "engine_internal.hpp"
 #include "uka/env_flags.hpp"
@@ -459,7 +460,6 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
     if (!gpu_status(hipSetDevice(rt_.primary().id), err)) return false;
     hipStream_t ps = rt_.primary_stream();
     hipStream_t hs = rt_.helper_stream();
-    hipStream_t xs = rt_.primary_xfer_stream();
     // Order behind any in-flight async commit replay.
     if (!gdn_commit_wait(ps, err)) return false;
 
@@ -627,44 +627,12 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
     int32_t* b_head = b_head_vec.data();
     std::vector<int32_t> b_active(max_pairs), b_next(max_pairs),
         b_tok(max_pairs), b_jdx(max_pairs);
-    auto moe_pick = [](int blocks, int cols, int target, const char* env) {
-        int splits = 1;
-        if (blocks < target && cols >= 256) {
-            splits = (target + blocks - 1) / blocks;
-            const int bound = cols / 256;
-            if (splits > bound) splits = bound;
-            if (splits > 32) splits = 32;
-        }
-        if (const char* e = std::getenv(env)) splits = std::atoi(e) < 1 ? 1 : std::atoi(e);
-        return splits;
-    };
-    auto moe_splits_gu = [&](int cnt) {
-        return moe_pick((FFN / 128) * cnt * 2, 4096, 640, "UKA_PREP_SPLITS");
-    };
-    auto moe_splits_dn = [&](int cnt) {
-        return moe_pick((H / 128) * cnt, 4096, 160, "UKA_DOWN_SPLITS");
-    };
-    int split_class[16]{}, gu_splits[16]{}, down_splits[16]{};
-    int tree_smax_gu = 0, tree_smax_dn = 0;
-    for (int c = 1; c <= k_used; ++c) {
-        gu_splits[c] = moe_splits_gu(c);
-        down_splits[c] = moe_splits_dn(c);
-        tree_smax_gu = std::max(tree_smax_gu, gu_splits[c]);
-        tree_smax_dn = std::max(tree_smax_dn, down_splits[c]);
-        int rep = 1;
-        while (gu_splits[rep] != gu_splits[c] || down_splits[rep] != down_splits[c]) ++rep;
-        split_class[c] = rep;
-    }
-    Exl3TreeMoeSplits tree_splits{};
-    for (int c = 0; c < 16; ++c) {
-        tree_splits.split_class[c] = split_class[c];
-        tree_splits.gu[c] = gu_splits[c];
-        tree_splits.down[c] = down_splits[c];
-    }
-    static const bool fused_group_build_env = [] {
-        const char* e = std::getenv("UKA_FUSED_GROUP_BUILD");
-        return !e || e[0] != '0';
-    }();
+    VerifyGroups experts{
+        *this, N, native_backend,
+        {sh_hot_e, sh_ghot_off, sh_ghot_tok, sh_ghot_grp, sh_ghot_sgu, sh_ghot_sdn, sh_ghot_tpair},
+        {sh_cold_e, sh_gcold_off, sh_gcold_tok, sh_gcold_grp, sh_gcold_sgu, sh_gcold_sdn, sh_gcold_tpair},
+        sh_x_fp16, sh_cold_out, sh_flags, sh_counts};
+    if (exl3_) experts.plan();
     static const bool pair_projections = [&] {
         const char* e = std::getenv("UKA_EXL3_TREE_PAIR");
         if (e) return e[0] != '0';
@@ -674,24 +642,6 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         const char* e = std::getenv("UKA_EXL3_TREE_ATTN_PAIR");
         return e && e[0] != '0';
     }();
-    const int tree_pair_cap = N * k_used;
-    const int tree_build_scratch_ints = n_exp * 32 + 7 * tree_pair_cap;
-    int32_t* tree_counts_d = S.moe_scratch + tree_build_scratch_ints;
-
-    // Only the primary consumes hot group metadata. Reuse the idle prefill
-    // buffers for native device routing, so persistent blocks read the split
-    // tables from VRAM. The build event publishes them to the hot stream and
-    // the hot completion wait protects reuse by the next layer.
-    // moe_exp holds n_exp entries. One Exl3MoeMeta has space for at least
-    // 6 * max_T * k_used + 1 ints, including the final group offset.
-    const bool local_hot = native_backend && exl3_ && tree_pair_cap <= n_exp && N <= S.max_T;
-    auto* d_hot_e = local_hot ? S.moe_exp : to_d0(sh_hot_e);
-    auto* d_ghot_off = local_hot ? S.moe_meta : to_d0(sh_ghot_off);
-    auto* d_ghot_tok = local_hot ? d_ghot_off + tree_pair_cap + 1 : to_d0(sh_ghot_tok);
-    auto* d_ghot_grp = local_hot ? d_ghot_tok + tree_pair_cap : to_d0(sh_ghot_grp);
-    auto* d_ghot_sgu = local_hot ? d_ghot_grp + tree_pair_cap : to_d0(sh_ghot_sgu);
-    auto* d_ghot_sdn = local_hot ? d_ghot_sgu + tree_pair_cap : to_d0(sh_ghot_sdn);
-    auto* d_ghot_tpair = local_hot ? d_ghot_sdn + tree_pair_cap : to_d0(sh_ghot_tpair);
 
     auto stage_next = [&](int first) {
         for (int i = first; i < n_layers; ++i)
@@ -703,8 +653,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
     for (int l = 0; l < n_layers; ++l) {
         const auto& lw = layers_[l];
         const bool device_groups = exl3_ && routing.on_device(lw);
-        const bool fused_group_build = device_groups && fused_group_build_env &&
-            N <= 8 && k_used <= 10;
+
 
 
         // Per-node staged PLE history: node n's conv window is the committed
@@ -975,7 +924,8 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         dense_mm(lw.hc_ffn_down, vb_xn_, vb_lo_,      hc_lr,  hc_dim);
         kernels::launch_gr_down_silu_batch(vb_lo_, N, hc_lr, hc, ps);
         dense_mm(lw.hc_ffn_up,   vb_lo_, vb_gate_hc_, hc_dim, hc_lr);
-        kernels::launch_gr_pre_gated_batch_fp16(vb_xn_, vb_gate_hc_, vb_mixed_, vb_xfp16_, N, H, hc, ps);
+        if (device_groups) experts.prepare(ps);
+        else kernels::launch_gr_pre_gated_batch_fp16(vb_xn_, vb_gate_hc_, vb_mixed_, vb_xfp16_, N, H, hc, ps);
 
         const bool grouped = !exl3_ && vb_routed_groups_ && N > 1 && N <= kernels::RoutedMoeGroups::max_rows &&
             kernels::supports_grouped_routed_moe(
@@ -1002,48 +952,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                                hipMemcpyDeviceToHost, ps), err)) return false;
             }
         }
-        if (device_groups) {
-            // Native replay can publish both inputs directly from the router
-            // queue. The existing build event fans out to both expert queues.
-            const auto build_stream = native_backend ? ps : xs;
-            hipError_t st = hipSuccess;
-            if (!native_backend) {
-                st = hipEventRecord(ev_primary_, ps);
-                if (st == hipSuccess)
-                    st = hipStreamWaitEvent(xs, ev_primary_, 0);
-            }
-            if (st == hipSuccess)
-                st = hipMemcpyAsync(sh_x_fp16, vb_xfp16_, size_t(N) * H * sizeof(__half),
-                                    hipMemcpyDeviceToHost, build_stream);
-            if (st == hipSuccess) {
-                if (fused_group_build) {
-                    st = launch_exl3_tree_moe_group_build_fused(
-                        route_ids, N, k_used, n_exp, lw.m1_hot_slot, lw.m1_experts,
-                        tree_splits, tree_pair_cap,
-                        d_hot_e, d_ghot_off, d_ghot_tok,
-                        d_ghot_grp, d_ghot_sgu, d_ghot_sdn,
-                        d_ghot_tpair,
-                        to_d0(sh_cold_e), to_d0(sh_gcold_off), to_d0(sh_gcold_tok),
-                        to_d0(sh_gcold_grp), to_d0(sh_gcold_sgu), to_d0(sh_gcold_sdn),
-                        to_d0(sh_gcold_tpair), to_d0(sh_flags), tree_counts_d,
-                        to_d0(sh_counts), build_stream);
-                } else {
-                    st = launch_exl3_tree_moe_group_build(
-                        route_ids, N, k_used, n_exp, lw.m1_hot_slot, lw.m1_experts,
-                        tree_splits, tree_pair_cap,
-                        d_hot_e, d_ghot_off, d_ghot_tok,
-                        d_ghot_grp, d_ghot_sgu, d_ghot_sdn,
-                        d_ghot_tpair,
-                        to_d0(sh_cold_e), to_d0(sh_gcold_off), to_d0(sh_gcold_tok),
-                        to_d0(sh_gcold_grp), to_d0(sh_gcold_sgu), to_d0(sh_gcold_sdn),
-                        to_d0(sh_gcold_tpair), to_d0(sh_flags), tree_counts_d,
-                        to_d0(sh_counts), S.moe_scratch, tree_build_scratch_ints, build_stream);
-                }
-            }
-            if (st == hipSuccess)
-                st = hipEventRecord(ev_tree_build_, build_stream);
-            if (!gpu_status(st, err)) return false;
-        }
+        if (device_groups && !experts.build(lw, route_ids, ps, err)) return false;
         if (host_routes && !device_groups && !gpu_status(hipEventRecord(ev_primary_, ps), err)) return false;
         dense_mm(lw.hc_ffn_inject, vb_xn_, vb_inj_, hc, hc_dim);
         const bool sh_gate_uka = !exl3_ && lw.ffn_gate_shexp.type == TensorType::UKA_Q8;
@@ -1104,66 +1013,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
         } else {
 
         if (device_groups) {
-            const bool cold_device = lw.m1_has_cold;
-            if (cold_device) {
-                if (!gpu_status(hipSetDevice(rt_.helper().id), err)) return false;
-                auto cscratch = reinterpret_cast<_Float16*>(vc_inter_);
-                hipError_t st = hipStreamWaitEvent(hs, ev_tree_build_, 0);
-                if (st == hipSuccess)
-                    st = launch_exl3_moe_grouped_gate_up_swiglu(
-                        to_d1(sh_cold_e), to_d1(sh_gcold_off), to_d1(sh_gcold_tok),
-                        to_d1(sh_gcold_grp), to_d1(sh_gcold_sgu), tree_pair_cap, tree_pair_cap,
-                        tree_smax_gu, FFN, reinterpret_cast<const _Float16*>(to_d1(sh_x_fp16)),
-                        cscratch, hs, N, exl3_low_rates_only_,
-                        to_d1(sh_counts) + kExl3TreeMoeColdGroups,
-                        to_d1(sh_counts) + kExl3TreeMoeColdPairs,
-                        lw.exl3_gate_up_rate_x2, exl3_mixed_format_);
-                if (st == hipSuccess)
-                    st = launch_exl3_moe_grouped_down_weighted(
-                        to_d1(sh_cold_e), to_d1(sh_gcold_off), to_d1(sh_gcold_grp),
-                        to_d1(sh_gcold_sdn), tree_pair_cap, tree_pair_cap, tree_smax_dn,
-                        H, cscratch, to_d1(sh_gcold_tpair), v_to_d1(vs_rw_), N, k_used,
-                        to_d1(sh_cold_out), hs, exl3_low_rates_only_,
-                        to_d1(sh_counts) + kExl3TreeMoeColdGroups,
-                        lw.exl3_down_rate_x2, exl3_mixed_format_);
-                if (st == hipSuccess)
-                    st = hipEventRecord(ev_tree_cold_, hs);
-                const auto restore = hipSetDevice(rt_.primary().id);
-                if (!gpu_status(st, err) || !gpu_status(restore, err)) return false;
-            }
-
-            auto hscratch = reinterpret_cast<_Float16*>(vb_hot_inter_);
-            hipError_t st = hipStreamWaitEvent(xs, ev_tree_build_, 0);
-            if (st == hipSuccess)
-                st = launch_exl3_moe_grouped_gate_up_swiglu(
-                    d_hot_e, d_ghot_off, d_ghot_tok,
-                    d_ghot_grp, d_ghot_sgu, tree_pair_cap, tree_pair_cap,
-                    tree_smax_gu, FFN, reinterpret_cast<const _Float16*>(vb_xfp16_),
-                    hscratch, xs, N, exl3_low_rates_only_,
-                    tree_counts_d + kExl3TreeMoeHotGroups,
-                    tree_counts_d + kExl3TreeMoeHotPairs,
-                    lw.exl3_gate_up_rate_x2, exl3_mixed_format_);
-            if (st == hipSuccess)
-                st = launch_exl3_moe_grouped_down_weighted(
-                    d_hot_e, d_ghot_off, d_ghot_grp,
-                    d_ghot_sdn, tree_pair_cap, tree_pair_cap, tree_smax_dn,
-                    H, hscratch, d_ghot_tpair, v_to_d0(vs_rw_), N, k_used,
-                    vb_hot_out_, xs, exl3_low_rates_only_,
-                    tree_counts_d + kExl3TreeMoeHotGroups,
-                    lw.exl3_down_rate_x2, exl3_mixed_format_);
-            if (st == hipSuccess)
-                st = hipEventRecord(ev_tree_hot_, xs);
-            if (st == hipSuccess)
-                st = hipStreamWaitEvent(ps, ev_tree_hot_, 0);
-            if (st == hipSuccess && cold_device)
-                st = hipStreamWaitEvent(ps, ev_tree_cold_, 0);
-            if (!gpu_status(st, err)) return false;
-
-            kernels::launch_f32_to_fp16_batch(vb_hot_out_, hot16, N * H, ps);
-            if (cold_device)
-                kernels::launch_f32_to_fp16_batch(to_d0(sh_cold_out), cold16, N * H, ps);
-            kernels::launch_moe_combine_and_gr_write_batch(vb_sh_out_, hot16, cold16,
-                                                           to_d0(sh_flags), vb_inj_, vb_R_, N, H, hc, ps);
+            if (!experts.combine(lw, ps, err)) return false;
         } else {
         int tok_khot[kMaxVerifyT], tok_kcold[kMaxVerifyT];
         int n_hot_t = 0, n_cold_t = 0;
@@ -1212,7 +1062,7 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                     if (eid < 0 || eid >= n_exp) continue;
                     const bool hot = lw.hot_slot[eid] >= 0;
                     const int key = (eid << 5) | (hot ? 16 : 0) |
-                                    split_class[hot ? tok_khot[t] : tok_kcold[t]];
+                                    experts.splits.split_class[hot ? tok_khot[t] : tok_kcold[t]];
                     if (b_head[key] < 0) b_active[n_act++] = key;
                     b_tok[n_p] = t;
                     b_jdx[n_p] = j;
@@ -1233,8 +1083,8 @@ bool UkaEngine::verify_tree_exl3(const TreeSpec& spec, std::vector<int32_t>& out
                 const bool hot = (key >> 4) & 1;
                 const int eid = key >> 5;
                 const int cnt = key & 15;
-                const int sgu = gu_splits[cnt];
-                const int sdn = down_splits[cnt];
+                const int sgu = experts.splits.gu[cnt];
+                const int sdn = experts.splits.down[cnt];
                 Exl3Expert* ge  = hot ? sh_hot_e       : sh_cold_e;
                 int32_t* goff   = hot ? sh_ghot_off    : sh_gcold_off;
                 int32_t* gtok   = hot ? sh_ghot_tok    : sh_gcold_tok;

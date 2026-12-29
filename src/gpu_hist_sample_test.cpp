@@ -155,6 +155,10 @@ bool check_argmax_graph() {
 
 // Drive the hist through the same op stream the engine produces, chunked like the engine.
 void flush_ops(Gpu& g, const int32_t* ops, size_t n_pairs, hipStream_t ps) {
+    if (n_pairs && n_pairs <= 2) {
+        uka::kernels::launch_hist_apply_pair(g.hist, ops, int(n_pairs), ps);
+        return;
+    }
     constexpr int kCap = 8192;
     for (size_t off = 0; off < n_pairs; off += kCap) {
         const int n = static_cast<int>(std::min<size_t>(kCap, n_pairs - off));
@@ -205,11 +209,13 @@ bool run_case(int vocab, int n_hist, float rp, bool use_ban, std::mt19937_64& rn
     if (use_ban) hipMemcpyAsync(g.ban, h_ban.data(), size_t(vocab), hipMemcpyHostToDevice, ps);
     hipMemsetAsync(g.hist, 0, size_t(vocab) * 4, ps);
     std::vector<int32_t> ops;
-    for (size_t off = 0; off < cached.size(); off += 37) { // odd chunk size on purpose
-        const size_t n = std::min<size_t>(37, cached.size() - off);
+    for (size_t off = 0; off < cached.size();) {
+        // Single-token append, then chunks, then a one-token window slide.
+        const size_t n = off && off + 1 < cached.size() ? std::min<size_t>(37, cached.size() - off - 1) : 1;
         ops.clear();
         host_note_appended(cached, off, n, vocab, ops);
         flush_ops(g, ops.data(), ops.size() / 2, ps);
+        off += n;
     }
     hipStreamSynchronize(ps);
 
@@ -307,12 +313,17 @@ bool run_case(int vocab, int n_hist, float rp, bool use_ban, std::mt19937_64& rn
         .repetition_penalty = rp, .seed = 42};
     std::mt19937_64 draws(params.seed);
     compare(params, draws());
-    params.top_k = 37;
-    compare(params, draws());
+    for (int k : {1, 37, 128, 129}) {
+        params.top_k = k;
+        compare(params, draws());
+    }
     params = {.temperature = 1, .top_p = 1, .top_k = 0};
     std::fill(h_logits.begin(), h_logits.end(), 0);
     CHECK(hipMemsetAsync(g.logits, 0, size_t(vocab) * sizeof(float), ps) == hipSuccess);
     compare(params, UINT64_MAX);
+    params.top_k = 40;
+    compare(params, UINT64_MAX);
+    compare(params, 0);
     std::fill(h_logits.begin(), h_logits.end(), -INFINITY);
     h_logits[1] = NAN;
     CHECK(hipMemcpyAsync(g.logits, h_logits.data(), size_t(vocab) * sizeof(float),
@@ -382,6 +393,7 @@ int main() {
     CHECK(check_argmax_graph());
     std::mt19937_64 rng(0x554B41);
     struct { int vocab, hist; float rp; bool ban; } cases[] = {
+        { 517,   300, 1.1f, false}, // partial last tile
         {1024,   300, 1.1f, false},
         {1024,   300, 1.3f, true },
         {248320, 1000, 1.1f, false},

@@ -49,6 +49,18 @@ inline std::string chat_role(const JsonVal& message) {
     return role && role->type == JsonVal::String ? role->sval : std::string();
 }
 
+inline bool chat_instruction_role(std::string_view role) {
+    return role == "system" || role == "developer";
+}
+
+inline bool chat_text_part(const JsonVal& part) {
+    const auto* type = part.get("type");
+    const auto* text = part.get("text");
+    return text && text->type == JsonVal::String && !part.get("image_url") && !part.get("video_url") &&
+           (!type || (type->type == JsonVal::String && std::ranges::count(part.obj_keys, "type") == 1 &&
+                      (type->sval == "text" || type->sval == "input_text" || type->sval == "output_text")));
+}
+
 inline std::string chat_content_text(const JsonVal& message) {
     const JsonVal* content = message.get("content");
     if (!content) return {};
@@ -246,9 +258,8 @@ inline void append_historical_tool_calls(const JsonVal& message, std::vector<Pro
         }
 
         std::string arguments = "{}";
-        if (const JsonVal* args = source->get("arguments")) {
-            if (args->type == JsonVal::String) arguments = args->sval;
-            else if (args->type != JsonVal::Null) arguments = json_canonical(*args);
+        if (const JsonVal* args = source->get("arguments"); !ToolPolicy::empty_arguments(args)) {
+            arguments = args->type == JsonVal::String ? args->sval : json_canonical(*args);
         }
         if ((first && has_content) || !first) append_prompt_text(parts, "\n");
         append_prompt_text(parts,

@@ -17,6 +17,9 @@ void rotate_cpu(std::span<float> head, Position3D position, std::span<const floa
 struct Linear {
     int out = 0;
     std::vector<float> weight, bias;
+    // Alternative to weight for original BF16 checkpoints. Each coefficient
+    // is widened exactly before FP32 multiplication.
+    std::vector<uint16_t> bf16{};
 };
 struct Norm {
     std::vector<float> scale, bias;

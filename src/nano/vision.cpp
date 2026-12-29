@@ -60,47 +60,53 @@ std::unique_ptr<mm::Tower> load(const Config &config) {
   tower->heads = heads;
   tower->theta = field(v, "rope_theta", Json::Number).nval;
   tower->epsilon = field(root, "norm_eps", Json::Number).nval;
-  auto read = [&](std::string name, std::vector<int> shape, bool rotary = false) {
+  auto read = [&](std::string name, std::vector<int> shape) {
     auto entry = ck.weights.extract(name + ".weight");
     if (!entry || entry.mapped().type != "BF16" || entry.mapped().shape != shape)
       throw std::invalid_argument("unexpected Nano vision tensor: " + name);
     const auto &w = entry.mapped();
     std::vector<uint16_t> raw(w.bytes / 2);
     ck.read(w, raw.data());
+    return raw;
+  };
+  auto scale = [&](const std::string &name) {
+    auto raw = read(name, {d});
     Vec result(raw.size());
-    for (int row = 0; row < shape[0]; ++row) {
+    std::transform(raw.begin(), raw.end(), result.begin(),
+                   [](uint16_t b) { return std::bit_cast<float>(uint32_t(b) << 16); });
+    return result;
+  };
+  auto matrix = [&](const std::string &name, int out, int in, bool rotary = false) {
+    auto raw = read(name, {out, in});
+    if (rotary) {
       // Mistral stores adjacent real/imaginary Q,K pairs. CpuEncoder
       // rotates the two halves of each head against each other.
       constexpr int head = d / heads;
-      int src = rotary
-                    ? row / head * head + row % (head / 2) * 2 + (row % head) / (head / 2)
-                    : row;
-      auto stride = raw.size() / shape[0];
-      std::transform(raw.data() + src * stride, raw.data() + (src + 1) * stride,
-                     result.data() + row * stride,
-                     [](uint16_t b) { return std::bit_cast<float>(uint32_t(b) << 16); });
+      std::vector<uint16_t> split(raw.size());
+      for (int row = 0; row < out; ++row) {
+        int src = row / head * head + row % (head / 2) * 2 + (row % head) / (head / 2);
+        std::copy_n(raw.data() + src * in, in, split.data() + row * in);
+      }
+      raw.swap(split);
     }
-    return result;
+    return mm::Linear{out, {}, {}, std::move(raw)};
   };
-  auto matrix = [&](std::string name, int out, int in, bool rotary = false) {
-    return mm::Linear{out, read(name, {out, in}, rotary), {}};
-  };
-  tower->patch = {d, read("vision_encoder.patch_conv", {d, 3, a.patch, a.patch}), {}};
-  tower->pre.scale = read("vision_encoder.ln_pre", {d});
+  tower->patch = {d, {}, {}, read("vision_encoder.patch_conv", {d, 3, a.patch, a.patch})};
+  tower->pre.scale = scale("vision_encoder.ln_pre");
   for (int i = 0; i < layers; ++i) {
     auto &b = tower->layers.emplace_back();
     auto base = "vision_encoder.transformer.layers." + std::to_string(i) + ".";
-    b.attention.scale = read(base + "attention_norm", {d});
+    b.attention.scale = scale(base + "attention_norm");
     b.q = matrix(base + "attention.wq", d, d, true);
     b.k = matrix(base + "attention.wk", d, d, true);
     b.v = matrix(base + "attention.wv", d, d);
     b.output = matrix(base + "attention.wo", d, d);
-    b.ffn.scale = read(base + "ffn_norm", {d});
+    b.ffn.scale = scale(base + "ffn_norm");
     b.gate = matrix(base + "feed_forward.w1", f, d);
     b.down = matrix(base + "feed_forward.w2", d, f);
     b.up = matrix(base + "feed_forward.w3", f, d);
   }
-  tower->post.scale = read("pre_mm_projector_norm", {d});
+  tower->post.scale = scale("pre_mm_projector_norm");
   tower->merger = matrix("patch_merger.merging_layer", d, d * a.merge * a.merge);
   tower->fc1 = matrix("vision_language_adapter.w_in", D, d);
   tower->fc2 = matrix("vision_language_adapter.w_out", D, D);

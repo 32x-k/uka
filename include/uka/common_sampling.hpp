@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <random>
@@ -108,19 +109,38 @@ inline std::vector<Candidate> distribution(std::span<const float> logits,
         p.grammar->apply(masked);
         logits = masked;
     }
-    std::vector<uint32_t> counts(logits.size());
-    for (int32_t id : history.last(std::min(window, history.size())))
-        if (uint32_t(id) < counts.size()) ++counts[id];
+    const bool penalize = !history.empty() && (p.repetition_penalty != 1 ||
+                          p.presence_penalty != 0 || p.frequency_penalty != 0);
+    std::vector<uint32_t> counts;
+    if (penalize) {
+        counts.resize(logits.size());
+        for (int32_t id : history.last(std::min(window, history.size())))
+            if (uint32_t(id) < counts.size()) ++counts[id];
+    }
+    const size_t limit = p.temperature == 0 ? 1 :
+                         p.top_k ? std::min(size_t(p.top_k), logits.size()) : logits.size();
     std::vector<Candidate> rows;
-    rows.reserve(logits.size());
+    rows.reserve(limit);
+    // The worst retained candidate is the heap root. IDs arrive in ascending
+    // order, so a tie can never displace the root. Preserve the exact sorted
+    // order for the subsequent FP64 nucleus sum.
     for (int i = 0; i < int(logits.size()); ++i) {
-        double x = adjust(logits[i], counts[i], p);
-        if (x != -INFINITY) rows.push_back({x, i});
+        const double x = penalize ? adjust(logits[i], counts[i], p) : double(logits[i]);
+        if (rows.size() < limit) {
+            if (x > -INFINITY) {
+                rows.push_back({x, i});
+                if (rows.size() == limit && limit < logits.size())
+                    std::make_heap(rows.begin(), rows.end(), before);
+            }
+        } else if (x > rows.front().value) {
+            std::pop_heap(rows.begin(), rows.end(), before);
+            rows.back() = {x, i};
+            std::push_heap(rows.begin(), rows.end(), before);
+        }
     }
     if (rows.empty()) return {};
-    size_t k = p.temperature == 0 ? 1 : p.top_k ? std::min(size_t(p.top_k), rows.size()) : rows.size();
-    std::partial_sort(rows.begin(), rows.begin() + k, rows.end(), before);
-    rows.resize(k);
+    const size_t k = rows.size();
+    std::sort(rows.begin(), rows.end(), before);
     const double peak = rows.front().value;
     double sum = 0;
     for (auto& row : rows) {
@@ -163,6 +183,52 @@ public:
     }
     bool active() const { return !params_.plain_argmax(); }
     size_t position() const { return history_.size(); }
+    // With neither a mask nor a history transform, logit order alone
+    // determines the members of top-k.
+    int unmasked_top_k() const {
+        return !params_.grammar && !params_.tool_guard && params_.temperature > 0 &&
+               params_.repetition_penalty == 1 && params_.presence_penalty == 0 &&
+               params_.frequency_penalty == 0 ? params_.top_k : 0;
+    }
+    // History penalties affect only this suffix. Masked requests still
+    // require the whole vocabulary. Penalized greedy uses just the winner.
+    int candidate_top_k() const {
+        if (!active() || params_.grammar || params_.tool_guard) return 0;
+        return params_.temperature == 0 ? 1 : params_.top_k;
+    }
+    std::span<const int32_t> penalty_window() const {
+        if (params_.repetition_penalty == 1 && params_.presence_penalty == 0 &&
+            params_.frequency_penalty == 0) return {};
+        return std::span(history_).last(std::min(window, history_.size()));
+    }
+    // The caller certifies that no removed ID can enter top-k. Ascending
+    // original IDs preserve the tie order of the dense vocabulary row.
+    // Supplying the vocabulary size also requires that every ID subject
+    // to a history adjustment be present, even if its raw score is low.
+    int32_t next_top_k(std::span<const float> scores, std::span<const int32_t> ids,
+                       int vocabulary = 0) {
+        const int k = vocabulary ? candidate_top_k() : unmasked_top_k();
+        if (vocabulary < 0 || k <= 0 || ids.size() < size_t(k) || scores.size() != ids.size()) return -1;
+        int32_t prev = -1;
+        for (int32_t id : ids) {
+            if (id <= prev || (vocabulary && id >= vocabulary)) return -1;
+            prev = id;
+        }
+        // Remap only after taking the full history window. Repeated
+        // occurrences keep their original multiplicity and chronology.
+        std::array<int32_t, window> local;
+        size_t n = 0;
+        for (int32_t id : penalty_window()) {
+            if (uint32_t(id) >= uint32_t(vocabulary)) continue;
+            auto it = std::lower_bound(ids.begin(), ids.end(), id);
+            if (it == ids.end() || *it != id) return -1;
+            local[n++] = int32_t(it - ids.begin());
+        }
+        const int32_t slot = sample(scores, std::span(local).first(n), params_, rng_());
+        if (slot < 0) return -1;
+        history_.push_back(ids[slot]);
+        return ids[slot];
+    }
     int32_t next(std::span<const float> logits) {
         const int32_t id = sample(logits, history_, params_, rng_());
         if (id >= 0 && params_.grammar && !params_.grammar->accept(id)) return -1;

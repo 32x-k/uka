@@ -26,6 +26,27 @@ struct MixE2eAccess {
         return out;
     }
 
+    static void check_ple_batch(UkaEngine& engine, std::span<const int32_t> prompt) {
+        using mix::test::check;
+        const size_t hidden = engine.model_.config().embedding_length;
+        std::string err;
+        // Cross both the serial cutoff and uneven partition boundaries
+        // with live history from the preceding call.
+        engine.reset_state();
+        int32_t prev[] = {engine.ple_prev_[0], engine.ple_prev_[1]};
+        for (size_t rows : {3, 127, 128, 129, 511, 1024}) {
+            std::vector<float> expected(rows * hidden), actual(rows * hidden);
+            for (size_t i = 0; i < rows; ++i)
+                check(engine.compute_ple_host(prompt[i], expected.data() + i * hidden, prev, err), err);
+            check(engine.compute_ple_batch(prompt.first(rows), actual.data(), err), err);
+            check(!std::memcmp(expected.data(), actual.data(), expected.size() * sizeof(float)),
+                  "batched PLE rows must match serial lookup");
+            check(prev[0] == engine.ple_prev_[0] && prev[1] == engine.ple_prev_[1], "batched PLE history");
+            prompt = prompt.subspan(rows);
+        }
+        engine.reset_state();
+    }
+
     static void check_bundle(UkaEngine& engine, const std::vector<int32_t>& prompt) {
         using mix::test::check;
         std::string err;
@@ -805,6 +826,7 @@ int main(int argc, [[maybe_unused]] char** argv) try {
     engine.reset_state();
     std::vector<int32_t> long_prompt(3840);
     for (size_t i = 0; i < long_prompt.size(); ++i) long_prompt[i] = scramble(i + 1500) % 2;
+    MixE2eAccess::check_ple_batch(engine, long_prompt);
     check(engine.prefill_tokens(long_prompt, pred, err), err);
     for (int i = 0; i < 256; ++i) check(engine.forward_token(pred, pred, err), err);
     check(engine.cur_pos() == 4096 && !engine.forward_token(pred, pred, err), "4K context bound");

@@ -32,8 +32,12 @@ inline bool render_flash(const JsonVal &messages, const ToolPolicy &policy,
   if (auto tools = policy.tools())
     add(native_xml_tools_system_prompt(*tools, {}));
   add(policy.instruction());
-  if (chat_role(messages.arr.front()) == "system")
-    add(trim_ascii_ws_copy(chat_content_text(messages.arr.front())));
+  // Flash has one instruction block. Keep a leading system/developer
+  // sequence in request order, with no role changes inside the conversation.
+  size_t first = 0;
+  while (first < messages.arr.size() &&
+         chat_instruction_role(chat_role(messages.arr[first])))
+    add(trim_ascii_ws_copy(chat_content_text(messages.arr[first++])));
   if (!system.empty())
     append_prompt_text(parts, "<|im_start|>system\n" + system + "<|im_end|>\n",
                        true, true);
@@ -50,12 +54,10 @@ inline bool render_flash(const JsonVal &messages, const ToolPolicy &policy,
     err = "missing user query";
     return false;
   }
-  for (size_t i = 0; i < messages.arr.size(); ++i) {
+  for (size_t i = first; i < messages.arr.size(); ++i) {
     const auto &m = messages.arr[i];
     auto role = chat_role(m);
     auto text = trim_ascii_ws_copy(chat_content_text(m));
-    if (role == "system" && i == 0)
-      continue;
     if (role == "tool") {
       if (!i || chat_role(messages.arr[i - 1]) != "tool")
         append_prompt_text(parts, "<|im_start|>user");
@@ -157,14 +159,12 @@ class Qwen4Encoder {
     };
     auto a = fn->get("arguments");
     JsonVal parsed;
-    if (a && a->type == JsonVal::String) {
-      if (trim_ascii_ws_copy(a->sval).empty())
-        a = nullptr;
-      else {
-        if (!parse_json_document(a->sval, parsed))
-          return false;
-        a = &parsed;
-      }
+    if (ToolPolicy::empty_arguments(a))
+      a = nullptr;
+    else if (a->type == JsonVal::String) {
+      if (!parse_json_document(a->sval, parsed))
+        return false;
+      a = &parsed;
     }
     if (a && a->type == JsonVal::Array) {
       for (const auto &item : a->arr)
@@ -229,8 +229,7 @@ public:
               auto kind = part.get("type"), text = part.get("text");
               if (part.type == JsonVal::String)
                 data(part.sval);
-              else if (kind && kind->sval == "text" && text &&
-                       text->type == JsonVal::String)
+              else if (chat_text_part(part))
                 data(text->sval);
               else if (kind && kind->sval == "image_url" &&
                        part.get("image_url")) {
@@ -421,10 +420,7 @@ inline bool render(const reasoning::Capabilities &c, const JsonVal &root,
         err = "invalid image_url or unsupported image role";
         return false;
       }
-      auto text = part.get("text");
-      if (image || part.get("video_url") || !text || text->type != JsonVal::String ||
-          (type && type->sval != "text" && type->sval != "input_text" &&
-           type->sval != "output_text")) {
+      if (!chat_text_part(part)) {
         err = "unsupported or malformed chat content part";
         return false;
       }

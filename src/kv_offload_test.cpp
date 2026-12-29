@@ -109,6 +109,15 @@ int placement_test() {
         !place_mix(estimate(131072), budget, true, Mode::Auto, Mode::Helper).twx ||
         place_mix(estimate(1048576), budget, true, Mode::Auto, Mode::Local).twx)
         return fail("helper and manual placement");
+    const auto bundle = mix_route_bundle_bytes(c, 1024);
+    constexpr uint64_t vocab = 248077;
+    const uint64_t need = bundle + vocab * (768 + 4) + (160ull << 20);
+    if (bundle < (393ull << 20) || !mix_route_bundle_fits(bundle, vocab, need, need + kVramGiB) ||
+        mix_route_bundle_fits(bundle, vocab, need - 1, need + kVramGiB) ||
+        mix_route_bundle_fits(bundle, vocab, need, need + kVramGiB - 1) ||
+        !mix_route_bundle_fits(bundle, vocab, budget - estimate(8192).local(), 3 * kVramGiB) ||
+        mix_route_bundle_fits(bundle, vocab, budget - v.local(), 3 * kVramGiB))
+        return fail("local Twindex route budget");
     const auto draft = estimate(131072, kVramGiB / 2);
     if (draft.mtp != 3 * kVramGiB / 4 || !place_mix(draft, budget, true).kv ||
         place_mix(estimate(32768, kVramGiB / 2), budget, true).kv)

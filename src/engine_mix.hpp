@@ -10,6 +10,11 @@
 
 namespace uka::mix {
 
+inline int head_top_k(const SamplingParams& p) {
+    return p.temperature > 0 && !p.tool_guard && !p.grammar && p.top_k > 0 && p.top_k <= 128 &&
+           p.repetition_penalty == 1 && !p.frequency_penalty && !p.presence_penalty ? p.top_k : 0;
+}
+
 class Runtime {
 public:
     // Only dense projections can use the four-group layout. Keep routed
@@ -30,6 +35,8 @@ public:
     bool check(std::string& err);
     bool index_head(const Projection& head, unsigned vocab, uint64_t available, hipStream_t stream,
                     std::vector<void*>& allocations, std::string& err);
+    bool prepare_top_head(hipStream_t stream, std::vector<void*>& allocations, std::string& err);
+    bool top_head(const float* input, float* scores, int k, hipStream_t stream);
     bool greedy_head(const float* input, float* scores, hipStream_t stream);
     unsigned moe_batch() const { return moe_batch_; }
     bool use_prefill_wmma() const { return group_wmma_ != nullptr; }
@@ -109,6 +116,12 @@ private:
     float* rotate_ = nullptr;
     float* gate_up_ = nullptr;
     float* down_ = nullptr;
+    hipFunction_t top_pack_ = nullptr, top_start_ = nullptr, top_score_ = nullptr;
+    hipFunction_t top_seed_ = nullptr, top_kth_ = nullptr;
+    uint32_t* top_planes_ = nullptr;
+    float* top_radius_ = nullptr;
+    size_t top_budget_ = 0;
+    TopState* top_state_ = nullptr;
 };
 
 } // namespace uka::mix

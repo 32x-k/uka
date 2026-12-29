@@ -194,6 +194,38 @@ static void check_checkpoint_upload(hipStream_t stream, uint8_t* stage, uint8_t*
           actual == expected, "failed checkpoint drains its pinned slice");
 }
 
+extern "C" size_t uka_test_stream_queue_count(hipStream_t, hipStream_t);
+
+static void check_stream_reuse(unsigned char* dev, unsigned char* host) {
+    constexpr size_t bytes = 1 << 20;
+    hipEvent_t event{};
+    check(hipEventCreateWithFlags(&event, hipEventDisableTiming) == hipSuccess, "reuse event");
+    size_t high_water = 0;
+    for (int i = 0; i < 8; ++i) {
+        hipStream_t a{}, b{};
+        check(hipStreamCreate(&a) == hipSuccess && hipStreamCreate(&b) == hipSuccess,
+              "create concurrent streams");
+        // The producer has gone away. Its event must still be valid, including
+        // when its old queue now belongs to the waiting stream.
+        if (i) check(hipStreamWaitEvent(a, event, 0) == hipSuccess &&
+                     hipStreamWaitEvent(b, event, 0) == hipSuccess &&
+                     hipEventQuery(event) == hipSuccess, "retired stream event");
+        check(hipMemsetAsync(dev, i + 1, bytes, a) == hipSuccess &&
+              hipMemsetAsync(dev + bytes, i + 2, bytes, b) == hipSuccess &&
+              hipMemcpyAsync(host, dev, bytes, hipMemcpyDeviceToHost, a) == hipSuccess &&
+              hipMemcpyAsync(host + bytes, dev + bytes, bytes, hipMemcpyDeviceToHost, b) == hipSuccess &&
+              hipEventRecord(event, a) == hipSuccess, "submit before stream destroy");
+        const size_t count = uka_test_stream_queue_count(a, b);
+        if (!i) high_water = count;
+        check(count >= 2 && count == high_water, "bound queue count by concurrent streams");
+        check(hipStreamDestroy(b) == hipSuccess && hipStreamDestroy(a) == hipSuccess &&
+              std::all_of(host, host + bytes, [i](auto x) { return x == i + 1; }) &&
+              std::all_of(host + bytes, host + 2 * bytes, [i](auto x) { return x == i + 2; }),
+              "stream destroy drains both queues");
+    }
+    check(hipEventDestroy(event) == hipSuccess, "release reuse event");
+}
+
 void check_native_transfers() {
     hipStream_t stream{};
     hipEvent_t event{};
@@ -208,6 +240,17 @@ void check_native_transfers() {
           hipEventRecord(event, stream) == hipSuccess &&
           hipEventSynchronize(event) == hipSuccess && hipEventQuery(event) == hipSuccess &&
           std::all_of(host, host + n, [](unsigned char x) { return x == 0x5a; }), "SDMA-only event");
+    // Pageable destinations must be ready on return, even for the async
+    // shim entry point. Exercise an unaligned source and a partial last slice.
+    for (size_t i = 0; i < n; ++i) host[i] = uint8_t((i >> 20) + i * 17);
+    check(hipMemcpyAsync(dev, host, n, hipMemcpyHostToDevice, stream) == hipSuccess,
+          "stage readback pattern");
+    for (size_t count : {size_t(65535), size_t(65536), size_t(1 << 20), n - 5}) {
+        std::vector<uint8_t> out(count + 2, 0xda);
+        check(hipMemcpyAsync(out.data() + 1, dev + 3, count, hipMemcpyDeviceToHost, stream) == hipSuccess &&
+              out.front() == 0xda && out.back() == 0xda &&
+              std::equal(out.begin() + 1, out.end() - 1, host + 3), "pageable readback and guards");
+    }
     check_strided_copy(stream, dev);
     check_large_fill(stream);
     check_checkpoint_upload(stream, host, dev);
@@ -241,6 +284,7 @@ void check_native_transfers() {
     check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == hipSuccess &&
           hipGraphLaunch(exec, stream) == hipSuccess && hipStreamSynchronize(stream) == hipSuccess,
           "valid transfer replay");
+    check_stream_reuse(dev, host);
     check(hipHostFree(host) == hipSuccess && hipGraphLaunch(exec, stream) == hipErrorInvalidValue,
           "freed copy source must invalidate lowered graph");
     check(hipGraphExecDestroy(exec) == hipSuccess && hipGraphDestroy(graph) == hipSuccess &&

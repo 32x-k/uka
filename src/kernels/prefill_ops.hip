@@ -371,13 +371,15 @@ __device__ __forceinline__ uint4 zero_u4() {
     return make_uint4(0, 0, 0, 0);
 }
 
-template <int WMode, bool FuseHC>
+// A positive HCWidth groups four streams for a single fused gate.
+template <int WMode, int HCWidth>
 __device__ __forceinline__ void load_wmma_v5_tile(
     const void* __restrict__ W,
     const float* __restrict__ X,
     int T, int N, int K,
     int m0, int n0, int load_r, int load_c, int k0,
     WmmaV5Tile& t) {
+    constexpr bool FuseHC = HCWidth != 0;
     const int gm = m0 + load_r;
     if (gm < T) {
         const float* xp = X + static_cast<size_t>(gm) * K + k0 + load_c;
@@ -391,7 +393,7 @@ __device__ __forceinline__ void load_wmma_v5_tile(
     #pragma unroll
     for (int half_b = 0; half_b < 2; ++half_b) {
         // A fused tile covers the same 32 channels in each of four HC streams.
-        const int gn = FuseHC ? n0 / 4 + load_r % 32 + (load_r / 32 + 2 * half_b) * 2048
+        const int gn = FuseHC ? n0 / 4 + load_r % 32 + (load_r / 32 + 2 * half_b) * HCWidth
                               : n0 + load_r + half_b * 64;
         const bool valid = gn < N;
         if constexpr (WMode == 3) {
@@ -454,12 +456,13 @@ __device__ __forceinline__ void store_wmma_v5_tile(
 // ordered 16-K WMMA steps per 32-K tile.  The difference is only scheduling:
 // the next tile's global loads are issued before the current tile's WMMAs so
 // their latency overlaps tensor-core work instead of sitting between barriers.
-template <int WMode, bool FuseHC>
+template <int WMode, int HCWidth>
 __device__ __forceinline__ void gemm_v5_tile(
     const void* __restrict__ W,
     const float* __restrict__ X,
     float* __restrict__ Y,
     int T, int N, int K, const float* xn) {
+    constexpr bool FuseHC = HCWidth != 0;
     static_assert(WMode == 0 || WMode == 3);
     __shared__ _Float16 s_A[64][40];
     __shared__ _Float16 s_B[128][40];
@@ -482,7 +485,7 @@ __device__ __forceinline__ void gemm_v5_tile(
     const int load_c = (tid & 3) << 3;
 
     WmmaV5Tile cur{};
-    load_wmma_v5_tile<WMode, FuseHC>(W, X, T, N, K, m0, n0, load_r, load_c, 0, cur);
+    load_wmma_v5_tile<WMode, HCWidth>(W, X, T, N, K, m0, n0, load_r, load_c, 0, cur);
     store_wmma_v5_tile<WMode>(cur, s_A, s_B, load_r, load_c);
     __syncthreads();
 
@@ -490,7 +493,7 @@ __device__ __forceinline__ void gemm_v5_tile(
         WmmaV5Tile next{};
         const bool have_next = (k0 + 32) < K;
         if (have_next) {
-            load_wmma_v5_tile<WMode, FuseHC>(W, X, T, N, K, m0, n0, load_r, load_c, k0 + 32, next);
+            load_wmma_v5_tile<WMode, HCWidth>(W, X, T, N, K, m0, n0, load_r, load_c, k0 + 32, next);
         }
 
         [[maybe_unused]] const int wm0 = wave_m * (FuseHC ? 16 : 32) + (lane & 15);
@@ -554,13 +557,13 @@ __device__ __forceinline__ void gemm_v5_tile(
             const int row = m0 + wave_m * 16 + i * 2 + (lane >> 4);
 #endif
             if (row < T) {
-                const auto* x = xn + size_t(row) * 8192 + col;
+                const auto* x = xn + size_t(row) * (4 * HCWidth) + col;
                 float sum = 0.0f;
                 sum += x[0] * sigmoid_f(c00[i]);
-                sum += x[2048] * sigmoid_f(c01[i]);
-                sum += x[4096] * sigmoid_f(c10[i]);
-                sum += x[6144] * sigmoid_f(c11[i]);
-                Y[size_t(row) * 2048 + col] = sum * 0.25f;
+                sum += x[HCWidth] * sigmoid_f(c01[i]);
+                sum += x[2 * HCWidth] * sigmoid_f(c10[i]);
+                sum += x[3 * HCWidth] * sigmoid_f(c11[i]);
+                Y[size_t(row) * HCWidth + col] = sum * 0.25f;
             }
         }
         return;
@@ -593,11 +596,68 @@ __global__ void gemm_wmma_64x128x32_v5_kernel(
     const float* __restrict__ X,
     float* __restrict__ Y,
     int T, int N, int K) {
-    gemm_v5_tile<WMode, false>(W, X, Y, T, N, K, nullptr);
+    gemm_v5_tile<WMode, 0>(W, X, Y, T, N, K, nullptr);
+}
+
+// Flash-Next HC down has only 320 output channels. A 64x64 tile leaves
+// just 20 workgroups at T=256. Give each wave one 16x16 or 16x32 tile
+// without staging through LDS. Keep the same half casts and K order.
+template<int Columns>
+__global__ void flash_hc_down_kernel(const uint16_t* __restrict__ w,
+                                     const float* __restrict__ x,
+                                     float* __restrict__ y, int tokens) {
+#if defined(__gfx1201__)
+    constexpr int N = 320, K = 10240;
+    using words = uint16_t __attribute__((ext_vector_type(8)));
+    const int lane = threadIdx.x;
+    const int off = lane / 16 * 8;
+    const int r0 = blockIdx.y * 16;
+    const int row = min(r0 + (lane & 15), tokens - 1);
+    const int col = blockIdx.x * (16 * Columns) + (lane & 15);
+    float8 acc[Columns]{};
+    // Stage four consecutive K fragments before using any of them.
+    #pragma unroll 1
+    for (int k = 0; k < K; k += 64) {
+        float8 a[4];
+        words b[4][Columns];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int kk = k + j * 16 + off;
+            __builtin_memcpy(&a[j], x + row * K + kk, sizeof(float8));
+            #pragma unroll
+            for (int h = 0; h < Columns; ++h)
+                __builtin_memcpy(&b[j][h], w + (col + 16 * h) * K + kk, sizeof(words));
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const half8 ax = __builtin_convertvector(a[j], half8);
+            #pragma unroll
+            for (int h = 0; h < Columns; ++h) {
+                half8 bw;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    bw[i] = _Float16(__builtin_bit_cast(float, uint32_t(b[j][h][i]) << 16));
+                acc[h] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ax, bw, acc[h]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int h = 0; h < Columns; ++h) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int r = r0 + off + j;
+            if (r < tokens) y[r * N + col + h * 16] = acc[h][j];
+        }
+    }
+#endif
+}
+
+__global__ void flash_hc_up_gr_kernel(const void* W, const float* lo, const float* xn, float* mixed, int T) {
+    gemm_v5_tile<3, 2560>(W, lo, mixed, T, 10240, 320, xn);
 }
 
 __global__ void mix_hc_up_gr_kernel(const float* W, const float* lo, const float* xn, float* mixed, int T) {
-    gemm_v5_tile<0, true>(W, lo, mixed, T, 8192, 256, xn);
+    gemm_v5_tile<0, 2048>(W, lo, mixed, T, 8192, 256, xn);
 }
 
 // ---- 8-Token Register-Tiled Quantized GEMM: Y[T, N] = X[T, K] * W[N, K]^T ----
@@ -837,7 +897,7 @@ __global__ void gr_pre_gated_batch_fp16_kernel(
     float* __restrict__ gate,
     float* __restrict__ mixed,
     __half* __restrict__ mixed16,
-    int T, int H, int hc) {
+    __half* __restrict__ exchange, int T, int H, int hc) {
     const int d = blockIdx.x * blockDim.x + threadIdx.x;
     const int t = blockIdx.y;
     if (d >= H || t >= T) return;
@@ -852,7 +912,9 @@ __global__ void gr_pre_gated_batch_fp16_kernel(
     }
     const float v = sum / float(hc);
     mixed[static_cast<size_t>(t) * H + d]  = v;
-    mixed16[static_cast<size_t>(t) * H + d] = __float2half(v);
+    const __half value = __float2half(v);
+    mixed16[static_cast<size_t>(t) * H + d] = value;
+    if (exchange) exchange[static_cast<size_t>(t) * H + d] = value;
 }
 
 // Preserve the 256-thread grouped RMSNorm reduction tree. Each thread
@@ -2285,10 +2347,20 @@ __device__ __forceinline__ void fewrow_q4k_wmma(
         const auto& g = static_cast<const BlockQ4_K*>(gate)[row + b];
         const auto& u = static_cast<const BlockQ4_K*>(up)[row + b];
         for (int p = 0; p < 4; ++p) {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+            // Each lane consumes only one half-fragment on RDNA4. Select
+            // that half in the load address so no thread-private array
+            // is needed to index through 16 bytes with a variable offset.
+            const uint2* gq = reinterpret_cast<const uint2*>(g.qs + 32 * p) + (lane >> 4);
+            const uint2* uq = reinterpret_cast<const uint2*>(u.qs + 32 * p) + (lane >> 4);
+            const uint2 rg[2] = {gq[0], gq[2]};
+            const uint2 ru[2] = {uq[0], uq[2]};
+#else
             const uint4* gq = reinterpret_cast<const uint4*>(g.qs + 32 * p);
             const uint4* uq = reinterpret_cast<const uint4*>(u.qs + 32 * p);
             const uint4 rg[2] = {gq[0], gq[1]};
             const uint4 ru[2] = {uq[0], uq[1]};
+#endif
             #pragma unroll
             for (int hi = 0; hi < 2; ++hi) {
                 uint8_t gs, gm, us, um;
@@ -2310,8 +2382,8 @@ __device__ __forceinline__ void fewrow_q4k_wmma(
                     Fragment bg, bu;
                     #pragma unroll
                     for (int j = 0; j < width; ++j) {
-                        int qg = reinterpret_cast<const uint8_t*>(&rg[k])[offset+j];
-                        int qu = reinterpret_cast<const uint8_t*>(&ru[k])[offset+j];
+                        int qg = reinterpret_cast<const uint8_t*>(&rg[k])[j];
+                        int qu = reinterpret_cast<const uint8_t*>(&ru[k])[j];
                         bg[j] = fmaf(dg, (qg >> (4*hi)) & 15, -mg);
                         bu[j] = fmaf(du, (qu >> (4*hi)) & 15, -mu);
                     }
@@ -3122,7 +3194,7 @@ __device__ __forceinline__ void fewrow_q4k_dot(
 }
 
 template <TensorType GateT, TensorType UpT>
-__global__ void grouped_moe_stage1_kernel(
+__global__ __launch_bounds__(kWaves * 32) void grouped_moe_stage1_kernel(
     const void* const* __restrict__ gate_ptrs,
     const void* const* __restrict__ up_ptrs,
     const int32_t* __restrict__ group_offsets,
@@ -3681,6 +3753,20 @@ void launch_mix_hc_up_gr(const float* w, const float* lo, const float* xn, float
                        w, lo, xn, mixed, T);
 }
 
+void launch_flash_hc_down(const void* w, const float* x, float* y, int T, hipStream_t stream) {
+    const auto* bf = static_cast<const uint16_t*>(w);
+    const int tiles = (T + 15) / 16;
+    if (T <= 192)
+        flash_hc_down_kernel<1><<<dim3(20, tiles), 32, 0, stream>>>(bf, x, y, T);
+    else
+        flash_hc_down_kernel<2><<<dim3(10, tiles), 32, 0, stream>>>(bf, x, y, T);
+}
+
+void launch_flash_hc_up_gr(const void* w, const float* lo, const float* xn, float* mixed,
+                            int T, hipStream_t stream) {
+    flash_hc_up_gr_kernel<<<dim3(80, (T + 63) / 64), 256, 0, stream>>>(w, lo, xn, mixed, T);
+}
+
 void launch_gemm(TensorType type, const void* W, const float* X, float* Y, int T, int N, int K, hipStream_t stream) {
     static const bool v5_enabled = prefill_gemm_v5_env_enabled(std::getenv("UKA_PF_GEMM_V5"));
     const PrefillGemmPath base_path = select_prefill_gemm(type, T, N, K);
@@ -3783,7 +3869,12 @@ void launch_gr_pre_gated_batch(const float* xn, float* gate, float* mixed, int T
 }
 
 void launch_gr_pre_gated_batch_fp16(const float* xn, float* gate, float* mixed, __half* mixed16, int T, int H, int hc, hipStream_t stream) {
-    hipLaunchKernelGGL(gr_pre_gated_batch_fp16_kernel, dim3((H + 255) / 256, T), dim3(256), 0, stream, xn, gate, mixed, mixed16, T, H, hc);
+    launch_gr_pre_gated_batch_fp16(xn, gate, mixed, mixed16, nullptr, T, H, hc, stream);
+}
+
+void launch_gr_pre_gated_batch_fp16(const float* xn, float* gate, float* mixed, __half* mixed16,
+                                    __half* exchange, int T, int H, int hc, hipStream_t stream) {
+    hipLaunchKernelGGL(gr_pre_gated_batch_fp16_kernel, dim3((H + 255) / 256, T), dim3(256), 0, stream, xn, gate, mixed, mixed16, exchange, T, H, hc);
 }
 
 void launch_mix_gr_write_norm(float* residual, const float* bo, const float* inj, const float* gamma,
@@ -5003,23 +5094,29 @@ __global__ void qsa_verify_splitk_merge_gated_devpos_kernel(
     const int lane = threadIdx.x;
     const int vec_off = lane * 8;
 
+    // Keep one (m, l) pair per lane to reduce scalar register pressure.
+    // Visit all 32 splits in the original order.
+    static_assert(kVerifyQsaSplits == 32);
+    const size_t own = (static_cast<size_t>(tok) * kVerifyQsaSplits + lane) * n_head + qh;
+    const float own_m = part_m[own];
+    const float own_l = part_l[own];
     float m_max = -1e30f;
-    float ms[kVerifyQsaSplits], ls[kVerifyQsaSplits];
     #pragma unroll
     for (int s = 0; s < kVerifyQsaSplits; ++s) {
-        const size_t idx = (static_cast<size_t>(tok) * kVerifyQsaSplits + s) * n_head + qh;
-        ms[s] = part_m[idx];
-        ls[s] = part_l[idx];
-        if (ls[s] > 0.0f) m_max = fmaxf(m_max, ms[s]);
+        const float ms = __shfl(own_m, s);
+        const float ls = __shfl(own_l, s);
+        if (ls > 0.0f) m_max = fmaxf(m_max, ms);
     }
 
     float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     float l_tot = 0.0f;
     #pragma unroll
     for (int s = 0; s < kVerifyQsaSplits; ++s) {
-        if (ls[s] > 0.0f) {
-            const float sc = expf(ms[s] - m_max);
-            l_tot += ls[s] * sc;
+        const float ls_i = __shfl(own_l, s);
+        const float ms_i = __shfl(own_m, s);
+        if (ls_i > 0.0f) {
+            const float sc = expf(ms_i - m_max);
+            l_tot += ls_i * sc;
             const size_t idx = (static_cast<size_t>(tok) * kVerifyQsaSplits + s) * n_head + qh;
             const float* po = part_o + idx * hd + vec_off;
             #pragma unroll
@@ -6004,7 +6101,7 @@ __global__ void qsa_k_norm_rope_append_batch_q8_kernel(
 // BQ=64 (or 4 Q-heads x 16 tokens when Gqa4=true), BKV=32 WMMA FlashAttention-2 reading Per-32-block INT8 KV Cache!
 // When Sparse=true, iterates only over the active 32-token KV tiles selected by the QSA Indexer.
 template <bool Gqa4, bool Sparse = false>
-__global__ void qsa_prefill_flash_wmma_q8_kernel(
+__global__ __launch_bounds__(256) void qsa_prefill_flash_wmma_q8_kernel(
     const __half* __restrict__ q_fp16,
     const float* __restrict__ q_full,
     const int8_t* __restrict__ k_q8,
@@ -6101,7 +6198,11 @@ __global__ void qsa_prefill_flash_wmma_q8_kernel(
         __syncthreads();
 
         float8 s_acc = {0, 0, 0, 0, 0, 0, 0, 0};
+#if defined(__gfx1151__)
+        #pragma unroll 2
+#else
         #pragma unroll
+#endif
         for (int ks = 0; ks < 256; ks += 16) {
 #if defined(__gfx1201__) || defined(__gfx1200__)
             const int kh = ks + ((lane >> 4) << 3);
@@ -6234,6 +6335,11 @@ __global__ void qsa_prefill_flash_wmma_q8_kernel(
                 #pragma unroll
                 for (int i = 0; i < 16; ++i) v_vec[i] = s_KV[k_step + i][d_col];
                 o[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(p_vec, v_vec, o[dt]);
+#if defined(__gfx1151__)
+                // Keep both halves of the V fragment from occupying
+                // registers together with all 64 live output accumulators.
+                if (dt == 3) __builtin_amdgcn_sched_barrier(0);
+#endif
             }
 #endif
         }

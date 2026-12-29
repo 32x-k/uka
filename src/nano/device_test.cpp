@@ -675,11 +675,11 @@ template <int M> void check_head_partition() {
 // retained scores bit for bit, strict losers, ties across seed groups,
 // negative winners and fallback to a complete table.
 template <int M> void check_index() {
-  constexpr int local = 1024, rows = 1536;
+  constexpr int local = M == 4 ? 2048 : 1024, rows = local + 512;
   Buffer<int8_t> q(rows * D);
   Buffer<__half> s(q.n / 32);
-  Buffer<uint32_t> hi(local * D / 8);
-  Buffer<float> x(M * D), full(M * rows), test(full.n), rad(local);
+  Buffer<uint32_t> hi(local * D / 8), fifth(local * D / 32);
+  Buffer<float> x(M * D), full(M * rows), test(full.n), rad(local), rad5(local);
   Buffer<head_index::State> ws(1);
   std::vector<int8_t> w(q.n);
   std::vector<__half> scale(s.n, __half(0.015625f));
@@ -701,7 +701,8 @@ template <int M> void check_index() {
     q.put(w.data());
     s.put(scale.data());
     HIP(hipMemset(ws.p, 0, sizeof(head_index::State)));
-    head_index::pack<<<rows / 4, 128>>>(q.p, s.p, hi.p, rad.p, ws.p, local);
+    head_index::pack<<<rows / 4, 128>>>(q.p, s.p, hi.p, rad.p, ws.p, local,
+                                        fifth.p, rad5.p);
     HIP(hipGetLastError());
     require(bool(ws.get()[0].invalid) != valid);
   };
@@ -731,13 +732,70 @@ template <int M> void check_index() {
       for (int i = local; i < rows; i++)
         require(__builtin_bit_cast(unsigned, b[offset + i]) == 0xadadadadu);
     }
+    if constexpr (M == 1) {
+      // The helper supplies the tail in full. Compare every retained bit
+      // and require a strict loss at every excluded ID, including ties.
+      // Include low scores on both devices and a duplicate local ID.
+      int32_t history[] = {63, 127, rows - 1, 0, 63, -1, rows};
+      HIP(hipMemcpy(ws.p->history, history, sizeof(history), hipMemcpyHostToDevice));
+      for (auto [k, count] : {std::pair{1, 0}, {2, 0}, {8, 0}, {40, 0},
+                              {1, 7}, {2, 7}, {1, 1}}) {
+        HIP(hipMemcpy(test.p + local, full.p + local, (rows - local) * sizeof(float),
+                      hipMemcpyDeviceToDevice));
+        head_index::launch<1>(q.p, s.p, hi.p, rad5.p, x.p, test.p, local, rows,
+                              ws.p, 0, k, fifth.p, count);
+        head_index::collect<<<rows / 256, 256>>>(test.p, rows, ws.p, count != 0);
+        HIP(hipGetLastError());
+        auto filtered = test.get();
+        auto state = ws.get()[0];
+        auto sorted = a;
+        std::vector<bool> marked(rows);
+        for (int i = 0; i < count; ++i)
+          if (unsigned(history[i]) < rows) {
+            marked[history[i]] = true;
+            sorted[history[i]] = -INFINITY;
+          }
+        if (!fallback)
+          std::sort(sorted.begin(), sorted.end(), std::greater<float>());
+        const auto &list = state.list;
+        if (fallback && v[0] != 0.f)
+          require(list.count == 0);
+        if (k > local / 128)
+          require(list.count == 0); // not enough independent witnesses
+        if (v[0] == 0.f && k <= local / 128)
+          require(list.count == rows); // all tied, dense fallback
+        const bool compact = list.count && list.count <= head_index::capacity;
+        if (!fallback && !count && k == 1)
+          require(compact);
+        std::vector<int> seen(rows);
+        if (compact) {
+          require(int(list.count) >= k);
+          for (unsigned i = 0; i < list.count; ++i) {
+            const auto &entry = list.entries[i];
+            require(entry.id >= 0 && entry.id < rows && !seen[entry.id]++);
+            require(!std::memcmp(&entry.score, &a[entry.id], sizeof(float)));
+          }
+        }
+        for (int i = 0; i < rows; ++i) {
+          if (count)
+            require(marked[i] == bool((state.marked[i / 32] >> (i % 32)) & 1u));
+          if (i < local && filtered[i] == -INFINITY)
+            require(!fallback && !marked[i] && a[i] < sorted[k - 1]);
+          else
+            require(!std::memcmp(&a[i], &filtered[i], sizeof(float)));
+          if (compact && (marked[i] || a[i] >= sorted[k - 1]))
+            require(seen[i]);
+        }
+      }
+    }
   };
   index(true);
-  auto planes = hi.get();
+  auto planes = hi.get(), extra = fifth.get();
   for (int j = 0; j < local * D; j++) {
     int k = j % 16, i = j / 32 * 4 + k / 4;
     unsigned code = planes[i] >> (8 * (k % 4) + 4 * ((j % 32) / 16));
     require((code & 15u) == ((uint8_t(w[j]) ^ 128u) >> 4));
+    require(((extra[j / 32] >> (j % 32)) & 1u) == ((uint8_t(w[j]) >> 3) & 1u));
   }
   check(false);
   scale.back() = __half(INFINITY);
@@ -753,6 +811,69 @@ template <int M> void check_index() {
   check(true);
   std::fill(v.begin(), v.end(), 1.e18f);
   check(true);
+}
+
+void check_rms_from() {
+  std::mt19937 rng(197);
+  Vec gain(D);
+  for (auto &g : gain)
+    g = float(int(rng() % 3073) - 1024) / 1024;
+  Buffer<float> scale(D);
+  scale.put(gain.data());
+  for (int m : {1, 9, 256}) {
+    Buffer<float> x(m * D), copy(x.n), dst(x.n);
+    Vec input(x.n);
+    for (auto &v : input)
+      v = std::ldexp(float(int(rng() % 2049) - 1024), int(rng() % 41) - 30);
+    if (m > 1) {
+      std::fill_n(input.begin(), D, -0.f);
+      std::fill_n(input.begin() + D, D, 0x1p-126f);
+    }
+    x.put(input.data());
+    copy.put(input.data());
+    rms_norm<<<m, 256>>>(copy.p, scale.p, D);
+    HIP(hipGetLastError());
+    rms_from<<<m, 256>>>(x.p, scale.p, dst.p);
+    HIP(hipGetLastError());
+    HIP(hipDeviceSynchronize());
+    auto ref = copy.get(), got = dst.get(), original = x.get();
+    require(!std::memcmp(got.data(), ref.data(), x.n * sizeof(float)));
+    require(!std::memcmp(input.data(), original.data(), x.n * sizeof(float)));
+  }
+}
+
+void check_split_argmax() {
+  constexpr int M = 4, n = 65536, first = n / 2, pitch = n - first + 3072;
+  constexpr int count = M * 64;
+  Buffer<float> scores(M * n), peer(M * pitch), val(3 * count);
+  Buffer<int> idx(count), full(M), split(M);
+  Vec x(scores.n, -INFINITY), y(peer.n, INFINITY);
+  // Tied zeros on opposite GPUs, a tie within the tail, a peer infinity
+  // invalidating a local winner in its partition, and an invalid row.
+  x[511] = -0.f;
+  x[first] = 0.f;
+  x[n + 1] = -9.f;
+  x[n + first + 42] = x[n + first + 16384] = -4.f;
+  x[2 * n] = 8.f;
+  x[2 * n + 256] = 5.f;
+  x[2 * n + first] = INFINITY;
+  x[3 * n + first] = NAN;
+  for (int m = 0; m < M; ++m)
+    std::copy_n(x.data() + m * n + first, n - first, y.data() + m * pitch);
+  scores.put(x.data());
+  peer.put(y.data());
+  argmax_part<<<dim3(64, M), 256>>>(scores.p, n, n, val.p, idx.p);
+  argmax_final<<<dim3(1, M), 64>>>(val.p, idx.p, 0, full.p);
+  HIP(hipGetLastError());
+  argmax_part<<<dim3(64, M), 256>>>(peer.p, n - first, pitch, val.p + count,
+                                   reinterpret_cast<int *>(val.p + 2 * count));
+  argmax_part<<<dim3(64, M), 256>>>(scores.p, first, n, val.p, idx.p);
+  argmax_final<<<dim3(1, M), 64>>>(val.p, idx.p, first, split.p);
+  HIP(hipGetLastError());
+  HIP(hipDeviceSynchronize());
+  auto expected = full.get();
+  require(expected == std::vector<int>({511, first + 42, 256, -1}));
+  require(split.get() == expected);
 }
 
 void check_head() {
@@ -1071,6 +1192,22 @@ template <int M, int Rate> static void check_grouped_exl3() {
   HIP(hipGetLastError());
   require(!std::memcmp(partial.data(), raw.get().data(), raw.n * sizeof(float)));
   require(!std::memcmp(expected.data(), y.get().data(), y.n * sizeof(float)));
+  if constexpr (M >= 8) {
+    // Isolate rows on both sides of a scheduling boundary. The one-row
+    // reference always extracts each trellis window independently.
+    Buffer<float> one(size_t(splits) * rows);
+    for (int m : {0, 3, 4, M - 1}) {
+      HIP(hipMemset(one.p, 0xff, one.n * sizeof(float)));
+      exl3_matvec<1, Rate><<<grid, 128>>>(tiles.p, rows, cols, x.p + m * cols,
+                                          one.p, splits);
+      HIP(hipGetLastError());
+      auto ref = one.get();
+      for (int s = 0; s < splits; s++)
+        require(!std::memcmp(ref.data() + s * rows,
+                             partial.data() + (s * M + m) * rows,
+                             rows * sizeof(float)));
+    }
+  }
   if constexpr (M == 32) {
     // The grouped down projection omits empty splits. Compare each
     // live split before the output transform can hide a discrepancy.
@@ -1909,6 +2046,10 @@ int main() {
     check_grouped_exl3<4, 7>();
     check_grouped_exl3<8, 6>();
     check_grouped_exl3<8, 7>();
+    check_grouped_exl3<8, 8>();
+    check_grouped_exl3<8, 12>();
+    check_grouped_exl3<16, 8>();
+    check_grouped_exl3<64, 12>();
     check_grouped_exl3<32, 6>();
     check_grouped_exl3<32, 7>();
     check_hcp_transform();
@@ -1917,10 +2058,13 @@ int main() {
     check_hcp_sigmoid();
     check_index<1>();
     check_index<2>();
+    check_index<4>();
     check_head_partition<1>();
     check_head_partition<2>();
     check_head_partition<4>();
     check_head();
+    check_split_argmax();
+    check_rms_from();
     Buffer<BF> w(256);
     Buffer<byte> packed(256);
     Buffer<float> scales(8), x(4096), y(4096), kv(1024);

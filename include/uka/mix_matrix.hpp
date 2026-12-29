@@ -31,6 +31,11 @@ struct GreedyState {
     int invalid;
 };
 
+struct TopState {
+    GreedyState base;
+    int witness[256];
+};
+
 // Preserve the scalar route layout and original pair slots. Only WMMA
 // buckets share a decoded weight tile across two panels per wave.
 template<unsigned Width>

@@ -1506,7 +1506,7 @@ void handle_connection(int cfd, EngineScheduler& scheduler, const ServerConfig& 
         return;
     }
 
-    if (req.method == "GET" && req.path == "/health") {
+    if (req.method == "GET" && (req.path == "/health" || req.path == "/v1/health")) {
         send_http_json(cfd, 200, "OK", "{\"status\":\"ok\"}");
         return;
     }

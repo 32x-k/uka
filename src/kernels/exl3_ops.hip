@@ -1,3 +1,4 @@
+#include "m1_route.cuh"
 #include "uka/env_flags.hpp"
 #include "uka/exl3.hpp"
 #include "uka/lmhead_fused.hpp"
@@ -290,11 +291,11 @@ template <int Rate, bool Streaming = UKA_EXL3_NT_STREAMING> struct LaneCodes {
 // full DRAM latency every iteration; here each load's data is not consumed
 // for `depth` iterations, so all loads stay in flight without any LDS traffic
 // or wave syncs. Adjacent pairs of lanes share history for the common 2- and 6-bit
-// layouts. KStep is 16 for one row and 64 for multi-row blocks.
+// layouts. KStep is 16, 32 or 64 for 8, 16 or 32 waves, respectively.
 template <int BitsX2, bool Streaming = UKA_EXL3_NT_STREAMING, int Depth = (BitsX2 <= 8 ? 4 : 6),
           bool Repacked = false, int KStep = 64>
 struct KPipe {
-  static_assert(KStep == 16 || KStep == 64);
+  static_assert(KStep == 16 || KStep == 32 || KStep == 64);
   static constexpr int words = BitsX2 * 4;
   static constexpr int nw =
       BitsX2 == 4 ? 1 : (BitsX2 <= 8 || BitsX2 == 12) ? 2 : 3;
@@ -513,7 +514,8 @@ constexpr unsigned kProjectThreads = 8 * 32;
 // Hadamard and svh, both linear, so K-split partials sum correctly.
 template <int BitsX2, Exl3Codebook CB, bool Rotated = false,
           bool Streaming = UKA_EXL3_NT_STREAMING, bool Repacked = false,
-          bool RuntimeCb = false>
+          bool RuntimeCb = false, int Depth = BitsX2 <= 8 ? 4 : 6,
+          bool Packed = false>
 __device__ __forceinline__ float4 project(Exl3Matrix w, const half *x, int k0,
                                            int k1, int bx = -1) {
   constexpr int waves = kProjectThreads / 32, chunk = waves * 128;
@@ -540,7 +542,7 @@ __device__ __forceinline__ float4 project(Exl3Matrix w, const half *x, int k0,
     }
     __syncthreads();
     int limit = min(chunk, k1 - base);
-    ProjectCodes<BitsX2, Streaming, Repacked, (BitsX2 <= 8 ? 4 : 6), 16>
+    ProjectCodes<BitsX2, Streaming, Repacked, Depth, 16>
         decoder(w, base, n, wave, lane, limit, 0);
     // K slices are multiples of 128, so every step has four full tiles.
     for (int off = 0; off < limit; off += 64) {
@@ -555,7 +557,7 @@ __device__ __forceinline__ float4 project(Exl3Matrix w, const half *x, int k0,
             int j = side * 4 + r * 2;
             half2 weights = RuntimeCb
                 ? decode_pair_runtime(codes.state(j), codes.state(j + 1), w.cb)
-                : decode_pair<CB>(codes.state(j), codes.state(j + 1));
+                : decode_pair<CB, Packed>(codes.state(j), codes.state(j + 1));
             half2 values;
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
@@ -949,8 +951,9 @@ __device__ void emit_argmax(Exl3Matrix w, float4 v, int row,
                              const uint32_t *__restrict__ tok_hist,
                              float repeat_penalty,
                              kernels::LmhPart *__restrict__ part) {
-  v = rotate128(v, threadIdx.x);
-  const int col = blockIdx.x * 128 + int(threadIdx.x) * 4;
+  const int lane = threadIdx.x % 32;
+  v = rotate128(v, lane);
+  const int col = blockIdx.x * 128 + int(lane) * 4;
   float best = __int_as_float(0xFF800000); // -inf
   int32_t bi = 0x7FFFFFFF;
   #pragma unroll
@@ -972,9 +975,168 @@ __device__ void emit_argmax(Exl3Matrix w, float4 v, int row,
       bi = oi;
     }
   }
-  if (threadIdx.x == 0) {
+  if (lane == 0) {
     part[size_t(row) * gridDim.x + blockIdx.x].v = best;
     part[size_t(row) * gridDim.x + blockIdx.x].i = bi;
+  }
+}
+
+// A block produces one 128-output tile for up to Rows independent tokens.
+// Keep the four original K residues in their original order. Each wave
+// computes 32 / Waves of them, then each row has a separate wave for the
+// reduction and output Hadamard.
+template <int Waves, int Rows, int Depth, bool Rotated>
+__device__ __forceinline__ float4 verify_tile(Exl3Matrix w, const half *x,
+                                               int k0, int k1, int n, int live) {
+  constexpr int repeats = 32 / Waves;
+  constexpr int step = Waves * 2;
+  constexpr int chunk = Rows == 16 ? 256 : Rotated ? 1280 : (Rows == 8 ? 512 : 1024);
+  constexpr int kept = Waves == 8 ? 1 : 4;
+  static_assert(Waves == 8 || Waves == 16 || Waves == 32);
+  static_assert(Rows <= Waves);
+  static_assert(!Rotated || 2560 % chunk == 0);
+  __shared__ union alignas(8) {
+    half input[Rows][chunk];
+    float sums[Rows][kept][128];
+  } tile;
+
+  const int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
+  // Fully unrolling the K loops spills at 16 rows on both architectures.
+  float accum[repeats][2][Rows]{};
+#pragma unroll 1
+  for (int base = k0; base < k1; base += chunk) {
+    const int limit = Rotated ? chunk : min(chunk, k1 - base);
+    for (int i = threadIdx.x * 4; i < Rows * chunk; i += Waves * 128) {
+      const int p = i / chunk, col = i % chunk;
+      if constexpr (Rotated) {
+        using half4 = half __attribute__((ext_vector_type(4)));
+        half4 val{};
+        if (p < live)
+          val = *reinterpret_cast<const half4 *>(x + p * 2560 + base + col);
+        *reinterpret_cast<half4 *>(&tile.input[p][col]) = val;
+      } else if (col < limit) {
+        float4 a{};
+        if (p < live) {
+          const auto *src = x + size_t(p) * w.cols + base + col;
+          const auto *s = static_cast<const half *>(w.suh) + base + col;
+#pragma unroll
+          for (int r = 0; r < 4; ++r) a[r] = float(src[r]) * float(s[r]);
+          a = rotate128(a, lane);
+#pragma unroll
+          for (int r = 0; r < 4; ++r) tile.input[p][col + r] = a[r];
+        } else {
+#pragma unroll
+          for (int r = 0; r < 4; ++r) tile.input[p][col + r] = 0;
+        }
+      }
+    }
+    __syncthreads();
+    const int offset = (wave / 8) * 16;
+    ProjectCodes<12, UKA_EXL3_NT_STREAMING, false, Depth, step>
+        decoder(w, base, n, wave, lane, limit, offset);
+#pragma unroll 1
+    for (int start = offset; start < limit; start += 64) {
+#pragma unroll
+      for (int i = 0; i < repeats; ++i) {
+        const int k = start + i * step;
+        auto codes = decoder.codes(lane);
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+          const int j = r * 2;
+          const half2 lo = decode_pair<Exl3Codebook::MUL1, true>(codes.state(j), codes.state(j + 1));
+          const half2 hi = decode_pair<Exl3Codebook::MUL1, true>(codes.state(j + 4), codes.state(j + 5));
+#pragma unroll
+          for (int p = 0; p < Rows; ++p) {
+            const auto v = *reinterpret_cast<const half2 *>(
+                &tile.input[p][k + 2 * (lane % 4) + 8 * r]);
+            accum[i][0][p] = __builtin_amdgcn_fdot2(lo, v, accum[i][0][p], false);
+            accum[i][1][p] = __builtin_amdgcn_fdot2(hi, v, accum[i][1][p], false);
+          }
+        }
+        decoder.advance(k, limit);
+      }
+    }
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (int p = 0; p < Rows; ++p) {
+#pragma unroll
+    for (int side = 0; side < 2; ++side) {
+      const int col = (wave % 8) * 16 + lane / 4 + side * 8;
+      float partial = 0.f;
+#pragma unroll
+      for (int i = 0; i < repeats; ++i) {
+        float v = accum[i][side][p];
+        v += __shfl_xor(v, 1, 32);
+        v += __shfl_xor(v, 2, 32);
+        if constexpr (Waves == 8) {
+          partial += v;
+        } else if (lane % 4 == 0) {
+          tile.sums[p][wave / 8 + i * (Waves / 8)][col] = v;
+        }
+      }
+      if constexpr (Waves == 8)
+        if (lane % 4 == 0) tile.sums[p][0][col] = partial;
+    }
+  }
+  __syncthreads();
+
+  float4 v{};
+  if (wave < live) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+#pragma unroll
+      for (int r = 0; r < kept; ++r)
+        v[i] += tile.sums[wave][r][lane * 4 + i];
+    }
+  }
+  return v;
+}
+
+template <int Waves, int Rows, int Depth, bool Pair>
+__global__ void verify_tiles(Exl3Matrix w0, Exl3Matrix w1, const half *x,
+                             float *part0, float *part1, int kslice0,
+                             int kslice1, int z0, int z1, int m) {
+  const bool second = Pair && int(blockIdx.x) >= w0.rows / 128;
+  if (int(blockIdx.z) >= (second ? z1 : z0)) return;
+  const Exl3Matrix w = second ? w1 : w0;
+  const int n = int(blockIdx.x) * 128 - (second ? w0.rows : 0);
+  const int slice = second ? kslice1 : kslice0;
+  const int k0 = blockIdx.z * slice;
+  const int k1 = min(w.cols, k0 + slice);
+  const int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
+  float4 v = verify_tile<Waves, Rows, Depth, false>(w, x, k0, k1, n, m);
+  if (wave < m) {
+    v = rotate128(v, lane);
+    const int col = n + lane * 4;
+    auto *dst = (second ? part1 : part0) +
+                (size_t(blockIdx.z) * m + wave) * w.rows + col;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      dst[i] = v[i] * float(static_cast<const half *>(w.svh)[col + i]);
+  }
+}
+
+// Rotate the input once for all vocabulary tiles. A block shares each
+// decoded 6-bit tile across up to 16 tokens.
+// Each live row gets a separate wave for the final Hadamard and argmax.
+template <int Rows>
+constexpr int verify_head_waves = Rows == 8 ? 32 : 16;
+
+template <int Rows>
+__global__ void verify_head(Exl3Matrix w, const half *rotated,
+                            const uint8_t *ban_mask, float ban_penalty,
+                            const uint32_t *tok_hist, float repeat_penalty,
+                            kernels::LmhPart *part, int m) {
+  static_assert(Rows == 4 || Rows == 8 || Rows == 16);
+  constexpr int waves = verify_head_waves<Rows>;
+  constexpr int depth = Rows == 16 ? 8 : 4;
+  const int n = int(blockIdx.x) * 128;
+  const int wave = threadIdx.x / 32;
+  float4 v = verify_tile<waves, Rows, depth, true>(w, rotated, 0, 2560, n, m);
+  if (wave < m) {
+    emit_argmax(w, v, wave, ban_mask, ban_penalty, tok_hist, repeat_penalty, part);
   }
 }
 
@@ -1189,28 +1351,8 @@ static __global__ void m1_route(
   const int lane = threadIdx.x;
   const int id = lane < capacity ? ids[lane] : -1;
   const float w = lane < capacity ? weights[lane] : 0.f;
-  const bool valid = unsigned(id) < unsigned(n_experts) && isfinite(w);
-  const bool is_hot = valid && hot_slot[id] >= 0;
-  const bool is_cold = valid && !is_hot;
-  const uint32_t hot_mask = __ballot(is_hot);
-  const uint32_t cold_mask = __ballot(is_cold);
-  const uint32_t lower = (uint32_t(1) << lane) - 1;
-  if (lane < capacity) routed_ids[lane] = valid ? id : -1;
-  if (is_hot) {
-    const int slot = __popc(hot_mask & lower);
-    hot[slot] = experts[id];
-    hot_w[slot] = w;
-  }
-  if (is_cold) {
-    const int slot = __popc(cold_mask & lower);
-    cold[slot] = experts[id];
-    cold_w[slot] = w;
-  }
-  if (lane == 0) {
-    hot_count[0] = __popc(hot_mask);
-    hot_count[1] = (hot_mask ? 1 : 0) | (cold_mask ? 2 : 0);
-    *cold_count = __popc(cold_mask);
-  }
+  partition_m1(id, w, capacity, n_experts,
+               {hot_slot, experts, hot, hot_w, hot_count, cold, cold_w, cold_count, routed_ids});
 }
 
 // Writes raw gate/up dots for one expert FFN tile into a fp32 buffer laid out
@@ -1512,10 +1654,11 @@ __global__ void gmoe_down_part(const Exl3Expert *experts, const int *off,
 // Per-token router-ordered reduce: for each token walks its picks in router
 // order and sums the pair's split partials, matching moe_down_reduce's
 // (expert, split) accumulation order bitwise.
+template <class Out>
 __global__ void gmoe_down_reduce(const float *part, const int *tpair,
                                  const float *trw, const int *grp,
                                  const int *gsplits, int T, int k_used,
-                                 int pairs, int hidden, float *y) {
+                                 int pairs, int hidden, Out *y) {
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= T * hidden)
     return;
@@ -1530,7 +1673,7 @@ __global__ void gmoe_down_reduce(const float *part, const int *tpair,
     for (int s = 0; s < sp; ++s)
       acc += w * part[(size_t(s) * pairs + p) * hidden + col];
   }
-  y[size_t(t) * hidden + col] = acc;
+  y[size_t(t) * hidden + col] = Out(acc);
 }
 
 // Persistent grouped MoE work stealing. Tasks are compacted over the live expert
@@ -1578,8 +1721,7 @@ bool grouped_moe_persistent_enabled(bool device_groups) {
                          std::strstr(props.name, "native KFD");
     checked[dev] = true;
   }
-  // Tree replay sizes the fixed grid for all token/expert pairs. The native
-  // helper can instead consume the live groups using its own work queue.
+  // The native helper can consume the device counts and pair map directly.
   return primary[dev] || (native_helper[dev] && device_groups);
 }
 
@@ -1611,6 +1753,52 @@ __device__ int gmoe_ws_group(const int *prefix, int live, unsigned task) {
       hi = mid - 1;
   }
   return lo;
+}
+
+// The group builder already gives us the group for each live pair.
+// Keep the matrix and split width in registers for an entire output tile.
+// Grid Y includes capacity padding, but off[live] counts actual pairs.
+// Grid Z partitions independent K slices without changing their order in
+// the partials buffer. Down still writes zero for declared empty slices.
+template <int Rate, bool Down>
+__global__ void gmoe_project(const Exl3Expert *experts, const int *off,
+                             const int *splits, const int *tokens, const half *x,
+                             float *parts, int capacity, int pairs, int rows,
+                             const int *group_count, const int *group) {
+  const int live = max(0, min(capacity, *group_count));
+  const int p = blockIdx.y;
+  if (!live || p >= off[live]) return;
+  const int g = group[p];
+  const int tile = Down ? blockIdx.x : blockIdx.x / 2;
+  const int which = Down ? 0 : blockIdx.x % 2;
+  const Exl3Matrix w = Down ? experts[g].down
+                            : (which ? experts[g].up : experts[g].gate);
+  const int token = Down ? p : tokens[p];
+  const int width = moe_kslice(w.cols, splits[g]);
+  const int count = Down ? splits[g] : (w.cols + width - 1) / width;
+  for (int split = blockIdx.z; split < count; split += gridDim.z) {
+    const int k0 = split * width;
+    float4 v{};
+    if (k0 < w.cols) {
+      v = project<Rate, Exl3Codebook::MUL1, Down, UKA_EXL3_NT_STREAMING,
+                  false, false, Rate == 5 ? 1 : 4, true>(
+          w, x + size_t(token) * w.cols, k0, min(w.cols, k0 + width), tile);
+    }
+    if (threadIdx.x < 32) {
+      const int col = tile * 128 + threadIdx.x * 4;
+      const int part = Down ? split : split * 2 + which;
+      float *dst = parts + (size_t(part) * pairs + p) * rows + col;
+      if constexpr (Down) {
+        if (k0 < w.cols) {
+          v = rotate128(v, threadIdx.x);
+          for (int e = 0; e < 4; ++e)
+            v[e] *= float(static_cast<const half *>(w.svh)[col + e]);
+        }
+      }
+      for (int e = 0; e < 4; ++e)
+        dst[e] = v[e];
+    }
+  }
 }
 
 template <int MaxRows, bool Tuned, int RateX2>
@@ -1769,7 +1957,7 @@ __global__ void tree_moe_group_build(
   __syncthreads();
 
   if (threadIdx.x == 0) {
-    int tok_hot[kExl3TreeMoeMaxK], tok_cold[kExl3TreeMoeMaxK];
+    int n_act = 0, n_p = 0;
     for (int t = 0; t < T; ++t) {
       int kh = 0, kc = 0;
       for (int j = 0; j < k_used; ++j) {
@@ -1779,18 +1967,13 @@ __global__ void tree_moe_group_build(
           else ++kc;
         }
       }
-      tok_hot[t] = kh;
-      tok_cold[t] = kc;
       flags[t] = (kh ? 1 : 0) | (kc ? 2 : 0);
-    }
 
-    int n_act = 0, n_p = 0;
-    for (int t = 0; t < T; ++t) {
       for (int j = 0; j < k_used; ++j) {
         const int eid = rids[t * k_used + j];
         if (unsigned(eid) >= unsigned(n_exp)) continue;
         const bool hot = hot_slot[eid] >= 0;
-        const int cnt = hot ? tok_hot[t] : tok_cold[t];
+        const int cnt = hot ? kh : kc;
         const int key = (eid << 5) | (hot ? 16 : 0) | splits.split_class[cnt];
         if (b_head[key] < 0) b_active[n_act++] = key;
         b_tok[n_p] = t;
@@ -1872,10 +2055,8 @@ __global__ void tree_moe_group_build(
   }
 }
 
-constexpr int kTreeFusedGroupMaxT = 8;
+constexpr int kTreeFusedGroupMaxT = 16;
 constexpr int kTreeFusedGroupMaxK = 10;
-constexpr int kTreeFusedGroupMaxPairs =
-    kTreeFusedGroupMaxT * kTreeFusedGroupMaxK;
 
 __global__ void tree_moe_group_build_fused(
     const int32_t *__restrict__ rids, int T, int k_used, int n_exp,
@@ -1891,177 +2072,108 @@ __global__ void tree_moe_group_build_fused(
     int32_t *__restrict__ cold_tpair,
     int32_t *__restrict__ flags, int32_t *__restrict__ counts_device,
     int32_t *__restrict__ counts_pinned) {
-  __shared__ int32_t sh_eid[kTreeFusedGroupMaxPairs];
-  __shared__ int32_t sh_key[kTreeFusedGroupMaxPairs];
-  __shared__ int32_t sh_first[kTreeFusedGroupMaxPairs];
-  __shared__ int32_t sh_firstidx[kTreeFusedGroupMaxPairs];
-  __shared__ int32_t sh_rank[kTreeFusedGroupMaxPairs];
-  __shared__ int32_t sh_act[kTreeFusedGroupMaxPairs];
-  __shared__ int32_t sh_len[kTreeFusedGroupMaxPairs];
-  __shared__ int32_t sh_active_key[kTreeFusedGroupMaxPairs];
-  __shared__ int32_t sh_apair[kTreeFusedGroupMaxPairs];
-  __shared__ int32_t sh_agroup[kTreeFusedGroupMaxPairs];
-  __shared__ int32_t sh_tok_hot[kTreeFusedGroupMaxT];
-  __shared__ int32_t sh_tok_cold[kTreeFusedGroupMaxT];
-  __shared__ int32_t sh_tok_flags[kTreeFusedGroupMaxT];
-  __shared__ int32_t sh_nact;
-
-  const int tid = threadIdx.x;
-  const int npicks = T * k_used;
-  for (int i = tid; i < max_pairs; i += blockDim.x) {
+  // A half-wave owns a token. Keep the route index order even for
+  // repeated and invalid experts; only equal split classes may share a tile.
+  constexpr int rows = kTreeFusedGroupMaxT;
+  constexpr int threads = rows * 16;
+  constexpr int buckets = 256;
+  static_assert(rows * kTreeFusedGroupMaxK < 256);
+  __shared__ unsigned masks[threads / 32][buckets];
+  __shared__ int keys[threads];
+  __shared__ unsigned ends[threads / 32], offsets[threads];
+  const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+  const int token = tid >> 4, j = tid & 15, pick = token * k_used + j;
+  const int nw = blockDim.x / 32;
+  const bool live = token < T && j < k_used;
+  const int eid = live ? rids[pick] : -1;
+  const bool valid = unsigned(eid) < unsigned(n_exp);
+  const bool hot = valid && hot_slot[eid] >= 0;
+  for (int b = lane; b < buckets; b += 32) masks[wave][b] = 0;
+  for (int i = tid + T * k_used; i < max_pairs; i += blockDim.x) {
     hot_tpair[i] = -1;
     cold_tpair[i] = -1;
   }
-  for (int t = tid; t < T; t += blockDim.x) {
-    sh_tok_hot[t] = 0;
-    sh_tok_cold[t] = 0;
-    sh_tok_flags[t] = 0;
-  }
-  for (int i = tid; i < kTreeFusedGroupMaxPairs; i += blockDim.x)
-    sh_len[i] = 0;
+
+  const unsigned hot_mask = __ballot(hot), cold_mask = __ballot(valid && !hot);
+  const int nh = __popc((hot_mask >> (lane & 16)) & 0xffffu);
+  const int nc = __popc((cold_mask >> (lane & 16)) & 0xffffu);
+  if (live && j == 0) flags[token] = int(nh != 0) + 2 * int(nc != 0);
+  const int cls = splits.split_class[hot ? nh : nc];
+  const int key = valid ? (eid << 5) | (hot ? 16 : 0) | cls : -1;
+  const int bucket = eid & (buckets - 1);
+  __syncthreads();
+  keys[tid] = key;
+  if (valid) atomicOr(&masks[wave][bucket], 1u << lane);
   __syncthreads();
 
-  if (tid < npicks) {
-    const int t = tid / k_used;
-    const int eid = rids[tid];
-    const bool valid = unsigned(eid) < unsigned(n_exp);
-    const bool hot = valid && hot_slot[eid] >= 0;
-    sh_eid[tid] = valid ? eid : -1;
-    sh_key[tid] = -1;
-    sh_first[tid] = 0;
-    sh_firstidx[tid] = tid;
-    sh_rank[tid] = 0;
-    sh_act[tid] = 0;
+  // A mask narrows the candidates. Always check the complete key. Rank
+  // from the end to reproduce the linked-list order of the serial builder.
+  int first = tid, rank = 0;
+  if (valid) {
+    for (int w = 0; w < nw; ++w) {
+      unsigned candidates = masks[w][bucket];
+      while (candidates) {
+        const int i = w * 32 + __builtin_ctz(candidates);
+        if (keys[i] == key) {
+          if (i < first) first = i;
+          if (i > tid) ++rank;
+        }
+        candidates &= candidates - 1;
+      }
+    }
+  }
+
+  // Four independent byte counters (groups, pairs for each device).
+  // Each is bounded by the number of picks, so additions cannot carry.
+  const bool leader = valid && tid == first;
+  const int len = rank + 1, groups = (len + 31) / 32;
+  const int shift = hot ? 0 : 16;
+  const unsigned contribution = leader ? unsigned(groups + (len << 8)) << shift : 0;
+  unsigned sum = contribution;
+#pragma unroll
+  for (int d = 1; d < 32; d *= 2) {
+    const unsigned before = __shfl_up(sum, d, 32);
+    if (lane >= d) sum += before;
+  }
+  if (lane == 31) ends[wave] = sum;
+  __syncthreads();
+  unsigned total = 0, before = 0;
+  for (int w = 0; w < nw; ++w) {
+    if (w < wave) before += ends[w];
+    total += ends[w];
+  }
+  if (tid == 0) hot_off[0] = cold_off[0] = 0;
+  if (tid < kExl3TreeMoeCountInts) {
+    const int value = tid < 4 ? (total >> (tid * 8)) & 255 : 0;
+    counts_device[tid] = counts_pinned[tid] = value;
+  }
+  const unsigned start = (before + sum - contribution) >> shift;
+  if (leader) offsets[tid] = start;
+  __syncthreads();
+
+  if (live) {
+    const unsigned off = valid ? offsets[first] : 0;
+    const int p = ((off >> 8) & 255) + rank;
+    const int g = (off & 255) + rank / 32;
+    hot_tpair[pick] = hot ? p : -1;
+    cold_tpair[pick] = valid && !hot ? p : -1;
     if (valid) {
-      if (hot) {
-        atomicAdd(sh_tok_hot + t, 1);
-        atomicOr(sh_tok_flags + t, 1);
-      } else {
-        atomicAdd(sh_tok_cold + t, 1);
-        atomicOr(sh_tok_flags + t, 2);
-      }
+      (hot ? hot_tok : cold_tok)[p] = token;
+      (hot ? hot_grp : cold_grp)[p] = g;
     }
   }
-  __syncthreads();
-
-  if (tid < T) flags[tid] = sh_tok_flags[tid];
-  if (tid < npicks && sh_eid[tid] >= 0) {
-    const int t = tid / k_used;
-    const bool hot = hot_slot[sh_eid[tid]] >= 0;
-    const int cnt = hot ? sh_tok_hot[t] : sh_tok_cold[t];
-    sh_key[tid] = (sh_eid[tid] << 5) | (hot ? 16 : 0) | splits.split_class[cnt];
-  }
-  __syncthreads();
-
-  if (tid < npicks && sh_key[tid] >= 0) {
-    const int key = sh_key[tid];
-    int firstidx = tid;
-    int rank = 0;
-    for (int q = 0; q < tid; ++q) {
-      if (sh_key[q] == key) {
-        if (firstidx == tid) firstidx = q;
-        ++rank;
-      }
-    }
-    sh_first[tid] = firstidx == tid;
-    sh_firstidx[tid] = firstidx;
-    sh_rank[tid] = rank;
-  }
-  __syncthreads();
-
-  if (tid < npicks && sh_first[tid]) {
-    int act = 0;
-    for (int q = 0; q < tid; ++q) act += sh_first[q];
-    sh_act[tid] = act;
-    sh_active_key[act] = sh_key[tid];
-  }
-  __syncthreads();
-  if (tid < npicks && sh_key[tid] >= 0)
-    sh_act[tid] = sh_act[sh_firstidx[tid]];
-  __syncthreads();
-  if (tid < npicks && sh_key[tid] >= 0)
-    atomicAdd(sh_len + sh_act[tid], 1);
-  __syncthreads();
-
-  if (tid == 0) {
-    int nact = 0;
-    for (int i = 0; i < npicks; ++i) nact += sh_first[i];
-    sh_nact = nact;
-
-    int hg = 0, hp = 0, cg = 0, cp = 0;
-    for (int ai = 0; ai < nact; ++ai) {
-      const int len = sh_len[ai];
-      const int groups = (len + 31) / 32;
-      if ((sh_active_key[ai] >> 4) & 1) {
-        sh_apair[ai] = hp;
-        sh_agroup[ai] = hg;
-        hp += len;
-        hg += groups;
-      } else {
-        sh_apair[ai] = cp;
-        sh_agroup[ai] = cg;
-        cp += len;
-        cg += groups;
-      }
-    }
-    hot_off[0] = 0;
-    cold_off[0] = 0;
-    for (int i = 0; i < kExl3TreeMoeCountInts; ++i) {
-      counts_device[i] = 0;
-      counts_pinned[i] = 0;
-    }
-    counts_device[kExl3TreeMoeHotGroups] = hg;
-    counts_device[kExl3TreeMoeHotPairs] = hp;
-    counts_device[kExl3TreeMoeColdGroups] = cg;
-    counts_device[kExl3TreeMoeColdPairs] = cp;
-    counts_pinned[kExl3TreeMoeHotGroups] = hg;
-    counts_pinned[kExl3TreeMoeHotPairs] = hp;
-    counts_pinned[kExl3TreeMoeColdGroups] = cg;
-    counts_pinned[kExl3TreeMoeColdPairs] = cp;
-  }
-  __syncthreads();
-
-  for (int ai = tid; ai < sh_nact; ai += blockDim.x) {
-    const int key = sh_active_key[ai];
-    const bool hot = (key >> 4) & 1;
-    const int eid = key >> 5;
-    const int cnt = key & 15;
-    const int len = sh_len[ai];
-    const int groups = (len + 31) / 32;
-    Exl3Expert *ge = hot ? hot_e : cold_e;
-    int32_t *goff = hot ? hot_off : cold_off;
-    int32_t *gsgu = hot ? hot_sgu : cold_sgu;
-    int32_t *gsdn = hot ? hot_sdn : cold_sdn;
+  if (leader) {
+    const int gid = start & 255, pair = (start >> 8) & 255;
     for (int q = 0; q < groups; ++q) {
-      const int g = sh_agroup[ai] + q;
-      ge[g] = experts[eid];
-      gsgu[g] = splits.gu[cnt];
-      gsdn[g] = splits.down[cnt];
-      const int end_in_bucket = (q + 1) * 32 < len ? (q + 1) * 32 : len;
-      goff[g + 1] = sh_apair[ai] + end_in_bucket;
-    }
-  }
-
-  if (tid < npicks && sh_key[tid] >= 0) {
-    const int key = sh_key[tid];
-    const bool hot = (key >> 4) & 1;
-    const int ai = sh_act[tid];
-    const int len = sh_len[ai];
-    const int reverse_rank = len - 1 - sh_rank[tid];
-    const int p = sh_apair[ai] + reverse_rank;
-    const int g = sh_agroup[ai] + reverse_rank / 32;
-    const int t = tid / k_used;
-    if (hot) {
-      hot_tok[p] = t;
-      hot_grp[p] = g;
-      hot_tpair[tid] = p;
-    } else {
-      cold_tok[p] = t;
-      cold_grp[p] = g;
-      cold_tpair[tid] = p;
+      const int g = gid + q;
+      (hot ? hot_e : cold_e)[g] = experts[eid];
+      (hot ? hot_sgu : cold_sgu)[g] = splits.gu[cls];
+      (hot ? hot_sdn : cold_sdn)[g] = splits.down[cls];
+      (hot ? hot_off : cold_off)[g + 1] = pair + ((q + 1) * 32 < len ? (q + 1) * 32 : len);
     }
   }
 }
+
 
 template <class F> void dispatch_rate(int bits_x2, F f) {
   switch (bits_x2) {
@@ -2614,7 +2726,9 @@ hipError_t launch_exl3_tree_moe_group_build_fused(
       T > kTreeFusedGroupMaxT || k_used <= 0 || k_used > kTreeFusedGroupMaxK ||
       n_exp <= 0 || max_pairs < T * k_used)
     return hipErrorInvalidValue;
-  tree_moe_group_build_fused<<<1, 128, 0, stream>>>(
+  // Two tokens per wave, padding an odd last token with invalid lanes.
+  const int threads = ((T + 1) / 2) * 32;
+  tree_moe_group_build_fused<<<1, threads, 0, stream>>>(
       rids, T, k_used, n_exp, hot_slot, experts, splits, max_pairs,
       hot_e, hot_off, hot_tok, hot_grp, hot_sgu, hot_sdn, hot_tpair,
       cold_e, cold_off, cold_tok, cold_grp, cold_sgu, cold_sdn, cold_tpair,
@@ -2670,6 +2784,83 @@ void launch_exl3_expand_qk_batch(const float* qk, float* expanded, int groups, i
                                  int T, size_t in_stride, size_t out_stride, hipStream_t stream) {
   expand_qk_batch<<<dim3(heads, 2, T), dim, 0, stream>>>(qk, expanded, groups, heads, dim, in_stride, out_stride);
 }
+static hipError_t verify_device() {
+  int dev;
+  hipDeviceProp_t prop{};
+  if (const auto status = hipGetDevice(&dev); status != hipSuccess) return status;
+  if (const auto status = hipGetDeviceProperties(&prop, dev); status != hipSuccess) return status;
+  return strncmp(prop.gcnArchName, "gfx1201", 7) ? hipErrorNotSupported : hipSuccess;
+}
+
+// Flash-Next dense layers only. All supported matrices have a deterministic
+// split-K path. Keep decode's exact K boundaries, including unequal pairs.
+hipError_t launch_exl3_verify_dense(Exl3Matrix w, const half *x, float *y, int m,
+                                    hipStream_t s, Exl3Matrix other, float *y1) {
+  const bool pair = y1 != nullptr;
+  if (!x || !y || !valid_projection(w) || (pair ? !valid_projection(other) : other.rows != 0))
+    return hipErrorInvalidValue;
+  // Nine tokens end with the original single-row projection.
+  if (m < 2 || m == 9 || m > 16 || !tuned_exl3_rows() || getenv("UKA_SPLITS") ||
+      w.cb != Exl3Codebook::MUL1 || w.bits_x2() != 12 ||
+      (pair && (other.cb != w.cb || other.bits_x2() != 12 || w.cols != other.cols)))
+    return hipErrorNotSupported;
+
+  const bool thin = (w.cols == 640 && w.rows == 2560) ||
+                    (w.cols == 2560 && (w.rows == 512 || w.rows == 128));
+  const bool wide = w.cols == 2560 && (w.rows == 10240 || w.rows == 12288);
+  const bool medium = (w.cols == 6144 && w.rows == 2560) ||
+                      (w.cols == 2560 && (w.rows == 6144 || w.rows == 4096));
+  const bool gdn = w.cols == 2560 && w.rows == 6144 && other.rows == 10240;
+  const bool twins = w.cols == 2560 && w.rows == other.rows &&
+                     (w.rows == 640 || w.rows == 512);
+  if (pair ? !(twins || gdn) : !(thin || wide || medium))
+    return hipErrorNotSupported;
+  if (const auto status = verify_device(); status != hipSuccess) return status;
+
+  auto slice = [](Exl3Matrix a) {
+    const int splits = pick_splits(a.rows / 128, a.cols);
+    return ((a.cols + splits - 1) / splits + 127) / 128 * 128;
+  };
+  const int k0 = slice(w), k1 = pair ? slice(other) : 0;
+  const int z0 = (w.cols + k0 - 1) / k0;
+  const int z1 = pair ? (other.cols + k1 - 1) / k1 : 0;
+  const int n1 = pair ? other.rows : 0;
+  float *p = moe_buffer(size_t(m) * (z0 * w.rows + z1 * n1));
+  if (!p) return hipErrorMemoryAllocation;
+  float *p1 = pair ? p + size_t(m) * z0 * w.rows : nullptr;
+  const dim3 grid((w.rows + n1) / 128, 1, std::max(z0, z1));
+  auto launch = [&]<bool Pair, int Waves, int Rows, int Depth = 4>() {
+    verify_tiles<Waves, Rows, Depth, Pair><<<grid, Waves * 32, 0, s>>>(
+        w, other, x, p, p1, k0, k1, z0, z1, m);
+  };
+  if (pair) {
+    if (m > 8) launch.template operator()<true, 16, 16>();
+    else if (gdn) {
+      if (m <= 4) launch.template operator()<true, 16, 4>();
+      else launch.template operator()<true, 32, 8, 8>();
+    } else if (m == 2) launch.template operator()<true, 8, 2>();
+    else if (m <= 4) launch.template operator()<true, 8, 4>();
+    else launch.template operator()<true, 8, 8>();
+  } else if (m > 8) launch.template operator()<false, 16, 16>();
+  else if (thin) {
+    if (m == 2) launch.template operator()<false, 32, 2>();
+    else if (m <= 4) launch.template operator()<false, 32, 4>();
+    else launch.template operator()<false, 32, 8>();
+  } else if (m == 2) launch.template operator()<false, 8, 2>();
+  else if (m <= 4) {
+    if (w.rows == 12288 || w.rows == 6144) launch.template operator()<false, 16, 4>();
+    else launch.template operator()<false, 8, 4>();
+  } else if (wide) launch.template operator()<false, 32, 8, 8>();
+  else launch.template operator()<false, 16, 8>();
+
+  const unsigned blocks = (unsigned(m * (w.rows + n1)) + 255) / 256;
+  if (pair)
+    fused_reduce_pair<<<blocks, 256, 0, s>>>(p, p1, y, y1, z0, z1, m, w.rows, n1);
+  else
+    fused_reduce<<<blocks, 256, 0, s>>>(p, y, z0, m, w.rows);
+  return hipGetLastError();
+}
+
 hipError_t launch_exl3_gemv_f16(Exl3Matrix w, const half *x, float *y,
                                 half *scratch, int m, hipStream_t s) {
   return launch(false, w, x, y, scratch, m, s);
@@ -2928,11 +3119,24 @@ hipError_t launch_exl3_moe_grouped_gate_up_swiglu(
   float *gu = moe_buffer2(2 * size_t(splits_max) * pairs * ffn);
   if (!gu)
     return hipErrorMemoryAllocation;
-  const bool persistent = grouped_moe_persistent_enabled(device_group_count && !mixed_codebook) &&
+  const bool persistent = grouped_moe_persistent_enabled(
+                              device_group_count && !mixed_codebook) &&
                           groups <= 256 &&
                           rate_x2 >= 4 && rate_x2 <= 8;
-  unsigned *queue = persistent ? moe_persistent_queue() : nullptr;
-  if (queue) {
+  const bool compact = persistent && device_group_count && !mixed_codebook &&
+                       rate_x2 <= 5 && max_rows <= 16 && tuned_exl3_rows();
+  unsigned *queue = persistent && !compact ? moe_persistent_queue() : nullptr;
+  if (compact) {
+    auto project_rows = [&]<int Rate>() {
+      // Tiny grids need an extra workgroup per tile to fill the helper.
+      gmoe_project<Rate, false>
+          <<<dim3(2 * (ffn / 128), pairs, max_rows <= 2 ? 5 : 4), kProjectThreads, 0, stream>>>(
+              experts, off, splits, tok, reinterpret_cast<const half *>(x), gu,
+              groups, pairs, ffn, device_group_count, grp);
+    };
+    if (rate_x2 == 4) project_rows.template operator()<4>();
+    else project_rows.template operator()<5>();
+  } else if (queue) {
     auto launch_rate = [&]<bool Tuned, int RateX2>() {
       gmoe_prep_persistent<2, Tuned, RateX2>
           <<<kHotMoePersistentBlocks, 1024, (groups + 1) * sizeof(int), stream>>>(
@@ -2985,19 +3189,32 @@ hipError_t launch_exl3_moe_grouped_down_weighted(
     const int32_t *splits, int groups, int pairs, int splits_max, int hidden,
     const _Float16 *scratch, const int32_t *tpair, const float *trw, int T,
     int k_used, float *y, hipStream_t stream, bool low_rates_only,
-    const int32_t *device_group_count, int rate_x2, bool mixed_codebook) {
+    const int32_t *device_group_count, int rate_x2, bool mixed_codebook,
+    _Float16 *rounded) {
   if (!experts || !off || !grp || !splits || groups <= 0 || pairs <= 0 ||
       splits_max <= 0 || hidden <= 0 || hidden % 128 || !scratch || !tpair ||
-      !trw || !y || T <= 0 || k_used <= 0)
+      !trw || bool(y) == bool(rounded) || T <= 0 || k_used <= 0)
     return hipErrorInvalidValue;
   float *part = moe_buffer2(size_t(splits_max) * pairs * hidden);
   if (!part)
     return hipErrorMemoryAllocation;
-  const bool persistent = grouped_moe_persistent_enabled(device_group_count && !mixed_codebook) &&
+  const bool persistent = grouped_moe_persistent_enabled(
+                              device_group_count && !mixed_codebook) &&
                           groups <= 256 &&
                           hot_moe_persistent_rate_supported(rate_x2);
-  unsigned *queue = persistent ? moe_persistent_queue() : nullptr;
-  if (queue) {
+  const bool compact = persistent && device_group_count && !mixed_codebook &&
+                       rate_x2 <= 5 && T <= 16 && tuned_exl3_rows();
+  unsigned *queue = persistent && !compact ? moe_persistent_queue() : nullptr;
+  if (compact) {
+    auto project_rows = [&]<int Rate>() {
+      gmoe_project<Rate, true>
+          <<<dim3(hidden / 128, pairs, 2), kProjectThreads, 0, stream>>>(
+              experts, off, splits, nullptr, reinterpret_cast<const half *>(scratch),
+              part, groups, pairs, hidden, device_group_count, grp);
+    };
+    if (rate_x2 == 4) project_rows.template operator()<4>();
+    else project_rows.template operator()<5>();
+  } else if (queue) {
     auto launch_rate = [&]<bool Tuned, int RateX2>() {
       gmoe_down_part_persistent<2, Tuned, RateX2>
           <<<kHotMoePersistentBlocks, 1024, (groups + 1) * sizeof(int), stream>>>(
@@ -3040,8 +3257,14 @@ hipError_t launch_exl3_moe_grouped_down_weighted(
     else if (low_rates_only) dispatch_tuning.template operator()<true, false>();
     else dispatch_tuning.template operator()<false, false>();
   }
-  gmoe_down_reduce<<<(unsigned(T) * hidden + 255) / 256, 256, 0, stream>>>(
-      part, tpair, trw, grp, splits, T, k_used, pairs, hidden, y);
+  auto finish = [&](auto *dest) {
+    gmoe_down_reduce<<<(unsigned(T) * hidden + 255) / 256, 256, 0, stream>>>(
+        part, tpair, trw, grp, splits, T, k_used, pairs, hidden, dest);
+  };
+  if (rounded)
+    finish(rounded);
+  else
+    finish(y);
   return hipGetLastError();
 }
 
@@ -3422,28 +3645,38 @@ __device__ __forceinline__ int2_frag fp8_expert_2bit(const uint32_t *tile, int l
 // Most hot tasks have fewer than 16 rows. Keep all eight independent
 // K slices in one wave, visiting the same k in each slice as the tiled
 // kernels. Reducing in slice order avoids the inter-wave LDS round trip.
-template <int Rate>
+template <int Rate, int K = 0, int Tiles = 1>
 __device__ __forceinline__ void
 fp8_expert_tile(const Exl3Matrix &w, const half *x, float *y, int first,
                 int end, int nb, uint8_t (&tile)[16][24]) {
   int lane = threadIdx.x, col = lane % 16, base = lane / 16 * 8;
-  // Replicate a live input into inactive WMMA rows. They are never stored.
-  int token = min(first + col, end - 1);
-  auto arow =
-      reinterpret_cast<const uint8_t *>(x + size_t(token) * w.cols) + base;
+  const int cols = K ? K : w.cols;
+  const int rows = K ? (K == 2560 ? 640 : 2560) : w.rows;
+  // A weight fragment feeds one or two independent 16-row WMMA tiles.
+  // Repeat a live input in unused lanes, but never store inactive rows.
+  const uint8_t *arow[Tiles];
+#pragma unroll
+  for (int m = 0; m < Tiles; ++m) {
+    int token = min(first + 16 * m + col, end - 1);
+    arow[m] = reinterpret_cast<const uint8_t *>(x + size_t(token) * cols) + base;
+  }
   auto tw = static_cast<const uint32_t *>(w.trellis) + nb * (Rate * 4);
-  float8 acc[8]{};
+  float8 acc[Tiles][8]{};
   // The projection contract requires cols to be a multiple of 128.
-  for (int k = 0; k < w.cols; k += 128) {
+#pragma unroll 1
+  for (int k = 0; k < cols; k += 128) {
 #pragma unroll
     for (int s = 0; s < 8; s += 2) {
-      int2_frag a[2];
+      int2_frag a[Tiles][2];
 #pragma unroll
-      for (int j = 0; j < 2; j++)
-        __builtin_memcpy(&a[j], arow + k + (s + j) * 16, sizeof(a[j]));
+      for (int m = 0; m < Tiles; ++m)
+#pragma unroll
+        for (int j = 0; j < 2; j++)
+          __builtin_memcpy(&a[m][j], arow[m] + k + (s + j) * 16,
+                           sizeof(a[m][j]));
 #pragma unroll
       for (int j = 0; j < 2; j++) {
-        auto t = tw + size_t(k / 16 + s + j) * (w.rows / 16) * (Rate * 4);
+        auto t = tw + size_t(k / 16 + s + j) * (rows / 16) * (Rate * 4);
         int2_frag b;
         if constexpr (Rate == 4) {
           b = fp8_expert_2bit(t, lane);
@@ -3452,31 +3685,47 @@ fp8_expert_tile(const Exl3Matrix &w, const half *x, float *y, int first,
           __syncwarp();
           __builtin_memcpy(&b, &tile[col][base], sizeof(b));
         }
-        acc[s + j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(
-            a[j], b, acc[s + j]);
+#pragma unroll
+        for (int m = 0; m < Tiles; ++m)
+          acc[m][s + j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(
+              a[m][j], b, acc[m][s + j]);
         if constexpr (Rate != 4)
           __syncwarp();
       }
     }
   }
-  float8 sum{};
 #pragma unroll
-  for (int s = 0; s < 8; s++)
-    sum += acc[s];
+  for (int m = 0; m < Tiles; ++m) {
+    float8 sum{};
 #pragma unroll
-  for (int i = 0; i < 8; i++) {
-    int r = first + fragment_row(lane, i);
-    if (r < end)
-      y[size_t(r) * w.rows + nb * 16 + col] =
-          sum[i] *
-          *reinterpret_cast<const float *>(x + size_t(r) * w.cols + w.cols / 2);
+    for (int s = 0; s < 8; s++)
+      sum += acc[m][s];
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+      int r = first + m * 16 + fragment_row(lane, i);
+      if (r < end)
+        y[size_t(r) * rows + nb * 16 + col] =
+            sum[i] *
+            *reinterpret_cast<const float *>(x + size_t(r) * cols + cols / 2);
+    }
   }
+}
+
+template <int Rate, bool GateUp>
+__device__ __forceinline__ void
+fp8_hot_task(const Exl3Matrix &w, const half *x, float *y, int first,
+             int end, int nb, uint8_t (&tile)[16][24]) {
+  constexpr int K = GateUp ? 2560 : 640;
+  for (; first + 16 < end; first += 32)
+    fp8_expert_tile<Rate, K, 2>(w, x, y, first, end, nb, tile);
+  if (first < end)
+    fp8_expert_tile<Rate, K>(w, x, y, first, end, nb, tile);
 }
 #endif
 
 // Gate and up can have different bitrates or share the input rotation.
 // Give adjacent waves the two projections and select the rate per task.
-template <bool GateUp>
+template <bool GateUp, int Rate = 0>
 __global__ void gmoe_wave_fp8(const Exl3Expert *experts, const int32_t *tasks,
                               const int32_t *hdr, int which, const half *x,
                               const half *xu, float *y, float *yu) {
@@ -3491,11 +3740,15 @@ __global__ void gmoe_wave_fp8(const Exl3Expert *experts, const int32_t *tasks,
     auto src = up && e.up.suh != e.gate.suh ? xu : x;
     auto dst = up ? yu : y;
     int end = t[1] + t[2];
-    for (int i = t[1]; i < end; i += 16) {
-      if (w.bits_x2() == 4)
-        fp8_expert_tile<4>(w, src, dst, i, end, nb, tile);
-      else if (w.bits_x2() == 5)
-        fp8_expert_tile<5>(w, src, dst, i, end, nb, tile);
+    if constexpr (Rate) {
+      fp8_hot_task<Rate, GateUp>(w, src, dst, t[1], end, nb, tile);
+    } else {
+      for (int i = t[1]; i < end; i += 16) {
+        if (w.bits_x2() == 4)
+          fp8_expert_tile<4>(w, src, dst, i, end, nb, tile);
+        else if (w.bits_x2() == 5)
+          fp8_expert_tile<5>(w, src, dst, i, end, nb, tile);
+      }
     }
   }
 #endif
@@ -4467,7 +4720,7 @@ hipError_t launch_exl3_pf_moe_fp8_hot(
     const Exl3Expert *experts, const int32_t *grp, const int32_t *path,
     const int32_t *hdr, const int32_t *ata, int pairs, const _Float16 *x,
     _Float16 *xr, _Float16 *xr_up, float *gate, float *up, float *y,
-    hipStream_t stream) {
+    hipStream_t stream, int uniform_rate_x2) {
   if (!experts || !grp || !path || !hdr || !ata || pairs <= 0 || !x ||
       !xr || !xr_up || !gate || !up || !y)
     return hipErrorInvalidValue;
@@ -4475,12 +4728,20 @@ hipError_t launch_exl3_pf_moe_fp8_hot(
   constexpr int hidden = 2560, width = 640;
   gmoe_prep_x2<<<std::min(unsigned(pairs), 1024u), 256, 0, stream>>>(
       experts, grp, path, hdr, -1, x, xr, xr_up, hidden);
-  gmoe_wave_fp8<true><<<dim3(width / 8, cap), 32, 0, stream>>>(
-      experts, ata, hdr, 0, xr, xr_up, gate, up);
-  gmoe_activate_down_fp8<<<pairs, width / 4, 0, stream>>>(
-      experts, grp, hdr, gate, up, xr);
-  gmoe_wave_fp8<false><<<dim3(hidden / 16, cap), 32, 0, stream>>>(
-      experts, ata, hdr, 2, xr, nullptr, y, nullptr);
+  auto project = [&]<int Rate>() {
+    gmoe_wave_fp8<true, Rate><<<dim3(width / 8, cap), 32, 0, stream>>>(
+        experts, ata, hdr, 0, xr, xr_up, gate, up);
+    gmoe_activate_down_fp8<<<pairs, width / 4, 0, stream>>>(
+        experts, grp, hdr, gate, up, xr);
+    gmoe_wave_fp8<false, Rate><<<dim3(hidden / 16, cap), 32, 0, stream>>>(
+        experts, ata, hdr, 2, xr, nullptr, y, nullptr);
+  };
+  if (uniform_rate_x2 == 4)
+    project.template operator()<4>();
+  else if (uniform_rate_x2 == 5)
+    project.template operator()<5>();
+  else
+    project.template operator()<0>();
   gmoe_epilogue<<<dim3(hidden / 128, 256), 32, 0, stream>>>(
       experts, grp, path, hdr, -1, 2, y, hidden);
   return hipGetLastError();
@@ -4914,6 +5175,40 @@ hipError_t exl3_moe_reserve2(size_t floats) {
   if (grouped_moe_persistent_enabled(true) && !moe_persistent_queue())
     return hipErrorMemoryAllocation;
   return hipSuccess;
+}
+
+hipError_t launch_exl3_verify_argmax(Exl3Matrix w, const _Float16 *x,
+                                     _Float16 *rotated, int m,
+                                     const uint8_t *ban_mask, float ban_penalty,
+                                     const uint32_t *tok_hist,
+                                     float repeat_penalty, int32_t *out_ids,
+                                     hipStream_t s) {
+  if (!valid_projection(w) || !x || !rotated || x == rotated || !out_ids)
+    return hipErrorInvalidValue;
+  if (m < 2 || m > 16 || w.cb != Exl3Codebook::MUL1 || w.bits_x2() != 12 ||
+      w.cols != 2560 || pick_splits(w.rows / 128, w.cols) != 1 ||
+      getenv("UKA_SPLITS"))
+    return hipErrorNotSupported;
+  if (const auto status = verify_device(); status != hipSuccess) return status;
+  const int tiles = w.rows / 128;
+  auto *part = kernels::lmhead_partials(size_t(m) * tiles);
+  if (!part)
+    return hipErrorMemoryAllocation;
+  hadamard<true><<<dim3(w.cols / 128, m), 32, 0, s>>>(
+      x, static_cast<const half *>(w.suh), rotated, nullptr, w.cols);
+  auto launch = [&]<int Rows>() {
+    constexpr int waves = verify_head_waves<Rows>;
+    verify_head<Rows><<<tiles, 32 * waves, 0, s>>>(
+        w, rotated, ban_mask, ban_penalty, tok_hist, repeat_penalty, part, m);
+  };
+  if (m <= 4)
+    launch.template operator()<4>();
+  else if (m <= 8)
+    launch.template operator()<8>();
+  else
+    launch.template operator()<16>();
+  kernels::launch_lmhead_argmax_reduce(part, tiles, m, out_ids, s);
+  return hipGetLastError();
 }
 
 // Fused LM-head + exact argmax (greedy): the logits are never materialized.

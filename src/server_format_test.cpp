@@ -55,6 +55,30 @@ void test_canonical_json() {
           "canonical JSON sorts object keys recursively");
 }
 
+void test_json_string_boundaries() {
+    bool exact = true, rejected = true;
+    for (int n = 0; n <= 33; ++n) {
+        const std::string prefix(n, 'p');
+        const std::string suffix = "日本語" + std::string(32, 's');
+        const std::string special = "\"\\\b\f\n\r\t" + std::string("\0\x1f", 2);
+        const std::string text = prefix + special + suffix;
+        const std::string wire = prefix + R"(\"\\\b\f\n\r\t\u0000\u001f)" + suffix;
+        uka::JsonVal value;
+        exact &= uka::json_escape(text) == wire &&
+                 uka::parse_json_document("\"" + wire + "\"", value) && value.sval == text;
+        for (int control = 0; control < 32; ++control) {
+            uka::JsonVal bad;
+            rejected &= !uka::parse_json_document("\"" + prefix + char(control) + suffix + "\"", bad);
+        }
+        for (const char* end : {"", "\\", "\\u123", "\\uD800\"", "\\z\""}) {
+            uka::JsonVal bad;
+            rejected &= !uka::parse_json_document("\"" + prefix + end, bad);
+        }
+    }
+    check(exact, "string runs preserve UTF-8, escapes and embedded nulls across block boundaries");
+    check(rejected, "string runs reject raw controls, missing quotes and invalid escapes");
+}
+
 void test_simple_prompt_regression() {
     const uka::JsonVal root = parse_json(R"({"messages":[{"role":"user","content":"Hello"}]})");
     check(render_text(root) == "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n",
@@ -523,6 +547,7 @@ void test_embedded_chat_template_detection() {
 int main() {
     test_default_bind();
     test_canonical_json();
+    test_json_string_boundaries();
     test_simple_prompt_regression();
     test_tools_prompt_deterministic();
     test_tool_choice();

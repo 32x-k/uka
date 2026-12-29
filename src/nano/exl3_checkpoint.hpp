@@ -98,6 +98,7 @@ struct Exl3Stats {
 struct Exl3Checkpoint {
   Native cfg;
   std::vector<std::ifstream> files;
+  std::vector<std::string> shard_paths;
   std::map<std::string, Exl3Tensor> tensors;
   // Metadata-only trees carry shard headers without tensor bytes. They can be
   // validated but not loaded, which is how CI covers the published layout
@@ -130,6 +131,7 @@ struct Exl3Checkpoint {
     uint64_t total = 0;
     for (size_t s = 0; s < shards.size(); s++) {
       auto path = dir / shards[s];
+      shard_paths.push_back(path.string());
       auto &in = files[s];
       in.exceptions(std::ios::failbit | std::ios::badbit);
       in.open(path, std::ios::binary);

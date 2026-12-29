@@ -69,7 +69,14 @@ void UkaEngine::record_attention_input(int l, hipStream_t ps, float* residual,
 
     // Half 1: Fused HC read (16B-aligned UKA_Q8 + fused hc_inject!) -> GDN or QSA -> HC write
     kernels::launch_rms_norm_grouped(residual, static_cast<const float*>(lw.hc_attn_norm.ptr), d_xn_, H, hc, hc, eps, ps);
-    if (lw.hc_attn_down.type == TensorType::UKA_Q8 && lw.hc_attn_up.type == TensorType::UKA_Q8 &&
+    if (exl3_ && H == 2560 && hc == 4 && hc_lr == 320 &&
+        lw.hc_attn_down.type == TensorType::BF16 && lw.hc_attn_up.type == TensorType::BF16 &&
+        lw.hc_attn_inject.type == TensorType::F32) {
+        kernels::launch_flash_hc_decode(lw.hc_attn_down.ptr, lw.hc_attn_up.ptr,
+                                        static_cast<const float*>(lw.hc_attn_inject.ptr),
+                                        d_xn_, d_lo_, d_gate_hc_, d_inject_, d_mixed_,
+                                        d_x_fp16_, ps);
+    } else if (lw.hc_attn_down.type == TensorType::UKA_Q8 && lw.hc_attn_up.type == TensorType::UKA_Q8 &&
         lw.hc_attn_inject.type == TensorType::F32) {
         kernels::launch_hc_down_silu_inject_uka_q8(lw.hc_attn_down.ptr,
                                                    static_cast<const float*>(lw.hc_attn_inject.ptr),
@@ -131,6 +138,11 @@ void UkaEngine::record_attention(int l, hipStream_t ps, bool sparse, bool fused_
     const float eps = cfg.rms_eps;
     const auto* state = slot ? &slot->layers[l] : nullptr;
     const auto* mixed = inputs ? inputs->mixed : d_mixed_;
+    const bool half_input = exl3_ && !inputs && H == 2560 && geometry.hc_streams() == 4 &&
+        geometry.hc_rank() == 320 && lw.hc_attn_down.type == TensorType::BF16 &&
+        lw.hc_attn_up.type == TensorType::BF16 && lw.hc_attn_inject.type == TensorType::F32;
+    auto* x16 = reinterpret_cast<_Float16*>(d_x_fp16_);
+    auto* scratch = reinterpret_cast<_Float16*>(exl3_input_);
     if (lw.is_qsa) {
         auto* query = inputs ? inputs->query : d_q_full_;
         auto* key = inputs ? inputs->key : d_k_raw_;
@@ -139,7 +151,10 @@ void UkaEngine::record_attention(int l, hipStream_t ps, bool sparse, bool fused_
         const int n_kv   = static_cast<int>(cfg.head_count_kv);
         const int hd     = geometry.attention_head_dim();
         if (!inputs) {
-            if (lw.attn_q.type == TensorType::UKA_Q8 && lw.attn_k.type == TensorType::UKA_Q8 && lw.attn_v.type == TensorType::UKA_Q8) {
+            if (half_input && lw.attn_k.matrix.valid() && lw.attn_v.matrix.valid() && lw.attn_q.matrix.valid()) {
+                launch_exl3_gemv_f16_pair(lw.attn_k.matrix, lw.attn_v.matrix, x16, key, value, scratch, 1, ps);
+                launch_exl3_gemv_f16(lw.attn_q.matrix, x16, query, scratch, 1, ps);
+            } else if (lw.attn_q.type == TensorType::UKA_Q8 && lw.attn_k.type == TensorType::UKA_Q8 && lw.attn_v.type == TensorType::UKA_Q8) {
                 kernels::launch_gemv_uka_q8_triple(lw.attn_q.ptr, query, n_head * 2 * hd,
                                                    lw.attn_k.ptr, key,  n_kv * hd,
                                                    lw.attn_v.ptr, value,  n_kv * hd, mixed, H, ps);
@@ -167,7 +182,9 @@ void UkaEngine::record_attention(int l, hipStream_t ps, bool sparse, bool fused_
             int active_tiles = 0;
             int dynamic_top_k = -1;
             if (decode_index_enabled_ && lw.has_indexer && index) {
-                if (exl3_) project(lw.idx_q_proj, mixed, exl3_index_, 640, H, ps);
+                if (half_input && lw.idx_q_proj.matrix.valid())
+                    launch_exl3_gemv_f16(lw.idx_q_proj.matrix, x16, exl3_index_, scratch, 1, ps);
+                else if (exl3_) project(lw.idx_q_proj, mixed, exl3_index_, 640, H, ps);
                 else project(lw.idx_k_proj, mixed, d_idx_raw_, 128, H, ps);
                 kernels::launch_qsa_decode_pool_key(exl3_ ? exl3_index_ + 512 : d_idx_raw_, static_cast<const float*>(lw.idx_k_norm.ptr),
                     index, position, cfg.rope_dim, rope, eps, ps);
@@ -338,7 +355,9 @@ void UkaEngine::record_attention(int l, hipStream_t ps, bool sparse, bool fused_
         const int V   = static_cast<int>(cfg.ssm_inner_size);
         const int qk  = S * h_k;
         if (!inputs) {
-            if (lw.attn_qkv.type == TensorType::UKA_Q8 && lw.attn_gate.type == TensorType::UKA_Q8) {
+            if (half_input && lw.attn_qkv.matrix.valid() && lw.attn_gate.matrix.valid()) {
+                launch_exl3_gemv_f16_pair(lw.attn_qkv.matrix, lw.attn_gate.matrix, x16, qkv, gate, scratch, 1, ps);
+            } else if (lw.attn_qkv.type == TensorType::UKA_Q8 && lw.attn_gate.type == TensorType::UKA_Q8) {
                 kernels::launch_gemv_uka_q8_pair(lw.attn_qkv.ptr, qkv, gdn_width_,
                                                  lw.attn_gate.ptr, gate, V, mixed, H, ps);
             } else if (lw.attn_qkv.type == TensorType::Q8_0 && lw.attn_gate.type == TensorType::Q8_0) {
@@ -440,7 +459,20 @@ void UkaEngine::record_ffn_input(int l, hipStream_t ps, float* residual, bool fu
     kernels::launch_rms_norm_grouped(residual, static_cast<const float*>(lw.hc_ffn_norm.ptr), d_xn_, H, hc, hc, eps, ps);
     const bool fuse_activation = fused_m1;
     bool published_fp16 = false;
-    if (lw.hc_ffn_down.type == TensorType::UKA_Q8 && lw.hc_ffn_up.type == TensorType::UKA_Q8 &&
+    const float* logits = nullptr;
+    if (exl3_ && H == 2560 && hc == 4 && hc_lr == 320 &&
+        lw.hc_ffn_down.type == TensorType::BF16 && lw.hc_ffn_up.type == TensorType::BF16 &&
+        lw.hc_ffn_inject.type == TensorType::F32 && geometry.experts() == 512 &&
+        lw.ffn_gate_inp.type == TensorType::F32 && !lw.ffn_gate_inp.bf16_mirror) {
+        kernels::launch_flash_hc_decode(lw.hc_ffn_down.ptr, lw.hc_ffn_up.ptr,
+                                        static_cast<const float*>(lw.hc_ffn_inject.ptr),
+                                        d_xn_, d_lo_, d_gate_hc_, d_inject_, d_mixed_, d_x_fp16_, ps);
+        kernels::launch_flash_router(static_cast<const float*>(lw.ffn_gate_inp.ptr),
+                                     d_mixed_, d_router_logits_, d_x_fp16_,
+                                     !fused_m1 || lw.m1_has_cold ? dev0_ptr(s_x_fp16_) : nullptr, ps);
+        logits = d_router_logits_;
+        published_fp16 = true;
+    } else if (lw.hc_ffn_down.type == TensorType::UKA_Q8 && lw.hc_ffn_up.type == TensorType::UKA_Q8 &&
         lw.hc_ffn_inject.type == TensorType::F32) {
         kernels::launch_hc_down_silu_inject_uka_q8(lw.hc_ffn_down.ptr,
                                                    static_cast<const float*>(lw.hc_ffn_inject.ptr),
@@ -472,7 +504,7 @@ void UkaEngine::record_ffn_input(int l, hipStream_t ps, float* residual, bool fu
         if (!fused_hc) project(lw.hc_ffn_inject, d_xn_, d_inject_, hc, hc_dim, ps);
     }
 
-    record_router(l, ps, fused_m1, published_fp16, nullptr, device_route);
+    record_router(l, ps, fused_m1, published_fp16, logits, device_route);
 }
 
 void UkaEngine::record_final_hc(hipStream_t ps, const float* residual) {
@@ -747,7 +779,7 @@ void UkaEngine::build_graphs() {
 
         hipGraph_t sg = nullptr;
         if (hipStreamBeginCapture(ps, hipStreamCaptureModeRelaxed) != hipSuccess) { destroy_graphs(); return; }
-        record_layer_shared(l, ps);
+        record_layer_shared(l, ps, /*reuse_m1_input=*/bool(exl3_));
         if (hipStreamEndCapture(ps, &sg) != hipSuccess || !sg) { destroy_graphs(); return; }
         if (hipGraphInstantiate(&shared_graphs_[l], sg, nullptr, nullptr, 0) != hipSuccess) {
             hipGraphDestroy(sg);
@@ -1018,9 +1050,59 @@ bool UkaEngine::compute_ple_host(int32_t token, float* output, int32_t (&prev)[2
     return true;
 }
 
+bool UkaEngine::compute_mix_ple_rows(std::span<const int32_t> tokens, float* output,
+                                     int32_t (&prev)[2], std::string& err) {
+    const size_t hidden = model_.config().embedding_length;
+    // Every PLE row depends only on its token and two predecessors.
+    // Independent ranges can fault in unrelated Q8 pages concurrently.
+    // With at least 32 tokens per range, each nonzero first
+    // index has both predecessors in the current input.
+    struct Part {
+        int32_t prev[2];
+        std::string error;
+        bool ok = true;
+    };
+    constexpr size_t limit = 8;
+    const size_t count = std::min({limit, tokens.size() / 32,
+                                   size_t(std::max(1u, std::thread::hardware_concurrency()))});
+    Part parts[limit];
+    auto lookup = [&](size_t i) {
+        const size_t first = tokens.size() * i / count;
+        const size_t last = tokens.size() * (i + 1) / count;
+        Part& part = parts[i];
+        part.prev[0] = first ? tokens[first - 2] : prev[0];
+        part.prev[1] = first ? tokens[first - 1] : prev[1];
+        for (size_t j = first; j < last; ++j) {
+            if (!compute_ple_host(tokens[j], output + j * hidden, part.prev, part.error)) {
+                part.ok = false;
+                break;
+            }
+        }
+    };
+    {
+        std::jthread workers[limit - 1];
+        for (size_t i = 1; i < count; ++i) workers[i - 1] = std::jthread(lookup, i);
+        lookup(0);
+    }
+    // Commit only the state preceding the first failure in token order.
+    for (size_t i = 0; i < count; ++i) {
+        if (parts[i].ok && i + 1 < count) continue;
+        prev[0] = parts[i].prev[0];
+        prev[1] = parts[i].prev[1];
+        if (!parts[i].ok) {
+            err = std::move(parts[i].error);
+            return false;
+        }
+    }
+    return true;
+}
+
 bool UkaEngine::compute_ple_batch(std::span<const int32_t> tokens, float* output, std::string& err) {
     if (!ple_ng8_) {
         const size_t hidden = model_.config().embedding_length;
+        if (mix_ && !model_.config().disable_ple && tokens.size() >= 128) {
+            return compute_mix_ple_rows(tokens, output, ple_prev_, err);
+        }
         for (size_t i = 0; i < tokens.size(); ++i)
             if (!compute_ple_host(tokens[i], output + i * hidden, ple_prev_, err)) return false;
         return true;
@@ -1380,7 +1462,12 @@ bool UkaEngine::forward_token_impl(int32_t token_id, int32_t& next_token, std::s
     // head, so the penalty-window update must be staged + flushed BEFORE the
     // launch instead of after it.
     const bool lm_fused = lmhead_decode_fused();
-    if (lm_fused) {
+    // Once prefill has allocated the sampler and flushed the history,
+    // both the next window and the draw can be submitted before the wait.
+    const bool queue_sample = d_sample_rows_ && d_tok_hist_ && s_next_tok_ && hist_ops_.empty() &&
+        !sampling_.legacy_greedy() && !sampling_.grammar && !sampling_.tool_guard &&
+        !ban_penalty_ && !dfly2_exporter_ && !has_speculator() && !state_dump_enabled();
+    if (lm_fused || queue_sample) {
         cached_tokens_.push_back(token_id);
         hist_note_appended(cached_tokens_.size() - 1, 1);
         hist_flush(ps);
@@ -1407,6 +1494,15 @@ bool UkaEngine::forward_token_impl(int32_t token_id, int32_t& next_token, std::s
         if (!gpu_status(status, err)) return false;
     } else {
         record_lm_head(ps);
+    }
+    if (queue_sample) {
+        const bool penalize = sampling_.repetition_penalty != 1 ||
+                              sampling_.presence_penalty || sampling_.frequency_penalty;
+        if (!kernels::launch_gpu_sample(d_logits_, dev0_ptr(s_next_tok_), int(tok_.vocab_size()),
+                                        sampling_, rng_(), penalize ? d_tok_hist_ : nullptr, d_sample_rows_, ps)) {
+            err = "sampling failed";
+            return false;
+        }
     }
     if (!single && device_moe_decode_ && !exl3_) {
         const auto copy = hipMemcpyAsync(s_router_history_, d_router_history_,
@@ -1462,7 +1558,7 @@ bool UkaEngine::forward_token_impl(int32_t token_id, int32_t& next_token, std::s
         std::fflush(stderr);
     }
 
-    if (!lm_fused) {
+    if (!lm_fused && !queue_sample) {
         cached_tokens_.push_back(token_id);
         hist_note_appended(cached_tokens_.size() - 1, 1);
     }
@@ -1473,7 +1569,10 @@ bool UkaEngine::forward_token_impl(int32_t token_id, int32_t& next_token, std::s
             if (!abc_capture_rows(d_dflash_cap_, 1, cur_pos_, ps, err)) return false;
         } else if (!dflash2_.commit_context(d_dflash_cap_, 1, cur_pos_, ps, err)) return false;
     }
-    if (!lm_head_record_fused_ && use_host_sampling()) {
+    if (queue_sample) {
+        next_token = *s_next_tok_;
+        if (next_token < 0) { err = "sampling failed or no eligible token"; return false; }
+    } else if (!lm_head_record_fused_ && use_host_sampling()) {
         next_token = sample_from_logits(d_logits_, static_cast<int>(tok_.vocab_size()), ps);
         if (next_token < 0) { err = "sampling failed or no eligible token"; return false; }
     } else {

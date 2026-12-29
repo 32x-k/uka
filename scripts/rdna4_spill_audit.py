@@ -11,6 +11,8 @@ GPU is ever touched and no ROCm tool is required for the default analysis:
   * The .note "AMDGPU" metadata payload (msgpack, amdhsa.kernels) is
     decoded with a tiny built-in msgpack reader, yielding per-kernel
     VGPR/SGPR counts, spill counts, scratch bytes/lane and LDS bytes/block.
+    For repeated symbols the report retains the maximum of each spill
+    and scratch counter across all objects and targets.
   * If llvm-objdump is on PATH, device ELFs are also disassembled and
     scratch_load / scratch_store instructions are counted per kernel —
     this catches real spill code even when metadata was stripped.
@@ -248,6 +250,8 @@ def parse_ar(data: bytes):
             size = int(hdr[48:58].decode("ascii").strip())
         except ValueError:
             break
+        if size < 0 or p + 60 + size > len(data):
+            break
         body = data[p + 60:p + 60 + size]
         p += 60 + size + (size & 1)
         if name == "//":
@@ -261,24 +265,36 @@ def parse_ar(data: bytes):
 
 
 def parse_offload_bundle(data: bytes):
-    """Yield (triple, blob bytes) for each entry of a clang offload bundle."""
-    at = data.find(BUNDLE_MAGIC)
-    if at < 0:
-        return
-    p = at + len(BUNDLE_MAGIC)
-    if p + 8 > len(data):
-        return
-    n = struct.unpack_from("<Q", data, p)[0]
-    p += 8
-    for _ in range(min(n, 4096)):
-        if p + 24 > len(data):
+    """Yield entries from every top-level clang bundle in a linked image."""
+    cursor = 0
+    while (at := data.find(BUNDLE_MAGIC, cursor)) >= 0:
+        cursor = at + len(BUNDLE_MAGIC)
+        if cursor + 8 > len(data):
             return
-        off, size, tlen = struct.unpack_from("<QQQ", data, p)
-        p += 24
-        triple = data[p:p + tlen].decode("utf-8", "replace")
-        p += tlen
-        blob = data[at + off:at + off + size]
-        yield triple, blob
+        n = struct.unpack_from("<Q", data, cursor)[0]
+        if not 0 < n <= 4096:
+            continue
+        # Validate the entire directory before following any relative
+        # offset. A stray magic string must not hide the next real bundle.
+        p = cursor + 8
+        entries = []
+        for _ in range(n):
+            if p + 24 > len(data):
+                break
+            off, size, tlen = struct.unpack_from("<QQQ", data, p)
+            p += 24
+            if not tlen or p + tlen > len(data) or at + off + size > len(data):
+                break
+            triple = data[p:p + tlen].decode("utf-8", "replace")
+            p += tlen
+            entries.append((triple, at + off, at + off + size))
+        if len(entries) != n or any(a < p for _, a, b in entries if a != b):
+            continue
+        # Descend into host payloads only in find_amdgpu_elves. Otherwise
+        # nested bundles would also be counted as siblings of this one.
+        cursor = max((b for _, a, b in entries if a != b), default=p)
+        for triple, a, b in entries:
+            yield triple, data[a:b]
 
 
 def find_amdgpu_elves(data: bytes, depth: int = 0):
@@ -292,14 +308,16 @@ def find_amdgpu_elves(data: bytes, depth: int = 0):
     if data[:4] == ELF_MAGIC and _elf_machine(data) == EM_AMDGPU:
         return [("elf", data)]
     out = []
+    if data.startswith(AR_MAGIC):
+        for name, member in parse_ar(data):
+            out += [(f"ar:{name}", b)
+                    for _t, b in find_amdgpu_elves(member, depth + 1)]
+        return out
     for triple, blob in parse_offload_bundle(data) or ():
         if "gfx" in triple or "amdgcn" in triple or "amdgpu" in triple:
             out.append((f"bundle:{triple}", blob))
         else:
             out += find_amdgpu_elves(blob, depth + 1)
-    for name, member in parse_ar(data) or ():
-        out += [(f"ar:{name}", b)
-                for _t, b in find_amdgpu_elves(member, depth + 1)]
     if out:
         return out
     # last resort: embedded raw ELF (e.g. inside a data section)
@@ -586,9 +604,9 @@ def scan_path(path: Path, objdump: str | None, stats: dict,
             if prev is None:
                 stats[s.name] = s
             else:  # merge meta-only fields into existing (e.g. remark) stat
-                prev.scratch_insns = s.scratch_insns
-                for f in ("agprs", "sgpr_spill", "vgpr_spill", "wavefront",
-                          "max_wg"):
+                for f in ("sgpr_spill", "vgpr_spill", "scratch_b_lane", "scratch_insns"):
+                    setattr(prev, f, max(getattr(prev, f), getattr(s, f)))
+                for f in ("agprs", "wavefront", "max_wg"):
                     if getattr(prev, f) < 0:
                         setattr(prev, f, getattr(s, f))
                 prev.dynamic_stack = prev.dynamic_stack or s.dynamic_stack
@@ -606,7 +624,8 @@ def collect_build_dir(build: Path, objdump: str | None, stats: dict,
             hits = scan_path(p, objdump, stats, errors)
         else:  # maybe an executable / object without extension
             try:
-                magic = p.read_bytes()[:8]
+                with p.open("rb") as stream:
+                    magic = stream.read(8)
             except OSError:
                 continue
             hits = (scan_path(p, objdump, stats, errors)

@@ -6,6 +6,7 @@
 //                trees, N in {1,4,8,16,32}, FP16 and INT8 KV.
 //   --gpu      : additionally run the HIP kernels and compare vs the oracle.
 #include "uka/tree_qsa_ple.hpp"
+#include "uka/qwen4_kernels.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -877,6 +878,73 @@ void run(int n, int shape, bool q8, bool gpu, std::mt19937 &rng) {
   }
 }
 
+// Linear verification publishes all rows together. Each query must see
+// only its own prefix, with every decode split reduced in its original order.
+void check_linear_q8(int n, std::mt19937 &rng) {
+  const auto a = make_in(n, true, rng);
+  std::vector<int32_t> positions(n);
+  std::iota(positions.begin(), positions.end(), POS0);
+  Device<int32_t> pos(positions);
+  Device<float> q(a.qfull), k(a.kraw), v(a.vraw), qn(a.qnorm), kn(a.knorm);
+  constexpr int Q = NHEAD * HD, KV = NKV * HD, S = kQsaDecodeSplits;
+  const RopeParams rope(FREQ);
+  auto run = [&](bool batch) {
+    Device<int8_t> kc(a.kq8), vc(a.vq8);
+    Device<uint16_t> ks(a.ksc), vs(a.vsc);
+    auto *k_scale = reinterpret_cast<__half *>(ks.p);
+    auto *v_scale = reinterpret_cast<__half *>(vs.p);
+    Device<__half> qh(n * Q);
+    Device<float> out(n * Q), po(n * Q * S), pm(n * NHEAD * S), pl(n * NHEAD * S);
+    // Empty splits can leave partial outputs untouched.
+    for (auto *buf : {&po, &pm, &pl})
+      check(hipMemset(buf->p, 0xa5, buf->n * sizeof(float)));
+    if (batch) {
+      launch_qsa_decode_batch_q8(
+          k.p, v.p, q.p, kn.p, qn.p, qh.p, kc.p, k_scale, vc.p, v_scale, po.p,
+          pm.p, pl.p, out.p, n, NHEAD, NKV, HD, NROT, pos.p, MAXSEQ, rope, EPS,
+          SCALE, nullptr);
+    } else {
+      for (int t = 0; t < n; ++t) {
+        launch_qsa_k_norm_rope_append_q8(
+            k.p + t * KV, v.p + t * KV, kn.p, kc.p, k_scale, vc.p, v_scale,
+            NKV, HD, NROT, pos.p + t, MAXSEQ, rope, EPS, nullptr);
+        launch_qsa_q_norm_rope(q.p + 2 * t * Q, qn.p, qh.p + t * Q, NHEAD, HD,
+                               NROT, pos.p + t, rope, EPS, nullptr);
+        launch_qsa_decode_attn_gated_q8(
+            qh.p + t * Q, q.p + 2 * t * Q, kc.p, k_scale, vc.p, v_scale,
+            po.p + t * Q * S, pm.p + t * NHEAD * S, pl.p + t * NHEAD * S,
+            out.p + t * Q, NHEAD, NKV, HD, pos.p + t, MAXSEQ, SCALE, nullptr);
+      }
+    }
+    check(hipGetLastError());
+    check(hipStreamSynchronize(nullptr));
+    std::vector<uint8_t> data;
+    auto append = [&](auto &buf) {
+      const size_t offset = data.size(), bytes = buf.n * sizeof(*buf.p);
+      data.resize(offset + bytes);
+      check(hipMemcpy(data.data() + offset, buf.p, bytes, hipMemcpyDeviceToHost));
+    };
+    append(qh);
+    append(kc);
+    append(vc);
+    append(ks);
+    append(vs);
+    append(po);
+    append(pm);
+    append(pl);
+    append(out);
+    return data;
+  };
+  const auto serial = run(false);
+  const auto batch = run(true);
+  if (serial != batch) {
+    std::fprintf(stderr, "FAIL linear Q8 verify n=%d byte=%zu\n", n,
+                 size_t(std::mismatch(serial.begin(), serial.end(), batch.begin()).first -
+                        serial.begin()));
+    ++fails;
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -889,6 +957,8 @@ int main(int argc, char **argv) {
   for (int n : {1, 2, 4, 6, 8, 10, 12, 16, 32})
     for (int shape = 0; shape < (n == 1 ? 1 : 3); ++shape)
       for (int q8 = 0; q8 < 2; ++q8) run(n, shape, q8 != 0, !cpu, rng);
+  if (!cpu)
+    for (int n : {1, 2, 3, 4, 7, 8, 16}) check_linear_q8(n, rng);
   if (fails) {
     std::fprintf(stderr, "%d FAILURES\n", fails);
     return 1;

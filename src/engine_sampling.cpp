@@ -1,4 +1,5 @@
 #include "engine_internal.hpp"
+#include "engine_mix.hpp"
 #include "uka/env_flags.hpp"
 #include "uka/dfly2_export.hpp"
 #include "uka/kernels.hpp"
@@ -23,9 +24,20 @@ using namespace engine_detail;
 
 bool UkaEngine::set_sampling(const SamplingParams& sp) {
     if (!sp.valid()) return false;
-    // temperature / repetition_penalty decide the fused-vs-unfused LM-head argmax
+    const bool new_top_k = mix_ && mix::head_top_k(sp) != mix::head_top_k(sampling_);
+    if (new_top_k && mix::head_top_k(sp) && !d_ban_mask_ && !ban_penalty_ && !dfly2_exporter_ &&
+        !state_dump_enabled()) {
+        std::string err;
+        if (!gpu_status(hipSetDevice(rt_.primary().id), err) ||
+            !mix_->prepare_top_head(rt_.primary_stream(), vram_allocs_, err)) {
+            std::fprintf(stderr, "[uka] MIX1 top-k setup failed: %s\n", err.c_str());
+            return false;
+        }
+    }
+    // These settings decide the captured score and argmax kernels
     // and are baked into captured HIP graphs — recapture them on change.
     const bool lm_rebuild =
+        new_top_k ||
         sp.legacy_greedy() != sampling_.legacy_greedy() ||
         sp.temperature != sampling_.temperature ||
         sp.repetition_penalty != sampling_.repetition_penalty ||
@@ -129,6 +141,11 @@ void UkaEngine::hist_note_appended(size_t first_idx, size_t count) {
 void UkaEngine::hist_flush(hipStream_t ps) {
     if (!d_tok_hist_ || hist_ops_.empty()) return;
     const size_t total = hist_ops_.size() / 2;
+    if (total <= 2) {
+        kernels::launch_hist_apply_pair(d_tok_hist_, hist_ops_.data(), int(total), ps);
+        hist_ops_.clear();
+        return;
+    }
     for (size_t off = 0; off < total; off += kHistOpCap) {
         const int n = static_cast<int>(std::min<size_t>(kHistOpCap, total - off));
         hipMemcpyAsync(d_hist_ops_, hist_ops_.data() + 2 * off,

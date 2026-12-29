@@ -26,6 +26,8 @@ std::string_view nano_kernel_access(const void *function) {
     return "mrrr-";
   if (function == reinterpret_cast<const void *>(&nano::wide_init))
     return "wr-";
+  if (function == reinterpret_cast<const void *>(&nano::rms_from))
+    return "rrw";
   if (function == reinterpret_cast<const void *>(&nano::rms_norm) ||
       function == reinterpret_cast<const void *>(&nano::add_inplace))
     return "mr-";

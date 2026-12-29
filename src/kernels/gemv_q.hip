@@ -460,7 +460,7 @@ __device__ __forceinline__ float dot_uka_q8_f32_w32(
 }
 
 template <TensorType Type, int Rows, bool SplitK = false>
-__global__ void gemv_quant_batch_kernel(const void* __restrict__ W, const float* __restrict__ x,
+__global__ __launch_bounds__(256) void gemv_quant_batch_kernel(const void* __restrict__ W, const float* __restrict__ x,
                                          float* __restrict__ y, int N, int K) {
     const int wave = threadIdx.x >> 5;
     const int row = SplitK ? blockIdx.x : blockIdx.x * kWavesPerBlock + wave;

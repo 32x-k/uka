@@ -48,7 +48,6 @@ class Tx;
 #include <string>
 #include <thread>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace uka {
@@ -378,9 +377,6 @@ private:
     bool m1_decode_graph_dflash_[2] = {false, false};
     // EXL3 parallel checkpoint loading state
     std::string exl3_dir_;
-    int exl3_shards_total_ = 0;
-    std::unordered_set<uintptr_t> exl3_advised_vmas_;
-    std::thread exl3_prefetch_th_;
     std::thread exl3_alloc_th_;               // background pre-alloc of next layer's 8060S pinned buffer
     void* exl3_alloc_host_ = nullptr;
     void* exl3_alloc_dev_ = nullptr;
@@ -388,8 +384,6 @@ private:
     uint8_t* exl3_hstage_[2] = {nullptr, nullptr}; // ping-pong pinned DMA staging
     hipEvent_t exl3_hstage_ev_[2] = {nullptr, nullptr};
     bool exl3_hstage_used_[2] = {false, false};
-    void exl3_prefetch_files();
-    void exl3_advise_shards();
     bool ensure_exl3_hstage(std::string& err);
     bool exl3_stage_upload(uint8_t* dev, size_t total,
                            const std::function<void(uint8_t*, size_t, size_t)>& fill, std::string& err);
@@ -412,6 +406,11 @@ private:
                         int rows0, int rows1, int rows2, int cols, hipStream_t stream, int tokens = 1, bool mix_prefill = false);
     bool upload_tensor(const std::string& name, DeviceTensor& dst, std::string& err);
     bool compute_ple_host(int32_t token_id, float* out_hidden, int32_t (&prev)[2], std::string& err);
+    struct MixPleWindow;
+    bool compute_mix_ple_rows(std::span<const int32_t> tokens, float* output,
+                              int32_t (&prev)[2], std::string& err);
+    bool prepare_mix_ple(MixPleWindow& window, std::span<const int32_t> tokens,
+                         float* output, std::string& err);
     bool compute_ple_batch(std::span<const int32_t> tokens, float* output, std::string& err);
     PleNg8::Context ple_context(int32_t token, const int32_t (&prev)[2]) const;
     std::future<bool> ahead_of_use_lookup(std::vector<PleNg8::Context> contexts, float* output,
@@ -1223,9 +1222,11 @@ private:
     void free_verify_scratch();
     bool verify_tokens_batch(const std::vector<int32_t>& toks, std::vector<int32_t>& out_preds, std::string& err,
                              bool prefill = false, bool output = true,
-                             const std::vector<VisionInjection>* vis_injs = nullptr, int offset = 0);
+                             const std::vector<VisionInjection>* vis_injs = nullptr, int offset = 0,
+                             MixPleWindow* window = nullptr);
     bool inject_vision(const std::vector<VisionInjection>& inputs, int offset, int rows, int width,
                        int hc, float* staging, float* residual, hipStream_t stream, std::string& err);
+    struct VerifyGroups;
     bool verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::vector<int32_t>& out_preds, std::string& err);
     bool rollback_verified_state(int pos0, int n_keep, const int32_t ple_prev_snap[2], const std::vector<int32_t>& toks, hipStream_t ps, std::string& err);
 

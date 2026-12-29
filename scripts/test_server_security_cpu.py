@@ -108,6 +108,9 @@ def test_cors_headers(fixture, model):
         status, headers, _ = request(base, "/health")
         assert status == 200
         assert_no_wildcard_cors(headers, "GET /health")
+        status, headers, _ = request(base, "/v1/health")
+        assert status == 200
+        assert_no_wildcard_cors(headers, "GET /v1/health")
 
         status, headers, _ = request(base, "/v1/chat/completions", chat_payload("Hello"))
         assert status == 200

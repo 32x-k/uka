@@ -12,7 +12,9 @@
 
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <iomanip>
+#include <initializer_list>
 #include <iostream>
 #include <limits>
 #include <optional>
@@ -295,7 +297,9 @@ public:
                 auto& route = routes.back();
                 route.pairs[route.count++] = (i * 7) % batch;
             }
-            auto groups = upload(device, bytes_of(routes));
+            constexpr unsigned max_split = 5;
+            auto groups = device.allocate(std::max<size_t>(routes.size(), max_split) * sizeof(Group));
+            groups.write(bytes_of(routes));
             auto count = upload(device, bytes_of(std::vector<unsigned>{unsigned(routes.size())}));
             auto input = device.allocate(size_t(batch) * w.cols * sizeof(float));
             std::vector<float> expected(singles.begin(), singles.end());
@@ -341,26 +345,46 @@ public:
             device.sync();
             output.read(result);
             exact(result, expected, fast ? "group WMMA" : "group exact");
-            if (fast && w.bits == 6 && w.state == 12 && matrix.row_scale && !matrix.col_scale) {
-                // Adding a column scale of one forces generic staging
-                // without changing a weight. Exercise all K positions.
+            const bool mad6 = w.bits == 6 && w.state == 12 && matrix.row_scale && !matrix.col_scale;
+            if (fast && (mad6 || w.bits == 8)) {
                 std::vector<_Float16> dense(size_t(batch) * w.cols);
                 for (size_t i = 0; i < dense.size(); ++i)
                     dense[i] = float(int(i * 73 % 127) - 63) / 128.0f;
                 input.write(bytes_of(dense));
-                launch();
-                device.sync();
-                output.read(result);
-                auto ones = upload(device, bytes_of(std::vector<float>(w.groups(), 1.0f)));
-                Matrix generic = matrix;
-                generic.col_scale = reinterpret_cast<const float*>(ones.va());
-                experts.write(bytes_of(std::vector<Expert>{{generic, generic}}));
-                std::ranges::fill(expected, std::numeric_limits<float>::quiet_NaN());
-                output.write(bytes_of(expected));
-                launch();
-                device.sync();
-                output.read(expected);
-                exact(result, expected, "four adjacent MAD1 states");
+                // Compare each panel boundary with a full-block WMMA tile.
+                // Shuffle the same pair slots and poison all outputs on each run.
+                auto project = [&](std::initializer_list<unsigned> sizes, std::vector<float>& out) {
+                    check(sizes.size() <= max_split, "too many WMMA buckets");
+                    routes.clear();
+                    unsigned pair = 0;
+                    for (unsigned n : sizes) {
+                        auto& group = routes.emplace_back();
+                        for (unsigned j = 0; j < n; ++j)
+                            group.pairs[group.count++] = (pair++ * 7) % batch;
+                    }
+                    check(pair == batch, "wrong number of WMMA pairs");
+                    groups.write(bytes_of(routes));
+                    count.write(bytes_of(std::vector<unsigned>{unsigned(routes.size())}));
+                    std::ranges::fill(out, std::numeric_limits<float>::quiet_NaN());
+                    output.write(bytes_of(out));
+                    launch();
+                    device.sync();
+                    output.read(out);
+                };
+                project({128}, expected);
+                project({1, 16, 32, 48, 31}, result);
+                exact(result, expected, "full WMMA panels");
+                project({17, 33, 49, 29}, result);
+                exact(result, expected, "partial WMMA panels");
+                if (mad6) {
+                    // A column scale of one forces generic staging without changing any weight.
+                    auto ones = upload(device, bytes_of(std::vector<float>(w.groups(), 1.0f)));
+                    Matrix generic = matrix;
+                    generic.col_scale = reinterpret_cast<const float*>(ones.va());
+                    experts.write(bytes_of(std::vector<Expert>{{generic, generic}}));
+                    project({128}, result);
+                    exact(result, expected, "four adjacent MAD1 states");
+                }
             }
         };
         verify.template operator()<RoutedGroup>(false);
@@ -664,6 +688,79 @@ void verify_decode_fusions(Device& device) {
 }
 
 template<class Device>
+void verify_top_head(Device& device) {
+    // 128 disjoint witnesses, every signed code, a tied tail winner
+    // outside the seed windows and three inactive waves in the final CTA.
+    constexpr unsigned rows = 128 * 128 + 5, k = 2048, blocks = (rows + 3) / 4;
+    std::vector<uint8_t> w(rows * k), packed(w.size());
+    for (unsigned r = 0; r < rows; ++r)
+        std::fill_n(w.begin() + r * k, k, uint8_t(int(r % 256) - 128));
+    std::fill_n(w.end() - k, k, 127);
+    repack_i8_g4(w, packed);
+    auto codes = upload(device, packed);
+    auto planes = device.allocate(rows * k / 2);
+    auto radii = device.allocate(rows * sizeof(float));
+    auto state = upload(device, bytes_of(std::vector<TopState>(1)));
+    auto sw = upload(device, bytes_of(std::vector<uint16_t>(rows * 16, 0x3f80)));
+    auto* q = reinterpret_cast<const int8_t*>(codes.va());
+    auto* hi = reinterpret_cast<uint32_t*>(planes.va());
+    auto* radius = reinterpret_cast<float*>(radii.va());
+    auto* control = reinterpret_cast<TopState*>(state.va());
+    auto* s = reinterpret_cast<const uint16_t*>(sw.va());
+    auto run = [&]<class... Args>(const char* name, unsigned count, Args... args) {
+        using Spec = uka::backend::StaticKernelSpec<Args...>;
+        const typename Spec::packet_type params(args...);
+        device.launch(device.kernel(name), params.bytes(), {count, 1, 1});
+    };
+    run("mix_head_top_pack", blocks, q, s, hi, radius, control, rows);
+    device.sync();
+    std::vector<float> bound(rows);
+    radii.read(bound);
+    for (float value : {1.f, -1.f, 0.f, 0x1p60f}) {
+        auto input = upload(device, bytes_of(std::vector<float>(k, value)));
+        auto* x = reinterpret_cast<const float*>(input.va());
+        constexpr float sentinel = 0x1.3p30f;
+        std::vector<float> full(rows + 3, sentinel), got(rows + 3, sentinel);
+        auto ref = upload(device, bytes_of(full)), result = upload(device, bytes_of(got));
+        auto* y = reinterpret_cast<float*>(result.va());
+        run("mix_i8_g4", blocks, x, q, s, reinterpret_cast<float*>(ref.va()), rows, 16u, 1u);
+        device.sync();
+        ref.read(full);
+        for (unsigned limit : {1u, 40u, 128u}) {
+            run("mix_head_top_start", 1, x, control);
+            run("mix_head_top_score", blocks, hi, s, x, y, rows);
+            if (value == 1.f && limit == 1) {
+                // Here the residual vector is constant and parallel to x.
+                // Even a 1-code error in the negative centers can invalidate the bound.
+                device.sync();
+                result.read(got);
+                for (unsigned i = 0; i < 256; ++i)
+                    check(std::abs(got[i] - full[i]) <= bound[i] * std::sqrt(float(k)), "signed radius");
+            }
+            run("mix_head_top_seed", rows / 512, q, s, x, y, control);
+            run("mix_head_kth", 1, control, limit);
+            run("mix_head_refine", blocks, q, s, x, y, radius, control, rows);
+            device.sync();
+            result.read(got);
+            auto sorted = full;
+            std::nth_element(sorted.begin(), sorted.begin() + limit - 1, sorted.begin() + rows,
+                             std::greater<float>());
+            unsigned dropped = 0;
+            for (unsigned i = 0; i < rows; ++i) {
+                if (got[i] == -std::numeric_limits<float>::infinity()) {
+                    check(full[i] < sorted[limit - 1], "screened possible top-k row");
+                    ++dropped;
+                } else {
+                    check(std::bit_cast<uint32_t>(full[i]) == std::bit_cast<uint32_t>(got[i]), "top-k score");
+                }
+            }
+            check(std::abs(value) == 1.f ? dropped > 0 : dropped == 0, "top-k fallback");
+            for (unsigned i = rows; i < got.size(); ++i) check(got[i] == sentinel, "top-k tail");
+        }
+    }
+}
+
+template<class Device>
 void verify_greedy_head(Device& device) {
     // The last five rows have no seed and the last block has three inactive
     // waves. The tail must still retain both a unique winner and a tie.
@@ -809,6 +906,7 @@ template<class Device>
 void verify(Device& device) {
     verify_decode_fusions(device);
     verify_greedy_head(device);
+    verify_top_head(device);
     verify_paired_rows(device);
     self_test();
     verify_int8_prefill(device);

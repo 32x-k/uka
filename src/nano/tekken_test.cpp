@@ -13,6 +13,20 @@ int main(int argc, char **argv) try {
   check("[INST]", {1091, 213975, 1093});
   check("ABCdef 1234567🌧️",
         {54896, 2884, 1032, 1049, 16557, 28299, 126957, 1167, 24062});
+  // Long pieces must merge ties in left-to-right byte order.
+  std::string repeated;
+  for (int i = 0; i < 38; ++i)
+    repeated += "ab";
+  std::vector<int> merged(19, 151532);
+  merged.insert(merged.end(), 3, 36296);
+  check(repeated + "abcabcabc", merged);
+  std::string paragraph;
+  std::vector<int> expected;
+  for (int i = 0; i < 80; ++i) {
+    paragraph += "こんにちは、世界！";
+    expected.insert(expected.end(), {158785, 2506, 41869, 2223});
+  }
+  check(paragraph, expected);
   auto ids = t.chat("雨");
   uka::reasoning::Options low;
   low.effort = "low";
@@ -39,6 +53,13 @@ int main(int argc, char **argv) try {
       R"({"messages":[{"role":"user","content":"雨"}],"max_tokens":1,"stream":true})";
   http::Request req(t, body, int(ids.size()-1));
   require(req.ids == t.chat("雨") && req.count == 1 && req.stream);
+  // Splitting a word across API parts must not split a Tekken token.
+  http::Request flat(t, R"({"messages":[{"role":"system","content":"Hello"},{"role":"user","content":"雨"},{"role":"assistant","content":"Hello"}]})", 64);
+  http::Request parts(t, R"({"messages":[
+    {"role":"developer","content":[{"type":"text","text":"Hel"},{"type":"text","text":"lo"}]},
+    {"role":"user","content":[{"type":"text","text":"雨"}]},
+    {"role":"assistant","content":[{"type":"text","text":"He"},{"type":"text","text":"llo"}]}]})", 64);
+  require(flat.ids == parts.ids && std::count(parts.ids.begin(), parts.ids.end(), 21424) == 2);
   for (auto &bad : std::vector<std::string>{
            body, R"({"messages":[]})",
            R"({"messages":[{"role":"user","content":3}]})"}) {

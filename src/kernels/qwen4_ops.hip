@@ -1,3 +1,4 @@
+#include "m1_route.cuh"
 #include "reduce_tile.cuh"
 #include "qsa_topk.cuh"
 #include "uka/qwen4_kernels.hpp"
@@ -251,14 +252,13 @@ __device__ __forceinline__ float dot_iq4_xs_w32(const BlockIQ4_XS* row, XLoader 
 constexpr int kWaves = 4;
 
 // Vectorized float4 F32 GEMV with Split-K for small N.
-__global__ void gemv_f32_small_n_kernel(const float* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int N, int K) {
+__device__ __forceinline__ void gemv_f32_small_row(const float* __restrict__ W, const float* __restrict__ x,
+                                                   float* __restrict__ y, int K) {
     __shared__ float s_wave[8];
     const int row  = blockIdx.x;
     const int tid  = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
-    if (row >= N) return;
-
     const int K4 = K >> 2;
     const float4* r4 = reinterpret_cast<const float4*>(W + static_cast<size_t>(row) * K);
     const float4* x4 = reinterpret_cast<const float4*>(x);
@@ -295,6 +295,11 @@ __global__ void gemv_f32_small_n_kernel(const float* __restrict__ W, const float
         v = wave32_sum(v);
         if (lane == 0) y[row] = v;
     }
+}
+
+__global__ void gemv_f32_small_n_kernel(const float* __restrict__ W, const float* __restrict__ x,
+                                       float* __restrict__ y, int N, int K) {
+    if (blockIdx.x < unsigned(N)) gemv_f32_small_row(W, x, y, K);
 }
 
 // Row-blocked F32 small-N GEMV. Activation vector loads are reused across
@@ -678,7 +683,7 @@ __global__ void gemv_bf16_prefill_kernel(const uint16_t* W, const uint16_t* Wi,
 
 // Compute two logical waves per physical wave. Keep the 256-thread
 // kernel's per-lane FMA order and wave-sum pairing for the router.
-__global__ void gemv_f32_router_kernel(const float* __restrict__ W,
+__device__ __forceinline__ void gemv_f32_router_row(const float* __restrict__ W,
                                       const float* __restrict__ x, float* __restrict__ y) {
     constexpr int input_vectors = 2560 / 4;
     __shared__ float sums[4];
@@ -714,6 +719,23 @@ __global__ void gemv_f32_router_kernel(const float* __restrict__ W,
     if (tid == 0) y[blockIdx.x] = (sums[0] + sums[2]) + (sums[1] + sums[3]);
 }
 
+__global__ void gemv_f32_router_kernel(const float* __restrict__ W,
+                                      const float* __restrict__ x, float* __restrict__ y) {
+    gemv_f32_router_row(W, x, y);
+}
+
+__global__ void flash_router_kernel(const float* W, const float* x, float* logits,
+                                    const __half* mixed16, __half* mapped16) {
+    if (blockIdx.x < 512) {
+        gemv_f32_router_row(W, x, logits);
+        return;
+    }
+    // Coalesce the helper activation into full waves concurrently with
+    // the router projection. HC itself produces only one value per wave.
+    const int i = (blockIdx.x - 512) * 128 + threadIdx.x;
+    mapped16[i] = mixed16[i];
+}
+
 __global__ void gemv_f32_kernel(const float* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int N, int K) {
     const int row = blockIdx.x * kWaves + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
@@ -734,7 +756,7 @@ __global__ void gemv_f32_kernel(const float* __restrict__ W, const float* __rest
     if (lane == 0) y[row] = acc;
 }
 
-template <int Waves, int Unroll, int FixedK = 0>
+template <int Waves, int Unroll, int FixedK = 0, bool Silu = false>
 __global__ void gemv_bf16_kernel(const uint16_t* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int N, int K) {
     const int row = blockIdx.x * Waves + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
@@ -747,7 +769,47 @@ __global__ void gemv_bf16_kernel(const uint16_t* __restrict__ W, const float* __
     #pragma unroll Unroll
     for (int k = lane; k < width; k += 32) acc = fmaf(bf16_bits_to_f32(r[k]), x[k], acc);
     acc = wave32_sum(acc);
-    if (lane == 0) y[row] = acc;
+    if (lane == 0) y[row] = Silu ? silu_f(acc * 0.25f) : acc;
+}
+
+// The four injection vectors depend only on xn. Start them with the
+// independent up projection and preserve both original reduction trees.
+__global__ void flash_hc_up_inject_kernel(const uint16_t* __restrict__ up, const float* __restrict__ lo,
+                                           float* __restrict__ gate, const float* __restrict__ iw,
+                                           const float* __restrict__ xn, float* __restrict__ inject,
+                                           float* __restrict__ mixed, __half* __restrict__ mixed16) {
+    if (blockIdx.x < 4) {
+        gemv_f32_small_row(iw, xn, inject, 10240);
+        return;
+    }
+    constexpr int H = 2560;
+    const int lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
+    // One wave owns one hidden coordinate in all four streams.
+    // Keep each dot in its original lane and accumulate GR in stream order.
+    const int d = 8 * (blockIdx.x - 4) + wave;
+    float dots[4]{};
+    #pragma unroll
+    for (int k = lane; k < 320; k += 32) {
+        #pragma unroll
+        for (int c = 0; c < 4; ++c)
+            dots[c] = fmaf(bf16_bits_to_f32(up[(c * H + d) * 320 + k]), lo[k], dots[c]);
+    }
+    #pragma unroll
+    for (auto& v : dots) v = wave32_sum(v);
+    if (lane != 0) return;
+    float sum = 0.f;
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const float w = sigmoid_f(dots[c]);
+        const int row = c * H + d;
+        gate[row] = w * xn[row];
+        sum = fmaf(xn[row], w, sum);
+    }
+    const float output = sum * 0.25f;
+    mixed[d] = output;
+    const __half rounded = __float2half(output);
+    mixed16[d] = rounded;
 }
 
 // Batched variants for EXL3 verify: one block computes its row's dot product
@@ -842,6 +904,34 @@ __global__ void gemv_f32_small_n_batch_kernel(const float* __restrict__ W, const
 // Narrow-N note: an LDS x-staging variant and a TG=2 wave split were both
 // measured slower here — the kernel is wave-count-limited (N/kWaves blocks)
 // and the extra staging/sync traffic outweighs the x reuse.
+// One FP32 dot per lane residue. Reuse each BF16 load for all token rows.
+template<int Rows, int Waves, int R, int K, int Unroll>
+__global__ void flash_hc_batch_kernel(const uint16_t* __restrict__ W, const float* __restrict__ x, float* __restrict__ y) {
+    constexpr int N = K == 10240 ? 320 : 10240;
+    static_assert(N % (R * Waves) == 0);
+    const int row = (blockIdx.x * Waves + (threadIdx.x >> 5)) * R;
+    const int lane = threadIdx.x & 31;
+    float acc[R][Rows]{};
+    #pragma unroll Unroll
+    for (int k = lane; k < K; k += 32) {
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float w = bf16_bits_to_f32(W[(row + r) * K + k]);
+            #pragma unroll
+            for (int t = 0; t < Rows; ++t)
+                acc[r][t] = fmaf(w, x[t * K + k], acc[r][t]);
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        #pragma unroll
+        for (int t = 0; t < Rows; ++t) {
+            const float sum = wave32_sum(acc[r][t]);
+            if (!lane) y[t * N + row + r] = sum;
+        }
+    }
+}
+
 template <int Rows, int R = 1, int TG = 1>
 __global__ void gemv_bf16_batch_kernel(const uint16_t* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int N, int K, int count) {
     const int T = Rows ? Rows : count;
@@ -1782,6 +1872,7 @@ __device__ __forceinline__ void rms_norm_and_neox_rope_row(
     }
 }
 
+template<bool Batch>
 __global__ void qsa_q_norm_rope_kernel(
     const float* __restrict__ q_full,
     const float* __restrict__ q_norm,
@@ -1791,6 +1882,12 @@ __global__ void qsa_q_norm_rope_kernel(
     const int32_t* __restrict__ pos_ptr,
     RopeParams rope,
     float eps) {
+    if constexpr (Batch) {
+        const size_t off = size_t(blockIdx.y) * gridDim.x * head_dim;
+        pos_ptr += blockIdx.y;
+        q_full += 2 * off;
+        q_out_fp16 += off;
+    }
     const int pos = *pos_ptr;
     const int h = blockIdx.x;
     const int lane = threadIdx.x;
@@ -2101,6 +2198,7 @@ __global__ void qsa_decode_splitk_fp16_sparse_kernel(
     }
 }
 
+template<bool Batch>
 __global__ void qsa_decode_splitk_merge_gated_kernel(
     const float* __restrict__ part_o,
     const float* __restrict__ part_m,
@@ -2109,6 +2207,14 @@ __global__ void qsa_decode_splitk_merge_gated_kernel(
     float* __restrict__ out_f32,
     int n_head,
     int head_dim) {
+    if constexpr (Batch) {
+        const size_t head = size_t(blockIdx.y) * n_head;
+        part_o += head * kQsaDecodeSplits * head_dim;
+        part_m += head * kQsaDecodeSplits;
+        part_l += head * kQsaDecodeSplits;
+        q_full += 2 * head * head_dim;
+        out_f32 += head * head_dim;
+    }
     const int qh   = blockIdx.x;
     const int lane = threadIdx.x; // 0..31, 8 elems/lane = 256
     const int vec_off = lane * 8;
@@ -2142,7 +2248,10 @@ __global__ void qsa_decode_splitk_merge_gated_kernel(
 }
 
 // ---- MoE Router Top-10 (512 experts, 1 Wave32) ----
-__global__ void router_top10_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights, int n_expert, int k, int32_t* __restrict__ mirror) {
+template <bool Partition>
+__device__ __forceinline__ void router_top10(const float* __restrict__ logits, int32_t* __restrict__ ids,
+                                            float* __restrict__ weights, int n_expert, int k,
+                                            int32_t* __restrict__ mirror, const Exl3M1Route& route) {
     const int lane = threadIdx.x; // 0..31
     float vals[16];
     float mx = -1e30f;
@@ -2167,6 +2276,7 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int32_t* _
     for (int i = 0; i < 16; ++i) vals[i] *= inv_sum;
 
     uint32_t picked = 0;
+    int sel_id = -1;
     float sel_w = 0.0f;
     float sel_sum = 0.0f;
 
@@ -2195,13 +2305,27 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int32_t* _
             if (mirror) mirror[rank] = best_e;
             sel_sum += best;
         }
-        if (rank == lane) sel_w = best;
+        if (rank == lane) {
+            sel_id = best_e;
+            sel_w = best;
+        }
     }
 
     sel_sum = fmaxf(wave32_sum(sel_sum), 6.103515625e-5f);
-    if (lane < k) weights[lane] = sel_w / sel_sum;
+    const float weight = sel_w / sel_sum;
+    if (lane < k) weights[lane] = weight;
+    if constexpr (Partition) partition_m1(sel_id, weight, k, n_expert, route);
 }
 
+__global__ void router_top10_kernel(const float* logits, int32_t* ids, float* weights,
+                                    int n_expert, int k, int32_t* mirror) {
+    router_top10<false>(logits, ids, weights, n_expert, k, mirror, {});
+}
+
+__global__ void router_top10_m1_kernel(const float* logits, int32_t* ids, float* weights,
+                                       int n_expert, int k, Exl3M1Route route) {
+    router_top10<true>(logits, ids, weights, n_expert, k, nullptr, route);
+}
 
 // Fused multi-row router score + top-K pick for the production 512x2560 F32 router.
 // Structural design adapted from TensorFold R9700 patches
@@ -2859,6 +2983,15 @@ __global__ void hist_apply_ops_kernel(uint32_t* __restrict__ hist,
     if (tok >= 0) atomicAdd(&hist[tok], static_cast<uint32_t>(ops[2 * i + 1]));
 }
 
+// The per-token window update is at most two (id, delta) pairs.
+// Kernel arguments avoid a separate transfer from pageable storage.
+__global__ void hist_apply_pair_kernel(uint32_t* hist, int4 pair) {
+    if (threadIdx.x == 0) {
+        if (pair.x >= 0) atomicAdd(hist + pair.x, uint32_t(pair.y));
+        if (pair.z >= 0) atomicAdd(hist + pair.z, uint32_t(pair.w));
+    }
+}
+
 // Legacy multi-block greedy argmax.
 constexpr int   kSampleBlocks  = 128;
 constexpr int   kSampleThreads = 256;
@@ -2913,9 +3046,45 @@ __global__ void gpu_sample_stats_kernel(const float* __restrict__ logits, int n,
     }
 }
 
-// Parallel merge by rank. Every id is unique, so even an all-tie row has
-// exactly one writer per output position. The last run may be incomplete.
 using sampling::Candidate;
+
+// The total order includes the original ID. Any row discarded in one tile
+// has k distinct predecessors even if the rest of the vocabulary is tied.
+// Repartitioning the survivors therefore preserves the exact global top k.
+template<bool First>
+__global__ void sample_tile(const float* logits, const uint32_t* counts, SamplingParams p,
+                            const Candidate* src, Candidate* dst, int n, int k) {
+    __shared__ Candidate exchange[256];
+    const int tid = threadIdx.x;
+    const int i = blockIdx.x * 256 + tid;
+    Candidate x{-INFINITY, INT32_MAX};
+    if (i < n) {
+        if constexpr (First)
+            x = {sampling::adjust(logits[i], counts ? counts[i] : 0, p), i};
+        else
+            x = src[i];
+    }
+#pragma unroll
+    for (int span = 2; span <= 256; span *= 2) {
+#pragma unroll
+        for (int step = span / 2; step; step /= 2) {
+            Candidate y;
+            if (step < 32) {
+                y = {__shfl_xor(x.value, step, 32), __shfl_xor(x.id, step, 32)};
+            } else {
+                __syncthreads();
+                exchange[tid] = x;
+                __syncthreads();
+                y = exchange[tid ^ step];
+            }
+            const bool first = ((tid & span) == 0) == ((tid & step) == 0);
+            if (first ? sampling::before(y, x) : sampling::before(x, y)) x = y;
+        }
+    }
+    // Padding follows even live -infinity entries. Keep the last run short
+    // so the compact output fits the same two vocabulary-sized buffers.
+    if (tid < k && i < n) dst[blockIdx.x * k + tid] = x;
+}
 
 __global__ void sample_prepare(const float* logits, int n, const uint32_t* counts,
                                SamplingParams p, Candidate* rows) {
@@ -2923,6 +3092,8 @@ __global__ void sample_prepare(const float* logits, int n, const uint32_t* count
     if (i < n) rows[i] = {sampling::adjust(logits[i], counts ? counts[i] : 0, p), i};
 }
 
+// Parallel merge by rank. Every id is unique, so even an all-tie row has
+// exactly one writer per output position. The last run may be incomplete.
 __global__ void sample_merge(const Candidate* src, Candidate* dst, int n, int width) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -2949,7 +3120,7 @@ __global__ void sample_scan(const Candidate* src, Candidate* dst, int k, int off
     if (i < k) dst[i] = {src[i].value + (i >= offset ? src[i-offset].value : 0), src[i].id};
 }
 
-__global__ void sample_draw(const Candidate* cdf, int k, float top_p, uint64_t bits, int32_t* out) {
+__device__ __forceinline__ void draw_cdf(const Candidate* cdf, int k, float top_p, uint64_t bits, int32_t* out) {
     double total = cdf[k-1].value;
     if (!(total > 0)) { *out = -1; return; }
     int lo = 0, hi = k-1;
@@ -2966,6 +3137,28 @@ __global__ void sample_draw(const Candidate* cdf, int k, float top_p, uint64_t b
         else hi = mid;
     }
     *out = cdf[lo].id;
+}
+
+__global__ void sample_draw(const Candidate* cdf, int k, float top_p, uint64_t bits, int32_t* out) {
+    draw_cdf(cdf, k, top_p, bits, out);
+}
+
+// One CTA holds every weight. Read the previous prefix before writing
+// any new one, preserving each FP64 addition of the global scan.
+__global__ void sample_short(const Candidate* rows, int k, SamplingParams p,
+                             uint64_t bits, int32_t* out) {
+    __shared__ Candidate cdf[128];
+    const int i = threadIdx.x;
+    if (i < k) cdf[i] = {sampling::weight(rows[i].value, rows[0].value, p), rows[i].id};
+    __syncthreads();
+    for (int offset = 1; offset < k; offset *= 2) {
+        double sum = 0;
+        if (i < k) sum = cdf[i].value + (i >= offset ? cdf[i-offset].value : 0);
+        __syncthreads();
+        if (i < k) cdf[i].value = sum;
+        __syncthreads();
+    }
+    if (!i) draw_cdf(cdf, k, p.top_p, bits, out);
 }
 
 __global__ void gpu_sample_finalize_kernel(GpuSampleWs* __restrict__ ws, int n, int32_t* __restrict__ out) {
@@ -3051,6 +3244,20 @@ void launch_gemv_batch(TensorType type, const void* W, const float* x, float* y,
                 break;
             case TensorType::BF16:
                 if constexpr (wide_ok) {
+                    // The 320-row projection launches only 320 waves. Spread
+                    // them over the CUs and prefetch across the long K loop.
+                    if (N == 320 && K == 10240) {
+                        constexpr int waves = Rows < 7 ? 1 : 4;
+                        constexpr int unroll = Rows == 2 ? 16 : 8;
+                        flash_hc_batch_kernel<Rows, waves, 1, 10240, unroll>
+                            <<<320 / waves, waves * 32, 0, stream>>>(static_cast<const uint16_t*>(W), x, y);
+                        break;
+                    }
+                    if (N == 10240 && K == 320) {
+                        flash_hc_batch_kernel<Rows, 4, 2, 320, 10>
+                            <<<10240 / 8, 128, 0, stream>>>(static_cast<const uint16_t*>(W), x, y);
+                        break;
+                    }
                     if (N >= 2048) launch_r.template operator()<kBatchRows>();
                     else launch_r.template operator()<1>();
                 } else {
@@ -3148,6 +3355,21 @@ void launch_gemv_bf16_exact(const void* W, const float* x, float* y, int N, int 
         hipLaunchKernelGGL(gemv_bf16_exact_kernel, grid, block, 0, stream,
                            static_cast<const uint16_t*>(W), x, y, N, K);
     }
+}
+
+void launch_flash_hc_decode(const void* down, const void* up, const float* inject_w,
+                            const float* xn, float* lo, float* gate, float* inject,
+                            float* mixed, __half* mixed16, hipStream_t stream) {
+    gemv_bf16_kernel<1, 16, 10240, true><<<320, 32, 0, stream>>>(
+        static_cast<const uint16_t*>(down), xn, lo, 320, 10240);
+    flash_hc_up_inject_kernel<<<2560 / 8 + 4, 256, 0, stream>>>(
+        static_cast<const uint16_t*>(up), lo, gate, inject_w, xn, inject, mixed, mixed16);
+}
+
+void launch_flash_router(const float* W, const float* x, float* logits,
+                         const __half* mixed16, __half* mapped16, hipStream_t stream) {
+    flash_router_kernel<<<512 + (mapped16 ? 2560 / 128 : 0), 128, 0, stream>>>(
+        W, x, logits, mixed16, mapped16);
 }
 
 void launch_gemv(TensorType type, const void* W, const float* x, float* y, int N, int K, hipStream_t stream) {
@@ -3317,7 +3539,7 @@ void launch_gdn_commit_replay(
 }
 
 void launch_qsa_q_norm_rope(const float* q_full, const float* q_norm, __half* q_out_fp16, int n_head, int head_dim, int n_rot, const int32_t* pos_ptr, RopeParams rope, float eps, hipStream_t stream) {
-    hipLaunchKernelGGL(qsa_q_norm_rope_kernel, dim3(n_head), dim3(32), 0, stream,
+    hipLaunchKernelGGL(qsa_q_norm_rope_kernel<false>, dim3(n_head), dim3(32), 0, stream,
                        q_full, q_norm, q_out_fp16, head_dim, n_rot, pos_ptr, rope, eps);
 }
 
@@ -3356,12 +3578,18 @@ void launch_qsa_decode_attn_gated(
     const int gqa = n_head / n_kv;
     hipLaunchKernelGGL(qsa_decode_splitk_kernel, dim3(n_kv, kQsaDecodeSplits), dim3(gqa * 32), 0, stream,
                        q_fp16, k_cache, v_cache, part_o, part_m, part_l, n_head, n_kv, head_dim, pos_ptr, max_seq, scale);
-    hipLaunchKernelGGL(qsa_decode_splitk_merge_gated_kernel, dim3(n_head), dim3(32), 0, stream,
+    hipLaunchKernelGGL(qsa_decode_splitk_merge_gated_kernel<false>, dim3(n_head), dim3(32), 0, stream,
                        part_o, part_m, part_l, q_full, out_f32, n_head, head_dim);
 }
 
 void launch_router_top10(const float* logits, int32_t* ids_out, float* weights_out, int n_expert, int k, hipStream_t stream) {
     hipLaunchKernelGGL(router_top10_kernel, dim3(1), dim3(32), 0, stream, logits, ids_out, weights_out, n_expert, k, nullptr);
+}
+
+void launch_router_top10_m1(const float* logits, int32_t* ids, float* weights,
+                            int n_expert, int k, const Exl3M1Route& route, hipStream_t stream) {
+    hipLaunchKernelGGL(router_top10_m1_kernel, dim3(1), dim3(32), 0, stream,
+                       logits, ids, weights, n_expert, k, route);
 }
 
 void launch_router_top10_mirror(const float* logits, int32_t* ids_out, float* weights_out, int32_t* mirror_out,
@@ -3516,6 +3744,12 @@ void launch_apply_logit_bias(const float* in, float* out, int n,
                        in, out, n, ban_mask, ban_penalty, tok_hist, repeat_penalty);
 }
 
+void launch_hist_apply_pair(uint32_t* hist, const int32_t* ops, int n, hipStream_t stream) {
+    if (!hist || !ops || n < 1 || n > 2) return;
+    const int4 pair{ops[0], ops[1], n == 2 ? ops[2] : -1, n == 2 ? ops[3] : 0};
+    hist_apply_pair_kernel<<<1, 32, 0, stream>>>(hist, pair);
+}
+
 void launch_hist_apply_ops(uint32_t* hist, const int32_t* ops, int n_ops, hipStream_t stream) {
     if (!hist || !ops || n_ops <= 0) return;
     hipLaunchKernelGGL(hist_apply_ops_kernel, dim3((n_ops + 255) / 256), dim3(256), 0, stream,
@@ -3548,13 +3782,29 @@ bool launch_gpu_sample(const float* logits, int32_t* out, int vocab, SamplingPar
     if (!logits || !out || !scratch || vocab <= 0 || vocab > (1 << 29) || !p.valid()) return false;
     p.tool_guard = nullptr;
     Candidate *a = scratch, *b = scratch + vocab;
-    const int blocks = (vocab + 255) / 256;
-    sample_prepare<<<blocks, 256, 0, stream>>>(logits, vocab, counts, p, a);
-    for (int width = 1; width < vocab; width *= 2) {
-        sample_merge<<<blocks, 256, 0, stream>>>(a, b, vocab, width);
-        std::swap(a, b);
-    }
     const int k = p.temperature == 0 ? 1 : p.top_k ? std::min(vocab, p.top_k) : vocab;
+    if (k <= 128 && vocab >= 256) {
+        int n = vocab;
+        int tiles = (n + 255) / 256;
+        sample_tile<true><<<tiles, 256, 0, stream>>>(logits, counts, p, nullptr, a, n, k);
+        while (tiles > 1) {
+            n = (tiles - 1) * k + std::min(k, n - (tiles - 1) * 256);
+            tiles = (n + 255) / 256;
+            sample_tile<false><<<tiles, 256, 0, stream>>>(nullptr, nullptr, p, a, b, n, k);
+            std::swap(a, b);
+        }
+    } else {
+        const int blocks = (vocab + 255) / 256;
+        sample_prepare<<<blocks, 256, 0, stream>>>(logits, vocab, counts, p, a);
+        for (int width = 1; width < vocab; width *= 2) {
+            sample_merge<<<blocks, 256, 0, stream>>>(a, b, vocab, width);
+            std::swap(a, b);
+        }
+    }
+    if (k <= 128) {
+        sample_short<<<1, 128, 0, stream>>>(a, k, p, bits, out);
+        return hipGetLastError() == hipSuccess;
+    }
     const int grid = (k + 255) / 256;
     sample_weights<<<grid, 256, 0, stream>>>(a, b, k, p);
     for (int offset = 1; offset < k; offset *= 2) {
@@ -4745,6 +4995,7 @@ void launch_shared_gate_up_swiglu_uka_q8(
 
 namespace {
 
+template<bool Batch>
 __global__ void qsa_k_norm_rope_append_q8_kernel(
     const float* __restrict__ k_raw,
     const float* __restrict__ v_raw,
@@ -4754,6 +5005,12 @@ __global__ void qsa_k_norm_rope_append_q8_kernel(
     int8_t* __restrict__ v_q8,
     __half* __restrict__ v_sc,
     int n_kv, int hd, int n_rot, const int32_t* __restrict__ pos_ptr, int max_seq, RopeParams rope, float eps) {
+    if constexpr (Batch) {
+        const size_t off = size_t(blockIdx.y) * n_kv * hd;
+        pos_ptr += blockIdx.y;
+        k_raw += off;
+        v_raw += off;
+    }
     const int kvh  = blockIdx.x;
     const int lane = threadIdx.x; // 0..31
     if (kvh >= n_kv) return;
@@ -5300,7 +5557,7 @@ __global__ void decode_tile_scores_batched(const __half* queries, const __half* 
     }
 }
 
-template<bool Sparse, bool DynamicTiles = false>
+template<bool Sparse, bool DynamicTiles = false, bool Batch = false>
 __global__ void qsa_decode_splitk_q8_kernel(
     const __half* __restrict__ q_fp16,
     const int8_t* __restrict__ k_q8,
@@ -5311,6 +5568,14 @@ __global__ void qsa_decode_splitk_q8_kernel(
     float* __restrict__ part_m,
     float* __restrict__ part_l,
     int n_head, int n_kv, int hd, const int32_t* __restrict__ pos_ptr, int max_seq, float scale, const int32_t* tile_ids, int active) {
+    if constexpr (Batch) {
+        const size_t head = size_t(blockIdx.z) * n_head;
+        pos_ptr += blockIdx.z;
+        q_fp16 += head * hd;
+        part_o += head * kQsaDecodeSplits * hd;
+        part_m += head * kQsaDecodeSplits;
+        part_l += head * kQsaDecodeSplits;
+    }
     constexpr int kTileKV = 8;
     const int kvh   = blockIdx.x;
     const int split = blockIdx.y;
@@ -6043,7 +6308,7 @@ void launch_qsa_k_norm_rope_append_q8(
     int8_t* k_q8, __half* k_sc, int8_t* v_q8, __half* v_sc,
     int n_kv, int head_dim, int n_rot, const int32_t* pos_ptr,
     int max_seq, RopeParams rope, float eps, hipStream_t stream) {
-    hipLaunchKernelGGL(qsa_k_norm_rope_append_q8_kernel, dim3(n_kv), dim3(32), 0, stream,
+    hipLaunchKernelGGL(qsa_k_norm_rope_append_q8_kernel<false>, dim3(n_kv), dim3(32), 0, stream,
                        k_raw, v_raw, k_norm, k_q8, k_sc, v_q8, v_sc, n_kv, head_dim, n_rot, pos_ptr, max_seq, rope, eps);
 }
 
@@ -6210,7 +6475,7 @@ void launch_qsa_decode_attn_gated_sparse(
             q_fp16, k_cache, v_cache, part_o, part_m, part_l, n_head, n_kv, head_dim,
             pos_ptr, max_seq, scale, tile_ids, n_active_tiles);
     }
-    hipLaunchKernelGGL(qsa_decode_splitk_merge_gated_kernel, dim3(n_head), dim3(32), 0, stream,
+    hipLaunchKernelGGL(qsa_decode_splitk_merge_gated_kernel<false>, dim3(n_head), dim3(32), 0, stream,
                        part_o, part_m, part_l, q_full, out_f32, n_head, head_dim);
 }
 
@@ -6340,6 +6605,29 @@ void launch_qsa_decode_select_batched(const __half* queries, const __half* cache
             scores, score_stride, ids, ids_stride, pos_arr, top_k, sort_asc);
 }
 
+void launch_qsa_decode_batch_q8(
+    const float* k_raw, const float* v_raw, const float* q_full,
+    const float* k_norm, const float* q_norm, __half* q_fp16,
+    int8_t* k_q8, __half* k_sc, int8_t* v_q8, __half* v_sc,
+    float* part_o, float* part_m, float* part_l, float* out_f32,
+    int rows, int n_head, int n_kv, int head_dim, int n_rot, const int32_t* positions,
+    int max_seq, RopeParams rope, float eps, float scale, hipStream_t stream) {
+    // Position t is distinct and reads only [0, positions[t]]. Commit
+    // every KV row before reading, keeping one decode split grid per row.
+    qsa_k_norm_rope_append_q8_kernel<true><<<dim3(n_kv, rows), 32, 0, stream>>>(
+        k_raw, v_raw, k_norm, k_q8, k_sc, v_q8, v_sc, n_kv, head_dim,
+        n_rot, positions, max_seq, rope, eps);
+    qsa_q_norm_rope_kernel<true><<<dim3(n_head, rows), 32, 0, stream>>>(
+        q_full, q_norm, q_fp16, head_dim, n_rot, positions, rope, eps);
+    const int gqa = n_head / n_kv;
+    qsa_decode_splitk_q8_kernel<false, false, true>
+        <<<dim3(n_kv, kQsaDecodeSplits, rows), gqa * 32, 0, stream>>>(
+            q_fp16, k_q8, k_sc, v_q8, v_sc, part_o, part_m, part_l, n_head, n_kv, head_dim,
+            positions, max_seq, scale, nullptr, 0);
+    qsa_decode_splitk_merge_gated_kernel<true><<<dim3(n_head, rows), 32, 0, stream>>>(
+        part_o, part_m, part_l, q_full, out_f32, n_head, head_dim);
+}
+
 void launch_qsa_decode_attn_gated_q8(
     const __half* q_fp16, const float* q_full,
     const int8_t* k_q8, const __half* k_sc, const int8_t* v_q8, const __half* v_sc,
@@ -6355,7 +6643,7 @@ void launch_qsa_decode_attn_gated_q8(
     if (dynamic_top_k >= 0) launch.template operator()<true, true>();
     else if (tile_ids) launch.template operator()<true>();
     else launch.template operator()<false>();
-    hipLaunchKernelGGL(qsa_decode_splitk_merge_gated_kernel, dim3(n_head), dim3(32), 0, stream,
+    hipLaunchKernelGGL(qsa_decode_splitk_merge_gated_kernel<false>, dim3(n_head), dim3(32), 0, stream,
                        part_o, part_m, part_l, q_full, out_f32, n_head, head_dim);
 }
 

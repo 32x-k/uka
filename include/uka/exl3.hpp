@@ -45,6 +45,13 @@ public:
              const void*& data, bool& bf16, std::string& error);
   bool matrix(const std::string &prefix, Exl3Matrix &result,
               std::string &error);
+  // Candidate file spans for optional buffered reads, with exclusive ends.
+  struct ReadRange {
+    std::string path;
+    size_t first, end;
+  };
+  std::vector<ReadRange> language_ranges(
+      bool (*include_file)(const std::string &) = nullptr) const;
   // Maps a pointer returned by dense()/matrix() back to its shard file path
   // and byte offset within that file (for direct-I/O loaders).
   bool locate(const void *ptr, std::string &path, uint64_t &off) const;
@@ -116,6 +123,22 @@ hipError_t launch_exl3_lmhead_argmax(Exl3Matrix w, const _Float16 *x, int m,
                                      const uint32_t *tok_hist,
                                      float repeat_penalty, int32_t *out_ids,
                                      hipStream_t stream = nullptr);
+
+// Deterministic split-K Flash-Next verification for one or two projections.
+// Returns hipErrorNotSupported for shapes handled by the regular GEMV.
+hipError_t launch_exl3_verify_dense(Exl3Matrix w, const _Float16 *x, float *y,
+                                    int m, hipStream_t s, Exl3Matrix other = {},
+                                    float *y1 = nullptr);
+
+// gfx1201, 6-bit MUL1 verify only. Rotated scratch must hold m * 2560
+// halves disjoint from the input. Unsupported shapes use the regular head.
+hipError_t launch_exl3_verify_argmax(Exl3Matrix w, const _Float16 *x,
+                                     _Float16 *rotated, int m,
+                                     const uint8_t *ban_mask, float ban_penalty,
+                                     const uint32_t *tok_hist,
+                                     float repeat_penalty, int32_t *out_ids,
+                                     hipStream_t s);
+
 // Fused pair: two same-geometry EXL3 projections over the same input in a
 // single launch set. Outputs are bitwise identical to two gemv_f16 calls.
 // Falls back internally to separate launches when the pair has different
@@ -147,6 +170,17 @@ hipError_t launch_exl3_moe_down_weighted(const Exl3Expert *experts, int count,
 // mixed_codebook selects the separate mixed-format instantiations; leave it
 // false for uniform MUL1 models to preserve their original fast path.
 // M=1 fixed grids use capacity for scratch strides and read active counts on-device.
+struct Exl3M1Route {
+  const int32_t* hot_slot;
+  const Exl3Expert* experts;
+  Exl3Expert* hot;
+  float* hot_w;
+  int* hot_count;
+  Exl3Expert* cold;
+  float* cold_w;
+  int* cold_count;
+  int32_t* routed_ids;
+};
 hipError_t launch_exl3_m1_route(const int32_t* ids, const float* weights, int capacity,
                                int n_experts, const int32_t* hot_slot, const Exl3Expert* experts,
                                Exl3Expert* hot, float* hot_w, int* hot_count,
@@ -175,13 +209,15 @@ hipError_t launch_exl3_moe_grouped_gate_up_swiglu(
     hipStream_t stream = nullptr, int max_rows = 32, bool low_rates_only = false,
     const int32_t *device_group_count = nullptr, const int32_t *device_pair_count = nullptr,
     int rate_x2 = 0, bool mixed_codebook = false);
+// Pass exactly one output pointer. Both paths accumulate the same
+// ordered FP32 sum. The rounded path converts only the final value.
 hipError_t launch_exl3_moe_grouped_down_weighted(
     const Exl3Expert *experts, const int32_t *off, const int32_t *grp,
     const int32_t *splits, int groups, int pairs, int splits_max, int hidden,
     const _Float16 *scratch, const int32_t *tpair, const float *trw, int T,
     int k_used, float *y, hipStream_t stream = nullptr, bool low_rates_only = false,
     const int32_t *device_group_count = nullptr, int rate_x2 = 0,
-    bool mixed_codebook = false);
+    bool mixed_codebook = false, _Float16 *rounded = nullptr);
 
 // Device-side low-batch tree MoE routing metadata build. The kernel reproduces
 // the host bucketer's integer metadata exactly: bucket order is first-seen in
@@ -322,11 +358,13 @@ hipError_t launch_exl3_pf_moe_stage_gu(
 // R9700, 2560 hidden channels, 640 expert channels. Requires GPU routes
 // with FP8 tasks only. pairs bounds the slot count, including cold rows.
 // xr and xr_up each hold pairs * 2560 half values.
+// uniform_rate_x2 may be 4 or 5 only if all gate, up and down matrices
+// share that rate. Zero retains the per-matrix dispatch.
 hipError_t launch_exl3_pf_moe_fp8_hot(
     const Exl3Expert *experts, const int32_t *grp, const int32_t *path,
     const int32_t *hdr, const int32_t *ata, int pairs, const _Float16 *x,
     _Float16 *xr, _Float16 *xr_up, float *gate, float *up, float *y,
-    hipStream_t stream);
+    hipStream_t stream, int uniform_rate_x2 = 0);
 
 // Range-limited element ops for cold chunks: element i belongs to pair
 // i/ffn and is processed only when the pair falls in the chunk's slot

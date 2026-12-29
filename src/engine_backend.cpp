@@ -81,9 +81,14 @@ hipError_t project_exl3_prefill(const Exl3Matrix& w, const __half* x, float* y, 
     return launch_exl3_gemm_wmma(w, input, y, rotated, tokens, stream);
 }
 
-// Match decode's accumulation order by keeping each Trellis GEMV at eight rows or fewer.
+// Keep decode's K splits. Unsupported shapes use the original eight-row slices.
 bool project_exl3_verify(const DeviceTensor& w, const __half* x, float* y, __half* scratch,
                         int tokens, hipStream_t stream, std::string& err) {
+    if (tokens >= 2) {
+        const auto st = launch_exl3_verify_dense(
+            w.matrix, reinterpret_cast<const _Float16*>(x), y, tokens, stream);
+        if (st != hipErrorNotSupported) return exl3_status(st, err);
+    }
     for (int off = 0; off < tokens; off += 8) {
         const int count = std::min(8, tokens - off);
         const hipError_t status = launch_exl3_gemv_f16(
@@ -97,6 +102,11 @@ bool project_exl3_verify(const DeviceTensor& w, const __half* x, float* y, __hal
 bool project_exl3_verify_pair(const DeviceTensor& w0, const DeviceTensor& w1,
                               const __half* x, float* y0, float* y1, __half* scratch,
                               int tokens, hipStream_t stream, std::string& err) {
+    if (tokens >= 2) {
+        const auto st = launch_exl3_verify_dense(
+            w0.matrix, reinterpret_cast<const _Float16*>(x), y0, tokens, stream, w1.matrix, y1);
+        if (st != hipErrorNotSupported) return exl3_status(st, err);
+    }
     for (int off = 0; off < tokens; off += 8) {
         const int count = std::min(8, tokens - off);
         const hipError_t status = launch_exl3_gemv_f16_pair(
@@ -219,7 +229,7 @@ bool UkaEngine::run_exl3_experts(int layer, std::string& err) {
         if (!exl3_status(st, err)) return false;
     }
     if (graphs_ready_) hipGraphLaunch(shared_graphs_[layer], ps);
-    else record_layer_shared(layer, ps);
+    else record_layer_shared(layer, ps, /*reuse_m1_input=*/true);
     if (hot) {
         auto scratch = reinterpret_cast<_Float16*>(d_hot_inter_);
         if (!exl3_status(launch_exl3_moe_gate_up_swiglu(dev0_ptr(exl3_hot_args_), hot, f,
@@ -271,7 +281,6 @@ void UkaEngine::record_m1_combine(float* residual) {
 bool UkaEngine::run_exl3_m1_gpu(int layer, std::string& err, float* residual) {
     const auto& lw = layers_[layer];
     auto ps = rt_.primary_stream(), hs = rt_.helper_stream();
-    if (!exl3_status(record_m1_route(layer), err)) return false;
 
     if (lw.m1_has_cold) {
         // The helper reads this layer's mapped route and input after pre completes.
@@ -289,7 +298,7 @@ bool UkaEngine::run_exl3_m1_gpu(int layer, std::string& err, float* residual) {
     if (graphs_ready_) {
         if (!exl3_status(hipGraphLaunch(shared_graphs_[layer], ps), err)) return false;
     } else {
-        record_layer_shared(layer, ps);
+        record_layer_shared(layer, ps, /*reuse_m1_input=*/true);
     }
     const auto hot_status = m1_hot_graph_ ? hipGraphLaunch(m1_hot_graph_, ps) : record_exl3_m1_experts(false);
     if (!exl3_status(hot_status, err)) return false;
@@ -312,7 +321,15 @@ void UkaEngine::record_router(int l, hipStream_t ps, bool fused_m1, bool publish
         project(lw.ffn_gate_inp, d_mixed_, d_router_logits_, geometry.experts(), H, ps);
         logits = d_router_logits_;
     }
-    if (device_route && !exl3_) {
+    if (exl3_ && s_m1_router_history_ && !fused_m1) {
+        // The standalone pre-graph can partition in the selecting wave.
+        // Keep publishing the selected IDs and weights for host consumers.
+        kernels::launch_router_top10_m1(logits, dev0_ptr(s_router_ids_), dev0_ptr(s_router_w_),
+            geometry.experts(), k_used,
+            {lw.m1_hot_slot, lw.m1_experts, d_m1_hot_, d_m1_hot_w_, d_m1_hot_count_,
+             dev0_ptr(exl3_cold_args_), dev0_ptr(s_cold_w_), dev0_ptr(s_m1_cold_count_),
+             dev0_ptr(s_m1_router_history_) + size_t(l) * k_used}, ps);
+    } else if (device_route && !exl3_) {
         kernels::launch_router_top10_mirror(logits, d_router_ids_, d_router_w_,
                                             d_router_history_ + size_t(l) * 16,
                                             geometry.experts(), k_used, ps);
@@ -398,13 +415,19 @@ void UkaEngine::record_layer_shared(int l, hipStream_t ps, bool reuse_m1_input) 
 void UkaEngine::record_lm_head(hipStream_t ps) {
     record_final_hc(ps);
     const int H = ModelGeometry(model_.config()).hidden();
-    // Only the argmax is observable on this path. Keep all logits for
-    // penalized or masked scoring, sampling, diagnostics and teacher export.
+    // Only the argmax is observable on this path. Sampling and masks
+    // have their own eligibility requirements below.
     if (mix_ && !use_host_sampling() && !d_ban_mask_ && !dfly2_exporter_ && !state_dump_enabled() &&
         mix_->greedy_head(d_mixed_, d_logits_, ps)) {
         kernels::launch_logits_argmax(d_logits_, static_cast<int>(tok_.vocab_size()), d_argmax_parts_,
                                       dev0_ptr(s_next_tok_), ps);
         lm_head_record_fused_ = true;
+        return;
+    }
+    // Only the original top k values can feed this unmasked sampler.
+    if (mix_ && !d_ban_mask_ && !ban_penalty_ && !dfly2_exporter_ && !state_dump_enabled() &&
+        mix_->top_head(d_mixed_, d_logits_, mix::head_top_k(sampling_), ps)) {
+        lm_head_record_fused_ = false;
         return;
     }
     if (lmhead_decode_fused()) {
@@ -637,6 +660,18 @@ bool UkaEngine::record_verify_head(const __half* input, __half* scratch, int tok
     if (exl3_) {
         if (lmhead_verify_fused()) {
             hist_flush(ps);
+            if (tokens >= 2) {
+                const auto st = launch_exl3_verify_argmax(
+                    w_output_.matrix, reinterpret_cast<const _Float16*>(input),
+                    reinterpret_cast<_Float16*>(scratch), tokens, d_ban_mask_, ban_penalty_,
+                    sampling_.repetition_penalty > 1.0f ? d_tok_hist_ : nullptr,
+                    sampling_.repetition_penalty, predictions, ps);
+                if (st != hipErrorNotSupported) {
+                    if (!exl3_status(st, err)) return false;
+                    last_verify_fused_ = true;
+                    return true;
+                }
+            }
             fused_ok = true;
             for (int off = 0; off < tokens; off += 8) {
                 const int count = std::min(8, tokens - off);

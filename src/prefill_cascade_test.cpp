@@ -118,6 +118,25 @@ int main() {
           "four-way cascade falls back when quarters would cross GDN chunks");
     check(!prefill_cascade_shape_safe(512, 3),
           "odd cascade counts conservatively fall back to legacy");
+    bool ranges_ok = true;
+    for (int rows = 1; rows <= 512; ++rows) {
+        const bool joined = uka::prefill_join_shape(rows, rows, 0, 2048);
+        ranges_ok &= joined == (rows >= 64 && rows <= 128);
+        int sizes[2] = {};
+        prefill_cascade_chunk_sizes(rows, joined ? 2 : 1, sizes);
+        int count = 0, end = 0;
+        uka::prefill_attention_parts(rows, joined, [&](int start, int size) {
+            ranges_ok &= count < 2 && start == end && size == sizes[count] && size > 0;
+            ++count;
+            end += size;
+        });
+        ranges_ok &= count == (joined ? 2 : 1) && end == rows;
+    }
+    check(ranges_ok, "joined rows retain the original two attention ranges including odd tails");
+    check(!uka::prefill_join_shape(96, 192, 0, 2048) &&
+          !uka::prefill_join_shape(96, 96, 1, 2048) &&
+          !uka::prefill_join_shape(96, 96, 0, 95),
+          "partial chunks, cached prefixes and sparse attention keep the original pipeline");
     const int stride = prefill_cascade_token_stride(512, 4);
     bool disjoint = true;
     for (int mb = 0; mb < 4; ++mb) {

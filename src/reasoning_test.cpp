@@ -253,7 +253,31 @@ void tool_controls() {
       error));
   CHECK(policy.required && policy.tools()->arr.size() == 1 &&
         !policy.accepts("a", 0) && policy.accepts("b", 0));
+  CHECK(policy.parse(json(R"({"tools":null,"tool_choice":null,"parallel_tool_calls":null})"), error));
+  CHECK(!policy.required && !policy.disabled && policy.parallel);
+  CHECK(policy.parse(json(R"({"tool_choice":"none","parallel_tool_calls":null})"), error));
+  CHECK(policy.disabled);
 }
+
+// The same compaction history sent as strings or as OpenAI content parts.
+constexpr auto flat_history = R"({
+  "messages":[
+    {"role":"system","content":"Summarize the session."},
+    {"role":"user","content":"Read x"},
+    {"role":"assistant","content":"Reading x","tool_calls":[
+      {"id":"call_1","type":"function","function":{"name":"read","arguments":{"file":"x"}}}]},
+    {"role":"tool","tool_call_id":"call_1","content":"OK"},
+    {"role":"assistant","content":null},
+    {"role":"user","content":"圧縮して"}]})";
+constexpr auto part_history = R"({
+  "messages":[
+    {"role":"system","content":[{"type":"text","text":"Summarize "},{"type":"text","text":"the session."}]},
+    {"role":"user","content":[{"type":"text","text":"Read x","cache_control":{"type":"ephemeral"}}]},
+    {"role":"assistant","content":[{"type":"text","text":"Read"},{"type":"text","text":"ing x","annotations":[]}],
+     "tool_calls":[{"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"file\":\"x\"}"}}]},
+    {"role":"tool","name":"read","tool_call_id":"call_1","content":[{"type":"text","text":"O"},{"type":"text","text":"K"}]},
+    {"role":"assistant","content":[]},
+    {"role":"user","content":[{"type":"text","text":"圧縮して"}]}]})";
 
 void qwen_tools() {
   tokenizer_test_fixture::FixtureDirectory dir;
@@ -282,6 +306,18 @@ void qwen_tools() {
   CHECK(ids.size() >= suffix.size() &&
         std::equal(suffix.rbegin(), suffix.rend(), ids.rbegin()));
   CHECK(std::ranges::count(ids, 258) == 2);
+  for (auto c : {&reasoning::flash, &reasoning::qwen4}) {
+    auto flat = render(*c, json(flat_history));
+    CHECK(flat.contains("Summarize the session.") && flat.contains("Reading x") &&
+          flat.contains("OK") && flat.contains("圧縮して"));
+    CHECK(render(*c, json(part_history)) == flat);
+    auto developer = json(part_history);
+    developer.get_mut("messages")->arr[0].get_mut("role")->sval = "developer";
+    CHECK(render(*c, developer) == flat);
+    auto tool = developer.get_mut("messages")->arr[3].get_mut("content");
+    tool->arr[0].get_mut("type")->sval = "output_text";
+    CHECK(render(*c, developer) == flat);
+  }
 }
 
 #ifdef UKA_TEST_TEKKEN
@@ -327,6 +363,48 @@ void nano_tools() {
   for (size_t pos; (pos = body.find("api-id")) != std::string::npos;)
     body.replace(pos, 6, "different");
   CHECK(::nano::http::Request(tok, body, 4096).ids == ids);
+  auto prompt = [&](const std::string &s) {
+    return ::nano::http::Request(tok, s, 4096).ids;
+  };
+  const auto flat = prompt(flat_history);
+  CHECK(prompt(part_history) == flat);
+  std::string developer = part_history;
+  developer.replace(developer.find("system"), 6, "developer");
+  CHECK(prompt(developer) == flat);
+  auto call = [&](std::string args) {
+    return prompt(R"({"messages":[{"role":"user","content":"?"},{"role":"assistant","content":[],
+      "tool_calls":[{"id":"api-id","function":{"name":"f")" + args + "}}]}]}");
+  };
+  auto empty = call(R"(,"arguments":{})");
+  for (auto args : {"", R"(,"arguments":null)", R"(,"arguments":"")",
+                    R"(,"arguments":"  \t")", R"(,"arguments":"{}")"})
+    CHECK(call(args) == empty);
+  ::nano::http::Request nullable(tok, R"({"messages":[{"role":"user","content":"?"}],
+    "temperature":null,"seed":null,"stream":null,"stream_options":{"include_usage":null},
+    "max_completion_tokens":null,"max_tokens":7,"stop":"STOP",
+    "user":"pi","store":false,"n":1,"metadata":{"purpose":"compaction"}})",
+    4096, {.temperature = .7f, .seed = 42});
+  CHECK(nullable.count == 7 && nullable.stops == std::vector<std::string>{"STOP"} &&
+        !nullable.stream && !nullable.include_usage && !nullable.grammar &&
+        nullable.sampling.temperature == .7f && nullable.sampling.seed == 42);
+  CHECK(prompt(R"({"messages":[{"role":"system","content":null},{"role":"user","content":"?"},{"role":"tool","tool_call_id":"x","content":null}]})") ==
+        prompt(R"({"messages":[{"role":"system","content":[]},{"role":"user","content":[{"type":"input_text","text":"?"}]},{"role":"tool","tool_call_id":"x","content":[]}]})"));
+  for (auto bad : {
+           R"({"role":"system","content":[{"type":"text","text":7}]})",
+           R"({"role":"assistant","content":[{"type":"image_url","text":"x"}]})",
+           R"({"role":"assistant","content":[{"type":"text","text":"x","image_url":"x"}]})",
+           R"({"role":"tool","content":[]})",
+           R"({"role":"assistant","tool_calls":[{"function":{"name":"f","arguments":""}}]})",
+           R"({"role":"assistant","tool_calls":[{"id":"x","function":{"name":"f","arguments":"{"}}]})",
+           R"({"role":"tool","tool_call_id":"x","content":[{"type":"video_url"}]})"}) {
+    bool rejected = false;
+    try {
+      prompt(std::string(R"({"messages":[{"role":"user","content":"?"},)") + bad + "]}");
+    } catch (const std::invalid_argument &) {
+      rejected = true;
+    }
+    CHECK(rejected);
+  }
 }
 #endif
 

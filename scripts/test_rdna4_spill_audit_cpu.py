@@ -295,6 +295,31 @@ def test_containers(tmp: Path) -> None:
         + b"\x00" * (4096 - 64) + bundle)
     found = audit.find_amdgpu_elves(host_elf)
     check("embedded in host elf", len(found) == 1, str(found))
+    # A linked HIP executable can carry a bundle per translation unit.
+    # A later image of the same kernel can spill on only one target.
+    clean = make_amdgpu_elf([dict(KERNELS_META[0], **{
+        ".vgpr_spill_count": 0, ".private_segment_fixed_size": 0})])
+    first = make_bundle("hip-amdgcn-amd-amdhsa--gfx1201", clean)
+    linked = host_elf[:-len(bundle)] + first + bytes(127) + bundle
+    found = audit.find_amdgpu_elves(linked)
+    check("all linked bundles", [blob for _, blob in found] == [clean, elf])
+    for index, data in enumerate((linked, bundle + first)):
+        path = tmp / f"dual-{index}"
+        path.write_bytes(data)
+        stats, errors = {}, []
+        n = audit.scan_path(path, None, stats, errors)
+        check("all kernels counted", not errors and n == len(KERNELS_META) + 1)
+        stat = stats[KERNELS_META[0][".name"]]
+        check("target-specific spill visible",
+              stat.vgpr_spill == 2 and stat.scratch_b_lane == 528)
+    wrapped = make_bundle("hipv4-x86_64--", linked)
+    for data in (wrapped, make_ar("linked.o/", linked)):
+        found = audit.find_amdgpu_elves(data)
+        check("nested payloads visited once", [blob for _, blob in found] == [clean, elf])
+    malformed = audit.BUNDLE_MAGIC + struct.pack("<QQQQ", 1, 17, 2**60, 9) + b"gfx-bogus"
+    check("truncated payload rejected", not audit.find_amdgpu_elves(first[:-1]))
+    found = audit.find_amdgpu_elves(malformed + bundle)
+    check("resume after invalid length", [blob for _, blob in found] == [elf])
 
 
 def test_remarks() -> None:

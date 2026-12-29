@@ -1122,12 +1122,13 @@ __device__ __forceinline__ void routed_mad1(const Matrix& m, const float* x, flo
 // states need the same 30 bits (four codes and their predecessor).
 // Only the first wave crosses the seam into the previous tile.
 __device__ __forceinline__ void read_mad6(const Matrix& m, unsigned groups, unsigned g,
-                                          unsigned tile, unsigned w, uint32_t (&span)[4]) {
+                                          unsigned tile, unsigned w, uint32_t (&span)[4],
+                                          unsigned lane = lane_id()) {
     constexpr unsigned unit_words = tile_rows * BLOCK_K * 6 / 32;
     const auto* data = reinterpret_cast<const uint32_t*>(m.codes);
     const unsigned start = 72 - 24 * w, word = start / 32;
-    const auto* cur = data + size_t(tile) * groups * unit_words + 4 * lane_id();
-    const auto* prev = w ? cur : data + previous_tile(tile, m.run_tiles) * groups * unit_words + 4 * lane_id();
+    const auto* cur = data + size_t(tile) * groups * unit_words + 4 * lane;
+    const auto* prev = w ? cur : data + previous_tile(tile, m.run_tiles) * groups * unit_words + 4 * lane;
     #pragma unroll
     for (unsigned c = 0; c < 4; ++c) {
         auto addr = [&](unsigned k) {
@@ -1373,12 +1374,16 @@ __device__ __forceinline__ void stage_mad1_row(const Matrix& m, const IqrLane<Bi
     dst[3] = mad1_weight<Bits, R, 3>(current, previous, m.state_mask, scale);
 }
 
+template <unsigned Width = BLOCK_K>
 __device__ __forceinline__ void stage_mad6(const Matrix& m, unsigned groups, unsigned g,
-                                          unsigned tile, unsigned w, _Float16* weights) {
+                                          unsigned tile, unsigned w, _Float16* weights,
+                                          unsigned first_lane = 0) {
+    constexpr unsigned pitch = Width == BLOCK_K ? BLOCK_K + 8 : Width;
+    const unsigned lane = lane_id() % (Width / 4);
     float4 scale;
     __builtin_memcpy(&scale, m.row_scale + tile * tile_rows + 4 * w, sizeof(scale));
     uint32_t span[4];
-    read_mad6(m, groups, g, tile, w, span);
+    read_mad6(m, groups, g, tile, w, span, first_lane + lane);
     #pragma unroll
     for (unsigned r = 0; r < 4; ++r) {
         Half4 v;
@@ -1387,7 +1392,79 @@ __device__ __forceinline__ void stage_mad6(const Matrix& m, unsigned groups, uns
             const unsigned state = (span[c] >> ((3 - r) * 6)) & 4095;
             v[c] = mad1_value(state, scale[r]);
         }
-        __builtin_memcpy(weights + (w * 4 + r) * (BLOCK_K + 8) + lane_id() * 4, &v, sizeof(v));
+        __builtin_memcpy(weights + (w * 4 + r) * pitch + lane * 4, &v, sizeof(v));
+    }
+}
+
+// Small expert buckets leave most of the block waiting at each barrier.
+// Give each wave a separate output tile and reuse it across up to three
+// 16-pair panels. Keep both the WMMA K order and the original pair slots.
+template <unsigned Panels, bool Mad6>
+__device__ __forceinline__ void wave_wmma(const Matrix& m, const _Float16* x, float* y, unsigned rows,
+                                          unsigned groups, const WmmaGroup& route, unsigned divisor,
+                                          _Float16* stage) {
+    constexpr unsigned slice = 32;
+    static_assert(waves_per_block * slice == BLOCK_K);
+    const unsigned w = __builtin_amdgcn_readfirstlane(threadIdx.x / wave);
+    const unsigned tile = blockIdx.x * waves_per_block + w;
+    if (tile >= rows / tile_rows) return;
+    const unsigned lane = lane_id(), col = lane & 15, half = (lane >> 4) * 8;
+    const unsigned row = tile * tile_rows + col;
+    const size_t stride = size_t(groups) * BLOCK_K;
+    const _Float16* a[Panels];
+    Float8 sum[Panels]{};
+    #pragma unroll
+    for (unsigned p = 0; p < Panels; ++p) {
+        const unsigned pair = route.pairs[col + p * 16];
+        const unsigned tok = divisor == 8 ? pair / 8 : (divisor == 1 ? pair : pair / divisor);
+        a[p] = x + tok * stride + half;
+    }
+    auto accumulate = [&](Half8 bv, unsigned k) {
+        #pragma unroll
+        for (unsigned p = 0; p < Panels; ++p) {
+            Half8 av;
+            __builtin_memcpy(&av, a[p] + k, sizeof(av));
+            sum[p] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av, bv, sum[p]);
+        }
+    };
+    if constexpr (Mad6) {
+        // Eight lanes per four rows. The 16x32 transpose stays in this
+        // wave's part of LDS, so neither fence waits for another tile.
+        auto* weights = stage + w * tile_rows * slice;
+        #pragma unroll 1
+        for (unsigned g = 0; g < groups * 4; ++g) {
+            stage_mad6<slice>(m, groups, g / 4, tile, lane / 8, weights, (g % 4) * 8);
+            __syncwarp();
+            #pragma unroll
+            for (unsigned k = 0; k < slice; k += 16) {
+                Half8 bv;
+                __builtin_memcpy(&bv, weights + col * slice + half + k, sizeof(bv));
+                accumulate(bv, g * slice + k);
+            }
+            __syncwarp();
+        }
+    } else {
+        const auto* q = reinterpret_cast<const int8_t*>(m.codes) + row * stride + half;
+        for (unsigned g = 0; g < groups; ++g) {
+            const float scale = bf16(m.group_scale[size_t(row) * groups + g]);
+            #pragma unroll 2
+            for (unsigned k = 0; k < BLOCK_K; k += 16) {
+                int8_t values[8];
+                __builtin_memcpy(values, q + g * BLOCK_K + k, sizeof(values));
+                Half8 bv;
+                #pragma unroll
+                for (unsigned j = 0; j < 8; ++j) bv[j] = float(values[j]) * scale;
+                accumulate(bv, g * BLOCK_K + k);
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned p = 0; p < Panels; ++p) {
+        #pragma unroll
+        for (unsigned j = 0; j < 8; ++j) {
+            const unsigned i = p * 16 + half + j;
+            if (i < route.count) y[size_t(route.pairs[i]) * rows + row] = sum[p][j];
+        }
     }
 }
 
@@ -1496,19 +1573,32 @@ extern "C" __global__ __launch_bounds__(threads) void mix_prefill_group_wmma(
         grouped_wmma<Bits>(m, x, y, rows, groups, route, divisor, stage,
                         std::make_integer_sequence<unsigned, 4>{});
     };
+    auto small = [&]<bool Mad6>() {
+        if (route.count <= 16)
+            wave_wmma<1, Mad6>(m, x, y, rows, groups, route, divisor, stage);
+        else if (route.count <= 32)
+            wave_wmma<2, Mad6>(m, x, y, rows, groups, route, divisor, stage);
+        else
+            wave_wmma<3, Mad6>(m, x, y, rows, groups, route, divisor, stage);
+    };
     switch (m.bits) {
     case 2: project.template operator()<2>(); break;
     case 3: project.template operator()<3>(); break;
     case 4: project.template operator()<4>(); break;
     case 5: project.template operator()<5>(); break;
     case 6:
-        if (m.row_scale && !m.col_scale && m.state_mask == 4095 && rows % tile_rows == 0)
+        if (m.row_scale && !m.col_scale && m.state_mask == 4095 && rows % tile_rows == 0) {
+            if (route.count <= 48) return small.template operator()<true>();
             grouped_wmma<6, true>(m, x, y, rows, groups, route, divisor, stage,
                                   std::make_integer_sequence<unsigned, 4>{});
-        else
+        } else {
             project.template operator()<6>();
+        }
         break;
-    case 8: project.template operator()<8>(); break;
+    case 8:
+        if (route.count <= 48 && rows % tile_rows == 0) return small.template operator()<false>();
+        project.template operator()<8>();
+        break;
     }
 }
 

@@ -1,4 +1,5 @@
 #include "engine_backend.hpp"
+#include "engine_verify_groups.hpp"
 #include "engine_internal.hpp"
 #include "engine_mix.hpp"
 #include "spec_rollback.hpp"
@@ -1076,7 +1077,8 @@ hipError_t engine_detail::wait_verify_batch(hipStream_t stream, hipEvent_t event
 
 bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vector<int32_t>& out_preds,
                                     std::string& err, bool prefill, bool output,
-                                    const std::vector<VisionInjection>* vis_injs, int prompt_offset) {
+                                    const std::vector<VisionInjection>* vis_injs, int prompt_offset,
+                                    MixPleWindow* window) {
     if (!require_valid_state(err)) return false;
     const int T = static_cast<int>(toks.size());
     if (T <= 0 || T > (prefill ? verify_route_capacity() : kMaxVerifyT) || !verify_ready_) {
@@ -1143,7 +1145,9 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
         return reinterpret_cast<decltype(hp)>(static_cast<uint8_t*>(vs_d1_) + off);
     };
 
-    if (!compute_ple_batch(std::span(toks).first(T), vs_ple_host_, err)) return false;
+    if (window) {
+        if (!prepare_mix_ple(*window, toks, vs_ple_host_, err)) return false;
+    } else if (!compute_ple_batch(toks, vs_ple_host_, err)) return false;
     if (!cfg.disable_ple)
         if (!gpu_status(hipMemcpyAsync(vb_ple_emb_, vs_ple_host_, size_t(T) * H * sizeof(float), hipMemcpyHostToDevice, ps), err)) return false;
     if (!gpu_status(hipMemcpyAsync(vb_toks_, toks.data(), size_t(T) * sizeof(int32_t), hipMemcpyHostToDevice, ps), err)) return false;
@@ -1356,7 +1360,7 @@ bool UkaEngine::verify_tokens_batch(const std::vector<int32_t>& toks, std::vecto
 // EXL3 Speculative Verify (Trellis WMMA projections + dual-GPU MoE exchange)
 // Mirrors verify_tokens_batch semantics exactly: identical greedy argmax,
 // identical GDN/PLE snapshot & replay state, identical KV writes, identical
-// DFlash2 hidden-state taps. No HIP Graphs (host gathers + stream syncs).
+// DFlash2 hidden-state taps. Native device groups defer routing statistics.
 // ============================================================================
 // Debug-only: per-layer |R| checksums to bisect tree-vs-linear verify drift.
 bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::vector<int32_t>& out_preds, std::string& err) {
@@ -1449,6 +1453,7 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
     int32_t*    sh_pos      = static_cast<int32_t*>(ptake(size_t(kMaxVerifyT) * sizeof(int32_t)));
     int32_t*    sh_flags    = static_cast<int32_t*>(ptake(size_t(kMaxVerifyT) * sizeof(int32_t)));
     int32_t*    sh_toks     = static_cast<int32_t*>(ptake(size_t(kMaxVerifyT) * sizeof(int32_t)));
+    int32_t*    sh_counts   = static_cast<int32_t*>(ptake(kExl3TreeMoeCountInts * sizeof(int32_t)));
     __half*     hot16       = e_hh;
     __half*     cold16      = e_hh + size_t(kMaxVerifyT) * H;
 
@@ -1491,39 +1496,33 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
 
     // Counts that produce the same gate/up and down split counts can
     // share weights without changing either projection's reduction order.
-    const bool moe_grouped = !std::getenv("UKA_EXL3_MOE_PERTOKEN");
     std::vector<int32_t> b_head_vec(size_t(n_exp) * 32, -1);
     int32_t* b_head = b_head_vec.data();
     std::vector<int32_t> b_active(max_pairs), b_next(max_pairs),
         b_tok(max_pairs), b_jdx(max_pairs);
-    // Mirrors pick_splits() in exl3_ops.hip (incl. env overrides) so grouped
-    // grids/split buffers match the per-token launches exactly.
-    auto moe_pick = [](int blocks, int cols, int target, const char* env) {
-        int splits = 1;
-        if (blocks < target && cols >= 256) {
-            splits = (target + blocks - 1) / blocks;
-            const int bound = cols / 256;
-            if (splits > bound) splits = bound;
-            if (splits > 32) splits = 32;
-        }
-        if (const char* e = std::getenv(env)) splits = std::atoi(e) < 1 ? 1 : std::atoi(e);
-        return splits;
+    // Router ID rows remain live until the batch wait. This keeps profile
+    // counters exact without forcing a host round trip inside every layer.
+    const size_t route_stride = size_t(T) * k_used;
+    const size_t routes_bytes = size_t(n_layers) * route_stride * sizeof(int32_t);
+    const size_t used = size_t(psp - static_cast<uint8_t*>(pf_shared.host_ptr));
+    const bool room = used <= pf_shared.bytes && routes_bytes <= pf_shared.bytes - used;
+    const bool native_backend = rt_.primary().name.find("native KFD") != std::string::npos;
+    const Exl3TreeRouting routing{
+        .host_observer = expert_aware_ || hybridspec_ || expert_trace_fp_,
+        .helper = rt_.has_helper(),
     };
-    auto moe_splits_gu = [&](int cnt) {
-        return moe_pick((FFN / 128) * cnt * 2, 4096, 640, "UKA_PREP_SPLITS");
-    };
-    auto moe_splits_dn = [&](int cnt) {
-        return moe_pick((H / 128) * cnt, 4096, 160, "UKA_DOWN_SPLITS");
-    };
-
-    int split_class[16]{}, gu_splits[16]{}, down_splits[16]{};
-    for (int c = 1; c <= k_used; ++c) {
-        gu_splits[c] = moe_splits_gu(c);
-        down_splits[c] = moe_splits_dn(c);
-        int rep = 1;
-        while (gu_splits[rep] != gu_splits[c] || down_splits[rep] != down_splits[c]) ++rep;
-        split_class[c] = rep;
-    }
+    // All layers must agree. A host observer or a shrinking HybridSpec
+    // prefix requires the original synchronization at the router boundary.
+    const bool device_groups = native_backend && room && T <= 8 && k_used <= 10 && T * k_used <= n_exp &&
+        rt_.primary_xfer_stream() && ev_tree_build_ && ev_tree_hot_ && (!rt_.has_helper() || ev_tree_cold_) &&
+        std::all_of(layers_.begin(), layers_.end(), [&](const auto& lw) { return routing.on_device(lw); });
+    auto* routes = device_groups ? static_cast<int32_t*>(ptake(routes_bytes)) : nullptr;
+    VerifyGroups experts{
+        *this, T, native_backend,
+        {sh_hot_e, sh_ghot_off, sh_ghot_tok, sh_ghot_grp, sh_ghot_sgu, sh_ghot_sdn, sh_ghot_tpair},
+        {sh_cold_e, sh_gcold_off, sh_gcold_tok, sh_gcold_grp, sh_gcold_sgu, sh_gcold_sdn, sh_gcold_tpair},
+        sh_x_fp16, sh_cold_out, sh_flags, sh_counts};
+    experts.plan();
 
     for (int l = 0; l < n_layers; ++l) {
         const auto& lw = layers_[l];
@@ -1562,26 +1561,23 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
             const int n_kv   = static_cast<int>(cfg.head_count_kv);
             const int hd     = geometry.attention_head_dim();
             const int32_t* dpos = to_d0(sh_pos);
-            if (!exl3_mm(lw.attn_k, e_x, vb_kraw_, T) || !exl3_mm(lw.attn_v, e_x, vb_vraw_, T)) return false;
+            if (device_groups) {
+                if (!project_exl3_verify_pair(lw.attn_k, lw.attn_v, e_x, vb_kraw_, vb_vraw_, e_xr, T, ps, err)) return false;
+            } else if (!exl3_mm(lw.attn_k, e_x, vb_kraw_, T) || !exl3_mm(lw.attn_v, e_x, vb_vraw_, T)) return false;
             if (!exl3_mm(lw.attn_q, e_x, vb_qfull_, T)) return false;
-            // Sequential per-token KV append + attention, exactly like decode.
-            for (int t = 0; t < T; ++t) {
-                const size_t o_kv = size_t(t) * n_kv * hd;
-                const size_t o_q  = size_t(t) * n_head * 2 * hd;
-                const size_t o_p  = size_t(t) * kernels::kQsaDecodeSplits;
-                if (kv_int8_) {
-                    kernels::launch_qsa_k_norm_rope_append_q8(vb_kraw_ + o_kv, vb_vraw_ + o_kv, static_cast<const float*>(lw.attn_k_norm.ptr),
-                                                              k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
-                                                              n_kv, hd, static_cast<int>(cfg.rope_dim),
-                                                              dpos + t, max_seq_, rope, eps, ps);
-                    kernels::launch_qsa_q_norm_rope(vb_qfull_ + o_q, static_cast<const float*>(lw.attn_q_norm.ptr), vb_qfp16_ + size_t(t) * n_head * hd,
-                                                    n_head, hd, static_cast<int>(cfg.rope_dim), dpos + t, rope, eps, ps);
-                    kernels::launch_qsa_decode_attn_gated_q8(vb_qfp16_ + size_t(t) * n_head * hd, vb_qfull_ + o_q,
-                                                               k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
-                                                               vb_qsa_part_o_ + o_p * n_head * hd, vb_qsa_part_m_ + o_p * n_head, vb_qsa_part_l_ + o_p * n_head,
-                                                               vb_attn_ + size_t(t) * n_head * hd,
-                                                               n_head, n_kv, hd, dpos + t, max_seq_, 1.0f / std::sqrt(float(hd)), ps);
-                } else {
+            if (kv_int8_) {
+                kernels::launch_qsa_decode_batch_q8(
+                    vb_kraw_, vb_vraw_, vb_qfull_, static_cast<const float*>(lw.attn_k_norm.ptr),
+                    static_cast<const float*>(lw.attn_q_norm.ptr), vb_qfp16_,
+                    k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
+                    vb_qsa_part_o_, vb_qsa_part_m_, vb_qsa_part_l_, vb_attn_,
+                    T, n_head, n_kv, hd, static_cast<int>(cfg.rope_dim), dpos,
+                    max_seq_, rope, eps, 1.0f / std::sqrt(float(hd)), ps);
+            } else {
+                for (int t = 0; t < T; ++t) {
+                    const size_t o_kv = size_t(t) * n_kv * hd;
+                    const size_t o_q  = size_t(t) * n_head * 2 * hd;
+                    const size_t o_p  = size_t(t) * kernels::kQsaDecodeSplits;
                     kernels::launch_qsa_k_norm_rope_append(vb_kraw_ + o_kv, vb_vraw_ + o_kv, static_cast<const float*>(lw.attn_k_norm.ptr),
                                                            k_cache_[l], v_cache_[l], n_kv, hd, static_cast<int>(cfg.rope_dim),
                                                            dpos + t, max_seq_, rope, eps, ps);
@@ -1667,228 +1663,247 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
         dense_mm(lw.hc_ffn_down, vb_xn_, vb_lo_,      hc_lr,  hc_dim);
         kernels::launch_gr_down_silu_batch(vb_lo_, T, hc_lr, hc, ps);
         dense_mm(lw.hc_ffn_up,   vb_lo_, vb_gate_hc_, hc_dim, hc_lr);
-        kernels::launch_gr_pre_gated_batch(vb_xn_, vb_gate_hc_, vb_mixed_, T, H, hc, ps);
+        if (device_groups) experts.prepare(ps);
+        else kernels::launch_gr_pre_gated_batch(vb_xn_, vb_gate_hc_, vb_mixed_, T, H, hc, ps);
 
-        dense_mm(lw.ffn_gate_inp, vb_mixed_, vb_rlogits_, n_exp, H);
-        kernels::launch_router_top10_batch(vb_rlogits_, v_to_d0(vs_rids_), v_to_d0(vs_rw_),
-                                           T, n_exp, k_used, ps);
+        auto* route_ids = device_groups ? to_d0(routes + size_t(l) * route_stride) : v_to_d0(vs_rids_);
+        if (device_groups && lw.ffn_gate_inp.type == TensorType::F32 && n_exp == 512 && H == 2560 &&
+            vb_router_ctr_ && !std::getenv("UKA_NO_ROUTER16_FUSED")) {
+            kernels::launch_router16_fused(static_cast<const float*>(lw.ffn_gate_inp.ptr),
+                                           vb_mixed_, vb_rlogits_, route_ids, v_to_d0(vs_rw_),
+                                           vb_router_ctr_, T, k_used, ps);
+        } else {
+            dense_mm(lw.ffn_gate_inp, vb_mixed_, vb_rlogits_, n_exp, H);
+            kernels::launch_router_top10_batch(vb_rlogits_, route_ids, v_to_d0(vs_rw_),
+                                               T, n_exp, k_used, ps);
+        }
         // HybridSpec: device-side kept-prefix decision straight off the
         // layer-0 router output — rides the ev_primary_ sync, no extra stall.
         if (hybridspec_ && l == 0)
             kernels::launch_hybridspec_decide(v_to_d0(vs_rids_),
                                               hybridspec_ctl_.decide_params(T, k_used),
                                               v_to_d0(vs_hs_out_), ps);
-        kernels::launch_f32_to_fp16_batch(vb_mixed_, vb_xfp16_, T * H, ps);
-        if (!gpu_status(hipMemcpyAsync(sh_x_fp16, vb_xfp16_, size_t(T) * H * sizeof(__half), hipMemcpyDeviceToHost, ps), err)) return false;
-
-        if (!gpu_status(hipEventRecord(ev_primary_, ps), err)) return false;
-        // Inject + Shared Expert (EXL3) run while the host gathers expert rows below
+        if (device_groups) {
+            if (!experts.build(lw, route_ids, ps, err)) return false;
+        } else {
+            kernels::launch_f32_to_fp16_batch(vb_mixed_, vb_xfp16_, T * H, ps);
+            if (!gpu_status(hipMemcpyAsync(sh_x_fp16, vb_xfp16_, size_t(T) * H * sizeof(__half),
+                                           hipMemcpyDeviceToHost, ps), err)) return false;
+            if (!gpu_status(hipEventRecord(ev_primary_, ps), err)) return false;
+        }
+        // Inject and shared projections do not depend on the routed experts.
         dense_mm(lw.hc_ffn_inject, vb_xn_, vb_inj_, hc, hc_dim);
-        if (!exl3_mm(lw.ffn_gate_shexp, vb_xfp16_, vb_sh_g_, T) || !exl3_mm(lw.ffn_up_shexp, vb_xfp16_, vb_sh_u_, T)) return false;
+        if (device_groups) {
+            if (!project_exl3_verify_pair(lw.ffn_gate_shexp, lw.ffn_up_shexp, vb_xfp16_, vb_sh_g_, vb_sh_u_, e_xr, T, ps, err)) return false;
+        } else if (!exl3_mm(lw.ffn_gate_shexp, vb_xfp16_, vb_sh_g_, T) || !exl3_mm(lw.ffn_up_shexp, vb_xfp16_, vb_sh_u_, T)) return false;
         kernels::launch_swiglu(vb_sh_g_, vb_sh_u_, vb_sh_g_, T * FFN, ps);
         kernels::launch_f32_to_fp16_batch(vb_sh_g_, e_x, T * FFN, ps);
         if (!exl3_mm(lw.ffn_down_shexp, e_x, vb_sh_out_, T)) return false;
         kernels::launch_shared_gate_scale_batch(vb_mixed_, static_cast<const float*>(lw.ffn_gate_inp_shexp.ptr), vb_sh_out_, T, H, ps);
-        if (!gpu_status(hipEventSynchronize(ev_primary_), err)) return false;
+        if (device_groups) {
+            if (!experts.combine(lw, ps, err)) return false;
+        } else {
+            if (!gpu_status(hipEventSynchronize(ev_primary_), err)) return false;
 
-        // HybridSpec router-boundary prune (layer 0 only): shrink the active
-        // prefix to the device-decided valid_rows. Rows >= T become dropped
-        // tail candidates — they behave like never-drafted tokens, so the
-        // kept prefix stays a contiguous 0..T-1 closure and the commit replay
-        // supersedes their layer-0-only state writes.
-        if (hybridspec_ && l == 0) {
-            const int vr = vs_hs_out_[0];
-            if (vr >= 1 && vr < T) T = vr;
-        }
-
-        // Partition each token's Top-10 into Hot (R9700 VRAM) / Cold (8060S UMA)
-        // in router order — identical to run_exl3_experts so the fused MoE
-        // kernels produce bit-identical expert outputs vs single-token decode.
-        int tok_khot[kMaxVerifyT], tok_kcold[kMaxVerifyT];
-        int n_hot_t = 0, n_cold_t = 0;
-        for (int t = 0; t < T; ++t) {
-            int kh = 0, kc = 0;
-            for (int j = 0; j < k_used; ++j) {
-                const int eid = vs_rids_[t * k_used + j];
-                const float w = vs_rw_[t * k_used + j];
-                if (eid < 0 || eid >= n_exp) continue;
-                ++expert_counts_[size_t(l) * n_exp + eid];
-                if (expert_aware_ && t < kMaxVerifyT) ea_node_sets_[t].set(eid);
-                if (hybridspec_ && t < kMaxVerifyT)  hs_row_sets_[t].set(eid);
-                if (lw.hot_slot[eid] >= 0) {
-                    sh_hot_e[t * k_used + kh] = lw.exl3_experts[eid];
-                    sh_hot_w[t * k_used + kh] = w;
-                    ++kh;
-                } else {
-                    sh_cold_e[t * k_used + kc] = lw.exl3_experts[eid];
-                    sh_cold_w[t * k_used + kc] = w;
-                    ++kc;
-                }
+            // HybridSpec router-boundary prune (layer 0 only): shrink the active
+            // prefix to the device-decided valid_rows. Rows >= T become dropped
+            // tail candidates — they behave like never-drafted tokens, so the
+            // kept prefix stays a contiguous 0..T-1 closure and the commit replay
+            // supersedes their layer-0-only state writes.
+            if (hybridspec_ && l == 0) {
+                const int vr = vs_hs_out_[0];
+                if (vr >= 1 && vr < T) T = vr;
             }
-            tok_khot[t] = kh;
-            tok_kcold[t] = kc;
-            if (kh) ++n_hot_t;
-            if (kc) ++n_cold_t;
-        }
-        if (expert_trace_fp_) {
-            std::fprintf(expert_trace_fp_, "verify,%d,%d,%d,%d,%d,%d,%d,", cur_pos_, T, l, n_hot_t, n_cold_t, n_hot_t, n_cold_t);
+
+            // Partition each token's Top-10 into Hot (R9700 VRAM) / Cold (8060S UMA)
+            // in router order — identical to run_exl3_experts so the fused MoE
+            // kernels produce bit-identical expert outputs vs single-token decode.
+            int tok_khot[kMaxVerifyT], tok_kcold[kMaxVerifyT];
+            int n_hot_t = 0, n_cold_t = 0;
             for (int t = 0; t < T; ++t) {
+                int kh = 0, kc = 0;
                 for (int j = 0; j < k_used; ++j) {
                     const int eid = vs_rids_[t * k_used + j];
-                    if (eid >= 0 && eid < n_exp)
-                        std::fprintf(expert_trace_fp_, "%s%d", (t == 0 && j == 0) ? "" : ";", eid);
-                }
-            }
-            std::fputc('\n', expert_trace_fp_);
-        }
-
-        int gh = 0, ph = 0, gc = 0, pc = 0;
-        int gh_smax_gu = 0, gh_smax_dn = 0, gc_smax_gu = 0, gc_smax_dn = 0;
-        if (moe_grouped) {
-            // Bucket every (token, expert) pair by expert, side and split class; each
-            // bucket emits <=32-row groups sharing one trellis decode.
-            int n_act = 0, n_p = 0;
-            for (int t = 0; t < T; ++t) {
-                for (int j = 0; j < k_used; ++j) {
-                    const int eid = vs_rids_[t * k_used + j];
+                    const float w = vs_rw_[t * k_used + j];
                     if (eid < 0 || eid >= n_exp) continue;
-                    const bool hot = lw.hot_slot[eid] >= 0;
-                    const int key = (eid << 5) | (hot ? 16 : 0) |
-                                    split_class[hot ? tok_khot[t] : tok_kcold[t]];
-                    if (b_head[key] < 0) b_active[n_act++] = key;
-                    b_tok[n_p] = t;
-                    b_jdx[n_p] = j;
-                    b_next[n_p] = b_head[key];
-                    b_head[key] = n_p++;
-                }
-            }
-            for (int i = 0; i < T * k_used; ++i) {
-                sh_ghot_tpair[i] = -1;
-                sh_gcold_tpair[i] = -1;
-            }
-            sh_ghot_off[0] = 0;
-            sh_gcold_off[0] = 0;
-            for (int ai = 0; ai < n_act; ++ai) {
-                const int key = b_active[ai];
-                int idx = b_head[key];
-                b_head[key] = -1;
-                const bool hot = (key >> 4) & 1;
-                const int eid = key >> 5;
-                const int cnt = key & 15;
-                const int sgu = gu_splits[cnt];
-                const int sdn = down_splits[cnt];
-                Exl3Expert* ge  = hot ? sh_hot_e       : sh_cold_e;
-                int32_t* goff   = hot ? sh_ghot_off    : sh_gcold_off;
-                int32_t* gtok   = hot ? sh_ghot_tok    : sh_gcold_tok;
-                int32_t* ggrp   = hot ? sh_ghot_grp    : sh_gcold_grp;
-                int32_t* gsgu   = hot ? sh_ghot_sgu    : sh_gcold_sgu;
-                int32_t* gsdn   = hot ? sh_ghot_sdn    : sh_gcold_sdn;
-                int32_t* tpair  = hot ? sh_ghot_tpair  : sh_gcold_tpair;
-                int& G = hot ? gh : gc;
-                int& P = hot ? ph : pc;
-                while (idx >= 0) {
-                    const int g = G++;
-                    ge[g] = lw.exl3_experts[eid];
-                    gsgu[g] = sgu;
-                    gsdn[g] = sdn;
-                    for (int r = 0; r < 32 && idx >= 0; ++r) {
-                        const int t = b_tok[idx];
-                        gtok[P] = t;
-                        ggrp[P] = g;
-                        tpair[t * k_used + b_jdx[idx]] = P++;
-                        idx = b_next[idx];
+                    ++expert_counts_[size_t(l) * n_exp + eid];
+                    if (expert_aware_ && t < kMaxVerifyT) ea_node_sets_[t].set(eid);
+                    if (hybridspec_ && t < kMaxVerifyT)  hs_row_sets_[t].set(eid);
+                    if (lw.hot_slot[eid] >= 0) {
+                        sh_hot_e[t * k_used + kh] = lw.exl3_experts[eid];
+                        sh_hot_w[t * k_used + kh] = w;
+                        ++kh;
+                    } else {
+                        sh_cold_e[t * k_used + kc] = lw.exl3_experts[eid];
+                        sh_cold_w[t * k_used + kc] = w;
+                        ++kc;
                     }
-                    goff[G] = P;
                 }
-                if (hot) {
-                    gh_smax_gu = std::max(gh_smax_gu, sgu);
-                    gh_smax_dn = std::max(gh_smax_dn, sdn);
-                } else {
-                    gc_smax_gu = std::max(gc_smax_gu, sgu);
-                    gc_smax_dn = std::max(gc_smax_dn, sdn);
+                tok_khot[t] = kh;
+                tok_kcold[t] = kc;
+                if (kh) ++n_hot_t;
+                if (kc) ++n_cold_t;
+            }
+            if (expert_trace_fp_) {
+                std::fprintf(expert_trace_fp_, "verify,%d,%d,%d,%d,%d,%d,%d,", cur_pos_, T, l, n_hot_t, n_cold_t, n_hot_t, n_cold_t);
+                for (int t = 0; t < T; ++t) {
+                    for (int j = 0; j < k_used; ++j) {
+                        const int eid = vs_rids_[t * k_used + j];
+                        if (eid >= 0 && eid < n_exp)
+                            std::fprintf(expert_trace_fp_, "%s%d", (t == 0 && j == 0) ? "" : ";", eid);
+                    }
+                }
+                std::fputc('\n', expert_trace_fp_);
+            }
+
+            int gh = 0, ph = 0, gc = 0, pc = 0;
+            int gh_smax_gu = 0, gh_smax_dn = 0, gc_smax_gu = 0, gc_smax_dn = 0;
+            if (routing.grouped) {
+                // Bucket every (token, expert) pair by expert, side and split class; each
+                // bucket emits <=32-row groups sharing one trellis decode.
+                int n_act = 0, n_p = 0;
+                for (int t = 0; t < T; ++t) {
+                    for (int j = 0; j < k_used; ++j) {
+                        const int eid = vs_rids_[t * k_used + j];
+                        if (eid < 0 || eid >= n_exp) continue;
+                        const bool hot = lw.hot_slot[eid] >= 0;
+                        const int key = (eid << 5) | (hot ? 16 : 0) |
+                                        experts.splits.split_class[hot ? tok_khot[t] : tok_kcold[t]];
+                        if (b_head[key] < 0) b_active[n_act++] = key;
+                        b_tok[n_p] = t;
+                        b_jdx[n_p] = j;
+                        b_next[n_p] = b_head[key];
+                        b_head[key] = n_p++;
+                    }
+                }
+                for (int i = 0; i < T * k_used; ++i) {
+                    sh_ghot_tpair[i] = -1;
+                    sh_gcold_tpair[i] = -1;
+                }
+                sh_ghot_off[0] = 0;
+                sh_gcold_off[0] = 0;
+                for (int ai = 0; ai < n_act; ++ai) {
+                    const int key = b_active[ai];
+                    int idx = b_head[key];
+                    b_head[key] = -1;
+                    const bool hot = (key >> 4) & 1;
+                    const int eid = key >> 5;
+                    const int cnt = key & 15;
+                    const int sgu = experts.splits.gu[cnt];
+                    const int sdn = experts.splits.down[cnt];
+                    Exl3Expert* ge  = hot ? sh_hot_e       : sh_cold_e;
+                    int32_t* goff   = hot ? sh_ghot_off    : sh_gcold_off;
+                    int32_t* gtok   = hot ? sh_ghot_tok    : sh_gcold_tok;
+                    int32_t* ggrp   = hot ? sh_ghot_grp    : sh_gcold_grp;
+                    int32_t* gsgu   = hot ? sh_ghot_sgu    : sh_gcold_sgu;
+                    int32_t* gsdn   = hot ? sh_ghot_sdn    : sh_gcold_sdn;
+                    int32_t* tpair  = hot ? sh_ghot_tpair  : sh_gcold_tpair;
+                    int& G = hot ? gh : gc;
+                    int& P = hot ? ph : pc;
+                    while (idx >= 0) {
+                        const int g = G++;
+                        ge[g] = lw.exl3_experts[eid];
+                        gsgu[g] = sgu;
+                        gsdn[g] = sdn;
+                        for (int r = 0; r < 32 && idx >= 0; ++r) {
+                            const int t = b_tok[idx];
+                            gtok[P] = t;
+                            ggrp[P] = g;
+                            tpair[t * k_used + b_jdx[idx]] = P++;
+                            idx = b_next[idx];
+                        }
+                        goff[G] = P;
+                    }
+                    if (hot) {
+                        gh_smax_gu = std::max(gh_smax_gu, sgu);
+                        gh_smax_dn = std::max(gh_smax_dn, sdn);
+                    } else {
+                        gc_smax_gu = std::max(gc_smax_gu, sgu);
+                        gc_smax_dn = std::max(gc_smax_dn, sdn);
+                    }
                 }
             }
-        }
 
-        // 8060S Cold Experts first (overlaps the R9700 shared-expert tail above)
-        if (n_cold_t > 0) {
-            if (!rt_.has_helper()) { err = "EXL3 cold experts require the 8060S helper"; return false; }
-            hipSetDevice(rt_.helper().id);
-            if (moe_grouped) {
-                auto cscratch = reinterpret_cast<_Float16*>(vc_inter_);
-                hipError_t st = launch_exl3_moe_grouped_gate_up_swiglu(
-                    to_d1(sh_cold_e), to_d1(sh_gcold_off), to_d1(sh_gcold_tok),
-                    to_d1(sh_gcold_grp), to_d1(sh_gcold_sgu), gc, pc, gc_smax_gu,
-                    FFN, reinterpret_cast<const _Float16*>(to_d1(sh_x_fp16)),
-                    cscratch, hs, T, exl3_low_rates_only_, nullptr, nullptr, 0, exl3_mixed_format_);
-                if (st == hipSuccess)
-                    st = launch_exl3_moe_grouped_down_weighted(
-                        to_d1(sh_cold_e), to_d1(sh_gcold_off), to_d1(sh_gcold_grp),
-                        to_d1(sh_gcold_sdn), gc, pc, gc_smax_dn, H, cscratch,
-                        to_d1(sh_gcold_tpair), v_to_d1(vs_rw_), T, k_used,
-                        to_d1(sh_cold_out), hs, exl3_low_rates_only_, nullptr, 0, exl3_mixed_format_);
-                if (!gpu_status(st, err)) { hipSetDevice(rt_.primary().id); return false; }
-            } else {
-                auto cscratch = reinterpret_cast<_Float16*>(h8060_inter_);
-                for (int t = 0; t < T; ++t) {
-                    if (!tok_kcold[t]) continue;
-                    hipError_t st = launch_exl3_moe_gate_up_swiglu(
-                        to_d1(sh_cold_e + t * k_used), tok_kcold[t], FFN,
-                        reinterpret_cast<const _Float16*>(to_d1(sh_x_fp16) + size_t(t) * H), cscratch, hs, exl3_low_rates_only_, exl3_mixed_format_);
+            // 8060S Cold Experts first (overlaps the R9700 shared-expert tail above)
+            if (n_cold_t > 0) {
+                if (!rt_.has_helper()) { err = "EXL3 cold experts require the 8060S helper"; return false; }
+                hipSetDevice(rt_.helper().id);
+                if (routing.grouped) {
+                    auto cscratch = reinterpret_cast<_Float16*>(vc_inter_);
+                    hipError_t st = launch_exl3_moe_grouped_gate_up_swiglu(
+                        to_d1(sh_cold_e), to_d1(sh_gcold_off), to_d1(sh_gcold_tok),
+                        to_d1(sh_gcold_grp), to_d1(sh_gcold_sgu), gc, pc, gc_smax_gu,
+                        FFN, reinterpret_cast<const _Float16*>(to_d1(sh_x_fp16)),
+                        cscratch, hs, T, exl3_low_rates_only_, nullptr, nullptr, 0, exl3_mixed_format_);
                     if (st == hipSuccess)
-                        st = launch_exl3_moe_down_weighted(
-                            to_d1(sh_cold_e + t * k_used), tok_kcold[t], H, cscratch,
-                            to_d1(sh_cold_w + t * k_used), to_d1(sh_cold_out) + size_t(t) * H, hs, exl3_low_rates_only_, exl3_mixed_format_);
+                        st = launch_exl3_moe_grouped_down_weighted(
+                            to_d1(sh_cold_e), to_d1(sh_gcold_off), to_d1(sh_gcold_grp),
+                            to_d1(sh_gcold_sdn), gc, pc, gc_smax_dn, H, cscratch,
+                            to_d1(sh_gcold_tpair), v_to_d1(vs_rw_), T, k_used,
+                            to_d1(sh_cold_out), hs, exl3_low_rates_only_, nullptr, 0, exl3_mixed_format_);
                     if (!gpu_status(st, err)) { hipSetDevice(rt_.primary().id); return false; }
+                } else {
+                    auto cscratch = reinterpret_cast<_Float16*>(h8060_inter_);
+                    for (int t = 0; t < T; ++t) {
+                        if (!tok_kcold[t]) continue;
+                        hipError_t st = launch_exl3_moe_gate_up_swiglu(
+                            to_d1(sh_cold_e + t * k_used), tok_kcold[t], FFN,
+                            reinterpret_cast<const _Float16*>(to_d1(sh_x_fp16) + size_t(t) * H), cscratch, hs, exl3_low_rates_only_, exl3_mixed_format_);
+                        if (st == hipSuccess)
+                            st = launch_exl3_moe_down_weighted(
+                                to_d1(sh_cold_e + t * k_used), tok_kcold[t], H, cscratch,
+                                to_d1(sh_cold_w + t * k_used), to_d1(sh_cold_out) + size_t(t) * H, hs, exl3_low_rates_only_, exl3_mixed_format_);
+                        if (!gpu_status(st, err)) { hipSetDevice(rt_.primary().id); return false; }
+                    }
                 }
+                hipSetDevice(rt_.primary().id);
             }
-            hipSetDevice(rt_.primary().id);
-        }
 
-        // R9700 Hot Experts (grouped fused kernels — one launch per stage)
-        if (n_hot_t > 0) {
-            if (moe_grouped) {
-                auto hscratch = reinterpret_cast<_Float16*>(vb_hot_inter_);
-                hipError_t st = launch_exl3_moe_grouped_gate_up_swiglu(
-                    to_d0(sh_hot_e), to_d0(sh_ghot_off), to_d0(sh_ghot_tok),
-                    to_d0(sh_ghot_grp), to_d0(sh_ghot_sgu), gh, ph, gh_smax_gu,
-                    FFN, reinterpret_cast<const _Float16*>(vb_xfp16_),
-                    hscratch, ps, T, exl3_low_rates_only_, nullptr, nullptr, 0, exl3_mixed_format_);
-                if (st == hipSuccess)
-                    st = launch_exl3_moe_grouped_down_weighted(
-                        to_d0(sh_hot_e), to_d0(sh_ghot_off), to_d0(sh_ghot_grp),
-                        to_d0(sh_ghot_sdn), gh, ph, gh_smax_dn, H, hscratch,
-                        to_d0(sh_ghot_tpair), v_to_d0(vs_rw_), T, k_used,
-                        vb_hot_out_, ps, exl3_low_rates_only_, nullptr, 0, exl3_mixed_format_);
-                if (!gpu_status(st, err)) return false;
-            } else {
-                auto hscratch = reinterpret_cast<_Float16*>(d_hot_inter_);
-                for (int t = 0; t < T; ++t) {
-                    if (!tok_khot[t]) continue;
-                    hipError_t st = launch_exl3_moe_gate_up_swiglu(
-                        to_d0(sh_hot_e + t * k_used), tok_khot[t], FFN,
-                        reinterpret_cast<const _Float16*>(vb_xfp16_ + size_t(t) * H), hscratch, ps, exl3_low_rates_only_, exl3_mixed_format_);
+            // R9700 Hot Experts (grouped fused kernels — one launch per stage)
+            if (n_hot_t > 0) {
+                if (routing.grouped) {
+                    auto hscratch = reinterpret_cast<_Float16*>(vb_hot_inter_);
+                    hipError_t st = launch_exl3_moe_grouped_gate_up_swiglu(
+                        to_d0(sh_hot_e), to_d0(sh_ghot_off), to_d0(sh_ghot_tok),
+                        to_d0(sh_ghot_grp), to_d0(sh_ghot_sgu), gh, ph, gh_smax_gu,
+                        FFN, reinterpret_cast<const _Float16*>(vb_xfp16_),
+                        hscratch, ps, T, exl3_low_rates_only_, nullptr, nullptr, 0, exl3_mixed_format_);
                     if (st == hipSuccess)
-                        st = launch_exl3_moe_down_weighted(
-                            to_d0(sh_hot_e + t * k_used), tok_khot[t], H, hscratch,
-                            to_d0(sh_hot_w + t * k_used), vb_hot_out_ + size_t(t) * H, ps, exl3_low_rates_only_, exl3_mixed_format_);
+                        st = launch_exl3_moe_grouped_down_weighted(
+                            to_d0(sh_hot_e), to_d0(sh_ghot_off), to_d0(sh_ghot_grp),
+                            to_d0(sh_ghot_sdn), gh, ph, gh_smax_dn, H, hscratch,
+                            to_d0(sh_ghot_tpair), v_to_d0(vs_rw_), T, k_used,
+                            vb_hot_out_, ps, exl3_low_rates_only_, nullptr, 0, exl3_mixed_format_);
                     if (!gpu_status(st, err)) return false;
+                } else {
+                    auto hscratch = reinterpret_cast<_Float16*>(d_hot_inter_);
+                    for (int t = 0; t < T; ++t) {
+                        if (!tok_khot[t]) continue;
+                        hipError_t st = launch_exl3_moe_gate_up_swiglu(
+                            to_d0(sh_hot_e + t * k_used), tok_khot[t], FFN,
+                            reinterpret_cast<const _Float16*>(vb_xfp16_ + size_t(t) * H), hscratch, ps, exl3_low_rates_only_, exl3_mixed_format_);
+                        if (st == hipSuccess)
+                            st = launch_exl3_moe_down_weighted(
+                                to_d0(sh_hot_e + t * k_used), tok_khot[t], H, hscratch,
+                                to_d0(sh_hot_w + t * k_used), vb_hot_out_ + size_t(t) * H, ps, exl3_low_rates_only_, exl3_mixed_format_);
+                        if (!gpu_status(st, err)) return false;
+                    }
                 }
             }
+
+            if (n_cold_t > 0 && !gpu_status(hipStreamSynchronize(hs), err)) return false;
+
+            // fp16-convert both expert sums and fold them into the HC residual exactly
+            // like decode's launch_moe_combine_and_gr_write (per token row).
+            if (n_hot_t > 0)
+                kernels::launch_f32_to_fp16_batch(vb_hot_out_, hot16, T * H, ps);
+            if (n_cold_t > 0)
+                kernels::launch_f32_to_fp16_batch(to_d0(sh_cold_out), cold16, T * H, ps);
+            for (int t = 0; t < T; ++t)
+                sh_flags[t] = (tok_khot[t] > 0 ? 1 : 0) | (tok_kcold[t] > 0 ? 2 : 0);
+            kernels::launch_moe_combine_and_gr_write_batch(vb_sh_out_, hot16, cold16,
+                                                           to_d0(sh_flags), vb_inj_, vb_R_, T, H, hc, ps);
         }
-
-        if (n_cold_t > 0 && !gpu_status(hipStreamSynchronize(hs), err)) return false;
-
-        // fp16-convert both expert sums and fold them into the HC residual exactly
-        // like decode's launch_moe_combine_and_gr_write (per token row).
-        if (n_hot_t > 0)
-            kernels::launch_f32_to_fp16_batch(vb_hot_out_, hot16, T * H, ps);
-        if (n_cold_t > 0)
-            kernels::launch_f32_to_fp16_batch(to_d0(sh_cold_out), cold16, T * H, ps);
-        for (int t = 0; t < T; ++t)
-            sh_flags[t] = (tok_khot[t] > 0 ? 1 : 0) | (tok_kcold[t] > 0 ? 2 : 0);
-        kernels::launch_moe_combine_and_gr_write_batch(vb_sh_out_, hot16, cold16,
-                                                       to_d0(sh_flags), vb_inj_, vb_R_, T, H, hc, ps);
         if (!gpu_status(dbg_dump_r("lin", l, "ffn", vb_R_, T, hc_dim, ps), err)) return false;
         if (dflash2_.is_loaded() ||
             (dfly2_ckpt_.loaded && dfly2_ckpt_.cfg.has_tap_fusion)) {
@@ -1910,6 +1925,12 @@ bool UkaEngine::verify_tokens_batch_exl3(const std::vector<int32_t>& toks, std::
     if (!record_verify_head(e_x, e_xr, T, H, v_to_d0(vs_preds_), ps, err)) return false;
     if (!gpu_status(wait_verify_batch(ps, ev_primary_, false), err)) return false;
 
+    if (device_groups) {
+        for (int l = 0; l < n_layers; ++l) {
+            tally_verify_routes(std::span(expert_counts_).subspan(size_t(l) * n_exp, n_exp),
+                                {routes + size_t(l) * route_stride, route_stride});
+        }
+    }
     out_preds.resize(T);
     for (int t = 0; t < T; ++t) out_preds[t] = vs_preds_[t];
     if (expert_aware_) expert_refresh_step_union(T);

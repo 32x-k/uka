@@ -56,4 +56,22 @@ inline constexpr bool prefill_cascade_shape_safe(int T, int chunks) {
     return false;
 }
 
+// Whole first prompt, in the dense QSA range. Shorter prompts already use
+// one batch. Keep the two-way pipeline for larger chunks and continuations.
+inline constexpr bool prefill_join_shape(int rows, int total, int pos0, int index_budget) {
+    return rows >= 64 && rows <= 128 && rows == total && pos0 == 0 && rows <= index_budget;
+}
+
+// The WY scan, four-token indexer pooling and masked attention all depend
+// on the original call boundaries, even when projections and FFNs are joined.
+template <class F>
+inline void prefill_attention_parts(int rows, bool joined, F&& issue) {
+    if (joined) {
+        issue(0, rows / 2);
+        issue(rows / 2, rows - rows / 2);
+    } else {
+        issue(0, rows);
+    }
+}
+
 } // namespace uka

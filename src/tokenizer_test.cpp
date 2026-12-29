@@ -514,6 +514,10 @@ int main(int argc, char** argv) {
         expect_same(tokenizer, legacy, s, (seed & 1) != 0, "deterministic fuzz");
     }
 
+    std::string pairs;
+    for (int i = 0; i < 18; ++i) pairs += all_bytes(i % 2 != 0);
+    expect_same(tokenizer, legacy, pairs, false, "cached initial byte-pair ranks");
+
     size_t exhaustive_count = 0;
     std::string current;
     for (int len = 1; len <= 12; ++len) {

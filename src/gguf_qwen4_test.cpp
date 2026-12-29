@@ -242,6 +242,13 @@ int test_split_gguf() {
     const uka::GgufTensor* ple = model.find("per_layer_token_embd.weight");
     CHECK(ple && ple->shard_idx == 1);
     const auto& shard = model.shards()[ple->shard_idx];
+    // Cache warmup never replaces foreground reads, including a cancelled
+    // scan, a missing file, and a last chunk extending beyond EOF.
+    std::stop_source cancelled;
+    CHECK(cancelled.request_stop());
+    uka::prefetch_range(cancelled.get_token(), s2.string(), 0, shard.size);
+    uka::prefetch_checkpoint_file({}, s2.string() + ".missing");
+    uka::prefetch_range({}, s2.string(), shard.size - 1, shard.size + 1);
     std::vector<uint8_t> table(ple->nbytes, 0x5a);
     CHECK(uka::DirectReader::read_buffered(shard.fd, table.data(), ple->data_offset, table.size()));
     CHECK(std::memcmp(ple->ptr, table.data(), table.size()) == 0);

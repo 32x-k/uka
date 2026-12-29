@@ -209,6 +209,13 @@ __device__ __forceinline__ void exl3_matvec_range(
       code[c] = v.x;
       code[c + 1] = v.y;
     }
+    if constexpr (M > 8) {
+      // Materialize the same float conversions once per tile. This lets
+      // adjacent rows share the converted operands in dual FP32 FMACs.
+#pragma unroll
+      for (int c = 0; c < 16; c++)
+        asm("" : "+v"(code[c]));
+    }
     const float *p = x;
 #pragma unroll
     for (int m = 0; m < M; m++, p += mstride) {
@@ -218,6 +225,12 @@ __device__ __forceinline__ void exl3_matvec_range(
         // Preserve the pointer bits but issue the last five via VMEM.
         if (m >= 3)
           asm("" : "+v"(q));
+      }
+      if constexpr (M > 8 || (M == 8 && RATE == 8)) {
+        // Each row uses a 16-SGPR activation load. Allow at most four
+        // of these rows in one scheduling region, retaining K order.
+        if (m && m % 4 == 0)
+          __builtin_amdgcn_sched_barrier(0);
       }
       float s = acc[m];
 #pragma unroll
@@ -262,7 +275,8 @@ __global__ void exl3_matvec(const uint32_t *__restrict__ tiles, int rows,
   int lane = threadIdx.x & 31;
   int row = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * 32 + lane;
   int per = (cols / 16 + splits - 1) / splits;
-  exl3_matvec_body<M, RATE>(tiles, rows, cols, xh, out, per, row, blockIdx.y);
+  exl3_matvec_body<M, RATE, M == 8 && RATE == 12>(
+      tiles, rows, cols, xh, out, per, row, blockIdx.y);
 }
 
 // Sum the splits, Hadamard each 128-wide block and scale by svh * 1/sqrt(128).
@@ -330,7 +344,7 @@ __global__ void exl3_matvec_batch(const Exl3Job *__restrict__ jobs) {
     return;
   int lane = threadIdx.x & 31;
   int row = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * 32 + lane;
-  constexpr bool packed = M <= 4 || (M == 8 && (RATE == 6 || RATE == 7));
+  constexpr bool packed = M != 8 || RATE != 8;
   exl3_matvec_body<M, RATE, packed>(j.trellis, j.rows, j.cols, j.xh, j.raw,
                                     j.per, row, blockIdx.y);
 }
@@ -1300,6 +1314,80 @@ __device__ __forceinline__ void int8w32_dot(
 #pragma unroll
   for (int m = 0; m < M; m++)
     acc[m] = sum32(acc[m]);
+}
+
+// Each lane contributes one FP64 sum of squared FP32 components.
+// Match the adjacent-pair tree of rms_norm with five intra-wave steps
+// and three more over the eight wave sums. Always called by 256 lanes.
+__device__ __forceinline__ float rms_inverse_256(double acc) {
+  int t = threadIdx.x;
+  __shared__ double sum[8];
+  __shared__ float inv;
+#pragma unroll
+  for (int s = 1; s < 32; s *= 2)
+    acc += __shfl_down(acc, s, 32);
+  if (!(t % 32))
+    sum[t / 32] = acc;
+  __syncthreads();
+  if (t < 32) {
+    acc = t < 8 ? sum[t] : 0;
+#pragma unroll
+    for (int s = 1; s < 8; s *= 2)
+      acc += __shfl_down(acc, s, 32);
+    if (!t)
+      inv = float(1.0 / sqrt(acc / D + 1e-5f));
+  }
+  __syncthreads();
+  return inv;
+}
+
+// In-place RMS norm of one row per block.
+__global__ __launch_bounds__(256) void rms_norm(float *__restrict__ x,
+                                               const float *__restrict__ gain,
+                                               int dim) {
+  float *p = x + size_t(blockIdx.x) * dim;
+  double acc = 0;
+  for (int i = threadIdx.x; i < dim; i += blockDim.x)
+    acc += double(p[i] * p[i]);
+  __shared__ double sd[256];
+  __shared__ float sinv;
+  sd[threadIdx.x] = acc;
+  __syncthreads();
+  for (int step = 1; step < 256; step *= 2) {
+    if (!(threadIdx.x & (2 * step - 1)))
+      sd[threadIdx.x] += sd[threadIdx.x + step];
+    __syncthreads();
+  }
+  if (!threadIdx.x)
+    sinv = float(1.0 / sqrt(sd[0] / dim + 1e-5f));
+  __syncthreads();
+  const float inv = sinv;
+  for (int i = threadIdx.x; i < dim; i += blockDim.x)
+    p[i] = p[i] * inv * gain[i];
+}
+
+// Read directly from the draft carry or projection. Use the same
+// reduction as rms_norm. Source and destination must be disjoint.
+__global__ __launch_bounds__(256) void rms_from(const float *__restrict__ src,
+                                                const float *__restrict__ gain,
+                                                float *__restrict__ dst) {
+  const int t = threadIdx.x;
+  src += size_t(blockIdx.x) * D;
+  dst += size_t(blockIdx.x) * D;
+  float value[D / 256];
+  double acc = 0;
+#pragma unroll
+  for (int i = 0; i < D / 256; ++i) {
+    float x = src[i * 256 + t];
+    value[i] = x;
+    acc += double(x * x);
+  }
+  const float inv = rms_inverse_256(acc);
+#pragma unroll
+  for (int i = 0; i < D / 256; i++) {
+    int c = i * 256 + t;
+    dst[c] = value[i] * inv * gain[c];
+  }
 }
 
 // y[M][rows] = x[M][cols] * dequant(q)^T, one warp per row.

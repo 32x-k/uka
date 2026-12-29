@@ -6,6 +6,8 @@
 #include "../sha256.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <fcntl.h>
@@ -13,6 +15,7 @@
 #include <ranges>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <thread>
 #include <tuple>
 #include <unistd.h>
 #include <unordered_map>
@@ -100,6 +103,48 @@ T record_at(Bytes raw, size_t index = 0) {
 
 bool all_zero(const auto& range) {
     return std::ranges::all_of(range, [](auto v) { return v == 0; });
+}
+
+// A MAD1 directory can have thousands of small alignment gaps spread
+// across a multi-GiB file. Check independent mapped ranges concurrently,
+// then report the first bad gap in directory order.
+struct Padding {
+    Bytes bytes;
+    size_t entry;
+};
+
+void validate_padding(const std::vector<Padding>& gaps, const std::vector<MixEntry>& entries) {
+    if (gaps.empty()) return;
+    constexpr size_t workers = 8;
+    std::atomic<size_t> next{0};
+    std::array<size_t, workers> failures;
+    failures.fill(gaps.size());
+    auto check = [&](size_t worker) {
+        for (;;) {
+            const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+            if (i >= gaps.size()) return;
+            if (!all_zero(gaps[i].bytes)) {
+                failures[worker] = i;
+                return;
+            }
+        }
+    };
+    if (gaps.size() >= 512) {
+        std::jthread threads[workers - 1];
+        for (size_t i = 1; i < workers; ++i) {
+            try {
+                threads[i - 1] = std::jthread(check, i);
+            } catch (const std::system_error&) {
+                break;
+            }
+        }
+        check(0);
+    } else {
+        check(0);
+    }
+    const size_t bad = std::ranges::min(failures);
+    if (bad != gaps.size())
+        throw MixError(std::string(entries[gaps[bad].entry].name) + ": non-zero padding or overlapping spans");
 }
 
 bool valid_utf8(std::string_view text) {
@@ -375,6 +420,7 @@ void MixReader::Impl::parse_encodings() {
 void MixReader::Impl::parse_directory(bool strict) {
     const auto raw = section(header.dir, sizeof(MixDirEntry));
     size_t next_plane = 0, enc_seen = 0, cur = header.data.offset;
+    std::vector<Padding> gaps;
     int32_t previous_layer = -2;
     for (size_t i = 0; i < header.dir.count; ++i) {
         const auto d = record_at<MixDirEntry>(raw, i);
@@ -406,8 +452,11 @@ void MixReader::Impl::parse_directory(bool strict) {
                     d.n_planes <= header.plane.count - next_plane, "invalid directory plane range");
             const size_t want = align_up(cur, d.layer != previous_layer ? align_layer : align_plane);
             require(d.offset == want && want <= file.size(), "noncanonical entry offset");
-            gap(cur, want);
-            cur = want;
+            auto pad_to = [&](size_t aligned) {
+                if (cur != aligned) gaps.push_back({span(cur, aligned - cur), i});
+                cur = aligned;
+            };
+            pad_to(want);
             previous_layer = d.layer;
             for (size_t j = 0; j < d.n_planes; ++j) {
                 const auto p = plane(next_plane++);
@@ -420,6 +469,7 @@ void MixReader::Impl::parse_directory(bool strict) {
                 const size_t bits = product(cols, dtype_bits(static_cast<DType>(desc.dtype)));
                 const size_t stride = detail::ceil_div(bits, 8);
                 require(p.bytes == product(rows, stride), "incorrect plane byte size");
+                pad_to(align_up(cur, align_plane));
                 cur = place(cur, p.offset, p.bytes, 1, align_plane, file.size());
                 if (bits % 8) {
                     const auto bytes = span(p.offset, p.bytes);
@@ -440,6 +490,7 @@ void MixReader::Impl::parse_directory(bool strict) {
     }
     require(next_plane == header.plane.count && enc_seen == encodings.size(), "unreferenced planes or encodings");
     require(!header.dir.count || cur == file.size(), "trailing bytes after final plane");
+    validate_padding(gaps, entries);
 }
 
 void MixReader::Impl::parse_vocab() {

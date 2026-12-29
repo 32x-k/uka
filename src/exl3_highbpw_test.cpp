@@ -163,8 +163,10 @@ void check_checkpoint(const std::filesystem::path &dir, bool gpu) {
     svh[i] = i % 2 ? -0.5f : 0.5f;
   }
   constexpr uint32_t multiplier = 0x83dcd12du;
+  size_t head_at = 0;
   for (size_t mi = 0; mi < matrices.size(); ++mi) {
     const auto &[name, rate] = matrices[mi];
+    if (name == "lm_head") head_at = payload.size();
     auto &tile_words = words.emplace_back(64 * rate * 4);
     for (auto &word : tile_words) word = rng();
     tensor(name + ".trellis", name == "lm_head" ? "U16" : "I16",
@@ -175,6 +177,8 @@ void check_checkpoint(const std::filesystem::path &dir, bool gpu) {
     tensor(name + (mi % 3 == 1 ? ".mcg" : ".mul1"), "U32", "[]", &multiplier,
            sizeof(multiplier));
   }
+  const size_t head_end = payload.size();
+  tensor("vision.extra", "U32", "[]", &multiplier, sizeof(multiplier));
   header += '}';
   std::ofstream(dir / "quantization_config.json")
       << R"({"version":"1.6.1","codebook":"mul1","bits":4.05,"head_bits":8,"out_scales":"always"})";
@@ -189,7 +193,15 @@ void check_checkpoint(const std::filesystem::path &dir, bool gpu) {
   }
   Exl3Checkpoint checkpoint;
   std::string error;
+  check(checkpoint.language_ranges().empty(), "no readahead before open");
   check(checkpoint.open(dir.string(), error), "open synthetic checkpoint");
+  check(checkpoint.language_ranges([](const std::string &) { return false; }).empty(),
+        "warm files need no read-ahead");
+  const auto ranges = checkpoint.language_ranges();
+  check(ranges.size() == 1 && ranges[0].path == (dir / "weights.safetensors").string() &&
+        ranges[0].first == 8 + header.size() + head_at &&
+        ranges[0].end == 8 + header.size() + head_end,
+        "mixed shard readahead covers just the language head");
   check(std::abs(checkpoint.nominal_bpw() - 4.05) < 1e-9,
         "quantization config exposes nominal 4.05 bpw");
   check(!checkpoint.quant_identity().empty() &&

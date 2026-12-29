@@ -1,8 +1,10 @@
 #pragma once
 #include "native.hpp"
 #include "uka/reasoning.hpp"
+#include "uka/piece_cache.hpp"
 #include <fstream>
 #include <memory>
+#include <queue>
 #include <unordered_map>
 #define PCRE2_CODE_UNIT_WIDTH 8
 #include <pcre2.h>
@@ -35,11 +37,59 @@ class Tekken {
   std::unordered_map<std::string, int> ranks;
   std::unique_ptr<pcre2_code, decltype(&pcre2_code_free)> pattern{
       nullptr, pcre2_code_free};
+  // Only the two neighbors of a merge can change rank. Track intervals
+  // in the original bytes so that equal ranks always prefer the leftmost
+  // pair, just like the short-piece scan below.
+  void long_piece(const std::string &s, std::vector<int> &ids) const {
+    struct Part {
+      size_t prev, next;
+    };
+    struct Pair {
+      int rank;
+      size_t start, mid, end;
+      bool operator<(const Pair &b) const {
+        return rank != b.rank ? rank > b.rank : start > b.start;
+      }
+    };
+    std::vector<Part> parts(s.size());
+    std::priority_queue<Pair> queue;
+    auto offer = [&](size_t start) {
+      const auto mid = parts[start].next;
+      if (mid == s.size())
+        return;
+      const auto end = parts[mid].next;
+      if (auto it = ranks.find(s.substr(start, end - start)); it != ranks.end())
+        queue.push({it->second, start, mid, end});
+    };
+    for (size_t i = 0; i < s.size(); ++i)
+      parts[i] = {i ? i - 1 : s.size(), i + 1};
+    for (size_t i = 0; i < s.size(); ++i)
+      offer(i);
+    while (!queue.empty()) {
+      auto [rank, start, mid, end] = queue.top();
+      queue.pop();
+      // A removed start points to itself. Live intervals only grow.
+      if (parts[start].next != mid || parts[mid].next != end)
+        continue;
+      parts[mid].next = mid;
+      parts[start].next = end;
+      if (end < s.size())
+        parts[end].prev = start;
+      if (start)
+        offer(parts[start].prev);
+      offer(start);
+    }
+    for (size_t i = 0; i < s.size(); i = parts[i].next)
+      ids.push_back(ranks.at(s.substr(i, parts[i].next - i)));
+  }
+
   void piece(const std::string &s, std::vector<int> &ids) const {
     if (auto it = ranks.find(s); it != ranks.end()) {
       ids.push_back(it->second);
       return;
     }
+    if (s.size() >= 32)
+      return long_piece(s, ids);
     std::vector<std::string> parts;
     for (char c : s)
       parts.emplace_back(1, c);
@@ -115,6 +165,7 @@ public:
         pcre2_match_data_free);
     require(bool(data));
     std::vector<int> ids;
+    uka::detail::PieceCache cache(s.size());
     // The first match validates the entire immutable UTF-8 subject.
     for (size_t i = 0; i < s.size();) {
       require(pcre2_match(pattern.get(), (PCRE2_SPTR)s.data(), s.size(), i,
@@ -122,7 +173,8 @@ public:
                           data.get(), nullptr) > 0);
       auto end = pcre2_get_ovector_pointer(data.get())[1];
       require(end > i);
-      piece(s.substr(i, end - i), ids);
+      auto bytes = std::string_view(s).substr(i, end - i);
+      cache.append(bytes, ids, [&] { piece(std::string(bytes), ids); });
       i = end;
     }
     return ids;

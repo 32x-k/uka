@@ -1,10 +1,15 @@
 #include "uka/direct_reader.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <filesystem>
+#include <memory>
+#include <new>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <thread>
@@ -26,6 +31,69 @@ bool DirectReader::read_buffered(int fd, void* dst, uint64_t off, size_t n) {
         n -= size_t(r);
     }
     return true;
+}
+
+// A full mincore walk of multi-GiB files can block the foreground's
+// mappings. Sampling only selects optional read-ahead, never source bytes.
+bool cold_checkpoint_file(const std::string& path) {
+    std::unique_ptr<FILE, int (*)(FILE*)> file(std::fopen(path.c_str(), "rbe"), &std::fclose);
+    const long page = sysconf(_SC_PAGESIZE);
+    struct stat info{};
+    if (!file || page <= 0 || fstat(fileno(file.get()), &info) || info.st_size <= 0) return false;
+    const size_t size = info.st_size;
+    auto* map = static_cast<char*>(mmap(nullptr, size, PROT_NONE, MAP_PRIVATE, fileno(file.get()), 0));
+    if (map == MAP_FAILED) return false;
+    constexpr size_t samples = 9;
+    unsigned char vec[32];
+    const size_t pages = (size - 1) / page + 1;
+    const size_t width = std::min(pages, sizeof(vec));
+    const size_t n = std::min(samples, pages / width);
+    size_t resident = 0;
+    bool ok = true;
+    for (size_t i = 0; i < n; ++i) {
+        const size_t first = (pages * (2 * i + 1) / n - width) / 2;
+        if (mincore(map + first * page, width * page, vec)) {
+            ok = false;
+            break;
+        }
+        for (size_t j = 0; j < width; ++j) resident += vec[j] & 1;
+    }
+    munmap(map, size);
+    return ok && resident * 10 < n * width * 7;
+}
+
+// Warm the page cache in parallel with foreground validation and packing.
+// Only the original mapping supplies weight bytes to the loader.
+void prefetch_range(std::stop_token stop, const std::string& path, size_t first, size_t end) {
+    if (first >= end || stop.stop_requested()) return;
+    constexpr size_t chunk = 4u << 20;
+    std::unique_ptr<FILE, int (*)(FILE*)> file(
+        std::fopen(path.c_str(), "rbe"), &std::fclose);
+    if (!file) return;
+    const int fd = fileno(file.get());
+    std::atomic<size_t> next{first};
+    std::jthread readers[6];
+    for (auto& worker : readers) {
+        worker = std::jthread([&, fd] {
+            std::unique_ptr<uint8_t[]> scratch(new (std::nothrow) uint8_t[chunk]);
+            while (scratch && !stop.stop_requested()) {
+                const size_t off = next.fetch_add(chunk, std::memory_order_relaxed);
+                if (off >= end || !DirectReader::read_buffered(
+                        fd, scratch.get(), off, std::min(chunk, end - off))) break;
+            }
+        });
+    }
+}
+
+void prefetch_checkpoint_file(std::stop_token stop, const std::string& path) noexcept {
+    try {
+        if (!stop.stop_requested() && std::filesystem::is_regular_file(path) && !std::filesystem::exists(path + ".aria2") &&
+            cold_checkpoint_file(path)) {
+            prefetch_range(stop, path, 0, std::filesystem::file_size(path));
+        }
+    } catch (const std::exception&) {
+        // Read-ahead is optional. The foreground reader checks the file.
+    }
 }
 
 namespace {

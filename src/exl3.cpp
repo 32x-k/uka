@@ -1,4 +1,5 @@
 #include "uka/exl3.hpp"
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -7,6 +8,7 @@
 #include <json-c/json.h>
 #include <limits>
 #include <map>
+#include <string_view>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -91,21 +93,24 @@ struct Exl3Checkpoint::Impl {
   Exl3Codebook cb = Exl3Codebook::ThreeInst;
   double nominal_bpw = 0.0;
   std::string quant_identity;
-  std::map<std::string, std::unique_ptr<Shard>> shards;
-  std::string location(const std::string &name) const {
-    return str(field(field(index.get(), "weight_map"), name));
+  std::map<std::string, std::unique_ptr<Shard>, std::less<>> shards;
+  // String values point into the immutable index for this checkpoint.
+  std::string_view location(const std::string &name) const {
+    auto *file = field(field(index.get(), "weight_map"), name);
+    return json_object_is_type(file, json_type_string) ? json_object_get_string(file) : "";
   }
   bool tensor(const std::string &name, Tensor &t) {
-    auto file = location(name);
-    if (file.empty() || std::filesystem::path(file).filename() != file)
-      return false;
-    auto &shard = shards[file];
-    if (!shard) {
+    const auto file = location(name);
+    auto it = shards.find(file);
+    if (it == shards.end()) {
+      if (file.empty() || std::filesystem::path(file).filename() != file)
+        return false;
       auto s = std::make_unique<Shard>();
       if (!s->open(dir / file))
         return false;
-      shard = std::move(s);
+      it = shards.emplace(file, std::move(s)).first;
     }
+    const auto &shard = it->second;
     auto obj = field(shard->header.get(), name);
     auto shape = field(obj, "shape"), offsets = field(obj, "data_offsets");
     size_t a, b;
@@ -114,6 +119,7 @@ struct Exl3Checkpoint::Impl {
         json_object_array_length(offsets) != 2 || !integer(offsets, 0, a) ||
         !integer(offsets, 1, b) || b < a || b > shard->size - shard->start)
       return false;
+    t.shape.reserve(json_object_array_length(shape));
     for (size_t i = 0; i < json_object_array_length(shape); ++i) {
       size_t dim;
       if (!integer(shape, i, dim))
@@ -139,6 +145,52 @@ struct Exl3Checkpoint::Impl {
     return false;
   }
 };
+
+// Read only the immutable index, independent of the loader's lazy mappings.
+// Shards can include vision or draft tensors that the main model never uses.
+// A mixed shard needs its header to bound the language-model range.
+std::vector<Exl3Checkpoint::ReadRange> Exl3Checkpoint::language_ranges(
+    bool (*include_file)(const std::string &)) const {
+  if (!impl) return {};
+  auto active = [](std::string_view name) {
+    return name.starts_with("model.language_model.") || name.starts_with("lm_head.");
+  };
+  std::map<std::string_view, unsigned> files;
+  json_object_object_foreach(field(impl->index.get(), "weight_map"), name, file) {
+    if (json_object_is_type(file, json_type_string))
+      files[json_object_get_string(file)] |= active(name) ? 1u : 2u;
+  }
+  std::vector<ReadRange> ranges;
+  for (const auto& [file_name, mask] : files) {
+    const std::filesystem::path leaf(file_name);
+    if (!(mask & 1) || leaf.filename() != leaf || leaf.extension() != ".safetensors") continue;
+    const auto path = impl->dir / leaf;
+    if (include_file && !include_file(path.string())) continue;
+    std::error_code ec;
+    size_t end = std::filesystem::file_size(path, ec);
+    if (ec) continue;
+    size_t first = 0;
+    if (mask & 2) {
+      Shard shard;
+      if (!shard.open(path)) continue;
+      first = shard.size;
+      end = 0;
+      json_object_object_foreach(shard.header.get(), tensor, meta) {
+        if (!active(tensor) || !json_object_is_type(meta, json_type_object)) continue;
+        auto offsets = field(meta, "data_offsets");
+        size_t a, b;
+        if (!json_object_is_type(offsets, json_type_array) ||
+            json_object_array_length(offsets) != 2 || !integer(offsets, 0, a) ||
+            !integer(offsets, 1, b) || b <= a || b > shard.size - shard.start)
+          continue;
+        first = std::min(first, shard.start + a);
+        end = std::max(end, shard.start + b);
+      }
+    }
+    if (first < end) ranges.push_back({path.string(), first, end});
+  }
+  return ranges;
+}
 
 bool Exl3Checkpoint::open(const std::string &directory, std::string &error) {
   auto next = std::make_shared<Impl>();

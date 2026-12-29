@@ -79,6 +79,43 @@ def main(generator, fixture):
         complete(base, chat_template_kwargs={"enable_thinking": False})
         check(disabled == read_ids(stdout) != ids, "off alias mismatch")
 
+        # Pi sends a compaction prompt after the assistant/tool history.
+        history = [
+            {"role": "system", "content": "Summarize.\n\nRetain changes."},
+            {"role": "user", "content": "Read x"},
+            {"role": "assistant", "content": "Reading", "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "read", "arguments": {}}}
+            ]},
+            {"role": "tool", "name": "read", "tool_call_id": "call_1", "content": "OK"},
+            {"role": "assistant", "content": None},
+            {"role": "user", "content": "圧縮して"},
+        ]
+        complete(base, messages=history, stop="STOP")
+        original = read_ids(stdout)
+
+        def parts(s):
+            if not s:
+                return []
+            return [{"type": "text", "text": s[:1]},
+                    {"type": "text", "text": s[1:], "cache_control": {"type": "ephemeral"}}]
+
+        multipart = [{"role": "system", "content": parts("Summarize.")},
+                     {"role": "developer", "content": parts("Retain changes.")},
+                     *[dict(m, content=parts(m["content"])) for m in history[1:]]]
+        chunks = parse_sse(complete(base, messages=multipart, stream=True, stop=["STOP"],
+                                    stream_options={"include_usage": True}, seed=42, n=1,
+                                    user="pi", store=False, metadata={"purpose": "compaction"}))
+        check(read_ids(stdout) == original, "multipart changed compaction prompt IDs")
+        check(collect_stream(chunks) == ("Answer", "why", []), chunks)
+        check(chunks[-1]["usage"]["prompt_tokens"] == len(original), chunks[-1])
+        for args in ("", "  ", None, "{}"):
+            multipart[3]["tool_calls"][0]["function"]["arguments"] = args
+            result = json.loads(complete(base, messages=multipart, max_tokens=None, max_completion_tokens=4,
+                                         temperature=None, top_p=None, seed=None, tool_choice=None,
+                                         parallel_tool_calls=None))
+            check(read_ids(stdout) == original, f"empty arguments changed IDs: {args!r}")
+            check(result["usage"]["completion_tokens"] == 4, result)
+
     tools = [{"type": "function", "function": {"name": name}} for name in ("f", "g")]
     output = "".join(
         '<tool_call>{"name":"' + name + '","arguments":{}}</tool_call>'

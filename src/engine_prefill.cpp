@@ -59,6 +59,23 @@ static bool exl3_prefill_supports_fp8(const std::vector<Exl3Expert>& experts) {
         });
 }
 
+// Dense projections of these matrices use the same tiled FP8 K reduction
+// at either batch width. Other rates can switch between GEMV and WMMA.
+static bool can_join_exl3_rows(const LayerWeights& layer) {
+    auto fixed_rate = [](const DeviceTensor& w) {
+        return w.matrix.cb == Exl3Codebook::MUL1 && w.matrix.bits_x2() == 12;
+    };
+    if (!layer.m1_experts || !layer.m1_hot_slot ||
+        !fixed_rate(layer.ffn_gate_shexp) || !fixed_rate(layer.ffn_up_shexp) ||
+        !fixed_rate(layer.ffn_down_shexp) || !exl3_prefill_supports_fp8(layer.exl3_experts))
+        return false;
+    if (layer.is_qsa)
+        return fixed_rate(layer.attn_k) && fixed_rate(layer.attn_v) &&
+               fixed_rate(layer.attn_q) && fixed_rate(layer.attn_output) &&
+               (!layer.has_indexer || fixed_rate(layer.idx_q_proj));
+    return fixed_rate(layer.attn_qkv) && fixed_rate(layer.attn_gate) && fixed_rate(layer.ssm_out);
+}
+
 void UkaEngine::free_prefill_cold_copy() {
     if (!pf_cold_copy_stream_) return;
     hipStreamSynchronize(pf_cold_copy_stream_);
@@ -1264,6 +1281,23 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
         hipEventRecord(v.back(), st ? st : ps);
     };
 
+    const bool flash_hc = r9700 && H == 2560 && hc == 4 && hc_lr == 320 &&
+                          env_flag_default_on(std::getenv("UKA_PF_GEMM_V5"));
+    auto project_hc = [&](const DeviceTensor& down, const DeviceTensor& up, int rows) {
+        const bool wmma = flash_hc && rows >= 16;
+        if (wmma && down.type == TensorType::BF16)
+            kernels::launch_flash_hc_down(down.ptr, b_xn, b_lo, rows, ps);
+        else
+            project_dense_rows(down, b_xn, b_lo, rows, hc_lr, hc_dim, ps);
+        kernels::launch_gr_down_silu_batch(b_lo, rows, hc_lr, hc, ps);
+        // Only the mixed vector survives this read. Neither half uses the gate again.
+        if (wmma && up.type == TensorType::BF16) {
+            kernels::launch_flash_hc_up_gr(up.ptr, b_lo, b_xn, b_mixed, rows, ps);
+        } else {
+            project_dense_rows(up, b_lo, b_gate_hc, rows, hc_dim, hc_lr, ps);
+            kernels::launch_gr_pre_gated_batch(b_xn, b_gate_hc, b_mixed, rows, H, hc, ps);
+        }
+    };
     auto exl3_mm = [&](const DeviceTensor& w, const __half* x, float* y, int m,
                        bool shared_prefill = false) -> bool {
         return exl3_status(project_exl3_prefill(w.matrix, x, y, e_xr, m, ps, shared_prefill), err);
@@ -1349,8 +1383,26 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
         static const int cascade_env = []() {
             return prefill_cascade_env_chunks(std::getenv("UKA_PF_CASCADE_CHUNKS"));
         }();
-        const bool use_asap = asap_enabled && gpu_moe_enabled &&
-                              rt_.has_helper() && T >= 64 && cascade_env != 1;
+        const bool allow_split = asap_enabled && gpu_moe_enabled &&
+                                 rt_.has_helper() && T >= 64 && cascade_env != 1;
+        // For short prompts, batch row projections and expert tiles once.
+        // Keep both original attention ranges below. Only the fixed-order
+        // FP8 path with device routes and ordered combine can join rows.
+        // DFlash2 consumes the same per-row taps in token order. Leave
+        // last-layer pruning off so every tap includes the full FFN.
+        const bool join_rows = allow_split && cascade_env == 2 &&
+            prefill_join_shape(T, n_tot, pos0, static_cast<int>(cfg.indexer_top_k)) &&
+            !std::getenv("UKA_PF_CASCADE_CHUNKS") && kv_int8_ &&
+            (ll_prune || (dflash2_.is_loaded() && b_dflash_cap && !abc_active() &&
+                          !mtp_.is_loaded() && !dfly2_exporter_)) &&
+            flash_hc && helper_wmma && use_cold_copy && fused_hot && e_xr2 &&
+            !expert_trace_fp_ && !std::getenv("UKA_NO_GPU_META") && !std::getenv("UKA_COLD_PRUNE") &&
+            [&] {
+                for (const auto& layer : layers_)
+                    if (!can_join_exl3_rows(layer)) return false;
+                return true;
+            }();
+        const bool use_asap = allow_split && !join_rows;
         const bool use_cascade = use_asap && cascade_env >= 2 &&
                                  prefill_cascade_shape_safe(T, cascade_env);
         const int n_mb = !use_asap ? 1 : (use_cascade ? cascade_env : 2);
@@ -1492,10 +1544,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
 
             // Half 1: HC read -> GDN or QSA -> HC write (micro-batch rows)
             kernels::launch_rms_norm_grouped(m_R, static_cast<const float*>(lw.hc_attn_norm.ptr), b_xn, H, mT * hc, hc, eps, ps);
-            project_dense_rows(lw.hc_attn_down, b_xn, b_lo,      mT, hc_lr,  hc_dim, ps);
-            kernels::launch_gr_down_silu_batch(b_lo, mT, hc_lr, hc, ps);
-            project_dense_rows(lw.hc_attn_up, b_lo, b_gate_hc, mT, hc_dim, hc_lr,  ps);
-            kernels::launch_gr_pre_gated_batch(b_xn, b_gate_hc, b_mixed, mT, H, hc, ps);
+            project_hc(lw.hc_attn_down, lw.hc_attn_up, mT);
             project_dense_rows(lw.hc_attn_inject, b_xn, m_inj,     mT, hc,     hc_dim, ps);
             kernels::launch_f32_to_fp16_batch(b_mixed, e_x, mT * H, ps);
 
@@ -1529,9 +1578,12 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     if (!exl3_mm(lw.idx_q_proj, e_x, e_idx, mT)) return false;
                     hipMemcpy2DAsync(S.idx_k_raw, size_t(idx_hd) * 4, e_idx + idx_nh * idx_hd,
                                      size_t(idx_nh + 1) * idx_hd * 4, size_t(idx_hd) * 4, mT, hipMemcpyDeviceToDevice, ps);
-                    kernels::launch_qsa_idx_k_norm_rope_pool_batch(
-                        S.idx_k_raw, static_cast<const float*>(lw.idx_k_norm.ptr), idx_k_cache_[l],
-                        mT, idx_hd, static_cast<int>(cfg.rope_dim), m_pos0, rope, eps, ps);
+                    prefill_attention_parts(mT, join_rows, [&](int start, int rows) {
+                        kernels::launch_qsa_idx_k_norm_rope_pool_batch(
+                            S.idx_k_raw + size_t(start) * idx_hd,
+                            static_cast<const float*>(lw.idx_k_norm.ptr), idx_k_cache_[l],
+                            rows, idx_hd, static_cast<int>(cfg.rope_dim), m_pos0 + start, rope, eps, ps);
+                    });
                 }
                 const int idx_budget = static_cast<int>(cfg.indexer_top_k);
                 if (kv_int8_ && use_idx && m_pos0 + mT > idx_budget) {
@@ -1557,9 +1609,14 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                         S.idx_tile_ids, S.idx_tile_cnt, kernels::kMaxSparseTiles,
                         b_attn, mT, n_head, n_kv, hd, m_pos0, max_seq_, 1.0f / std::sqrt(float(hd)), ps);
                 } else if (kv_int8_) {
-                    kernels::launch_qsa_prefill_attn_gated_q8(b_qfp16, b_qfull,
-                                                              k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
-                                                              b_attn, mT, n_head, n_kv, hd, m_pos0, max_seq_, 1.0f / std::sqrt(float(hd)), ps);
+                    prefill_attention_parts(mT, join_rows, [&](int start, int rows) {
+                        const size_t off = size_t(start) * n_head * hd;
+                        kernels::launch_qsa_prefill_attn_gated_q8(
+                            b_qfp16 + off, b_qfull + 2 * off,
+                            k_cache_q8_[l], k_scale_q8_[l], v_cache_q8_[l], v_scale_q8_[l],
+                            b_attn + off, rows, n_head, n_kv, hd, m_pos0 + start,
+                            max_seq_, 1.0f / std::sqrt(float(hd)), ps);
+                    });
                 } else {
                     kernels::launch_qsa_prefill_attn_gated(b_qfp16, b_qfull, k_cache_[l], v_cache_[l], b_attn,
                                                            mT, n_head, n_kv, hd, m_pos0, max_seq_, 1.0f / std::sqrt(float(hd)), ps);
@@ -1580,15 +1637,22 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                 // its space and the expansion buffer can hold the two tiles.
                 const auto* norm = static_cast<const float*>(lw.ssm_norm.ptr);
                 auto* state = gdn_state_base(l);
-                if (!direct_wy || !kernels::launch_mix_gdn_wy(
-                        state, b_h, b_ggate, b_beta, b_z, norm, b_y, b_qkv,
-                        mT, gdn_width_, h_k, h_v, eps, ps, e_qkexp)) {
-                    launch_exl3_expand_qk_batch(b_h, e_qkexp, h_k, h_v, Sd, mT, gdn_width_, Cexp, ps);
-                    hipMemcpy2DAsync(e_qkexp + 2 * V, size_t(Cexp) * 4, b_h + 2 * qk, size_t(gdn_width_) * 4,
-                                     size_t(V) * 4, mT, hipMemcpyDeviceToDevice, ps);
-                    kernels::launch_gdn_chunk_step_out_norm(state, state, e_qkexp, b_ggate, b_beta, b_z,
-                                                            norm, b_y, mT, Cexp, h_v, h_v, Sd, eps, ps);
-                }
+                prefill_attention_parts(mT, join_rows, [&](size_t start, int rows) {
+                    const auto* h = b_h + start * gdn_width_;
+                    const auto* gate = b_ggate + start * h_v;
+                    const auto* beta = b_beta + start * h_v;
+                    const auto* z = b_z + start * V;
+                    auto* y = b_y + start * V;
+                    if (!direct_wy || !kernels::launch_mix_gdn_wy(
+                            state, h, gate, beta, z, norm, y, b_qkv,
+                            rows, gdn_width_, h_k, h_v, eps, ps, e_qkexp)) {
+                        launch_exl3_expand_qk_batch(h, e_qkexp, h_k, h_v, Sd, rows, gdn_width_, Cexp, ps);
+                        hipMemcpy2DAsync(e_qkexp + 2 * V, size_t(Cexp) * 4, h + 2 * qk, size_t(gdn_width_) * 4,
+                                         size_t(V) * 4, rows, hipMemcpyDeviceToDevice, ps);
+                        kernels::launch_gdn_chunk_step_out_norm(state, state, e_qkexp, gate, beta, z,
+                                                                norm, y, rows, Cexp, h_v, h_v, Sd, eps, ps);
+                    }
+                });
                 kernels::launch_f32_to_fp16_batch(b_y, e_x, mT * V, ps);
                 if (!exl3_mm(lw.ssm_out, e_x, b_bout, mT)) return false;
             }
@@ -1613,15 +1677,30 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
 
             // Half 2: HC read -> Router -> grouped dual-GPU MoE -> HC write
             kernels::launch_rms_norm_grouped(f_R, static_cast<const float*>(lw.hc_ffn_norm.ptr), b_xn, H, fT * hc, hc, eps, ps);
-            project_dense_rows(lw.hc_ffn_down, b_xn, b_lo,      fT, hc_lr,  hc_dim, ps);
-            kernels::launch_gr_down_silu_batch(b_lo, fT, hc_lr, hc, ps);
-            project_dense_rows(lw.hc_ffn_up, b_lo, b_gate_hc, fT, hc_dim, hc_lr,  ps);
-            kernels::launch_gr_pre_gated_batch(b_xn, b_gate_hc, b_mixed, fT, H, hc, ps);
+            project_hc(lw.hc_ffn_down, lw.hc_ffn_up, fT);
+
+            // The low-rate hot path uses FP8. Mixed rates use FP16 WMMA
+            // to avoid narrowing their higher-precision weights to FP8.
+            const bool low_rate = exl3_prefill_supports_fp8(lw.exl3_experts);
+            const bool mixed_wmma = enable_mixed_wmma && !low_rate && r9700 && helper_wmma;
+            const bool grouped_moe = (low_rate || mixed_wmma) && r9700;
+            const bool gpu_meta = gpu_moe_enabled && grouped_moe && helper_wmma &&
+                lw.m1_experts && lw.m1_hot_slot &&
+                !expert_trace_fp_ && !getenv("UKA_NO_GPU_META") &&
+                !getenv("UKA_COLD_PRUNE");
 
             project_dense_rows(lw.ffn_gate_inp, b_mixed, b_rlogits, fT, n_exp, H, ps);
             const size_t router_base = router_base_at(mb);
-            kernels::launch_router_top10_batch(b_rlogits, to_d0(sh_rids + router_base),
-                                               to_d0(sh_rw + router_base), fT, n_exp, k_used, ps);
+            // With device metadata, every active expert scans the same
+            // router outputs, and the host never reads them. Reuse the
+            // consumed attention output until the next half-1 projection.
+            // Both that projection and the metadata builder run on ps.
+            const bool local_routes = gpu_meta && H >= 2 * k_used;
+            auto* route_ids = local_routes ? reinterpret_cast<int32_t*>(b_bout)
+                                           : to_d0(sh_rids + router_base);
+            auto* route_weights = local_routes ? b_bout + size_t(fT) * k_used
+                                               : to_d0(sh_rw + router_base);
+            kernels::launch_router_top10_batch(b_rlogits, route_ids, route_weights, fT, n_exp, k_used, ps);
             if (pf_p2p_ok_) {
                 // dev1's P2P gather reads this mb's b_xfp16 rows lazily; wait
                 // for last layer's cold dispatch before overwriting them.
@@ -1630,8 +1709,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             }
             kernels::launch_f32_to_fp16_batch(b_mixed, f_xfp16, fT * H, ps);
             if (gpu_moe_enabled) {
-                // Router ids/weights land in pinned memory; this event lets the
-                // host bucket pairs while inject + shared expert still run on GPU.
+                // Only host bucketing needs the pinned router results.
                 hipEventRecord(pf_ev_router_[mb], ps);
                 pf_mark(pf_ev_rt);
             } else {
@@ -1647,18 +1725,9 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
             kernels::launch_shared_gate_scale_batch(b_mixed, static_cast<const float*>(lw.ffn_gate_inp_shexp.ptr), f_sh_out, fT, H, ps);
             pf_mark(pf_ev_sh);
             if (prof) pf_t_bucket = now_ms();
-            // The low-rate hot path uses FP8. Mixed rates use FP16 WMMA
-            // to avoid narrowing their higher-precision weights to FP8.
-            const bool low_rate = exl3_prefill_supports_fp8(lw.exl3_experts);
-            const bool mixed_wmma = enable_mixed_wmma && !low_rate && r9700 && helper_wmma;
             const int expert_gate_rate = uniform_expert_rate(lw.exl3_experts, 0);
             const int expert_up_rate = uniform_expert_rate(lw.exl3_experts, 1);
             const int expert_down_rate = uniform_expert_rate(lw.exl3_experts, 2);
-            const bool grouped_moe = (low_rate || mixed_wmma) && r9700;
-            const bool gpu_meta = gpu_moe_enabled && grouped_moe && helper_wmma &&
-                lw.m1_experts && lw.m1_hot_slot &&
-                !expert_trace_fp_ && !getenv("UKA_NO_GPU_META") &&
-                !getenv("UKA_COLD_PRUNE");
             if (gpu_moe_enabled && !gpu_meta) hipEventSynchronize(pf_ev_router_[mb]);
             else if (!gpu_moe_enabled)        hipStreamSynchronize(ps);
             if (prof) { pf_rt_ts.push_back(now_ms()); pf_host_wait += pf_rt_ts.back() - pf_t_bucket; pf_t_bucket = pf_rt_ts.back(); }
@@ -1781,7 +1850,7 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     hipStreamWaitEvent(ps, pf_ev_meta_[mgen][0], 0);
                     hipStreamWaitEvent(ps, pf_ev_meta_[mgen][1], 0);
                     if (launch_exl3_moe_meta_build(
-                            to_d0(mb_rids), to_d0(mb_rw), fT, k_used, n_exp,
+                            route_ids, route_weights, fT, k_used, n_exp,
                             lw.m1_hot_slot, lw.m1_experts, d_meta_g,
                             to_d0(sh_meta_g), S.moe_exp, to_d0(sh_exp_g),
                             S.moe_scratch, lay, ps, mixed_wmma) != hipSuccess) {
@@ -2179,11 +2248,14 @@ bool UkaEngine::prefill_tokens_exl3(const std::vector<int32_t>& token_ids, int32
                     __half* hh = e_hh;
                     float* ho = hot_out_base;
                     if (fused_hot && gpu_meta && !mixed_wmma && e_xr2) {
+                        // Small micro-batches rarely put two tiles on the same expert.
+                        const int rate = fT >= 64 && expert_gate_rate == expert_up_rate &&
+                                         expert_gate_rate == expert_down_rate ? expert_gate_rate : 0;
                         auto st = launch_exl3_pf_moe_fp8_hot(
                             S.moe_exp, d_grp, d_path, d_hdr, d_ata, pair_capacity,
                             reinterpret_cast<const _Float16*>(hx),
                             reinterpret_cast<_Float16*>(e_xr),
-                            reinterpret_cast<_Float16*>(e_xr2), hg, hu, ho, ps);
+                            reinterpret_cast<_Float16*>(e_xr2), hg, hu, ho, ps, rate);
                         if (!exl3_status(st, err)) return false;
                         // The gate event covers the entire fused hot chain.
                         pf_mark(pf_ev_gu);

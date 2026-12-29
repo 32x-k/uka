@@ -1,4 +1,5 @@
 #include "uka/tokenizer.hpp"
+#include "uka/piece_cache.hpp"
 #include "uka/unicode_categories.hpp"
 
 #include <algorithm>
@@ -8,6 +9,7 @@
 #include <limits>
 #include <queue>
 #include <sstream>
+#include <string_view>
 
 namespace fs = std::filesystem;
 
@@ -115,11 +117,13 @@ bool unicode_in_ranges(const UnicodeRange* ranges, size_t count, uint32_t cp) {
 }
 
 bool unicode_letter_or_mark(uint32_t cp) {
+    if (cp < 128) return (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z');
     return unicode_in_ranges(kUnicodeLRanges, std::size(kUnicodeLRanges), cp) ||
            unicode_in_ranges(kUnicodeMRanges, std::size(kUnicodeMRanges), cp);
 }
 
 bool unicode_number(uint32_t cp) {
+    if (cp < 128) return cp >= '0' && cp <= '9';
     return unicode_in_ranges(kUnicodeNRanges, std::size(kUnicodeNRanges), cp);
 }
 
@@ -135,7 +139,7 @@ struct Utf8Cp {
     size_t len = 1;
 };
 
-std::vector<Utf8Cp> decode_utf8_positions(const std::string& text) {
+std::vector<Utf8Cp> decode_utf8_positions(std::string_view text) {
     std::vector<Utf8Cp> out;
     out.reserve(text.size());
     for (size_t i = 0; i < text.size();) {
@@ -161,7 +165,7 @@ std::vector<Utf8Cp> decode_utf8_positions(const std::string& text) {
     return out;
 }
 
-size_t qwen4_contraction_len(const std::string& text, size_t pos) {
+size_t qwen4_contraction_len(std::string_view text, size_t pos) {
     if (pos >= text.size() || text[pos] != '\'') return 0;
     const auto tail = text.substr(pos + 1, 2);
     if (tail.size() >= 1) {
@@ -179,7 +183,7 @@ size_t qwen4_contraction_len(const std::string& text, size_t pos) {
 // Qwen4 pre-tokenization pattern, evaluated left-to-right in regex alternation order:
 // contractions | optional-prefix letters/marks | number | punctuation | newline whitespace |
 // non-final whitespace | remaining whitespace.
-std::vector<std::pair<size_t, size_t>> qwen4_pretoken_spans(const std::string& text) {
+std::vector<std::pair<size_t, size_t>> qwen4_pretoken_spans(std::string_view text) {
     const auto cps = decode_utf8_positions(text);
     std::vector<std::pair<size_t, size_t>> spans;
     size_t i = 0;
@@ -386,78 +390,84 @@ std::vector<int32_t> BpeTokenizer::encode(const std::string& text, bool recogniz
     std::vector<int32_t> ids;
     size_t pos = 0;
 
-    auto encode_bpe_segment = [&](const std::string& chunk) {
+    auto encode_bpe_segment = [&](std::string_view chunk) {
         if (chunk.empty()) return;
         // Split into single-character GPT-2 unicode symbols and run BPE merges
         constexpr size_t npos = std::numeric_limits<size_t>::max();
         struct Node {
             std::string piece;
-            size_t prev = npos;
-            size_t next = npos;
-            size_t start = 0;
-            uint32_t version = 0;
-            bool alive = true;
+            size_t prev;
+            size_t next;
         };
-        struct QueueEntry {
+        struct Pair {
             int32_t rank;
-            size_t start;
-            size_t left;
-            size_t right;
-            uint32_t left_version;
-            uint32_t right_version;
-        };
-        struct EarlierEntry {
-            bool operator()(const QueueEntry& a, const QueueEntry& b) const {
-                if (a.rank != b.rank) return a.rank > b.rank;
-                return a.start > b.start;
+            size_t left, right, after;
+            bool operator<(const Pair& b) const {
+                return rank != b.rank ? rank > b.rank : left > b.left;
             }
         };
 
         const auto& bt = byte_table();
+        if (chunk.size() == 1) {
+            auto it = piece_to_id_.find(bt.byte_to_utf8[static_cast<unsigned char>(chunk[0])]);
+            if (it != piece_to_id_.end()) ids.push_back(it->second);
+            return;
+        }
         std::vector<Node> nodes(chunk.size());
+        std::vector<Pair> initial;
+        initial.reserve(chunk.size());
+        auto rank_of = [&](size_t left, size_t right) {
+            const auto& a = nodes[left].piece;
+            const auto& b = nodes[right].piece;
+            std::string key;
+            key.reserve(a.size() + b.size() + 1);
+            key += a;
+            key.push_back(' ');
+            key += b;
+            auto it = merge_ranks_.find(key);
+            return it == merge_ranks_.end() ? -1 : it->second;
+        };
+        // In an unsplit byte stream repeated byte pairs dominate initial
+        // lookups. Cache both misses and hits before any nodes are merged.
+        std::vector<int32_t> byte_pairs;
+        if (chunk.size() >= 4096) byte_pairs.assign(65536, -2);
         for (size_t i = 0; i < chunk.size(); ++i) {
+            const auto byte = static_cast<unsigned char>(chunk[i]);
             Node& node = nodes[i];
-            node.piece = bt.byte_to_utf8[static_cast<unsigned char>(chunk[i])];
+            node.piece = bt.byte_to_utf8[byte];
             node.prev = i == 0 ? npos : i - 1;
             node.next = i + 1 == chunk.size() ? npos : i + 1;
-            node.start = i;
+            if (!i) continue;
+            int32_t rank;
+            if (byte_pairs.empty()) {
+                rank = rank_of(i - 1, i);
+            } else {
+                auto& cached = byte_pairs[256 * static_cast<unsigned char>(chunk[i - 1]) + byte];
+                if (cached == -2) cached = rank_of(i - 1, i);
+                rank = cached;
+            }
+            if (rank >= 0) initial.push_back({rank, i - 1, i, node.next});
         }
-
-        std::priority_queue<QueueEntry, std::vector<QueueEntry>, EarlierEntry> queue;
+        std::priority_queue<Pair> queue(std::less<Pair>{}, std::move(initial));
         auto push_pair = [&](size_t left, size_t right) {
-            const Node& l = nodes[left];
-            const Node& r = nodes[right];
-            std::string key;
-            key.reserve(l.piece.size() + r.piece.size() + 1);
-            key += l.piece;
-            key.push_back(' ');
-            key += r.piece;
-            auto it = merge_ranks_.find(key);
-            if (it == merge_ranks_.end()) return;
-            queue.push({it->second, l.start, left, right, l.version, r.version});
+            const int32_t rank = rank_of(left, right);
+            if (rank >= 0) queue.push({rank, left, right, nodes[right].next});
         };
-        for (size_t i = 0; i + 1 < chunk.size(); ++i) push_pair(i, i + 1);
-
         while (!queue.empty()) {
-            const QueueEntry entry = queue.top();
+            const Pair entry = queue.top();
             queue.pop();
             Node& left = nodes[entry.left];
             Node& right = nodes[entry.right];
-            if (!left.alive || !right.alive || left.next != entry.right ||
-                left.version != entry.left_version || right.version != entry.right_version) {
-                continue;
-            }
-
-            const size_t right_next = right.next;
+            // A live interval can only grow to the right. The two stored
+            // boundaries suffice to reject every stale pair, including a
+            // removed last node (marked with a self-link).
+            if (left.next != entry.right || right.next != entry.after) continue;
             left.piece += right.piece;
-            ++left.version;
-            right.alive = false;
-            ++right.version;
-            left.next = right_next;
-            if (right_next != npos) nodes[right_next].prev = entry.left;
-
+            right.next = entry.right;
+            left.next = entry.after;
+            if (entry.after != npos) nodes[entry.after].prev = entry.left;
             if (left.prev != npos) push_pair(left.prev, entry.left);
-            if (right_next != npos) push_pair(entry.left, right_next);
+            if (entry.after != npos) push_pair(entry.left, entry.after);
         }
 
         for (size_t i = 0; i != npos; i = nodes[i].next) {
@@ -469,69 +479,62 @@ std::vector<int32_t> BpeTokenizer::encode(const std::string& text, bool recogniz
         }
     };
 
-    auto encode_plain = [&](const std::string& chunk) {
+    auto encode_plain = [&](std::string_view chunk) {
         if (chunk.empty()) return;
         if (pre_tokenizer_ != "qwen4") {
             encode_bpe_segment(chunk);
             return;
         }
+        detail::PieceCache cache(ignore_merges_ ? 0 : chunk.size());
         for (const auto [begin, end] : qwen4_pretoken_spans(chunk)) {
-            const std::string piece = chunk.substr(begin, end - begin);
-            if (ignore_merges_) {
-                const std::string encoded = bytes_to_gpt2_unicode(piece);
-                auto it = piece_to_id_.find(encoded);
-                if (it == piece_to_id_.end()) it = piece_to_id_.find(piece);
-                if (it != piece_to_id_.end()) {
-                    ids.push_back(it->second);
-                    continue;
-                }
-                const auto& bt = byte_table();
-                for (unsigned char c : piece) {
-                    auto byte_it = piece_to_id_.find(bt.byte_to_utf8[c]);
-                    if (byte_it != piece_to_id_.end()) ids.push_back(byte_it->second);
-                }
+            if (!ignore_merges_) {
+                const auto bytes = chunk.substr(begin, end - begin);
+                cache.append(bytes, ids, [&] { encode_bpe_segment(bytes); });
                 continue;
             }
-            encode_bpe_segment(piece);
+            const std::string piece(chunk.substr(begin, end - begin));
+            const std::string encoded = bytes_to_gpt2_unicode(piece);
+            auto it = piece_to_id_.find(encoded);
+            if (it == piece_to_id_.end()) it = piece_to_id_.find(piece);
+            if (it != piece_to_id_.end()) {
+                ids.push_back(it->second);
+                continue;
+            }
+            const auto& bt = byte_table();
+            for (unsigned char c : piece) {
+                auto byte_it = piece_to_id_.find(bt.byte_to_utf8[c]);
+                if (byte_it != piece_to_id_.end()) ids.push_back(byte_it->second);
+            }
         }
     };
 
     // Split around special tokens (e.g. <|im_start|>, <|im_end|>)
-    std::string buf;
-    while (pos < text.size()) {
-        bool matched = false;
-        if (allow_special && text[pos] == '<' && pos + 1 < text.size() && text[pos + 1] == '|') {
-            for (const auto& sp : special_tokens_) {
-                if (text.compare(pos, sp.size(), sp) == 0) {
-                    encode_plain(buf);
-                    buf.clear();
-                    auto it = piece_to_id_.find(sp);
-                    if (it != piece_to_id_.end()) ids.push_back(it->second);
-                    pos += sp.size();
-                    matched = true;
-                    break;
-                }
-            }
-        }
-        if (allow_special && !matched && recognize_thinking_tags && text[pos] == '<') {
+    const std::string_view input(text);
+    size_t start = 0;
+    while (allow_special && (pos = input.find('<', pos)) != std::string_view::npos) {
+        auto emit = [&](const std::string& tag, bool required) {
+            if (!input.substr(pos).starts_with(tag)) return false;
+            const auto it = piece_to_id_.find(tag);
+            if (!required && it == piece_to_id_.end()) return false;
+            encode_plain(input.substr(start, pos - start));
+            if (it != piece_to_id_.end()) ids.push_back(it->second);
+            pos += tag.size();
+            start = pos;
+            return true;
+        };
+        if (input.substr(pos).starts_with("<|") &&
+            std::any_of(special_tokens_.begin(), special_tokens_.end(),
+                        [&](const auto& tag) { return emit(tag, true); }))
+            continue;
+        if (recognize_thinking_tags) {
             static const std::string tags[] = {"<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"};
-            for (const auto& tag : tags) {
-                if (text.compare(pos, tag.size(), tag) != 0) continue;
-                const auto it = piece_to_id_.find(tag);
-                if (it == piece_to_id_.end()) continue;
-                encode_plain(buf);
-                buf.clear();
-                ids.push_back(it->second);
-                pos += tag.size();
-                matched = true;
-                break;
-            }
+            if (std::any_of(std::begin(tags), std::end(tags),
+                            [&](const auto& tag) { return emit(tag, false); }))
+                continue;
         }
-        if (!matched) {
-            buf.push_back(text[pos++]);
-        }
+        ++pos;
     }
-    encode_plain(buf);
+    encode_plain(input.substr(start));
     return ids;
 }
 

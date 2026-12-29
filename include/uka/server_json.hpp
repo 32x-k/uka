@@ -12,13 +12,44 @@
 #include <utility>
 #include <vector>
 
+#if defined(__SSE2__) && !defined(__HIP_DEVICE_COMPILE__)
+#include <bit>
+#include <emmintrin.h>
+#endif
+
 namespace uka {
+
+// Inside a string the parser and escaper have the same three boundaries.
+// Copy unescaped spans as bytes, including UTF-8. Never read past end.
+inline const char* json_string_boundary(const char* p, const char* end) {
+#if defined(__SSE2__) && !defined(__HIP_DEVICE_COMPILE__)
+    while (end - p >= 16) {
+        const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+        const __m128i ctrl = _mm_cmpeq_epi8(_mm_min_epu8(bytes, _mm_set1_epi8(31)), bytes);
+        const __m128i quote = _mm_cmpeq_epi8(bytes, _mm_set1_epi8('"'));
+        const __m128i slash = _mm_cmpeq_epi8(bytes, _mm_set1_epi8('\\'));
+        const unsigned mask = _mm_movemask_epi8(_mm_or_si128(ctrl, _mm_or_si128(quote, slash)));
+        if (mask) return p + std::countr_zero(mask);
+        p += 16;
+    }
+#endif
+    while (p < end && static_cast<unsigned char>(*p) >= 0x20 && *p != '"' && *p != '\\') ++p;
+    return p;
+}
 
 // ---- Minimal Zero-Dependency JSON Parser & Escaper (-fno-exceptions safe) ----
 inline std::string json_escape(const std::string& s) {
+    const char* p = s.data();
+    const char* end = p + s.size();
+    const char* stop = json_string_boundary(p, end);
+    if (stop == end) return s;
     std::string out;
     out.reserve(s.size() + 16);
-    for (unsigned char c : s) {
+    for (;;) {
+        if (p != stop) out.append(p, size_t(stop - p));
+        if (stop == end) break;
+        unsigned char c = static_cast<unsigned char>(*stop);
+        p = stop + 1;
         switch (c) {
             case '\"': out += "\\\""; break;
             case '\\': out += "\\\\"; break;
@@ -28,14 +59,11 @@ inline std::string json_escape(const std::string& s) {
             case '\r': out += "\\r";  break;
             case '\t': out += "\\t";  break;
             default:
-                if (c < 0x20) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-                    out += buf;
-                } else {
-                    out.push_back(static_cast<char>(c));
-                }
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                out += buf;
         }
+        stop = json_string_boundary(p, end);
     }
     return out;
 }
@@ -75,6 +103,12 @@ struct JsonVal {
             if (obj_keys[i] == key) return &obj_vals[i];
         }
         return nullptr;
+    }
+
+    // Optional API fields may be serialized as null instead of omitted.
+    const JsonVal* get_non_null(const char* key) const {
+        const auto* value = get(key);
+        return value && value->type != Null ? value : nullptr;
     }
 
     JsonVal* get_mut(const char* key) {
@@ -156,6 +190,10 @@ struct JsonParser {
         ++p;
         out.clear();
         while (p < end) {
+            const char* stop = json_string_boundary(p, end);
+            if (stop != p) out.append(p, size_t(stop - p));
+            p = stop;
+            if (p == end) return false;
             char c = *p++;
             if (c == '\"') return true;
             if (c == '\\') {
@@ -188,8 +226,7 @@ struct JsonParser {
                     default: return false;
                 }
             } else {
-                if (static_cast<unsigned char>(c) < 0x20) return false;
-                out.push_back(c);
+                return false; // Unescaped control byte.
             }
         }
         return false;

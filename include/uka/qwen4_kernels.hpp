@@ -8,6 +8,8 @@
 #include <hip/hip_runtime.h>
 #include <cstdint>
 
+namespace uka { struct Exl3M1Route; }
+
 namespace uka::kernels {
 
 // Set per-device scratch buffer for UKA_Q8 dynamic x quantization (max K=10240 -> 12 KB)
@@ -18,6 +20,12 @@ void set_uka_q8_x_scratch(int8_t* x_q, float* x_d);
 // MIX1 BF16 pair layout, 4 streams, H=2048, rank=256.
 void launch_mix_hc_decode(const void* W, const float* lo, const float* xn,
                           float* gate, float* mixed, hipStream_t stream);
+// Flash-Next M=1 mixer, BF16 10240 -> 320 -> 10240 with F32 injection.
+void launch_flash_hc_decode(const void* down, const void* up, const float* inject_w,
+                            const float* xn, float* lo, float* gate, float* inject,
+                            float* mixed, __half* mixed16, hipStream_t stream);
+void launch_flash_router(const float* W, const float* x, float* logits,
+                         const __half* mixed16, __half* mapped16, hipStream_t stream);
 void launch_gemv_bf16_exact(const void* W, const float* x, float* y, int N, int K, hipStream_t stream);
 // Wi and inject are optional. When present, Y receives SiLU(down / hc).
 void launch_gemv_bf16_exact_batch(const void* W, const void* Wi, const float* x,
@@ -232,6 +240,15 @@ void launch_qsa_decode_select_batched(const __half* queries, const __half* cache
                                       const int32_t* pos_arr, int N, int top_k,
                                       hipStream_t stream);
 
+// Consecutive positions for linear verification, using decode's exact Q8 split order.
+void launch_qsa_decode_batch_q8(
+    const float* k_raw, const float* v_raw, const float* q_full,
+    const float* k_norm, const float* q_norm, __half* q_fp16,
+    int8_t* k_q8, __half* k_sc, int8_t* v_q8, __half* v_sc,
+    float* part_o, float* part_m, float* part_l, float* out_f32,
+    int rows, int n_head, int n_kv, int head_dim, int n_rot, const int32_t* positions,
+    int max_seq, RopeParams rope, float eps, float scale, hipStream_t stream);
+
 void launch_qsa_decode_attn_gated_q8(
     const __half* q_fp16, const float* q_full,
     const int8_t* k_q8, const __half* k_sc, const int8_t* v_q8, const __half* v_sc,
@@ -390,6 +407,9 @@ void launch_router_top10(
     int k,
     hipStream_t stream);
 
+void launch_router_top10_m1(const float* logits, int32_t* ids, float* weights,
+                            int n_expert, int k, const Exl3M1Route& route, hipStream_t stream);
+
 void launch_router_top10_mirror(
     const float* logits,
     int32_t* ids_out,
@@ -547,6 +567,8 @@ void launch_apply_logit_bias(const float* in, float* out, int n,
 
 // Apply (token_id, delta) int32 op pairs to the GPU-resident sliding-window token
 // histogram used for repeat-penalty sampling (atomic, order-insensitive).
+// One or two (id, delta) pairs passed from host memory as kernel arguments.
+void launch_hist_apply_pair(uint32_t* hist, const int32_t* host_ops, int n, hipStream_t stream);
 void launch_hist_apply_ops(uint32_t* hist, const int32_t* ops, int n_ops, hipStream_t stream);
 
 // Fast multi-block argmax (same max-value / lowest-index-tie semantics as

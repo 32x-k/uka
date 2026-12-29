@@ -56,6 +56,9 @@ bool Runtime::init(PrefillWmma wmma, unsigned max_cols, unsigned hidden, unsigne
         !load(head_pack_, "mix_head_pack") || !load(head_start_, "mix_head_start") ||
         !load(head_score_, "mix_head_score") || !load(head_seed_, "mix_head_seed") ||
         !load(head_refine_, "mix_head_refine") ||
+        !load(top_pack_, "mix_head_top_pack") || !load(top_start_, "mix_head_top_start") ||
+        !load(top_score_, "mix_head_top_score") || !load(top_seed_, "mix_head_top_seed") ||
+        !load(top_kth_, "mix_head_kth") ||
         !load(g4_down_, "mix_i8_g4_down") ||
         !load(g4_tile_, "mix_i8_tile4_g4") || !load(swiglu_, "mix_swiglu_fwht") ||
         !load(swiglu_half_, "mix_swiglu_fwht_half") || !load(reduce_, "mix_routed_reduce")) return false;
@@ -135,10 +138,54 @@ bool Runtime::index_head(const Projection& head, unsigned vocab, uint64_t availa
     if (!engine_detail::exl3_status(hipMemsetAsync(head_state_, 0, sizeof(GreedyState), stream), err)) return false;
     launch(head_pack_, (vocab + 3) / 4, 1, stream, m.codes, m.group_scale, head_planes_, head_radius_,
            head_state_, vocab);
+    top_budget_ = available - bytes;
     if (!check(err) || !engine_detail::exl3_status(hipStreamSynchronize(stream), err)) return false;
     head_ = &m;
     head_vocab_ = vocab;
     std::fprintf(stderr, "[uka] MIX1 greedy index: %u rows (%.2f MiB)\n", vocab, bytes / 1048576.0);
+    return true;
+}
+
+// set_sampling calls this outside capture. Greedy-only workloads
+// need no additional index. Keep the plan and actual free-space guards
+// from index_head so KV, TWX and expert placement are unchanged.
+bool Runtime::prepare_top_head(hipStream_t stream, std::vector<void*>& allocations, std::string& err) {
+    constexpr unsigned words_per_row = 2048 * 4 / 32;
+    if (!head_ || top_state_ || head_vocab_ > UINT32_MAX / words_per_row) return true;
+    const size_t words = size_t(head_vocab_) * words_per_row;
+    const size_t bytes = (words + head_vocab_) * sizeof(uint32_t) + sizeof(TopState);
+    size_t free = 0, total = 0;
+    if (bytes + (128ull << 20) > top_budget_ || hipMemGetInfo(&free, &total) != hipSuccess ||
+        free < bytes + (1ull << 30)) return true;
+    void* storage = nullptr;
+    const auto st = hipMalloc(&storage, bytes);
+    if (st == hipErrorOutOfMemory) {
+        (void)hipGetLastError();
+        return true;
+    }
+    if (!engine_detail::exl3_status(st, err)) return false;
+    allocations.push_back(storage);
+    top_planes_ = static_cast<uint32_t*>(storage);
+    top_radius_ = reinterpret_cast<float*>(top_planes_ + words);
+    auto* state = reinterpret_cast<TopState*>(top_radius_ + head_vocab_);
+    if (!engine_detail::exl3_status(hipMemsetAsync(state, 0, sizeof(TopState), stream), err)) return false;
+    launch(top_pack_, (head_vocab_ + 3) / 4, 1, stream, head_->codes, head_->group_scale, top_planes_,
+           top_radius_, state, head_vocab_);
+    if (!check(err) || !engine_detail::exl3_status(hipStreamSynchronize(stream), err)) return false;
+    top_state_ = state;
+    std::fprintf(stderr, "[uka] MIX1 top-k index: %u rows (%.2f MiB)\n", head_vocab_, bytes / 1048576.0);
+    return true;
+}
+
+bool Runtime::top_head(const float* input, float* scores, int k, hipStream_t stream) {
+    if (!head_ || !top_state_ || k <= 0 || k > 128) return false;
+    const unsigned blocks = (head_vocab_ + 3) / 4;
+    launch(top_start_, 1, 1, stream, input, top_state_);
+    launch(top_score_, blocks, 1, stream, top_planes_, head_->group_scale, input, scores, head_vocab_);
+    launch(top_seed_, head_vocab_ / 512, 1, stream, head_->codes, head_->group_scale, input, scores, top_state_);
+    launch(top_kth_, 1, 1, stream, top_state_, unsigned(k));
+    launch(head_refine_, blocks, 1, stream, head_->codes, head_->group_scale, input, scores, top_radius_,
+           top_state_, head_vocab_);
     return true;
 }
 
@@ -1006,6 +1053,46 @@ int UkaEngine::verify_route_capacity() const {
     return mix_ ? int(mix_->moe_batch()) : kMaxVerifyT;
 }
 
+// The future owns one chunk of CPU-only work. Keep it last so that an
+// early return joins the worker before destroying its buffers.
+struct UkaEngine::MixPleWindow {
+    std::span<const int32_t> next;
+    std::vector<float> rows;
+    int32_t prev[2];
+    std::string error;
+    std::future<bool> ready;
+};
+
+bool UkaEngine::prepare_mix_ple(MixPleWindow& window, std::span<const int32_t> tokens,
+                                float* output, std::string& err) {
+    const size_t hidden = model_.config().embedding_length;
+    if (window.ready.valid()) {
+        const bool ok = window.ready.get();
+        std::copy_n(window.prev, 2, ple_prev_);
+        if (!ok) {
+            err = std::move(window.error);
+            return false;
+        }
+        if (window.rows.size() != tokens.size() * hidden) {
+            err = "Unexpected MIX1 PLE window length";
+            return false;
+        }
+        std::copy(window.rows.begin(), window.rows.end(), output);
+    } else if (!compute_ple_batch(tokens, output, err)) {
+        return false;
+    }
+    // The two predecessors are already committed for this chunk. Keep
+    // the next lookup private until the next batch reaches this point.
+    if (window.next.size() >= 128) {
+        std::copy_n(ple_prev_, 2, window.prev);
+        window.ready = std::async(std::launch::async, [this, &window, next = window.next, hidden] {
+            window.rows.resize(next.size() * hidden);
+            return compute_mix_ple_rows(next, window.rows.data(), window.prev, window.error);
+        });
+    }
+    return true;
+}
+
 bool UkaEngine::prefill_mix(const std::vector<int32_t>& tokens, int32_t& next, std::string& err,
                             int fixed_prefix_pos, const std::vector<int>* branch_points,
                             const std::vector<VisionInjection>* vis_injs) {
@@ -1029,22 +1116,33 @@ bool UkaEngine::prefill_mix(const std::vector<int32_t>& tokens, int32_t& next, s
     const uint64_t wmma_before = mix_->int8_wmma_launches();
     // Batch only whole aligned groups with no intermediate capture or
     // checkpoint. Short tails and multi-turn boundaries keep their old grid.
+    // Local Twindex is updated inside the same ordered 1024-row calls as
+    // before. Only the independent expert routes span multiple chunks.
     const int bundle = verify_route_capacity();
     const bool layer_first = (!vis_injs || vis_injs->empty()) && bundle > kMixPrefillRows &&
-        !mtp_.is_loaded() && !dflash2_.is_loaded() && !twx_enabled_ && !kv_int8_ &&
+        !mtp_.is_loaded() && !dflash2_.is_loaded() && !twx_helper_ && !kv_int8_ &&
         !std::getenv("UKA_BATCH_SERIAL") && prefill_checkpoint_alignment() == bundle;
+    auto plan = [&](int pos) {
+        const int left = abs_end_pos - pos;
+        if (!left) return 0;
+        return layer_first
+            ? layer_first_prefill_rows(pos, left, kMixPrefillRows, bundle, boundaries)
+            : boundary_prefill_chunk_rows(pos, left, kMixPrefillRows, boundaries, kMixPrefillRows);
+    };
+    MixPleWindow window;
+    const bool overlap = mix_->ple && !model_.config().disable_ple && !std::getenv("UKA_BATCH_SERIAL");
     std::vector<int32_t> chunk, unused;
     for (size_t off = 0; off < tokens.size();) {
-        const size_t remaining = tokens.size() - off;
-        const size_t count = layer_first
-            ? layer_first_prefill_rows(cur_pos_, int(remaining), kMixPrefillRows, bundle, boundaries)
-            : boundary_prefill_chunk_rows(cur_pos_, int(remaining), kMixPrefillRows, boundaries, kMixPrefillRows);
+        const size_t count = plan(cur_pos_);
         chunk.assign(tokens.begin() + off, tokens.begin() + off + count);
         off += count;
         // The MIX1 prompt is executed through the verify batch, so the chunk is
         // the prefill shape the contract has to key.
         hcp_observe_prefill(int(count), cur_pos_);
-        if (!verify_tokens_batch(chunk, unused, err, true, off == tokens.size(), vis_injs, int(off - count))) return false;
+        if (overlap)
+            window.next = std::span(tokens).subspan(off, plan(cur_pos_ + int(count)));
+        if (!verify_tokens_batch(chunk, unused, err, true, off == tokens.size(), vis_injs,
+                                 int(off - count), overlap ? &window : nullptr)) return false;
         if (dflash2_.is_loaded() &&
             !dflash2_.commit_context(v_dflash_cap_, int(count), cur_pos_ - int(count), rt_.primary_stream(), err))
             return false;

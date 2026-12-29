@@ -367,7 +367,8 @@ bool UkaEngine::forward_batch_plain(const std::vector<BatchReq>& requests,
                     attention(row, false);
                 }
                 if (!share) {
-                    if (!run_exl3_m1_gpu(l, err, batch_.residual + row * r)) return false;
+                    if (!exl3_status(record_m1_route(l), err) ||
+                        !run_exl3_m1_gpu(l, err, batch_.residual + row * r)) return false;
                     continue;
                 }
                 if (!share_hc &&

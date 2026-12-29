@@ -1,5 +1,6 @@
 // No GPU required. Only this executable replaces the event calls.
 #include "engine_internal.hpp"
+#include "engine_verify_groups.hpp"
 
 #include <memory>
 #include <stdexcept>
@@ -11,6 +12,16 @@ int records, queries;
 
 void check(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
+}
+
+void verify_counts_test() {
+    using uka::engine_detail::tally_verify_routes;
+    uint64_t counts[] = {1, 3, 5, 3, 2, 1};
+    const int32_t routes[] = {2, 2, -1, 0, 0, 3, 1, 0};
+    for (int l = 0; l < 2; ++l)
+        tally_verify_routes({counts + 3 * l, 3}, {routes + 4 * l, 4});
+    const uint64_t expected[] = {2, 3, 7, 5, 3, 1};
+    check(std::ranges::equal(counts, expected), "deferred counts per layer");
 }
 
 void routing_test() {
@@ -93,6 +104,7 @@ struct TreeVerifyTestAccess {
 
 int main() try {
     routing_test();
+    verify_counts_test();
     for (auto f : {Fault::none, Fault::record, Fault::query})
         uka::TreeVerifyTestAccess::run(f, false);
     for (auto f : {Fault::none, Fault::record, Fault::wait, Fault::sync, Fault::publish})

@@ -229,6 +229,8 @@ set_source_files_properties(${UKA_HIP_SOURCES} PROPERTIES LANGUAGE CXX)
 
 # Translate media parser / encoder errors to the engine's bool + error API.
 set_property(SOURCE src/vision.cpp APPEND PROPERTY COMPILE_OPTIONS -fexceptions)
+# Failed filesystem probes or worker creation must not abort optional read-ahead.
+set_property(SOURCE src/direct_reader.cpp APPEND PROPERTY COMPILE_OPTIONS -fexceptions)
 add_library(uka_multimodal STATIC src/media.cpp src/image.cpp src/multimodal.cpp src/vision_cpu.cpp)
 target_include_directories(uka_multimodal PUBLIC include)
 target_compile_options(uka_multimodal PRIVATE -Wall -Wextra -Werror)
@@ -1177,6 +1179,7 @@ if(UKA_PCRE2_8)
     # binds a VM to the render node file that acquired it, so a second runtime
     # inside a libamdhip64 process cannot dispatch into the model's buffers.
     add_executable(uka-nano-generate-native EXCLUDE_FROM_ALL
+        src/direct_reader.cpp
         src/nano/generate.cpp
         src/kernels/native_runtime_ops.hip
         src/runtime/amd/native.cpp

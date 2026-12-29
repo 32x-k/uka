@@ -10,7 +10,7 @@ namespace uka::sampling {
 inline bool read_json(const JsonVal& root, SamplingParams& p) {
     if (root.type != JsonVal::Object) return false;
     auto number = [&](const char* name, float& field) {
-        const auto* v = root.get(name);
+        const auto* v = root.get_non_null(name);
         if (!v) return true;
         if (v->type != JsonVal::Number || !std::isfinite(v->nval)) return false;
         field = float(v->nval);
@@ -22,12 +22,12 @@ inline bool read_json(const JsonVal& root, SamplingParams& p) {
         !number("repeat_penalty", p.repetition_penalty) ||
         !number("repetition_penalty", p.repetition_penalty) ||
         !number("draft_temperature", p.draft_temperature)) return false;
-    if (auto* v = root.get("top_k")) {
+    if (auto* v = root.get_non_null("top_k")) {
         if (v->type != JsonVal::Number || !(v->nval >= 0 && v->nval <= INT32_MAX) ||
             v->nval != std::trunc(v->nval)) return false;
         p.top_k = int(v->nval);
     }
-    if (auto* v = root.get("seed")) {
+    if (auto* v = root.get_non_null("seed")) {
         // JsonVal stores numbers as doubles. Reject inexact integer requests.
         if (v->type != JsonVal::Number || !(v->nval >= 0 && v->nval < 0x1p53) ||
             v->nval != std::trunc(v->nval)) return false;

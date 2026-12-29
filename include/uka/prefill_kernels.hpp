@@ -20,6 +20,13 @@ void launch_gemm(
     int K,
     hipStream_t stream);
 
+// gfx1201, EXL3 BF16 HC down [320, 10240], T >= 16.
+void launch_flash_hc_down(const void* w, const float* x, float* y, int T, hipStream_t stream);
+
+// gfx1201, EXL3 BF16 HC up [10240, 320] and four-stream gated read, T >= 16.
+void launch_flash_hc_up_gr(const void* w, const float* lo, const float* xn, float* mixed,
+                           int T, hipStream_t stream);
+
 // MIX1 WMMA HC up [8192,256] and four-stream gated mix [T,2048].
 void launch_mix_hc_up_gr(const float* w, const float* lo, const float* xn, float* mixed,
                          int T, hipStream_t stream);
@@ -48,6 +55,9 @@ void launch_gr_down_silu_batch(float* lo, int T, int hc_lr, int hc, hipStream_t 
 void launch_gr_pre_gated_batch(const float* xn, float* gate, float* mixed, int T, int H, int hc, hipStream_t stream,
                                bool discard_gate = false);
 void launch_gr_pre_gated_batch_fp16(const float* xn, float* gate, float* mixed, __half* mixed16, int T, int H, int hc, hipStream_t stream);
+// Emit the same rounded activation into the shared helper mapping.
+void launch_gr_pre_gated_batch_fp16(const float* xn, float* gate, float* mixed, __half* mixed16,
+                                    __half* exchange, int T, int H, int hc, hipStream_t stream);
 void launch_mix_gr_write_norm(float* residual, const float* bo, const float* inj, const float* gamma,
                               float* y, int T, float eps, hipStream_t stream);
 void launch_gr_write_batch(float* R, const float* block_out, const float* inject, int T, int H, int hc, hipStream_t stream);

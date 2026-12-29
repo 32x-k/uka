@@ -1,5 +1,6 @@
 #include "uka/multimodal.hpp"
 #include "uka/vision_cpu.hpp"
+#include <bit>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -54,6 +55,7 @@ void tower_test(Adapter a) {
     a.patch = 1;
     a.mean.fill(0);
     a.stddev.fill(1);
+    bool compact = false, duplicate = false;
     CpuEncoder cpu([&] {
         auto t = std::make_unique<Tower>();
         t->model = a.model;
@@ -61,6 +63,12 @@ void tower_test(Adapter a) {
         t->patch = identity(3 * a.temporal, 4);
         if (!pix)
             t->patch.weight[3 * 6 + 3] = 0;
+        if (compact) {
+            for (float x : t->patch.weight)
+                t->patch.bf16.push_back(uint16_t(std::bit_cast<uint32_t>(x) >> 16));
+            if (!duplicate)
+                t->patch.weight.clear();
+        }
         t->position_side = 2;
         t->positions.resize(16);
         Block b;
@@ -80,6 +88,11 @@ void tower_test(Adapter a) {
     if (!pix)
         check(std::abs(values.front() - 1) < .0001f, "Glimmer perception norm");
     rejects([&] { cpu.encode(preprocess(image, a)); });
+    compact = true;
+    check(prepare(parts, a, cpu, 2).injections.at(0).embeds == values, "BF16 patch coefficients");
+    duplicate = true;
+    rejects([&] { prepare(parts, a, cpu, 2); });
+    compact = duplicate = false;
     if (!pix) {
         image.kind = Kind::Video;
         image.fps = 2;
