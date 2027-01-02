@@ -1308,7 +1308,14 @@ target_compile_features(uka_glimmer_gpu PUBLIC cxx_std_23)
 target_compile_options(uka_glimmer_gpu PRIVATE -O3 -Wall -Wextra -Werror
     -fno-fast-math -ffp-contract=off ${HIP_ARCH_FLAGS})
 
-add_executable(uka-glimmer-gpu-test src/glimmer/glimmer_gpu_test.cpp)
+set_source_files_properties(src/glimmer/glimmer_feedback_test.hip PROPERTIES
+    LANGUAGE CXX COMPILE_OPTIONS "-x;hip")
+add_library(uka_glimmer_feedback_test OBJECT src/glimmer/glimmer_feedback_test.hip)
+target_link_libraries(uka_glimmer_feedback_test PRIVATE uka_glimmer_graph)
+target_compile_options(uka_glimmer_feedback_test PRIVATE -O2 -Wall -Wextra -Werror
+    -fno-fast-math -ffp-contract=off ${HIP_ARCH_FLAGS})
+add_executable(uka-glimmer-gpu-test src/glimmer/glimmer_gpu_test.cpp
+    $<TARGET_OBJECTS:uka_glimmer_feedback_test>)
 target_link_libraries(uka-glimmer-gpu-test PRIVATE uka_glimmer_gpu)
 target_compile_options(uka-glimmer-gpu-test PRIVATE -O2 -Wall -Wextra -Werror
     -fno-fast-math -ffp-contract=off)
@@ -1360,4 +1367,110 @@ if(Python3_Interpreter_FOUND)
     uka_add_test(uka-reasoning-http cpu-fast "${Python3_EXECUTABLE}"
                  "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_reasoning_http_cpu.py"
                  $<TARGET_FILE:uka-reasoning-test> $<TARGET_FILE:uka-server-cpu-fixture>)
+endif()
+
+set(UKA_PCLQ_KIT "" CACHE PATH "Read-only KRT kit containing amd/real")
+if(UKA_PCLQ_KIT)
+    find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+    set(krt_real "${UKA_PCLQ_KIT}/amd/real")
+    set(pclq_build "${CMAKE_CURRENT_BINARY_DIR}/pclq-krt")
+    file(MAKE_DIRECTORY "${pclq_build}/amd/np4")
+    # KRT normally constructs blobs from CPU test cases. Add a cache constructor
+    # to a private copy, leaving all device functions unchanged.
+    file(READ "${krt_real}/blob.hpp" blob_header)
+    string(REPLACE "struct Blob{" "struct Blob{ explicit Blob(vector<U> words):v(std::move(words)){}"
+           blob_header "${blob_header}")
+    file(CONFIGURE OUTPUT "${pclq_build}/blob.hpp" CONTENT "${blob_header}" @ONLY)
+    configure_file("${krt_real}/dispatch.hpp" "${pclq_build}/dispatch.hpp" COPYONLY)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${krt_real}/blob.hpp")
+    set_source_files_properties(src/glimmer/pclq.hip src/glimmer/pclq_pack.hip
+        PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-x;hip")
+    add_dependencies(uka uka-glimmer-run)
+    add_library(uka_pclq STATIC src/glimmer/pclq.hip)
+    target_include_directories(uka_pclq PRIVATE "${pclq_build}")
+    target_link_libraries(uka_pclq PRIVATE OpenSSL::Crypto amdhip64)
+    target_link_libraries(uka_glimmer_gpu PRIVATE uka_pclq)
+    target_compile_definitions(uka_glimmer_gpu PRIVATE UKA_PCLQ)
+    add_executable(uka-pclq-audit EXCLUDE_FROM_ALL src/glimmer/pclq_audit.cpp)
+    target_link_libraries(uka-pclq-audit PRIVATE uka_pclq)
+    add_executable(uka-glimmer-history-check EXCLUDE_FROM_ALL tools/glimmer_history_check.cpp)
+    target_link_libraries(uka-glimmer-history-check PRIVATE uka_glimmer_gpu)
+    target_compile_options(uka-glimmer-history-check PRIVATE -O2 -Wall -Wextra -Werror
+        -fno-fast-math -ffp-contract=off ${HIP_ARCH_FLAGS})
+
+    # Direct runners own the selected GPU in separate processes. Share the
+    # PCLQ object without inheriting the HIP runtime from the HIP library.
+    add_library(uka_glimmer_direct OBJECT
+        ${UKA_GLIMMER_HIP_SOURCES}
+        src/runtime/amd/glimmer_ptds.cpp
+        src/kernels/native_runtime_ops.hip
+        src/runtime/amd/hsaco.cpp
+        src/runtime/amd/hsaco_audit.cpp)
+    target_link_libraries(uka_glimmer_direct PRIVATE uka_glimmer_graph)
+    target_include_directories(uka_glimmer_direct PRIVATE src/runtime/amd)
+    target_compile_definitions(uka_glimmer_direct PRIVATE UKA_PCLQ UKA_GLIMMER_NATIVE)
+    target_compile_options(uka_glimmer_direct PRIVATE -O3 -Wall -Wextra -Werror
+        -fno-fast-math -ffp-contract=off ${HIP_ARCH_FLAGS})
+
+    function(uka_glimmer_worker backend)
+        set(lib "uka_glimmer_${backend}")
+        add_library(${lib} STATIC ${ARGN} $<TARGET_OBJECTS:uka_glimmer_direct>
+            $<TARGET_OBJECTS:uka_pclq>)
+        target_include_directories(${lib} PRIVATE src/runtime/amd)
+        target_compile_definitions(${lib} PRIVATE UKA_GLIMMER_NATIVE)
+        target_compile_options(${lib} PRIVATE -O3 -Wall -Wextra -Werror
+            -Wno-unused-parameter -Wno-unused-result -Wno-unused-value)
+        target_link_options(${lib} INTERFACE -no-hip-rt)
+        target_link_libraries(${lib} PUBLIC uka_glimmer_graph PRIVATE
+            OpenSSL::Crypto ${UKA_LLVM_LIBRARY})
+        add_executable(uka-glimmer-run-${backend} EXCLUDE_FROM_ALL
+            src/glimmer/glimmer_run.cpp src/glimmer/glimmer_server.cpp)
+        target_compile_definitions(uka-glimmer-run-${backend} PRIVATE
+            UKA_GLIMMER_BACKEND="${backend}")
+        add_executable(uka-glimmer-gpu-test-${backend} EXCLUDE_FROM_ALL
+            src/glimmer/glimmer_gpu_test.cpp $<TARGET_OBJECTS:uka_glimmer_feedback_test>)
+        add_executable(uka-pclq-audit-${backend} EXCLUDE_FROM_ALL src/glimmer/pclq_audit.cpp)
+        foreach(tool uka-glimmer-run uka-glimmer-gpu-test uka-pclq-audit)
+            target_link_libraries(${tool}-${backend} PRIVATE ${lib})
+            target_compile_options(${tool}-${backend} PRIVATE -O3 -Wall -Wextra -Werror
+                -fno-fast-math -ffp-contract=off ${HIP_ARCH_FLAGS})
+        endforeach()
+        add_dependencies(uka uka-glimmer-run-${backend})
+    endfunction()
+
+    uka_glimmer_worker(native src/runtime/amd/native.cpp src/runtime/amd/hip_shim.cpp)
+    add_dependencies(uka-native uka-glimmer-run-native)
+
+    # Optional ROCr comparison worker. It shares only kernels and the
+    # Clang ABI helpers with the KFD worker. Each worker owns its own VM.
+    option(UKA_GLIMMER_AQL "Build the experimental Glimmer HSA queue runner" OFF)
+    if(UKA_GLIMMER_AQL)
+        get_filename_component(hip_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+        find_library(UKA_GLIMMER_HSA_LIBRARY hsa-runtime64 HINTS "${hip_bin}/../lib" REQUIRED)
+        find_path(UKA_GLIMMER_HSA_INCLUDE hsa/hsa.h HINTS "${hip_bin}/../include" REQUIRED)
+        set_source_files_properties(src/runtime/amd/glimmer_aql_steps.hip PROPERTIES
+            LANGUAGE CXX COMPILE_OPTIONS "-x;hip;-fno-fast-math;-ffp-contract=off;${HIP_ARCH_FLAGS}")
+        uka_glimmer_worker(aql src/runtime/amd/glimmer_aql.cpp src/runtime/amd/glimmer_aql_steps.hip)
+        target_compile_definitions(uka-glimmer-run-aql PRIVATE UKA_GLIMMER_AQL)
+        target_include_directories(uka_glimmer_aql PRIVATE "${UKA_GLIMMER_HSA_INCLUDE}")
+        target_link_libraries(uka_glimmer_aql PRIVATE ${UKA_GLIMMER_HSA_LIBRARY})
+    endif()
+
+    add_executable(uka-pclq-pack EXCLUDE_FROM_ALL src/glimmer/pclq_pack.hip)
+    set_target_properties(uka-pclq-pack PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${pclq_build}")
+    target_link_libraries(uka-pclq-pack PRIVATE amdhip64)
+    foreach(target uka_pclq uka-pclq-pack)
+        target_include_directories(${target} PRIVATE "${krt_real}")
+        target_compile_features(${target} PRIVATE cxx_std_20)
+        target_compile_options(${target} PRIVATE -O3 -ffp-contract=off -DDIRECT_RT
+            -fgpu-default-stream=per-thread ${HIP_ARCH_FLAGS})
+    endforeach()
+    find_program(PCLQ_GXX g++ REQUIRED)
+    add_custom_command(OUTPUT "${pclq_build}/amd/np4/libnp4.so"
+        COMMAND "${PCLQ_GXX}" -shared -O3 -fopenmp -fPIC -std=c++17 -ffp-contract=off
+            "${UKA_PCLQ_KIT}/amd/model/code/pclq_rt_transcode_cpu.cpp"
+            -o "${pclq_build}/amd/np4/libnp4.so"
+        DEPENDS "${UKA_PCLQ_KIT}/amd/model/code/pclq_rt_transcode_cpu.cpp" VERBATIM)
+    add_custom_target(uka-pclq-np4 DEPENDS "${pclq_build}/amd/np4/libnp4.so")
+    add_dependencies(uka-pclq-pack uka-pclq-np4)
 endif()

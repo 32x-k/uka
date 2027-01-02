@@ -31,6 +31,8 @@ struct GlimmerLoadStats {
 // stable). `config` must already describe the checkpoint.
 bool load_glimmer_weights(const std::filesystem::path& dir, const GlimmerConfig& config,
                           GlimmerWeights& weights, std::string& error,
-                          GlimmerLoadStats* stats = nullptr);
+                          GlimmerLoadStats* stats = nullptr,
+                          const std::filesystem::path& pclq_cache = {},
+                          const std::filesystem::path& bf16_dir = {});
 
 } // namespace uka::glimmer

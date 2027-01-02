@@ -514,7 +514,7 @@ bool generate_speculative(Server& server, std::span<const int32_t> prompt, int64
     gpu::drafter_cache_truncate(*server.drafter_cache, 0);
     std::vector<int64_t> taps(server.drafter_config.target_layer_ids.begin(),
                               server.drafter_config.target_layer_ids.end());
-    gpu::GpuSpecTarget target(*server.model, *server.cache, server.config, taps);
+    gpu::GpuSpecTarget target(*server.model, *server.cache, server.config, taps, server.chunk);
     gpu::GpuSpecDrafter spec_drafter(*server.drafter, *server.drafter_cache, *server.model,
                                      server.drafter_config);
     SpeculativeResult result;
@@ -753,7 +753,8 @@ int run_glimmer_server(const GlimmerServerOptions& options) {
         return 1;
     }
     GlimmerLoadStats stats;
-    if (!load_glimmer_weights(options.model_dir, server.config, server.weights, error, &stats)) {
+    if (!load_glimmer_weights(options.model_dir, server.config, server.weights, error, &stats,
+                              options.pclq_cache, options.bf16_dir)) {
         std::printf("error: %s\n", error.c_str());
         return 1;
     }
@@ -807,6 +808,12 @@ int run_glimmer_server(const GlimmerServerOptions& options) {
     const bool r9700_present = gpu_arch_present("gfx1201");
     const bool igpu_present = gpu_arch_present("gfx1151");
     server.capacity = options.max_seq;
+    server.weights.pclq_dense = options.pclq_dense;
+    if (!gpu::check_pclq_memory(server.weights, server.capacity, server.have_drafter,
+                                r9700_present, error)) {
+        std::fprintf(stderr, "%s\n", error.c_str());
+        return 1;
+    }
     server.hcp_adapter = hcp::Adapter(*hcp_mode, server.config, r9700_present, igpu_present,
                                       static_cast<uint64_t>(server.capacity));
     server.hcp_adapter.validate_weights(server.weights,
@@ -841,7 +848,8 @@ int run_glimmer_server(const GlimmerServerOptions& options) {
             return 1;
         }
         server.drafter_cache =
-            gpu::create_drafter_cache(server.drafter_config, server.capacity, error);
+            gpu::create_drafter_cache(server.drafter_config, server.capacity, error,
+                                      !server.weights.pclq_cache.empty());
         if (server.drafter_cache == nullptr) {
             std::printf("error: %s\n", error.c_str());
             gpu::destroy_drafter(server.drafter);

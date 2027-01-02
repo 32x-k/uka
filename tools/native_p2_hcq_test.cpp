@@ -196,10 +196,11 @@ void test_kernarg_alignment() {
 }
 
 void test_long_chain() {
-  for (size_t n : {255u, 256u, 257u, 1358u}) {
+  for (size_t n : std::array<size_t, 7>{255, 256, 257, 1358, 1366, 1571, hcq::max_steps}) {
     std::vector<hcq::TemplateStep> steps(n, test_step(0));
     hcq::TemplateImage image(120001, steps);
     require(image.dword_count() == n * 48 + 10, "long chain length");
+    require(image.dword_count() <= hcq::max_ib_dwords, "long chain exceeds IB cap");
     std::vector<uint32_t> ib(image.dword_count() + 1, 0xdeadbeef);
     image.materialize(ib, std::vector<uint64_t>(n, steps.front().entry), 4096, 8192);
     auto expected = ib;

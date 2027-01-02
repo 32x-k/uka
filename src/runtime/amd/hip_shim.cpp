@@ -1,9 +1,10 @@
 // HIP host-API replacement backed by the direct KFD/PM4 native runtime.
-// This translation unit is linked only into uka-native; the production HIP
-// binary continues to use libamdhip64 unchanged.
+// Only direct runners link this translation unit. The HIP binaries use
+// libamdhip64 unchanged.
 
 #include "readback_stats.hpp"
 #include "native.hpp"
+#include "hip_kernel_abi.hpp"
 #include "hcq_template.hpp"
 
 #include <hip/hip_runtime_api.h>
@@ -50,6 +51,8 @@ std::string_view nano_kernel_access(const void* function);
 namespace {
 
 using uka::amd::KernelImage;
+using uka::amd::detail::extract_hsaco;
+using uka::amd::detail::pack_kernel_arguments;
 using uka::amd::MemoryDomain;
 using uka::amd::NativeAllocation;
 using uka::amd::NativeDevice;
@@ -434,6 +437,12 @@ void discover_devices_locked(State& s) {
         {110501, "gfx1151", "AMD Radeon 8060S (native KFD)", 96ull << 30, 40, true},
     };
     for (const auto& spec : specs) {
+#if defined(UKA_GLIMMER_NATIVE)
+        // This worker owns just one VM. KFD topology is independent of
+        // HIP_VISIBLE_DEVICES, so don't open the other GPU at startup.
+        const char* target = std::getenv("UKA_GLIMMER_NATIVE_ARCH");
+        if (std::strcmp(target ? target : "gfx1201", spec.arch)) continue;
+#endif
         try {
             DeviceContext ctx;
             ctx.ordinal = static_cast<int>(s.devices.size());
@@ -711,52 +720,6 @@ hipError_t synchronize_unlocked(State& s) {
     }
 }
 
-uint16_t as_u16(uint32_t v) { return static_cast<uint16_t>(v); }
-
-void write_scalar(std::byte* dst, uint32_t value) {
-    std::memcpy(dst, &value, sizeof(value));
-}
-void write_scalar16(std::byte* dst, uint16_t value) {
-    std::memcpy(dst, &value, sizeof(value));
-}
-
-std::vector<std::byte> pack_kernel_arguments(
-    const KernelImage& image, void* const* params, std::array<uint32_t, 3> groups,
-    std::array<uint32_t, 3> threads, uint32_t dynamic_lds) {
-    std::vector<std::byte> packed(image.kernarg_size);
-    size_t explicit_index = 0;
-    for (const auto& arg : image.arguments) {
-        if (arg.offset >= packed.size() || arg.size > packed.size() - arg.offset)
-            throw std::runtime_error("kernel argument escapes HSACO kernarg segment");
-        std::byte* dst = packed.data() + arg.offset;
-        if (!arg.hidden) {
-            if (!params || !params[explicit_index])
-                throw std::runtime_error("missing explicit HIP kernel argument");
-            std::memcpy(dst, params[explicit_index], arg.size);
-            ++explicit_index;
-            continue;
-        }
-        if (arg.kind == "hidden_block_count_x") write_scalar(dst, groups[0]);
-        else if (arg.kind == "hidden_block_count_y") write_scalar(dst, groups[1]);
-        else if (arg.kind == "hidden_block_count_z") write_scalar(dst, groups[2]);
-        else if (arg.kind == "hidden_group_size_x") write_scalar16(dst, as_u16(threads[0]));
-        else if (arg.kind == "hidden_group_size_y") write_scalar16(dst, as_u16(threads[1]));
-        else if (arg.kind == "hidden_group_size_z") write_scalar16(dst, as_u16(threads[2]));
-        else if (arg.kind == "hidden_grid_dims") {
-            const uint16_t dims = 1 + uint16_t(groups[1] * threads[1] != 1) +
-                                  uint16_t(groups[2] * threads[2] != 1);
-            write_scalar16(dst, dims);
-        }
-        else if (arg.kind == "hidden_dynamic_lds_size") write_scalar(dst, dynamic_lds);
-        // Remainder/global-offset/printf-like fields intentionally stay zero.
-    }
-    if (explicit_index != image.explicit_argument_count)
-        throw std::runtime_error("HIP kernel explicit argument count mismatch");
-    return packed;
-}
-
-std::vector<std::byte> extract_hsaco(const void* bundle, const char* arch);
-
 const KernelImage& kernel_image_locked(State& s, const void* function, int device) {
     auto module_it = s.kernel_module.find(function);
     if (module_it == s.kernel_module.end())
@@ -779,6 +742,12 @@ const KernelImage& kernel_image_locked(State& s, const void* function, int devic
 }
 
 StreamState& stream_state_locked(State& s, hipStream_t stream) {
+#if defined(UKA_GLIMMER_NATIVE)
+    // A single inference thread issues Glimmer and PCLQ work. The latter
+    // is compiled with -fgpu-default-stream=per-thread. Preserve the PTDS
+    // handle in captured nodes, and use one implicit submission queue.
+    if (stream == hipStreamPerThread) stream = nullptr;
+#endif
     if (!stream) {
         const int device = valid_device_locked(s, tls_current_device) ? tls_current_device : 0;
         auto& result = s.default_streams[device];
@@ -2250,45 +2219,6 @@ hipError_t execute_hcq_graph_locked(State& s, ShimGraphExec& exec) {
     }
 }
 
-uint64_t rd64le(const unsigned char* p) {
-    uint64_t v = 0;
-    for (unsigned i = 0; i < 8; ++i) v |= uint64_t(p[i]) << (8 * i);
-    return v;
-}
-
-std::vector<std::byte> extract_hsaco(const void* bundle, const char* arch) {
-    static constexpr unsigned char magic[] = "__CLANG_OFFLOAD_BUNDLE__";
-    const auto* bytes = static_cast<const unsigned char*>(bundle);
-    if (!bytes || std::memcmp(bytes, magic, 24) != 0)
-        throw std::runtime_error("invalid clang offload bundle magic");
-    const uint64_t count = rd64le(bytes + 24);
-    size_t pos = 32;
-    const std::string wanted1 = std::string("hip-amdgcn-amd-amdhsa--") + arch;
-    const std::string wanted2 = std::string("hipv4-amdgcn-amd-amdhsa--") + arch;
-    for (uint64_t i = 0; i < count; ++i) {
-        const uint64_t offset = rd64le(bytes + pos);
-        const uint64_t size = rd64le(bytes + pos + 8);
-        const uint64_t id_size = rd64le(bytes + pos + 16);
-        pos += 24;
-        const std::string id(reinterpret_cast<const char*>(bytes + pos), id_size);
-        pos += id_size;
-        if ((id == wanted1 || id == wanted2) && size) {
-            std::vector<std::byte> out(size);
-            std::memcpy(out.data(), bytes + offset, size);
-            if (std::getenv("UKA_NATIVE_DEBUG")) {
-                const auto* eh = reinterpret_cast<const unsigned char*>(out.data());
-                std::fprintf(stderr,
-                    "[native-shim] hsaco id=%s offset=%llu size=%llu ident=%02x%02x%02x%02x%02x%02x%02x%02x%02x flags=%02x%02x%02x%02x\n",
-                    id.c_str(), (unsigned long long)offset, (unsigned long long)size,
-                    eh[0],eh[1],eh[2],eh[3],eh[4],eh[5],eh[6],eh[7],eh[8],
-                    eh[48],eh[49],eh[50],eh[51]);
-            }
-            return out;
-        }
-    }
-    throw std::runtime_error(std::string("embedded HSACO for ") + arch + " not found");
-}
-
 hipError_t allocate_impl(void** ptr, size_t bytes, bool host) {
     if (!ptr) return hipErrorInvalidValue;
     *ptr = nullptr;
@@ -3604,6 +3534,16 @@ bool convert_copy_node_locked(State& s, ShimGraphNode& node) {
     }
 }
 
+static bool can_use_fixed_ib(const ShimGraphExec& exec) {
+    const auto& nodes = exec.nodes;
+    if (nodes.empty() || nodes.size() > uka::amd::hcq::max_steps) return false;
+    for (const auto& node : nodes)
+        if (node->kind != ShimGraphNode::Kind::kernel ||
+            node->stream != nodes.front()->stream || node->device != exec.device)
+            return false;
+    return true;
+}
+
 hipError_t hipGraphInstantiate(hipGraphExec_t* out, hipGraph_t graph,
                                hipGraphNode_t*, char*, size_t) {
     if (!out || !graph) return hipErrorInvalidValue;
@@ -3626,6 +3566,12 @@ hipError_t hipGraphInstantiate(hipGraphExec_t* out, hipGraph_t graph,
     }
     ShimGraphExec* raw = exec.get();
     hipGraphExec_t handle = reinterpret_cast<hipGraphExec_t>(raw);
+#if defined(UKA_GLIMMER_NATIVE)
+    // The model stages token IDs and position outside its captured graph.
+    // Only wholly local kernel chains qualify for immutable IB replay.
+    exec->fixed_ib = can_use_fixed_ib(*exec) &&
+        std::ranges::all_of(exec->nodes, [](const auto& node) { return node->origin; });
+#endif
     s.execs.emplace(handle, std::move(exec));
     *out = handle;
     return hipSuccess;
@@ -3719,12 +3665,7 @@ bool uka_native_fixed_ib(hipGraphExec_t exec) {
     std::lock_guard lock(s.mutex);
     auto it = s.execs.find(exec);
     if (it == s.execs.end() || it->second->hcq_attempted) return false;
-    const auto& nodes = it->second->nodes;
-    if (nodes.empty() || nodes.size() > uka::amd::hcq::max_steps) return false;
-    for (const auto& node : nodes)
-        if (node->kind != ShimGraphNode::Kind::kernel ||
-            node->stream != nodes.front()->stream || node->device != it->second->device)
-            return false;
+    if (!can_use_fixed_ib(*it->second)) return false;
     it->second->fixed_ib = true;
     return true;
 }
@@ -3761,6 +3702,20 @@ hipError_t hipGraphLaunch(hipGraphExec_t exec, hipStream_t stream) try {
         graph.hcq_attempted = true;
         graph.hcq_queue = &queue;
         graph.hcq_active = build_hcq_batches_locked(s, graph, queue);
+#if defined(UKA_GLIMMER_NATIVE)
+        // A successful launch alone does not distinguish fixed IB from the
+        // individual-dispatch fallback. Make benchmark runs fail closed.
+        if (const char* strict = std::getenv("UKA_GLIMMER_REQUIRE_IB"); strict && *strict == '1') {
+            if (!graph.fixed_ib || !graph.hcq_active || graph.hcq_batches.size() != 1) {
+                // A retry of this graph must also pass the strict check.
+                graph.hcq_attempted = false;
+                std::fprintf(stderr, "[glimmer] fixed IB rejected nodes=%zu limit=%zu\n",
+                             graph.nodes.size(), uka::amd::hcq::max_steps);
+                return fail(hipErrorNotSupported, "Glimmer graph did not bind a fixed IB");
+            }
+            std::fprintf(stderr, "[glimmer] fixed IB nodes=%zu\n", graph.nodes.size());
+        }
+#endif
         if (s.debug && graph.hcq_active)
             std::fprintf(stderr, "[native-shim] HCQ graph replay active: batches=%zu nodes=%zu\n",
                          graph.hcq_batches.size(), graph.nodes.size());

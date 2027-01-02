@@ -26,6 +26,7 @@
 namespace uka::glimmer {
 
 struct SpeculativeStats {
+    double decode_seconds = 0.0;
     int64_t rounds = 0;          // verify rounds (including plain steps)
     int64_t drafted = 0;         // tokens the drafter proposed
     int64_t accepted = 0;        // proposals the target confirmed
@@ -132,6 +133,13 @@ public:
     virtual bool forward(std::span<const int32_t> tokens, int64_t start,
                          std::span<float> logits, std::span<float> taps,
                          std::string& error) = 0;
+    // Optional device reduction. The same loop verifies the returned IDs.
+    virtual bool has_greedy_verify() const { return false; }
+    virtual bool verify_greedy(std::span<const int32_t>, int64_t, std::span<int32_t>,
+                               std::span<float>, std::string& error) {
+        error = "target cannot verify to ids";
+        return false;
+    }
     // Preferred prompt-chunk size. The speculative loop feeds the prompt in
     // these chunks so a 262K prompt never needs a prompt_count * vocab logits
     // buffer. 1 means "use the default whole-buffer fallback".
@@ -153,11 +161,19 @@ class SpecDrafter {
 public:
     virtual ~SpecDrafter() = default;
     virtual int64_t block_size() const = 0;
+    // Start a prompt at position zero. A local drafter can ask for
+    // history from a later absolute row. The target still sees all tokens.
+    virtual int64_t begin_prefill(int64_t /*tokens*/) { return 0; }
     virtual bool append(std::span<const float> taps, int64_t first, std::string& error) = 0;
     virtual bool propose(int32_t anchor, int64_t position, int64_t n,
                          std::span<int32_t> out, std::string& error) = 0;
     virtual void truncate(int64_t length) = 0;
 };
+
+// Use the same prompt chunks, absolute history positions and final
+// logits for both the host and device-controlled greedy loops.
+bool prefill_speculative_prompt(SpecTarget& target, SpecDrafter& drafter, std::span<const int32_t> prompt,
+                    std::vector<float>& last_logits, SpeculativeStats& stats, std::string& error);
 
 // Runs the prompt through the target, then decodes until `max_new` tokens were
 // produced or a token in `eos` was emitted. `draft_width` 0 means a plain greedy

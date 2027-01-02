@@ -251,8 +251,14 @@ bool GlimmerWeights::validate(std::string& error) const {
         }
         return true;
     };
-    if (!check(embed_tokens, config.vocab, config.hidden, "embed_tokens")) return false;
-    if (!check(lm_head, config.vocab, config.hidden, "lm_head")) return false;
+    if (!bf16_embed.empty() || !bf16_head.empty()) {
+        const size_t elements = size_t(config.vocab) * config.hidden;
+        if (bf16_embed.size() != elements || bf16_head.size() != elements) {
+            error = "invalid Glimmer BF16 boundaries";
+            return false;
+        }
+    } else if (!check(embed_tokens, config.vocab, config.hidden, "embed_tokens") ||
+               !check(lm_head, config.vocab, config.hidden, "lm_head")) return false;
     if (final_norm.size() != static_cast<size_t>(config.hidden)) {
         error = "final norm size mismatch";
         return false;
@@ -265,14 +271,16 @@ bool GlimmerWeights::validate(std::string& error) const {
         const GlimmerLayerWeights& layer = layers[static_cast<size_t>(i)];
         const int64_t aw = config.attn_width();
         const int64_t kw = config.kv_width();
-        if (!check(layer.q_proj, aw, config.hidden, "q_proj")) return false;
-        if (!check(layer.k_proj, kw, config.hidden, "k_proj")) return false;
-        if (!check(layer.v_proj, kw, config.hidden, "v_proj")) return false;
-        if (!check(layer.gate_proj, aw, config.hidden, "gate_proj")) return false;
-        if (!check(layer.o_proj, config.hidden, aw, "o_proj")) return false;
-        if (!check(layer.ffn_gate, config.intermediate, config.hidden, "ffn_gate")) return false;
-        if (!check(layer.ffn_up, config.intermediate, config.hidden, "ffn_up")) return false;
-        if (!check(layer.ffn_down, config.hidden, config.intermediate, "ffn_down")) return false;
+        if (pclq_cache.empty()) {
+            if (!check(layer.q_proj, aw, config.hidden, "q_proj")) return false;
+            if (!check(layer.k_proj, kw, config.hidden, "k_proj")) return false;
+            if (!check(layer.v_proj, kw, config.hidden, "v_proj")) return false;
+            if (!check(layer.gate_proj, aw, config.hidden, "gate_proj")) return false;
+            if (!check(layer.o_proj, config.hidden, aw, "o_proj")) return false;
+            if (!check(layer.ffn_gate, config.intermediate, config.hidden, "ffn_gate")) return false;
+            if (!check(layer.ffn_up, config.intermediate, config.hidden, "ffn_up")) return false;
+            if (!check(layer.ffn_down, config.hidden, config.intermediate, "ffn_down")) return false;
+        }
         const auto norm_ok = [&](std::span<const float> w) {
             return w.size() == static_cast<size_t>(config.hidden);
         };
@@ -361,6 +369,10 @@ bool glimmer_forward_cpu_taps(const GlimmerWeights& weights, GlimmerKvCache& cac
                               std::span<float> logits, const GlimmerTapOutput& taps,
                               std::string& error) {
     const GlimmerConfig& cfg = weights.config;
+    if (!weights.pclq_cache.empty() || !weights.bf16_embed.empty()) {
+        error = "PCLQ or BF16 requires the HIP executor";
+        return false;
+    }
     if (!weights.validate(error)) return false;
     if (cache.config.hidden != cfg.hidden || cache.capacity <= 0) {
         error = "KV cache does not match the model";

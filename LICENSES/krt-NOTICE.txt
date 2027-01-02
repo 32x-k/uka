@@ -1,0 +1,20 @@
+Kumiko Runtime (krt)
+Copyright (c) 2026-2027 Altena Works
+
+This repository (CUDA/C++17/Rust/Python source code, Lean 4 formal proofs,
+architecture specifications, figures, brand assets, benchmarks, and
+documentation authored by Altena Works) is fully open-source under the
+MIT License (SPDX-License-Identifier: MIT). See LICENSE for full terms.
+
+Third-Party Models, SDKs & Ecosystem Notices:
+- Kumiko Runtime executes quantized checkpoints derived from third-party
+  pretrained language models. All third-party pretrained model weights,
+  tokenizers, and configurations remain subject to their respective upstream
+  licenses and usage policies.
+- Optional Noesis-Halo integration links dynamically at runtime against
+  Altena-Works/Noesis-Halo or Altena-Works/llama.cpp-noesis (unmodified
+  upstream ggml-org/llama.cpp retains its original MIT license and copyright
+  notices).
+- Optional OptiX RT-Core plugin source under csrc/optix_plugin/ builds
+  against user-supplied NVIDIA OptiX SDK headers (not redistributed here)
+  under NVIDIA's respective SDK license terms.

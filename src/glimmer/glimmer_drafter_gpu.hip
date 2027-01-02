@@ -12,14 +12,21 @@
 //     1e-6, half-split NeoX RoPE at theta 500000,
 //   * dynamic convolution with kernel 2 / group 16, coefficients projected from
 //     the pre-projection input and shared by both convolution sides,
-//   * BF16 KV cache indexed linearly by position.
+//   * BF16 KV cache with absolute positions and optional sliding storage.
 
 #include "uka/glimmer_drafter_gpu.hpp"
+#include "glimmer_rerank.hpp"
+#include "glimmer_resident.hpp"
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -134,6 +141,10 @@ __global__ void w4a16_gemm_kernel(const uint8_t* __restrict__ packed,
                                   const uint16_t* __restrict__ offset, const float* __restrict__ x,
                                   int64_t rows, int64_t cols, int64_t tokens,
                                   float* __restrict__ out) {
+    const int64_t start = static_cast<int64_t>(blockIdx.y) * MT;
+    x += start * cols;
+    out += start * rows;
+    tokens -= start;
     const int64_t first = static_cast<int64_t>(blockIdx.x) * RPW;
     const int lane = static_cast<int>(threadIdx.x);
     const int64_t groups = cols / 256;
@@ -201,6 +212,8 @@ __global__ void w4a16_gemm_kernel(const uint8_t* __restrict__ packed,
     }
 }
 
+#include "glimmer_drafter_rows.hpp"
+
 // Scalar fallback for widths whose packed row is not a multiple of 16 bytes.
 __global__ void w4a16_gemv_scalar_kernel(const uint8_t* __restrict__ packed,
                                          const uint16_t* __restrict__ scale,
@@ -250,6 +263,42 @@ __global__ void bf16_gemv_kernel(const uint16_t* __restrict__ weights,
         acc = wave_sum(acc);
         if (lane == 0) out[t * gridDim.x + n] = acc;
     }
+}
+
+// Reuse the convolution and selector weights across the block. Each
+// lane still accumulates eight consecutive values at a time, in the
+// same FP32 order as bf16_gemv_kernel. All launches are full tiles.
+template <int T, int RPW, int Unroll>
+__global__ __launch_bounds__(32) void bf16_draft_rows(const uint16_t* __restrict__ weights,
+             const float* __restrict__ x, int cols, float* __restrict__ out) {
+    const int first = blockIdx.x * RPW;
+    const int lane = threadIdx.x;
+    const int start = blockIdx.y * T;
+    float sum[RPW][T]{};
+#pragma unroll Unroll
+    for (int col = lane * 8; col < cols; col += 256) {
+        uint16_t raw[RPW][8];
+#pragma unroll
+        for (int r = 0; r < RPW; r++)
+            __builtin_memcpy(raw[r],weights + (first + r) * cols + col,16);
+#pragma unroll
+        for (int t = 0; t < T; t++) {
+            float src[8];
+            __builtin_memcpy(src,x + (start + t)*cols + col,32);
+#pragma unroll
+            for (int r = 0; r < RPW; r++)
+#pragma unroll
+                for (int i = 0; i < 8; i++)
+                    sum[r][t] += bf16_bits_to_float(raw[r][i]) * src[i];
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RPW; r++)
+#pragma unroll
+        for (int t = 0; t < T; t++) {
+            const float total = wave_sum(sum[r][t]);
+            if (lane == 0) out[(start + t) * gridDim.x * RPW + first + r] = total;
+        }
 }
 
 // Scalar fallback for widths whose BF16 row is not a multiple of 16 bytes.
@@ -324,7 +373,9 @@ __global__ void head_rmsnorm_kernel(const float* __restrict__ x, const float* __
 
 // Half-split NeoX RoPE, matching glimmer_apply_rope / drafter_rope_neox.
 __global__ void rope_kernel(float* __restrict__ values, int heads, int head_dim,
-                            int64_t start_position, float theta) {
+                            int64_t start_position, float theta,
+                            const int32_t* position_dev) {
+    if (position_dev) start_position = *position_dev;
     const int64_t row = blockIdx.x;
     const int head = blockIdx.y;
     const int64_t position = start_position + row;
@@ -369,9 +420,14 @@ __global__ void conv_kernel(const float* __restrict__ in, const uint16_t* __rest
 // Store [rows][kv_width] float K/V into the BF16 cache at [position][kv_heads][head_dim].
 __global__ void store_kv_kernel(uint16_t* __restrict__ k_cache, uint16_t* __restrict__ v_cache,
                                 const float* __restrict__ k, const float* __restrict__ v,
-                                int64_t start_position, int width) {
+                                int64_t start_position, int width, int64_t slots,
+                                const int32_t* position_dev, const int* committed = nullptr) {
+    if (committed && static_cast<int>(blockIdx.x) >= *committed) return;
+    if (position_dev) start_position = *position_dev;
     const int r = static_cast<int>(blockIdx.x);
-    const int64_t position = start_position + r;
+    // A chunk may itself be longer than the ring. Write each slot once.
+    if (gridDim.x - r > slots) return;
+    const int64_t position = (start_position + r) % slots;
     for (int c = static_cast<int>(threadIdx.x); c < width; c += static_cast<int>(blockDim.x)) {
         k_cache[position * width + c] = float_to_bf16_bits(k[r * width + c]);
         v_cache[position * width + c] = float_to_bf16_bits(v[r * width + c]);
@@ -382,12 +438,20 @@ __global__ void store_kv_kernel(uint16_t* __restrict__ k_cache, uint16_t* __rest
 __global__ void attention_kernel(const float* __restrict__ q, const uint16_t* __restrict__ k_cache,
                                  const uint16_t* __restrict__ v_cache, int heads, int kv_heads,
                                  int head_dim, int64_t position, int64_t last_key, int64_t window,
-                                 float* __restrict__ out) {
+                                 int64_t slots, float* __restrict__ out, const int32_t* position_dev) {
+    if (position_dev) {
+        position = *position_dev;
+        last_key = position + gridDim.x - 1;
+    }
     const int r = static_cast<int>(blockIdx.x);
     const int h = static_cast<int>(blockIdx.y);
     const int64_t p = position + r;
     const int64_t first = p - window + 1 > 0 ? p - window + 1 : 0;
     const int64_t count = last_key - first + 1;
+    const int64_t start = first % slots;
+    const auto slot = [=](int64_t k) {
+        return start + k < slots ? start + k : start + k - slots;
+    };
     const int group = heads / kv_heads;
     const int kvh = h / group;
     const int64_t width = static_cast<int64_t>(kv_heads) * head_dim;
@@ -398,7 +462,7 @@ __global__ void attention_kernel(const float* __restrict__ q, const uint16_t* __
     float local_max = -INFINITY;
     for (int64_t k = static_cast<int64_t>(threadIdx.x); k < count;
          k += static_cast<int64_t>(blockDim.x)) {
-        const uint16_t* kh = k_cache + (first + k) * width + static_cast<int64_t>(kvh) * head_dim;
+        const uint16_t* kh = k_cache + slot(k) * width + static_cast<int64_t>(kvh) * head_dim;
         float acc = 0.0f;
         for (int i = 0; i < head_dim; ++i) acc += qh[i] * bf16_bits_to_float(kh[i]);
         const float score = acc * scale;
@@ -435,7 +499,7 @@ __global__ void attention_kernel(const float* __restrict__ q, const uint16_t* __
     for (int i = static_cast<int>(threadIdx.x); i < head_dim; i += static_cast<int>(blockDim.x)) {
         float acc = 0.0f;
         for (int64_t k = 0; k < count; ++k) {
-            const uint16_t* vh = v_cache + (first + k) * width + static_cast<int64_t>(kvh) * head_dim;
+            const uint16_t* vh = v_cache + slot(k) * width + static_cast<int64_t>(kvh) * head_dim;
             acc += scores[k] * inv_sum * bf16_bits_to_float(vh[i]);
         }
         out[(static_cast<int64_t>(r) * heads + h) * head_dim + i] = acc;
@@ -578,19 +642,22 @@ struct DeviceLayer {
 };
 
 struct Drafter {
+    uint64_t graph_cache = 0;
+    MatrixView graph_embedding{}, graph_head{};
+    std::array<hipGraphExec_t, 3> propose_exec{};
+    hipStream_t stream = nullptr;
     DrafterConfig config;
     DeviceMatrix fc;
     float* hidden_norm = nullptr;
     float* output_norm = nullptr;
     uint16_t* selector_hidden = nullptr;
-    uint16_t* predecessor = nullptr;
-    uint16_t* successor = nullptr;
     std::vector<DeviceLayer> layers;
 
-    // Kept for the host-side selector walk.
+    // Borrow the codebooks from the loaded weights for the request lifetime.
     const DrafterWeights* host = nullptr;
 
-    // Scratch (rows <= block_size).
+    // Context chunks can be larger than a proposal block.
+    float* taps = nullptr;
     int64_t max_rows = 0;
     float* fused = nullptr;
     float* normed = nullptr;
@@ -616,8 +683,13 @@ struct DrafterCacheLayer {
 };
 
 struct DrafterCache {
+    inline static std::atomic<uint64_t> next_id{1};
+    const uint64_t identity = next_id.fetch_add(1, std::memory_order_relaxed);
     DrafterConfig config;
     int64_t capacity = 0;
+    int64_t slots = 0;
+    int64_t first_query = 0;
+    bool sequential = false;
     int64_t length = 0;
     std::vector<DrafterCacheLayer> layers;
     size_t bytes = 0;
@@ -625,7 +697,17 @@ struct DrafterCache {
 
 namespace {
 
+void clear_graphs(Drafter& drafter) {
+    for (auto& exec : drafter.propose_exec) {
+        if (exec) (void)hipGraphExecDestroy(exec);
+        exec = nullptr;
+    }
+    drafter.graph_cache = 0;
+}
+
 void release_scratch(Drafter& drafter) {
+    clear_graphs(drafter);
+    device_free(drafter.taps);
     device_free(drafter.fused);
     device_free(drafter.normed);
     device_free(drafter.coeff);
@@ -653,24 +735,26 @@ bool ensure_scratch(Drafter& drafter, int64_t rows, std::string& error) {
         *dst = device_alloc<float>(count * sizeof(float), error, what);
         return *dst != nullptr;
     };
-    if (!alloc(&drafter.fused, r * c.hidden, "drafter fused") ||
+    const size_t block = std::min(r, static_cast<size_t>(c.block_size));
+    if (!alloc(&drafter.taps, r * c.feature_width(), "drafter taps") ||
+        !alloc(&drafter.fused, r * c.hidden, "drafter fused") ||
         !alloc(&drafter.normed, r * c.hidden, "drafter normed") ||
-        !alloc(&drafter.coeff, r * c.dynamic_width(), "drafter coeff") ||
-        !alloc(&drafter.conv, r * c.hidden, "drafter conv") ||
-        !alloc(&drafter.q, r * c.attn_width(), "drafter q") ||
+        !alloc(&drafter.coeff, block * c.dynamic_width(), "drafter coeff") ||
+        !alloc(&drafter.conv, block * c.hidden, "drafter conv") ||
+        !alloc(&drafter.q, block * c.attn_width(), "drafter q") ||
         !alloc(&drafter.k, r * c.kv_width(), "drafter k") ||
         !alloc(&drafter.v, r * c.kv_width(), "drafter v") ||
-        !alloc(&drafter.attention, r * c.attn_width(), "drafter attention") ||
-        !alloc(&drafter.branch, r * c.hidden, "drafter branch") ||
-        !alloc(&drafter.gate, r * c.intermediate, "drafter gate") ||
-        !alloc(&drafter.up, r * c.intermediate, "drafter up") ||
-        !alloc(&drafter.hidden, r * c.hidden, "drafter hidden") ||
-        !alloc(&drafter.selector, r * c.selector_rank, "drafter selector") ||
-        !alloc(&drafter.logits, r * c.vocab, "drafter logits")) {
+        !alloc(&drafter.attention, block * c.attn_width(), "drafter attention") ||
+        !alloc(&drafter.branch, block * c.hidden, "drafter branch") ||
+        !alloc(&drafter.gate, block * c.intermediate, "drafter gate") ||
+        !alloc(&drafter.up, block * c.intermediate, "drafter up") ||
+        !alloc(&drafter.hidden, block * c.hidden, "drafter hidden") ||
+        !alloc(&drafter.selector, block * c.selector_rank, "drafter selector") ||
+        !alloc(&drafter.logits, block * c.vocab, "drafter logits")) {
         release_scratch(drafter);
         return false;
     }
-    drafter.block_tokens = device_alloc<int32_t>(r * sizeof(int32_t), error, "drafter tokens");
+    drafter.block_tokens = device_alloc<int32_t>((block + 1) * sizeof(int32_t), error, "drafter tokens");
     if (drafter.block_tokens == nullptr) {
         release_scratch(drafter);
         return false;
@@ -679,8 +763,8 @@ bool ensure_scratch(Drafter& drafter, int64_t rows, std::string& error) {
     return true;
 }
 
-// Runs the projection with the GEMV kernel (the drafter only ever projects a
-// block of at most block_size rows, so the wave-per-row form is competitive).
+// Appended context can span an entire prefill chunk. Split it into token
+// tiles so one wave never iterates serially over the entire prompt.
 void project_view(hipStream_t stream, const MatrixView& matrix, const float* x, int64_t tokens,
                   float* out) {
     const bool vectorised = (matrix.cols / 2) % kPackedBytesPerStep == 0;
@@ -693,7 +777,9 @@ void project_view(hipStream_t stream, const MatrixView& matrix, const float* x, 
             constexpr int mt = decltype(tag_mt)::value;
             constexpr int rpw = decltype(tag_rpw)::value;
             const int64_t blocks = (matrix.rows + rpw - 1) / rpw;
-            w4a16_gemm_kernel<mt, rpw><<<static_cast<unsigned>(blocks), kLanes, 0, stream>>>(
+            dim3 grid(static_cast<unsigned>(blocks),
+                      static_cast<unsigned>((tokens + mt - 1) / mt));
+            w4a16_gemm_kernel<mt, rpw><<<grid, kLanes, 0, stream>>>(
                 static_cast<const uint8_t*>(matrix.packed),
                 static_cast<const uint16_t*>(matrix.scale),
                 static_cast<const uint16_t*>(matrix.offset), x, matrix.rows, matrix.cols, tokens,
@@ -702,7 +788,11 @@ void project_view(hipStream_t stream, const MatrixView& matrix, const float* x, 
         auto with_rows = [&](auto tag_mt) {
             block_form(tag_mt, std::integral_constant<int, kBlockRowsPerWave>{});
         };
-        if (tokens == 16) with_rows(std::integral_constant<int, 16>{});
+        if (tokens > 16 || tokens == 3 || (tokens >= 4 && matrix.rows >= 4096)) {
+            // Two output rows share the unmodified FP32 activations.
+            // The last tile writes only the remaining tokens.
+            block_form(std::integral_constant<int, 16>{}, std::integral_constant<int, 2>{});
+        } else if (tokens == 16) with_rows(std::integral_constant<int, 16>{});
         else if (tokens == 8) with_rows(std::integral_constant<int, 8>{});
         else if (tokens == 4) with_rows(std::integral_constant<int, 4>{});
         else if (tokens == 2) with_rows(std::integral_constant<int, 2>{});
@@ -726,7 +816,21 @@ void project(hipStream_t stream, const DeviceMatrix& matrix, const float* x, int
 }
 
 void project_bf16(hipStream_t stream, const uint16_t* weights, int64_t outputs, int64_t width,
-                  const float* x, int64_t tokens, float* out) {
+                  const float* x, int64_t tokens, float* out, bool packed_head) {
+    if (packed_head && width == 6656) {
+        auto run = [&]<int T, int RPW, int Unroll>() {
+            dim3 grid(static_cast<unsigned>(outputs / RPW), static_cast<unsigned>(tokens / T));
+            bf16_draft_rows<T, RPW, Unroll><<<grid, kLanes, 0, stream>>>(weights, x, width, out);
+        };
+        if (outputs == 1664) {
+            if (tokens == 4) return run.template operator()<4, 2, 1>();
+            if (tokens == 8) return run.template operator()<4, 4, 2>();
+            if (tokens == 16) return run.template operator()<8, 4, 1>();
+        } else if (outputs == 256) {
+            if (tokens == 3 || tokens == 7) return run.template operator()<1, 2, 2>();
+            if (tokens == 15) return run.template operator()<3, 2, 1>();
+        }
+    }
     if (width % 8 == 0) {
         bf16_gemv_kernel<<<static_cast<unsigned>(outputs), kLanes, 0, stream>>>(weights, x, width,
                                                                               tokens, out);
@@ -749,10 +853,10 @@ void norm_heads(hipStream_t stream, const float* x, const float* weight, int64_t
 }
 
 void rope(hipStream_t stream, float* values, int64_t rows, int heads, int head_dim,
-          int64_t start_position, int64_t theta) {
+          int64_t start_position, int64_t theta, const int32_t* position_dev = nullptr) {
     const dim3 grid(static_cast<unsigned>(rows), static_cast<unsigned>(heads));
     rope_kernel<<<grid, 64, 0, stream>>>(values, heads, head_dim, start_position,
-                                         static_cast<float>(theta));
+                                         static_cast<float>(theta), position_dev);
 }
 
 void conv(hipStream_t stream, const float* in, const uint16_t* base, const float* coeff, int rows,
@@ -766,15 +870,15 @@ void conv(hipStream_t stream, const float* in, const uint16_t* base, const float
 Drafter* create_drafter(const DrafterWeights& weights, std::string& error) {
     if (!weights.config.validate(error)) return nullptr;
     auto drafter = std::make_unique<Drafter>();
+    if (!hip_ok(hipStreamCreateWithFlags(&drafter->stream, hipStreamNonBlocking),
+                error, "drafter stream create")) return nullptr;
     drafter->config = weights.config;
     drafter->host = &weights;
     const DrafterConfig& c = weights.config;
     if (!upload_matrix(drafter->fc, weights.fc, error) ||
         !upload_floats(drafter->hidden_norm, weights.hidden_norm, error, "drafter hidden norm") ||
         !upload_floats(drafter->output_norm, weights.output_norm, error, "drafter output norm") ||
-        !upload_bits(drafter->selector_hidden, weights.selector_hidden, error, "selector") ||
-        !upload_bits(drafter->predecessor, weights.predecessor_codebook, error, "predecessor") ||
-        !upload_bits(drafter->successor, weights.successor_codebook, error, "successor")) {
+        !upload_bits(drafter->selector_hidden, weights.selector_hidden, error, "selector")) {
         destroy_drafter(drafter.release());
         return nullptr;
     }
@@ -809,12 +913,12 @@ Drafter* create_drafter(const DrafterWeights& weights, std::string& error) {
 
 void destroy_drafter(Drafter* drafter) {
     if (drafter == nullptr) return;
+    clear_graphs(*drafter);
+    if (drafter->stream) (void)hipStreamDestroy(drafter->stream);
     drafter->fc.release();
     device_free(drafter->hidden_norm);
     device_free(drafter->output_norm);
     device_free(drafter->selector_hidden);
-    device_free(drafter->predecessor);
-    device_free(drafter->successor);
     for (DeviceLayer& layer : drafter->layers) layer.release();
     release_scratch(*drafter);
     delete drafter;
@@ -829,7 +933,6 @@ size_t drafter_bytes(const Drafter& drafter) {
     bytes += matrix(drafter.fc);
     bytes += static_cast<size_t>(c.selector_rank * c.hidden) * sizeof(uint16_t);
     bytes += static_cast<size_t>(c.hidden) * 2 * sizeof(float);
-    bytes += static_cast<size_t>(c.vocab * c.selector_rank) * 2 * sizeof(uint16_t);
     for (const DeviceLayer& layer : drafter.layers) {
         bytes += matrix(layer.q_proj) + matrix(layer.k_proj) + matrix(layer.v_proj) +
                  matrix(layer.o_proj) + matrix(layer.gate_proj) + matrix(layer.up_proj) +
@@ -842,7 +945,7 @@ size_t drafter_bytes(const Drafter& drafter) {
 }
 
 DrafterCache* create_drafter_cache(const DrafterConfig& config, int64_t capacity,
-                                   std::string& error) {
+                                   std::string& error, bool sequential) {
     if (!config.validate(error)) return nullptr;
     if (capacity <= 0) {
         error = "drafter KV capacity must be positive";
@@ -851,20 +954,27 @@ DrafterCache* create_drafter_cache(const DrafterConfig& config, int64_t capacity
     auto cache = std::make_unique<DrafterCache>();
     cache->config = config;
     cache->capacity = capacity;
+    cache->sequential = sequential;
+    // Row zero of a proposal at p sees [p-window+1, p+n]. Its last
+    // n+1 rows are not yet committed. They must not alias the oldest
+    // key seen by a retry at the same p.
+    const int64_t history = std::min(capacity, config.sliding_window - 1);
+    cache->slots = sequential ? history + std::min(capacity - history, config.block_size)
+                              : capacity;
     cache->layers.resize(static_cast<size_t>(config.layers));
     const size_t row = static_cast<size_t>(config.kv_width());
     for (DrafterCacheLayer& layer : cache->layers) {
-        layer.k = device_alloc<uint16_t>(static_cast<size_t>(capacity) * row * sizeof(uint16_t),
+        layer.k = device_alloc<uint16_t>(static_cast<size_t>(cache->slots) * row * sizeof(uint16_t),
                                          error, "drafter cache k");
-        layer.v = device_alloc<uint16_t>(static_cast<size_t>(capacity) * row * sizeof(uint16_t),
+        layer.v = device_alloc<uint16_t>(static_cast<size_t>(cache->slots) * row * sizeof(uint16_t),
                                          error, "drafter cache v");
-        if (layer.v == nullptr) {
+        if (layer.k == nullptr || layer.v == nullptr) {
             destroy_drafter_cache(cache.release());
             return nullptr;
         }
-        (void)hipMemset(layer.k, 0, static_cast<size_t>(capacity) * row * sizeof(uint16_t));
-        (void)hipMemset(layer.v, 0, static_cast<size_t>(capacity) * row * sizeof(uint16_t));
-        cache->bytes += 2 * static_cast<size_t>(capacity) * row * sizeof(uint16_t);
+        (void)hipMemset(layer.k, 0, static_cast<size_t>(cache->slots) * row * sizeof(uint16_t));
+        (void)hipMemset(layer.v, 0, static_cast<size_t>(cache->slots) * row * sizeof(uint16_t));
+        cache->bytes += 2 * static_cast<size_t>(cache->slots) * row * sizeof(uint16_t);
     }
     return cache.release();
 }
@@ -881,7 +991,23 @@ void destroy_drafter_cache(DrafterCache* cache) {
 size_t drafter_cache_bytes(const DrafterCache& cache) { return cache.bytes; }
 int64_t drafter_cache_length(const DrafterCache& cache) { return cache.length; }
 
+int64_t drafter_begin_prompt(DrafterCache& cache, int64_t tokens) {
+    if (!cache.sequential) return 0;
+    if (tokens <= 0 || tokens > cache.capacity || cache.length != 0) return -1;
+    // The append trunk has no dependence on earlier rows. Project
+    // only keys visible to the first query, retaining absolute RoPE.
+    cache.first_query = tokens;
+    cache.length = std::max<int64_t>(0, tokens - (cache.config.sliding_window - 1));
+    return cache.length;
+}
+
 void drafter_cache_truncate(DrafterCache& cache, int64_t length) {
+    if (cache.sequential) {
+        // No later query can read a previous request's K/V: prompt
+        // history and the entire proposal are written before attention.
+        if (length == 0) cache.first_query = cache.length = 0;
+        return;
+    }
     if (length < 0 || length > cache.length) return;
     const size_t row = static_cast<size_t>(cache.config.kv_width());
     for (DrafterCacheLayer& layer : cache.layers) {
@@ -892,6 +1018,28 @@ void drafter_cache_truncate(DrafterCache& cache, int64_t length) {
     }
     cache.length = length;
 }
+
+namespace {
+void append_body(Drafter& drafter, DrafterCache& cache, const float* taps, int64_t rows,
+                 int64_t start, const int32_t* position, const int* committed, hipStream_t stream) {
+    const DrafterConfig& c = drafter.config;
+    project(stream, drafter.fc, taps, rows, drafter.fused);
+    norm_rows(stream, drafter.fused, drafter.hidden_norm, rows, static_cast<int>(c.hidden),
+              c.rms_norm_eps, drafter.normed);
+    for (int64_t l = 0; l < c.layers; ++l) {
+        const DeviceLayer& layer = drafter.layers[static_cast<size_t>(l)];
+        DrafterCacheLayer& slot = cache.layers[static_cast<size_t>(l)];
+        project(stream, layer.k_proj, drafter.normed, rows, drafter.k);
+        project(stream, layer.v_proj, drafter.normed, rows, drafter.v);
+        norm_heads(stream, drafter.k, layer.k_norm, rows, static_cast<int>(c.kv_heads),
+                   static_cast<int>(c.head_dim), drafter.k);
+        rope(stream, drafter.k, rows, static_cast<int>(c.kv_heads), static_cast<int>(c.head_dim),
+             start, c.rope_theta, position);
+        store_kv_kernel<<<static_cast<unsigned>(rows), 256, 0, stream>>>(
+            slot.k, slot.v, drafter.k, drafter.v, start, static_cast<int>(c.kv_width()), cache.slots, position, committed);
+    }
+}
+} // namespace
 
 bool drafter_append_context(Drafter& drafter, DrafterCache& cache,
                             std::span<const float> tap_rows, std::string& error) {
@@ -909,44 +1057,134 @@ bool drafter_append_context(Drafter& drafter, DrafterCache& cache,
     }
     if (!ensure_scratch(drafter, rows, error)) return false;
 
-    hipStream_t stream = nullptr;
-    if (!hip_ok(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), error, "stream create")) {
-        return false;
-    }
-    struct Guard {
-        hipStream_t stream;
-        ~Guard() { (void)hipStreamDestroy(stream); }
-    } guard{stream};
+    hipStream_t stream = drafter.stream;
 
-    float* taps_dev = device_alloc<float>(tap_rows.size_bytes(), error, "drafter taps");
-    if (taps_dev == nullptr) return false;
-    const bool uploaded =
-        hip_ok(hipMemcpy(taps_dev, tap_rows.data(), tap_rows.size_bytes(), hipMemcpyHostToDevice),
-               error, "upload taps");
-    if (!uploaded) {
-        device_free(taps_dev);
+    if (!hip_ok(hipMemcpyAsync(drafter.taps, tap_rows.data(), tap_rows.size_bytes(),
+                               hipMemcpyHostToDevice, stream),
+                error, "upload taps")) {
         return false;
     }
-    project(stream, drafter.fc, taps_dev, rows, drafter.fused);
-    norm_rows(stream, drafter.fused, drafter.hidden_norm, rows, static_cast<int>(c.hidden),
-              c.rms_norm_eps, drafter.normed);
-    for (int64_t l = 0; l < c.layers; ++l) {
-        const DeviceLayer& layer = drafter.layers[static_cast<size_t>(l)];
-        DrafterCacheLayer& slot = cache.layers[static_cast<size_t>(l)];
-        project(stream, layer.k_proj, drafter.normed, rows, drafter.k);
-        project(stream, layer.v_proj, drafter.normed, rows, drafter.v);
-        norm_heads(stream, drafter.k, layer.k_norm, rows, static_cast<int>(c.kv_heads),
-                   static_cast<int>(c.head_dim), drafter.k);
-        rope(stream, drafter.k, rows, static_cast<int>(c.kv_heads), static_cast<int>(c.head_dim),
-             cache.length, c.rope_theta);
-        store_kv_kernel<<<static_cast<unsigned>(rows), 256, 0, stream>>>(
-            slot.k, slot.v, drafter.k, drafter.v, cache.length, static_cast<int>(c.kv_width()));
-    }
-    device_free(taps_dev);
+    append_body(drafter, cache, drafter.taps, rows, cache.length, nullptr, nullptr, stream);
     if (!hip_ok(hipStreamSynchronize(stream), error, "drafter append sync")) return false;
     cache.length += rows;
     return true;
 }
+
+namespace {
+bool propose_body(Drafter& drafter, DrafterCache& cache, const MatrixView& embedding,
+                  const MatrixView& lm_head, int64_t n, int64_t position,
+                  const int32_t* position_dev, bool compact, bool replay,
+                  hipStream_t stream, std::string& error) {
+    const DrafterConfig& c = drafter.config;
+    const int64_t rows = n + 1;
+    embedding_lookup(stream, embedding, drafter.block_tokens, rows, drafter.fused);
+
+    // The prompt has already been projected into the KV cache. During
+    // proposal generation the tap upload buffer can hold transposed
+    // activations, including the largest (19968-column) MLP input.
+    const bool tiled = lm_head.bf16_codes && c.hidden == 6656 && c.attn_width() == 4096 &&
+                       c.kv_width() == 1024 && c.intermediate == 19968 &&
+                       c.feature_width() >= c.intermediate &&
+                       (rows == 4 || rows == 8 || rows == 16);
+    auto project_rows = [&](const DeviceMatrix& matrix, const float* input, float* output,
+                            bool reuse = false) {
+        if (!tiled || (matrix.cols == 4096 && rows == 4))
+            return project(stream, matrix, input, rows, output);
+        auto launch = [&]<int T>() {
+            if (!reuse) {
+                pack_draft_rows<T, T == 4 ? 4 : 1>
+                    <<<matrix.cols / 32, 32 * T, 0, stream>>>(input, drafter.taps, matrix.cols);
+            }
+            project_draft_rows<T><<<matrix.rows / 16, 256, 0, stream>>>(
+                matrix.packed, matrix.scale, matrix.offset, drafter.taps,
+                matrix.rows, matrix.cols, output);
+        };
+        if (rows == 4) launch.template operator()<4>();
+        else if (rows == 8) launch.template operator()<8>();
+        else launch.template operator()<16>();
+    };
+
+    const int64_t last_key = position + n;
+    const int64_t dynamic = c.dynamic_width();
+    for (int64_t l = 0; l < c.layers; ++l) {
+        const DeviceLayer& layer = drafter.layers[static_cast<size_t>(l)];
+        DrafterCacheLayer& slot = cache.layers[static_cast<size_t>(l)];
+        // attention sublayer
+        norm_rows(stream, drafter.fused, layer.input_norm, rows, static_cast<int>(c.hidden),
+                  c.rms_norm_eps, drafter.normed);
+        project_bf16(stream, layer.attention_conv.projection, dynamic,
+                     static_cast<int64_t>(c.hidden), drafter.normed, rows, drafter.coeff,
+                     lm_head.bf16_codes != nullptr);
+        conv(stream, drafter.normed, layer.attention_conv.base, drafter.coeff,
+             static_cast<int>(rows), static_cast<int>(c.hidden), static_cast<int>(c.conv_kernel),
+             static_cast<int>(c.conv_group), 0, drafter.conv);
+        project_rows(layer.q_proj, drafter.conv, drafter.q);
+        project_rows(layer.k_proj, drafter.conv, drafter.k, true);
+        project_rows(layer.v_proj, drafter.conv, drafter.v, true);
+        norm_heads(stream, drafter.q, layer.q_norm, rows, static_cast<int>(c.q_heads),
+                   static_cast<int>(c.head_dim), drafter.q);
+        norm_heads(stream, drafter.k, layer.k_norm, rows, static_cast<int>(c.kv_heads),
+                   static_cast<int>(c.head_dim), drafter.k);
+        rope(stream, drafter.q, rows, static_cast<int>(c.q_heads), static_cast<int>(c.head_dim),
+             position, c.rope_theta, position_dev);
+        rope(stream, drafter.k, rows, static_cast<int>(c.kv_heads), static_cast<int>(c.head_dim),
+             position, c.rope_theta, position_dev);
+        store_kv_kernel<<<static_cast<unsigned>(rows), 256, 0, stream>>>(
+            slot.k, slot.v, drafter.k, drafter.v, position, static_cast<int>(c.kv_width()), cache.slots, position_dev);
+        // Row zero has the earliest visible key. It also sees all n
+        // proposals, so reserve the window plus the non-causal tail.
+        const int64_t scores = replay ? std::min(cache.slots, c.sliding_window + n)
+                                      : std::min(position + 1, c.sliding_window) + n;
+        const size_t shared = static_cast<size_t>(scores) * sizeof(float);
+        attention_kernel<<<dim3(static_cast<unsigned>(rows), static_cast<unsigned>(c.q_heads)),
+                           kNormThreads, shared, stream>>>(
+            drafter.q, slot.k, slot.v, static_cast<int>(c.q_heads), static_cast<int>(c.kv_heads),
+            static_cast<int>(c.head_dim), position, last_key, c.sliding_window,
+            cache.slots, drafter.attention, position_dev);
+        if (!hip_ok(hipGetLastError(), error, "drafter attention launch")) return false;
+        project_rows(layer.o_proj, drafter.attention, drafter.branch);
+        conv(stream, drafter.branch, layer.attention_conv.base, drafter.coeff,
+             static_cast<int>(rows), static_cast<int>(c.hidden), static_cast<int>(c.conv_kernel),
+             static_cast<int>(c.conv_group), 1, drafter.conv);
+        add_kernel<<<static_cast<unsigned>(ceil_div(rows * c.hidden, 256)), 256, 0, stream>>>(
+            drafter.fused, drafter.conv, rows * c.hidden);
+
+        // MLP sublayer
+        norm_rows(stream, drafter.fused, layer.post_attention_norm, rows,
+                  static_cast<int>(c.hidden), c.rms_norm_eps, drafter.normed);
+        project_bf16(stream, layer.mlp_conv.projection, dynamic,
+                     static_cast<int64_t>(c.hidden), drafter.normed, rows, drafter.coeff,
+                     lm_head.bf16_codes != nullptr);
+        conv(stream, drafter.normed, layer.mlp_conv.base, drafter.coeff, static_cast<int>(rows),
+             static_cast<int>(c.hidden), static_cast<int>(c.conv_kernel),
+             static_cast<int>(c.conv_group), 0, drafter.conv);
+        project_rows(layer.gate_proj, drafter.conv, drafter.gate);
+        project_rows(layer.up_proj, drafter.conv, drafter.up, true);
+        swiglu_kernel<<<static_cast<unsigned>(ceil_div(rows * c.intermediate, 256)), 256, 0,
+                        stream>>>(drafter.gate, drafter.up, rows * c.intermediate);
+        project_rows(layer.down_proj, drafter.gate, drafter.branch);
+        conv(stream, drafter.branch, layer.mlp_conv.base, drafter.coeff, static_cast<int>(rows),
+             static_cast<int>(c.hidden), static_cast<int>(c.conv_kernel),
+             static_cast<int>(c.conv_group), 1, drafter.conv);
+        add_kernel<<<static_cast<unsigned>(ceil_div(rows * c.hidden, 256)), 256, 0, stream>>>(
+            drafter.fused, drafter.conv, rows * c.hidden);
+    }
+
+    // [7] output norm over rows 1..n (the anchor row is not read), then the
+    // target head and the selector gate.
+    norm_rows(stream, drafter.fused + c.hidden, drafter.output_norm, n,
+              static_cast<int>(c.hidden), c.rms_norm_eps, drafter.hidden);
+    if (lm_head.is_bf16())
+        bf16_head(stream, lm_head, drafter.hidden, n, drafter.logits, drafter.conv);
+    else project_view(stream, lm_head, drafter.hidden, n, drafter.logits);
+    project_bf16(stream, drafter.selector_hidden, c.selector_rank,
+                 static_cast<int64_t>(c.hidden), drafter.hidden, n, drafter.selector,
+                 lm_head.bf16_codes != nullptr);
+    if (compact)
+        candidates::shortlist(stream, drafter.logits, n, c.vocab, drafter.gate, drafter.up);
+    return hip_ok(hipGetLastError(), error, "propose dispatch");
+}
+} // namespace
 
 bool drafter_propose(Drafter& drafter, DrafterCache& cache, const MatrixView& embedding,
                      const MatrixView& lm_head, int32_t anchor, int64_t n,
@@ -967,6 +1205,10 @@ bool drafter_propose(Drafter& drafter, DrafterCache& cache, const MatrixView& em
     }
     const int64_t position = cache.length;
     const int64_t rows = n + 1;
+    if (position < cache.first_query) {
+        error = "drafter prompt history is incomplete";
+        return false;
+    }
     if (position + rows > cache.capacity) {
         error = "drafter propose exceeds the KV capacity";
         return false;
@@ -981,104 +1223,80 @@ bool drafter_propose(Drafter& drafter, DrafterCache& cache, const MatrixView& em
     }
     if (!ensure_scratch(drafter, rows, error)) return false;
 
-    hipStream_t stream = nullptr;
-    if (!hip_ok(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), error, "stream create")) {
-        return false;
-    }
-    struct Guard {
-        hipStream_t stream;
-        ~Guard() { (void)hipStreamDestroy(stream); }
-    } guard{stream};
+    hipStream_t stream = drafter.stream;
+
+    const int partial = candidates::width(c.vocab);
+    const int width = candidates::width(partial);
+    const bool packed_pair = !embedding.is_bf16() && !lm_head.is_bf16() &&
+                             cache.sequential && c.hidden == 6656 && c.vocab == 202048;
+    const bool compact = (lm_head.is_bf16() || packed_pair) && c.selector_top_k == candidates::keep &&
+                   c.vocab >= c.selector_top_k && c.intermediate >= 2 * partial;
+    const char* enabled = std::getenv("UKA_GLIMMER_GRAPH");
+    const bool replay = compact && cache.sequential &&
+                        (packed_pair || (embedding.bf16 && lm_head.bf16_codes)) &&
+                        position <= INT32_MAX && (rows == 4 || rows == 8 || rows == 16) &&
+                        c.sliding_window <= 2048 && c.hidden == 6656 && c.vocab == 202048 &&
+                        (!enabled || std::strcmp(enabled, "0"));
+    const int32_t* position_dev = replay ? drafter.block_tokens + rows : nullptr;
 
     // [1] residual = the target's raw embedding rows [anchor, mask * n].
     std::vector<int32_t> block(static_cast<size_t>(rows));
     block[0] = anchor;
     for (int64_t r = 1; r < rows; ++r) block[static_cast<size_t>(r)] = c.mask_token_id;
-    if (!hip_ok(hipMemcpy(drafter.block_tokens, block.data(), block.size() * sizeof(int32_t),
-                          hipMemcpyHostToDevice),
+    if (replay) block.push_back(static_cast<int32_t>(position));
+    if (!hip_ok(hipMemcpyAsync(drafter.block_tokens, block.data(), block.size() * sizeof(int32_t),
+                               hipMemcpyHostToDevice, stream),
                 error, "upload block tokens")) {
         return false;
     }
-    embedding_lookup(stream, embedding, drafter.block_tokens, rows, drafter.fused);
-
-    const int64_t last_key = position + n;
-    const int64_t dynamic = c.dynamic_width();
-    for (int64_t l = 0; l < c.layers; ++l) {
-        const DeviceLayer& layer = drafter.layers[static_cast<size_t>(l)];
-        DrafterCacheLayer& slot = cache.layers[static_cast<size_t>(l)];
-        // attention sublayer
-        norm_rows(stream, drafter.fused, layer.input_norm, rows, static_cast<int>(c.hidden),
-                  c.rms_norm_eps, drafter.normed);
-        project_bf16(stream, layer.attention_conv.projection, dynamic,
-                     static_cast<int64_t>(c.hidden), drafter.normed, rows, drafter.coeff);
-        conv(stream, drafter.normed, layer.attention_conv.base, drafter.coeff,
-             static_cast<int>(rows), static_cast<int>(c.hidden), static_cast<int>(c.conv_kernel),
-             static_cast<int>(c.conv_group), 0, drafter.conv);
-        project(stream, layer.q_proj, drafter.conv, rows, drafter.q);
-        project(stream, layer.k_proj, drafter.conv, rows, drafter.k);
-        project(stream, layer.v_proj, drafter.conv, rows, drafter.v);
-        norm_heads(stream, drafter.q, layer.q_norm, rows, static_cast<int>(c.q_heads),
-                   static_cast<int>(c.head_dim), drafter.q);
-        norm_heads(stream, drafter.k, layer.k_norm, rows, static_cast<int>(c.kv_heads),
-                   static_cast<int>(c.head_dim), drafter.k);
-        rope(stream, drafter.q, rows, static_cast<int>(c.q_heads), static_cast<int>(c.head_dim),
-             position, c.rope_theta);
-        rope(stream, drafter.k, rows, static_cast<int>(c.kv_heads), static_cast<int>(c.head_dim),
-             position, c.rope_theta);
-        store_kv_kernel<<<static_cast<unsigned>(rows), 256, 0, stream>>>(
-            slot.k, slot.v, drafter.k, drafter.v, position, static_cast<int>(c.kv_width()));
-        const size_t shared = static_cast<size_t>(last_key + 1) * sizeof(float);
-        attention_kernel<<<dim3(static_cast<unsigned>(rows), static_cast<unsigned>(c.q_heads)),
-                           kNormThreads, shared, stream>>>(
-            drafter.q, slot.k, slot.v, static_cast<int>(c.q_heads), static_cast<int>(c.kv_heads),
-            static_cast<int>(c.head_dim), position, last_key, c.sliding_window,
-            drafter.attention);
-        project(stream, layer.o_proj, drafter.attention, rows, drafter.branch);
-        conv(stream, drafter.branch, layer.attention_conv.base, drafter.coeff,
-             static_cast<int>(rows), static_cast<int>(c.hidden), static_cast<int>(c.conv_kernel),
-             static_cast<int>(c.conv_group), 1, drafter.conv);
-        add_kernel<<<static_cast<unsigned>(ceil_div(rows * c.hidden, 256)), 256, 0, stream>>>(
-            drafter.fused, drafter.conv, rows * c.hidden);
-
-        // MLP sublayer
-        norm_rows(stream, drafter.fused, layer.post_attention_norm, rows,
-                  static_cast<int>(c.hidden), c.rms_norm_eps, drafter.normed);
-        project_bf16(stream, layer.mlp_conv.projection, dynamic,
-                     static_cast<int64_t>(c.hidden), drafter.normed, rows, drafter.coeff);
-        conv(stream, drafter.normed, layer.mlp_conv.base, drafter.coeff, static_cast<int>(rows),
-             static_cast<int>(c.hidden), static_cast<int>(c.conv_kernel),
-             static_cast<int>(c.conv_group), 0, drafter.conv);
-        project(stream, layer.gate_proj, drafter.conv, rows, drafter.gate);
-        project(stream, layer.up_proj, drafter.conv, rows, drafter.up);
-        swiglu_kernel<<<static_cast<unsigned>(ceil_div(rows * c.intermediate, 256)), 256, 0,
-                        stream>>>(drafter.gate, drafter.up, rows * c.intermediate);
-        project(stream, layer.down_proj, drafter.gate, rows, drafter.branch);
-        conv(stream, drafter.branch, layer.mlp_conv.base, drafter.coeff, static_cast<int>(rows),
-             static_cast<int>(c.hidden), static_cast<int>(c.conv_kernel),
-             static_cast<int>(c.conv_group), 1, drafter.conv);
-        add_kernel<<<static_cast<unsigned>(ceil_div(rows * c.hidden, 256)), 256, 0, stream>>>(
-            drafter.fused, drafter.conv, rows * c.hidden);
+    auto forward = [&]() {
+        return propose_body(drafter, cache, embedding, lm_head, n, position, position_dev,
+                            compact, replay, stream, error);
+    };
+    if (replay) {
+        // Captures bind all three INT4 arrays, including both affine parameters.
+        auto same = [](MatrixView a, MatrixView b) {
+            return a.rows == b.rows && a.cols == b.cols && a.packed == b.packed &&
+                   a.scale == b.scale && a.offset == b.offset && a.bf16 == b.bf16 &&
+                   a.bf16_codes == b.bf16_codes;
+        };
+        if (drafter.graph_cache != cache.identity || !same(drafter.graph_head, lm_head) ||
+            !same(drafter.graph_embedding, embedding)) {
+            clear_graphs(drafter);
+        }
+        auto& exec = drafter.propose_exec[rows == 4 ? 0 : rows == 8 ? 1 : 2];
+        if (!exec) {
+            hipGraph_t graph = nullptr;
+            if (!hip_ok(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal),
+                        error, "proposal capture begin")) return false;
+            bool ok = forward();
+            if (!hip_ok(hipStreamEndCapture(stream, &graph), error, "proposal capture end") || !ok) {
+                if (graph) (void)hipGraphDestroy(graph);
+                return false;
+            }
+            ok = hip_ok(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0),
+                        error, "proposal instantiate");
+            (void)hipGraphDestroy(graph);
+            if (!ok) return false;
+            drafter.graph_cache = cache.identity;
+            drafter.graph_head = lm_head;
+            drafter.graph_embedding = embedding;
+        }
+        if (!hip_ok(hipGraphLaunch(exec, stream), error, "proposal replay")) return false;
+    } else if (!forward()) return false;
+    std::vector<candidates::Choice> shortlist;
+    if (compact) {
+        shortlist.resize(static_cast<size_t>(n * width));
+        if (!hip_ok(hipMemcpyAsync(shortlist.data(), drafter.up,
+                                   shortlist.size() * sizeof(candidates::Choice),
+                                   hipMemcpyDeviceToHost, stream), error, "download shortlist")) {
+            return false;
+        }
     }
-
-    // [7] output norm over rows 1..n (the anchor row is not read), then the
-    // target head and the selector gate.
-    norm_rows(stream, drafter.fused + c.hidden, drafter.output_norm, n,
-              static_cast<int>(c.hidden), c.rms_norm_eps, drafter.hidden);
-    project_view(stream, lm_head, drafter.hidden, n, drafter.logits);
-    project_bf16(stream, drafter.selector_hidden, c.selector_rank,
-                 static_cast<int64_t>(c.hidden), drafter.hidden, n, drafter.selector);
-    if (!hip_ok(hipStreamSynchronize(stream), error, "drafter propose sync")) return false;
-
-    std::vector<float> logits(static_cast<size_t>(n * c.vocab));
     std::vector<float> gate(static_cast<size_t>(n * c.selector_rank));
-    if (!hip_ok(hipMemcpy(logits.data(), drafter.logits, logits.size() * sizeof(float),
-                          hipMemcpyDeviceToHost),
-                error, "download drafter logits") ||
-        !hip_ok(hipMemcpy(gate.data(), drafter.selector, gate.size() * sizeof(float),
-                          hipMemcpyDeviceToHost),
-                error, "download drafter selector")) {
-        return false;
-    }
+    if (!hip_ok(hipMemcpyAsync(gate.data(), drafter.selector, gate.size() * sizeof(float),
+                               hipMemcpyDeviceToHost, stream), error, "download drafter selector") ||
+        !hip_ok(hipStreamSynchronize(stream), error, "drafter propose sync")) return false;
     if (!hidden_out.empty() &&
         !hip_ok(hipMemcpy(hidden_out.data(), drafter.hidden,
                           static_cast<size_t>(n * c.hidden) * sizeof(float),
@@ -1086,9 +1304,246 @@ bool drafter_propose(Drafter& drafter, DrafterCache& cache, const MatrixView& em
                 error, "download drafter hidden")) {
         return false;
     }
-    drafter_select(logits, n, c.vocab, gate, c.selector_rank, drafter.host->predecessor_codebook,
-                   drafter.host->successor_codebook, anchor, c.selector_top_k, proposals);
+    const auto& host = *drafter.host;
+    if (compact &&
+        candidates::choose(shortlist, width, c.vocab, gate, c.selector_rank,
+                           host.predecessor_codebook, host.successor_codebook, anchor,
+                           proposals.first(n))) return true;
+
+    std::vector<float> logits(static_cast<size_t>(n * c.vocab));
+    if (!hip_ok(hipMemcpy(logits.data(), drafter.logits, logits.size() * sizeof(float),
+                          hipMemcpyDeviceToHost), error, "download drafter logits")) return false;
+    drafter_select(logits, n, c.vocab, gate, c.selector_rank, host.predecessor_codebook,
+                   host.successor_codebook, anchor, c.selector_top_k, proposals);
     return true;
 }
+
+namespace spec {
+namespace {
+
+__global__ void fill_block(int32_t* block, const State* state, int n, int mask) {
+    const int i = threadIdx.x;
+    if (i <= n) block[i] = i ? mask : state->anchor;
+}
+
+// The command lists have stable arguments for the lifetime of one
+// request. Never retain a graph across a change in KV or scratch storage.
+struct Session {
+    Buffers buf;
+    uint16_t* pred = nullptr;
+    uint16_t* succ = nullptr;
+    hipGraphExec_t graph[stop]{};
+
+    ~Session() {
+        for (auto exec : graph) {
+            if (exec) (void)hipGraphExecDestroy(exec);
+        }
+        device_free(pred);
+        device_free(succ);
+        device_free(buf.state);
+        device_free(buf.ids);
+        device_free(buf.eos);
+        device_free(buf.trace);
+    }
+};
+
+bool enqueue(Session& run, int n, Model& model, Cache& cache, Drafter& d,
+             DrafterCache& history, std::span<const int64_t> layers,
+             const float* residuals, std::string& error) {
+    const auto stream = hipStreamPerThread;
+    const auto& c = d.config;
+    const int rows = n + 1;
+    State* s = run.buf.state;
+    if (n) {
+        fill_block<<<1, 32, 0, stream>>>(d.block_tokens, s, n, c.mask_token_id);
+        if (!propose_body(d, history, model_embedding(model), model_lm_head(model), n,
+                          0, &s->position, true, true, stream, error)) return false;
+        const int cols = candidates::width(candidates::width(c.vocab));
+        auto* top = reinterpret_cast<Choice*>(d.gate);
+        candidates::select_many<false><<<dim3(1, n), 32, 0, stream>>>(
+            nullptr, reinterpret_cast<Choice*>(d.up), cols, top);
+        rerank(stream, s, top, n, run.pred, run.succ, d.selector, d.logits);
+    }
+    if (!verify(model, cache, layers, n, run.buf, error)) return false;
+    // Graph dimensions stay fixed. Only the committed prefix can write
+    // to the assistant's KV, including during plain probe intervals.
+    append_body(d, history, residuals, rows, 0, &s->start, &s->committed, stream);
+    return hip_ok(hipGetLastError(), error, "GPU drafter append");
+}
+
+} // namespace
+
+bool decode(Model& model, Cache& cache, const GlimmerConfig& config, Drafter& d,
+            DrafterCache& history, std::span<const int32_t> prompt, int64_t max_new,
+            int64_t fixed, std::span<const int32_t> eos, SpeculativeResult& out,
+            std::string& error, Submit submit) {
+    const auto& c = d.config;
+    const auto& host = *d.host;
+    const auto capacity = cache_capacity(cache);
+    if (prompt.empty() || max_new < 0 || max_new > 1048576 ||
+        capacity <= 0 || capacity > 1048576 || history.capacity != capacity ||
+        prompt.size() > static_cast<size_t>(capacity) || !history.sequential ||
+        history.length || eos.size() > 1024 ||
+        !(fixed == -1 || fixed == 3 || fixed == 7 || fixed == 15) ||
+        config.hidden != c.hidden || config.vocab != c.vocab ||
+        c.hidden != 6656 || c.vocab != 202048 || c.block_size != 16 ||
+        c.sliding_window > 2048 || c.selector_rank != rank || c.selector_top_k != keep ||
+        c.mask_token_id < 0 || c.mask_token_id >= c.vocab || c.intermediate != 19968 ||
+        host.predecessor_codebook.size() != static_cast<size_t>(rank * c.vocab) ||
+        host.successor_codebook.size() != static_cast<size_t>(rank * c.vocab) ||
+        !supports_greedy_verify(model) ||
+        (model_lm_head(model).is_bf16() && !model_lm_head(model).bf16_codes) ||
+        model_lm_head(model).is_bf16() != model_embedding(model).is_bf16()) {
+        error = "invalid configuration for GPU speculation";
+        return false;
+    }
+    std::vector<int64_t> layers(c.target_layer_ids.begin(), c.target_layer_ids.end());
+    GpuSpecTarget target(model, cache, config, layers);
+    GpuSpecDrafter drafter(d, history, model, c);
+    out = SpeculativeResult{};
+    std::vector<float> last_logits;
+    Session step;
+    auto& buf = step.buf;
+    if (!upload_bits(step.pred, host.predecessor_codebook, error, "predecessor") ||
+        !upload_bits(step.succ, host.successor_codebook, error, "successor")) return false;
+    buf.state = device_alloc<State>(sizeof(State), error, "step state");
+    buf.ids = device_alloc<int32_t>(std::max<int64_t>(max_new, 1) * sizeof(int32_t),
+                                    error, "output tokens");
+    if (!buf.state || !buf.ids) return false;
+    if (const char* trace = std::getenv("UKA_GLIMMER_GPU_TRACE"); trace && max_new) {
+        buf.trace = device_alloc<Record>(max_new * sizeof(Record), error, "step trace");
+        if (!buf.trace) return false;
+    }
+    if (!eos.empty()) {
+        buf.nends = eos.size();
+        buf.eos = device_alloc<int32_t>(eos.size_bytes(), error, "stop tokens");
+        if (!buf.eos || !hip_ok(hipMemcpy(buf.eos, eos.data(), eos.size_bytes(),
+                                          hipMemcpyHostToDevice), error, "upload EOS")) return false;
+    }
+
+    if (!prefill_speculative_prompt(target, drafter, prompt, last_logits, out.stats, error)) return false;
+    const auto start = std::chrono::steady_clock::now();
+    float* residuals = nullptr;
+    if (!prepare(model, layers, residuals, error) || !ensure_scratch(d, 16, error)) return false;
+    State s;
+    s.fixed = fixed;
+    s.position = prompt.size();
+    s.anchor = std::max_element(last_logits.begin(), last_logits.end()) - last_logits.begin();
+    s.vocab = c.vocab;
+    s.capacity = capacity;
+    s.budget = max_new;
+    s.plan();
+    if (!hip_ok(hipMemcpy(buf.state, &s, sizeof(s), hipMemcpyHostToDevice), error, "init step"))
+        return false;
+    const auto stream = hipStreamPerThread;
+    auto capture = [&](int index) {
+        hipGraph_t graph = nullptr;
+        if (!hip_ok(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal),
+                    error, "step capture begin")) return false;
+        bool ok = enqueue(step, width(index), model, cache, d, history, layers, residuals, error);
+        if (!hip_ok(hipStreamEndCapture(stream, &graph), error, "step capture end") || !ok) {
+            if (graph) (void)hipGraphDestroy(graph);
+            return false;
+        }
+        ok = hip_ok(hipGraphInstantiate(&step.graph[index], graph, nullptr, nullptr, 0),
+                    error, "step instantiate");
+        (void)hipGraphDestroy(graph);
+        return ok;
+    };
+
+    // Limit each autonomous submission to 256 rounds. Larger token
+    // budgets use another submission with the same state and graphs.
+    constexpr int group = 256;
+    Route route = s.route;
+    int handoffs = 0, ran = 0;
+    if (submit && route.next != stop) {
+        for (int i = 0; i < stop; ++i) {
+            if ((fixed < 0 || width(i) <= fixed) && width(i) + s.position < capacity &&
+                !capture(i)) return false;
+        }
+    }
+    while (route.next != stop) {
+        const int index = route.next;
+        if (index < 0 || index >= stop || ran >= max_new || route.error) {
+            error = "invalid GPU speculation route";
+            return false;
+        }
+        uint32_t executed = 1;
+        if (submit) {
+            uint32_t limit = std::min<int64_t>(group, max_new - ran);
+            if (!hip_ok(submit(step.graph, &buf.state->route, limit, &executed),
+                        error, "device program")) return false;
+            if (!executed || executed > limit) {
+                error = "invalid GPU replay count";
+                return false;
+            }
+        } else {
+            if (!step.graph[index] && !capture(index)) return false;
+            if (!hip_ok(hipGraphLaunch(step.graph[index], stream), error, "step replay")) return false;
+        }
+        if (!hip_ok(hipMemcpyAsync(&route, &buf.state->route, sizeof(route),
+                                   hipMemcpyDeviceToHost, stream), error, "step route") ||
+            !hip_ok(hipStreamSynchronize(stream), error, "step completion")) return false;
+        ran += executed;
+        ++handoffs;
+    }
+    if (!hip_ok(hipMemcpy(&s, buf.state, sizeof(s), hipMemcpyDeviceToHost), error, "final state"))
+        return false;
+    if (route.error || s.route.error || s.route.next != stop || s.rounds != ran ||
+        s.rounds != s.steps[0] + s.steps[1] + s.steps[2] + s.steps[3] ||
+        s.drafted != 3 * s.steps[1] + 7 * s.steps[2] + 15 * s.steps[3] ||
+        s.emitted < 0 || s.emitted > max_new || s.position > capacity ||
+        s.accepted > s.drafted || s.position != int(prompt.size()) + s.rounds + s.accepted ||
+        (!s.eos && s.emitted < max_new && s.position < capacity)) {
+        error = "GPU speculation failed (" + std::to_string(s.route.error) + ")";
+        return false;
+    }
+    out.tokens.resize(s.emitted);
+    if (s.emitted && !hip_ok(hipMemcpy(out.tokens.data(), buf.ids, s.emitted * sizeof(int32_t),
+                                        hipMemcpyDeviceToHost), error, "final tokens")) return false;
+    if (std::any_of(out.tokens.begin(), out.tokens.end(),
+                    [&](int id) { return id < 0 || id >= c.vocab; })) {
+        error = "invalid GPU speculation token";
+        return false;
+    }
+    history.length = s.position;
+    out.stopped_on_eos = s.eos;
+    auto& stats = out.stats;
+    stats.rounds = s.rounds;
+    stats.width_switches = s.switches;
+    stats.probes = s.probes;
+    stats.drafted = s.drafted;
+    stats.accepted = s.accepted;
+    stats.final_width = fixed < 0 ? s.current : fixed;
+    stats.target_forwards += s.rounds;
+    stats.plain_steps = s.steps[0];
+    stats.rounds_width_0 = s.steps[0];
+    stats.rounds_width_3 = s.steps[1];
+    stats.rounds_width_7 = s.steps[2];
+    stats.rounds_width_15 = s.steps[3];
+    stats.decode_seconds = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - start).count();
+    std::printf("gpu-spec rounds %d handoffs %d route-bytes %zu\n", s.rounds, handoffs,
+                sizeof(Route) * handoffs);
+    if (buf.trace && s.rounds) {
+        std::vector<Record> trace(s.rounds);
+        if (!hip_ok(hipMemcpy(trace.data(), buf.trace, s.rounds * sizeof(Record),
+                              hipMemcpyDeviceToHost), error, "read trace")) return false;
+        for (const auto& rec : trace) {
+            if (slot(rec.width) >= stop || rec.committed < 1 || rec.committed > rec.width + 1) {
+                error = "invalid GPU speculation trace";
+                return false;
+            }
+            std::printf("step %d %d %d", rec.position, rec.width, rec.committed);
+            for (int i = 0; i <= rec.width; ++i) std::printf(" %d", rec.input[i]);
+            for (int i = 0; i <= rec.width; ++i) std::printf(" %d", rec.target[i]);
+            std::printf("\n");
+        }
+    }
+    std::fflush(stdout);
+    return true;
+}
+
+} // namespace spec
 
 } // namespace uka::glimmer::gpu

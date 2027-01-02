@@ -1,0 +1,53 @@
+{
+  "en": {
+    "hybrid": {
+      "ids_sha256": "40e1a22735b4307efd89bfeda43d9c4a57df09d992dde9ff05b4f8f7419d9306",
+      "input_tokens": 163,
+      "eos": 153
+    },
+    "repeat": {
+      "ids_sha256": "40e1a22735b4307efd89bfeda43d9c4a57df09d992dde9ff05b4f8f7419d9306",
+      "input_tokens": 163,
+      "eos": 153
+    },
+    "dense": {
+      "ids_sha256": "40e1a22735b4307efd89bfeda43d9c4a57df09d992dde9ff05b4f8f7419d9306",
+      "input_tokens": 163,
+      "eos": 153
+    }
+  },
+  "jp": {
+    "hybrid": {
+      "ids_sha256": "734648ff926311bc461c63e880068651f589d43116111ecfce968b6431fbaf76",
+      "input_tokens": 175,
+      "eos": 129
+    },
+    "repeat": {
+      "ids_sha256": "734648ff926311bc461c63e880068651f589d43116111ecfce968b6431fbaf76",
+      "input_tokens": 175,
+      "eos": 129
+    },
+    "dense": {
+      "ids_sha256": "734648ff926311bc461c63e880068651f589d43116111ecfce968b6431fbaf76",
+      "input_tokens": 175,
+      "eos": 129
+    }
+  },
+  "code": {
+    "hybrid": {
+      "ids_sha256": "64eda3133a5e5cef5e7c99de69debdac63fbb5cc67fcd329efd3950785d5a9df",
+      "input_tokens": 170,
+      "eos": 131
+    },
+    "repeat": {
+      "ids_sha256": "64eda3133a5e5cef5e7c99de69debdac63fbb5cc67fcd329efd3950785d5a9df",
+      "input_tokens": 170,
+      "eos": 131
+    },
+    "dense": {
+      "ids_sha256": "64eda3133a5e5cef5e7c99de69debdac63fbb5cc67fcd329efd3950785d5a9df",
+      "input_tokens": 170,
+      "eos": 131
+    }
+  }
+}

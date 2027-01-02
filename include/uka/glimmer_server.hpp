@@ -14,6 +14,9 @@ struct GlimmerServerOptions {
     std::string model_id = "muse-glimmer-1.5-30b-int4";
     std::string model_dir;
     std::string drafter_dir;
+    std::string pclq_cache;
+    std::string bf16_dir;
+    bool pclq_dense = false;
     std::string tokenizer_path;
     int device = 0;
     int64_t max_seq = 32768;

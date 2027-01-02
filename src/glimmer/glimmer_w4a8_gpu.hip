@@ -17,6 +17,11 @@
 // checked for numeric parity and Spill = 0 / Scratch = 0.
 
 #include "glimmer_attention.hpp"
+#include "glimmer_bf16.hpp"
+#include "glimmer_candidates.hpp"
+#include "glimmer_resident.hpp"
+#include <atomic>
+#include <array>
 #include "uka/glimmer_drafter_gpu.hpp"
 #include "uka/glimmer_gpu.hpp"
 #include "uka/rdna_wave.hpp"
@@ -31,6 +36,8 @@
 #include <limits>
 #include <memory>
 #include <vector>
+
+#include "pclq.hpp"
 
 namespace uka::glimmer::gpu {
 namespace {
@@ -1219,6 +1226,8 @@ static void launch_swiglu_quantize(hipStream_t stream, int64_t rows, bool wide, 
     }
 }
 
+#include "pclq_epilogue.hpp"
+
 __global__ void qk_rmsnorm_kernel(float* __restrict__ q, float* __restrict__ k, int64_t rows_q,
                                   int64_t rows_k, int cols, float eps, float q_scale,
                                   float k_scale) {
@@ -1731,11 +1740,53 @@ __global__ void attention_kernel_n(const float* __restrict__ q,
     }
 }
 
+// A dot product is already broadcast across a wave. Evaluate the online
+// softmax once per (key, head) in each 16-lane row. Prefix maxima give the
+// exact previous maximum for each key. The value and denominator updates
+// still run serially, in the same order as in one-token attention.
+struct SoftmaxWeights {
+    float previous;
+    float current;
+};
+
+template <int Keys, int Heads>
+__device__ __forceinline__ SoftmaxWeights attention_weights(
+    const float (&dots)[Keys][Heads], float (&maximum)[Heads], float inv_scale, int lane) {
+    static_assert(Keys > 0 && Heads > 0 && Keys * Heads <= 16);
+    static_assert(((Keys * Heads) & (Keys * Heads - 1)) == 0);
+    constexpr int group = Keys * Heads;
+    const int slot = lane % group;
+    float dot = 0.0f;
+    float before = 0.0f;
+#pragma unroll
+    for (int h = 0; h < Heads; ++h) {
+        before = slot / Keys == h ? maximum[h] : before;
+#pragma unroll
+        for (int i = 0; i < Keys; ++i)
+            dot = slot == h * Keys + i ? dots[i][h] : dot;
+    }
+    const float score = dot * inv_scale;
+    float high = fmaxf(before, score);
+    if constexpr (Keys > 1) {
+#pragma unroll
+        for (int offset = 1; offset < Keys; offset *= 2)
+            high = fmaxf(high, __shfl_up(high, offset, Keys));
+        const float prev = __shfl_up(high, 1, Keys);
+        if (slot % Keys != 0) before = prev;
+    }
+#pragma unroll
+    for (int h = 0; h < Heads; ++h)
+        maximum[h] = __shfl(high, h * Keys + Keys - 1, group);
+    const float diff = score - before;
+    const float factor = expf(-fabsf(diff));
+    return {diff > 0.0f ? factor : 1.0f, diff > 0.0f ? 1.0f : factor};
+}
+
 // Head dimension 128, with the same split boundaries and online softmax
 // as attention_kernel and attention_kernel_n. Issue several independent
 // KV loads and dot products before advancing the recurrence in key order.
 // A single decode row needs more independent work per wave. Prefill
-// instead shares each key and value between four neighbouring heads.
+// instead shares each key and value between neighbouring heads.
 template <int Heads, bool Global>
 __global__ void attention_vectors(const float* __restrict__ q,
                                   const uint16_t* __restrict__ k_swa,
@@ -1749,7 +1800,7 @@ __global__ void attention_vectors(const float* __restrict__ q,
                                   int kv_heads, int window, int ring, int64_t capacity,
                                   int64_t start_position, const int64_t* __restrict__ position_dev,
                                   float* __restrict__ out) {
-    constexpr int Unroll = Heads == 1 ? 16 : 4;
+    constexpr int Unroll = Heads == 1 ? 16 : Heads == 8 ? 2 : 4;
     const int64_t start = position_dev ? *position_dev : start_position;
     __shared__ float s_m[Heads][kAttnSplits];
     __shared__ float s_l[Heads][kAttnSplits];
@@ -1837,6 +1888,30 @@ __global__ void attention_vectors(const float* __restrict__ q,
                     for (int j = 0; j < 4; ++j) dot[i][h] += qreg[h][j] * k[i][j];
                     dot[i][h] = uka::rdna::xor_sum32(dot[i][h]);
                 }
+            }
+            if constexpr (Heads == 8) {
+                // Two keys for each of eight heads fill a DPP row.
+                const auto weights = attention_weights(dot, m, inv_scale, lane);
+#pragma unroll
+                for (int i = 0; i < Count; ++i) {
+#pragma unroll
+                    for (int h = 0; h < Heads; ++h) {
+                        const int src = h * Count + i;
+                        const float a = __shfl(weights.previous, src, 16);
+                        const float b = __shfl(weights.current, src, 16);
+                        if (a != 1.0f) {
+                            l[h] = l[h] * a + 1.0f;
+#pragma unroll
+                            for (int j = 0; j < 4; ++j)
+                                acc[h][j] = acc[h][j] * a + v[i][j];
+                        } else {
+                            l[h] += b;
+#pragma unroll
+                            for (int j = 0; j < 4; ++j) acc[h][j] += b * v[i][j];
+                        }
+                    }
+                }
+                return;
             }
 #pragma unroll
             for (int i = 0; i < Count; ++i) {
@@ -1935,15 +2010,16 @@ constexpr int kGlimmerHeadDim = 128;
 // head of the GQA group and shares the dequantised K/V tile in LDS. Stage 2
 // merges the partial (max, sum, accumulator) triples with the same online
 // softmax algebra as the in-block merge of attention_kernel_n.
-template <bool DevicePosition, bool EightLane = false>
+template <bool DevicePosition, bool EightLane = false, bool Packed = false>
 __global__ void attention_global_splitk_kernel(
     const float* __restrict__ q, const uint8_t* __restrict__ k_packed,
     const uint8_t* __restrict__ v_packed, const uint16_t* __restrict__ k_scale,
     const uint16_t* __restrict__ k_offset, const uint16_t* __restrict__ v_scale,
     const uint16_t* __restrict__ v_offset, int q_heads, int kv_heads, int64_t capacity,
     int64_t start_position, const int64_t* __restrict__ position_dev, int tokens,
+    bool independent_rows,
     float* __restrict__ part_o, float* __restrict__ part_m, float* __restrict__ part_l) {
-    constexpr int kTile = 16;
+    constexpr int kTile = Packed ? 32 : 16;
     const int64_t start = resolve_position<DevicePosition>(start_position, position_dev);
     const int gqa = q_heads / kv_heads;
     const int split = static_cast<int>(blockIdx.x);
@@ -1954,7 +2030,10 @@ __global__ void attention_global_splitk_kernel(
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int qh = kvh * gqa + wave;
     const int64_t position = start + tok;
-    const int64_t total = start + tokens;
+    // Verification must reproduce separate decode calls. Using the end
+    // of the entire block here would change the softmax reduction tree
+    // for earlier rows when the queries cross a split boundary.
+    const int64_t total = independent_rows ? position + 1 : start + tokens;
     const int64_t chunk = (total + splits - 1) / splits;
     const int64_t t_beg = static_cast<int64_t>(split) * chunk;
     int64_t t_end = t_beg + chunk;
@@ -2046,7 +2125,7 @@ __global__ void attention_global_splitk_kernel(
         const float4 kreg = *reinterpret_cast<const float4*>(&s_k[r][d0]);                         \
         const float4 vreg = *reinterpret_cast<const float4*>(&s_v[r][d0]);                         \
         float dot = qreg[0] * kreg.x + qreg[1] * kreg.y + qreg[2] * kreg.z + qreg[3] * kreg.w;     \
-        dot = wave_sum_f32(dot);                                                                   \
+        dot = Packed ? uka::rdna::xor_sum32(dot) : wave_sum_f32(dot);                              \
         const float score = dot * inv_scale;                                                       \
         const float diff = score - m;                                                              \
         const float e = expf(-fabsf(diff));                                                        \
@@ -2061,7 +2140,40 @@ __global__ void attention_global_splitk_kernel(
         acc[3] = acc[3] * alpha + p_weight * vreg.w;                                               \
     }
 
-        if constexpr (EightLane) {
+        if constexpr (Packed) {
+            // One wave for each of 16 query heads. Group eight keys from
+            // a full 32-key tile. Never pad a partial split.
+            if (n == kTile) {
+                float maximum[1] = {m};
+#pragma unroll 1
+                for (int r = 0; r < kTile; r += 8) {
+                    float4 values[8];
+                    float dots[8][1];
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const float4 k = *reinterpret_cast<const float4*>(&s_k[r + i][d0]);
+                        values[i] = *reinterpret_cast<const float4*>(&s_v[r + i][d0]);
+                        const float dot = qreg[0] * k.x + qreg[1] * k.y +
+                                          qreg[2] * k.z + qreg[3] * k.w;
+                        dots[i][0] = uka::rdna::xor_sum32(dot);
+                    }
+                    const auto weights = attention_weights(dots, maximum, inv_scale, lane);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const float a = __shfl(weights.previous, i, 8);
+                        const float b = __shfl(weights.current, i, 8);
+                        l = l * a + b;
+                        acc[0] = acc[0] * a + b * values[i].x;
+                        acc[1] = acc[1] * a + b * values[i].y;
+                        acc[2] = acc[2] * a + b * values[i].z;
+                        acc[3] = acc[3] * a + b * values[i].w;
+                    }
+                }
+                m = maximum[0];
+            } else {
+                for (int r = 0; r < n; ++r) UKA_SPLITK_ROW(r)
+            }
+        } else if constexpr (EightLane) {
             // Process complete quartets only. The last 0..3 keys use the
             // original wave-wide update, with no padded reads or weights.
             int r = 0;
@@ -2475,6 +2587,118 @@ __global__ void expand_global_fragments(
     }
 }
 
+// One wave processes both halves of each 32-key tile and all 128
+// output channels. The score and probability matrices stay in registers.
+__global__ void attend_wave(const float* __restrict__ q, const half8* __restrict__ kr,
+                            const half8* __restrict__ vr, int q_heads, int kv_heads, int keys,
+                            int start, float* __restrict__ out) {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+    const int qh = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    const int q0 = blockIdx.y * 16;
+    const int lane = threadIdx.x % 32;
+    const int side = lane / 16;
+    const int token = q0 + lane % 16;
+    const int kvh = qh / (q_heads / kv_heads);
+    const float inv_scale = 1.0f / sqrtf(128.0f);
+    const float* query = q + (size_t(token) * q_heads + qh) * 128;
+    half8 qa[8];
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            qa[i][j] = static_cast<_Float16>(query[i * 16 + side * 8 + j] * inv_scale);
+        }
+    }
+    float m = -3.4028234663852886e+38f, l = 0.0f;
+    float8 o[8]{};
+    const int max_kv = start + q0 + 16;
+    const size_t offset = size_t(kvh) * ((keys + 31) / 32) * 512;
+    for (int kv0 = 0; kv0 < max_kv; kv0 += 32) {
+        const size_t tile = offset + size_t(kv0) * 16 + lane;
+        // Swap K and Q: lane % 16 owns a token, with eight adjacent
+        // scores for each half-tile. Pairwise sums below exactly match
+        // the original (0+1)+(2+3) reduction over groups of eight.
+        float8 score[2]{};
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+#pragma unroll
+            for (int p = 0; p < 2; p++) {
+                const half8 key = kr[tile + (k * 2 + p) * 32];
+                score[p] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(key, qa[k], score[p]);
+            }
+        }
+        float maximum[2] = {-3.4028234663852886e+38f, -3.4028234663852886e+38f};
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                if (kv0 + 16 * p + side * 8 + i > start + token)
+                    score[p][i] = -3.4028234663852886e+38f;
+                maximum[p] = fmaxf(maximum[p], score[p][i]);
+            }
+            maximum[p] = fmaxf(maximum[p], __shfl_xor(maximum[p], 16, 32));
+        }
+        const float next = fmaxf(m, fmaxf(maximum[0], maximum[1]));
+        const float alpha = next > -1e29f && m > -1e29f ? __expf(m - next) : 0.0f;
+        // Round probabilities to the same FP16 fragments as the LDS path.
+        half8 prob[2];
+        float sum[2]{};
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float s = score[p][i];
+                const float v = s > -1e29f ? __expf(s - next) : 0.0f;
+                sum[p] += v;
+                prob[p][i] = static_cast<_Float16>(v);
+            }
+            sum[p] += __shfl_xor(sum[p], 16, 32);
+        }
+        l = l * alpha + (sum[0] + sum[1]);
+        m = next;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            // Distribute the scale for the accumulator row from the
+            // corresponding query lane, including rows 8 through 15.
+            const float high = __shfl_xor(alpha, 8, 32);
+            const float factor = __uint_as_float(
+                __builtin_amdgcn_permlane16(0, __float_as_uint(side ? high : alpha),
+                                            i * 0x11111111u, i * 0x11111111u, false, false));
+#pragma unroll
+            for (int j = 0; j < 8; j++)
+                o[j][i] *= factor;
+        }
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const half8 v = vr[tile + (p * 8 + j) * 32];
+                o[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(prob[p], v, o[j]);
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+        const int t = side * 8 + i;
+        float length = __shfl(l, t, 32);
+        const float inv = length > 0.0f ? 1.0f / length : 0.0f;
+        float* dst = out + (size_t(q0 + t) * q_heads + qh) * 128;
+#pragma unroll
+        for (int dt = 0; dt < 8; dt++)
+            dst[dt * 16 + lane % 16] = o[dt][i] * inv;
+    }
+#else
+    (void)q;
+    (void)kr;
+    (void)vr;
+    (void)q_heads;
+    (void)kv_heads;
+    (void)keys;
+    (void)start;
+    (void)out;
+#endif
+}
+
 // One wave computes a 16-query by 16-key score tile. Keep the pre-scaled
 // query in registers and stream the packed K/V tiles without LDS expansion.
 __global__ __launch_bounds__(256) void attend_fragments(
@@ -2612,7 +2836,12 @@ __global__ __launch_bounds__(256) void attend_fragments(
 __global__ void swa_rows_restore_kernel(uint16_t* __restrict__ k, uint16_t* __restrict__ v,
                                         const uint16_t* __restrict__ k_save,
                                         const uint16_t* __restrict__ v_save, int head_dim, int ring,
-                                        int64_t start_position, int rows, int first_row) {
+                                        int64_t start_position, int rows, int first_row,
+                                        const spec::State* state = nullptr) {
+    if (state) {
+        first_row = state->committed;
+        start_position = state->start;
+    }
     const int row = static_cast<int>(blockIdx.x);
     if (row < first_row || row >= rows) return;
     const int h = static_cast<int>(blockIdx.y);
@@ -2638,7 +2867,12 @@ __global__ void global_rows_restore_kernel(uint8_t* __restrict__ k_packed,
                                            const uint16_t* __restrict__ v_scale_save,
                                            const uint16_t* __restrict__ v_offset_save, int head_dim,
                                            int groups, int64_t capacity, int64_t start_position,
-                                           int rows, int first_row) {
+                                           int rows, int first_row,
+                                           const spec::State* state = nullptr) {
+    if (state) {
+        first_row = state->committed;
+        start_position = state->start;
+    }
     const int row = static_cast<int>(blockIdx.x);
     if (row < first_row || row >= rows) return;
     const int h = static_cast<int>(blockIdx.y);
@@ -2662,7 +2896,8 @@ __global__ void global_rows_restore_kernel(uint8_t* __restrict__ k_packed,
 // grid(rows, kv_heads): save the slots the block is about to overwrite.
 __global__ void swa_rows_save_kernel(uint16_t* __restrict__ k_save, uint16_t* __restrict__ v_save,
                                      const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
-                                     int head_dim, int ring, int64_t start_position, int rows) {
+                                     int head_dim, int ring, int64_t start_position, int rows, const int64_t* position_dev) {
+    if (position_dev) start_position = *position_dev;
     const int row = static_cast<int>(blockIdx.x);
     const int h = static_cast<int>(blockIdx.y);
     const int64_t slot = (start_position + row) % ring;
@@ -2686,7 +2921,8 @@ __global__ void global_rows_save_kernel(uint8_t* __restrict__ k_save, uint8_t* _
                                         const uint16_t* __restrict__ v_scale,
                                         const uint16_t* __restrict__ v_offset, int head_dim,
                                         int groups, int64_t capacity, int64_t start_position,
-                                        int rows) {
+                                        int rows, const int64_t* position_dev) {
+    if (position_dev) start_position = *position_dev;
     const int row = static_cast<int>(blockIdx.x);
     const int h = static_cast<int>(blockIdx.y);
     const int64_t position = start_position + row;
@@ -2745,7 +2981,13 @@ struct GpuMatrix {
     void* packed = nullptr;
     void* scale = nullptr;
     void* offset = nullptr;
-    MatrixView view() const { return MatrixView{rows, cols, packed, scale, offset}; }
+    bool bf16 = false;
+    bool coded = false;
+    MatrixView view() const {
+        return MatrixView{rows, cols, packed, scale, offset,
+                          bf16 && !coded ? static_cast<const uint16_t*>(packed) : nullptr,
+                          coded ? static_cast<const uint32_t*>(packed) : nullptr};
+    }
     void release() {
         device_free(packed);
         device_free(scale);
@@ -2888,6 +3130,10 @@ struct LayerCache {
 };
 
 struct Cache {
+    // A server may free a cache and construct another at the same address.
+    // Graph arguments must not then point into the old device allocations.
+    inline static std::atomic<uint64_t> next_id{1};
+    const uint64_t identity = next_id.fetch_add(1, std::memory_order_relaxed);
     GlimmerConfig config;
     int64_t capacity = 0;
     std::vector<LayerCache> layers;
@@ -3054,6 +3300,9 @@ void w4a8_gemm(hipStream_t stream, const MatrixView& matrix, const ActivationVie
         w4a8_wmma_gemm(stream, matrix, activation, tokens, out);
         return;
     }
+#if !defined(UKA_GLIMMER_NATIVE)
+    // The direct runtime admits wave32 HSACO. Omit the two wave64
+    // specializations entirely, using the generic INT4 path on gfx1151.
     if (matrix.rows % 32 == 0 && target == GemmTarget::Gfx1151) {
         if (tokens <= 16) {
             w4a8_wave64_kernel<1><<<matrix.rows / 32, 128, 0, stream>>>(
@@ -3064,6 +3313,7 @@ void w4a8_gemm(hipStream_t stream, const MatrixView& matrix, const ActivationVie
         }
         return;
     }
+#endif
     const dim3 grid(static_cast<unsigned>(ceil_div(matrix.rows, kGemmRows)),
                     static_cast<unsigned>(ceil_div(tokens, kGemmTokens)));
     w4a8_gemm_kernel<<<grid, kGemmThreads, 0, stream>>>(
@@ -3105,9 +3355,100 @@ void apply_rope(hipStream_t stream, float* values, int64_t rows, int64_t heads, 
     }
 }
 
+bool check_pclq_memory(const GlimmerWeights& weights, int64_t capacity, bool draft,
+                       bool r9700, std::string& error) {
+    if (weights.pclq_cache.empty() && weights.bf16_head.empty()) return true;
+    if (capacity <= 0 || capacity > 1048576) {
+        error = "invalid PCLQ context length";
+        return false;
+    }
+    // Include runtime, scratch and SWA ring in the base, then global KV,
+    // BF16 replacement overhead and optional assistant weights and KV.
+    size_t free_bytes = 0, total_bytes = 0;
+    const size_t gib = (weights.pclq_dense ? 28 : 18) +
+                       (weights.bf16_head.empty() ? 0 : 4) + (draft ? 3 : 0);
+    const size_t reserve = (gib << 30) + (13ull * 320 + (draft ? 32768 : 0)) * capacity;
+    if (hipMemGetInfo(&free_bytes, &total_bytes) != hipSuccess || reserve > free_bytes ||
+        (r9700 && total_bytes - free_bytes + reserve > (31ull << 30))) {
+        error = "insufficient VRAM for PCLQ model and context";
+        return false;
+    }
+    return true;
+}
+
+__global__ void bf16_lookup_kernel(const uint16_t* weights, const int32_t* ids, int cols, float* out) {
+    for (int k = threadIdx.x; k < cols; k += blockDim.x)
+        out[blockIdx.x * cols + k] = __uint_as_float(unsigned(weights[size_t(ids[blockIdx.x]) * cols + k]) << 16);
+}
+
+// One wave per vocabulary row. Keep the reduction order independent of verify width.
+__global__ void bf16_head_kernel(const uint16_t* weights, const float* x, int cols, float* out) {
+    const int row = blockIdx.x * 8 + threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    float sum = 0;
+    for (int k = lane; k < cols; k += 32)
+        sum = fmaf(__uint_as_float(unsigned(weights[size_t(row) * cols + k]) << 16),
+                   x[blockIdx.y * cols + k], sum);
+    for (int d = 16; d; d /= 2) sum += __shfl_down(sum, d, 32);
+    if (!lane) out[blockIdx.y * gridDim.x * 8 + row] = sum;
+}
+
+// Independent accumulators share the vocabulary weight load. Each
+// follows the single-token lane order, including the final shuffle tree.
+template <int Rows>
+__global__ void bf16_head_batch_kernel(const uint16_t* weights, const float* x, int cols,
+                                      float* out) {
+    const int row = blockIdx.x * 8 + threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    float sum[Rows] = {};
+#pragma unroll 4
+    for (int k = lane; k < cols; k += 32) {
+        float w = __uint_as_float(unsigned(weights[size_t(row) * cols + k]) << 16);
+#pragma unroll
+        for (int t = 0; t < Rows; ++t) sum[t] = fmaf(w, x[t * cols + k], sum[t]);
+    }
+#pragma unroll
+    for (int d = 16; d; d /= 2) {
+#pragma unroll
+        for (int t = 0; t < Rows; ++t) sum[t] += __shfl_down(sum[t], d, 32);
+    }
+    if (!lane) {
+#pragma unroll
+        for (int t = 0; t < Rows; ++t) out[t * gridDim.x * 8 + row] = sum[t];
+    }
+}
+
+#include "glimmer_bf16_head.hpp"
+
+void bf16_head(hipStream_t stream, MatrixView head, const float* x, int64_t count, float* out,
+               float* tmp) {
+    if (count <= 0) return;
+    if (head.bf16_codes)
+        return packed_head(stream, head, x, static_cast<int>(count), out, tmp);
+
+    auto batch = [&]<int Rows>() {
+        bf16_head_batch_kernel<Rows><<<head.rows / 8, 256, 0, stream>>>(head.bf16, x, head.cols, out);
+    };
+    switch (count) {
+    case 2: return batch.operator()<2>();
+    case 3: return batch.operator()<3>();
+    case 4: return batch.operator()<4>();
+    case 7: return batch.operator()<7>();
+    case 8: return batch.operator()<8>();
+    case 15: return batch.operator()<15>();
+    case 16: return batch.operator()<16>();
+    default:
+        bf16_head_kernel<<<dim3(head.rows / 8, count), 256, 0, stream>>>(head.bf16, x, head.cols, out);
+    }
+}
+
 void embedding_lookup(hipStream_t stream, const MatrixView& embed, const int32_t* tokens,
                       int64_t count, float* out) {
     if (count <= 0) return;
+    if (embed.bf16) {
+        bf16_lookup_kernel<<<count, 256, 0, stream>>>(embed.bf16, tokens, embed.cols, out);
+        return;
+    }
     embedding_lookup_kernel<<<static_cast<unsigned>(count), kNormThreads, 0, stream>>>(
         static_cast<const uint8_t*>(embed.packed), static_cast<const uint16_t*>(embed.scale),
         static_cast<const uint16_t*>(embed.offset), tokens, static_cast<int>(embed.cols),
@@ -3186,10 +3527,11 @@ int split_kv_count(int64_t capacity) {
     return 32;
 }
 
-void attention(hipStream_t stream, Cache& cache, int64_t layer_index, const float* q,
-               int64_t start_position, int64_t tokens, float* out,
-               const int64_t* position_dev) {
+static void attention_impl(hipStream_t stream, Cache& cache, int64_t layer_index, const float* q,
+                           int64_t start_position, int64_t tokens, float* out,
+                           const int64_t* position_dev, bool independent_rows, bool pclq) {
     if (tokens <= 0) return;
+    const bool decode = tokens == 1 || independent_rows;
     const GlimmerConfig& cfg = cache.config;
     LayerCache& layer = cache.layers[static_cast<size_t>(layer_index)];
     const int gqa = cfg.q_heads / cfg.kv_heads;
@@ -3207,8 +3549,8 @@ void attention(hipStream_t stream, Cache& cache, int64_t layer_index, const floa
             const dim3 sgrid(static_cast<unsigned>(splits), static_cast<unsigned>(cfg.kv_heads),
                              static_cast<unsigned>(tokens));
             const unsigned threads = static_cast<unsigned>(gqa * 32);
-#define UKA_ATTN_SPLITK(TAG, OCTET, DEVPOS)                                                         \
-    attention_global_splitk_kernel<TAG, OCTET><<<sgrid, threads, 0, stream>>>(                      \
+#define UKA_ATTN_SPLITK(TAG, OCTET, DEVPOS, PACKED)                                                 \
+    attention_global_splitk_kernel<TAG, OCTET, PACKED><<<sgrid, threads, 0, stream>>>(              \
         q, static_cast<const uint8_t*>(layer.k_packed),                                             \
         static_cast<const uint8_t*>(layer.v_packed),                                                \
         static_cast<const uint16_t*>(layer.k_scale),                                                \
@@ -3216,20 +3558,28 @@ void attention(hipStream_t stream, Cache& cache, int64_t layer_index, const floa
         static_cast<const uint16_t*>(layer.v_scale),                                                \
         static_cast<const uint16_t*>(layer.v_offset), static_cast<int>(cfg.q_heads),                \
         static_cast<int>(cfg.kv_heads), cache.capacity, start_position, DEVPOS,                     \
-        static_cast<int>(tokens), cache.split_o, cache.split_m, cache.split_l)
-            // Decode only: the eight-lane variant has only been checked for a
-            // single query row, so verify keeps the wave-wide path.
-            if (tokens == 1 && cfg.global_kv_group == 32 &&
-                eight_lane_default(cache.capacity)) {
+        static_cast<int>(tokens), independent_rows, cache.split_o, cache.split_m, cache.split_l)
+            const bool octet = decode && cfg.global_kv_group == 32 &&
+                               eight_lane_default(cache.capacity);
+            const bool packed = pclq && decode && gqa == 16 && cfg.global_kv_group == 32 &&
+                                cache.capacity < kEightLaneMinCapacity &&
+                                gemm_target() == GemmTarget::Gfx12;
+            if (octet) {
                 if (position_dev != nullptr) {
-                    UKA_ATTN_SPLITK(true, true, position_dev);
+                    UKA_ATTN_SPLITK(true, true, position_dev, false);
                 } else {
-                    UKA_ATTN_SPLITK(false, true, nullptr);
+                    UKA_ATTN_SPLITK(false, true, nullptr, false);
+                }
+            } else if (packed) {
+                if (position_dev != nullptr) {
+                    UKA_ATTN_SPLITK(true, false, position_dev, true);
+                } else {
+                    UKA_ATTN_SPLITK(false, false, nullptr, true);
                 }
             } else if (position_dev != nullptr) {
-                UKA_ATTN_SPLITK(true, false, position_dev);
+                UKA_ATTN_SPLITK(true, false, position_dev, false);
             } else {
-                UKA_ATTN_SPLITK(false, false, nullptr);
+                UKA_ATTN_SPLITK(false, false, nullptr, false);
             }
 #undef UKA_ATTN_SPLITK
             const dim3 mgrid(static_cast<unsigned>(tokens), static_cast<unsigned>(cfg.q_heads));
@@ -3262,12 +3612,12 @@ void attention(hipStream_t stream, Cache& cache, int64_t layer_index, const floa
         }
     }
     const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(cfg.q_heads));
-    const bool heads4 = tokens > 1 && cfg.q_heads % 4 == 0 &&
+    const bool heads4 = !decode && cfg.q_heads % 4 == 0 &&
                         (cfg.q_heads / cfg.kv_heads) % 4 == 0;
-    const bool heads2 = tokens > 1 && cfg.q_heads % 2 == 0 &&
+    const bool heads2 = !decode && cfg.q_heads % 2 == 0 &&
                         (cfg.q_heads / cfg.kv_heads) % 2 == 0;
     if (cfg.head_dim == kGlimmerHeadDim && (!layer.global || cfg.global_kv_group == 32) &&
-        (tokens == 1 || (tokens >= 32 && heads4)) && attention_fast_enabled()) {
+        (decode || (tokens >= 32 && heads4)) && attention_fast_enabled()) {
         auto launch = [&]<int Heads, bool Global>() {
             const dim3 blocks(static_cast<unsigned>(tokens),
                               static_cast<unsigned>(cfg.q_heads / Heads));
@@ -3283,10 +3633,12 @@ void attention(hipStream_t stream, Cache& cache, int64_t layer_index, const floa
                 static_cast<int>(cfg.ring_slots()), cache.capacity, start_position, position_dev, out);
         };
         if (layer.global) {
-            if (tokens == 1) launch.template operator()<1, true>();
+            if (decode) launch.template operator()<1, true>();
             else launch.template operator()<4, true>();
         } else {
-            if (tokens == 1) launch.template operator()<1, false>();
+            if (decode) launch.template operator()<1, false>();
+            else if (pclq && tokens >= 512 && gqa == 16 && gemm_target() == GemmTarget::Gfx12)
+                launch.template operator()<8, false>();
             else launch.template operator()<4, false>();
         }
         return;
@@ -3384,6 +3736,31 @@ void attention(hipStream_t stream, Cache& cache, int64_t layer_index, const floa
     }
 }
 
+void attention(hipStream_t stream, Cache& cache, int64_t layer_index, const float* q,
+               int64_t start_position, int64_t tokens, float* out,
+               const int64_t* position_dev) {
+    attention_impl(stream, cache, layer_index, q, start_position, tokens, out, position_dev,
+                   false, false);
+}
+
+void detail::pclq_attention(hipStream_t stream, Cache& cache, int64_t layer_index,
+                            const float* q, int64_t start, int64_t count, float* out,
+                            const int64_t* position_dev) {
+    attention_impl(stream, cache, layer_index, q, start, count, out, position_dev, false, true);
+}
+
+void detail::verify_attention(hipStream_t stream, Cache& cache, int64_t layer_index,
+                              const float* q, int64_t start, int64_t count, float* out) {
+    if (count <= kSplitKvRows) {
+        attention_impl(stream, cache, layer_index, q, start, count, out, nullptr, true, true);
+        return;
+    }
+    // A caller may verify more rows than fit in the Split-KV workspace.
+    const int64_t stride = cache.config.attn_width();
+    for (int64_t t = 0; t < count; ++t)
+        attention(stream, cache, layer_index, q + t * stride, start + t, 1, out + t * stride);
+}
+
 // ---------------------------------------------------------------------------
 // Model
 // ---------------------------------------------------------------------------
@@ -3403,6 +3780,7 @@ struct LayerWeights {
 };
 
 struct Model {
+    std::shared_ptr<Pclq> pclq;
     GlimmerConfig config;
     GpuMatrix embed;
     GpuMatrix lm_head;
@@ -3453,11 +3831,23 @@ struct Model {
     hipGraphExec_t decode_graph_exec = nullptr;
     hipGraph_t decode_graph = nullptr;
     hipStream_t decode_stream = nullptr;
-    Cache* decode_cache = nullptr;
+    uint64_t decode_cache = 0;
+    std::array<hipGraphExec_t, 3> verify_exec{};
+    uint64_t verify_cache = 0;
+    std::vector<int64_t> verify_taps;
     size_t bytes = 0;
 };
 
 namespace {
+
+void release_verify_graph(Model& model) {
+    for (auto& exec : model.verify_exec) {
+        if (exec) (void)hipGraphExecDestroy(exec);
+        exec = nullptr;
+    }
+    model.verify_cache = 0;
+    model.verify_taps.clear();
+}
 
 void release_decode_graph(Model& model) {
     if (model.decode_graph_exec != nullptr) {
@@ -3469,13 +3859,14 @@ void release_decode_graph(Model& model) {
         model.decode_graph = nullptr;
     }
     if (model.decode_stream != nullptr) {
-        (void)hipStreamDestroy(model.decode_stream);
+        if (!model.pclq) (void)hipStreamDestroy(model.decode_stream);
         model.decode_stream = nullptr;
     }
-    model.decode_cache = nullptr;
+    model.decode_cache = 0;
 }
 
 void release_model_scratch(Model& model) {
+    release_verify_graph(model);
     release_decode_graph(model);
     device_free(model.tokens_dev);
     device_free(model.position_dev);
@@ -3517,6 +3908,7 @@ void release_model_scratch(Model& model) {
 bool ensure_verify_scratch(Model& model, int64_t rows, int64_t taps, std::string& error) {
     const GlimmerConfig& cfg = model.config;
     if (rows <= model.max_block && taps <= model.max_tap) return true;
+    release_verify_graph(model);
     const int64_t block = std::max(rows, model.max_block);
     // At least one row so the pointer is non-null even without tap layers.
     const int64_t tap_count = std::max<int64_t>(1, std::max(taps, model.max_tap));
@@ -3615,6 +4007,8 @@ bool ensure_scratch(Model& model, int64_t tokens, int64_t logit_rows, std::strin
         if (model.position_dev == nullptr) return false;
     }
     if (logit_rows > model.max_logit_rows) {
+        release_verify_graph(model);
+        release_decode_graph(model);
         device_free(model.logits_dev);
         model.logits_dev = device_alloc<float>(static_cast<size_t>(logit_rows * cfg.vocab) * sizeof(float),
                                         error, "logits");
@@ -3635,25 +4029,68 @@ Model* create_model(const GlimmerWeights& weights, std::string& error) {
     model->config = weights.config;
     const GlimmerConfig& cfg = weights.config;
 
-    if (!upload_matrix_impl(model->embed, weights.embed_tokens, error) ||
-        !upload_matrix_impl(model->lm_head, weights.lm_head, error) ||
+    auto upload_boundary = [&](GpuMatrix& dst, const FractionalMatrix& q4,
+                               const std::vector<uint16_t>& bits) {
+        if (bits.empty()) return upload_matrix_impl(dst, q4, error);
+        dst.rows = weights.config.vocab;
+        dst.cols = weights.config.hidden;
+        dst.bf16 = true;
+        const size_t bytes = bits.size() * sizeof(uint16_t);
+        dst.packed = device_alloc(bytes, error, "BF16 boundary");
+        return dst.packed && upload(dst.packed, bits.data(), bytes, error, "BF16 boundary");
+    };
+    if (!upload_boundary(model->embed, weights.embed_tokens, weights.bf16_embed) ||
+        !upload_boundary(model->lm_head, weights.lm_head, weights.bf16_head) ||
         !upload_vector(model->final_norm, weights.final_norm, error, "final norm")) {
         destroy_model(model.release());
         return nullptr;
     }
 
+    // Repack only the output projection. Keep the input embedding randomly
+    // addressable, and discard the original device copy only after success.
+    size_t head_bytes = weights.bf16_head.size() * sizeof(uint16_t);
+    if (model->lm_head.bf16 && !weights.pclq_dense &&
+        gemm_target() == GemmTarget::Gfx12) {
+        auto& head = model->lm_head;
+        uint32_t* packed = nullptr;
+        size_t bytes = 0;
+        if (!detail::pack_bf16_head(head.view().bf16, static_cast<int>(head.rows),
+                                    static_cast<int>(head.cols), packed, bytes, error)) {
+            destroy_model(model.release());
+            return nullptr;
+        }
+        if (packed) {
+            device_free(head.packed);
+            head.packed = packed;
+            head.coded = true;
+            head_bytes = bytes;
+        }
+    }
+
+    size_t pclq_bytes = 0;
+    if (!weights.pclq_cache.empty()) {
+#ifdef UKA_PCLQ
+        model->pclq = load_pclq(weights.pclq_cache, weights.pclq_dense, pclq_bytes, error);
+#else
+        error = "configure UKA_PCLQ_KIT to enable the PCLQ decoder";
+#endif
+        if (!model->pclq) {
+            destroy_model(model.release());
+            return nullptr;
+        }
+    }
     model->layers.resize(static_cast<size_t>(cfg.layers));
     for (int64_t i = 0; i < cfg.layers; ++i) {
         const GlimmerLayerWeights& src = weights.layers[static_cast<size_t>(i)];
         LayerWeights& dst = model->layers[static_cast<size_t>(i)];
-        if (!upload_matrix_impl(dst.q_proj, src.q_proj, error) ||
+        if (!model->pclq && (!upload_matrix_impl(dst.q_proj, src.q_proj, error) ||
             !upload_matrix_impl(dst.k_proj, src.k_proj, error) ||
             !upload_matrix_impl(dst.v_proj, src.v_proj, error) ||
             !upload_matrix_impl(dst.gate_proj, src.gate_proj, error) ||
             !upload_matrix_impl(dst.o_proj, src.o_proj, error) ||
             !upload_matrix_impl(dst.ffn_gate, src.ffn_gate, error) ||
             !upload_matrix_impl(dst.ffn_up, src.ffn_up, error) ||
-            !upload_matrix_impl(dst.ffn_down, src.ffn_down, error)) {
+            !upload_matrix_impl(dst.ffn_down, src.ffn_down, error))) {
             destroy_model(model.release());
             return nullptr;
         }
@@ -3673,6 +4110,7 @@ Model* create_model(const GlimmerWeights& weights, std::string& error) {
                    weights.lm_head.scale_bits.size() * sizeof(uint16_t) +
                    weights.lm_head.offset_bits.size() * sizeof(uint16_t) +
                    cfg.hidden * sizeof(float);
+    const size_t boundary_bytes = total;
     for (const GlimmerLayerWeights& layer : weights.layers) {
         for (const FractionalMatrix* matrix : {&layer.q_proj, &layer.k_proj, &layer.v_proj,
                                                &layer.gate_proj, &layer.o_proj, &layer.ffn_gate,
@@ -3683,7 +4121,12 @@ Model* create_model(const GlimmerWeights& weights, std::string& error) {
         }
         total += 4 * cfg.hidden * sizeof(float);
     }
-    model->bytes = total;
+    if (cfg.layers == 52 && cfg.hidden == 6656 && cfg.intermediate == 19968) {
+        const size_t projections = pclq_bytes + total - boundary_bytes -
+                                   4 * cfg.hidden * cfg.layers * sizeof(float);
+        std::printf("resident projection bytes=%zu\n", projections);
+    }
+    model->bytes = total + pclq_bytes + 2 * weights.bf16_embed.size() + head_bytes;
     return model.release();
 }
 
@@ -3718,9 +4161,32 @@ size_t model_bytes(const Model& model) { return model.bytes; }
 // Use the FFN workspaces for packed K and V until the following matmul.
 // Only fixed-position prefill can use the host position. A captured decode
 // may read a new position on every replay.
+void detail::pclq_residual(hipStream_t stream, int rows, const float* x, const float* post_weight,
+                           const float* next_weight, float* residual, float* next,
+                           float post_eps, float next_eps) {
+    pclq_residual_kernel<<<rows, 256, 0, stream>>>(x, post_weight, next_weight, residual, next,
+                                                   post_eps, next_eps);
+}
+
+void detail::pclq_qk(hipStream_t stream, int rows, float* q, float* k, const float* v, bool global,
+                     bool kv_only, float eps, float q_scale, float theta, int64_t start,
+                     const int64_t* position_dev, int ring, uint16_t* k_cache, uint16_t* v_cache,
+                     uint16_t* k_save, uint16_t* v_save) {
+    constexpr int waves = 4;
+    const int q_rows = kv_only ? 0 : 32 * rows;
+    const int blocks = (q_rows + 2 * rows + waves - 1) / waves;
+    auto run = [&]<bool Global>() {
+        pclq_qk_kernel<Global><<<blocks, waves * 32, 0, stream>>>(
+            q, k, v, q_rows, rows, eps, q_scale, theta, start, position_dev, ring,
+            k_cache, v_cache, k_save, v_save);
+    };
+    if (global) run.template operator()<true>();
+    else run.template operator()<false>();
+}
+
 bool detail::packed_attention(hipStream_t stream, const Cache& cache, int64_t layer_index,
                               const float* q, int64_t start, int64_t count, float* out,
-                              std::span<float> key_tmp, std::span<float> value_tmp) {
+                              std::span<float> key_tmp, std::span<float> value_tmp, bool pclq) {
     if (layer_index < 0 || size_t(layer_index) >= cache.layers.size() ||
         start < 0 || count > cache.capacity - start) {
         return false;
@@ -3751,6 +4217,12 @@ bool detail::packed_attention(hipStream_t stream, const Cache& cache, int64_t la
         static_cast<const uint8_t*>(layer.v_packed), static_cast<const uint16_t*>(layer.v_scale),
         static_cast<const uint16_t*>(layer.v_offset), capacity, static_cast<int>(keys), true, v);
     const dim3 rows(static_cast<unsigned>(cfg.q_heads / 4), static_cast<unsigned>(count / 16));
+    if (pclq && cfg.q_heads == 32 && cfg.kv_heads == 2) {
+        attend_wave<<<rows, 128, 0, stream>>>(
+            q, k, v, static_cast<int>(cfg.q_heads), static_cast<int>(cfg.kv_heads),
+            static_cast<int>(keys), static_cast<int>(start), out);
+        return true;
+    }
     attend_fragments<<<rows, 256, 0, stream>>>(
         q, k, v, static_cast<int>(cfg.q_heads), static_cast<int>(cfg.kv_heads),
         static_cast<int>(keys), static_cast<int>(start), out);
@@ -3776,6 +4248,15 @@ bool forward_chunk_body(Model& model, Cache& cache, int64_t count, int64_t start
     ActivationView act{model.act_codes, model.act_sums, model.act_scale, model.act_hi,
                        model.act_lo};
 
+    // Each staged query uses its own partition of the decode reduction.
+    // The KV ring has slack for all rows of the verification block.
+    const bool verify = model.pclq && opts.keep_rollback_staging && count > 1;
+    const bool wide = count == 1 || verify;
+    // Both Wave32 targets preserve the original 256-lane RMS reduction
+    // and the Q/K pairings. PCLQ needs the normalized values, not W4A8 codes.
+    const bool paired = model.pclq && hidden == 6656 && cfg.q_heads == 32 &&
+                        cfg.kv_heads == 2 && cfg.head_dim == 128 &&
+                        (gemm_target() == GemmTarget::Gfx12 || gemm_target() == GemmTarget::Gfx1151);
     embedding_lookup(stream, model.embed.view(), model.tokens_dev, count, model.x);
     rmsnorm(stream, model.x, nullptr, count, hidden, cfg.rms_norm_eps, 1.0f, model.normed);
 
@@ -3787,14 +4268,22 @@ bool forward_chunk_body(Model& model, Cache& cache, int64_t count, int64_t start
         const bool kv_only = count > 1 && i + 1 == cfg.layers && !emit_logits &&
                              !tap_count && commit == count && !opts.keep_rollback_staging;
 
-        {
-            launch_rmsnorm_quantize(stream, count, count == 1, model.normed,
+        // The previous layer produces both the residual and the next
+        // normalized input. PCLQ does not consume W4A8 activation codes.
+        if (!paired || i == 0) {
+            launch_rmsnorm_quantize(stream, count, wide, model.normed,
                                     static_cast<const float*>(layer.input_norm),
                                     static_cast<int>(hidden), cfg.rms_norm_eps, 1.0f, model.x,
                                     act.scale_bits, act.codes, act.group_sums, act.codes_hi,
                                     act.codes_lo);
         }
         {
+#ifdef UKA_PCLQ
+            if (model.pclq) {
+                project_qkvg(*model.pclq, 8 * i, model.x, model.q, model.k, model.v,
+                             model.gate, count, kv_only);
+            } else
+#endif
             if (count == 1) {
                 w4a8_gemv_multi(stream, layer.q_proj.view(), layer.k_proj.view(),
                                 layer.v_proj.view(), layer.gate_proj.view(), act, model.q,
@@ -3813,27 +4302,37 @@ bool forward_chunk_body(Model& model, Cache& cache, int64_t count, int64_t start
 
         const int64_t q_rows = kv_only ? 0 : count * cfg.q_heads;
         const int64_t qk_blocks = q_rows + count * cfg.kv_heads;
-        qk_rmsnorm_kernel<<<static_cast<unsigned>(qk_blocks), kNormThreads, 0, stream>>>(
-            model.q, model.k, q_rows, count * cfg.kv_heads,
-            static_cast<int>(cfg.head_dim), cfg.rms_norm_eps, cfg.qk_scale, 1.0f);
-        if (!global) {
-            if (model.position_dev != nullptr) {
-                qk_rope_kernel<true><<<static_cast<unsigned>(qk_blocks), 32, 0, stream>>>(
-                    model.q, model.k, q_rows, count * cfg.kv_heads, cfg.q_heads,
-                    cfg.kv_heads, static_cast<int>(cfg.head_dim), start_position,
-                    model.position_dev, static_cast<float>(cfg.rope_theta));
-            } else {
-                qk_rope_kernel<false><<<static_cast<unsigned>(qk_blocks), 32, 0, stream>>>(
-                    model.q, model.k, q_rows, count * cfg.kv_heads, cfg.q_heads,
-                    cfg.kv_heads, static_cast<int>(cfg.head_dim), start_position, nullptr,
-                    static_cast<float>(cfg.rope_theta));
-            }
-        }
         LayerCache& lc = cache.layers[static_cast<size_t>(i)];
         const int64_t groups = cfg.head_dim / cfg.global_kv_group;
         const bool undo = commit < count;
         const bool stage = undo || opts.keep_rollback_staging;
-        if (stage) {
+        if (paired) {
+            const size_t layer_id = static_cast<size_t>(i);
+            detail::pclq_qk(stream, static_cast<int>(count), model.q, model.k, model.v, global,
+                            kv_only, cfg.rms_norm_eps, cfg.qk_scale, static_cast<float>(cfg.rope_theta),
+                            start_position, model.position_dev, static_cast<int>(cfg.ring_slots()),
+                            static_cast<uint16_t*>(lc.k), static_cast<uint16_t*>(lc.v),
+                            !global && stage ? model.swa_k_save[layer_id] : nullptr,
+                            !global && stage ? model.swa_v_save[layer_id] : nullptr);
+        } else {
+            qk_rmsnorm_kernel<<<static_cast<unsigned>(qk_blocks), kNormThreads, 0, stream>>>(
+                model.q, model.k, q_rows, count * cfg.kv_heads,
+                static_cast<int>(cfg.head_dim), cfg.rms_norm_eps, cfg.qk_scale, 1.0f);
+            if (!global) {
+                if (model.position_dev != nullptr) {
+                    qk_rope_kernel<true><<<static_cast<unsigned>(qk_blocks), 32, 0, stream>>>(
+                        model.q, model.k, q_rows, count * cfg.kv_heads, cfg.q_heads,
+                        cfg.kv_heads, static_cast<int>(cfg.head_dim), start_position,
+                        model.position_dev, static_cast<float>(cfg.rope_theta));
+                } else {
+                    qk_rope_kernel<false><<<static_cast<unsigned>(qk_blocks), 32, 0, stream>>>(
+                        model.q, model.k, q_rows, count * cfg.kv_heads, cfg.q_heads,
+                        cfg.kv_heads, static_cast<int>(cfg.head_dim), start_position, nullptr,
+                        static_cast<float>(cfg.rope_theta));
+                }
+            }
+        }
+        if (stage && (global || !paired)) {
             const dim3 save_grid(static_cast<unsigned>(count), static_cast<unsigned>(cfg.kv_heads));
             if (lc.global) {
                 uint16_t* params = model.global_param_save[static_cast<size_t>(i)];
@@ -3848,23 +4347,36 @@ bool forward_chunk_body(Model& model, Cache& cache, int64_t count, int64_t start
                     static_cast<const uint16_t*>(lc.k_offset),
                     static_cast<const uint16_t*>(lc.v_scale),
                     static_cast<const uint16_t*>(lc.v_offset), static_cast<int>(cfg.head_dim),
-                    static_cast<int>(groups), cache.capacity, start_position, count);
+                    static_cast<int>(groups), cache.capacity, start_position, count, model.position_dev);
             } else {
                 swa_rows_save_kernel<<<save_grid, 128, 0, stream>>>(
                     model.swa_k_save[static_cast<size_t>(i)],
                     model.swa_v_save[static_cast<size_t>(i)], static_cast<const uint16_t*>(lc.k),
                     static_cast<const uint16_t*>(lc.v), static_cast<int>(cfg.head_dim),
-                    static_cast<int>(cfg.ring_slots()), start_position, count);
+                    static_cast<int>(cfg.ring_slots()), start_position, count, model.position_dev);
             }
         }
-        kv_store(stream, cache, i, start_position, count, model.k, model.v, model.position_dev);
+        if (global || !paired) {
+            kv_store(stream, cache, i, start_position, count, model.k, model.v, model.position_dev);
+        }
         if (kv_only) break;
         const size_t slots = static_cast<size_t>(count * inter);
-        if (!global || count < 128 ||
+        if (verify) {
+            if (count <= kSplitKvRows)
+                attention_impl(stream, cache, i, model.q, start_position, count, model.attn,
+                               model.position_dev, true, true);
+            else
+                detail::verify_attention(stream, cache, i, model.q, start_position, count, model.attn);
+        } else if (!global || count < 128 ||
             !detail::packed_attention(stream, cache, i, model.q, start_position, count, model.attn,
-                                      {model.ffn, slots}, {model.ffn_up, slots})) {
-            attention(stream, cache, i, model.q, start_position, count, model.attn,
-                      model.position_dev);
+                                      {model.ffn, slots}, {model.ffn_up, slots},
+                                      model.pclq != nullptr)) {
+            if (model.pclq)
+                detail::pclq_attention(stream, cache, i, model.q, start_position, count, model.attn,
+                                       model.position_dev);
+            else
+                attention(stream, cache, i, model.q, start_position, count, model.attn,
+                          model.position_dev);
         }
         if (undo) {
             const dim3 grid(static_cast<unsigned>(count), static_cast<unsigned>(cfg.kv_heads));
@@ -3890,37 +4402,70 @@ bool forward_chunk_body(Model& model, Cache& cache, int64_t count, int64_t start
             }
         }
 
+#ifdef UKA_PCLQ
+        if (!model.pclq || !project_gated(*model.pclq, 8 * i + 4, model.attn, model.gate,
+                                           model.proj, count))
+#endif
         {
-            launch_gating_quantize(stream, count, count == 1, model.attn, model.gate,
+            launch_gating_quantize(stream, count, wide, model.attn, model.gate,
                                    static_cast<int>(aw), act.scale_bits, act.codes, act.group_sums,
                                    act.codes_hi, act.codes_lo);
+#ifdef UKA_PCLQ
+            if (model.pclq) project(*model.pclq, 8 * i + 4, model.attn, model.proj, count);
+            else
+#endif
+                w4a8_matmul(stream, layer.o_proj.view(), act, count, model.proj);
         }
-        w4a8_matmul(stream, layer.o_proj.view(), act, count, model.proj);
-        {
-            launch_rmsnorm_add(stream, count, count == 1, model.proj,
+        if (paired) {
+            detail::pclq_residual(
+                stream, static_cast<int>(count), model.proj,
+                static_cast<const float*>(layer.post_attention_norm),
+                static_cast<const float*>(layer.pre_feedforward_norm), model.normed, model.x,
+                cfg.post_norm_eps, cfg.post_norm_eps);
+        } else {
+            launch_rmsnorm_add(stream, count, wide, model.proj,
                                static_cast<const float*>(layer.post_attention_norm),
                                static_cast<int>(hidden), cfg.post_norm_eps, 1.0f, model.normed);
-        }
-
-        {
-            launch_rmsnorm_quantize(stream, count, count == 1, model.normed,
+            launch_rmsnorm_quantize(stream, count, wide, model.normed,
                                     static_cast<const float*>(layer.pre_feedforward_norm),
                                     static_cast<int>(hidden), cfg.post_norm_eps, 1.0f, model.x,
                                     act.scale_bits, act.codes, act.group_sums, act.codes_hi,
                                     act.codes_lo);
         }
         {
-            w4a8_matmul(stream, layer.ffn_gate.view(), act, count, model.ffn);
-            w4a8_matmul(stream, layer.ffn_up.view(), act, count, model.ffn_up);
+#ifdef UKA_PCLQ
+            if (model.pclq) {
+                project_gate_up(*model.pclq, 8 * i + 5, model.x, model.ffn, model.ffn_up, count);
+            } else
+#endif
             {
-                launch_swiglu_quantize(stream, count, count == 1, model.ffn, model.ffn_up,
+                w4a8_matmul(stream, layer.ffn_gate.view(), act, count, model.ffn);
+                w4a8_matmul(stream, layer.ffn_up.view(), act, count, model.ffn_up);
+            }
+#ifdef UKA_PCLQ
+            if (!model.pclq || !project_gated(*model.pclq, 8 * i + 7, model.ffn, model.ffn_up,
+                                               model.down, count))
+#endif
+            {
+                launch_swiglu_quantize(stream, count, wide, model.ffn, model.ffn_up,
                                        static_cast<int>(inter), act.scale_bits, act.codes,
                                        act.group_sums, act.codes_hi, act.codes_lo);
+#ifdef UKA_PCLQ
+                if (model.pclq) project(*model.pclq, 8 * i + 7, model.ffn, model.down, count);
+                else
+#endif
+                    w4a8_matmul(stream, layer.ffn_down.view(), act, count, model.down);
             }
-            w4a8_matmul(stream, layer.ffn_down.view(), act, count, model.down);
         }
-        {
-            launch_rmsnorm_add(stream, count, count == 1, model.down,
+        if (paired && i + 1 < cfg.layers) {
+            const auto& next = model.layers[static_cast<size_t>(i + 1)];
+            detail::pclq_residual(
+                stream, static_cast<int>(count), model.down,
+                static_cast<const float*>(layer.post_feedforward_norm),
+                static_cast<const float*>(next.input_norm), model.normed, model.x,
+                cfg.post_norm_eps, cfg.rms_norm_eps);
+        } else {
+            launch_rmsnorm_add(stream, count, wide, model.down,
                                static_cast<const float*>(layer.post_feedforward_norm),
                                static_cast<int>(hidden), cfg.post_norm_eps, 1.0f, model.normed);
         }
@@ -3939,39 +4484,37 @@ bool forward_chunk_body(Model& model, Cache& cache, int64_t count, int64_t start
         }
     }
 
-    if (!emit_logits) {
-        if (tap_count > 0 &&
-            !hip_ok(hipMemcpyAsync(opts.tap_rows.data(), model.tap_dev, opts.tap_rows.size_bytes(),
-                                   hipMemcpyDeviceToHost, stream),
-                    error, "download taps")) {
-            return false;
-        }
-        return true;
-    }
+    if (!emit_logits) return true;
 
     const int64_t logit_offset = count - logit_rows;
     {
-        launch_rmsnorm_quantize(stream, logit_rows, logit_rows == 1,
+        launch_rmsnorm_quantize(stream, logit_rows, logit_rows == 1 || verify,
                                 model.normed + logit_offset * hidden,
                                 static_cast<const float*>(model.final_norm),
                                 static_cast<int>(hidden), cfg.rms_norm_eps, 1.0f,
                                 model.x + logit_offset * hidden, act.scale_bits, act.codes,
                                 act.group_sums, act.codes_hi, act.codes_lo);
     }
-    w4a8_matmul(stream, model.lm_head.view(), act, logit_rows, model.logits_dev);
+    if (model.lm_head.bf16)
+        bf16_head(stream, model.lm_head.view(), model.x + logit_offset * hidden, logit_rows,
+                   model.logits_dev, model.proj);
+    else w4a8_matmul(stream, model.lm_head.view(), act, logit_rows, model.logits_dev);
     const int64_t logit_count = logit_rows * cfg.vocab;
     finalize_logits_kernel<<<static_cast<unsigned>(ceil_div(logit_count, 256)), 256, 0, stream>>>(
         model.logits_dev, logit_count, cfg.output_multiplier, cfg.logit_softcap);
-    if (tap_count > 0 &&
-        !hip_ok(hipMemcpyAsync(opts.tap_rows.data(), model.tap_dev, opts.tap_rows.size_bytes(),
-                               hipMemcpyDeviceToHost, stream),
-                error, "download taps")) {
-        return false;
+    if (!opts.greedy_ids.empty()) {
+        // The input ids and FFN workspaces are dead after the layer stack.
+        candidates::argmax(stream, model.logits_dev, logit_rows, cfg.vocab, model.ffn, model.tokens_dev);
     }
     return true;
 }
 
 } // namespace
+
+bool supports_greedy_verify(const Model& model) {
+    return model.pclq && model.config.vocab == 202048 && model.config.intermediate >= 1024 &&
+           (gemm_target() == GemmTarget::Gfx12 || gemm_target() == GemmTarget::Gfx1151);
+}
 
 bool forward_chunk(Model& model, Cache& cache, std::span<const int32_t> tokens,
                    int64_t start_position, int64_t logit_tokens, std::span<float> logits,
@@ -3996,7 +4539,13 @@ bool forward_chunk(Model& model, Cache& cache, std::span<const int32_t> tokens,
         error = "logit_tokens exceeds the token batch";
         return false;
     }
-    if (emit_logits) {
+    if (!opts.greedy_ids.empty()) {
+        if (!supports_greedy_verify(model) || !opts.keep_rollback_staging ||
+            !logits.empty() || logit_rows != count || opts.greedy_ids.size() != tokens.size()) {
+            error = "greedy verification needs one id per staged row and an empty logits buffer";
+            return false;
+        }
+    } else if (emit_logits) {
         if (logits.size() != static_cast<size_t>(logit_rows * cfg.vocab)) {
             error = "logits buffer size mismatch";
             return false;
@@ -4035,12 +4584,13 @@ bool forward_chunk(Model& model, Cache& cache, std::span<const int32_t> tokens,
     if (!ensure_verify_scratch(model, count, tap_count, error)) return false;
 
     hipStream_t stream = nullptr;
-    if (!hip_ok(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), error, "stream create")) {
+    if (model.pclq) stream = hipStreamPerThread;
+    else if (!hip_ok(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), error, "stream create")) {
         return false;
     }
     struct StreamGuard {
         hipStream_t stream;
-        ~StreamGuard() { (void)hipStreamDestroy(stream); }
+        ~StreamGuard() { if (stream != hipStreamPerThread) (void)hipStreamDestroy(stream); }
     } guard{stream};
 
     if (!upload(model.tokens_dev, tokens.data(), tokens.size_bytes(), error, "upload tokens") ||
@@ -4048,14 +4598,47 @@ bool forward_chunk(Model& model, Cache& cache, std::span<const int32_t> tokens,
                 "upload position")) {
         return false;
     }
-    if (!forward_chunk_body(model, cache, count, start_position, logit_rows, emit_logits, opts,
-                            stream, error)) {
-        return false;
-    }
+    const char* enabled = std::getenv("UKA_GLIMMER_GRAPH");
+    const bool use_graph = !opts.greedy_ids.empty() && (count == 4 || count == 8 || count == 16) && commit == count &&
+                           (!enabled || std::strcmp(enabled, "0"));
+    if (use_graph) {
+        if (model.verify_cache != cache.identity ||
+            !std::equal(opts.tap_layers.begin(), opts.tap_layers.end(),
+                        model.verify_taps.begin(), model.verify_taps.end())) {
+            release_verify_graph(model);
+        }
+        auto& exec = model.verify_exec[count == 4 ? 0 : count == 8 ? 1 : 2];
+        if (!exec) {
+            hipGraph_t graph = nullptr;
+            if (!hip_ok(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal),
+                        error, "verify capture begin")) return false;
+            bool ok = forward_chunk_body(model, cache, count, start_position, logit_rows, true,
+                                         opts, stream, error);
+            if (!hip_ok(hipStreamEndCapture(stream, &graph), error, "verify capture end") || !ok) {
+                if (graph) (void)hipGraphDestroy(graph);
+                return false;
+            }
+            ok = hip_ok(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0),
+                        error, "verify instantiate");
+            (void)hipGraphDestroy(graph);
+            if (!ok) return false;
+            model.verify_cache = cache.identity;
+            model.verify_taps.assign(opts.tap_layers.begin(), opts.tap_layers.end());
+        }
+        if (!hip_ok(hipGraphLaunch(exec, stream), error, "verify graph")) return false;
+    } else if (!forward_chunk_body(model, cache, count, start_position, logit_rows, emit_logits,
+                                   opts, stream, error)) return false;
+    if (tap_count && !hip_ok(hipMemcpyAsync(opts.tap_rows.data(), model.tap_dev,
+                       opts.tap_rows.size_bytes(), hipMemcpyDeviceToHost, stream),
+                       error, "download taps")) return false;
     model.staged = opts.keep_rollback_staging;
     model.staged_start = start_position;
     model.staged_count = count;
-    if (emit_logits) {
+    if (!opts.greedy_ids.empty()) {
+        if (!hip_ok(hipMemcpyAsync(opts.greedy_ids.data(), model.tokens_dev,
+                                   opts.greedy_ids.size_bytes(), hipMemcpyDeviceToHost, stream),
+                    error, "download verified ids")) return false;
+    } else if (emit_logits) {
         if (!hip_ok(hipMemcpyAsync(logits.data(), model.logits_dev, logits.size_bytes(),
                                    hipMemcpyDeviceToHost, stream),
                     error, "download logits")) {
@@ -4145,9 +4728,10 @@ bool forward_decode(Model& model, Cache& cache, int32_t token, int64_t position,
     if (!ensure_scratch(model, 1, 1, error)) return false;
     if (!ensure_verify_scratch(model, 1, 0, error)) return false;
 
-    if (model.decode_graph_exec == nullptr || model.decode_cache != &cache) {
+    if (model.decode_graph_exec == nullptr || model.decode_cache != cache.identity) {
         release_decode_graph(model);
-        if (!hip_ok(hipStreamCreateWithFlags(&model.decode_stream, hipStreamNonBlocking), error,
+        if (model.pclq) model.decode_stream = hipStreamPerThread;
+        else if (!hip_ok(hipStreamCreateWithFlags(&model.decode_stream, hipStreamNonBlocking), error,
                     "graph stream create")) {
             return false;
         }
@@ -4175,7 +4759,7 @@ bool forward_decode(Model& model, Cache& cache, int32_t token, int64_t position,
             release_decode_graph(model);
             return false;
         }
-        model.decode_cache = &cache;
+        model.decode_cache = cache.identity;
         model.staged = false;
     }
 
@@ -4198,27 +4782,10 @@ bool forward_decode(Model& model, Cache& cache, int32_t token, int64_t position,
     return true;
 }
 
-bool rollback_verify(Model& model, Cache& cache, int64_t keep, std::string& error) {
+namespace {
+void enqueue_restore(Model& model, Cache& cache, int64_t count, int64_t start,
+                     int64_t first, const spec::State* state, hipStream_t stream) {
     const GlimmerConfig& cfg = model.config;
-    if (!model.staged) {
-        error = "no verify block is staged for rollback";
-        return false;
-    }
-    const int64_t count = model.staged_count;
-    if (keep < model.staged_start || keep > model.staged_start + count) {
-        error = "rollback position is outside the staged block";
-        return false;
-    }
-    const int64_t first = keep - model.staged_start;
-    if (first >= count) return true;
-    hipStream_t stream = nullptr;
-    if (!hip_ok(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), error, "stream create")) {
-        return false;
-    }
-    struct StreamGuard {
-        hipStream_t stream;
-        ~StreamGuard() { (void)hipStreamDestroy(stream); }
-    } guard{stream};
     const int64_t groups = cfg.head_dim / cfg.global_kv_group;
     const dim3 grid(static_cast<unsigned>(count), static_cast<unsigned>(cfg.kv_heads));
     for (int64_t i = 0; i < cfg.layers; ++i) {
@@ -4233,30 +4800,121 @@ bool rollback_verify(Model& model, Cache& cache, int64_t keep, std::string& erro
                 model.global_k_save[static_cast<size_t>(i)],
                 model.global_v_save[static_cast<size_t>(i)], params, params + stride,
                 params + 2 * stride, params + 3 * stride, static_cast<int>(cfg.head_dim),
-                static_cast<int>(groups), cache.capacity, model.staged_start,
-                static_cast<int>(count), static_cast<int>(first));
+                static_cast<int>(groups), cache.capacity, start,
+                static_cast<int>(count), static_cast<int>(first), state);
         } else {
             swa_rows_restore_kernel<<<grid, 128, 0, stream>>>(
                 static_cast<uint16_t*>(lc.k), static_cast<uint16_t*>(lc.v),
                 model.swa_k_save[static_cast<size_t>(i)],
                 model.swa_v_save[static_cast<size_t>(i)], static_cast<int>(cfg.head_dim),
-                static_cast<int>(cfg.ring_slots()), model.staged_start, static_cast<int>(count),
-                static_cast<int>(first));
+                static_cast<int>(cfg.ring_slots()), start, static_cast<int>(count),
+                static_cast<int>(first), state);
         }
     }
+}
+} // namespace
+
+namespace spec {
+namespace {
+__global__ void stage_input(State* state, int32_t* ids, int64_t* position, int n) {
+    const int i = threadIdx.x;
+    if (i == 0) {
+        state->start = state->position;
+        state->tokens[0] = state->anchor;
+        *position = state->position;
+        ids[0] = state->anchor;
+    } else if (i <= n) {
+        // Still enqueue a safe verify if the selector flagged a bad input.
+        // The step fails without emitting any tokens.
+        ids[i] = state->route.error ? 0 : state->tokens[i];
+    }
+}
+
+__global__ void commit_step(Buffers buf, int n, const int32_t* predictions) {
+    State& s = *buf.state;
+    s.advance(n, predictions, buf.eos, buf.nends, buf.ids);
+    if (buf.trace && !s.route.error) {
+        Record& r = buf.trace[s.rounds - 1];
+        r.position = s.start;
+        r.width = n;
+        r.committed = s.committed;
+        for (int i = 0; i <= n; ++i) {
+            r.input[i] = s.tokens[i];
+            r.target[i] = predictions[i];
+        }
+    }
+}
+} // namespace
+
+bool prepare(Model& model, std::span<const int64_t> layers, float*& residuals,
+             std::string& error) {
+    // Host-controlled verification can use device argmax on gfx1151.
+    // The device-controlled speculation loop still requires gfx1201.
+    if (gemm_target() != GemmTarget::Gfx12 || !supports_greedy_verify(model) ||
+        model.config.slack_rows < 16 || model.config.hidden != 6656 ||
+        model.lm_head.bf16 != model.embed.bf16 ||
+        layers.empty() || layers.size() > static_cast<size_t>(model.config.layers) ||
+        std::any_of(layers.begin(), layers.end(),
+                    [&](auto i) { return i < 0 || i >= model.config.layers; })) {
+        error = "GPU speculation requires Glimmer PCLQ with greedy verify on gfx1201";
+        return false;
+    }
+    if (!ensure_scratch(model, 16, 16, error) ||
+        !ensure_verify_scratch(model, 16, layers.size(), error)) return false;
+    model.staged = false;
+    residuals = model.tap_dev;
+    return true;
+}
+
+bool verify(Model& model, Cache& cache, std::span<const int64_t> layers,
+            int n, Buffers buf, std::string& error) {
+    const auto stream = hipStreamPerThread;
+    const int count = n + 1;
+    stage_input<<<1, 32, 0, stream>>>(buf.state, model.tokens_dev, model.position_dev, n);
+    VerifyOptions opts;
+    opts.keep_rollback_staging = n > 0;
+    opts.tap_layers = layers;
+    opts.greedy_ids = std::span<int32_t>(model.tokens_dev, count);
+    if (!forward_chunk_body(model, cache, count, 0, count, true, opts, stream, error)) return false;
+    commit_step<<<1, 1, 0, stream>>>(buf, n, model.tokens_dev);
+    if (n > 0) enqueue_restore(model, cache, count, 0, 0, buf.state, stream);
+    return hip_ok(hipGetLastError(), error, "GPU verify step");
+}
+} // namespace spec
+
+bool rollback_verify(Model& model, Cache& cache, int64_t keep, std::string& error) {
+    if (!model.staged) {
+        error = "no verify block is staged for rollback";
+        return false;
+    }
+    const int64_t count = model.staged_count;
+    if (keep < model.staged_start || keep > model.staged_start + count) {
+        error = "rollback position is outside the staged block";
+        return false;
+    }
+    const int64_t first = keep - model.staged_start;
+    if (first >= count) return true;
+    hipStream_t stream = nullptr;
+    if (model.pclq) stream = hipStreamPerThread;
+    else if (!hip_ok(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), error, "stream create")) {
+        return false;
+    }
+    struct StreamGuard {
+        hipStream_t stream;
+        ~StreamGuard() { if (stream != hipStreamPerThread) (void)hipStreamDestroy(stream); }
+    } guard{stream};
+    enqueue_restore(model, cache, count, model.staged_start, first, nullptr, stream);
     if (!hip_ok(hipStreamSynchronize(stream), error, "rollback sync")) return false;
     model.staged_count = first;
     return true;
 }
 
 MatrixView model_embedding(const Model& model) {
-    return MatrixView{model.embed.rows, model.embed.cols, model.embed.packed, model.embed.scale,
-                      model.embed.offset};
+    return model.embed.view();
 }
 
 MatrixView model_lm_head(const Model& model) {
-    return MatrixView{model.lm_head.rows, model.lm_head.cols, model.lm_head.packed,
-                      model.lm_head.scale, model.lm_head.offset};
+    return model.lm_head.view();
 }
 
 // ---------------------------------------------------------------------------

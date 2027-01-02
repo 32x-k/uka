@@ -97,6 +97,10 @@ struct GlimmerLayerWeights {
 };
 
 struct GlimmerWeights {
+    // Nonempty only for a verified GPU-only PCLQ decoder cache.
+    std::string pclq_cache;
+    bool pclq_dense = false;
+    std::vector<uint16_t> bf16_embed, bf16_head;
     GlimmerConfig config;
     FractionalMatrix embed_tokens;
     FractionalMatrix lm_head;

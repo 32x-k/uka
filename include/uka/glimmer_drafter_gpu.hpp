@@ -25,11 +25,15 @@ Drafter* create_drafter(const DrafterWeights& weights, std::string& error);
 void destroy_drafter(Drafter* drafter);
 size_t drafter_bytes(const Drafter& drafter);
 
-// Device KV cache for the drafter (one BF16 [capacity][kv_width] ring per layer,
-// indexed linearly: the drafter never wraps, it truncates).
+// The default linear cache permits arbitrary truncation. A sequential
+// cache holds the live window plus the proposal block. It only supports
+// appending committed rows and resetting to zero between requests.
 struct DrafterCache;
 DrafterCache* create_drafter_cache(const DrafterConfig& config, int64_t capacity,
-                                   std::string& error);
+                                   std::string& error, bool sequential = false);
+// Return the first prompt row needed by the drafter, at its absolute
+// position. All rows from here through the prompt end must be appended.
+int64_t drafter_begin_prompt(DrafterCache& cache, int64_t tokens);
 void destroy_drafter_cache(DrafterCache* cache);
 size_t drafter_cache_bytes(const DrafterCache& cache);
 int64_t drafter_cache_length(const DrafterCache& cache);

@@ -22,7 +22,7 @@ namespace uka::glimmer::gpu {
 class GpuSpecTarget final : public SpecTarget {
 public:
     GpuSpecTarget(Model& model, Cache& cache, const GlimmerConfig& config,
-                  std::span<const int64_t> tap_layers);
+                  std::span<const int64_t> tap_layers, int64_t prefill_chunk = 0);
 
     int64_t vocab() const override;
     int64_t hidden() const override;
@@ -30,6 +30,9 @@ public:
     int64_t context_limit() const override;
     bool forward(std::span<const int32_t> tokens, int64_t start, std::span<float> logits,
                  std::span<float> taps, std::string& error) override;
+    bool has_greedy_verify() const override;
+    bool verify_greedy(std::span<const int32_t> tokens, int64_t start, std::span<int32_t> ids,
+                       std::span<float> taps, std::string& error) override;
     int64_t prefill_rows() const override;
     bool prefill(std::span<const int32_t> tokens, int64_t start,
                  std::span<float> last_logits, std::span<float> taps, bool last,
@@ -40,6 +43,7 @@ private:
     Model& model_;
     Cache& cache_;
     GlimmerConfig config_;
+    int64_t prefill_rows_;
     std::vector<int64_t> tap_layers_;
     std::string sticky_error_;
 };
@@ -52,6 +56,7 @@ public:
                    const DrafterConfig& config);
 
     int64_t block_size() const override;
+    int64_t begin_prefill(int64_t tokens) override;
     bool append(std::span<const float> taps, int64_t first, std::string& error) override;
     bool propose(int32_t anchor, int64_t position, int64_t n, std::span<int32_t> out,
                  std::string& error) override;

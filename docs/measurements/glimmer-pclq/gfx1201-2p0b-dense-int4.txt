@@ -1,0 +1,11 @@
+R9700 gfx1201 | Glimmer PCLQ 2.00 bpw + Option A | pre-expanded INT8 | INT4 boundaries
+Base b8bc915, measurement-only loader reconstructed dense blobs in memory before inference.
+Each run verified all 416 dense SHA-256 digests against the original pack manifest.
+First 2048 IDs of full.ids, SHA-256 cbb10a210e649b0b76a5b1708d99893fa7bb94c7b54fad36a7b9475cb53d68ad (full file).
+Chunk 256, greedy 256 fixed, decode = 255 unprofiled HIP Graph replays / replay seconds.
+Peak sampled device VRAM every 10 ms. IDs compared to prior Z2/Rank INT4-boundary run.
+run      peak_GiB    decode_tok/s    prefill_tok/s   exact_IDs
+1        25.85480        18.34643         20.49477     256/256
+2        25.85508        18.30233         20.48775     256/256
+3        25.85509        18.31289         20.47801     256/256
+median   25.85508        18.31289         20.48775     256/256

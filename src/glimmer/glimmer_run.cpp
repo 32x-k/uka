@@ -22,6 +22,7 @@
 #include "uka/glimmer_tokenizer.hpp"
 
 #include "glimmer_hcp.hpp"
+#include "glimmer_resident.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -29,6 +30,7 @@
 #include <fstream>
 #include <memory>
 #include <sstream>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -42,6 +44,10 @@ namespace {
 
 using namespace uka::glimmer;
 
+#ifndef UKA_GLIMMER_BACKEND
+#define UKA_GLIMMER_BACKEND "hip"
+#endif
+
 void usage() {
     std::printf(
         "usage: uka-glimmer-run [--model DIR | --synthetic] [--device N]\n"
@@ -49,6 +55,13 @@ void usage() {
         "                       [--drafter DIR] [--draft-width N|auto] [--adaptive-draft]\n"
         "\n"
         "  --model DIR    local packed INT4 checkpoint (config.json + *.safetensors)\n"
+        "  --backend " UKA_GLIMMER_BACKEND "    select the matching Glimmer worker via uka\n"
+        "  --pclq-cache DIR   Hybrid decoder cache with --model CONFIG_DIR (INT4 boundaries by default)\n"
+        "  --pclq-bf16 DIR    use BF16 embedding, final norm and LM head\n"
+        "  --gpu-spec     experimental GPU-controlled PCLQ drafting on gfx1201\n"
+        "                 with --drafter, --draft-width auto (default), 3, 7 or 15\n"
+        "  --pclq-fixed       benchmark only, continue greedy decoding past EOS\n"
+        "  --pclq-dense       use cache INT8 control for parity testing\n"
         "  --synthetic    deterministic mini model, no checkpoint needed\n"
         "  --device N     HIP device index (default 0; gpu-run selects the GPU)\n"
         "  --prompt IDS   comma-separated token ids (default: 200000)\n"
@@ -59,7 +72,7 @@ void usage() {
         "  --drafter DIR  local DFlash-2 drafter directory (block speculative decode)\n"
         "  --draft-width N  draft width per round: 0 (plain greedy), 1, 3, 7 or 15\n"
         "                 (default 7 with --drafter; 0 without)\n"
-        "  --draft-width auto  choose 0/3/7/15 online from acceptance and round cost\n"
+        "  --draft-width auto  choose 0/3/7/15 from acceptance (and round cost on host)\n"
         "  --adaptive-draft   alias for --draft-width auto (needs --drafter)\n"
         "  --prompt-batch F  one prompt per line (comma/whitespace separated ids);\n"
         "                 used with --dump-features\n"
@@ -68,6 +81,7 @@ void usage() {
         "  --features-only  skip generation; dump taps for the prompt lines as-is\n"
         "  --dump-f32     store the taps as float32 (default bfloat16)\n"
         "  --max-seq N    KV capacity in tokens (default: prompt + max-new + 1)\n"
+        "  --eval-logits FILE  FP32 next-token logits for --prompt-batch (fresh KV per line)\n"
         "  --ppl          teacher-forced PPL / KL of the fast attention path against\n"
         "                 the scalar one over --prompt-file, then exit\n"
         "  --tokenizer F  tokenizer.json (default: DIR/tokenizer.json)\n"
@@ -277,13 +291,63 @@ bool read_prompt_batch(const std::string& path, std::vector<std::vector<int32_t>
             if (*cursor == '\0') break;
             char* end = nullptr;
             const long token = std::strtol(cursor, &end, 10);
-            if (end == cursor || token < 0) return false;
+            if (end == cursor || token < 0 || token > INT32_MAX) return false;
             ids.push_back(static_cast<int32_t>(token));
             cursor = end;
         }
         if (!ids.empty()) out.push_back(std::move(ids));
     }
     return !out.empty();
+}
+
+// A line of N raw IDs yields N-1 full-vocabulary FP32 rows. The last
+// ID is a label only. Never retain a previous line's KV or append to a run.
+bool write_eval_logits(gpu::Model& model, const GlimmerConfig& config,
+                       const std::string& input, const std::string& output,
+                       int64_t capacity, int64_t chunk, std::string& error) {
+    std::vector<std::vector<int32_t>> blocks;
+    if (!read_prompt_batch(input, blocks)) {
+        error = "cannot parse evaluation batch";
+        return false;
+    }
+    for (const auto& ids : blocks) {
+        if (ids.size() < 2 || ids.size() > size_t(capacity) ||
+            std::any_of(ids.begin(), ids.end(), [&](int32_t id) { return id >= config.vocab; })) {
+            error = "invalid evaluation block length or token ID";
+            return false;
+        }
+    }
+    std::ofstream out(output, std::ios::binary | std::ios::noreplace);
+    if (!out) {
+        error = "cannot create new evaluation output";
+        return false;
+    }
+    size_t positions = 0;
+    for (const auto& ids : blocks) {
+        std::unique_ptr<gpu::Cache, decltype(&gpu::destroy_cache)> cache(
+            gpu::create_cache(config, capacity, error), gpu::destroy_cache);
+        if (!cache) return false;
+        for (size_t offset = 0; offset < ids.size() - 1;) {
+            const size_t n = std::min(size_t(chunk), ids.size() - 1 - offset);
+            std::vector<float> logits(n * config.vocab);
+            if (!gpu::forward(model, *cache, std::span(ids).subspan(offset, n), offset, 0,
+                              logits, error)) return false;
+            if (!out.write(reinterpret_cast<const char*>(logits.data()), logits.size() * sizeof(float))) {
+                error = "evaluation output write failed";
+                return false;
+            }
+            offset += n;
+            positions += n;
+        }
+    }
+    out.close();
+    if (!out) {
+        error = "evaluation output close failed";
+        return false;
+    }
+    std::printf("evaluated blocks=%zu positions=%zu vocab=%lld chunk=%lld\n", blocks.size(),
+                positions, static_cast<long long>(config.vocab), static_cast<long long>(chunk));
+    return true;
 }
 
 // Writes one sample: magic "UKAFEAT1", five int32 (count, taps, hidden, bf16,
@@ -349,10 +413,13 @@ bool dump_target_features(gpu::Model& model, const GlimmerConfig& config,
 } // namespace
 
 int main(int argc, char** argv) {
-    std::string model_dir;
+    std::string model_dir, pclq_cache, bf16_dir;
+    bool backend_set = false;
+    bool pclq_dense = false, pclq_fixed = false;
+    bool gpu_spec = false;
     std::string drafter_dir;
     std::string dump_features_dir;
-    std::string prompt_batch_file;
+    std::string prompt_batch_file, eval_logits;
     std::string serve_addr;
     bool reuse_prefix = false;
     std::string hcp_text;
@@ -396,9 +463,23 @@ int main(int argc, char** argv) {
                 return 2;
             }
         }
+        else if (arg == "--backend") {
+            if (backend_set || std::strcmp(value("--backend"), UKA_GLIMMER_BACKEND)) {
+                std::fprintf(stderr, "expected a single --backend %s for this worker\n",
+                             UKA_GLIMMER_BACKEND);
+                return 2;
+            }
+            backend_set = true;
+        }
+        else if (arg == "--pclq-bf16") bf16_dir = value("--pclq-bf16");
+        else if (arg == "--pclq-cache") pclq_cache = value("--pclq-cache");
+        else if (arg == "--gpu-spec") gpu_spec = true;
+        else if (arg == "--pclq-fixed") pclq_fixed = true;
+        else if (arg == "--pclq-dense") pclq_dense = true;
         else if (arg == "--model") model_dir = value("--model");
         else if (arg == "--drafter") drafter_dir = value("--drafter");
         else if (arg == "--dump-features") dump_features_dir = value("--dump-features");
+        else if (arg == "--eval-logits") eval_logits = value("--eval-logits");
         else if (arg == "--prompt-batch") prompt_batch_file = value("--prompt-batch");
         else if (arg == "--features-only") features_only = true;
         else if (arg == "--dump-f32") dump_f32 = true;
@@ -408,7 +489,12 @@ int main(int argc, char** argv) {
             if (std::strcmp(text, "auto") == 0) {
                 adaptive = true;
             } else {
-                draft_width = std::atoll(text);
+                const auto end = text + std::strlen(text);
+                const auto parsed = std::from_chars(text, end, draft_width);
+                if (parsed.ec != std::errc{} || parsed.ptr != end || draft_width < 0) {
+                    std::fprintf(stderr, "invalid --draft-width\n");
+                    return 2;
+                }
             }
         }
         else if (arg == "--adaptive-draft") adaptive = true;
@@ -484,6 +570,13 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    if ((pclq_dense && pclq_cache.empty()) ||
+        (pclq_fixed && (!sampling.plain_argmax() || max_new < 2)) ||
+        ((!pclq_cache.empty() || !bf16_dir.empty() || pclq_fixed) && (cpu || synthetic)) ||
+        (pclq_fixed && !serve_addr.empty())) {
+        std::fprintf(stderr, "Invalid GPU benchmark options (dense needs cache, fixed needs greedy CLI with >=2 tokens)\n");
+        return 1;
+    }
     if (model_dir.empty() && !synthetic && tokenize_text.empty() && detokenize_ids.empty()) {
         usage();
         return 2;
@@ -494,6 +587,11 @@ int main(int argc, char** argv) {
         hcp_env ? std::optional<std::string_view>(hcp_env) : std::nullopt);
     if (!hcp_mode) {
         std::printf("error: --hcp must be off, probe, dispatch or auto\n");
+        return 2;
+    }
+    if ((!pclq_cache.empty() || !bf16_dir.empty()) && (*hcp_mode != nano::hcp::Mode::Off || ppl ||
+                                !dump_features_dir.empty() || max_new > 1048576)) {
+        std::fprintf(stderr, "PCLQ supports plain text generation only\n");
         return 2;
     }
     if (cpu && *hcp_mode != nano::hcp::Mode::Off) {
@@ -513,6 +611,17 @@ int main(int argc, char** argv) {
         adaptive = false;
         draft_width = 0;
     }
+    if (gpu_spec) {
+        const char* graph = std::getenv("UKA_GLIMMER_GRAPH");
+        if (!fixed_width_set) adaptive = true;
+        if (pclq_cache.empty() || pclq_dense || drafter_dir.empty() ||
+            !serve_addr.empty() || !sampling.plain_argmax() || (graph && !std::strcmp(graph, "0")) ||
+            (!adaptive && draft_width != 3 && draft_width != 7 && draft_width != 15)) {
+            std::fprintf(stderr, "--gpu-spec needs PCLQ graphs, a drafter and greedy CLI "
+                                 "decoding with width auto, 3, 7 or 15\n");
+            return 2;
+        }
+    }
     if (adaptive && drafter_dir.empty()) {
         std::printf("error: --adaptive-draft/--draft-width auto needs --drafter\n");
         return 2;
@@ -526,7 +635,16 @@ int main(int argc, char** argv) {
         std::printf("error: --drafter needs the GPU executor (drop --cpu)\n");
         return 2;
     }
-    if (!dump_features_dir.empty()) {
+    if (!eval_logits.empty()) {
+        if (prompt_batch_file.empty() || !dump_features_dir.empty() || features_only ||
+            !drafter_dir.empty() || cpu || synthetic || !serve_addr.empty() || ppl || pclq_fixed ||
+            prompt_text_set || prompt_ids_set || max_seq < 2 || !tokenize_text.empty() ||
+            !detokenize_ids.empty() || *hcp_mode != nano::hcp::Mode::Off) {
+            std::fprintf(stderr, "--eval-logits needs GPU, --model, --prompt-batch and --max-seq\n");
+            return 2;
+        }
+        max_new = 0;
+    } else if (!dump_features_dir.empty()) {
         if (cpu || synthetic || prompt_batch_file.empty()) {
             std::printf("error: --dump-features needs --model, --prompt-batch and the GPU\n");
             return 2;
@@ -627,6 +745,10 @@ int main(int argc, char** argv) {
         options.host = host;
         options.port = port;
         options.model_dir = model_dir;
+        options.pclq_cache = pclq_cache;
+        options.bf16_dir = bf16_dir;
+        options.pclq_dense = pclq_dense;
+        if (!pclq_cache.empty()) options.model_id = "muse-glimmer-1.5-30b-pclq";
         options.drafter_dir = drafter_dir;
         options.tokenizer_path = tokenizer_path;
         options.device = device;
@@ -655,7 +777,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         GlimmerLoadStats stats;
-        if (!load_glimmer_weights(model_dir, config, weights, error, &stats)) {
+        if (!load_glimmer_weights(model_dir, config, weights, error, &stats, pclq_cache, bf16_dir)) {
             std::printf("error: %s\n", error.c_str());
             return 1;
         }
@@ -666,6 +788,7 @@ int main(int argc, char** argv) {
                     static_cast<double>(stats.payload_bytes) / (1024.0 * 1024.0 * 1024.0));
     }
     if (chunk > config.slack_rows) chunk = config.slack_rows;
+    weights.pclq_dense = pclq_dense;
     if (!weights.validate(error)) {
         std::printf("error: %s\n", error.c_str());
         return 1;
@@ -772,6 +895,10 @@ int main(int argc, char** argv) {
         return 2;
     }
     const int64_t capacity = max_seq > 0 ? max_seq : need;
+    if (!pclq_cache.empty() && capacity > 1048576) {
+        std::fprintf(stderr, "PCLQ context exceeds 1048576 positions\n");
+        return 2;
+    }
     const int64_t vocab = config.vocab;
 
     std::vector<float> logits(static_cast<size_t>(vocab), 0.0f);
@@ -785,7 +912,8 @@ int main(int argc, char** argv) {
     // Canonical stop tokens of the Muse Glimmer chat format: <|end_of_text|> and
     // <|eot|>. Both plain and speculative greedy emit the stop token and then
     // stop; without this the plain loop runs on past EOS and repeats it.
-    const std::vector<int32_t> eos{200001, 200008};
+    std::vector<int32_t> eos{200001, 200008};
+    if (pclq_fixed) eos.clear();
     auto is_eos = [&](int32_t token) {
         return std::find(eos.begin(), eos.end(), token) != eos.end();
     };
@@ -839,6 +967,7 @@ int main(int argc, char** argv) {
         if (hipGetDeviceProperties(&properties, device) == hipSuccess) {
             std::printf("device %d: %s (%s)\n", device, properties.name, properties.gcnArchName);
         }
+        if (!pclq_cache.empty() || pclq_fixed) std::printf("glimmer backend: %s\n", UKA_GLIMMER_BACKEND);
         const bool r9700_present = gpu_arch_present("gfx1201");
         const bool igpu_present = gpu_arch_present("gfx1151");
         hcp_adapter = hcp::Adapter(*hcp_mode, config, r9700_present, igpu_present,
@@ -852,12 +981,25 @@ int main(int argc, char** argv) {
                         static_cast<double>(hcp_adapter.payload_bytes()) /
                             (1024.0 * 1024.0 * 1024.0));
         }
+        if (!gpu::check_pclq_memory(weights, capacity, have_drafter, r9700_present, error)) {
+            std::fprintf(stderr, "%s\n", error.c_str());
+            return 1;
+        }
         gpu::Model* model = gpu::create_model(weights, error);
         if (model == nullptr) {
             std::printf("error: %s\n", error.c_str());
             return 1;
         }
         print_vram("after model");
+        if (pclq_fixed)
+            std::printf("resident model bytes=%zu\n", size_t(gpu::model_bytes(*model)));
+        if (!eval_logits.empty()) {
+            bool ok = write_eval_logits(*model, config, prompt_batch_file, eval_logits,
+                                        capacity, chunk, error);
+            gpu::destroy_model(model);
+            if (!ok) std::fprintf(stderr, "evaluation failed: %s\n", error.c_str());
+            return ok ? 0 : 1;
+        }
         if (!dump_features_dir.empty()) {
             std::vector<std::vector<int32_t>> prompts;
             if (!read_prompt_batch(prompt_batch_file, prompts)) {
@@ -979,7 +1121,8 @@ int main(int argc, char** argv) {
                 gpu::destroy_model(model);
                 return 1;
             }
-            device_drafter_cache = gpu::create_drafter_cache(drafter_config, capacity, error);
+            device_drafter_cache = gpu::create_drafter_cache(
+                drafter_config, capacity, error, !pclq_cache.empty());
             if (device_drafter_cache == nullptr) {
                 std::printf("error: %s\n", error.c_str());
                 gpu::destroy_drafter(device_drafter);
@@ -1015,7 +1158,7 @@ int main(int argc, char** argv) {
         if (have_drafter) {
             std::vector<int64_t> taps(drafter_config.target_layer_ids.begin(),
                                       drafter_config.target_layer_ids.end());
-            gpu::GpuSpecTarget spec_target(*model, *cache, config, taps);
+            gpu::GpuSpecTarget spec_target(*model, *cache, config, taps, chunk);
             gpu::GpuSpecDrafter spec_drafter(*device_drafter, *device_drafter_cache, *model,
                                              drafter_config);
             SpeculativeResult result;
@@ -1028,12 +1171,22 @@ int main(int argc, char** argv) {
                 target = tx_target.get();
             }
             const double spec_start = now_seconds();
-            const bool ok = adaptive
-                                ? speculative_greedy_adaptive(*target, spec_drafter, prompt,
-                                                              max_new, adaptive_policy, eos, result,
-                                                              error)
-                                : speculative_greedy(*target, spec_drafter, prompt, max_new,
-                                                     draft_width, eos, result, error);
+            bool ok;
+            if (gpu_spec) {
+                gpu::spec::Submit submit = nullptr;
+#ifdef UKA_GLIMMER_AQL
+                submit = uka_glimmer_submit_steps;
+#endif
+                ok = gpu::spec::decode(*model, *cache, config, *device_drafter,
+                                       *device_drafter_cache, prompt, max_new,
+                                       adaptive ? -1 : draft_width, eos, result, error, submit);
+            } else if (adaptive) {
+                ok = speculative_greedy_adaptive(*target, spec_drafter, prompt, max_new,
+                                                 adaptive_policy, eos, result, error);
+            } else {
+                ok = speculative_greedy(*target, spec_drafter, prompt, max_new, draft_width, eos,
+                                        result, error);
+            }
             if (!ok) {
                 std::printf("error: %s\n", error.c_str());
                 gpu::destroy_drafter_cache(device_drafter_cache);
@@ -1045,6 +1198,9 @@ int main(int argc, char** argv) {
             const double total = now_seconds() - spec_start;
             generated = result.tokens;
             const SpeculativeStats& stats = result.stats;
+            if (pclq_fixed)
+                std::printf("pclq speculative decode %.2f tok/s\n",
+                            generated.size() / std::max(1e-9, stats.decode_seconds));
             const double rate = stats.accepted > 0
                                     ? static_cast<double>(stats.accepted) /
                                           std::max<double>(1.0, static_cast<double>(stats.drafted))
@@ -1079,13 +1235,16 @@ int main(int argc, char** argv) {
             gpu::destroy_drafter(device_drafter);
         }
         const double prefill = now_seconds() - start;
-        print_vram("after prefill");
         int32_t next = have_drafter ? 0 : pick(logits);
+        const double ttft = now_seconds() - start;
+        print_vram("after prefill");
+        double replay_start = 0.0;
         const double decode_start = now_seconds();
         for (int64_t step = 0; !have_drafter && step < max_new; ++step) {
             if (next < 0) { std::printf("error: no eligible token\n"); return 1; }
             generated.push_back(next);
-            if (is_eos(next)) break;
+            if (!pclq_fixed && is_eos(next)) break;
+            if (step == 1) replay_start = now_seconds();
             if (!gpu::forward_decode(*model, *cache, next, position, logits, error)) {
                 std::printf("error: %s\n", error.c_str());
                 return 1;
@@ -1095,7 +1254,13 @@ int main(int argc, char** argv) {
             ++position;
             next = pick(logits);
         }
-        const double decode = now_seconds() - decode_start;
+        const double decode_end = now_seconds();
+        const double decode = decode_end - decode_start;
+        if (pclq_fixed && !have_drafter) {
+            std::printf("pclq prompt=%zu prefill_s=%.9f ttft_s=%.9f replays=%lld replay_s=%.9f\n",
+                        prompt.size(), prefill, ttft, static_cast<long long>(max_new-1),
+                        decode_end-replay_start);
+        }
         print_vram("after decode");
         if (!have_drafter) {
             std::printf("gpu prefill %.3f s (%.1f tok/s), decode %.2f tok/s\n", prefill,
@@ -1109,7 +1274,11 @@ int main(int argc, char** argv) {
     }
 
     std::printf("prompt:");
-    for (int32_t id : prompt) std::printf(" %d", id);
+    if (!pclq_fixed || prompt.size() < 2048) {
+        for (int32_t id : prompt) std::printf(" %d", id);
+    } else {
+        std::printf(" %zu tokens", prompt.size());
+    }
     std::printf("\ngenerated:");
     for (int32_t id : generated) std::printf(" %d", id);
     std::printf("\n");

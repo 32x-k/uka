@@ -17,3 +17,11 @@ The native NG8 decoder follows the row format and arithmetic in
 specifically `exllamav3/modules/quant/exl3_lib/ngram_codec.py`,
 `exllamav3/modules/ngram_embedding.py` and `exllamav3/exllamav3_ext/ngram.cu`.
 The MIT notice is in [LICENSES/exllamav3-MIT.txt](LICENSES/exllamav3-MIT.txt).
+
+## Kumiko Runtime (optional Glimmer PCLQ backend)
+
+Copyright (c) 2026-2027 Altena Works. The optional backend uses an external
+KRT checkout. KRT and portions derived from it, including the portions of
+the PCLQ adapters and benchmarks covered by its license, are subject to
+the [MIT License](LICENSES/krt-MIT.txt).
+See the [upstream notice](LICENSES/krt-NOTICE.txt).

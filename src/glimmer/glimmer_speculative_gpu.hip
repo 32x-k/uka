@@ -7,10 +7,13 @@
 namespace uka::glimmer::gpu {
 
 GpuSpecTarget::GpuSpecTarget(Model& model, Cache& cache, const GlimmerConfig& config,
-                             std::span<const int64_t> tap_layers)
+                             std::span<const int64_t> tap_layers, int64_t prefill_chunk)
     : model_(model),
       cache_(cache),
       config_(config),
+      // Match plain prefill boundaries without shrinking the verify/rollback window.
+      prefill_rows_(prefill_chunk > 0 ? std::min(prefill_chunk, config.slack_rows)
+                                      : config.slack_rows),
       tap_layers_(tap_layers.begin(), tap_layers.end()) {}
 
 int64_t GpuSpecTarget::vocab() const { return config_.vocab; }
@@ -98,8 +101,27 @@ bool GpuSpecTarget::forward(std::span<const int32_t> tokens, int64_t start,
     return true;
 }
 
+bool GpuSpecTarget::has_greedy_verify() const {
+    return supports_greedy_verify(model_);
+}
+
+bool GpuSpecTarget::verify_greedy(std::span<const int32_t> tokens, int64_t start,
+                                  std::span<int32_t> ids, std::span<float> taps,
+                                  std::string& error) {
+    if (!sticky_error_.empty()) {
+        error = sticky_error_;
+        return false;
+    }
+    VerifyOptions options;
+    if (!taps.empty()) options.tap_layers = tap_layers_;
+    options.tap_rows = taps;
+    options.keep_rollback_staging = true;
+    options.greedy_ids = ids;
+    return forward_verify(model_, cache_, tokens, start, 0, {}, options, error);
+}
+
 int64_t GpuSpecTarget::prefill_rows() const {
-    return std::max<int64_t>(1, config_.slack_rows);
+    return std::max<int64_t>(1, prefill_rows_);
 }
 
 bool GpuSpecTarget::prefill(std::span<const int32_t> tokens, int64_t start,
@@ -151,6 +173,10 @@ int64_t GpuSpecDrafter::block_size() const { return config_.block_size; }
 GpuSpecDrafter::GpuSpecDrafter(Drafter& drafter, DrafterCache& cache, const Model& target,
                                const DrafterConfig& config)
     : drafter_(drafter), cache_(cache), target_(target), config_(config) {}
+
+int64_t GpuSpecDrafter::begin_prefill(int64_t tokens) {
+    return drafter_begin_prompt(cache_, tokens);
+}
 
 bool GpuSpecDrafter::append(std::span<const float> taps, int64_t first, std::string& error) {
     if (first != drafter_cache_length(cache_)) {

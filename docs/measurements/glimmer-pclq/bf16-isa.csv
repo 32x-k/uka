@@ -1,0 +1,15 @@
+object,arch,kernel_entries,max_vgpr,max_sgpr,max_lds_static_B,max_scratch_B,max_vgpr_spill,max_sgpr_spill,kernels_using_dot4,kernels_using_wmma_or_mfma
+pclq,gfx1201,240,247,89,53248,0,0,0,80,36
+pclq,gfx1151,240,187,89,53248,0,0,0,80,12
+aql-glimmer_aql_steps,gfx1201,2,34,14,24,0,0,0,0,0
+aql-glimmer_aql_steps,gfx1151,2,34,14,24,0,0,0,0,0
+direct-glimmer_drafter_gpu,gfx1201,35,174,105,32768,0,0,0,0,0
+direct-glimmer_drafter_gpu,gfx1151,35,174,105,32768,0,0,0,0,0
+direct-glimmer_w4a8_gpu,gfx1201,100,187,64,39168,0,0,0,3,17
+direct-glimmer_w4a8_gpu,gfx1151,100,187,65,39168,0,0,0,3,2
+feedback_test-glimmer_feedback_test,gfx1201,7,42,40,0,0,0,0,0,0
+feedback_test-glimmer_feedback_test,gfx1151,7,42,40,0,0,0,0,0,0
+gpu-glimmer_drafter_gpu,gfx1201,35,174,105,32768,0,0,0,0,0
+gpu-glimmer_drafter_gpu,gfx1151,35,174,105,32768,0,0,0,0,0
+gpu-glimmer_w4a8_gpu,gfx1201,102,187,64,39168,0,0,0,3,17
+gpu-glimmer_w4a8_gpu,gfx1151,102,187,65,39168,0,0,0,3,4

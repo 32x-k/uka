@@ -86,6 +86,30 @@ uka::ToolCallPromptFormat resolve_tool_call_prompt_format(const std::string& mod
 }
 
 int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view option(argv[i]);
+        if (option != "--pclq-cache" && option != "--pclq-bf16" && option != "--pclq-fixed")
+            continue;
+#ifdef UKA_NATIVE_PROCESS
+        std::string_view backend = "native";
+#else
+        std::string_view backend = "hip";
+#endif
+        for (int j = 1; j + 1 < argc; ++j)
+            if (std::string_view(argv[j]) == "--backend") backend = argv[j + 1];
+        const char* worker = "uka-glimmer-run";
+        if (backend == "native") worker = "uka-glimmer-run-native";
+        else if (backend == "aql") worker = "uka-glimmer-run-aql";
+        else if (backend != "hip") {
+            std::fprintf(stderr, "[uka] expected --backend hip|native|aql for Glimmer\n");
+            return 2;
+        }
+        // Replace the process before either runtime opens the GPU.
+        const auto runner = std::filesystem::canonical("/proc/self/exe").parent_path() / worker;
+        execv(runner.c_str(), argv);
+        std::fprintf(stderr, "[uka] cannot launch %s: %s\n", runner.c_str(), std::strerror(errno));
+        return 1;
+    }
 #ifndef UKA_NATIVE_PROCESS
     // Split the process before any GPU runtime initialization. libamdhip64 may
     // be dynamically linked into this launcher, but exec replaces it with a

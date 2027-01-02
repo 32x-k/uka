@@ -210,20 +210,10 @@ void AdaptiveDraftWidth::observe(int64_t width, int64_t accepted, double seconds
     }
 }
 
-namespace {
-
-bool run_speculative(SpecTarget& target, SpecDrafter& drafter,
-                     std::span<const int32_t> prompt, int64_t max_new, int64_t draft_width,
-                     AdaptiveDraftWidth* policy, std::span<const int32_t> eos,
-                     SpeculativeResult& out, std::string& error,
-                     const std::function<void(int32_t)>* on_token) {
-    out = SpeculativeResult{};
+bool prefill_speculative_prompt(SpecTarget& target, SpecDrafter& drafter, std::span<const int32_t> prompt,
+                    std::vector<float>& last_logits, SpeculativeStats& stats, std::string& error) {
     if (prompt.empty()) {
         error = "speculative: empty prompt";
-        return false;
-    }
-    if (max_new < 0 || (policy == nullptr && draft_width < 0)) {
-        error = "speculative: negative budget";
         return false;
     }
     const int64_t vocab = target.vocab();
@@ -252,31 +242,67 @@ bool run_speculative(SpecTarget& target, SpecDrafter& drafter,
     // natural chunk size (it is also what forward() splits at internally).
     const int64_t chunk = std::max<int64_t>(
         1, std::min<int64_t>(target.prefill_rows(), prompt_count));
-    std::vector<float> last_logits(static_cast<size_t>(vocab), 0.0f);
+    const int64_t history = taps > 0 ? drafter.begin_prefill(prompt_count) : 0;
+    if (history < 0 || history > prompt_count) {
+        error = "speculative: invalid first drafter history row";
+        return false;
+    }
+    last_logits.assign(static_cast<size_t>(vocab), 0.0f);
     std::vector<float> chunk_taps(static_cast<size_t>(chunk * taps * hidden), 0.0f);
     for (int64_t offset = 0; offset < prompt_count; offset += chunk) {
         const int64_t rows = std::min(chunk, prompt_count - offset);
         const bool last = offset + rows >= prompt_count;
         const std::span<const int32_t> batch(prompt.data() + offset,
                                              static_cast<size_t>(rows));
+        const bool capture = taps > 0 && offset + rows > history;
         const std::span<float> tap_span =
-            taps > 0 ? std::span<float>(chunk_taps.data(),
+            capture ? std::span<float>(chunk_taps.data(),
                                         static_cast<size_t>(rows * taps * hidden))
                      : std::span<float>();
         const std::span<float> logit_span =
             last ? std::span<float>(last_logits) : std::span<float>();
         if (!target.prefill(batch, offset, logit_span, tap_span, last, error)) return false;
-        ++out.stats.target_forwards;
-        if (taps > 0 && !drafter.append(tap_span, offset, error)) return false;
+        ++stats.target_forwards;
+        if (capture) {
+            const int64_t first = std::max(offset, history);
+            const auto skip = static_cast<size_t>((first - offset) * taps * hidden);
+            if (!drafter.append(tap_span.subspan(skip), first, error)) return false;
+        }
     }
+
+    return true;
+}
+
+namespace {
+
+bool run_speculative(SpecTarget& target, SpecDrafter& drafter,
+                     std::span<const int32_t> prompt, int64_t max_new, int64_t draft_width,
+                     AdaptiveDraftWidth* policy, std::span<const int32_t> eos,
+                     SpeculativeResult& out, std::string& error,
+                     const std::function<void(int32_t)>* on_token) {
+    out = SpeculativeResult{};
+    if (max_new < 0 || (policy == nullptr && draft_width < 0)) {
+        error = "speculative: negative budget";
+        return false;
+    }
+    std::vector<float> last_logits;
+    if (!prefill_speculative_prompt(target, drafter, prompt, last_logits, out.stats, error)) return false;
+    const int64_t vocab = target.vocab();
+    const int64_t hidden = target.hidden();
+    const int64_t taps = target.tap_count();
+    const int64_t block_size = drafter.block_size();
+    const int64_t prompt_count = static_cast<int64_t>(prompt.size());
 
     // `anchor` is always the next token to emit and `position` is its KV slot,
     // so the target never sees a token twice and never skips one.
+    const double decode_start = now_seconds();
     int64_t position = prompt_count;
     int32_t anchor = argmax(last_logits.data(), vocab);
 
     std::vector<int32_t> proposals(static_cast<size_t>(std::max<int64_t>(block_size - 1, 1)));
     std::vector<int32_t> block;
+    const bool compact = target.has_greedy_verify();
+    std::vector<int32_t> verify_ids;
     std::vector<float> verify_logits;
     std::vector<float> verify_taps;
     bool eos_hit = false;
@@ -342,15 +368,30 @@ bool run_speculative(SpecTarget& target, SpecDrafter& drafter,
             block[static_cast<size_t>(i + 1)] = proposals[static_cast<size_t>(i)];
         }
         const int64_t rows = n + 1;
-        verify_logits.assign(static_cast<size_t>(rows * vocab), 0.0f);
         verify_taps.assign(static_cast<size_t>(rows * taps * hidden), 0.0f);
-        if (!target.forward(block, position, verify_logits, verify_taps, error)) return false;
+        if (compact) {
+            verify_ids.assign(static_cast<size_t>(rows), -1);
+            if (!target.verify_greedy(block, position, verify_ids, verify_taps, error)) return false;
+            for (const int32_t id : verify_ids) {
+                if (id < 0 || id >= vocab) {
+                    error = "invalid target prediction";
+                    return false;
+                }
+            }
+        } else {
+            verify_logits.assign(static_cast<size_t>(rows * vocab), 0.0f);
+            if (!target.forward(block, position, verify_logits, verify_taps, error)) return false;
+        }
+        const auto prediction = [&](int64_t i) {
+            return compact ? verify_ids[static_cast<size_t>(i)]
+                           : argmax(verify_logits.data() + i * vocab, vocab);
+        };
         ++out.stats.target_forwards;
         ++out.stats.rounds;
 
         // Accept the longest prefix of proposals the target itself predicted.
         while (accepted < n) {
-            const int32_t predicted = argmax(verify_logits.data() + accepted * vocab, vocab);
+            const int32_t predicted = prediction(accepted);
             if (predicted != proposals[static_cast<size_t>(accepted)]) break;
             ++accepted;
         }
@@ -379,12 +420,13 @@ bool run_speculative(SpecTarget& target, SpecDrafter& drafter,
             policy->observe(width, accepted, now_seconds() - round_start);
         }
         if (eos_hit) break;
-        anchor = argmax(verify_logits.data() + accepted * vocab, vocab);
+        anchor = prediction(accepted);
         position += accepted + 1;
     }
     if (static_cast<int64_t>(out.tokens.size()) > max_new) {
         out.tokens.resize(static_cast<size_t>(max_new));
     }
+    out.stats.decode_seconds = now_seconds() - decode_start;
     out.stats.final_width = policy != nullptr ? policy->current_width() : draft_width;
     out.stats.width_switches = policy != nullptr ? policy->switches() : 0;
     out.stats.probes = policy != nullptr ? policy->probes() : 0;

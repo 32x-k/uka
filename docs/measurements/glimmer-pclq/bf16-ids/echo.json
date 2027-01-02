@@ -1,0 +1,5 @@
+{
+  "ECHO_EN": "Print the line 'We cross the river.' fifty times in a row. Use exactly the same words on each line. Do not number the lines.",
+  "ECHO_JP": "「朝には窓を開ける。」という文を一行に一度、50行繰り返してください。番号や説明は不要です。",
+  "ECHO_CODE": "Generate the lines of a SQL data script where the first two lines are INSERT INTO m VALUES (1, 'day'); and INSERT INTO m VALUES (2, 'day'); and it continues through 90. Write each statement explicitly. Do not use a loop."
+}

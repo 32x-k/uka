@@ -22,3 +22,5 @@ uka_check_out/
 # Local working specs and notes
 docs/internal/
 uka-check-baseline/v1.json
+
+/build-pclq/

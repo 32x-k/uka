@@ -22,13 +22,23 @@
 // hipMalloc by the caller or by create_model/create_cache.
 namespace uka::glimmer::gpu {
 
+bool check_pclq_memory(const GlimmerWeights& weights, int64_t capacity, bool draft,
+                       bool r9700, std::string& error);
+
 struct MatrixView {
     int64_t rows = 0;
     int64_t cols = 0;
     const void* packed = nullptr; // uint8  [rows][cols/2]
     const void* scale = nullptr;  // uint16 [rows][cols/256]
     const void* offset = nullptr; // uint16 [rows][cols/256]
+    const uint16_t* bf16 = nullptr; // Ordinary BF16 embedding or head.
+    const uint32_t* bf16_codes = nullptr; // Losslessly packed BF16 head only.
+    bool is_bf16() const { return bf16 || bf16_codes; }
 };
+
+// Optional temporary storage holds count * head.cols floats for wide batches.
+void bf16_head(hipStream_t stream, MatrixView head, const float* x, int64_t count, float* out,
+               float* tmp = nullptr);
 
 // Per-token INT8 activation with one FP16 scale. `codes` uses the internal
 // 8-column even/odd interleaved layout consumed by the dot4 kernels (the
@@ -144,6 +154,10 @@ struct VerifyOptions {
     // suffix of the block can be undone later with `rollback_verify` (a
     // speculative round only learns how many rows to accept after its logits).
     bool keep_rollback_staging = false;
+    // Download the exact argmax for every verified row in lieu of full
+    // logits. The entire LM head and output transform still run on device.
+    std::span<int32_t> greedy_ids{};
+
 };
 
 // Runs `tokens` at `start_position`. When `logit_tokens == 0` every row gets
@@ -163,6 +177,8 @@ bool forward(Model& model, Cache& cache, std::span<const int32_t> tokens,
 // force the eager path (useful for bisecting a graph-specific problem).
 bool forward_decode(Model& model, Cache& cache, int32_t token, int64_t position,
                     std::span<float> logits, std::string& error);
+
+bool supports_greedy_verify(const Model& model);
 
 // Verify variant: identical math, plus tap capture and a partial commit. A block
 // must fit in `GlimmerConfig::slack_rows`; `commit_rows` must be positive.

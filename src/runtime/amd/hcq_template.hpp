@@ -28,11 +28,13 @@ inline constexpr size_t signal_address_hi_dword = 54;
 inline constexpr size_t signal_value_dword = 55;
 inline constexpr size_t kernarg_page_bytes = 4096;
 
-// Bound the executable IB and its separate per-generation kernarg allocation.
-inline constexpr size_t max_ib_dwords = 65536;
+// A combined draft/verify/commit graph can exceed 1,365 dispatches.
+// Storage is allocated to the actual image size for each generation.
+inline constexpr size_t max_steps = 2048;
+inline constexpr size_t max_ib_dwords =
+    max_steps * (dispatch_dwords + barrier_dwords) + signal_dwords;
+static_assert(max_ib_dwords < (1u << 20));  // MEC INDIRECT_BUFFER.ib_size
 inline constexpr size_t max_kernarg_bytes = 1 << 20;
-inline constexpr size_t max_steps =
-    (max_ib_dwords - signal_dwords) / (dispatch_dwords + barrier_dwords);
 
 struct TemplateStep {
   uint64_t entry;

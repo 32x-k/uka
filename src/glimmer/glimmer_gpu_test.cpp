@@ -7,6 +7,7 @@
 // 6656x19968 / 202048x6656 shapes and at a mini graph configuration.
 
 #include "glimmer_attention.hpp"
+#include "glimmer_bf16.hpp"
 #include "uka/glimmer_drafter_gpu.hpp"
 #include "uka/glimmer_fractional_q4.hpp"
 #include "uka/glimmer_gpu.hpp"
@@ -19,6 +20,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -693,6 +695,42 @@ void test_attention_long_context() {
         }
     };
 
+    // Compare to one-token dispatches. In particular, the early rows in
+    // the block do not see the final row's Split-KV partition boundaries.
+    auto verify_rows = [&](Cache& cache, int64_t start, int64_t tokens, const char* label) {
+        const size_t rows = static_cast<size_t>(tokens * aw);
+        const size_t bytes = rows * sizeof(float);
+        check(hipMemcpy(dq, q.data() + start * aw, bytes, hipMemcpyHostToDevice) == hipSuccess &&
+                  hipMemset(out_a, 0xff, bytes) == hipSuccess &&
+                  hipMemset(out_b, 0, bytes) == hipSuccess,
+              "prepare independent attention rows");
+        uka::glimmer::gpu::detail::verify_attention(0, cache, 0, dq, start, tokens, out_a);
+        for (int64_t t = 0; t < tokens; ++t)
+            attention(0, cache, 0, dq + t * aw, start + t, 1, out_b + t * aw);
+        std::vector<float> a(rows), b(rows);
+        check(hipGetLastError() == hipSuccess &&
+                  hipMemcpy(a.data(), out_a, bytes, hipMemcpyDeviceToHost) == hipSuccess &&
+                  hipMemcpy(b.data(), out_b, bytes, hipMemcpyDeviceToHost) == hipSuccess,
+              "download independent attention rows");
+        check(std::memcmp(a.data(), b.data(), bytes) == 0 &&
+                  std::all_of(a.begin(), a.end(), [](float x) { return std::isfinite(x); }),
+              std::string(label) + " matches separate decode rows bit for bit");
+    };
+    verify_rows(*ref, 413, 4, "global verify");
+    verify_rows(*wide, 0, 2, "empty split verify");
+    verify_rows(*wide, 1022, 4, "wave split verify");
+    verify_rows(*wide, 2110, 4, "paired full tile and split tail");
+    setenv("UKA_GLIMMER_ATTN_SPLITS", "13", 1);
+    verify_rows(*wide, 1545, 4, "custom split count");
+    unsetenv("UKA_GLIMMER_ATTN_SPLITS");
+    verify_rows(*wide, 3965, 16, "long split verify");
+    setenv("UKA_GLIMMER_GLOBAL_8LANE", "1", 1);
+    verify_rows(*wide, 2046, 8, "eight-lane split verify");
+    unsetenv("UKA_GLIMMER_GLOBAL_8LANE");
+    setenv("UKA_GLIMMER_ATTN_FAST", "0", 1);
+    verify_rows(*wide, 111, 8, "scalar verify");
+    unsetenv("UKA_GLIMMER_ATTN_FAST");
+
     // Use the same cache with and without vector loads. Keep global rows below
     // the WMMA threshold. Exercise both empty splits and partial final batches.
     run(0, 1, 0.0f, "global first key", ref);
@@ -710,6 +748,34 @@ void test_attention_long_context() {
         kv_store(0, *ring, 0, 117, local.ring_slots(), dk, dv);
         run(275, 37, 0.0f, "sliding prefill wrap", ring);
         run(311, 1, 0.0f, "sliding decode wrap", ring);
+        verify_rows(*ring, 296, 16, "sliding verify wrap");
+        destroy_cache(ring);
+    }
+
+    // The PCLQ prefill kernel shares softmax weights across eight heads.
+    // Cross the ring boundary with both full and partial key tiles.
+    local.sliding_window = 2048;
+    local.slack_rows = 1024;
+    ring = create_cache(local, keys, error);
+    check(ring != nullptr, "PCLQ prefill ring: " + error);
+    if (ring) {
+        kv_store(0, *ring, 0, 117, local.ring_slots(), dk, dv);
+        for (int64_t count : {513, 1024}) {
+            const size_t rows = static_cast<size_t>(count * aw);
+            check(hipMemset(out_b, 0xff, rows * sizeof(float)) == hipSuccess,
+                  "poison PCLQ attention rows");
+            attention(0, *ring, 0, dq, 2165, count, out_a);
+            uka::glimmer::gpu::detail::pclq_attention(0, *ring, 0, dq, 2165, count, out_b, nullptr);
+            std::vector<float> a(rows), b(rows);
+            check(hipGetLastError() == hipSuccess &&
+                      hipMemcpy(a.data(), out_a, rows * sizeof(float), hipMemcpyDeviceToHost) ==
+                          hipSuccess &&
+                      hipMemcpy(b.data(), out_b, rows * sizeof(float), hipMemcpyDeviceToHost) ==
+                          hipSuccess &&
+                      std::memcmp(a.data(), b.data(), rows * sizeof(float)) == 0 &&
+                      std::all_of(a.begin(), a.end(), [](float x) { return std::isfinite(x); }),
+                  "PCLQ sliding prefill matches vector attention bit for bit");
+        }
         destroy_cache(ring);
     }
 
@@ -757,6 +823,15 @@ void test_attention_long_context() {
                           hipSuccess &&
                       std::memcmp(a.data(), b.data(), rows * sizeof(float)) == 0,
                   "packed global prefill matches WMMA bit for bit");
+            check(hipMemset(out_b, 0xff, rows * sizeof(float)) == hipSuccess &&
+                      uka::glimmer::gpu::detail::packed_attention(
+                          0, *wide, 0, dq, start, tokens, out_b, tmp_k, tmp_v, true) &&
+                      hipGetLastError() == hipSuccess &&
+                      hipMemcpy(b.data(), out_b, rows * sizeof(float), hipMemcpyDeviceToHost) ==
+                          hipSuccess &&
+                      std::memcmp(a.data(), b.data(), rows * sizeof(float)) == 0 &&
+                      std::all_of(a.begin(), a.end(), [](float x) { return std::isfinite(x); }),
+                  "PCLQ wave prefill matches original WMMA bit for bit");
         }
     }
     // WMMA prefill against the Split-KV path row by row: both are new code, so a
@@ -879,7 +954,10 @@ void test_drafter_parity() {
     check(model != nullptr, "drafter target model: " + error);
     if (model == nullptr) return;
 
-    const int64_t capacity = 64;
+    // Keep the window tiny and move it beyond the per-block LDS limit
+    // that a score array sized to the entire prefix would exceed.
+    constexpr int64_t prefix = 16384;
+    const int64_t capacity = prefix + 64;
     DrafterKvCache cpu_cache;
     check(cpu_cache.init(dcfg, capacity, error), "drafter cpu cache: " + error);
     Drafter* drafter = create_drafter(dweights, error);
@@ -979,6 +1057,121 @@ void test_drafter_parity() {
     std::printf("drafter truncated hidden max|diff|=%.3g (scale %.3g)\n",
                 static_cast<double>(worst), static_cast<double>(scale));
     check(worst <= 2e-3f * std::max(1.0f, scale), "truncated context matches the CPU reference");
+
+    // A full tile and a nonempty tail must append the same history as
+    // independent rows, including the absolute positions of their keys.
+    constexpr int64_t tile_rows = 37;
+    std::vector<float> sequence(static_cast<size_t>(tile_rows * dcfg.feature_width()));
+    for (float& value : sequence) value = static_cast<float>(dist(rng));
+    drafter_cache_truncate(*cache, 0);
+    check(drafter_append_context(*drafter, *cache, sequence, error),
+          "tiled drafter append: " + error);
+    check(drafter_propose(*drafter, *cache, model_embedding(*model), model_lm_head(*model),
+                          anchor, n, got, error, hidden_got),
+          "tiled drafter proposal: " + error);
+    drafter_cache_truncate(*cache, 0);
+    for (int64_t p = 0; p < tile_rows; ++p) {
+        const size_t width = static_cast<size_t>(dcfg.feature_width());
+        const std::span<const float> row(sequence.data() + p * width, width);
+        check(drafter_append_context(*drafter, *cache, row, error),
+              "single-row drafter append: " + error);
+    }
+    check(drafter_propose(*drafter, *cache, model_embedding(*model), model_lm_head(*model),
+                          anchor, n, again, error, hidden_want),
+          "single-row drafter proposal: " + error);
+    check(again == got && std::memcmp(hidden_want.data(), hidden_got.data(),
+                                      hidden_got.size() * sizeof(float)) == 0,
+          "tiled history preserves proposal IDs and all hidden bits");
+
+    // Nonuniform history, several turns of the ring, a repeated proposal
+    // and changing block widths. Compare against a full linear KV cache.
+    DrafterCache* local = create_drafter_cache(dcfg, capacity, error, true);
+    check(local != nullptr, "sliding drafter cache: " + error);
+    if (local) {
+        const size_t feature = static_cast<size_t>(dcfg.feature_width());
+        const int64_t slots = dcfg.sliding_window - 1 + dcfg.block_size;
+        check(drafter_cache_bytes(*local) ==
+                  static_cast<size_t>(slots * dcfg.layers * dcfg.kv_width()) * 4,
+              "drafter KV bounded by the live window and block");
+        drafter_cache_truncate(*local, 0);
+        check(drafter_append_context(*drafter, *local, sequence, error) &&
+                  drafter_propose(*drafter, *local, model_embedding(*model), model_lm_head(*model),
+                                   anchor, n, got, error, hidden_got),
+              "one prompt chunk longer than the ring: " + error);
+        check(again == got && std::memcmp(hidden_want.data(), hidden_got.data(),
+                                           hidden_got.size() * sizeof(float)) == 0,
+              "long chunk writes each slot just once");
+        check(drafter_begin_prompt(*local, 1) < 0, "cannot start on a live cache");
+        for (int64_t visible : {3, 8, 9, 16, 22, 34, 37}) {
+            drafter_cache_truncate(*cache, 0);
+            drafter_cache_truncate(*local, 0);
+            const int64_t first = drafter_begin_prompt(*local, visible);
+            check(first == std::max<int64_t>(0, visible - dcfg.sliding_window + 1),
+                  "first live drafter key");
+            std::vector<int32_t> rejected(static_cast<size_t>(dcfg.block_size));
+            check(!drafter_propose(*drafter, *local, model_embedding(*model), model_lm_head(*model),
+                                    anchor, 1, rejected, error),
+                  "incomplete prompt must not propose");
+            error.clear();
+            const auto context = std::span<const float>(sequence).first(visible * feature);
+            check(drafter_append_context(*drafter, *cache, context, error) &&
+                      drafter_append_context(*drafter, *local, context.subspan(first * feature), error),
+                  "append sliding prompt: " + error);
+            for (int64_t width : {3, 1, 2, 3, 3, 1}) {
+                std::vector<int32_t> a(static_cast<size_t>(width)), b(a.size());
+                std::vector<float> ah(static_cast<size_t>(width * dcfg.hidden)), bh(ah.size());
+                check(drafter_propose(*drafter, *cache, model_embedding(*model), model_lm_head(*model),
+                                       anchor, width, a, error, ah) &&
+                          drafter_propose(*drafter, *local, model_embedding(*model), model_lm_head(*model),
+                                           anchor, width, b, error, bh),
+                      "compare sliding proposals: " + error);
+                check(a == b && std::memcmp(ah.data(), bh.data(), ah.size() * sizeof(float)) == 0,
+                      "sliding and linear proposals and hidden rows match exactly");
+                std::fill(bh.begin(), bh.end(), -77.0f);
+                check(drafter_propose(*drafter, *local, model_embedding(*model), model_lm_head(*model),
+                                       anchor, width, b, error, bh) &&
+                          a == b && std::memcmp(ah.data(), bh.data(), ah.size() * sizeof(float)) == 0,
+                      "retry retains every committed key");
+                const auto next = std::span<const float>(sequence).first((width + 1) * feature);
+                check(drafter_append_context(*drafter, *cache, next, error) &&
+                          drafter_append_context(*drafter, *local, next, error) &&
+                          drafter_cache_length(*cache) == drafter_cache_length(*local),
+                      "append after sliding proposal: " + error);
+            }
+        }
+        destroy_drafter_cache(local);
+    }
+
+    // Only the last window is visible. The CPU can skip the masked
+    // prefix while keeping exactly the same absolute RoPE positions.
+    drafter_cache_truncate(*cache, 0);
+    constexpr int64_t chunk = 256;
+    std::vector<float> zeros(static_cast<size_t>(chunk * dcfg.feature_width()));
+    for (int64_t p = 0; p < prefix; p += chunk) {
+        if (!drafter_append_context(*drafter, *cache, zeros, error)) {
+            check(false, "long drafter context: " + error);
+            break;
+        }
+    }
+    cpu_cache.length = prefix;
+    check(drafter_append_context_cpu(dweights, cpu_cache, taps, prefix, error),
+          "long CPU drafter suffix: " + error);
+    check(drafter_append_context(*drafter, *cache, taps, error),
+          "long GPU drafter suffix: " + error);
+    check(drafter_cache_length(*cache) == prefix + rows, "long drafter length");
+    check(drafter_propose_cpu(dweights, cpu_cache, target, anchor, n, want, hidden_want, error),
+          "long CPU drafter proposal: " + error);
+    check(drafter_propose(*drafter, *cache, model_embedding(*model), model_lm_head(*model),
+                          anchor, n, got, error, hidden_got),
+          "long GPU drafter proposal: " + error);
+    check(got == want, "long context proposal IDs match the CPU reference");
+    std::vector<float> repeated(hidden_got.size());
+    check(drafter_propose(*drafter, *cache, model_embedding(*model), model_lm_head(*model),
+                          anchor, n, again, error, repeated),
+          "long GPU drafter repeat: " + error);
+    check(again == got && std::memcmp(repeated.data(), hidden_got.data(),
+                                      hidden_got.size() * sizeof(float)) == 0,
+          "long context proposals and hidden rows repeat bitwise");
 
     destroy_drafter_cache(cache);
     destroy_drafter(drafter);
@@ -1087,7 +1280,11 @@ void test_speculative_lossless() {
         for (bool agree : {true, false}) {
             GraphPair pair;
             if (!make_graph(cfg, 64, 0x1234, pair)) return;
-            GpuSpecTarget target(*pair.model, *pair.cache, cfg, taps);
+            // Exercise a partial final prefill chunk and verify wider than that chunk.
+            const int64_t chunk = agree ? 2 : 0;
+            GpuSpecTarget target(*pair.model, *pair.cache, cfg, taps, chunk);
+            check(target.prefill_rows() == (agree ? 2 : cfg.slack_rows),
+                  "speculative prefill respects the requested chunk");
             ScriptedDrafter drafter(16, static_cast<int64_t>(prompt.size()), plain, agree);
             SpeculativeResult result;
             const bool ok = speculative_greedy(target, drafter, prompt, max_new, width,
@@ -1125,7 +1322,262 @@ void test_speculative_lossless() {
     destroy_model(reference.model);
 }
 
+void checked_hip(hipError_t rc) {
+    if (rc != hipSuccess) throw std::runtime_error(hipGetErrorString(rc));
+}
+
+template <typename T>
+struct TestBuffer {
+    T* p = nullptr;
+    size_t n;
+    explicit TestBuffer(size_t count) : n(count) {
+        checked_hip(hipMalloc(&p, n * sizeof(T)));
+    }
+    ~TestBuffer() { check(hipFree(p) == hipSuccess, "free test buffer"); }
+    TestBuffer(const TestBuffer&) = delete;
+    TestBuffer& operator=(const TestBuffer&) = delete;
+    void put(const std::vector<T>& src) {
+        if (src.size() != n) throw std::runtime_error("unexpected test buffer size");
+        checked_hip(hipMemcpy(p, src.data(), n * sizeof(T), hipMemcpyHostToDevice));
+    }
+    std::vector<T> get() const {
+        std::vector<T> out(n);
+        checked_hip(hipMemcpy(out.data(), p, n * sizeof(T), hipMemcpyDeviceToHost));
+        return out;
+    }
+};
+
+void equal_floats(const std::vector<float>& a, const std::vector<float>& b,
+                  const char* label) {
+    check(a.size() == b.size() &&
+              std::all_of(a.begin(), a.end(), [](float x) { return std::isfinite(x); }) &&
+              std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0,
+          label);
+}
+
+void test_pclq_epilogues() try {
+    std::mt19937 rng(20270105);
+    auto input = [&](size_t n) {
+        std::vector<float> values(n);
+        for (float& x : values) x = std::uniform_real_distribution<float>(-3, 3)(rng);
+        std::fill_n(values.begin(), 128, 0.0f);
+        return values;
+    };
+
+    // A host addition separates two ordinary normalizations. Both scales
+    // must see exactly the same squared terms and reduction tree.
+    constexpr int hidden = 6656;
+    constexpr float eps = 1.e-6f;
+    for (int rows : {1, 4, 17}) {
+        const int n = hidden * rows;
+        TestBuffer<float> x(n), add(hidden), norm(hidden), tmp(n), ref(n), residual(n), out(n);
+        x.put(input(n));
+        add.put(input(hidden));
+        norm.put(input(hidden));
+        auto original = input(n);
+        residual.put(original);
+        rmsnorm(nullptr, x.p, add.p, rows, hidden, eps, 1.0f, tmp.p);
+        auto expected = tmp.get();
+        for (int i = 0; i < n; ++i) expected[i] += original[i];
+        tmp.put(expected);
+        rmsnorm(nullptr, tmp.p, norm.p, rows, hidden, 1.e-5f, 1.0f, ref.p);
+        detail::pclq_residual(nullptr, rows, x.p, add.p, norm.p, residual.p, out.p, eps, 1.e-5f);
+        checked_hip(hipGetLastError());
+        equal_floats(expected, residual.get(), "PCLQ residual bits");
+        equal_floats(ref.get(), out.get(), "PCLQ next input bits");
+    }
+
+    // Verify spans the ring boundary. Check the overwritten slots, all
+    // untouched slots and the rollback image as well as the float heads.
+    constexpr int rows = 4, ring = 19, dim = 128, nq = rows * 32 * dim, nk = rows * 2 * dim;
+    constexpr int64_t start = 2 * ring - 2;
+    constexpr float post = 1.5381f;
+    TestBuffer<float> q(nq), k(nk), v(nk), rq(nq), rk(nk);
+    TestBuffer<uint16_t> kc(2 * ring * dim), vc(kc.n), ks(nk), vs(nk);
+    TestBuffer<int64_t> position(1);
+    position.put({start});
+    const auto q0 = input(nq), k0 = input(nk), v0 = input(nk);
+    v.put(v0);
+    std::vector<uint16_t> old_k(kc.n), old_v(vc.n);
+    for (auto& h : old_k) h = rng();
+    for (auto& h : old_v) h = rng();
+    for (bool global : {false, true}) {
+        for (bool kv_only : {false, true}) {
+            q.put(q0);
+            k.put(k0);
+            kc.put(old_k);
+            vc.put(old_v);
+            if (!kv_only) rmsnorm(nullptr, q.p, nullptr, rows * 32, dim, eps, post, rq.p);
+            rmsnorm(nullptr, k.p, nullptr, rows * 2, dim, eps, 1.0f, rk.p);
+            if (!global) {
+                if (!kv_only) apply_rope(nullptr, rq.p, rows, 32, dim, start, 500000);
+                apply_rope(nullptr, rk.p, rows, 2, dim, start, 500000);
+            }
+            detail::pclq_qk(nullptr, rows, q.p, k.p, v.p, global, kv_only, eps, post, 500000.f,
+                            0, position.p, ring, kc.p, vc.p, ks.p, vs.p);
+            checked_hip(hipGetLastError());
+            const auto expected = rk.get();
+            equal_floats(kv_only ? q0 : rq.get(), q.get(), "PCLQ query bits");
+            equal_floats(expected, k.get(), "PCLQ key bits");
+            auto keys = old_k, values = old_v;
+            if (!global) {
+                std::vector<uint16_t> save_k(nk), save_v(nk);
+                for (int r = 0; r < rows; ++r) {
+                    for (int h = 0; h < 2; ++h) {
+                        for (int j = 0; j < dim; ++j) {
+                            const int i = (2 * r + h) * dim + j;
+                            const int slot = (h * ring + (start + r) % ring) * dim + j;
+                            const int saved = (h * rows + r) * dim + j;
+                            save_k[saved] = old_k[slot];
+                            save_v[saved] = old_v[slot];
+                            keys[slot] = f32_to_bf16_bits(expected[i]);
+                            values[slot] = f32_to_bf16_bits(v0[i]);
+                        }
+                    }
+                }
+                check(save_k == ks.get() && save_v == vs.get(), "PCLQ saved SWA slots");
+            }
+            check(keys == kc.get() && values == vc.get(), "PCLQ complete SWA cache");
+        }
+    }
+} catch (const std::exception& e) {
+    check(false, std::string("PCLQ epilogues: ") + e.what());
+}
+
+void test_packed_head() try {
+    constexpr int rows = 32, cols = 6656;
+    constexpr int words = 96 * (cols / 256);
+    std::mt19937 rng(645241);
+    TestBuffer<uint16_t> raw(rows * cols);
+    TestBuffer<float> x(16 * cols), tmp(16 * cols), y(rows * 16);
+    std::vector<float> input(x.n);
+    for (auto& f : input) f = std::uniform_real_distribution<float>(-3, 3)(rng);
+    x.put(input);
+    std::vector<uint16_t> weights(raw.n);
+    for (auto& v : weights) v = (rng() & 0x807f) | ((111 + rng() % 15) << 7);
+    constexpr uint16_t rare[] = {0, 0x8000, 1, 0x8001, 0x3f00, 0x4000, 0xc091, 0x3515};
+    for (int r = 0; r < rows; ++r) {
+        // A full side table in both one tile and many tiles.
+        for (int i = 0; i < (r == 0 ? 0 : 30); ++i) {
+            int col = r == 1 ? i : (cols - 1 - 211 * i);
+            weights[r * cols + col] = rare[(r + i) % 8];
+        }
+    }
+    raw.put(weights);
+    uint32_t* packed = nullptr;
+    size_t bytes = 0;
+    std::string error;
+    bool ok = detail::pack_bf16_head(raw.p, rows, cols, packed, bytes, error);
+    check(ok && packed && bytes == rows * (4 * words + 64), "pack BF16 head: " + error);
+    if (!packed) return;
+    std::unique_ptr<uint32_t, decltype(&hipFree)> guard(packed, hipFree);
+    std::vector<uint32_t> data(bytes / sizeof(uint32_t));
+    checked_hip(hipMemcpy(data.data(), packed, bytes, hipMemcpyDeviceToHost));
+    const auto exact = [&] {
+        for (int r = 0; r < rows; ++r) {
+            const uint32_t* side = data.data() + rows * words + r * 16;
+            for (int col = 0; col < cols; ++col) {
+                const int tile = col / 256, lane = col % 32, j = (col / 32) % 8;
+                const uint32_t* base = data.data() + r * words + tile * 96;
+                const unsigned byte = (base[2 * lane + j / 4] >> (8 * (j % 4))) & 255;
+                const unsigned code = (base[64 + lane] >> (4 * j)) & 15;
+                uint16_t v;
+                if (code == 15) {
+                    if (byte >= 30 || !(side[15] & (1u << tile))) return false;
+                    v = static_cast<uint16_t>(side[byte / 2] >> (16 * (byte % 2)));
+                } else {
+                    v = ((111 + code) << 7) | ((byte & 128) << 8) | (byte & 127);
+                }
+                if (v != weights[r * cols + col]) return false;
+            }
+        }
+        return true;
+    };
+    check(exact(), "recover every original BF16 bit");
+    data[0] ^= 1;
+    check(!exact(), "detect a changed BF16 mantissa");
+    MatrixView ref{rows, cols, nullptr, nullptr, nullptr, raw.p};
+    MatrixView head{rows, cols, nullptr, nullptr, nullptr, nullptr, packed};
+    for (int i = 0; i < 16; ++i)
+        bf16_head(nullptr, ref, x.p + i * cols, 1, y.p + i * rows);
+    const auto expected = y.get();
+    for (int n : {1, 2, 3, 4, 5, 7, 8, 15, 16}) {
+        for (bool scratch : {false, true}) {
+            checked_hip(hipMemset(y.p, 0xff, y.n * sizeof(float)));
+            bf16_head(nullptr, head, x.p, n, y.p, scratch ? tmp.p : nullptr);
+            checked_hip(hipGetLastError());
+            const auto result = y.get();
+            check(std::memcmp(result.data(), expected.data(), n * rows * sizeof(float)) == 0,
+                  "packed head bit parity " + std::to_string(n));
+        }
+    }
+    weights[cols + 30] = 0;
+    raw.put(weights);
+    ok = detail::pack_bf16_head(raw.p, rows, cols, packed, bytes, error);
+    check(ok && !packed && !bytes, "31 exceptions must keep the original head");
+    if (packed) checked_hip(hipFree(packed));
+} catch (const std::exception& e) {
+    check(false, std::string("packed head: ") + e.what());
+}
+
+void test_bf16_boundaries() {
+    constexpr int cols = 6656, rows = 8;
+    std::vector<uint16_t> bits(rows * cols);
+    for (int i = 0; i < rows * cols; ++i)
+        bits[i] = (i / cols) % 2 ? 0xbf00 : 0x4000; // -0.5 or 2
+    const int32_t tokens[] = {3, 6};
+    uint16_t* weights = nullptr;
+    int32_t* ids = nullptr;
+    float *x = nullptr, *y = nullptr;
+    float result[16 * rows]{};
+    const size_t bytes = bits.size() * sizeof(uint16_t);
+    if (hipMalloc(&weights, bytes) == hipSuccess && hipMalloc(&ids, sizeof(tokens)) == hipSuccess &&
+        hipMalloc(&x, 16 * cols * sizeof(float)) == hipSuccess &&
+        hipMalloc(&y, sizeof(result)) == hipSuccess &&
+        hipMemcpy(weights, bits.data(), bytes, hipMemcpyHostToDevice) == hipSuccess &&
+        hipMemcpy(ids, tokens, sizeof(tokens), hipMemcpyHostToDevice) == hipSuccess) {
+        MatrixView view{rows, cols, nullptr, nullptr, nullptr, weights};
+        embedding_lookup(nullptr, view, ids, 2, x);
+        bf16_head(nullptr, view, x, 2, y);
+        check(hipMemcpy(result, y, 2 * rows * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess,
+              "BF16 boundary download");
+        for (int i = 0; i < 2 * rows; ++i)
+            check(result[i] == cols * (i < rows ? -0.5f : 2.f) * (i % 2 ? -0.5f : 2.f),
+                  "BF16 embedding and head exact dot product");
+
+        // Nonuniform signed values make reassociation and row swaps observable.
+        std::mt19937 rng(20270101);
+        for (auto& w : bits) w = (rng() & 0x807f) | ((121 + rng() % 12) << 7);
+        std::vector<float> input(16 * cols);
+        for (auto& value : input) value = std::uniform_real_distribution<float>(-2, 2)(rng);
+        float reference[16 * rows]{};
+        check(hipMemcpy(weights, bits.data(), bytes, hipMemcpyHostToDevice) == hipSuccess &&
+                  hipMemcpy(x, input.data(), input.size() * sizeof(float),
+                            hipMemcpyHostToDevice) == hipSuccess,
+              "BF16 verify inputs");
+        for (int t = 0; t < 16; ++t)
+            bf16_head(nullptr, view, x + t * cols, 1, y + t * rows);
+        check(hipMemcpy(reference, y, sizeof(reference), hipMemcpyDeviceToHost) == hipSuccess,
+              "BF16 single-row reference");
+        for (int count : {2, 3, 4, 7, 8, 15, 16}) {
+            check(hipMemset(y, 0, sizeof(result)) == hipSuccess, "clear BF16 output");
+            bf16_head(nullptr, view, x, count, y);
+            check(hipMemcpy(result, y, sizeof(result), hipMemcpyDeviceToHost) == hipSuccess &&
+                      std::memcmp(result, reference, count * rows * sizeof(float)) == 0,
+                  "BF16 drafter/verify head bit parity");
+        }
+    } else {
+        check(false, "BF16 boundary setup");
+    }
+    (void)hipFree(weights);
+    (void)hipFree(ids);
+    (void)hipFree(x);
+    (void)hipFree(y);
+}
+
 } // namespace
+
+void test_gpu_feedback();
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -1155,6 +1607,14 @@ int main(int argc, char** argv) {
     std::printf("device: %s (%s), %.1f GiB\n", properties.name, properties.gcnArchName,
                 static_cast<double>(properties.totalGlobalMem) / (1024.0 * 1024.0 * 1024.0));
 
+    try {
+        test_gpu_feedback();
+    } catch (const std::exception& e) {
+        check(false, std::string("GPU speculation state ") + e.what());
+    }
+    test_bf16_boundaries();
+    test_packed_head();
+    test_pclq_epilogues();
     test_activation_layout(1, 6656);
     test_activation_layout(5, 19968);
     test_activation_layout(1, 6656, true);

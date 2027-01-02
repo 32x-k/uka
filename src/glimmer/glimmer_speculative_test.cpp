@@ -11,6 +11,7 @@
 // wrap, and the rollback of both cache families (BF16 ring and global INT4).
 
 #include "uka/glimmer_speculative.hpp"
+#include "glimmer_feedback_cases.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -653,6 +654,46 @@ void test_chunked_prefill() {
         check(run.result.tokens == reference,
               "chunked prefill width " + std::to_string(width) + " stays lossless");
     }
+    // The target always sees all 130 tokens, including two complete
+    // chunks. Only the taps returned to a local drafter may be shortened.
+    struct HistoryProbe final : SpecDrafter {
+        explicit HistoryProbe(int64_t from) : start(from) {}
+        int64_t start;
+        std::vector<int64_t> offsets;
+        std::vector<float> received;
+        int64_t block_size() const override { return 4; }
+        int64_t begin_prefill(int64_t tokens) override { return tokens == 130 ? start : -1; }
+        bool append(std::span<const float> rows, int64_t first, std::string&) override {
+            offsets.push_back(first);
+            received.insert(received.end(), rows.begin(), rows.end());
+            return true;
+        }
+        bool propose(int32_t, int64_t, int64_t n, std::span<int32_t> out, std::string&) override {
+            std::fill_n(out.begin(), n, 1);
+            return true;
+        }
+        void truncate(int64_t) override {}
+    };
+    HistoryProbe full(0), suffix(123);
+    for (auto* p : {&full, &suffix}) {
+        Run run = run_cpu(model, prompt, max_new, 3, eos, p, capacity);
+        check(run.ok && run.result.tokens == reference, "full target history with local taps");
+    }
+    const size_t skip = 123 * model.taps.size() * model.target_config.hidden;
+    check(suffix.offsets.size() >= 2 && suffix.offsets[0] == 123 && suffix.offsets[1] == 128,
+          "suffix starts inside the second prefill chunk");
+    check(suffix.received.size() + skip == full.received.size() &&
+              std::memcmp(suffix.received.data(), full.received.data() + skip,
+                          suffix.received.size() * sizeof(float)) == 0,
+          "live drafter taps match original history and subsequent committed rows");
+    for (int64_t first : {-1, 131}) {
+        HistoryProbe invalid(first);
+        SpeculativeResult out;
+        check(!speculative_greedy(target, invalid, prompt, max_new, 3, eos, out, error) &&
+                  invalid.received.empty(),
+              "reject out-of-range drafter prompt start");
+    }
+
 }
 
 // ---------------------------------------------------------------------------
@@ -709,6 +750,17 @@ void test_bounds() {
 } // namespace
 
 int main() {
+    try {
+        namespace feedback = uka::glimmer::gpu::feedback_test;
+        auto cases = feedback::cases();
+        for (auto& item : cases) feedback::run(item);
+        feedback::verify(cases);
+        feedback::negative(cases);
+        feedback::multi();
+        std::printf("CPU speculative transitions checked %zu cases and recovery\n", cases.size());
+    } catch (const std::exception& e) {
+        check(false, std::string("CPU speculation state ") + e.what());
+    }
     test_widths();
     test_adaptive_policy();
     test_adaptive_lossless();

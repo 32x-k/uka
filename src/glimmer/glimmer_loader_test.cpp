@@ -319,6 +319,45 @@ int run() {
     check(glimmer_forward_cpu(loaded, cache_b, tokens, 0, logits_b, error), "forward loaded");
     check(logits_a == logits_b, "loaded checkpoint reproduces the in-memory logits");
 
+    GlimmerWeights invalid_cache;
+    check(!load_glimmer_weights(dir, loaded_cfg, invalid_cache, error, nullptr, dir / "missing"),
+          "missing PCLQ cache cannot silently use the INT4 decoder");
+    loaded.pclq_cache = "gpu-only";
+    check(!glimmer_forward_cpu(loaded, cache_b, tokens, 0, logits_b, error) &&
+              error.find("HIP") != std::string::npos,
+          "CPU reference refuses PCLQ weights");
+    check(!load_glimmer_weights(dir, loaded_cfg, invalid_cache, error, nullptr, {}, dir),
+          "INT4 shards cannot substitute for BF16 boundaries");
+    const auto boundaries = dir / "boundaries";
+    std::filesystem::create_directories(boundaries);
+    std::vector<TensorOut> tensors;
+    std::vector<uint16_t> bits(size_t(cfg.vocab) * cfg.hidden, f32_to_bf16_bits(0.5f));
+    for (const auto* name : {"lm_head.weight", "model.language_model.embed_tokens.weight"})
+        tensors.push_back(make_tensor(name, DType::kBF16, {cfg.vocab, cfg.hidden}, bits.data(),
+                                      bits.size() * sizeof(uint16_t)));
+    std::vector<float> final(cfg.hidden, 0.75f);
+    add_norm(tensors, "model.language_model.norm.weight", final);
+    add_norm(tensors, "model.language_model.layers.0.input_layernorm.weight", final);
+    check(write_shard(boundaries / "boundary.safetensors", tensors, error), "write BF16 fixture");
+    GlimmerWeights mixed_weights;
+    check(load_glimmer_weights(dir, loaded_cfg, mixed_weights, error, nullptr, {}, boundaries) &&
+              mixed_weights.bf16_embed == bits && mixed_weights.bf16_head == bits &&
+              mixed_weights.final_norm.front() == final.front() &&
+              mixed_weights.layers.front().input_norm.front() == loaded.layers.front().input_norm.front(),
+          "INT4 decoder keeps its layer norms and uses BF16 boundaries");
+    check(!glimmer_forward_cpu(mixed_weights, cache_b, tokens, 0, logits_b, error),
+          "CPU executor refuses GPU-only BF16 boundaries");
+    check(!load_glimmer_weights(dir, loaded_cfg, invalid_cache, error, nullptr, dir, dir) &&
+              error.find("BF16 boundary") != std::string::npos,
+          "BF16 mode must not fall back to packed INT4 tensors");
+    loaded.bf16_embed.resize(size_t(cfg.vocab) * cfg.hidden);
+    check(!loaded.validate(error), "missing BF16 head rejected");
+    loaded.bf16_head.resize(loaded.bf16_embed.size());
+    check(loaded.validate(error), "complete BF16 boundaries accepted");
+    loaded.bf16_head.pop_back();
+    check(!loaded.validate(error), "truncated BF16 head rejected");
+    loaded.pclq_cache.clear();
+
     // A shard that mixes vision and language tensors must be rejected, not
     // silently filtered.
     std::vector<TensorOut> mixed = language;
